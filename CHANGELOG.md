@@ -9,7 +9,7 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 
 ### Features
 
-- `ljos note ID --file PATH` keeps a land summary, a report, a review verdict or a log as a long note: a plain org page at `notes/LEAF/SLUG.org` beside the ticket's issue file, linked from one stub line of under 200 bytes on the logbook.
+- `ljos note ID --file PATH` keeps a land summary, a report, a gate verdict or a log as a long note: a plain org page at `notes/LEAF/SLUG.org` beside the ticket's issue file, linked from one stub line of under 200 bytes on the logbook.
   The page and the stub go into one tracker commit.
   The stub goes into the logbook, and the rest of the issue file keeps its bytes.
   Markdown is converted to org with pandoc, or with a small converter built into ljos when pandoc is missing or `LJOS_PANDOC` is `off`, and a log goes inside `#+begin_example`.
@@ -55,7 +55,7 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 - When the socket tables cannot be read, a loopback timeout stays a timeout, so ljos treats a listener that is up as busy and does not start it again.
   It is a refused connection only when those tables were read and nothing is listening on that port.
 - A named seat skips the process-tree walk, which on macOS is one `ps` per ancestor inside the pack ceiling, so a saved preference is still in the next session's hook note.
-  When a test thread is reused, it drops the wall, pack clock and tool bound that a previous test left, so a millisecond limit no longer cuts the next pack read.
+  When a test thread is reused, it drops the wall, pack clock and tool bound that a previous test left, so the next pack read is not cut to a millisecond.
 - A rerank that does not read a listing leaves a person the caller's search recorded.
   Stub atom ids are unique in the process, and a stub read retries when the kernel interrupts it.
 - A seat announced by one test leaked into the next test, and the reset now stops that.
