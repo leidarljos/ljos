@@ -11,7 +11,7 @@
 //! before that rule is cut to what the pack takes on the next send, and
 //! the original stays in the slot. A note that has to wait stays queued.
 //! Later notes are still tried. The queue holds one entry per issue, text,
-//! workspace, kind
+//! workspace, kind, persona, transient horizon and validity window,
 //! and, for a lesson, the atoms it closes. The seat that queued the copy
 //! stays on the row, so a later seat does not take it. packsetd answers an
 //! identical issue and text with the claim it already holds, so a resend
@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 fn default_kind() -> String {
     "note".into()
@@ -54,6 +55,30 @@ pub struct Queued {
     /// was named, or on a line written before this field.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// Persona named with `--as`. Empty when none was named, or on a line
+    /// written before this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub persona: String,
+    /// `--transient` on the remember that queued this lesson. A line
+    /// written before this field is standing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transient: bool,
+    /// `--valid-from` day, `YYYY-MM-DD`. Empty when the lesson has no
+    /// start, or on a line written before this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub valid_from: String,
+    /// `--valid-to` day, `YYYY-MM-DD`. Empty when the lesson has no end,
+    /// or on a line written before this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub valid_to: String,
+    /// The post body an idle remember would send. Null on a line written
+    /// before this field. The drain posts this body when it is an object.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub body: Value,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 impl Queued {
@@ -66,6 +91,10 @@ impl Queued {
             && self.seat == other.seat
             && self.home == other.home
             && self.project.trim() == other.project.trim()
+            && self.persona.trim() == other.persona.trim()
+            && self.transient == other.transient
+            && self.valid_from.trim() == other.valid_from.trim()
+            && self.valid_to.trim() == other.valid_to.trim()
     }
 }
 
@@ -303,18 +332,63 @@ pub fn tidy_in(
 ///
 /// # Errors
 ///
-/// The queue file cannot be written.
+/// The queue file cannot be written or synced.
 pub fn push_in(dir: &Path, note: Queued) -> Result<bool> {
     let _held = lock(dir);
     if read(dir).iter().any(|seen| seen.same(&note)) {
         return Ok(false);
     }
     let path = queue_file(dir);
+    let created = !queue_exists(dir);
     let mut line = serde_json::to_string(&note)?;
     line.push('\n');
     crate::append_locked_row(&path, line.as_bytes(), crate::Durability::Durable)
         .with_context(|| format!("append {}", path.display()))?;
+    std::fs::File::open(&path)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("sync {}", path.display()))?;
+    #[cfg(unix)]
+    if created {
+        std::fs::File::open(dir)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("sync {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = created;
     Ok(true)
+}
+
+/// Drop the one waiting row that is the same write as `note`.
+///
+/// The row matches by [`Queued::same`], the same check [`drain_in`] uses
+/// when it removes one finished note. `false` when that row was not
+/// waiting. When the queue is then empty, the file is removed so a stored lesson
+/// does not leave an empty spool.
+///
+/// # Errors
+///
+/// The queue file cannot be rewritten or removed.
+pub fn drop_text_in(dir: &Path, note: &Queued) -> Result<bool> {
+    if !queue_exists(dir) {
+        return Ok(false);
+    }
+    let _held = lock(dir);
+    let (mut notes, unread) = read_split(dir);
+    let Some(at) = notes.iter().position(|row| row.same(note)) else {
+        return Ok(false);
+    };
+    notes.remove(at);
+    if notes.is_empty() && unread.is_empty() {
+        let path = queue_file(dir);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err).with_context(|| format!("remove {}", path.display())),
+        }
+    } else {
+        write(dir, &notes, &unread)?;
+        Ok(true)
+    }
 }
 
 /// Send each waiting note in `dir` through `send`, oldest first. A kept
@@ -426,6 +500,11 @@ mod tests {
             seat: String::new(),
             home: String::new(),
             project: String::new(),
+            persona: String::new(),
+            transient: false,
+            valid_from: String::new(),
+            valid_to: String::new(),
+            body: Value::Null,
         }
     }
 
@@ -757,6 +836,24 @@ mod tests {
         assert!(!push_in(&dir, note("p-1", " one line ")).unwrap());
         assert!(push_in(&dir, note("p-2", "one line")).unwrap());
         assert_eq!(pending_in(&dir).len(), 2);
+    }
+
+    #[test]
+    fn a_remember_drops_only_its_own_queued_row() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = dir("two-seats");
+        let text = "The kiln dries slowly.";
+        let mut ada = note("", text);
+        ada.kind = "lesson".into();
+        ada.seat = "ada".into();
+        let mut bea = ada.clone();
+        bea.seat = "bea".into();
+        assert!(push_in(&dir, ada.clone()).unwrap());
+        assert!(push_in(&dir, bea.clone()).unwrap());
+        assert!(drop_text_in(&dir, &ada).unwrap());
+        let left = pending_in(&dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].same(&bea), "{left:?}");
     }
 
     #[test]

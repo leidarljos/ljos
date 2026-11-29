@@ -840,7 +840,7 @@ fn serve_pack() -> (u16, Arc<Mutex<String>>) {
             let req = String::from_utf8_lossy(&buf);
             log.lock().unwrap().push_str(&req);
             let body = if req.contains("POST /v1/atoms") {
-                r#"{"id":"atom-kept","kind":"lesson","text":"kept"}"#
+                r#"{"id":"atom-kept","kind":"lesson"}"#
             } else if req.contains("/v1/search") {
                 r#"{"hits":[]}"#
             } else if req.contains("/v1/atoms") {

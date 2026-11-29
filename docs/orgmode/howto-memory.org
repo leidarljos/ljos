@@ -27,15 +27,17 @@ under your own name.
 
 A pack that answers 503, or 429, or a JSON =code= of =busy=, =queue_full=,
 =locked=, or =lock_timeout=, is asked again for =LJOS_SEARCH_BUSY_WAIT=
-seconds (2 when unset, =0= does not wait). The wait follows =Retry-After=
-or a JSON =retry_ms=. Words in the body are not that signal. When the pack
-stays busy, =ljos remember= stores nothing, says to run it again, and
-exits 1. A pack that is not answering still queues the lesson in
-=~/.local/state/ljos/note-queue.jsonl=. The next =ljos search= or
-=ljos sitting= sends it under the same deadline as =ljos remember=, and
-says the lesson is safe and will be sent automatically. A refusal on
-content names the case: size, or policy. A lesson that duplicates an atom
-already in the pack prints that atom id.
+seconds (2 when unset, =0= does not wait). The pause grows. A =Retry-After= in whole seconds, or a JSON =retry_ms=
+number, is one pause when it is longer than the growing pause and still fits
+in the time left in that bound.
+Words in the body are not that signal. A lesson that is not public is written to
+=~/.local/state/ljos/note-queue.jsonl= before the pack is called, so a
+busy or absent pack does not drop it. A public lesson is not queued. When the pack is busy the command exits 1 and prints =Nothing was stored. Run `ljos remember` again.= When the pack does not answer the command exits 1 and prints =remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.= When the pack stays busy, a lesson that is not public
+exits 0 and prints =Queued; indexing waits for the pack.= A later
+ljos command sends the copy, and it stays queued if ljos is not run again. A second send does not
+store another lesson. The queued copy keeps the =--valid-from= and =--valid-to= window. A send that comes back as a different atom leaves that row queued and prints one warning.
+A refusal on content names the case: size, or policy.
+A lesson that duplicates an atom already in the pack prints that atom id.
 
 * Keep the cards
 

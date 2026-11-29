@@ -425,7 +425,7 @@ fn busy_then_ready() -> (u16, u16, std::sync::Arc<std::sync::atomic::AtomicUsize
 }
 
 #[test]
-fn a_busy_remember_retries_then_says_nothing_was_stored() {
+fn a_busy_remember_retries_then_keeps_the_lesson() {
     let world = World::new();
     let (busy_port, _ready_port, posts) = busy_then_ready();
     let lesson = "The kiln dries slowly. Fire it at dusk.";
@@ -441,8 +441,8 @@ fn a_busy_remember_retries_then_says_nothing_was_stored() {
     );
     let took = started.elapsed();
     let said = text(&out);
-    assert!(!out.status.success(), "{said}");
-    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(out.status.success(), "{said}");
+    assert_eq!(out.status.code(), Some(0), "{said}");
     assert!(took < std::time::Duration::from_secs(4), "{took:?} {said}");
     assert!(
         took >= std::time::Duration::from_millis(400),
@@ -450,14 +450,12 @@ fn a_busy_remember_retries_then_says_nothing_was_stored() {
     );
     let tries = posts.load(std::sync::atomic::Ordering::SeqCst);
     assert!(tries > 2, "remember tried {tries} times\n{said}");
-    assert!(
-        said.contains("Nothing was stored. Run `ljos remember` again."),
-        "{said}"
-    );
+    assert!(said.contains(ljos_cli::REMEMBER_INDEX_WAITS_LINE), "{said}");
+    assert!(!said.contains("Nothing was stored"), "{said}");
     assert!(!said.contains("queued"), "{said}");
     let queue = world.home.join(".state/ljos/note-queue.jsonl");
     let queued = std::fs::read_to_string(&queue).unwrap_or_default();
-    assert!(!queued.contains("kiln dries slowly"), "{queued}");
+    assert!(queued.contains("kiln dries slowly"), "{queued}");
 }
 
 #[test]

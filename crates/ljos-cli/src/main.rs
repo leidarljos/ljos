@@ -14,14 +14,14 @@ use ljos_cli::{
     format_readings, format_remembered, format_seat_command, format_steps, graded, habit, habits,
     handover_scoped, healthy, hook_note, island_entities, join, learn_anchors, learn_and_write,
     learn_reading, learn_shared, mark_seen, now_utc, on_path, onboard_to, packset_consolidate,
-    packset_forget, packset_hubs, packset_island_as, packset_search_as_of, packset_write_as, panel,
-    panel_steps, parse_every, personas_from_pack, playbooks_from_pack, policy_with_memory,
-    post_hook_stdout, predictions_of, prompt_hook_stdout, protocol_brief, protocol_text,
-    read_campaign, receive, release, remember_findings, reopen, rows_about, run, run_as,
-    run_captured, settle_discount, sitting_close, sitting_stream_started, stop_hook_stdout,
-    timeline, topic_words, tracker_show_json, trust_from_pack, uncite_deed, with_discount,
-    write_outcome, write_persona_as, write_prediction, write_rule, write_trust, Persona,
-    PersonaWrite, Reading, Rule, Trust, HARNESSES_EXAMPLE, LEARN_BETA,
+    packset_forget, packset_hubs, packset_island_as, packset_search_as_of, panel, panel_steps,
+    parse_every, personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout,
+    predictions_of, prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive,
+    release, remember_findings, reopen, rows_about, run, run_as, run_captured, settle_discount,
+    sitting_close, sitting_stream_started, stop_hook_stdout, timeline, topic_words,
+    tracker_show_json, trust_from_pack, uncite_deed, with_discount, write_outcome,
+    write_persona_as, write_prediction, write_rule, write_trust, Persona, PersonaWrite, Reading,
+    Rule, Trust, HARNESSES_EXAMPLE, LEARN_BETA,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -724,10 +724,13 @@ enum Cmd {
     /// sentence to change and the reading score. A short lesson prints no hint.
     ///
     /// An empty text exits 2. A text past 1000 characters exits 2.
-    /// When the pack is not answering, the lesson is queued and the command exits 0.
+    /// A lesson that is not public is written to the note queue before the pack is called.
+    /// When the pack is not answering, that lesson stays queued, the command exits 0, and it prints `Memory busy: queued 1 write, it will be saved on a later call.`
+    /// A public lesson is not queued. When the pack does not answer, the command exits 1 and prints `remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.`
     /// A busy pack is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
-    /// The wait follows `Retry-After` or a JSON `retry_ms`.
-    /// When the pack stays busy, nothing was stored. The line says to run `ljos remember` again, and the command exits 1.
+    /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
+    /// When the pack stays busy, a lesson that is not public exits 0 and prints `Queued; indexing waits for the pack.`
+    /// A public lesson that stays busy exits 1 and prints `Nothing was stored. Run `ljos remember` again.`
     /// Starting is waited out on `LJOS_SEARCH_WARMUP_WAIT` (5 seconds when unset, `0` does not wait), and not past `LJOS_CALL_TIMEOUT`.
     /// The pack is starting when `/health` is `not-ready` or `not ready`, or the JSON says `ready` is false or `code` is `starting`.
     /// Words in the lesson are not that signal.
@@ -1027,7 +1030,7 @@ enum Cmd {
     /// A meaning row from another seat that only shares a generic word is
     /// left out unless the encoder's similarity is high.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
-    /// The wait follows `Retry-After` or a JSON `retry_ms`.
+    /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
     /// When it answers, the rows are ranked by meaning. When it stays
     /// busy, has not opened after the start wait below, or is not running,
     /// the rows are ranked by words from the listing a hook last kept on
@@ -1860,7 +1863,7 @@ enum Cmd {
     /// Free text or an argument without a ticket id exits 2 and points at `ljos search`.
     /// Several unquoted words exit 2 and print `ljos search "WORDS"`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
-    /// The wait follows `Retry-After` or a JSON `retry_ms`.
+    /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
     /// When it stays busy, the rows are ranked by words and one line says the memory pack was busy.
     /// The pack is this seat's memory store.
     /// When nothing is storing memories, the command exits 75 when the line names `packset ensure`, and exits 1 when packset is not on PATH.
@@ -5699,6 +5702,7 @@ fn run_command() -> Result<()> {
             };
             let _remember_project = ljos_cli::RememberProject::set(project);
             let _remember_public = ljos_cli::RememberPublic::set(public);
+            let _remember_as = ljos_cli::RememberAs::set(as_persona.clone(), transient);
             if let Err(err) = ljos_cli::set_validity(valid_from.as_deref(), valid_to.as_deref()) {
                 ljos_cli::say!("{err}");
                 std::process::exit(USAGE_STATUS);
@@ -5724,34 +5728,17 @@ fn run_command() -> Result<()> {
                 // prompt, are their lesson. Any other text is a standing
                 // lesson too, sitting or not, labelled agent-derived.
                 // A busy pack queues the lesson and this command exits 0.
-                let body = ljos_cli::remember_with_retry(&text, || {
-                    if ljos_cli::person_present() {
-                        let horizon = ljos_cli::remember_horizon(transient, standing, false);
-                        packset_write_as("Remember", &text, as_persona.as_deref(), horizon)
-                    } else if ljos_cli::capture::said_in_latest_prompt(&text) {
-                        let horizon = transient.then_some(true);
-                        ljos_cli::packset_write_mcp(
-                            "Remember",
-                            &text,
-                            as_persona.as_deref(),
-                            horizon,
-                        )
-                    } else {
-                        let horizon = if transient { Some(true) } else { Some(false) };
-                        ljos_cli::packset_write_agent(
-                            "Remember",
-                            &text,
-                            as_persona.as_deref(),
-                            horizon,
-                        )
-                    }
-                })?;
+                let body = ljos_cli::remember_with_retry(&text, ljos_cli::post_built_remember)?;
                 let duplicate = body["duplicate"].as_bool() == Some(true);
                 let queued = body["queued"].as_bool() == Some(true);
                 if split && (duplicate || !queued) {
                     stored.push(stored_claim(&body, &text));
                 }
                 if duplicate {
+                    continue;
+                }
+                if body["indexing"].as_str() == Some("waits") {
+                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_INDEX_WAITS_LINE);
                     continue;
                 }
                 if body["queued"].as_bool() == Some(true) {

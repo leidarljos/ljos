@@ -1,4 +1,4 @@
-//! A pack that answers 503 under memory pressure does not store the lesson.
+//! A pack that answers 503 under memory pressure keeps the lesson.
 //! A local prose refusal is not what the line says. A duplicate names
 //! the atom the pack already holds.
 
@@ -88,7 +88,7 @@ fn remember(port: u16, text: &str) -> std::process::Output {
 }
 
 #[test]
-fn a_pressure_503_stores_nothing_and_does_not_call_it_a_refusal() {
+fn a_pressure_503_keeps_the_lesson_and_does_not_call_it_a_refusal() {
     let port = serve(
         503,
         r#"{"error":"packsetd is busy: memory pressure; try again"}"#,
@@ -106,11 +106,11 @@ fn a_pressure_503_stores_nothing_and_does_not_call_it_a_refusal() {
     let queued = LAST_QUEUE.with(|slot| slot.borrow().clone());
     assert_eq!(
         out.status.code(),
-        Some(1),
+        Some(0),
         "stderr:\n{stderr}\nstdout:\n{stdout}"
     );
     assert!(
-        stderr.contains("Nothing was stored. Run `ljos remember` again."),
+        stdout.contains(ljos_cli::REMEMBER_INDEX_WAITS_LINE),
         "stderr:\n{stderr}\nstdout:\n{stdout}"
     );
     assert!(
@@ -118,8 +118,8 @@ fn a_pressure_503_stores_nothing_and_does_not_call_it_a_refusal() {
         "load was reported as a content refusal:\n{stderr}"
     );
     assert!(
-        !queued.contains(&text),
-        "a busy pack stored a copy the command said was not stored:\n{queued}"
+        queued.contains(&text),
+        "a busy pack dropped the lesson:\n{queued}"
     );
 }
 

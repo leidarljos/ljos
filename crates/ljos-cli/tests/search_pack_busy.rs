@@ -4,7 +4,7 @@
 //! that then answers is ranked by meaning. A writer that stays busy past
 //! that wait is one line, and the page is the word search. Words in a
 //! hit are not a busy signal. `ljos remember` asks again, and when the
-//! pack stays busy it stores nothing.
+//! pack stays busy the lesson stays in the note queue.
 
 ljos_test_boot::harness!();
 
@@ -338,25 +338,22 @@ fn a_remember_that_was_busy_stores_the_lesson() {
 }
 
 #[test]
-fn a_remember_that_stays_busy_stores_nothing() {
+fn a_remember_that_stays_busy_keeps_the_lesson() {
     let root = seat_home();
     let home = root.path().join("home");
     let (url, posts) = serve_posts(usize::MAX);
     let (out, _) = search(&url, &home, &["remember", "The kiln dries slowly."]);
     let text = said(&out);
-    assert!(!out.status.success(), "{text}");
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = err.lines().filter(|line| !line.trim().is_empty()).collect();
-    assert_eq!(
-        lines,
-        ["Nothing was stored. Run `ljos remember` again."],
+    assert!(out.status.success(), "{text}");
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(ljos_cli::REMEMBER_INDEX_WAITS_LINE),
         "{text}"
     );
-    assert!(!text.contains("queued"), "{text}");
+    assert!(!text.contains("Nothing was stored"), "{text}");
     let queue = home.join(".local/state/ljos/note-queue.jsonl");
     let queued = std::fs::read_to_string(&queue).unwrap_or_default();
-    assert!(!queued.contains("kiln"), "{queued}");
+    assert!(queued.contains("kiln"), "{queued}");
     assert!(posts.load(Ordering::SeqCst) > 1, "{text}");
 }
 

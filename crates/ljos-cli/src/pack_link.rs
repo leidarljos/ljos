@@ -1818,8 +1818,7 @@ impl PacksetClient {
     /// a `Retry-After` or a JSON `retry_ms` is used when it is longer. It
     /// stops at [`busy_room`]. A later answer that is not busy, including a
     /// load, is returned for the caller to read. Running out of room is a
-    /// reported busy error, so search can say it used words and remember
-    /// can say nothing was stored.
+    /// reported busy error, so search can say it used words.
     fn ask_until_free(
         &self,
         addr: SocketAddr,
@@ -1830,14 +1829,25 @@ impl PacksetClient {
     ) -> Result<Answer, Error> {
         let mut wait = SEARCH_BUSY_FIRST;
         loop {
-            let pause = match retry_hint(&latest) {
+            let hinted = match retry_hint(&latest) {
                 Some(hint) if hint > wait => hint,
                 _ => wait,
             };
             let room = busy_room();
-            if room < Duration::from_millis(20) || pause > room {
+            if room < Duration::from_millis(20) {
                 return Err(crate::reported_busy_error());
             }
+            // A hint longer than the bound used to give up at once, so
+            // `LJOS_SEARCH_BUSY_WAIT` never elapsed. Remember keeps the
+            // growing pause and stays inside the bound. Search still stops,
+            // which is the one `Retry-After` a sitting also keeps.
+            let pause = if hinted <= room {
+                hinted
+            } else if remember_retry_held() {
+                wait.min(room)
+            } else {
+                return Err(crate::reported_busy_error());
+            };
             std::thread::sleep(pause);
             if deadline_passed() {
                 return Err(crate::reported_busy_error());
@@ -2143,13 +2153,14 @@ impl PacksetClient {
 
     pub fn post_atom(&self, atom: &Value) -> Result<Value, Error> {
         let bytes = serde_json::to_vec(atom)?;
-        let answer = self.tried(
-            "POST",
-            "/v1/atoms",
-            &[],
-            Some(&bytes),
-            super::REMEMBER_BUDGET,
-        )?;
+        // Remember's busy bound is the env, which may be longer than the
+        // three-second floor. Other posts keep that floor.
+        let timeout = if remember_retry_held() {
+            super::remember_post_budget()
+        } else {
+            super::REMEMBER_BUDGET
+        };
+        let answer = self.tried("POST", "/v1/atoms", &[], Some(&bytes), timeout)?;
         self.json_ok("/v1/atoms", answer)
     }
 

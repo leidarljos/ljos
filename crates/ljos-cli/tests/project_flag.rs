@@ -289,7 +289,7 @@ fn serve(listener: TcpListener, posts: Arc<Mutex<Vec<String>>>) {
             };
             let body = if method == "POST" && path == "/v1/atoms" {
                 posts.lock().unwrap().push(raw_body);
-                r#"{"id":"atom-1","kind":"lesson","text":"stored"}"#.to_string()
+                r#"{"id":"atom-1","kind":"lesson"}"#.to_string()
             } else if path == "/v1/search" {
                 lessons
             } else if path == "/v1/status" {

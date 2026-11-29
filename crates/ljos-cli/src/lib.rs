@@ -22090,6 +22090,14 @@ fn writer_busy(err: &anyhow::Error) -> bool {
 /// asked again, was the forty-six second exit.
 const REMEMBER_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long one remember post may wait.
+///
+/// The floor is [`REMEMBER_BUDGET`]. [`search_busy_wait`] raises it, so
+/// `LJOS_SEARCH_BUSY_WAIT=30` is not cut off at three seconds.
+pub(crate) fn remember_post_budget() -> std::time::Duration {
+    REMEMBER_BUDGET.max(search_busy_wait())
+}
+
 /// One line when a pack call runs out of time. Exit [`PACK_BUSY_EXIT`].
 pub const PACK_BUSY_LINE: &str = "pack busy, try again";
 
@@ -22187,8 +22195,9 @@ pub const DEFAULT_SEARCH_BUSY_WAIT_SECS: u64 = 2;
 /// `LJOS_SEARCH_BUSY_WAIT` is a whole number of seconds. Unset, and a
 /// value that is not a whole number, use [`DEFAULT_SEARCH_BUSY_WAIT_SECS`].
 /// `0` does not wait. A `Retry-After` or a JSON `retry_ms` sets one pause
-/// when it is longer than the growing pause. The sum of the pauses stops
-/// at this bound, and at [`call_deadline::timeout`].
+/// when it is longer than the growing pause and still inside this bound.
+/// A remember whose hint is longer keeps the growing pause. The sum of
+/// the pauses stops at this bound, and at [`call_deadline::timeout`].
 #[must_use]
 pub fn search_busy_wait() -> std::time::Duration {
     let secs = std::env::var("LJOS_SEARCH_BUSY_WAIT")
@@ -24524,7 +24533,7 @@ pub fn atom_body(kind: &str, text: &str, workspace: &str) -> Value {
     if memory_is_unresolved() {
         entities.push(seat_resolve::UNRESOLVED_LABEL.to_string());
     }
-    if kind == "lesson" || kind == packset_core::record::NOTE_KIND {
+    if (kind == "lesson" || kind == packset_core::record::NOTE_KIND) && !skip_seat_note() {
         seat_resolve::note_seat_write(&seat);
     }
     entities.extend(take_validity());
@@ -24563,6 +24572,32 @@ pub fn atom_body(kind: &str, text: &str, workspace: &str) -> Value {
         add_entities(&mut atom, active_policy_entities());
     }
     atom
+}
+
+thread_local! {
+    static SKIP_SEAT_NOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn skip_seat_note() -> bool {
+    SKIP_SEAT_NOTE.with(|flag| flag.get())
+}
+
+/// Building a remember body records the seat when the pack is asked.
+/// The build itself does not, so a pack that is off leaves the
+/// conversation's seat as it was.
+struct HoldSeatNote;
+
+impl HoldSeatNote {
+    fn enter() -> Self {
+        SKIP_SEAT_NOTE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for HoldSeatNote {
+    fn drop(&mut self) {
+        SKIP_SEAT_NOTE.with(|flag| flag.set(false));
+    }
 }
 
 fn memory_write(kind: &str) -> bool {
@@ -24653,6 +24688,10 @@ pub const PUBLIC_ENTITY: &str = "visibility:public";
 thread_local! {
     static REMEMBER_PROJECT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     static REMEMBER_PUBLIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REMEMBER_PERSONA: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    static REMEMBER_TRANSIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while `remember_with_retry` has already written its one queue row.
+    static REMEMBER_SPOOLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Marks lessons written while this guard is alive as public. Dropping it
@@ -24700,6 +24739,75 @@ impl Drop for RememberProject {
         let prev = self.prev.take();
         REMEMBER_PROJECT.with(|cell| cell.set(prev));
     }
+}
+
+/// The persona and horizon recorded on a lesson queued before the pack
+/// answers. Dropping the guard restores the previous pair.
+#[must_use = "the persona and horizon are recorded until this guard drops"]
+pub struct RememberAs {
+    persona: Option<String>,
+    transient: bool,
+}
+
+impl RememberAs {
+    /// Record `persona` and `transient` on each lesson queued before this
+    /// guard drops.
+    pub fn set(persona: Option<String>, transient: bool) -> Self {
+        let persona = persona
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let persona = REMEMBER_PERSONA.with(|cell| cell.replace(persona));
+        let transient = REMEMBER_TRANSIENT.with(|cell| cell.replace(transient));
+        Self { persona, transient }
+    }
+}
+
+impl Drop for RememberAs {
+    fn drop(&mut self) {
+        let persona = self.persona.take();
+        let transient = self.transient;
+        REMEMBER_PERSONA.with(|cell| cell.set(persona));
+        REMEMBER_TRANSIENT.with(|cell| cell.set(transient));
+    }
+}
+
+fn lesson_persona() -> String {
+    REMEMBER_PERSONA.with(|cell| {
+        let current = cell.take();
+        let out = current.clone().unwrap_or_default();
+        cell.set(current);
+        out
+    })
+}
+
+fn lesson_transient() -> bool {
+    REMEMBER_TRANSIENT.with(|cell| cell.get())
+}
+
+/// Remember's one queue row is already written. Dropping the guard
+/// restores the previous flag. A post from that remember must not write
+/// a second row.
+#[must_use = "the remember spool stays the only queue row until this guard drops"]
+struct RememberSpooled {
+    prev: bool,
+}
+
+impl RememberSpooled {
+    fn enter() -> Self {
+        Self {
+            prev: REMEMBER_SPOOLED.with(|cell| cell.replace(true)),
+        }
+    }
+}
+
+impl Drop for RememberSpooled {
+    fn drop(&mut self) {
+        REMEMBER_SPOOLED.with(|cell| cell.set(self.prev));
+    }
+}
+
+fn remember_spooled() -> bool {
+    REMEMBER_SPOOLED.with(std::cell::Cell::get)
 }
 
 fn lesson_project_entity() -> Option<String> {
@@ -25040,6 +25148,37 @@ pub fn post_claim(
     post_claim_horizon(client, label, text, workspace, None)
 }
 
+/// The lesson body `ljos remember` posts. `person` stamps the person's
+/// origin and basis, and puts a persona on the body before the horizon,
+/// which is the order [`packset_write_as`] uses. An agent body stamps the
+/// horizon first, which is the order [`packset_write_agent`] uses.
+fn claim_body(
+    kind: &str,
+    text: &str,
+    workspace: &str,
+    persona: Option<&str>,
+    transient: Option<bool>,
+    person: bool,
+) -> Value {
+    let mut atom = atom_body(kind, text, workspace);
+    let name = persona.map(str::trim).filter(|name| !name.is_empty());
+    if person {
+        if let Some(name) = name {
+            add_entities(&mut atom, [persona_entity(name)]);
+            atom["set"] = Value::String(persona_set(name));
+        }
+        stamp_horizon(&mut atom, kind, text, transient);
+        admit::stamp_person(&mut atom);
+    } else {
+        stamp_horizon(&mut atom, kind, text, transient);
+        if let Some(name) = name {
+            add_entities(&mut atom, [persona_entity(name)]);
+            atom["set"] = Value::String(persona_set(name));
+        }
+    }
+    atom
+}
+
 fn post_claim_horizon(
     client: &PacksetClient,
     label: &str,
@@ -25056,9 +25195,7 @@ fn post_claim_horizon(
         ));
     }
     let kind = atom_kind(label)?;
-    let mut atom = atom_body(kind, trimmed, workspace);
-    stamp_horizon(&mut atom, kind, trimmed, transient);
-    admit::stamp_person(&mut atom);
+    let atom = claim_body(kind, trimmed, workspace, None, transient, true);
     let posted = post_or_reinforce(client, &atom, &format!("{label}: POST /v1/atoms failed"))?;
     admit::satisfy_text(trimmed);
     Ok(posted)
@@ -25108,12 +25245,7 @@ pub fn packset_write_agent(
     let prefix = format!("{label}: POST /v1/atoms failed");
     let client = client_or_queue(&prefix, kind, trimmed, "", &[])?;
     let workspace = client.workspace();
-    let mut atom = atom_body(kind, trimmed, &workspace);
-    stamp_horizon(&mut atom, kind, trimmed, transient);
-    if let Some(name) = persona.map(str::trim).filter(|n| !n.is_empty()) {
-        add_entities(&mut atom, [persona_entity(name)]);
-        atom["set"] = Value::String(persona_set(name));
-    }
+    let atom = claim_body(kind, trimmed, &workspace, persona, transient, false);
     if let Some(marked) = memories::publish_repeat(&client, &atom)? {
         return Ok(marked);
     }
@@ -25387,10 +25519,16 @@ fn store_agent_atom(client: &PacksetClient, atom: Value, prefix: &str) -> Result
 /// neither is a public lesson. The error keeps the words that say the copy
 /// is waiting.
 fn queue_waiting_lesson(atom: &Value, err: anyhow::Error, prefix: &str) -> anyhow::Error {
-    // A busy pack did not take the lesson. Remember says so and exits.
-    // Queueing it would store a copy the command says was not stored.
-    if is_reported_busy(&err) {
-        return err;
+    // Remember already wrote its one queue row, with the persona and the
+    // horizon. A reported-busy answer is that signal. Any other wait from
+    // the same remember must not write a second, standing row with no persona.
+    // The error still says the copy is waiting.
+    if is_reported_busy(&err) || remember_spooled() {
+        return if remember_spooled() {
+            queued_notice(err)
+        } else {
+            err
+        };
     }
     let err = if format!("{err:#}").contains(prefix) {
         err
@@ -25415,6 +25553,14 @@ fn queue_waiting_lesson(atom: &Value, err: anyhow::Error, prefix: &str) -> anyho
         err,
         queue_copies(issue, &copies, workspace, "lesson", &closes),
     )
+}
+
+/// Say the lesson is queued when an earlier spool already wrote the row.
+fn queued_notice(err: anyhow::Error) -> anyhow::Error {
+    if format!("{err:#}").contains("queued") {
+        return err;
+    }
+    err.context("the lesson is queued for the next send")
 }
 
 /// Fold how queueing a down pack's lesson went into the error the caller
@@ -25445,6 +25591,14 @@ fn client_or_queue(
         Err(e) if kind == "lesson" && !lesson_is_public() && note_can_wait(&e) => {
             if let Some(line) = sandbox_memory_off() {
                 return Err(anyhow::Error::msg(line));
+            }
+            // The remember spool is the queue row. This path would write
+            // another one, with no persona and a standing horizon. The
+            // error still says the lesson is queued, so a pack that was
+            // turned off names that one row.
+            if remember_spooled() {
+                let err = with_post_failure(prefix, e);
+                return Err(queued_notice(err));
             }
             let copies = pack_copy::pack_copies(text);
             let err = with_post_failure(prefix, e);
@@ -25629,6 +25783,11 @@ pub(crate) fn queue_memory(
                 .then(lesson_project_entity)
                 .flatten()
                 .unwrap_or_default(),
+            persona: String::new(),
+            transient: false,
+            valid_from: String::new(),
+            valid_to: String::new(),
+            body: Value::Null,
         },
     )
 }
@@ -25658,10 +25817,15 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
             memory_port::keep_prose(trimmed, &note.kind, &why);
         }
         for text in copies {
-            let item = note_queue::Queued {
+            let mut item = note_queue::Queued {
                 text,
                 ..note.clone()
             };
+            // A fitted copy is not the body that was spooled. Rebuild on
+            // drain from the row fields rather than post the old text.
+            if item.body.is_object() && item.body["text"].as_str() != Some(item.text.as_str()) {
+                item.body = Value::Null;
+            }
             if out.iter().any(|seen: &note_queue::Queued| seen.same(&item)) {
                 continue;
             }
@@ -25704,6 +25868,11 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
             );
         }
         match post_queued_lesson(&client, note) {
+            Ok(body) if returned_atom_is_other(note, &body) => {
+                let line = other_atom_line(&body);
+                say!("{line}");
+                note_queue::Sent::Wait(line)
+            }
             Ok(body) => note_queue::Sent::Kept(body["id"].as_str().unwrap_or("?").to_string()),
             Err(e) if existing_atom_id(&e).is_some() => {
                 note_queue::Sent::Kept(existing_atom_id(&e).unwrap_or_default())
@@ -25759,57 +25928,259 @@ fn post_queued_lesson(client: &PacksetClient, note: &note_queue::Queued) -> Resu
             "duplicate": true,
         }));
     }
-    let text = note.text.trim();
-    let project = (!note.project.trim().is_empty()).then(|| note.project.trim().to_string());
-    let _remember_project = RememberProject::set(project);
-    let mut atom = atom_body("lesson", text, &client.workspace());
-    stamp_queued_seat(&mut atom, &note.seat);
-    stamp_issue(&mut atom, &note.issue);
-    stamp_horizon(&mut atom, "lesson", text, Some(false));
-    if !note.supersedes.is_empty() {
-        atom["supersedes"] =
-            Value::Array(note.supersedes.iter().cloned().map(Value::String).collect());
-    }
-    with_writer(|| admit::write_agent_one(client, atom.clone()))
+    let atom = if note.body.is_object() {
+        note.body.clone()
+    } else {
+        let text = note.text.trim();
+        let project = (!note.project.trim().is_empty()).then(|| note.project.trim().to_string());
+        let _remember_project = RememberProject::set(project);
+        let mut atom = atom_body("lesson", text, &client.workspace());
+        stamp_queued_seat(&mut atom, &note.seat);
+        stamp_queued_home(&mut atom, &note.home);
+        stamp_issue(&mut atom, &note.issue);
+        stamp_horizon(&mut atom, "lesson", text, Some(note.transient));
+        let persona = note.persona.trim();
+        if !persona.is_empty() {
+            add_entities(&mut atom, [persona_entity(persona)]);
+            atom["set"] = Value::String(persona_set(persona));
+        }
+        let mut window = Vec::new();
+        if !note.valid_from.trim().is_empty() {
+            window.push(format!("{VALID_FROM}{}", note.valid_from.trim()));
+        }
+        if !note.valid_to.trim().is_empty() {
+            window.push(format!("{VALID_TO}{}", note.valid_to.trim()));
+        }
+        add_entities(&mut atom, window);
+        if !note.supersedes.is_empty() {
+            atom["supersedes"] =
+                Value::Array(note.supersedes.iter().cloned().map(Value::String).collect());
+        }
+        atom
+    };
+    with_writer(|| {
+        if person_basis_value(&atom) {
+            admit::post_kept(client, &atom)
+        } else {
+            admit::write_agent_one(client, atom.clone())
+        }
+    })
 }
 
-/// The id of a lesson the pack already holds for this queued row.
+/// `source.basis` is `person`. [`person_basis`] reads a [`Claim`]; a queued
+/// body is a plain JSON value.
+fn person_basis_value(atom: &Value) -> bool {
+    atom["source"]["basis"]
+        .as_str()
+        .is_some_and(|basis| basis.trim().eq_ignore_ascii_case("person"))
+}
+
+/// The pack answered 200 with an atom that is not this row.
 ///
-/// A replay that lost the first answer, or a second drain of the same
-/// text, must not store another copy. A listing that does not answer is
-/// not a miss: the post that follows is what reports that.
+/// A short answer that only names an id does not assert another lesson.
+/// A duplicate already matched by [`queued_already_stored`] does not either.
+/// Anything else that fails [`queued_row_is_atom`] is a different lesson,
+/// and the row stays queued.
+fn returned_atom_is_other(note: &note_queue::Queued, body: &Value) -> bool {
+    if body["duplicate"].as_bool() == Some(true) || queued_row_is_atom(note, body) {
+        return false;
+    }
+    !response_omits_identity(body)
+}
+
+fn response_omits_identity(body: &Value) -> bool {
+    if !body["text"].as_str().unwrap_or("").trim().is_empty() {
+        return false;
+    }
+    if body
+        .get("entities")
+        .and_then(Value::as_array)
+        .is_some_and(|entities| !entities.is_empty())
+    {
+        return false;
+    }
+    if body
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        return false;
+    }
+    if body
+        .get("set")
+        .and_then(Value::as_str)
+        .is_some_and(|set| !set.trim().is_empty())
+    {
+        return false;
+    }
+    if body
+        .get("issue")
+        .and_then(Value::as_str)
+        .is_some_and(|issue| !issue.trim().is_empty())
+    {
+        return false;
+    }
+    if !body["source"]["home"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        return false;
+    }
+    body["source"]["seat"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+}
+
+/// One line when the pack's 200 is a different lesson from the queued row.
+fn other_atom_line(body: &Value) -> String {
+    let id = body["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("an atom");
+    format!(
+        "memory: the pack returned {id}, and that atom is not this queued lesson, so the row stays queued."
+    )
+}
+
+/// The memory slot on a queued lesson, when the row names one.
+fn stamp_queued_home(atom: &mut Value, home: &str) {
+    let home = home.trim();
+    if home.is_empty() {
+        return;
+    }
+    if let Some(source) = atom.get_mut("source").and_then(Value::as_object_mut) {
+        source.insert("home".to_string(), Value::String(home.to_string()));
+    }
+}
+
+/// One entity value after `prefix`, or empty when the atom has none.
+fn atom_tag(atom: &Value, prefix: &str) -> String {
+    atom.get("entities")
+        .and_then(Value::as_array)
+        .and_then(|entities| {
+            entities.iter().find_map(|tag| {
+                tag.as_str()
+                    .and_then(|tag| tag.strip_prefix(prefix))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// `Some(true)` for `horizon:transient`, `Some(false)` for standing.
+/// `None` when the atom names neither.
+fn atom_horizon_transient(atom: &Value) -> Option<bool> {
+    let tags = atom.get("entities").and_then(Value::as_array)?;
+    let transient = tags
+        .iter()
+        .any(|tag| tag.as_str() == Some("horizon:transient"));
+    let standing = tags
+        .iter()
+        .any(|tag| tag.as_str() == Some("horizon:standing"));
+    match (transient, standing) {
+        (true, _) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    }
+}
+
+/// The seat a stored lesson names: `source.seat`, else the `seat:` entity.
+fn atom_stored_seat(atom: &Value) -> String {
+    atom.get("source")
+        .and_then(|source| source.get("seat"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|seat| !seat.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| atom_tag(atom, "seat:"))
+}
+
+fn same_id_list(left: &[String], right: &[String]) -> bool {
+    let mut left: Vec<&str> = left.iter().map(String::as_str).collect();
+    let mut right: Vec<&str> = right.iter().map(String::as_str).collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
+/// Whether `atom` is the lesson `note` would post.
+///
+/// Text, issue and project are not enough: the same trimmed text for
+/// another seat, persona or horizon is a different lesson.
+fn queued_row_is_atom(note: &note_queue::Queued, atom: &Value) -> bool {
+    let text = note.text.trim();
+    let (peeled, _) = peel_citations(text);
+    let kind = atom["kind"].as_str().unwrap_or("");
+    let held = memories::lesson_key(kind, atom["text"].as_str().unwrap_or(""));
+    let want_raw = memories::lesson_key(&note.kind, text);
+    let want_peeled = memories::lesson_key(&note.kind, &peeled);
+    if held != want_raw && held != want_peeled {
+        return false;
+    }
+    if atom["issue"].as_str().unwrap_or("").trim() != note.issue.trim() {
+        return false;
+    }
+    if !atom_tag(atom, "project:").eq_ignore_ascii_case(note.project.trim()) {
+        return false;
+    }
+    if atom_stored_seat(atom) != note.seat.trim() {
+        return false;
+    }
+    if !atom_tag(atom, "persona:").eq_ignore_ascii_case(note.persona.trim()) {
+        return false;
+    }
+    if atom_horizon_transient(atom) != Some(note.transient) {
+        return false;
+    }
+    if atom_tag(atom, VALID_FROM) != note.valid_from.trim() {
+        return false;
+    }
+    if atom_tag(atom, VALID_TO) != note.valid_to.trim() {
+        return false;
+    }
+    if note.body.is_object() {
+        let want = note.body["set"].as_str().unwrap_or("").trim();
+        let got = atom["set"].as_str().unwrap_or("").trim();
+        if want != got {
+            return false;
+        }
+    }
+    let home = atom
+        .get("source")
+        .and_then(|source| source.get("home"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if home != note.home.trim() {
+        return false;
+    }
+    let workspace = atom["workspace"].as_str().unwrap_or("").trim();
+    if !workspace.is_empty() && workspace != note.workspace.trim() {
+        return false;
+    }
+    same_id_list(&atom_supersedes(atom), &note.supersedes)
+}
+
+/// The id of a lesson the pack already stores for this queued row.
+///
+/// A replay that lost the first answer must not store that same row again.
+/// The same trimmed text with a different seat, home, persona, horizon,
+/// project, issue or supersedes list is posted on its own. A listing that
+/// does not answer is not a miss: the post that follows is what reports that.
 fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> Option<String> {
     if pack_link::clock_left().is_some_and(|left| left < std::time::Duration::from_millis(50)) {
         return None;
     }
     let atoms = atoms_lean(client, &client.workspace()).ok()?;
-    let text = note.text.trim();
-    let (peeled, _) = peel_citations(text);
-    let want_raw = memories::lesson_key(&note.kind, text);
-    let want_peeled = memories::lesson_key(&note.kind, &peeled);
-    let issue = note.issue.trim();
-    let want_project = note.project.trim();
     atoms.into_iter().find_map(|atom| {
-        let kind = atom["kind"].as_str().unwrap_or("");
-        let held = memories::lesson_key(kind, atom["text"].as_str().unwrap_or(""));
-        if held != want_raw && held != want_peeled {
-            return None;
-        }
-        if atom["issue"].as_str().unwrap_or("").trim() != issue {
-            return None;
-        }
-        let have_project = atom["entities"]
-            .as_array()
-            .and_then(|entities| {
-                entities.iter().find_map(|tag| {
-                    tag.as_str()
-                        .and_then(|s| s.strip_prefix("project:"))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-            })
-            .unwrap_or("");
-        if !have_project.eq_ignore_ascii_case(want_project) {
+        if !queued_row_is_atom(note, &atom) {
             return None;
         }
         atom["id"]
@@ -26489,6 +26860,9 @@ pub fn prompt_hook_wired() -> bool {
 /// acknowledgement and [`remember_note`].
 #[must_use]
 pub fn remember_mcp_text(body: &Value) -> String {
+    if body["indexing"].as_str() == Some("waits") {
+        return REMEMBER_INDEX_WAITS_LINE.to_string();
+    }
     if body["queued"].as_bool() == Some(true) {
         return REMEMBER_QUEUED_LINE.to_string();
     }
@@ -26528,9 +26902,14 @@ pub fn packset_write(label: &str, text: &str) -> Result<Value> {
 pub const REMEMBER_QUEUED_LINE: &str =
     "Memory busy: queued 1 write, it will be saved on a later call.";
 
-/// The one line `ljos remember` prints when the pack stayed busy.
-/// Nothing was stored. The command exits 1.
+/// The one line `ljos remember` prints when a public lesson stays busy.
+/// A private lesson is kept and the command exits 0.
 pub const REMEMBER_NOT_STORED_LINE: &str = "Nothing was stored. Run `ljos remember` again.";
+
+/// The one line `ljos remember` prints when the lesson is queued and the
+/// pack was busy. A later ljos command sends it. It stays queued if ljos
+/// is not run again. The command exits 0.
+pub const REMEMBER_INDEX_WAITS_LINE: &str = "Queued; indexing waits for the pack.";
 
 /// The sentence a command prints when `n` memory writes are waiting.
 /// One write uses [`REMEMBER_QUEUED_LINE`].
@@ -26548,6 +26927,34 @@ fn remember_queued_body(text: &str) -> Value {
         "kind": "lesson",
         "text": text,
     })
+}
+
+fn remember_indexing_waits(text: &str) -> Value {
+    serde_json::json!({
+        "indexing": "waits",
+        "queued": true,
+        "kind": "lesson",
+        "text": text,
+    })
+}
+
+/// Whether the spooled lesson stays on disk after `outcome`.
+///
+/// A stored atom, a duplicate, and a refusal drop it. Busy, starting,
+/// packs turned off, and a pack that is not answering leave it.
+fn keep_spooled_lesson(outcome: &Result<Value>) -> bool {
+    match outcome {
+        Ok(body) => {
+            body["indexing"].as_str() == Some("waits") || body["queued"].as_bool() == Some(true)
+        }
+        Err(_) if sandbox_memory_off().is_some() => false,
+        Err(err)
+            if is_memory_starting(err) || pack_turned_off(err) || remember_should_queue(err) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether the pack being down or slow is why `err` happened, and the
@@ -26573,30 +26980,49 @@ fn remember_should_queue(err: &anyhow::Error) -> bool {
         || text.contains("another memory call is in flight")
 }
 
-/// Post one lesson. The client waits out one `Retry-After` on a 503.
-/// A pack that reports busy is asked again inside [`search_busy_wait`].
-/// When it stays busy, nothing is stored and the error is
-/// [`REMEMBER_NOT_STORED_LINE`]. A pack that is not answering queues the
-/// lesson and the command still succeeds. Packs turned off, and a refusal
-/// of the text, stay errors.
+/// Post one lesson. The text is written to the note queue before the pack
+/// is called, unless the lesson is public. The client then asks a busy
+/// pack again inside [`search_busy_wait`]. When it stays busy, the copy
+/// stays queued and the result is [`REMEMBER_INDEX_WAITS_LINE`]. A pack
+/// that is not answering, and packs turned off, leave that copy. A public
+/// lesson that stays busy is [`REMEMBER_NOT_STORED_LINE`]. A refusal of
+/// the text stays an error and drops the copy.
 ///
 /// # Errors
 ///
-/// The pack stayed busy, refused the text, or packs are turned off.
-pub fn remember_with_retry(text: &str, mut post: impl FnMut() -> Result<Value>) -> Result<Value> {
+/// The pack refused the text, the lesson is public and was not stored, or
+/// packs are turned off.
+pub fn remember_with_retry(
+    text: &str,
+    mut post: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Value> {
     let _call = SearchCall::enter();
+    // One body for the spool and the post. Building it twice would take
+    // the validity window on the first call and send the second without it.
+    let claim = remember_claim_body(text)?;
+    // Durable before any pack call. A public lesson is not queued.
+    let spooled = if lesson_is_public() {
+        false
+    } else {
+        queue_remember_body("", &claim)?;
+        true
+    };
+    // The post must not enqueue again. That second row had no persona and
+    // a standing horizon, so one remember left two lessons.
+    let _one_row = spooled.then(RememberSpooled::enter);
+    let budget = remember_post_budget();
     // A pack that has not opened yet is waited out on the search warm-up
-    // budget. The short post budget starts only after that, so a pack that
-    // is already open and busy is asked again inside the busy bound.
-    answer_after_start(std::time::Instant::now(), || {
+    // budget. The post budget starts only after that, so a pack that is
+    // already open and busy is asked again inside the busy bound.
+    let outcome = answer_after_start(std::time::Instant::now(), || {
         let _retry = pack_link::RememberRetry::enter();
-        let _deadline = pack_link::CommandDeadline::enter(REMEMBER_BUDGET);
-        let _clock = pack_link::PackClock::enter(REMEMBER_BUDGET);
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
         let _quiet = pack_link::QuietPack::enter();
         // Do not start a writer from this call. Twenty-six of those at once
         // is what pushed the box into memory pressure.
         let _skip = SkipWriterEnsure::enter();
-        match post() {
+        match post(&claim) {
             Ok(body) => Ok(body),
             Err(err) if existing_atom_id(&err).is_some() => {
                 let id = existing_atom_id(&err).unwrap_or_default();
@@ -26608,7 +27034,10 @@ pub fn remember_with_retry(text: &str, mut post: impl FnMut() -> Result<Value>) 
                     "duplicate": true,
                 }))
             }
-            Err(err) if is_reported_busy(&err) => Err(anyhow::Error::msg(REMEMBER_NOT_STORED_LINE)),
+            Err(err) if is_reported_busy(&err) && lesson_is_public() => {
+                Err(anyhow::Error::msg(REMEMBER_NOT_STORED_LINE))
+            }
+            Err(err) if is_reported_busy(&err) => Ok(remember_indexing_waits(text)),
             Err(err) if is_memory_starting(&err) => Err(err),
             Err(err) if pack_turned_off(&err) => Err(err),
             Err(err) if lesson_is_public() && remember_should_queue(&err) => {
@@ -26622,14 +27051,116 @@ pub fn remember_with_retry(text: &str, mut post: impl FnMut() -> Result<Value>) 
                 if let Some(line) = sandbox_memory_off() {
                     return Err(anyhow::Error::msg(line));
                 }
-                // Load has not judged the words. Keep the sentence as given,
-                // even when a local prose check would turn it away.
-                queue_busy_lesson(text);
+                // The spool already wrote this body. Queueing again is the
+                // same row, and the flag still says the write is waiting.
+                note_busy_queue(queue_remember_body("", &claim));
                 Ok(remember_queued_body(text))
             }
             Err(err) => Err(err),
         }
-    })
+    });
+    if spooled && !keep_spooled_lesson(&outcome) {
+        forget_spooled_lesson(&claim);
+    }
+    outcome
+}
+
+/// The body an idle `ljos remember` would post for `text`.
+///
+/// The seat, persona, horizon and validity window are the ones
+/// [`RememberAs`], [`RememberProject`] and [`set_validity`] recorded.
+/// A person at the terminal, words from their latest prompt, and any
+/// other text each use the same builder as the idle post for that case.
+fn remember_claim_body(text: &str) -> Result<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        memory_port::keep_empty("Remember");
+        return Err(policy_label::labelled(
+            "empty-input",
+            "Remember: empty text is not a claim",
+        ));
+    }
+    let _hold_seat = HoldSeatNote::enter();
+    let workspace = match pack() {
+        Ok(client) => client.workspace(),
+        Err(_) => memory_workspace(""),
+    };
+    let name = lesson_persona();
+    let persona = {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            None
+        } else {
+            Some(trimmed_name)
+        }
+    };
+    let horizon = Some(lesson_transient());
+    if person_present() {
+        Ok(claim_body(
+            "lesson", trimmed, &workspace, persona, horizon, true,
+        ))
+    } else if capture::said_in_latest_prompt(trimmed) {
+        mcp_claim_atom(
+            "Remember",
+            trimmed,
+            &workspace,
+            persona,
+            horizon,
+            Basis::of(trimmed),
+        )
+    } else {
+        Ok(claim_body(
+            "lesson", trimmed, &workspace, persona, horizon, false,
+        ))
+    }
+}
+
+/// Post a body [`remember_claim_body`] already built. This does not build
+/// a second one, so the validity window stays on the body that was queued.
+pub fn post_built_remember(atom: &Value) -> Result<Value> {
+    let prefix = "Remember: POST /v1/atoms failed";
+    let text = atom["text"].as_str().unwrap_or("").trim();
+    let client = match pack() {
+        Ok(client) => client,
+        Err(err) if remember_spooled() => {
+            return Err(queued_notice(with_post_failure(prefix, err)));
+        }
+        Err(err) => return Err(err),
+    };
+    let seat = atom_stored_seat(atom);
+    if !seat.is_empty() {
+        seat_resolve::note_seat_write(&seat);
+    }
+    let workspace = atom["workspace"].as_str().unwrap_or("").trim();
+    let client = if workspace.is_empty() {
+        client
+    } else {
+        client.with_workspace(workspace.to_string())
+    };
+    if person_basis_value(atom) {
+        let posted = post_or_reinforce(&client, atom, prefix)?;
+        admit::satisfy_text(text);
+        return Ok(posted);
+    }
+    let prompt = capture::said_in_latest_prompt(text);
+    if let Some(marked) = memories::publish_repeat(&client, atom)? {
+        return Ok(marked);
+    }
+    if let Some(held) = memories::reinforce_held(&client, atom) {
+        return Ok(held);
+    }
+    let posted = store_agent_atom(&client, atom.clone(), prefix)?;
+    if prompt {
+        admit::satisfy_text(text);
+    }
+    Ok(posted)
+}
+
+/// Drop the write-ahead row once the pack has the lesson, or once the
+/// pack has refused it. A missing queue is not an error.
+fn forget_spooled_lesson(body: &Value) {
+    let dir = note_queue::state_dir();
+    let _ = note_queue::drop_text_in(&dir, &row_from_remember_body("", body));
 }
 
 /// A 503, a shed, or a pressure line. A passed deadline is not load:
@@ -26660,8 +27191,7 @@ fn pack_under_load(err: &anyhow::Error) -> bool {
 /// `1` when a busy writer queued the lesson, `2` when the queue refused it.
 static BUSY_QUEUE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn queue_busy_lesson(text: &str) {
-    let queued = queue_lesson_under_load(text);
+fn note_busy_queue(queued: Result<bool>) {
     let mark = if queued.is_ok() { 1 } else { 2 };
     BUSY_QUEUE.store(mark, std::sync::atomic::Ordering::Relaxed);
 }
@@ -26691,10 +27221,46 @@ pub fn busy_queue_line() -> Option<&'static str> {
     }
 }
 
-/// Queue `text` because the pack is under load. The local atom gate is
-/// not applied: that gate is a guess, and a 503 has not refused the copy.
-fn queue_lesson_under_load(text: &str) -> Result<bool> {
-    queue_unjudged_lesson("", text)
+/// Queue the body an idle remember would post. The busy spool and the
+/// not-answering path both use this, so a second copy of the body cannot
+/// drop the validity window.
+fn queue_remember_body(issue: &str, body: &Value) -> Result<bool> {
+    let row = row_from_remember_body(issue, body);
+    if row.text.is_empty() {
+        memory_port::keep_empty("lesson");
+        return Err(policy_label::labelled(
+            "empty-input",
+            "remember: empty text is not a claim",
+        ));
+    }
+    note_queue::push_in(&note_queue::state_dir(), row)
+}
+
+/// One queue row whose fields are the post body, not a second projection.
+fn row_from_remember_body(issue: &str, body: &Value) -> note_queue::Queued {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    note_queue::Queued {
+        issue: issue.trim().to_string(),
+        text: body["text"].as_str().unwrap_or("").trim().to_string(),
+        workspace: body["workspace"].as_str().unwrap_or("").trim().to_string(),
+        at,
+        kind: body["kind"].as_str().unwrap_or("lesson").to_string(),
+        supersedes: atom_supersedes(body),
+        seat: atom_stored_seat(body),
+        home: body["source"]["home"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        project: atom_tag(body, "project:"),
+        persona: atom_tag(body, "persona:"),
+        transient: atom_horizon_transient(body).unwrap_or(false),
+        valid_from: atom_tag(body, VALID_FROM),
+        valid_to: atom_tag(body, VALID_TO),
+        body: body.clone(),
+    }
 }
 
 /// Queue one lesson the pack did not take. `issue` is empty for a
@@ -26709,23 +27275,33 @@ fn queue_unjudged_lesson(issue: &str, text: &str) -> Result<bool> {
             "remember: empty text is not a claim",
         ));
     }
+    note_queue::push_in(&note_queue::state_dir(), unjudged_row(issue, text))
+}
+
+/// The queued row for one lesson the pack has not judged.
+///
+/// `at` is not part of [`note_queue::Queued::same`], so a later drop built
+/// the same way still matches the row this push wrote.
+fn unjudged_row(issue: &str, text: &str) -> note_queue::Queued {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    note_queue::push_in(
-        &note_queue::state_dir(),
-        note_queue::Queued {
-            issue: issue.trim().to_string(),
-            text: text.to_string(),
-            workspace: memory_workspace(""),
-            at,
-            kind: "lesson".into(),
-            supersedes: Vec::new(),
-            seat: seat_name(),
-            home: String::new(),
-            project: lesson_project_entity().unwrap_or_default(),
-        },
-    )
+    note_queue::Queued {
+        issue: issue.trim().to_string(),
+        text: text.trim().to_string(),
+        workspace: memory_workspace(""),
+        at,
+        kind: "lesson".into(),
+        supersedes: Vec::new(),
+        seat: seat_name(),
+        home: String::new(),
+        project: lesson_project_entity().unwrap_or_default(),
+        persona: lesson_persona(),
+        transient: lesson_transient(),
+        valid_from: String::new(),
+        valid_to: String::new(),
+        body: Value::Null,
+    }
 }
 
 /// `size` or `policy` when `why` is a content refusal. Load is neither.
@@ -26973,13 +27549,9 @@ pub fn packset_write_as(
         ));
     }
     let kind = atom_kind(label)?;
-    let mut atom = atom_body(kind, trimmed, &workspace);
-    add_entities(&mut atom, [persona_entity(name)]);
-    stamp_horizon(&mut atom, kind, trimmed, transient);
-    admit::stamp_person(&mut atom);
     // Its own tree: the persona's conclusions replace and duplicate among
     // themselves, not against the seat's or another persona's.
-    atom["set"] = Value::String(persona_set(name));
+    let atom = claim_body(kind, trimmed, &workspace, Some(name), transient, true);
     let posted = post_or_reinforce(&client, &atom, &format!("{label}: POST /v1/atoms failed"))?;
     admit::satisfy_text(trimmed);
     Ok(posted)
@@ -83707,7 +84279,7 @@ lesson, due yesterday, seat ada
             !pack_copy::pack_copy_ok(text),
             "the local gate accepted a sentence past the word limit"
         );
-        let body = super::remember_with_retry(text, || {
+        let body = super::remember_with_retry(text, |_atom| {
             Err(anyhow::Error::new(packset_client::Error::Unavailable(
                 "packsetd is busy: memory pressure; try again".into(),
             )))
@@ -83917,7 +84489,7 @@ lesson, due yesterday, seat ada
         unsafe {
             std::env::set_var("XDG_STATE_HOME", tmp.path());
         }
-        let body = super::remember_with_retry("pin the fuse", || {
+        let body = super::remember_with_retry("pin the fuse", |_atom| {
             Err(anyhow::anyhow!(
                 "http://127.0.0.1:9/v1/atoms: 400: duplicate of abcdef0123456789"
             ))
@@ -83948,6 +84520,11 @@ lesson, due yesterday, seat ada
                 seat: String::new(),
                 home: String::new(),
                 project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -84029,6 +84606,11 @@ lesson, due yesterday, seat ada
                 seat: String::new(),
                 home: String::new(),
                 project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -84120,6 +84702,11 @@ lesson, due yesterday, seat ada
                 seat: "fortranbot".into(),
                 home: home.display().to_string(),
                 project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
             },
         )
         .unwrap();
@@ -98147,6 +98734,11 @@ lesson, due yesterday, seat ada
                 seat: String::new(),
                 home: String::new(),
                 project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
             },
         )
         .unwrap();
