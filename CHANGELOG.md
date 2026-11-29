@@ -9,8 +9,9 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 
 ### Features
 
-- `ljos note ID --file PATH` keeps a land summary, a report, a gate verdict or a log as a long note: a plain org page at `notes/LEAF/SLUG.org` beside the ticket's issue file, linked from one stub line of under 200 bytes on the logbook.
-  The page and the stub land in one tracker commit, and the stub is inserted into the logbook without rewriting the rest of the issue file.
+- `ljos note ID --file PATH` keeps a land summary, a report, a review verdict or a log as a long note: a plain org page at `notes/LEAF/SLUG.org` beside the ticket's issue file, linked from one stub line of under 200 bytes on the logbook.
+  The page and the stub go into one tracker commit.
+  The stub goes into the logbook, and the rest of the issue file keeps its bytes.
   Markdown is converted to org with pandoc, or with a small converter built into ljos when pandoc is missing or `LJOS_PANDOC` is `off`, and a log goes inside `#+begin_example`.
   A page is plain org that can be opened and edited in place; its path is its name, and the same body on the same ticket is noted once.
   A failed write removes its temporary and leaves no page and no stub.
@@ -19,7 +20,7 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
   A short `ljos note ID TEXT` past 4 KiB, or with a line past 2 KiB, is kept whole as a long note in the same way and says so, rather than being refused or dropped, and `ljos_note` does the same.
   `ljos notes ID` lists a ticket's long notes, `ljos show ID --long [NOTE]` prints one, and `ljos notes import DIR --ticket ID [--dry-run]` notes a kit's `.md`, `.txt` and `.log` files once each in one commit.
   `ljos search --long` searches the long notes through a gitignored local index that rereads a page whose size or modification time changed, and a plain `ljos search` never opens a note page or the index.
-  The MCP server gains `ljos_notes` and `ljos_show_long`, and `ljos_note` takes `file`, `title` and `kind`.
+  The Model Context Protocol (MCP) server gains `ljos_notes` and `ljos_show_long`, and `ljos_note` takes `file`, `title` and `kind`.
 
 ### Fixes
 
@@ -34,24 +35,27 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
   A forked child does not remove that directory.
   A working directory whose name merely starts with `ljos-cwd-` is not that directory, so a relative `TMPDIR` there is still used.
   The temp directory is opened without read permission, and when that open fails the parked directory is removed only after the same device and inode check.
-  `TMPDIR` and `ISSUE_ROOT` keep the bytes they were given, including a leading or trailing space, a value that is only whitespace, an empty value, and a relative path. On park, an unset, empty, or whitespace-only `VISSUE_ROOT` is replaced by the root the seat's configuration names when `ISSUE_ROOT` is also unset or only whitespace, and that root is not the start directory, not a network or FUSE mount, and not inside a product checkout.
+  `TMPDIR` and `ISSUE_ROOT` keep the bytes they were given, including a leading or trailing space, a value that is only whitespace, an empty value, and a relative path. On park, an unset, empty, or whitespace-only `VISSUE_ROOT` is replaced by the root the seat's configuration names when `ISSUE_ROOT` is also unset or only whitespace, and that root differs from the start directory, sits outside any product checkout, and is on neither a network nor a Filesystem in Userspace (FUSE) mount.
   A root spelling that does not answer is not stored by applying `..` to the text.
   A relative or empty `TMPDIR` is not a temp root, so a home is not taken from those bytes and the command guard stays on.
-  `ISSUE_ROOT`, when it is set and not only whitespace, is the only root walked.
+  When `ISSUE_ROOT` is set to more than whitespace, the walk visits that root alone.
   `file -p` and `note` do not stat `PATH` while filing.
-  A child that outlives the process starts in the tracker when that path is absolute, is not under the start directory, is not a network or FUSE mount, stats as a directory within the 500 ms probe, and can be searched, and otherwise at `/`.
+  A child that outlives the process starts in the tracker when five checks pass.
+  The path must be absolute and outside the start directory, on neither a network nor a FUSE mount, stat as a directory within the 500 ms probe, and be searchable.
+  Otherwise the child starts at `/`.
   A detached panel is not given the parked directory.
   After the parked directory is gone, the process still reads the directory it started in.
 - A connect that times out with nothing listening is down, the same as a refused connect, and starts the writer.
   A listener that is up and slow stays busy, so doctor, wake, recall, search and mail do not start a second one.
-- A connect to a port that is bound and not listening is refused on Linux and times out on Darwin, because Darwin drops the SYN.
+- A connect to a port that is bound and not listening is refused on Linux and times out on Darwin, because Darwin drops the synchronize (SYN) packet.
   On macOS, unless `LJOS_PACK_CONNECT_MS` is set, only a loopback connect is capped: a loopback budget over 800 ms becomes 800 ms, any other loopback budget is capped at 400 ms, and a non-loopback wait keeps its budget.
-- A held hook slot now ends at one deadline, so a peer that stays connected while reads are interrupted no longer keeps the slot.
-- A loopback connect that times out on macOS is reported as a refused connection, so a held port with nothing listening reads as memory down.
-- A loopback connect that times out stays a timeout when the socket tables cannot be read, so a listener that is up stays busy and is not started again.
+- A held hook slot now ends at one deadline.
+  Staying connected while its reads are interrupted no longer lets a peer keep the slot.
+- On macOS a timed-out loopback connect is reported as a refused connection, so a held port with nothing listening reads as memory down.
+- When the socket tables cannot be read, a loopback timeout stays a timeout, so ljos treats a listener that is up as busy and does not start it again.
   It is a refused connection only when those tables were read and nothing is listening on that port.
 - A named seat skips the process-tree walk, which on macOS is one `ps` per ancestor inside the pack ceiling, so a saved preference is still in the next session's hook note.
-  A reused test thread drops a wall, a pack clock and a tool bound a previous test left behind, so the next pack read is not cut to a millisecond.
+  When a test thread is reused, it drops the wall, pack clock and tool bound that a previous test left, so a millisecond limit no longer cuts the next pack read.
 - A rerank that does not read a listing leaves a person the caller's search recorded.
   Stub atom ids are unique in the process, and a stub read retries when the kernel interrupts it.
 - A seat announced by one test leaked into the next test, and the reset now stops that.
@@ -66,36 +70,61 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
   A set `LJOS_HUD_BIN` is the trimmed string, and the bytes in the environment are not rewritten.
   A value that is only whitespace counts as unset, and the sibling and `PATH` walk runs.
   A name with no slash is not looked up on `PATH` during the walk.
-  It is checked as a regular file in the working directory after the park, and when it is not one, `--foreground` exits 127 and `--hide` exits 0, and a program on `PATH` is not run.
+  The walk checks it as a regular file in the working directory after the park.
+  When that check fails, `--foreground` exits 127, `--hide` exits 0, and no program from `PATH` runs.
   When `LJOS_HUD_BIN` is unset, the sibling beside this binary is tried, then each `PATH` entry in order, including an empty component, which is the working directory after the park, and an unset `PATH` adds no entry.
   A relative `PATH` entry is resolved from the directory the process is in after the park, in `PATH` order.
   The first regular file is kept, including mode 644, and a later entry is not stated.
-  A stat that has not started is not a missing `ljos-hud`, and the probe budget starts when that stat starts.
-  A stat that has finished is kept however old its stamp is, and a stat that is still running when the probe budget ends is skipped so the walk can try the next entry.
-  A slash-free name is handed to `execvp`, which keeps searching when that file cannot be executed, and `argv[0]` stays the name.
+  The probe budget starts with the stat itself.
+  A stat still waiting to start does not count as a missing `ljos-hud`.
+  A finished stat is kept however old its timestamp is, and the walk moves to the next entry when a stat is still running at the end of the probe budget.
+  A slash-free name goes to `execvp` as the file and as `argv[0]`.
+  When that file cannot be executed, `execvp` searches on.
   A mode 644 `ljos-hud` in an empty `PATH` entry is handed to `execvp` as `ljos-hud`, which keeps searching when the later script's interpreter is missing or not executable.
   On Linux an unset `PATH` searches `/bin` and then `/usr/bin`. On macOS it searches `/usr/bin` and then `/bin`.
   A path that contains a slash is that file and is not passed through `realpath`, so `.` and `..` stay in the text, and a symlink followed by `..` is the file the kernel reaches.
-  A directory whose stat does not answer is skipped. A candidate is kept when stat accepted it, including when realpath would not answer.
-  The HUD is exec'd from the working directory the command already has, which is the parked directory when the command parked, and an absolute program keeps that directory.
+  The walk passes over a directory whose stat does not answer. A candidate is kept when stat accepted it, including when realpath would not answer.
+  The heads-up display (HUD) is exec'd from the working directory the command already has, which is the parked directory when the command parked, and an absolute program keeps that directory.
   `--hide` with no HUD binary still exits 0.
-- A piece that starts with a NUL is no longer read as the stop word after that NUL, so `brine_\0the foo` keeps `\0the` and pairs it with the next word.
+- A piece that starts with a null byte (NUL) is no longer read as the stop word after that NUL, so `brine_\0the foo` keeps `\0the` and pairs it with the next word.
 - `ljos finish` and `ljos sync` pack the tracker on the bytes its loose objects hold, not on the object count `git gc --auto` reads, so thousands of rewritten issue files no longer pile up unpacked.
-  Past 32 MiB, or the bytes `LJOS_TRACKER_GC_BYTES` names, one `git gc` starts in its own session and keeps the tracker commit lock and `ljos-gc.flock` until it ends, so a tracker write waits and a gc that cannot take the lock is skipped.
+  One `git gc` starts in its own session once the loose objects pass 32 MiB, or the byte count in `LJOS_TRACKER_GC_BYTES`.
+  The gc keeps the tracker commit lock and `ljos-gc.flock` until it ends.
+  A tracker write waits for it, and a gc that cannot take the lock does not start.
   The gc passes `gc.pruneExpire=2.weeks.ago` and `gc.worktreePruneExpire=3.months.ago`, so a checkout config of `now` does not prune under it.
   The command that started it returns at once, its deadline does not stop the gc, and no second gc starts while one keeps the lock.
-  A note passed to `vissue note` past 4,096 bytes, or with a line past 2,048 bytes, is a failed command before it reaches the ticket: the process exits non-zero, and the line names the size, the cap and `ljos note ID --file PATH`. It is not a label that exits 0.
+  `vissue note` fails a note past 4,096 bytes, or one with a line past 2,048 bytes, before it reaches the ticket.
+  The process exits non-zero instead of printing a label and exiting 0, and the line names the size, the cap and `ljos note ID --file PATH`.
   A ticket whose id has a `/`, such as `Software/ljos-3n59` in the nested project `Software/ljos`, gets its per-issue file under the name any other ticket gets, `issues/ljos-3n59.org`, and no longer `issues/Software%2Fljos-3n59.org`.
-  A split or a new ticket moves vissue's file to that name before its first commit when the layout name is free, and a file already committed under the old name, or a layout name that already exists, keeps its bytes and is still found.
-- `ljos search` no longer builds a term bag of every tracked ticket: each ticket's text is read once, through the same analyzer the bag uses, and only the terms the query can match are built, so the same tickets come back in the same order.
-  On a generated 100 MB tracker with the pack answering it takes about a tenth of the time it took, also when tickets hold non-ASCII text such as `café`, an em dash or a curly apostrophe, and one long token is read in linear time.
+  When the layout name is free, a split or a new ticket moves vissue's file to that name before its first commit.
+  A file already committed under the old name keeps its bytes and is still found, and so does a file whose layout name already exists.
+- `ljos search` no longer builds a term bag of every tracked ticket.
+  It reads each ticket's text once, through the same analyzer the bag uses, and builds only the terms the query can match, so it returns the same tickets in the same order.
+  With the pack answering, a search of a generated 100 MB tracker takes about a tenth of its old time, also when tickets hold non-ASCII text such as `café`, an em dash or a curly apostrophe.
+  One long token is read in linear time.
+- `ljos remember` writes a non-public lesson into the note queue before it calls the pack.
+  One non-public remember writes one queue row.
+  A busy or absent pack leaves that row in the note queue and the command exits 0.
+  The row records the persona, the transient horizon, the validity window, the issue and the atoms it closes.
+  A busy pack prints `Queued; indexing waits for the pack.`
+  A pack that does not answer prints that the write is queued for a later call.
+  A `--public` lesson is not queued.
+  When the pack is busy that command exits 1 and prints ``Nothing was stored. Run `ljos remember` again.``
+  When the pack does not answer that command exits 1 and the line says a public lesson is not queued.
+  `LJOS_SEARCH_BUSY_WAIT` bounds those retries, including a value past three seconds.
+  The pause grows. A Retry-After in whole seconds, or a JSON retry_ms number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
+  A later ljos command sends that row. It stays queued until the next ljos command.
+  The same text queued again with a different seat, persona or horizon is sent as its own lesson.
+  A pack that already stores the same text with a different persona or horizon still receives the queued lesson.
+  When the pack answers a send with a different atom, that row stays queued and the command prints a warning.
+  With `PACKSET_URL=off`, that lesson stays queued, the command exits 1, and the line names the queued lesson.
 
 ### Miscellaneous
 
 - A debug build now fails a test that announces a seat without the process-state lock.
 - A long-note test that only reads note text no longer races a test that changes the process environment.
 - A move capture is read from the raw tokens of the test, so a borrow, a call or a macro around the closure still ends the guard.
-- A move closure or async move block ends its guard when that name is any token in the body, including inside a macro.
+- When the guard's name appears as any token in a move closure or async move block, including inside a macro, the block ends that guard.
   A leading let of the same name still leaves the outer guard in place.
 - A move closure or async move block that names its guard ends that guard.
   A let chain keeps a later use of that new name off the outer guard.
@@ -111,12 +140,12 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
   A quiet gap or a short wall-clock cap is no longer the signal those tests use.
 - Tests no longer race on the shared process environment when the suite runs in parallel.
 - Tests that need a closed pack port keep that socket until the check finishes.
-- The closed-port wake test puts a packset stub on PATH, so the writer start is counted where the sibling tools are not installed.
-- The pack-start harness is a child subreaper and reaps only the descendants that run started.
-- The pack-start harness signals only a process it spawned or a group it created, and it names a unix socket by the listening inode.
+- The closed-port wake test puts a packset stub on PATH, so it counts the writer start on a machine without the sibling tools.
+- The pack-start test helper is a child subreaper and reaps only the descendants that run started.
+- That helper signals only a process it spawned or a group it created, and it names a unix socket by the listening inode.
 - The packaged release pin test no longer races other tests on the process environment.
 - The process-state isolation check no longer passes a test that drops its guard before the test ends.
-- The restarted-writer check binds a new listener on the same port before the first socket closes.
+- Before the first socket closes, the test for a restarted writer binds a new listener on the same port.
 - The restarted-writer check tells the new listener by its port and its receive buffer, then accepts one new connection. A TCP socket's inode is 0 on Darwin.
 
 
