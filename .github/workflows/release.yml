@@ -305,14 +305,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG }}
+      # Each artifact stays in its own directory. The directory name is a
+      # build target, or `encoder-<triple>`. The publish step reads that name.
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: incoming
       # The installer goes up beside the archives, so
       # releases/latest/download/install.sh always names the latest one.
       - name: Attach the installer and the uninstaller
         run: |
+          set -eu
+          mkdir -p dist
+          for d in incoming/*; do
+            if [ ! -d "$d" ]; then
+              printf 'missing downloaded artifacts\n' >&2
+              exit 1
+            fi
+            find "$d" -type f -exec cp -t dist {} +
+          done
           cp scripts/install.sh dist/install.sh
           cp scripts/uninstall.sh dist/uninstall.sh
           (cd dist && sha256sum install.sh > install.sh.sha256 && sha256sum uninstall.sh > uninstall.sh.sha256)
@@ -330,11 +340,256 @@ jobs:
         run: |
           awk -v v="${TAG#v}" '$0 ~ "^## "v {p=1; next} /^## /{if(p) exit} p' CHANGELOG.md > notes.md
           test -s notes.md || echo "See CHANGELOG.md." > notes.md
-      # A run by hand fills in the archives a release lacks and keeps the
-      # ones already published, so their checksums stay as people saw them.
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG }}
-          body_path: notes.md
-          files: dist/*
-          overwrite_files: ${{ github.event_name != 'workflow_dispatch' }}
+      # softprops/action-gh-release@v2 continues when an upload returns `404`
+      # and the documentation URL names `update-a-release-asset`, if a refreshed
+      # asset has that name, that name with spaces written as dots, or that label.
+      # `gh release upload` returns that failure. A remote asset is accepted
+      # only when `state` is `uploaded`, `size` equals the local file, and
+      # `digest` is `sha256:` plus the local sha256. A listed name in any other
+      # state, or with a different size or digest, is uploaded again with
+      # `--clobber`. An absent name is uploaded without `--clobber`. If an
+      # archive is not skipped, its `.sha256` is uploaded with it. `gh api
+      # --paginate` reads every asset page before any upload and again after
+      # the uploads. The read before any upload tries up to 3 times when `gh
+      # api` fails, with `sleep 2` between tries. The read after the uploads
+      # tries up to 3 times, with `sleep 2` between tries, until every expected
+      # asset matches. `gh release edit --draft=false` runs only when this run
+      # created the release or `gh release view` reported it as a draft, and
+      # only after that later read matches.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # `incoming/<name>` is one matrix artifact. A build leg is named with its
+          # target. An encoder leg is named `encoder-<triple>`.
+          expected_files() {
+            for d in incoming/*; do
+              if [ ! -d "$d" ]; then
+                printf 'missing matrix artifacts\n' >&2
+                return 1
+              fi
+              name=$(basename "$d")
+              case "$name" in
+                encoder-*)
+                  t=${name#encoder-}
+                  printf '%s\n' \
+                    "packset-embed-${t}.tar.gz" \
+                    "packset-embed-${t}.tar.gz.sha256" \
+                    "onnxruntime-${t}.tar.gz" \
+                    "onnxruntime-${t}.tar.gz.sha256"
+                  ;;
+                *)
+                  printf '%s\n' \
+                    "ljos-${TAG}-${name}.tar.gz" \
+                    "ljos-${TAG}-${name}.tar.gz.sha256"
+                  ;;
+              esac
+            done
+            printf '%s\n' \
+              install.sh \
+              install.sh.sha256 \
+              uninstall.sh \
+              uninstall.sh.sha256
+          }
+          check_local() {
+            saw=0
+            for s in dist/*.sha256; do
+              if [ ! -e "$s" ] || [ ! -f "$s" ]; then
+                printf 'missing dist/*.sha256\n' >&2
+                exit 1
+              fi
+              saw=1
+              f=${s%.sha256}
+              if [ ! -f "$f" ]; then
+                printf 'missing %s\n' "$f" >&2
+                exit 1
+              fi
+              h=$(sha256sum "$f" | awk 'NR==1 { print $1 }')
+              base=$(basename "$f")
+              if ! awk -v h="$h" -v n="$base" 'BEGIN { ok = 0 } $1 == h && $2 == n { ok = 1 } END { exit ok ? 0 : 1 }' "$s"; then
+                printf 'checksum mismatch %s\n' "$s" >&2
+                exit 1
+              fi
+            done
+            if [ "$saw" -ne 1 ]; then
+              printf 'missing dist/*.sha256\n' >&2
+              exit 1
+            fi
+          }
+          check_expected() {
+            while IFS= read -r n; do
+              [ -n "$n" ] || continue
+              if [ ! -f "dist/$n" ]; then
+                printf 'missing dist/%s\n' "$n" >&2
+                exit 1
+              fi
+            done <<EOF
+          $want
+          EOF
+          }
+          listed() {
+            grep -Fqx -- "$1" <<EOF
+          $asset_names
+          EOF
+          }
+          load_assets() {
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" \
+              --jq '.[] | [.name, .state, (.size | tostring), (.digest // "")] | @tsv'
+          }
+          asset_good() {
+            f=$1
+            b=$(basename "$f")
+            if ! listed "$b"; then
+              return 1
+            fi
+            sz=$(stat -c '%s' "$f")
+            h=$(sha256sum "$f" | awk 'NR==1 { print $1 }')
+            want_dig="sha256:${h}"
+            row=$(awk -F '\t' -v n="$b" '$1 == n { print; exit }' <<EOF
+          $assets
+          EOF
+          )
+            [ -n "$row" ] || return 1
+            st=$(printf '%s\n' "$row" | awk -F '\t' '{ print $2 }')
+            rsz=$(printf '%s\n' "$row" | awk -F '\t' '{ print $3 }')
+            dig=$(printf '%s\n' "$row" | awk -F '\t' '{ print $4 }')
+            [ "$st" = "uploaded" ] && [ "$rsz" = "$sz" ] && [ "$dig" = "$want_dig" ]
+          }
+          put() {
+            how=$1
+            f=$2
+            i=0
+            while [ "$i" -lt 3 ]; do
+              if [ "$how" = "clobber" ]; then
+                gh release upload "$TAG" "$f" --clobber && return 0
+              else
+                gh release upload "$TAG" "$f" && return 0
+              fi
+              i=$((i + 1))
+              sleep 2
+            done
+            printf 'upload failed %s\n' "$f" >&2
+            return 1
+          }
+          verify_remote() {
+            i=0
+            bad=
+            while [ "$i" -lt 3 ]; do
+              if ! assets=$(load_assets); then
+                assets=
+              fi
+              asset_names=$(printf '%s\n' "$assets" | awk -F '\t' 'NF >= 1 && $1 != "" { print $1 }')
+              bad=
+              while IFS= read -r n; do
+                [ -n "$n" ] || continue
+                if ! listed "$n" || ! asset_good "dist/$n"; then
+                  bad=$n
+                  break
+                fi
+              done <<EOF
+          $want
+          EOF
+              if [ -z "$bad" ]; then
+                return 0
+              fi
+              i=$((i + 1))
+              if [ "$i" -lt 3 ]; then
+                sleep 2
+              fi
+            done
+            printf 'release asset %s is not uploaded with the local size and sha256\n' "$bad" >&2
+            return 1
+          }
+          check_local
+          want=$(expected_files)
+          check_expected
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --notes-file notes.md --draft --verify-tag
+            draft=true
+          fi
+          release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          assets=
+          i=0
+          while [ "$i" -lt 3 ]; do
+            if assets=$(load_assets); then
+              break
+            fi
+            i=$((i + 1))
+            if [ "$i" -lt 3 ]; then
+              sleep 2
+            fi
+          done
+          if [ "$i" -eq 3 ]; then
+            exit 1
+          fi
+          asset_names=$(printf '%s\n' "$assets" | awk -F '\t' 'NF >= 1 && $1 != "" { print $1 }')
+          declare -A mode=()
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            if listed "$b" && asset_good "$f"; then
+              mode[$b]=skip
+            elif listed "$b"; then
+              mode[$b]=clobber
+            else
+              mode[$b]=keep
+            fi
+          done
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            case "$b" in
+              *.tar.gz)
+                if [ "${mode[$b]}" = "skip" ]; then
+                  continue
+                fi
+                sb="${b}.sha256"
+                if [ ! -f "dist/$sb" ]; then
+                  printf 'missing dist/%s\n' "$sb" >&2
+                  exit 1
+                fi
+                if listed "$sb"; then
+                  mode[$sb]=clobber
+                else
+                  mode[$sb]=keep
+                fi
+                ;;
+            esac
+          done
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            case "$b" in
+              *.tar.gz)
+                case "${mode[$b]}" in
+                  skip) ;;
+                  clobber) put clobber "$f" ;;
+                  keep) put keep "$f" ;;
+                esac
+                ;;
+            esac
+          done
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            case "$b" in
+              *.tar.gz) ;;
+              *)
+                case "${mode[$b]}" in
+                  skip) ;;
+                  clobber) put clobber "$f" ;;
+                  keep) put keep "$f" ;;
+                esac
+                ;;
+            esac
+          done
+          check_local
+          check_expected
+          verify_remote
+          if [ "$draft" = "true" ]; then
+            gh release edit "$TAG" --draft=false
+          fi

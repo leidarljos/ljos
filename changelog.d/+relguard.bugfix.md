@@ -1,0 +1,3 @@
+The release job uploads archives with `gh release upload` and fails unless each build-matrix `ljos` archive, each encoder-matrix `packset-embed` and `onnxruntime` archive, `install.sh`, `uninstall.sh`, and each `.sha256` is `uploaded` with the local size and a `digest` of `sha256:` plus the local sha256.
+A listed name in any other state, or with a different size or digest, is uploaded again with `--clobber`, and a replaced archive is uploaded again with its `.sha256`.
+`softprops/action-gh-release@v2` continues after an upload `404` whose documentation URL names `update-a-release-asset` and leaves `onnxruntime-aarch64-unknown-linux-gnu.tar.gz` off the release at the end of run `46262871200`, while its `.sha256` is present.
