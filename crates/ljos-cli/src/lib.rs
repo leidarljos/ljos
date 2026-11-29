@@ -53929,11 +53929,13 @@ pub(crate) fn git_text_index_busy(said: &str) -> bool {
 }
 
 /// `git push` as its own process. The child takes [`TRACKER_LOCK`] with
-/// `flock(2)` and keeps that descriptor across exec, so the lock covers the
-/// push and its hook and drops when git exits. macOS has the syscall and
-/// does not ship the `flock` command, which is why a shell `flock -w` held
-/// nothing there. The wait is [`TRACKER_FLOCK_WAIT_SECS`]. A lock that is
-/// still held when that wait ends does not stop the push.
+/// `flock(2)`, forks, and waits: git runs in the fork without the descriptor,
+/// so the lock covers the push and its hook and drops when git exits. A
+/// helper git leaves running, such as `git credential-cache--daemon` on an
+/// https remote, cannot keep the lock. macOS has the syscall and does not
+/// ship the `flock` command, which is why a shell `flock -w` held nothing
+/// there. The wait is [`TRACKER_FLOCK_WAIT_SECS`]. A lock that is still held
+/// when that wait ends does not stop the push.
 fn spawn_background_push(
     dir: &Path,
     remote: &str,
@@ -53941,7 +53943,6 @@ fn spawn_background_push(
     out: std::fs::File,
 ) -> std::io::Result<std::process::Child> {
     use std::os::unix::io::AsRawFd;
-    use std::os::unix::process::CommandExt;
     let args = tracker_push::push_args_explicit(remote, branch);
     let mut push = git_cmd();
     push.current_dir(dir)
@@ -53965,26 +53966,35 @@ fn spawn_background_push(
             .ok()
     });
     if let Some(file) = &lock {
-        let fd = file.as_raw_fd();
-        let wait = TRACKER_FLOCK_WAIT_SECS;
-        // SAFETY: `pre_exec` runs in the forked child before exec. The
-        // closure only issues syscalls. `fd` is open in this process until
-        // `spawn` returns, so the child inherits it.
-        unsafe {
-            push.pre_exec(move || {
-                hold_inherited_lock(fd, wait);
-                Ok(())
-            });
-        }
+        hold_lock_while_child_runs(&mut push, file.as_raw_fd(), TRACKER_FLOCK_WAIT_SECS);
     }
     let spawned = push.spawn();
     drop(lock);
     spawned
 }
 
-/// Take an exclusive `flock(2)` on `fd` and clear close-on-exec so the
-/// descriptor, and the lock, survive exec. After `wait_secs` the descriptor
-/// is closed and the push runs without the lock.
+/// Make `cmd` run under an exclusive `flock(2)` on `fd`, a descriptor open in
+/// this process until `cmd` is spawned. The process `spawn` returns is the
+/// holder: it exits with the command's status.
+fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, wait_secs: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `pre_exec` runs in the forked child before exec. The closure
+    // only issues syscalls. `fd` is open in this process until `spawn`
+    // returns, so the child inherits it.
+    unsafe {
+        cmd.pre_exec(move || {
+            hold_inherited_lock(fd, wait_secs);
+            Ok(())
+        });
+    }
+}
+
+/// Take an exclusive `flock(2)` on `fd`, then fork. The fork returns and goes
+/// on to exec with `fd` closed. This process keeps `fd`, waits for the fork,
+/// and exits with its status, so the lock lasts exactly as long as the
+/// command and no process the command starts can inherit it. After
+/// `wait_secs` without the lock the descriptor is closed and the command
+/// runs unlocked.
 ///
 /// # Safety
 ///
@@ -53994,7 +54004,7 @@ unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
     let mut left_ms = wait_secs.saturating_mul(1_000);
     loop {
         if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
-            libc::fcntl(fd, libc::F_SETFD, 0);
+            wait_holding(fd);
             return;
         }
         if left_ms == 0 {
@@ -54009,6 +54019,77 @@ unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
         libc::nanosleep(&req, std::ptr::null_mut());
         left_ms -= step;
     }
+}
+
+/// Fork with the lock on `fd` held. Returns in the fork, where `fd` is
+/// closed. The caller's process never returns: it waits and exits with the
+/// fork's status. When the fork fails, the descriptor is left open across
+/// exec, so the command itself holds the lock.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+unsafe fn wait_holding(fd: libc::c_int) {
+    let pid = libc::fork();
+    if pid < 0 {
+        libc::fcntl(fd, libc::F_SETFD, 0);
+        return;
+    }
+    if pid == 0 {
+        libc::close(fd);
+        return;
+    }
+    // The holder keeps only the lock and its standard streams. `spawn` in
+    // the grandparent reads a pipe until every copy of its write end is
+    // closed, and this process would hold one until the command ended.
+    if !close_all_but(fd) {
+        // The table can be a billion entries long; descriptors past this
+        // bound stay open, which only delays the caller's `spawn`.
+        let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
+            n if n > 0 && n < 65_536 => n as libc::c_int,
+            _ => 65_536,
+        };
+        let mut other = 3;
+        while other < limit {
+            if other != fd {
+                libc::close(other);
+            }
+            other += 1;
+        }
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        let done = libc::waitpid(pid, &mut status, 0);
+        if done == pid {
+            break;
+        }
+        if done < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            libc::_exit(1);
+        }
+    }
+    if libc::WIFEXITED(status) {
+        libc::_exit(libc::WEXITSTATUS(status));
+    }
+    libc::_exit(128 + libc::WTERMSIG(status));
+}
+
+/// Close every descriptor from 3 up except `keep` with `close_range(2)`.
+/// `false` where the kernel has no such call.
+///
+/// # Safety
+///
+/// Async-signal-safe: one or two raw syscalls and no allocation.
+#[cfg(target_os = "linux")]
+unsafe fn close_all_but(keep: libc::c_int) -> bool {
+    let keep = keep as libc::c_uint;
+    let below = keep <= 3 || libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep - 1, 0) == 0;
+    let above = libc::syscall(libc::SYS_close_range, keep.max(2) + 1, libc::c_uint::MAX, 0) == 0;
+    below && above
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn close_all_but(_keep: libc::c_int) -> bool {
+    false
 }
 
 /// How old an `index.lock` with no git in its checkout must be before ljos
@@ -71793,6 +71874,38 @@ mod tests {
             before,
             "a git add hashing the old file keeps reading the old file"
         );
+    }
+
+    #[test]
+    fn a_helper_the_command_leaves_running_does_not_keep_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ljos-commit.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // The command leaves a child running, as git leaves its credential
+        // cache daemon, and exits 7.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & exit 7"])
+            .stdin(std::process::Stdio::null());
+        hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 5);
+        let started = std::time::Instant::now();
+        let mut child = cmd.spawn().unwrap();
+        drop(file);
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7), "the holder exits with the command's status");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the holder waited for the helper"
+        );
+        let again = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        let free = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        assert!(free, "the helper still holds the lock");
     }
 
     #[test]
