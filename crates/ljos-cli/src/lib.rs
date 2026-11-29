@@ -52997,9 +52997,9 @@ fn board_project(board: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The file that holds `issue` on the split board `board`: the name vissue
-/// wrote it under ([`vissue_ledger_file_name`]), else its name in the
-/// layout ([`ledger_file_name`]). `None` when neither is there.
+/// The file that holds `issue` on the split board `board`: the name
+/// vissue wrote it under ([`vissue_ledger_file_name`]), else its name in
+/// the layout ([`ledger_file_name`]). `None` when neither is there.
 fn ledger_issue_file(board: &Path, issue: &str) -> Option<PathBuf> {
     let dir = board.parent()?.join("issues");
     let written = dir.join(vissue_ledger_file_name(issue));
@@ -81503,8 +81503,8 @@ warn\ttickets\tvissue 0.22.0 root=/t prefix=Software; 3 unpushed; last push refu
         let _env_read = crate::test_env_read_lock();
         let full = "\
 == reclaim
-handed back Software-eiw4: quiet 5678s and no conversation on this host holds it; gen=5
-handed back Omni-hgn2: quiet 5675s and no conversation on this host holds it; gen=7
+handed back proj-eiw4: quiet 5678s and no conversation on this host holds it; gen=5
+handed back demo-hgn2: quiet 5675s and no conversation on this host holds it; gen=7
 kept ljos-au1w: quiet 5521s, but the runner is still running
 could not hand back ljos-bad: the graph refused
 == claim
@@ -81554,7 +81554,7 @@ sync: the remote was not reached
         assert!(!short.contains("within a day"), "{short}");
         assert!(!short.contains("not fetched"), "{short}");
         assert!(!short.contains("16 due"), "{short}");
-        assert!(!short.contains("Software-eiw4"), "{short}");
+        assert!(!short.contains("proj-eiw4"), "{short}");
         assert!(short.contains("ljos-u5he is yours"), "{short}");
         let refused = "tracker git: commit refused: Author identity unknown\n";
         let plain = without_routine_git(refused);
