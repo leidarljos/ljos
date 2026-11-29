@@ -614,6 +614,70 @@ fn set_rcvbuf(sock: &TcpListener, val: libc::c_int) {
     assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// Accept loopback clients and answer each one until `stop` is set.
+///
+/// The listener is nonblocking. Each iteration reads `stop`, then waits
+/// in `poll` with a timeout of 20ms. `accept` runs when `revents`
+/// contains `POLLIN`. The loop leaves when that read sees `stop`, when
+/// `poll` or `accept` fails with an error other than an interrupt or
+/// `WouldBlock`, or when `revents` contains `POLLERR`, `POLLHUP`, or
+/// `POLLNVAL`.
+fn serve_until_stop(listener: TcpListener, stop: &std::sync::atomic::AtomicBool) {
+    listener
+        .set_nonblocking(true)
+        .expect("the listener accepts without blocking");
+    let fd = listener.as_raw_fd();
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one pollfd for this listener. The timeout is 20ms.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
+            if ready > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            continue;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .expect("the accepted socket reads the request");
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/");
+                    let payload = if path.starts_with("/v1/search") {
+                        r#"{"hits":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"Seat the kiln door only when cold.","kind":"lesson","score":0.9}]}"#
+                    } else {
+                        r#"{"line":"ok","ready":true,"atoms":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// `second` is bound to `port` and is not a dup of `held`.
 ///
 /// Darwin reports `st_ino` 0 for every TCP socket, so the inode cannot
@@ -645,34 +709,13 @@ fn a_restarted_writer_is_reached_on_the_next_call() {
     let port = first.local_addr().unwrap().port();
     // Keeps the first socket open until the new listener is bound.
     let held = first.try_clone().unwrap();
-    let serve = |listener: TcpListener, stop: Arc<std::sync::atomic::AtomicBool>| {
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]);
-                    let path = head.split_whitespace().nth(1).unwrap_or("/");
-                    let payload = if path.starts_with("/v1/search") {
-                        r#"{"hits":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"Seat the kiln door only when cold.","kind":"lesson","score":0.9}]}"#
-                    } else {
-                        r#"{"line":"ok","ready":true,"atoms":[]}"#
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                });
-            }
-        })
-    };
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let first_thread = serve(first, stop.clone());
+    let (done_tx, done_rx) = mpsc::channel();
+    let first_stop = Arc::clone(&stop);
+    let first_thread = std::thread::spawn(move || {
+        serve_until_stop(first, &first_stop);
+        let _ = done_tx.send(());
+    });
     let url = format!("http://127.0.0.1:{port}");
     let mut session = Session::open(&[("PACKSET_URL", &url)]);
     let before = call(
@@ -682,22 +725,59 @@ fn a_restarted_writer_is_reached_on_the_next_call() {
         serde_json::json!({"query": "kiln"}),
     );
     assert!(text_of(&before).contains("kiln door"), "{before}");
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-    let _ = first_thread.join();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    // Each iteration reads the stop flag, then waits in `poll` with a
+    // timeout of 20ms. The listener is nonblocking, and `accept` runs
+    // when `revents` contains `POLLIN`. This wait is one second. The
+    // join runs after the thread has left the loop. If the wait
+    // expires, the check fails.
+    match done_rx.recv_timeout(Duration::from_secs(1)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            drop(first_thread);
+            panic!("the first listener accept loop did not stop within 1s");
+        }
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            first_thread
+                .join()
+                .expect("the first listener thread panicked");
+        }
+    }
     let second_listener = listen_loopback(port);
     assert_new_listener(&held, &second_listener, port);
     drop(held);
-    // The first socket is closed, so this connection cannot land on it.
+    // Sixteen tries. A try that fails to connect in 200ms is skipped.
+    // The `poll` timeout is 20ms. `accept` runs when `revents` contains
+    // `POLLIN`. The probe is nonblocking, so `accept` returns when the
+    // queue is empty. When all 16 tries fail, the assertion fails.
     let probe = second_listener.try_clone().unwrap();
-    let accepted = std::thread::spawn(move || probe.accept().is_ok());
-    std::net::TcpStream::connect(("127.0.0.1", port)).expect("the restarted port");
-    assert!(
-        accepted.join().unwrap(),
-        "the new listener took no connection"
-    );
+    probe
+        .set_nonblocking(true)
+        .expect("the probe accepts without blocking");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut took = false;
+    for _ in 0..16 {
+        let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+        else {
+            continue;
+        };
+        let mut pfd = libc::pollfd {
+            fd: probe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one pollfd for the probe. The wait is 20ms.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 && probe.accept().is_ok() {
+            drop(stream);
+            took = true;
+            break;
+        }
+        drop(stream);
+    }
+    assert!(took, "the new listener took no connection in 16 tries");
     let again = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let second = serve(second_listener, again.clone());
+    let second_stop = Arc::clone(&again);
+    let second = std::thread::spawn(move || serve_until_stop(second_listener, &second_stop));
     let after = call(
         &mut session,
         3,
@@ -709,7 +789,7 @@ fn a_restarted_writer_is_reached_on_the_next_call() {
         "the restarted writer was not reached: {after}"
     );
     assert!(session.alive());
-    again.store(true, std::sync::atomic::Ordering::Relaxed);
+    again.store(true, std::sync::atomic::Ordering::Release);
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     drop(second);
 }
