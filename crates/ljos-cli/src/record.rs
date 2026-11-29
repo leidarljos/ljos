@@ -2154,7 +2154,8 @@ mod tests {
                 };
                 ballot.id = Some(ballot_id(ballot).expect("id"));
                 let payload = signing_payload(&unsigned).expect("payload");
-                let sig = ed25519_dalek::hazmat::raw_sign::<sha2::Sha512>(&secret, &payload, &twin);
+                let sig =
+                    ed25519_dalek::hazmat::raw_sign::<sha2_11::Sha512>(&secret, &payload, &twin);
                 twin.verify_strict(&payload, &sig)
                     .is_ok()
                     .then(|| SignedEntry {
