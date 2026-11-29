@@ -6174,7 +6174,13 @@ fn commit_host(
     let paths: Vec<&str> = rels.iter().map(String::as_str).collect();
     let mut add = vec!["add", "-A", "--"];
     add.extend(&paths);
-    let added = git_within_index(root, &add, deadline)?;
+    let mut added = git_within_index(root, &add, deadline)?;
+    if !git_succeeded(&added) {
+        if let Some(moved) = crate::set_aside_orphaned_index_lock(root) {
+            eprint!("{moved}");
+            added = git_within_index(root, &add, deadline)?;
+        }
+    }
     if !git_succeeded(&added) {
         if let Some(orphan) = crate::orphaned_index_lock(root) {
             drop(held);
