@@ -49683,7 +49683,7 @@ pub fn sitting_stream_started(
     }
     let mut out = String::new();
     let _claim_mark = ClaimGraphMark;
-    let (down, claim_missed, next) = sitting_hard_down();
+    let (down, claim_missed, next, why) = sitting_hard_down();
     let mut deferred =
         match sitting_budget_left("the deed, tracker and claim-graph checks", budget.total) {
             Ok(()) => None,
@@ -49691,8 +49691,11 @@ pub fn sitting_stream_started(
         };
     if !down.is_empty() {
         bail!(
-            "sitting: {} does not answer; nothing was claimed, so run `{next}`.",
-            down.join(", ")
+            "sitting: {} does not answer; nothing was claimed, so run `{next}`.{}",
+            down.join(", "),
+            why.iter()
+                .map(|line| format!("\n  {line}"))
+                .collect::<String>()
         );
     }
     let title = match issue_title(issue) {
@@ -50236,7 +50239,7 @@ fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
 /// graph is asked for about two seconds; if it does not answer, the
 /// sitting still stamps the tracker. None of the three is a pack read.
 /// A `warn` tracker row answered: unpushed commits do not refuse the claim.
-fn sitting_hard_down() -> (Vec<String>, bool, &'static str) {
+fn sitting_hard_down() -> (Vec<String>, bool, &'static str, Vec<String>) {
     let mut rows = Vec::new();
     for (name, bin, args) in [
         ("deed store", "deedar", &["log", "head"][..]),
@@ -50279,12 +50282,19 @@ fn sitting_hard_down() -> (Vec<String>, bool, &'static str) {
     if claim_missed {
         CLAIM_GRAPH_DOWN.with(|cell| cell.set(true));
     }
-    let down = failing_for_sitting(&rows)
+    let down: Vec<String> = failing_for_sitting(&rows)
         .into_iter()
         .filter(|name| *name != "claim graph")
         .map(str::to_string)
         .collect();
-    (down, claim_missed, sitting_next_command(&rows))
+    // What each refused store said. A tracker whose mirrors disagree answers
+    // and is still refused, and only its state says so.
+    let why = rows
+        .iter()
+        .filter(|row| down.iter().any(|name| name == row.name) && !row.state.is_empty())
+        .map(|row| format!("{}: {}", row.name, row.state))
+        .collect();
+    (down, claim_missed, sitting_next_command(&rows), why)
 }
 
 /// The command a refused sitting names. A deed store nobody has made yet is
