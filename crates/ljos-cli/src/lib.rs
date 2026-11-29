@@ -42917,8 +42917,21 @@ fn node_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let text = cause.to_string();
         text.strip_prefix(PREFIX)
-            .is_some_and(|why| why == "not found" || claim_graph_absent(why).is_some())
+            .is_some_and(|why| claim_node_unknown(why) || claim_graph_absent(why).is_some())
     })
+}
+
+/// `true` when `said` is claimdag naming a node its graph does not hold:
+/// `not found`, or `VERB: unknown id HEX. claimdag list --all` as claimdag
+/// 0.9 words it. The graph sits in the runtime directory, so a reboot
+/// empties it while the tracker keeps every id.
+fn claim_node_unknown(said: &str) -> bool {
+    let said = said.trim();
+    said == "not found"
+        || said
+            .split_once(": ")
+            .map_or(said, |(_, rest)| rest)
+            .starts_with("unknown id ")
 }
 
 /// The memories a task activates: the pack's island around the cue. With
@@ -44501,7 +44514,9 @@ fn graph_holds(issue: &str) -> bool {
         Ok(_) => true,
         Err(err) => {
             let text = format!("{err:#}");
-            !(text.contains("not found") || text.contains("no work graph"))
+            !(text.contains("not found")
+                || text.contains(": unknown id ")
+                || text.contains("no work graph"))
         }
     }
 }
@@ -44673,7 +44688,7 @@ fn finished_release_refusal(text: &str) -> bool {
 fn unheld_refusal(text: &str) -> Option<&str> {
     let (_, said) = text.rsplit_once("release: ")?;
     let said = said.trim();
-    (said.starts_with("status ") || said == "not found").then_some(said)
+    (said.starts_with("status ") || claim_node_unknown(said)).then_some(said)
 }
 
 /// Drop the tracker's claim on `issue` when `holder` holds it. The claim
@@ -50519,7 +50534,9 @@ fn complete_with_grant(
         Err(e) => {
             let text = e.to_string();
             let missing = gen.is_none()
-                && (text.contains("not found") || claim_graph_absent(&text).is_some());
+                && (text.contains("not found")
+                    || text.contains(": unknown id ")
+                    || claim_graph_absent(&text).is_some());
             if !missing {
                 return Err(e);
             }
@@ -80937,6 +80954,24 @@ mod tests {
         let short = format_doctor_short(std::slice::from_ref(&every));
         assert!(short.contains("every seat"), "{short}");
         assert!(short.contains("seat source"), "{short}");
+    }
+
+    #[test]
+    fn a_node_the_graph_lost_reads_as_missing_in_both_wordings() {
+        let id = "69533437b095cf852401ee14666ba2f2";
+        for why in [
+            "not found".to_string(),
+            format!("get: unknown id {id}. claimdag list --all"),
+        ] {
+            assert!(claim_node_unknown(&why), "{why}");
+            let err = anyhow::anyhow!("claimdag failed (exit 1): {why}");
+            assert!(node_missing(&err), "{why}");
+        }
+        let said = format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
+        assert!(unheld_refusal(&said).is_some(), "{said}");
+        for why in ["get: status done", "lock held by another writer", ""] {
+            assert!(!claim_node_unknown(why), "{why}");
+        }
     }
 
     #[test]
