@@ -1208,6 +1208,7 @@ mod tests {
 
     #[test]
     fn a_missing_executable_keeps_a_relative_stored_path() {
+        let _env_read = crate::test_env_read_lock();
         let chosen = PathBuf::from("rel-target");
         assert_eq!(super::layout_or_stored(chosen.clone(), None), chosen);
     }
