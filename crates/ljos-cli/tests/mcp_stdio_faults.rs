@@ -9,8 +9,8 @@ ljos_test_boot::harness!();
 mod sibling;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -642,53 +642,75 @@ fn serve_until_stop(listener: TcpListener, stop: &std::sync::atomic::AtomicBool)
         .set_nonblocking(true)
         .expect("the listener accepts without blocking");
     let fd = listener.as_raw_fd();
+    serve_accept_loop(stop, || wait_accept(&listener, fd));
+}
+
+enum AcceptWait {
+    Again,
+    Leave,
+    Accepted(std::io::Result<(TcpStream, std::net::SocketAddr)>),
+}
+
+fn wait_accept(listener: &TcpListener, fd: RawFd) -> AcceptWait {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one pollfd for this listener. The timeout is 20ms.
+    let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+    if ready < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return AcceptWait::Again;
+        }
+        return AcceptWait::Leave;
+    }
+    if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if ready > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return AcceptWait::Leave;
+        }
+        return AcceptWait::Again;
+    }
+    AcceptWait::Accepted(listener.accept())
+}
+
+/// Answers each accepted socket, and continues after a retryable error.
+///
+/// The loop continues whenever `accept_is_retry(&err)` is true and leaves
+/// on any other error.
+fn serve_accept_loop(stop: &std::sync::atomic::AtomicBool, mut next: impl FnMut() -> AcceptWait) {
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is one pollfd for this listener. The timeout is 20ms.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
-            if ready > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                break;
-            }
-            continue;
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
+        match next() {
+            AcceptWait::Again => continue,
+            AcceptWait::Leave => break,
+            AcceptWait::Accepted(Ok((mut stream, _))) => {
                 stream
                     .set_nonblocking(false)
                     .expect("the accepted socket reads the request");
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]);
-                    let path = head.split_whitespace().nth(1).unwrap_or("/");
-                    let payload = if path.starts_with("/v1/search") {
-                        r#"{"hits":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"Seat the kiln door only when cold.","kind":"lesson","score":0.9}]}"#
-                    } else {
-                        r#"{"line":"ok","ready":true,"atoms":[]}"#
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                });
+                answer_client(&mut stream);
             }
-            Err(err) if accept_is_retry(&err) => {}
-            Err(_) => break,
+            AcceptWait::Accepted(Err(err)) if accept_is_retry(&err) => continue,
+            AcceptWait::Accepted(Err(_)) => break,
         }
     }
+}
+
+fn answer_client(stream: &mut TcpStream) {
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let path = head.split_whitespace().nth(1).unwrap_or("/");
+    let payload = if path.starts_with("/v1/search") {
+        r#"{"hits":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"Seat the kiln door only when cold.","kind":"lesson","score":0.9}]}"#
+    } else {
+        r#"{"line":"ok","ready":true,"atoms":[]}"#
+    };
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
 }
 
 #[test]
@@ -705,17 +727,77 @@ fn an_aborted_accept_is_retried() {
     )));
     let bad = std::io::Error::from_raw_os_error(libc::EBADF);
     assert!(!accept_is_retry(&bad), "{bad}");
-    let src = include_str!("mcp_stdio_faults.rs");
-    let at = src.find("fn serve_until_stop(").expect("serve_until_stop");
-    let body = &src[at..];
-    let body = body
-        .split_once("\nfn ")
-        .map(|(head, _)| head)
-        .unwrap_or(body);
+
+    let (mut client, server, addr) = connected_search();
+    drive_accepts(vec![
+        AcceptWait::Accepted(Err(std::io::Error::from_raw_os_error(libc::ECONNABORTED))),
+        AcceptWait::Accepted(Ok((server, addr))),
+    ]);
+    let body = buffered_response(&mut client);
     assert!(
-        body.contains("accept_is_retry(&err)"),
-        "serve_until_stop left accept_is_retry"
+        body.contains("kiln door"),
+        "the connection after ECONNABORTED was not answered: {body}"
     );
+
+    let (mut client, server, addr) = connected_search();
+    drive_accepts(vec![
+        AcceptWait::Accepted(Err(bad)),
+        AcceptWait::Accepted(Ok((server, addr))),
+    ]);
+    let body = buffered_response(&mut client);
+    assert!(
+        body.is_empty(),
+        "the connection after EBADF was answered: {body}"
+    );
+}
+
+fn connected_search() -> (TcpStream, TcpStream, std::net::SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let port = listener.local_addr().expect("loopback port").port();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("loopback client");
+    client.set_nodelay(true).expect("loopback nodelay");
+    let (server, addr) = listener.accept().expect("loopback accept");
+    client
+        .write_all(b"GET /v1/search HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("loopback request");
+    (client, server, addr)
+}
+
+fn drive_accepts(steps: Vec<AcceptWait>) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut steps = steps.into_iter();
+    serve_accept_loop(&stop, || match steps.next() {
+        Some(step) => step,
+        None => {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            AcceptWait::Again
+        }
+    });
+}
+
+fn buffered_response(client: &mut TcpStream) -> String {
+    client
+        .set_nonblocking(true)
+        .expect("the client reads without waiting");
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one pollfd for this client. The timeout is 0.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            break;
+        }
+        match client.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `second` is bound to `port` and is not a dup of `held`.
