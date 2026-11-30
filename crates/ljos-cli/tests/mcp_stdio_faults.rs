@@ -1209,3 +1209,476 @@ fn every_tool_that_names_a_help_command_names_one_that_answers() {
         );
     }
 }
+
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+/// Listener fd after `arm_second` stores it, and `-1` at every other time.
+///
+/// `arm_second` stores the listener fd before the server `accept` runs.
+/// `pause_second` stores `-1` before it waits on `TAKE_CV`, so `ARMED` is
+/// `-1` for that whole wait. `release_second` stores `-1` again. An
+/// `accept` whose fd differs leaves the value in place and calls libc.
+static ARMED: AtomicI32 = AtomicI32::new(-1);
+static WOULD_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
+struct TakeState {
+    entered: bool,
+    released: bool,
+    noted: bool,
+}
+
+static TAKE: Mutex<TakeState> = Mutex::new(TakeState {
+    entered: false,
+    released: false,
+    noted: false,
+});
+static TAKE_CV: Condvar = Condvar::new();
+
+fn take_lock() -> std::sync::MutexGuard<'static, TakeState> {
+    TAKE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn errno_slot() -> *mut i32 {
+    #[cfg(any(
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+    ))]
+    unsafe {
+        return libc::__error();
+    }
+    #[cfg(not(any(
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+    )))]
+    unsafe {
+        libc::__errno_location()
+    }
+}
+
+fn read_errno() -> i32 {
+    // SAFETY: `errno_slot` points at this thread's errno.
+    unsafe { *errno_slot() }
+}
+
+fn write_errno(value: i32) {
+    // SAFETY: `errno_slot` points at this thread's errno.
+    unsafe { *errno_slot() = value }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+type Accept4Fn = unsafe extern "C" fn(
+    libc::c_int,
+    *mut libc::sockaddr,
+    *mut libc::socklen_t,
+    libc::c_int,
+) -> libc::c_int;
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+)))]
+type AcceptFn =
+    unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+
+fn load_next(name: &std::ffi::CStr) -> *mut libc::c_void {
+    // SAFETY: `name` is a C string. `RTLD_NEXT` names the next loaded image.
+    let sym = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
+    assert!(!sym.is_null(), "dlsym `{}`", name.to_string_lossy());
+    sym
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+fn real_accept4() -> Accept4Fn {
+    static REAL: OnceLock<Accept4Fn> = OnceLock::new();
+    *REAL.get_or_init(|| {
+        let sym = load_next(c"accept4");
+        // SAFETY: `dlsym` returned the libc `accept4` pointer, which matches
+        // `Accept4Fn`.
+        unsafe { std::mem::transmute(sym) }
+    })
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+)))]
+fn real_accept() -> AcceptFn {
+    static REAL: OnceLock<AcceptFn> = OnceLock::new();
+    *REAL.get_or_init(|| {
+        let sym = load_next(c"accept");
+        // SAFETY: `dlsym` returned the libc `accept` pointer, which matches
+        // `AcceptFn`.
+        unsafe { std::mem::transmute(sym) }
+    })
+}
+
+fn prepare_accept_symbol() {
+    #[cfg(any(
+        target_os = "android",
+        target_os = "cygwin",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "hurd",
+        target_os = "illumos",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    {
+        let _ = real_accept4();
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "cygwin",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "hurd",
+        target_os = "illumos",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )))]
+    {
+        let _ = real_accept();
+        #[cfg(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "watchos",
+        ))]
+        {
+            let _ = ACCEPT_INTERPOSE.replacement;
+        }
+    }
+}
+
+fn pause_second(fd: libc::c_int) -> bool {
+    if ARMED.load(Ordering::Acquire) != fd {
+        return false;
+    }
+    let mut guard = take_lock();
+    if ARMED.load(Ordering::Acquire) != fd {
+        return false;
+    }
+    ARMED.store(-1, Ordering::Release);
+    guard.entered = true;
+    TAKE_CV.notify_all();
+    while !guard.released {
+        guard = TAKE_CV.wait(guard).unwrap_or_else(|err| err.into_inner());
+    }
+    true
+}
+
+fn hooked_accept(fd: libc::c_int, real: impl FnOnce() -> libc::c_int) -> libc::c_int {
+    let pause = pause_second(fd);
+    let rc = real();
+    let saved = read_errno();
+    if pause {
+        if rc < 0 && (saved == libc::EAGAIN || saved == libc::EWOULDBLOCK) {
+            WOULD_BLOCK.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut guard = take_lock();
+        guard.noted = true;
+        TAKE_CV.notify_all();
+    }
+    write_errno(saved);
+    rc
+}
+
+/// Linux `std` reaches `TcpListener::accept` through `accept4`.
+///
+/// # Safety
+///
+/// `addr` and `len` are the pointers the caller passes to `accept4`.
+/// This function forwards them to libc `accept4`.
+#[cfg(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+#[no_mangle]
+pub unsafe extern "C" fn accept4(
+    fd: libc::c_int,
+    addr: *mut libc::sockaddr,
+    len: *mut libc::socklen_t,
+    flags: libc::c_int,
+) -> libc::c_int {
+    hooked_accept(fd, || unsafe { real_accept4()(fd, addr, len, flags) })
+}
+
+/// macOS `std` reaches `TcpListener::accept` through `accept`.
+///
+/// # Safety
+///
+/// `addr` and `len` are the pointers the caller passes to `accept`.
+/// This function forwards them to libc `accept`.
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "cygwin",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+)))]
+#[no_mangle]
+pub unsafe extern "C" fn accept(
+    fd: libc::c_int,
+    addr: *mut libc::sockaddr,
+    len: *mut libc::socklen_t,
+) -> libc::c_int {
+    hooked_accept(fd, || unsafe { real_accept()(fd, addr, len) })
+}
+
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "tvos",
+    target_os = "watchos",
+))]
+#[repr(C)]
+struct AcceptInterpose {
+    replacement: *const (),
+    original: *const (),
+}
+
+// SAFETY: both fields are function addresses. The static is never mutated.
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "tvos",
+    target_os = "watchos",
+))]
+unsafe impl Sync for AcceptInterpose {}
+
+/// `RuntimeState::buildInterposingTables` reads `__DATA,__interpose` from dylibs.
+/// This test binary is `MH_EXECUTE`, so this tuple stays in the executable.
+/// `InterposeTupleSpecific` keeps an interposing dylib's own binds on the
+/// call-through symbol. Rust 1.89 `std` calls `libc::accept` in this executable.
+/// The static linker binds that call to `accept`. The server `accept` waits
+/// there while the `try_clone` acceptor takes the queued socket, and libc
+/// `accept` returns `EAGAIN`.
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "tvos",
+    target_os = "watchos",
+))]
+#[used]
+#[link_section = "__DATA,__interpose,interposing"]
+static ACCEPT_INTERPOSE: AcceptInterpose = AcceptInterpose {
+    replacement: accept as *const (),
+    original: libc::accept as *const (),
+};
+
+fn arm_second(fd: libc::c_int) {
+    let mut guard = take_lock();
+    guard.entered = false;
+    guard.released = false;
+    guard.noted = false;
+    WOULD_BLOCK.store(0, Ordering::Relaxed);
+    ARMED.store(fd, Ordering::Release);
+}
+
+fn release_second() {
+    let mut guard = take_lock();
+    guard.released = true;
+    ARMED.store(-1, Ordering::Release);
+    TAKE_CV.notify_all();
+}
+
+fn wait_take(mut pred: impl FnMut(&TakeState) -> bool) -> bool {
+    let mut guard = take_lock();
+    let start = std::time::Instant::now();
+    loop {
+        if pred(&guard) {
+            return true;
+        }
+        let left = Duration::from_secs(1).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        let (next, status) = TAKE_CV
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|err| err.into_inner());
+        guard = next;
+        if status.timed_out() && !pred(&guard) {
+            return false;
+        }
+    }
+}
+
+struct ReleaseSecond;
+
+impl Drop for ReleaseSecond {
+    fn drop(&mut self) {
+        release_second();
+    }
+}
+
+fn response_within(client: &mut TcpStream, bound: Duration) -> String {
+    client
+        .set_nonblocking(true)
+        .expect("the client reads without waiting");
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        let mut pfd = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one pollfd for this client. The timeout is 20ms.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+        }
+        if String::from_utf8_lossy(&out).contains("kiln door") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `serve_until_stop` answers a client after `accept` returns `WouldBlock`.
+///
+/// The listener is a real loopback socket. `poll` waits 20ms, so an idle
+/// queue makes that call return 0 and the loop continues. The test sleeps
+/// 50ms before `arm_second` so that idle `poll` can return. How many
+/// timeouts finish depends on scheduling, and an idle machine finishes
+/// two. One connection is then queued. `poll` reports `POLLIN`, and the
+/// server `accept` waits while a second `accept` on a `try_clone` takes
+/// that socket. The server `accept` then returns `EAGAIN` or
+/// `EWOULDBLOCK`. Rust reports that as `ErrorKind::WouldBlock`, and the
+/// loop continues. The next client reads a body that contains `kiln door`.
+/// `stop` is set, and the thread is joined within one second.
+#[test]
+fn serve_until_stop_answers_after_wouldblock() {
+    prepare_accept_symbol();
+    let listener = listen_loopback(0);
+    let port = listener.local_addr().expect("loopback port").port();
+    let fd = listener.as_raw_fd();
+    let drainer = listener
+        .try_clone()
+        .expect("a second acceptor on the listener");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::channel();
+    let server_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        serve_until_stop(listener, &server_stop);
+        let _ = done_tx.send(());
+    });
+    // Sleep while the listener is idle so `poll` can time out before
+    // `arm_second`. The timeout is 20ms. How many timeouts finish depends
+    // on scheduling, and an idle machine finishes two.
+    std::thread::sleep(Duration::from_millis(50));
+    arm_second(fd);
+    let _release = ReleaseSecond;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let queued = TcpStream::connect_timeout(&addr, Duration::from_millis(50))
+        .expect("the queued client reaches the listener");
+    assert!(
+        wait_take(|state| state.entered),
+        "the server `accept` did not start after `poll` reported `POLLIN`"
+    );
+    drainer
+        .set_nonblocking(true)
+        .expect("the second acceptor takes a socket without blocking");
+    match drainer.accept() {
+        Ok(conn) => drop(conn),
+        Err(err) => panic!("the second `accept` did not take the queued socket: {err}"),
+    }
+    drop(queued);
+    release_second();
+    assert!(
+        wait_take(|state| state.noted),
+        "the server `accept` did not return"
+    );
+    assert_eq!(
+        WOULD_BLOCK.load(Ordering::Relaxed),
+        1,
+        "the server `accept` did not return `EAGAIN`"
+    );
+    let mut client = TcpStream::connect_timeout(&addr, Duration::from_millis(50))
+        .expect("the client reaches the listener");
+    client
+        .write_all(b"GET /v1/search HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("the client sends the search");
+    let body = response_within(&mut client, Duration::from_secs(1));
+    assert!(
+        body.contains("kiln door"),
+        "the listener answered after `accept` returned `WouldBlock`: {body}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    match done_rx.recv_timeout(Duration::from_secs(1)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            drop(server);
+            panic!("the accept loop did not stop within 1s");
+        }
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            server.join().expect("the accept loop panicked");
+        }
+    }
+}
