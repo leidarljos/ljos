@@ -599,6 +599,19 @@ fn rcvbuf(sock: &TcpListener) -> libc::c_int {
     val
 }
 
+/// One `accept` error that belongs to a single queued connection.
+///
+/// `WouldBlock` is an empty nonblocking queue. `Interrupted` is a caught
+/// signal. `ECONNABORTED` is one connection that aborted before `accept`
+/// returned it. Rust maps that errno to `ErrorKind::ConnectionAborted`.
+/// The listener stays open.
+fn accept_is_retry(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err.kind() == std::io::ErrorKind::Interrupted
+        || err.kind() == std::io::ErrorKind::ConnectionAborted
+        || err.raw_os_error() == Some(libc::ECONNABORTED)
+}
+
 fn set_rcvbuf(sock: &TcpListener, val: libc::c_int) {
     let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
     // SAFETY: `val` is a C int. `sock` is an open listener.
@@ -670,12 +683,37 @@ fn serve_until_stop(listener: TcpListener, stop: &std::sync::atomic::AtomicBool)
                     let _ = stream.write_all(resp.as_bytes());
                 });
             }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if accept_is_retry(&err) => {}
             Err(_) => break,
         }
     }
+}
+
+#[test]
+fn an_aborted_accept_is_retried() {
+    let aborted = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+    assert_eq!(aborted.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(aborted.raw_os_error(), Some(libc::ECONNABORTED));
+    assert!(accept_is_retry(&aborted));
+    assert!(accept_is_retry(&std::io::Error::from_raw_os_error(
+        libc::EAGAIN
+    )));
+    assert!(accept_is_retry(&std::io::Error::from_raw_os_error(
+        libc::EINTR
+    )));
+    let bad = std::io::Error::from_raw_os_error(libc::EBADF);
+    assert!(!accept_is_retry(&bad), "{bad}");
+    let src = include_str!("mcp_stdio_faults.rs");
+    let at = src.find("fn serve_until_stop(").expect("serve_until_stop");
+    let body = &src[at..];
+    let body = body
+        .split_once("\nfn ")
+        .map(|(head, _)| head)
+        .unwrap_or(body);
+    assert!(
+        body.contains("accept_is_retry(&err)"),
+        "serve_until_stop left accept_is_retry"
+    );
 }
 
 /// `second` is bound to `port` and is not a dup of `held`.
