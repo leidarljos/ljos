@@ -965,18 +965,30 @@ fn stop_group(child: &mut std::process::Child) {
     }
 }
 
-/// Absolute stored `CARGO_TARGET_DIR`, or [`exe_layout_root`] of this executable.
+/// Absolute stored `CARGO_TARGET_DIR`, [`exe_layout_root`] of this
+/// executable when that root is present, or the path from
+/// [`cargo_target_from`] when `current_exe` fails or the root is absent.
 ///
 /// A non-empty absolute process `CARGO_TARGET_DIR` is that path. A
 /// non-empty absolute `option_env!("CARGO_TARGET_DIR")` is that path
-/// when the process value is empty. A relative value, and an empty
-/// pair, is [`exe_layout_root`] of this executable.
+/// when the process value is empty. A relative value becomes
+/// [`exe_layout_root`] when that root is present, and stays the
+/// relative stored path when `current_exe` fails or the root is
+/// absent. An empty pair becomes [`exe_layout_root`] when that root is
+/// present, and stays `CARGO_MANIFEST_DIR` joined with `../../target`
+/// when `current_exe` fails or the root is absent.
 ///
-/// Cargo joins a relative `CARGO_TARGET_DIR` to the cwd of the `cargo`
-/// process. The `cargo` process cwd is the directory where `cargo` was
-/// started. `cargo test` runs this process with the package root as its
-/// cwd. Cargo's `target_dir` order is the `--target-dir` argument, then
-/// that joined `CARGO_TARGET_DIR`, then `build.target-dir`.
+/// A relative `CARGO_TARGET_DIR` or `--target-dir` is joined to the
+/// `cargo` process cwd. Nightly `cargo -C` needs `-Z unstable-options`
+/// to change the `cargo` process cwd before those relative paths are
+/// joined. The test-process cwd is the package root. `cargo test` runs
+/// the test executable with that cwd. Cargo sets the two cwds
+/// separately; they are the same directory when the `cargo` process cwd
+/// (after any nightly `cargo -C DIR -Z unstable-options`) is the
+/// package root, and differ otherwise.
+/// Cargo's `target_dir` order is the `--target-dir` argument, then
+/// `CARGO_TARGET_DIR` joined to the `cargo` process cwd, then
+/// `build.target-dir`.
 /// `CARGO_BUILD_TARGET_DIR` fills `build.target-dir`. The layout root
 /// for a host build is the target directory of that build. The layout
 /// root for a `--target` build is that target directory with `<triple>`
@@ -989,10 +1001,6 @@ fn stop_group(child: &mut std::process::Child) {
 /// `<target-dir>/[<triple>/]<profile>/<bin>` when cargo linked the
 /// binary out of `deps`. A host build yields `<target-dir>`. A
 /// `--target` build yields `<target-dir>/<triple>`.
-///
-/// When `current_exe` returns an error, the result is the path from
-/// [`cargo_target_from`]. A relative stored path stays relative. An
-/// empty pair yields `CARGO_MANIFEST_DIR` joined with `../../target`.
 #[must_use]
 pub fn cargo_target_dir() -> PathBuf {
     let runtime = std::env::var_os("CARGO_TARGET_DIR");
@@ -1017,9 +1025,11 @@ pub fn cargo_target_from(runtime: Option<&std::ffi::OsStr>, compiled: Option<&st
 }
 
 /// An absolute `chosen` from a non-empty `CARGO_TARGET_DIR` is
-/// `chosen`. A relative `chosen`, and an empty pair, is
-/// [`exe_layout_root`] of this executable. `chosen` is the result when
-/// that root is absent.
+/// `chosen`. A relative `chosen` becomes [`exe_layout_root`] when that
+/// root is present, and stays the relative stored path when
+/// `current_exe` fails or the root is absent. An empty pair becomes
+/// [`exe_layout_root`] when that root is present, and stays `chosen`
+/// when `current_exe` fails or the root is absent.
 fn absolute_cargo_target(
     runtime: Option<&std::ffi::OsStr>,
     compiled: Option<&str>,

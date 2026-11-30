@@ -1261,8 +1261,10 @@ fn rerun_exact(test: &str, label: &str, target: Option<&str>) {
     assert!(out.status.success(), "{label}\n{stderr}\n{stdout}");
 }
 
-/// A non-empty `CARGO_TARGET_DIR` in this process is the path `guard_base`
-/// classifies.
+/// This test passes the absolute runtime value `/tmp/ljos-sopl-runtime`
+/// to `cargo_target_from` and, in the child, to `guard_base`.
+/// `cargo_target_dir` equals that path. `guard_base` of that path with
+/// home `/home/ada` is `/home/ada/.cache/ljos-cwdleak-guard`.
 #[test]
 fn a_runtime_cargo_target_dir_reaches_guard_base() {
     if target_child("runtime") {
@@ -1289,9 +1291,10 @@ fn a_runtime_cargo_target_dir_reaches_guard_base() {
 }
 
 /// With the runtime variable empty, an absolute compiled
-/// `option_env!("CARGO_TARGET_DIR")` is the path `guard_base`
-/// classifies. A relative compiled value is the layout root of this
-/// executable, and `guard_base` classifies that root.
+/// `option_env!("CARGO_TARGET_DIR")` stays that path. A relative
+/// compiled value goes through the present-root check, which expects
+/// `exe_layout_root`. `guard_base` classifies the path
+/// `cargo_target_dir` returns.
 #[test]
 fn a_compiled_cargo_target_dir_reaches_guard_base() {
     if target_child("compiled") {
@@ -1433,8 +1436,10 @@ fn assert_written_dir(exe: &Path, want: &Path) {
     );
 }
 
-/// A relative `CARGO_TARGET_DIR` is the absolute layout root of this
-/// executable.
+/// A relative `CARGO_TARGET_DIR` becomes `exe_layout_root` when that
+/// root is present, and stays the relative stored path when
+/// `current_exe` fails or the root is absent. This check expects that
+/// present root, and the result is absolute.
 fn assert_relative_value_is_written_target(raw: &std::ffi::OsStr) {
     let stored = Path::new(raw);
     assert!(!stored.is_absolute(), "{}", stored.display());
@@ -1451,9 +1456,10 @@ fn assert_relative_value_is_written_target(raw: &std::ffi::OsStr) {
 }
 
 /// A relative runtime `CARGO_TARGET_DIR` and a relative compiled
-/// `option_env!("CARGO_TARGET_DIR")` are the layout root of this
-/// executable. The compiled child runs when the captured value is
-/// relative.
+/// `option_env!("CARGO_TARGET_DIR")` become `exe_layout_root` when that
+/// root is present, and stay the relative stored path when `current_exe`
+/// fails or the root is absent. The compiled child runs when the
+/// captured value is relative. This test expects that present root.
 #[test]
 fn a_relative_cargo_target_dir_is_the_directory_cargo_wrote() {
     if target_child("rel-runtime") {
@@ -1490,12 +1496,13 @@ fn a_relative_cargo_target_dir_is_the_directory_cargo_wrote() {
     );
 }
 
-/// An absolute stored `CARGO_TARGET_DIR` equals that path. A runtime
-/// value with at least one byte is the stored path. The compiled
-/// `option_env!("CARGO_TARGET_DIR")` is the stored path when the runtime
-/// value is empty. A relative stored path equals the layout root of this
-/// executable, and that result is absolute. An empty runtime value and
-/// an empty compiled value equal that layout root.
+/// An absolute stored value stays that path. A relative stored value
+/// becomes `exe_layout_root` when that root is present, and stays the
+/// relative stored path when `current_exe` fails or the root is absent.
+/// These assertions keep an absolute value and expect `exe_layout_root`
+/// for a relative value, and that result is absolute. These assertions
+/// expect the present root, so an empty pair equals `exe_layout_root`
+/// here.
 #[test]
 fn an_absolute_stored_target_is_that_path_a_relative_stored_target_is_the_absolute_layout_root_and_an_empty_pair_is_the_layout_root(
 ) {
