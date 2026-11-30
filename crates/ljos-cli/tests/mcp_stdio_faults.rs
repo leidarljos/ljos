@@ -632,11 +632,12 @@ fn set_rcvbuf(sock: &TcpListener, val: libc::c_int) {
 /// The listener is nonblocking. Each iteration reads `stop`, then waits
 /// in `poll` with a timeout of 20ms. `accept` runs when `revents`
 /// contains `POLLIN`. A negative `poll` continues when the error is
-/// `Interrupted` and leaves on any other error. A timeout, or a result
-/// whose `revents` lacks `POLLIN`, leaves when `revents` contains
-/// `POLLERR`, `POLLHUP`, or `POLLNVAL`, and continues otherwise.
-/// `accept` continues on `Interrupted`, `WouldBlock`, or
-/// `ConnectionAborted` (`ECONNABORTED`) and leaves on any other error.
+/// `Interrupted` and leaves on any other error. A timeout (`ready == 0`)
+/// continues. A wakeup with `ready > 0` whose `revents` lacks `POLLIN`
+/// leaves when `revents` contains `POLLERR`, `POLLHUP`, or `POLLNVAL`,
+/// and continues otherwise. `accept` continues on `Interrupted`,
+/// `WouldBlock`, or `ConnectionAborted` (`ECONNABORTED`) and leaves on
+/// any other error.
 fn serve_until_stop(listener: TcpListener, stop: &std::sync::atomic::AtomicBool) {
     listener
         .set_nonblocking(true)
