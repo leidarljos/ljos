@@ -1436,10 +1436,13 @@ fn assert_written_dir(exe: &Path, want: &Path) {
     );
 }
 
-/// A relative `CARGO_TARGET_DIR` becomes `exe_layout_root` when that
-/// root is present, and stays the relative stored path when
-/// `current_exe` fails or the root is absent. This check expects that
-/// present root, and the result is absolute.
+/// A relative stored path becomes `exe_layout_root` when that root is
+/// present. This check expects that present root, and the result is
+/// absolute. It asserts `exe.starts_with(&dir)`, and it asserts
+/// `dir != joined` when `exe.starts_with(&joined)` is false.
+/// `a_missing_executable_keeps_a_relative_stored_path` in
+/// `crates/ljos-cli/src/cwd_probe.rs` keeps the relative stored path
+/// when `current_exe` fails.
 fn assert_relative_value_is_written_target(raw: &std::ffi::OsStr) {
     let stored = Path::new(raw);
     assert!(!stored.is_absolute(), "{}", stored.display());
@@ -1457,9 +1460,11 @@ fn assert_relative_value_is_written_target(raw: &std::ffi::OsStr) {
 
 /// A relative runtime `CARGO_TARGET_DIR` and a relative compiled
 /// `option_env!("CARGO_TARGET_DIR")` become `exe_layout_root` when that
-/// root is present, and stay the relative stored path when `current_exe`
-/// fails or the root is absent. The compiled child runs when the
-/// captured value is relative. This test expects that present root.
+/// root is present. The compiled child runs when the captured value is
+/// relative. This test expects that present root.
+/// `a_missing_executable_keeps_a_relative_stored_path` in
+/// `crates/ljos-cli/src/cwd_probe.rs` keeps the relative stored path
+/// when `current_exe` fails.
 #[test]
 fn a_relative_cargo_target_dir_is_the_directory_cargo_wrote() {
     if target_child("rel-runtime") {
@@ -1497,12 +1502,12 @@ fn a_relative_cargo_target_dir_is_the_directory_cargo_wrote() {
 }
 
 /// An absolute stored value stays that path. A relative stored value
-/// becomes `exe_layout_root` when that root is present, and stays the
-/// relative stored path when `current_exe` fails or the root is absent.
-/// These assertions keep an absolute value and expect `exe_layout_root`
-/// for a relative value, and that result is absolute. These assertions
-/// expect the present root, so an empty pair equals `exe_layout_root`
-/// here.
+/// becomes `exe_layout_root` when that root is present, and that result
+/// is absolute. These assertions expect the present root, so an empty
+/// pair equals `exe_layout_root` here.
+/// `a_missing_executable_keeps_a_relative_stored_path` in
+/// `crates/ljos-cli/src/cwd_probe.rs` keeps the relative stored path
+/// when `current_exe` fails.
 #[test]
 fn an_absolute_stored_target_is_that_path_a_relative_stored_target_is_the_absolute_layout_root_and_an_empty_pair_is_the_layout_root(
 ) {
