@@ -65200,7 +65200,8 @@ mod tests {
             })
             .collect();
         assert_eq!(aside.len(), 1, "the orphan was not kept aside: {said}");
-        let log = std::process::Command::new("git")
+        let log = crate::program("git")
+            .unwrap()
             .arg("-C")
             .arg(dir.path())
             .args(["log", "-1", "--format=%s"])
@@ -65232,7 +65233,8 @@ mod tests {
             "trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
             mark.display()
         );
-        let mut child = std::process::Command::new("sh")
+        let mut child = crate::program("sh")
+            .unwrap()
             .args(["-c", &script])
             .process_group(0)
             .spawn()
