@@ -1614,10 +1614,11 @@ fn response_within(client: &mut TcpStream, bound: Duration) -> String {
 /// loop continues. The next client reads a body that contains `kiln door`.
 /// `stop` is set, and the thread is joined within one second.
 /// Panics in `listen_loopback`, `local_addr` and `try_clone` happen before
-/// `StopJoin` exists. Nothing is spawned yet, so there is no thread to join.
-/// `StopJoin` covers panics from its construction onward.
+/// this test spawns its accept thread and before `StopJoin` exists.
+/// `StopJoin` covers panics once the `StopJoin` value exists.
 /// When `recv_timeout` returns `Timeout`, the test drops the `JoinHandle` and then panics.
-/// That drop detaches the thread, and `StopJoin` finds no handle to join.
+/// That drop detaches the thread. `StopJoin::drop` stores `stop`, connects,
+/// and `take()` returns `None`, so the drop ends there.
 #[test]
 fn serve_until_stop_answers_after_wouldblock() {
     /// Sets `stop` and joins the accept thread when the handle is still here.
@@ -1658,8 +1659,17 @@ fn serve_until_stop_answers_after_wouldblock() {
     });
     // `release_second()` runs on the normal path before the later asserts.
     // A panic at the `entered` assert happens before any paused `accept`.
-    // This guard sets `stop`, wakes `poll`, and joins when it still owns
-    // the handle.
+    // This guard covers asserts after the server thread is spawned and
+    // `StopJoin` is built. `StopJoin::drop` stores `stop` and connects
+    // to the port, and it joins when `take()` returns the `JoinHandle`.
+    // The connect wakes `poll` only when the accept thread is still
+    // serving (the timeout path or an unwind) and waits in `wait_accept`.
+    // On the passing path the thread has already been joined, and the
+    // connect lands on the socket `drainer` keeps open with `try_clone`
+    // without waking anyone.
+    // The earlier `dlsym` assert in `load_next`, reached from
+    // `prepare_accept_symbol`, fails before this test spawns its accept
+    // thread at `thread::spawn` and before `StopJoin` is built.
     let mut stop_join = StopJoin {
         stop: Arc::clone(&stop),
         port,
@@ -1671,8 +1681,8 @@ fn serve_until_stop_answers_after_wouldblock() {
     std::thread::sleep(Duration::from_millis(50));
     // `ReleaseSecond::drop` calls `release_second`. The timeout arm takes
     // the handle out of `StopJoin`, drops it (that drop detaches the
-    // thread) and panics. On that unwind `StopJoin::drop` finds no handle,
-    // sets `stop`, and wakes `poll`.
+    // thread) and panics. On that unwind `StopJoin::drop` stores `stop`,
+    // connects to wake `poll`, and then `take()` returns `None`.
     let _release = ReleaseSecond;
     arm_second(fd);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
