@@ -965,6 +965,34 @@ fn stop_group(child: &mut std::process::Child) {
     }
 }
 
+/// Process `CARGO_TARGET_DIR` when it is non-empty, then the value
+/// captured by `option_env!("CARGO_TARGET_DIR")` when that is non-empty.
+///
+/// The last choice is `CARGO_MANIFEST_DIR` joined with `../../target`.
+/// `--target-dir`, `build.target-dir`, and `CARGO_BUILD_TARGET_DIR` are
+/// not read.
+#[must_use]
+pub fn cargo_target_dir() -> PathBuf {
+    let runtime = std::env::var_os("CARGO_TARGET_DIR");
+    cargo_target_from(runtime.as_deref(), option_env!("CARGO_TARGET_DIR"))
+}
+
+/// `runtime` when it is non-empty, then `compiled` when that is
+/// non-empty, then `CARGO_MANIFEST_DIR` joined with `../../target`.
+///
+/// `cargo_target_dir` passes the process variable and
+/// `option_env!("CARGO_TARGET_DIR")`. `runtime` counts only when it contains at least one byte.
+#[must_use]
+pub fn cargo_target_from(runtime: Option<&std::ffi::OsStr>, compiled: Option<&str>) -> PathBuf {
+    if let Some(dir) = runtime.filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = compiled.filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

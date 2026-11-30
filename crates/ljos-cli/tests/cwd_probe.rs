@@ -1171,24 +1171,6 @@ fn remember_once(cwd: &Path, home: &Path, tmpdir: &str, tracker: &Path, so: &Pat
     );
 }
 
-/// Cargo target directory the cwd probe reads.
-///
-/// A non-empty `CARGO_TARGET_DIR` in this process is the first choice.
-/// `option_env!("CARGO_TARGET_DIR")` is that variable captured while this
-/// test was built, and only when it was exported at build time.
-/// `--target-dir` and `build.target-dir` leave `CARGO_TARGET_DIR` unset.
-/// When both reads are empty, the path is `CARGO_MANIFEST_DIR` joined
-/// with `../../target`.
-fn cargo_target_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
-}
-
 /// Directory for the cwd probe.
 ///
 /// `guard_base` returns `target/cwdleak-guard` when `target` is outside
@@ -1214,7 +1196,7 @@ fn guard_root() -> PathBuf {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let base = guard_base(&cargo_target_dir(), home.as_deref());
+    let base = guard_base(&ljos_cli::cargo_target_dir(), home.as_deref());
     std::fs::create_dir_all(&base).unwrap();
     let base = canon(&base);
     assert!(
@@ -1246,6 +1228,245 @@ fn a_target_dir_under_a_temp_root_uses_the_home_cache() {
     }
     let both = guard_base(Path::new("/tmp/cargo-target"), Some(Path::new("/tmp/home")));
     assert_eq!(both, Path::new("/tmp/cargo-target/cwdleak-guard"));
+}
+
+const TARGET_CHILD: &str = "LJOS_CWD_TARGET_CHILD";
+
+fn target_child(label: &str) -> bool {
+    std::env::var_os(TARGET_CHILD).is_some_and(|value| value == label)
+}
+
+fn rerun_exact(test: &str, label: &str, target: Option<&str>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(TARGET_CHILD, label)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match target {
+        Some(dir) => {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        None => {
+            cmd.env_remove("CARGO_TARGET_DIR");
+        }
+    }
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{label}\n{stderr}\n{stdout}");
+}
+
+/// A non-empty `CARGO_TARGET_DIR` in this process is the path `guard_base`
+/// classifies.
+#[test]
+fn a_runtime_cargo_target_dir_reaches_guard_base() {
+    if target_child("runtime") {
+        let dir = ljos_cli::cargo_target_dir();
+        let want = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
+        assert_eq!(dir, want);
+        let home = Path::new("/home/ada");
+        assert_eq!(
+            guard_base(&dir, Some(home)),
+            home.join(".cache/ljos-cwdleak-guard")
+        );
+        return;
+    }
+    let runtime = std::ffi::OsStr::new("/tmp/ljos-sopl-runtime");
+    assert_eq!(
+        ljos_cli::cargo_target_from(Some(runtime), Some("/work/ljos/compiled-target")),
+        PathBuf::from(runtime)
+    );
+    rerun_exact(
+        "a_runtime_cargo_target_dir_reaches_guard_base",
+        "runtime",
+        Some("/tmp/ljos-sopl-runtime"),
+    );
+}
+
+/// With the runtime variable empty, a non-empty compiled value is the
+/// path `guard_base` classifies.
+#[test]
+fn a_compiled_cargo_target_dir_reaches_guard_base() {
+    if target_child("compiled") {
+        assert!(std::env::var_os("CARGO_TARGET_DIR").is_none());
+        let dir = ljos_cli::cargo_target_dir();
+        if let Some(compiled) = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
+            assert_eq!(dir, PathBuf::from(compiled), "compiled `CARGO_TARGET_DIR`");
+        }
+        let home = Path::new("/home/ada");
+        let base = guard_base(&dir, Some(home));
+        if ljos_cli::bookkeep::path_is_temp(Some(&dir)) {
+            assert_eq!(base, home.join(".cache/ljos-cwdleak-guard"));
+        } else {
+            assert_eq!(base, dir.join("cwdleak-guard"));
+        }
+        return;
+    }
+    let compiled = "/work/ljos/compiled-target";
+    let empty = std::ffi::OsString::new();
+    assert_eq!(
+        ljos_cli::cargo_target_from(Some(empty.as_os_str()), Some(compiled)),
+        PathBuf::from(compiled)
+    );
+    assert_eq!(
+        ljos_cli::cargo_target_from(None, Some(compiled)),
+        PathBuf::from(compiled)
+    );
+    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    assert_eq!(
+        ljos_cli::cargo_target_from(None, None),
+        fallback,
+        "`CARGO_MANIFEST_DIR` joined with `../../target`"
+    );
+    assert_eq!(
+        ljos_cli::cargo_target_from(None, Some("")),
+        fallback,
+        "an empty compiled value uses the same fallback"
+    );
+    let home = Path::new("/home/ada");
+    let temp_compiled = PathBuf::from("/tmp/ljos-sopl-compiled");
+    assert_eq!(
+        guard_base(&temp_compiled, Some(home)),
+        home.join(".cache/ljos-cwdleak-guard")
+    );
+    let src = include_str!("../src/cwd_probe.rs");
+    let at = src
+        .find("pub fn cargo_target_dir(")
+        .expect("cargo_target_dir");
+    let rest = &src[at + 1..];
+    let end = rest
+        .find("\npub fn ")
+        .map(|rel| at + 1 + rel)
+        .unwrap_or(src.len());
+    let body = strip_line_and_block_comments(&src[at..end]);
+    assert!(
+        body.contains("cargo_target_from(runtime.as_deref(), option_env!(\"CARGO_TARGET_DIR\"))"),
+        "{body}"
+    );
+    let runtime = body
+        .find("var_os(\"CARGO_TARGET_DIR\")")
+        .expect("runtime read");
+    let compiled_at = body
+        .find("option_env!(\"CARGO_TARGET_DIR\")")
+        .expect("compiled read");
+    assert!(
+        runtime < compiled_at,
+        "runtime {runtime} compiled {compiled_at}"
+    );
+    rerun_exact(
+        "a_compiled_cargo_target_dir_reaches_guard_base",
+        "compiled",
+        None,
+    );
+}
+
+/// A target spelled outside the temp roots, whose resolved path sits
+/// inside one, uses the home cache when `HOME` is set and that cache
+/// sits outside the temp roots.
+///
+/// `guard_base` classifies the path with `path_is_temp`, which resolves
+/// the longest existing prefix. The spelling of this target matches none
+/// of `/tmp`, `/var/tmp`, `/private/tmp`, or `/dev/shm`.
+#[test]
+fn a_linked_target_inside_a_temp_root_uses_the_home_cache() {
+    let scratch = outside_scratch();
+    let real = std::env::temp_dir().join(format!("ljos-sopl-real-{}", std::process::id()));
+    std::fs::create_dir_all(&real).unwrap();
+    let _keep_real = RmDir(&real);
+    let link = scratch.path().join("target-link");
+    link_dir(&real, &link);
+    let target = link.join("cargo-target");
+    assert!(
+        ljos_cli::bookkeep::path_is_temp(Some(&target)),
+        "{}",
+        target.display()
+    );
+    for root in ["/tmp", "/var/tmp", "/private/tmp", "/dev/shm"] {
+        assert!(
+            !target.starts_with(root),
+            "{} starts with {root}",
+            target.display()
+        );
+    }
+    let home = scratch.path().join("home");
+    assert!(
+        !ljos_cli::bookkeep::path_is_temp(Some(&home)),
+        "{}",
+        home.display()
+    );
+    assert_eq!(
+        guard_base(&target, Some(&home)),
+        home.join(".cache/ljos-cwdleak-guard"),
+        "`HOME` is set and the cache sits outside the temp roots"
+    );
+}
+
+fn outside_scratch() -> tempfile::TempDir {
+    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let prefix = format!(".ljos-sopl-{}-{nanos}-{tick}-", std::process::id());
+    let mut bases = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        bases.push(PathBuf::from(home));
+    }
+    bases.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for base in bases {
+        if ljos_cli::bookkeep::path_is_temp(Some(&base)) {
+            continue;
+        }
+        let Ok(dir) = tempfile::Builder::new().prefix(&prefix).tempdir_in(&base) else {
+            continue;
+        };
+        if !ljos_cli::bookkeep::path_is_temp(Some(dir.path())) {
+            return dir;
+        }
+    }
+    panic!("no writable directory outside the temp roots");
+}
+
+fn strip_line_and_block_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(char::from(bytes[i]));
+        i += 1;
+    }
+    out
 }
 
 struct RmDir<'a>(&'a Path);
