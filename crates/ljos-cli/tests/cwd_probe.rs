@@ -1610,10 +1610,12 @@ fn a_host_layout_ignores_a_tag_above_the_target_directory() {
 /// `guard_base` classifies the path with `path_is_temp`, which resolves
 /// the longest existing prefix. The spelling of this target matches none
 /// of `/tmp`, `/var/tmp`, `/private/tmp`, or `/dev/shm`.
+/// `real` is created under `/tmp`, a root `temp_roots` names on every
+/// host. On macOS `/tmp` resolves to `/private/tmp`.
 #[test]
 fn a_linked_target_inside_a_temp_root_uses_the_home_cache() {
     let scratch = outside_scratch();
-    let real = std::env::temp_dir().join(format!("ljos-sopl-real-{}", std::process::id()));
+    let real = PathBuf::from("/tmp").join(format!("ljos-sopl-real-{}", std::process::id()));
     std::fs::create_dir_all(&real).unwrap();
     let _keep_real = RmDir(&real);
     let link = scratch.path().join("target-link");
