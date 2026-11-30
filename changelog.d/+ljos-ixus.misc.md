@@ -1,3 +1,3 @@
-The macOS MCP job fetches each sibling named in `.github/sibling-pin` with `GIT_TERMINAL_PROMPT=0` and builds it with `cargo build --locked`.
-The job restores those binaries from the Actions cache when that pin file is unchanged.
+Restored binaries are kept when `--version` exits 0 and the first line matches the pin.
+On a miss or a mismatch the job fetches that row and builds it with `cargo build --locked`.
 `cargo test` on that job passes `--locked`.

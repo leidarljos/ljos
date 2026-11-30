@@ -292,61 +292,51 @@ jobs:
         with:
           toolchain: 1.89.0
       # vissue, claimdag and deedar are named in .github/sibling-pin.
-      # The cache key is that file plus the runner, so a new revision
-      # builds again. A restored binary whose version line is the pin
-      # is left in place.
-      - name: Cache pinned sibling tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/sibling-bin
-          key: sibling-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/sibling-pin') }}
-      - name: Pinned sibling tools
-        env:
-          GIT_TERMINAL_PROMPT: "0"
+      # `scripts/mcp-sibling-pins.sh` is the recipe. The cache key hashes
+      # that file with the pin, so a recipe edit misses the old binaries.
+      # The restore steps omit restore-keys. The primary key is still
+      # prefix-searched. The steps are safe because they branch on
+      # cache-hit == 'true' and query the `-rebuilt` key itself.
+      # An exact hit leaves that entry as saved. A rebuild then saves under
+      # the same key plus `-rebuilt` when the repaired key was absent, and
+      # the next run restores that key when the lookup finds it.
+      - name: Sibling cache key
         run: |
           set -euo pipefail
-          dest_bin="${RUNNER_TEMP}/sibling-bin"
-          mkdir -p "$dest_bin"
-          saw_vissue=0
-          pins=$(awk 'NF && $1 !~ /^#/ { print $1, $2, $3, $4 }' .github/sibling-pin)
-          while read -r name repo commit version; do
-            [ -n "$name" ] || continue
-            case "$name" in
-              vissue) pkg=vissue-cli; saw_vissue=1 ;;
-              claimdag) pkg=claimdag-cli ;;
-              deedar) pkg=deedar-cli ;;
-              *)
-                printf 'sibling pin: no package for %s\n' "$name" >&2
-                exit 1
-                ;;
-            esac
-            bin="$dest_bin/$name"
-            if [ -x "$bin" ]; then
-              got=$("$bin" --version 2>/dev/null || true)
-              got=${got%%$'\n'*}
-              if [ "$got" = "$name $version" ]; then
-                continue
-              fi
-            fi
-            src="${RUNNER_TEMP}/pin-${name}"
-            rm -rf "$src"
-            git init -q "$src"
-            git -C "$src" remote add origin "$repo"
-            git -C "$src" fetch --depth 1 origin "$commit"
-            git -C "$src" checkout --detach FETCH_HEAD
-            test "$(git -C "$src" rev-parse HEAD)" = "$commit"
-            cargo build --locked --manifest-path "$src/Cargo.toml" -p "$pkg" --bin "$name"
-            install -m 0755 "$src/target/debug/$name" "$bin"
-            rm -rf "$src"
-            got=$("$bin" --version)
-            got=${got%%$'\n'*}
-            test "$got" = "$name $version"
-          done <<<"$pins"
-          if [ "$saw_vissue" -ne 1 ]; then
-            printf 'sibling pin: no vissue row\n' >&2
-            exit 1
-          fi
-          echo "$dest_bin" >> "$GITHUB_PATH"
+          test -f .github/sibling-pin
+          test -f scripts/mcp-sibling-pins.sh
+          mkdir -p "${RUNNER_TEMP}/sibling-bin"
+          echo "SIBLING_CACHE_KEY=sibling-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/sibling-pin', 'scripts/mcp-sibling-pins.sh') }}" >> "$GITHUB_ENV"
+      - name: Look up repaired sibling tools
+        id: sibling-repaired
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/sibling-bin
+          key: ${{ env.SIBLING_CACHE_KEY }}-rebuilt
+          lookup-only: true
+      - name: Restore pinned sibling tools
+        id: sibling-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/sibling-bin
+          key: ${{ steps.sibling-repaired.outputs.cache-hit == 'true' && format('{0}-rebuilt', env.SIBLING_CACHE_KEY) || env.SIBLING_CACHE_KEY }}
+      - name: Pinned sibling tools
+        id: sibling-pins
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          SIBLING_CACHE_HIT: ${{ steps.sibling-cache.outputs.cache-hit }}
+          SIBLING_PRIMARY_KEY: ${{ steps.sibling-cache.outputs.cache-primary-key }}
+          SIBLING_REPAIRED_HIT: ${{ steps.sibling-repaired.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          scripts/mcp-sibling-pins.sh "${{ runner.temp }}/sibling-bin"
+          echo "${{ runner.temp }}/sibling-bin" >> "$GITHUB_PATH"
+      - name: Save pinned sibling tools
+        if: steps.sibling-pins.outputs.save == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/sibling-bin
+          key: ${{ steps.sibling-pins.outputs.save-key }}
       - name: MCP lifetime and stdio faults
         run: cargo test --locked -p ljos --test mcp_lifetime --test mcp_stdio_faults --no-fail-fast
 
