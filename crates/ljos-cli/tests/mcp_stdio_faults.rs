@@ -1251,7 +1251,7 @@ fn errno_slot() -> *mut i32 {
         target_os = "watchos",
     ))]
     unsafe {
-        return libc::__error();
+        libc::__error()
     }
     #[cfg(not(any(
         target_os = "dragonfly",
