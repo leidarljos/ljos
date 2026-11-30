@@ -986,9 +986,11 @@ fn stop_group(child: &mut std::process::Child) {
 /// separately; they are the same directory when the `cargo` process cwd
 /// (after any nightly `cargo -C DIR -Z unstable-options`) is the
 /// package root, and differ otherwise.
+///
 /// Cargo's `target_dir` order is the `--target-dir` argument, then
 /// `CARGO_TARGET_DIR` joined to the `cargo` process cwd, then
-/// `build.target-dir`.
+/// `build.target-dir`, then the default `<workspace root>/target` when
+/// all three are unset.
 /// `CARGO_BUILD_TARGET_DIR` fills `build.target-dir`. The layout root
 /// for a host build is the target directory of that build. The layout
 /// root for a `--target` build is that target directory with `<triple>`
