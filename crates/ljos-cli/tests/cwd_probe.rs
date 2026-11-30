@@ -1288,15 +1288,22 @@ fn a_runtime_cargo_target_dir_reaches_guard_base() {
     );
 }
 
-/// With the runtime variable empty, a non-empty compiled value is the
-/// path `guard_base` classifies.
+/// With the runtime variable empty, an absolute compiled
+/// `option_env!("CARGO_TARGET_DIR")` is the path `guard_base`
+/// classifies. A relative compiled value is the layout root of this
+/// executable, and `guard_base` classifies that root.
 #[test]
 fn a_compiled_cargo_target_dir_reaches_guard_base() {
     if target_child("compiled") {
         assert!(std::env::var_os("CARGO_TARGET_DIR").is_none());
         let dir = ljos_cli::cargo_target_dir();
         if let Some(compiled) = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
-            assert_eq!(dir, PathBuf::from(compiled), "compiled `CARGO_TARGET_DIR`");
+            let stored = PathBuf::from(compiled);
+            if stored.is_absolute() {
+                assert_eq!(dir, stored, "compiled `CARGO_TARGET_DIR`");
+            } else {
+                assert_relative_value_is_written_target(std::ffi::OsStr::new(compiled));
+            }
         }
         let home = Path::new("/home/ada");
         let base = guard_base(&dir, Some(home));
@@ -1363,6 +1370,237 @@ fn a_compiled_cargo_target_dir_reaches_guard_base() {
         "compiled",
         None,
     );
+}
+
+/// Round-1 walk from the parent of `exe`, at most four directories.
+/// Each tagged directory is the result so far. The walk stops at an
+/// untagged directory after a tag. With no tag, the result is the
+/// parent of `<profile>`.
+fn round1_target_dir(exe: &Path) -> Option<PathBuf> {
+    let mut dir = exe.parent()?.to_path_buf();
+    let mut found: Option<PathBuf> = None;
+    for _ in 0..4 {
+        if dir.join("CACHEDIR.TAG").is_file() {
+            found = Some(dir.clone());
+        } else if found.is_some() {
+            break;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    if let Some(found) = found {
+        return Some(found);
+    }
+    let mut dir = exe.parent()?.to_path_buf();
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.pop();
+    }
+    if !dir.pop() || dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some(dir)
+}
+
+fn write_cache_tag(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    write_file(
+        &dir.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+}
+
+fn exe_at(dir: &Path, tail: &[&str]) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    for part in tail {
+        path.push(part);
+    }
+    path
+}
+
+fn assert_written_dir(exe: &Path, want: &Path) {
+    assert_eq!(
+        ljos_cli::exe_layout_root(exe).as_deref(),
+        Some(want),
+        "{}",
+        exe.display()
+    );
+    assert_ne!(
+        round1_target_dir(exe).as_deref(),
+        Some(want),
+        "{}",
+        exe.display()
+    );
+}
+
+/// A relative `CARGO_TARGET_DIR` is the absolute layout root of this
+/// executable.
+fn assert_relative_value_is_written_target(raw: &std::ffi::OsStr) {
+    let stored = Path::new(raw);
+    assert!(!stored.is_absolute(), "{}", stored.display());
+    let exe = std::env::current_exe().expect("`current_exe`");
+    let want = ljos_cli::exe_layout_root(&exe).expect("layout root");
+    let dir = ljos_cli::cargo_target_dir();
+    assert_eq!(dir, want);
+    assert!(dir.is_absolute(), "{}", dir.display());
+    assert!(exe.starts_with(&dir), "{}", dir.display());
+    let joined = std::env::current_dir().expect("cwd").join(raw);
+    if !exe.starts_with(&joined) {
+        assert_ne!(dir, joined, "{}", joined.display());
+    }
+}
+
+/// A relative runtime `CARGO_TARGET_DIR` and a relative compiled
+/// `option_env!("CARGO_TARGET_DIR")` are the layout root of this
+/// executable. The compiled child runs when the captured value is
+/// relative.
+#[test]
+fn a_relative_cargo_target_dir_is_the_directory_cargo_wrote() {
+    if target_child("rel-runtime") {
+        let raw = std::env::var_os("CARGO_TARGET_DIR").expect("`CARGO_TARGET_DIR`");
+        assert_relative_value_is_written_target(&raw);
+        return;
+    }
+    if target_child("rel-compiled") {
+        assert!(std::env::var_os("CARGO_TARGET_DIR").is_none());
+        let Some(compiled) = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) else {
+            panic!("compiled `CARGO_TARGET_DIR`");
+        };
+        assert_relative_value_is_written_target(std::ffi::OsStr::new(compiled));
+        return;
+    }
+    if let Some(raw) = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|raw| !raw.is_empty() && !Path::new(raw).is_absolute())
+    {
+        assert_relative_value_is_written_target(&raw);
+    }
+    if option_env!("CARGO_TARGET_DIR")
+        .is_some_and(|dir| !dir.is_empty() && !Path::new(dir).is_absolute())
+    {
+        rerun_exact(
+            "a_relative_cargo_target_dir_is_the_directory_cargo_wrote",
+            "rel-compiled",
+            None,
+        );
+    }
+    rerun_exact(
+        "a_relative_cargo_target_dir_is_the_directory_cargo_wrote",
+        "rel-runtime",
+        Some("rel-target"),
+    );
+}
+
+/// An absolute stored `CARGO_TARGET_DIR` equals that path. A runtime
+/// value with at least one byte is the stored path. The compiled
+/// `option_env!("CARGO_TARGET_DIR")` is the stored path when the runtime
+/// value is empty. A relative stored path equals the layout root of this
+/// executable, and that result is absolute. An empty runtime value and
+/// an empty compiled value equal that layout root.
+#[test]
+fn an_absolute_stored_target_is_that_path_a_relative_stored_target_is_the_absolute_layout_root_and_an_empty_pair_is_the_layout_root(
+) {
+    let runtime = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty());
+    let compiled = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty());
+    let exe = std::env::current_exe().expect("`current_exe`");
+    let layout = ljos_cli::exe_layout_root(&exe).expect("layout root");
+    let got = ljos_cli::cargo_target_dir();
+    let stored = runtime
+        .as_deref()
+        .or_else(|| compiled.map(std::ffi::OsStr::new));
+    if let Some(raw) = stored {
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            assert_eq!(got, path, "{}", path.display());
+        } else {
+            assert_eq!(got, layout);
+            assert!(got.is_absolute(), "{}", got.display());
+        }
+        return;
+    }
+    assert_eq!(got, layout);
+}
+
+/// A nested `--target-dir` of `target/nested` under a tagged `target/`
+/// is `target/nested`. `target/nested/debug/deps/cwd_probe` and the
+/// uplifted `target/nested/debug/ljos` both yield `target/nested`.
+#[test]
+fn a_nested_target_dir_under_a_tagged_parent_is_the_nested_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let nested = target.join("nested");
+    write_cache_tag(&target);
+    write_cache_tag(&nested);
+    let deps = exe_at(&nested, &["debug", "deps", "cwd_probe"]);
+    assert_written_dir(&deps, &nested);
+    let uplifted = exe_at(&nested, &["debug", "ljos"]);
+    assert_written_dir(&uplifted, &nested);
+}
+
+/// `target/untagged` is the directory this build wrote. `target/`
+/// carries `CACHEDIR.TAG` from an earlier build.
+/// `target/untagged/debug/deps/cwd_probe` and the uplifted
+/// `target/untagged/debug/ljos` both yield `target/untagged`.
+#[test]
+fn a_preexisting_untagged_directory_is_that_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let untagged = target.join("untagged");
+    write_cache_tag(&target);
+    std::fs::create_dir_all(&untagged).unwrap();
+    let deps = exe_at(&untagged, &["debug", "deps", "cwd_probe"]);
+    assert_written_dir(&deps, &untagged);
+    let uplifted = exe_at(&untagged, &["debug", "ljos"]);
+    assert_written_dir(&uplifted, &untagged);
+}
+
+/// A `--target` build's layout root is `<target>/<triple>`.
+/// `<triple>/debug/deps/cwd_probe` and the uplifted `<triple>/debug/ljos`
+/// both yield `<triple>`.
+#[test]
+fn a_target_build_layout_root_is_the_triple_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let triple = target.join("x86_64-unknown-linux-gnu");
+    write_cache_tag(&target);
+    write_cache_tag(&triple);
+    let deps = exe_at(&triple, &["debug", "deps", "cwd_probe"]);
+    assert_written_dir(&deps, &triple);
+    let uplifted = exe_at(&triple, &["debug", "ljos"]);
+    assert_written_dir(&uplifted, &triple);
+}
+
+/// `--target` with `--target-dir` `target/nested` yields
+/// `<dir>/nested/<triple>`. `<dir>/nested/<triple>/debug/deps/<bin>`
+/// and `<dir>/nested/<triple>/debug/<bin>` both yield
+/// `<dir>/nested/<triple>`.
+#[test]
+fn a_nested_target_dir_with_a_triple_yields_the_nested_triple() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("target");
+    let nested = dir.join("nested");
+    let triple = nested.join("x86_64-unknown-linux-gnu");
+    write_cache_tag(&dir);
+    write_cache_tag(&nested);
+    write_cache_tag(&triple);
+    let deps = exe_at(&triple, &["debug", "deps", "cwd_probe"]);
+    assert_written_dir(&deps, &triple);
+    let uplifted = exe_at(&triple, &["debug", "ljos"]);
+    assert_written_dir(&uplifted, &triple);
+}
+
+/// A tag on the parent of `<target>` leaves the host layout at `<target>`.
+/// `<target>/debug/deps/cwd_probe` and the uplifted `<target>/debug/ljos`
+/// both yield `<target>`.
+#[test]
+fn a_host_layout_ignores_a_tag_above_the_target_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    write_cache_tag(root.path());
+    write_cache_tag(&target);
+    let deps = exe_at(&target, &["debug", "deps", "cwd_probe"]);
+    assert_written_dir(&deps, &target);
+    let uplifted = exe_at(&target, &["debug", "ljos"]);
+    assert_written_dir(&uplifted, &target);
 }
 
 /// A target spelled outside the temp roots, whose resolved path sits

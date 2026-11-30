@@ -127,7 +127,7 @@ pub mod config_diag;
 pub mod converge;
 mod cwd_probe;
 
-pub use cwd_probe::{cargo_target_dir, cargo_target_from};
+pub use cwd_probe::{cargo_target_dir, cargo_target_from, exe_layout_root};
 
 /// Directory a background child keeps after this process removes the
 /// parked working directory. The tracker when that directory is present,

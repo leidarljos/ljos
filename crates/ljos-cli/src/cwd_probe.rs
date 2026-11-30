@@ -965,16 +965,39 @@ fn stop_group(child: &mut std::process::Child) {
     }
 }
 
-/// Process `CARGO_TARGET_DIR` when it is non-empty, then the value
-/// captured by `option_env!("CARGO_TARGET_DIR")` when that is non-empty.
+/// Absolute stored `CARGO_TARGET_DIR`, or [`exe_layout_root`] of this executable.
 ///
-/// The last choice is `CARGO_MANIFEST_DIR` joined with `../../target`.
-/// `--target-dir`, `build.target-dir`, and `CARGO_BUILD_TARGET_DIR` are
-/// not read.
+/// A non-empty absolute process `CARGO_TARGET_DIR` is that path. A
+/// non-empty absolute `option_env!("CARGO_TARGET_DIR")` is that path
+/// when the process value is empty. A relative value, and an empty
+/// pair, is [`exe_layout_root`] of this executable.
+///
+/// Cargo joins a relative `CARGO_TARGET_DIR` to the cwd of the `cargo`
+/// process. The `cargo` process cwd is the directory where `cargo` was
+/// started. `cargo test` runs this process with the package root as its
+/// cwd. Cargo's `target_dir` order is the `--target-dir` argument, then
+/// that joined `CARGO_TARGET_DIR`, then `build.target-dir`.
+/// `CARGO_BUILD_TARGET_DIR` fills `build.target-dir`. The layout root
+/// for a host build is the target directory of that build. The layout
+/// root for a `--target` build is that target directory with `<triple>`
+/// appended.
+/// An absolute runtime `CARGO_TARGET_DIR` stays the stored path when
+/// `--target-dir` names another directory.
+///
+/// [`exe_layout_root`] is the parent of `<profile>` on
+/// `<target-dir>/[<triple>/]<profile>/deps/<bin>`, and on
+/// `<target-dir>/[<triple>/]<profile>/<bin>` when cargo linked the
+/// binary out of `deps`. A host build yields `<target-dir>`. A
+/// `--target` build yields `<target-dir>/<triple>`.
+///
+/// When `current_exe` returns an error, the result is the path from
+/// [`cargo_target_from`]. A relative stored path stays relative. An
+/// empty pair yields `CARGO_MANIFEST_DIR` joined with `../../target`.
 #[must_use]
 pub fn cargo_target_dir() -> PathBuf {
     let runtime = std::env::var_os("CARGO_TARGET_DIR");
-    cargo_target_from(runtime.as_deref(), option_env!("CARGO_TARGET_DIR"))
+    let chosen = cargo_target_from(runtime.as_deref(), option_env!("CARGO_TARGET_DIR"));
+    absolute_cargo_target(runtime.as_deref(), option_env!("CARGO_TARGET_DIR"), chosen)
 }
 
 /// `runtime` when it is non-empty, then `compiled` when that is
@@ -991,6 +1014,46 @@ pub fn cargo_target_from(runtime: Option<&std::ffi::OsStr>, compiled: Option<&st
         return PathBuf::from(dir);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+}
+
+/// An absolute `chosen` from a non-empty `CARGO_TARGET_DIR` is
+/// `chosen`. A relative `chosen`, and an empty pair, is
+/// [`exe_layout_root`] of this executable. `chosen` is the result when
+/// that root is absent.
+fn absolute_cargo_target(
+    runtime: Option<&std::ffi::OsStr>,
+    compiled: Option<&str>,
+    chosen: PathBuf,
+) -> PathBuf {
+    let stored =
+        runtime.is_some_and(|dir| !dir.is_empty()) || compiled.is_some_and(|dir| !dir.is_empty());
+    if stored && chosen.is_absolute() {
+        return chosen;
+    }
+    layout_or_stored(chosen, std::env::current_exe().ok().as_deref())
+}
+
+fn layout_or_stored(chosen: PathBuf, exe: Option<&Path>) -> PathBuf {
+    exe.and_then(exe_layout_root).unwrap_or(chosen)
+}
+
+/// Parent of `<profile>` for `exe`.
+///
+/// `exe` is `<target-dir>/[<triple>/]<profile>/deps/<bin>`, or
+/// `<target-dir>/[<triple>/]<profile>/<bin>` when cargo linked the
+/// binary out of `deps`. The result is `<target-dir>` for a host build
+/// and `<target-dir>/<triple>` for a `--target` build. That directory
+/// is `Layout`'s root for the build that wrote `exe`.
+#[must_use]
+pub fn exe_layout_root(exe: &Path) -> Option<PathBuf> {
+    let mut dir = exe.parent()?.to_path_buf();
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.pop();
+    }
+    if !dir.pop() || dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some(dir)
 }
 
 #[cfg(test)]
@@ -1141,5 +1204,11 @@ mod tests {
                 "settle waited on an unreadable working directory"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_executable_keeps_a_relative_stored_path() {
+        let chosen = PathBuf::from("rel-target");
+        assert_eq!(super::layout_or_stored(chosen.clone(), None), chosen);
     }
 }
