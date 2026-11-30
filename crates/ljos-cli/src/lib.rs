@@ -53687,7 +53687,7 @@ fn commit_paths_now(dir: &Path, paths: &[&str], message: &str) -> PathCommit {
     let mut result = attempt();
     if result.is_err() {
         if let Some(moved) = set_aside_orphaned_index_lock(dir) {
-            eprint!("{moved}");
+            crate::say_raw!("{moved}");
             result = attempt();
         } else if let Some(orphan) = orphaned_index_lock(dir) {
             return PathCommit::Refused(orphan);
@@ -54016,6 +54016,10 @@ pub fn set_aside_orphaned_index_lock(dir: &Path) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let aside = lock.with_file_name(format!("index.lock.orphan-{secs}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "renames a git index lock aside, not a git hook"
+    )]
     std::fs::rename(&lock, &aside).ok()?;
     Some(format!(
         "tracker git: {} was {}s old and no git process ran in {}, so it was moved to {}\n",

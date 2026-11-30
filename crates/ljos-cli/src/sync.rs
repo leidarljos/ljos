@@ -6177,7 +6177,7 @@ fn commit_host(
     let mut added = git_within_index(root, &add, deadline)?;
     if !git_succeeded(&added) {
         if let Some(moved) = crate::set_aside_orphaned_index_lock(root) {
-            eprint!("{moved}");
+            crate::say_raw!("{moved}");
             added = git_within_index(root, &add, deadline)?;
         }
     }

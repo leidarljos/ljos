@@ -1229,7 +1229,7 @@ fn commit_attributes(root: &Path) -> Result<(), String> {
             Err(why) if crate::git_text_index_busy(&why) => {
                 if attempt == 0 {
                     if let Some(moved) = crate::set_aside_orphaned_index_lock(root) {
-                        eprint!("{moved}");
+                        crate::say_raw!("{moved}");
                         last = why;
                         continue;
                     }
