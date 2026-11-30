@@ -1,0 +1,1 @@
+A tracker write no longer stalls on an `index.lock` left by a killed git. A command stopped at its deadline gets SIGTERM and half a second before SIGKILL, so git removes its own lock files, and an `index.lock` older than a minute with no git working in the checkout is moved to `index.lock.orphan-SECS` and the write retried.
