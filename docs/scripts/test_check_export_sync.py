@@ -12,6 +12,42 @@ from check_export_sync import exports_match_changes
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+def git_env_without_auto_maintenance() -> dict[str, str]:
+    """Environment for git commands in the shallow export clone.
+
+    `maintenance.auto` defaults to true, so `git fetch` runs
+    `git maintenance run --auto`. `maintenance.autoDetach` defaults to true
+    and `gc.autoDetach` is the fallback, so the child detaches. On the
+    geometric strategy that child runs `git commit-graph write --split` into
+    `.git/objects/info/commit-graphs` after `git fetch` returns, and
+    `shutil.rmtree` raises `ENOTEMPTY`. `maintenance.auto=false` skips the
+    child. `gc.auto=0` skips it when `maintenance.auto` is unset.
+    `fetch.writeCommitGraph=false` leaves the split graph write off for
+    `git fetch`. `maintenance.autoDetach=false` and `gc.autoDetach=false`
+    finish a run that still starts before `git fetch` returns. The pairs are
+    appended through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
+    `GIT_CONFIG_VALUE_<n>`.
+    """
+    env = os.environ.copy()
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    settings = (
+        ("gc.auto", "0"),
+        ("gc.autoDetach", "false"),
+        ("maintenance.auto", "false"),
+        ("maintenance.autoDetach", "false"),
+        ("fetch.writeCommitGraph", "false"),
+    )
+    for key, value in settings:
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
 class ExportSyncTests(unittest.TestCase):
     def test_committed_rst_drift_is_refused(self) -> None:
         base = "any project name is checked before a file is written".split()
@@ -143,6 +179,7 @@ class ExportSyncTests(unittest.TestCase):
             self.assertEqual(check("b.rst"), 0)
 
     def test_shallow_topic_clone_fetches_develop_for_comparison(self) -> None:
+        env = git_env_without_auto_maintenance()
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory)
             bare = fixture / "repo.git"
@@ -150,23 +187,28 @@ class ExportSyncTests(unittest.TestCase):
             subprocess.run(
                 ["git", "clone", "--quiet", "--bare", str(ROOT), str(bare)],
                 check=True,
+                env=env,
             )
             subprocess.run(
                 ["git", "--git-dir", str(bare), "branch", "-f", "develop", "HEAD^"],
                 check=True,
+                env=env,
             )
             subprocess.run(
                 ["git", "--git-dir", str(bare), "branch", "-f", "topic", "HEAD"],
                 check=True,
+                env=env,
             )
             subprocess.run(
                 ["git", "--git-dir", str(bare), "symbolic-ref", "HEAD", "refs/heads/develop"],
                 check=True,
+                env=env,
             )
             subprocess.run(
                 ["git", "--git-dir", str(bare), "branch", "-D", "work"],
                 check=False,
                 capture_output=True,
+                env=env,
             )
             subprocess.run(
                 [
@@ -181,6 +223,7 @@ class ExportSyncTests(unittest.TestCase):
                     str(clone),
                 ],
                 check=True,
+                env=env,
             )
             shutil.copy(
                 ROOT / "docs/scripts/check_docs_export.sh",
@@ -189,7 +232,7 @@ class ExportSyncTests(unittest.TestCase):
             checked = subprocess.run(
                 ["bash", "docs/scripts/check_docs_export.sh", "--resolve-base"],
                 cwd=clone,
-                env={**os.environ, "CHECK_DOCS_EXPORT_REQUIRED": "1"},
+                env={**env, "CHECK_DOCS_EXPORT_REQUIRED": "1"},
                 capture_output=True,
                 text=True,
             )
