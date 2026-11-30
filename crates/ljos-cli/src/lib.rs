@@ -80967,7 +80967,8 @@ mod tests {
             let err = anyhow::anyhow!("claimdag failed (exit 1): {why}");
             assert!(node_missing(&err), "{why}");
         }
-        let said = format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
+        let said =
+            format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
         assert!(unheld_refusal(&said).is_some(), "{said}");
         for why in ["get: status done", "lock held by another writer", ""] {
             assert!(!claim_node_unknown(why), "{why}");
