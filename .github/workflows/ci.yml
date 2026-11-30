@@ -291,26 +291,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.89.0
-      - name: Pinned vissue
+      # vissue, claimdag and deedar are named in .github/sibling-pin.
+      # The cache key is that file plus the runner, so a new revision
+      # builds again. A restored binary whose version line is the pin
+      # is left in place.
+      - name: Cache pinned sibling tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/sibling-bin
+          key: sibling-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/sibling-pin') }}
+      - name: Pinned sibling tools
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          read -r repo commit version <<<"$(awk '$1 == "vissue" { print $2, $3, $4; exit }' .github/sibling-pin)"
-          dest="${RUNNER_TEMP}/vissue-pin"
-          rm -rf "$dest"
-          git init -q "$dest"
-          git -C "$dest" remote add origin "$repo"
-          git -C "$dest" fetch --depth 1 origin "$commit"
-          git -C "$dest" checkout --detach FETCH_HEAD
-          test "$(git -C "$dest" rev-parse HEAD)" = "$commit"
-          cargo build --locked --manifest-path "$dest/Cargo.toml" -p vissue-cli --bin vissue
-          mkdir -p "${RUNNER_TEMP}/sibling-bin"
-          install -m 0755 "$dest/target/debug/vissue" "${RUNNER_TEMP}/sibling-bin/vissue"
-          echo "${RUNNER_TEMP}/sibling-bin" >> "$GITHUB_PATH"
-          got=$("${RUNNER_TEMP}/sibling-bin/vissue" --version)
-          got=${got%%$'\n'*}
-          test "$got" = "vissue $version"
+          dest_bin="${RUNNER_TEMP}/sibling-bin"
+          mkdir -p "$dest_bin"
+          saw_vissue=0
+          pins=$(awk 'NF && $1 !~ /^#/ { print $1, $2, $3, $4 }' .github/sibling-pin)
+          while read -r name repo commit version; do
+            [ -n "$name" ] || continue
+            case "$name" in
+              vissue) pkg=vissue-cli; saw_vissue=1 ;;
+              claimdag) pkg=claimdag-cli ;;
+              deedar) pkg=deedar-cli ;;
+              *)
+                printf 'sibling pin: no package for %s\n' "$name" >&2
+                exit 1
+                ;;
+            esac
+            bin="$dest_bin/$name"
+            if [ -x "$bin" ]; then
+              got=$("$bin" --version 2>/dev/null || true)
+              got=${got%%$'\n'*}
+              if [ "$got" = "$name $version" ]; then
+                continue
+              fi
+            fi
+            src="${RUNNER_TEMP}/pin-${name}"
+            rm -rf "$src"
+            git init -q "$src"
+            git -C "$src" remote add origin "$repo"
+            git -C "$src" fetch --depth 1 origin "$commit"
+            git -C "$src" checkout --detach FETCH_HEAD
+            test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+            cargo build --locked --manifest-path "$src/Cargo.toml" -p "$pkg" --bin "$name"
+            install -m 0755 "$src/target/debug/$name" "$bin"
+            rm -rf "$src"
+            got=$("$bin" --version)
+            got=${got%%$'\n'*}
+            test "$got" = "$name $version"
+          done <<<"$pins"
+          if [ "$saw_vissue" -ne 1 ]; then
+            printf 'sibling pin: no vissue row\n' >&2
+            exit 1
+          fi
+          echo "$dest_bin" >> "$GITHUB_PATH"
       - name: MCP lifetime and stdio faults
-        run: cargo test -p ljos --test mcp_lifetime --test mcp_stdio_faults --no-fail-fast
+        run: cargo test --locked -p ljos --test mcp_lifetime --test mcp_stdio_faults --no-fail-fast
 
   deny:
     name: cargo deny check
