@@ -431,7 +431,8 @@ fn path_is_temp_in(path: &Path, roots: &[PathBuf]) -> bool {
 /// `path` with the longest existing prefix resolved, and the missing
 /// tail put back. `canonicalize` of a path that does not exist yet
 /// returns the spelling unchanged, so `/tmp/scratch` would not match a
-/// temp root of `/private/tmp` when `/tmp` is a symlink.
+/// temp root of `/private/tmp` when `/tmp` is a symlink. On macOS `/tmp`
+/// resolves to `/private/tmp`.
 fn canonical_existing_prefix(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut cur = path.to_path_buf();
