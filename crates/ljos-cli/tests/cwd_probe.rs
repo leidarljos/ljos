@@ -1171,20 +1171,81 @@ fn remember_once(cwd: &Path, home: &Path, tmpdir: &str, tracker: &Path, so: &Pat
     );
 }
 
+/// Cargo target directory the cwd probe reads.
+///
+/// A non-empty `CARGO_TARGET_DIR` in this process is the first choice.
+/// `option_env!("CARGO_TARGET_DIR")` is that variable captured while this
+/// test was built, and only when it was exported at build time.
+/// `--target-dir` and `build.target-dir` leave `CARGO_TARGET_DIR` unset.
+/// When both reads are empty, the path is `CARGO_MANIFEST_DIR` joined
+/// with `../../target`.
+fn cargo_target_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = option_env!("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+}
+
+/// Directory for the cwd probe.
+///
+/// `guard_base` returns `target/cwdleak-guard` when `target` is outside
+/// the temp roots. It returns `home/.cache/ljos-cwdleak-guard` when
+/// `target` is inside a temp root, `home` is set, and that cache is
+/// outside the temp roots. It returns `target/cwdleak-guard` when `home`
+/// is absent or that cache is inside a temp root.
+fn guard_base(target: &Path, home: Option<&Path>) -> PathBuf {
+    let temp = |path: &Path| ljos_cli::bookkeep::path_is_temp(Some(path));
+    if !temp(target) {
+        return target.join("cwdleak-guard");
+    }
+    if let Some(home) = home {
+        let cache = home.join(".cache/ljos-cwdleak-guard");
+        if !temp(&cache) {
+            return cache;
+        }
+    }
+    target.join("cwdleak-guard")
+}
+
 fn guard_root() -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cwdleak-guard");
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let base = guard_base(&cargo_target_dir(), home.as_deref());
     std::fs::create_dir_all(&base).unwrap();
     let base = canon(&base);
-    for root in ["/tmp", "/var/tmp", "/private/tmp", "/dev/shm"] {
-        assert!(
-            !base.starts_with(root),
-            "sandbox {} is under {root}",
-            base.display()
-        );
-    }
+    assert!(
+        !ljos_cli::bookkeep::path_is_temp(Some(&base)),
+        "sandbox {} is under a temp root",
+        base.display()
+    );
     let path = base.join(std::process::id().to_string());
     std::fs::create_dir_all(&path).unwrap();
     canon(&path)
+}
+
+#[test]
+fn a_target_dir_under_a_temp_root_uses_the_home_cache() {
+    let home = Path::new("/home/ada");
+    for root in ["/tmp", "/var/tmp", "/private/tmp", "/dev/shm"] {
+        let target = Path::new(root).join("cargo-target");
+        let base = guard_base(&target, Some(home));
+        assert_eq!(base, home.join(".cache/ljos-cwdleak-guard"), "{root}");
+        assert!(
+            !ljos_cli::bookkeep::path_is_temp(Some(&base)),
+            "{}",
+            base.display()
+        );
+    }
+    let kept = Path::new("/work/ljos/target");
+    if !ljos_cli::bookkeep::path_is_temp(Some(kept)) {
+        assert_eq!(guard_base(kept, Some(home)), kept.join("cwdleak-guard"));
+    }
+    let both = guard_base(Path::new("/tmp/cargo-target"), Some(Path::new("/tmp/home")));
+    assert_eq!(both, Path::new("/tmp/cargo-target/cwdleak-guard"));
 }
 
 struct RmDir<'a>(&'a Path);
