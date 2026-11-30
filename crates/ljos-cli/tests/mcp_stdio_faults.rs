@@ -1613,8 +1613,35 @@ fn response_within(client: &mut TcpStream, bound: Duration) -> String {
 /// `EWOULDBLOCK`. Rust reports that as `ErrorKind::WouldBlock`, and the
 /// loop continues. The next client reads a body that contains `kiln door`.
 /// `stop` is set, and the thread is joined within one second.
+/// Panics in `listen_loopback`, `local_addr` and `try_clone` happen before
+/// `StopJoin` exists. Nothing is spawned yet, so there is no thread to join.
+/// `StopJoin` covers panics from its construction onward.
+/// When `recv_timeout` returns `Timeout`, the test drops the `JoinHandle` and then panics.
+/// That drop detaches the thread, and `StopJoin` finds no handle to join.
 #[test]
 fn serve_until_stop_answers_after_wouldblock() {
+    /// Sets `stop` and joins the accept thread when the handle is still here.
+    /// The timeout arm takes the handle out and drops it before `panic!`.
+    struct StopJoin {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        port: u16,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for StopJoin {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            // A connect wakes `poll`. The timeout is 20ms. The stream then
+            // closes, so a blocking read on the accepted socket returns.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            // `join` runs when the handle is still here. The timeout arm
+            // drops the handle before `panic!`, and that drop detaches the thread.
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
     prepare_accept_symbol();
     let listener = listen_loopback(0);
     let port = listener.local_addr().expect("loopback port").port();
@@ -1629,12 +1656,25 @@ fn serve_until_stop_answers_after_wouldblock() {
         serve_until_stop(listener, &server_stop);
         let _ = done_tx.send(());
     });
+    // `release_second()` runs on the normal path before the later asserts.
+    // A panic at the `entered` assert happens before any paused `accept`.
+    // This guard sets `stop`, wakes `poll`, and joins when it still owns
+    // the handle.
+    let mut stop_join = StopJoin {
+        stop: Arc::clone(&stop),
+        port,
+        server: Some(server),
+    };
     // Sleep while the listener is idle so `poll` can time out before
     // `arm_second`. The timeout is 20ms. How many timeouts finish depends
     // on scheduling, and an idle machine finishes two.
     std::thread::sleep(Duration::from_millis(50));
-    arm_second(fd);
+    // `ReleaseSecond::drop` calls `release_second`. The timeout arm takes
+    // the handle out of `StopJoin`, drops it (that drop detaches the
+    // thread) and panics. On that unwind `StopJoin::drop` finds no handle,
+    // sets `stop`, and wakes `poll`.
     let _release = ReleaseSecond;
+    arm_second(fd);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let queued = TcpStream::connect_timeout(&addr, Duration::from_millis(50))
         .expect("the queued client reaches the listener");
@@ -1674,11 +1714,20 @@ fn serve_until_stop_answers_after_wouldblock() {
     let _ = TcpStream::connect(("127.0.0.1", port));
     match done_rx.recv_timeout(Duration::from_secs(1)) {
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            drop(server);
+            // `join` waits with no deadline. Dropping the handle detaches
+            // the thread, and the panic then fails the test.
+            if let Some(server) = stop_join.server.take() {
+                drop(server);
+            }
             panic!("the accept loop did not stop within 1s");
         }
         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-            server.join().expect("the accept loop panicked");
+            stop_join
+                .server
+                .take()
+                .unwrap()
+                .join()
+                .expect("the accept loop panicked");
         }
     }
 }
