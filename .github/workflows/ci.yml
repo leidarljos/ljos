@@ -41,8 +41,9 @@ jobs:
           set -euo pipefail
           python -m pip install --disable-pip-version-check -q 'cogapp==3.6.0'
           cog -I scripts --check --diff --check-fail-msg='run python3 scripts/ljos_version.py' @cogfiles.txt
-  # Draft the fragments at the workspace version, the only one written
-  # by hand. towncrier 26.9.0 fails an unparsable fragment name when
+  # `towncrier build --draft --version <version>` drafts the fragments
+  # at the workspace version, the only one written by hand. towncrier
+  # 26.9.0 fails an unparsable fragment name when
   # `ignore` is set. It keys each fragment on its issue, its category
   # and its counter. The category is the fragment type. The key has no
   # extension. `<PR number>.<type>.md` is counter 0 and

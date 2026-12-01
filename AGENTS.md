@@ -69,6 +69,7 @@ A change needs no fragment when every edit in it is formatting, a lint attribute
 [Changelog entries](CONTRIBUTING.md#changelog-entries) states that exception.
 That section gives the name, the types and the draft check.
 [`towncrier.toml`](towncrier.toml) gives the types as `directory` values and sets `ignore = []`.
+The draft command is `towncrier build --draft --version <version>`.
 
 ## Version copies
 

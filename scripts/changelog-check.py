@@ -3,7 +3,8 @@
 
 CHANGELOG.md says a minor bump is a feature and a patch is a fix. Nothing
 tied the two together: towncrier puts every `feature` fragment in a
-"Features" section whatever version `towncrier build --version` is given,
+"Features" section whatever version
+`towncrier build --draft --version <version>` is given,
 so v0.45.4, a patch, shipped a Features section of eight entries. This
 reads the workspace version, the changelog and the pending fragments and
 checks:
@@ -22,6 +23,11 @@ checks:
    heading in `CHANGELOG.md`, that heading's version and its date. The
    newest heading is the highest version. A release that moves the heading
    and leaves the citation on the previous version or date fails here.
+5. Two pending fragments do not share a key. The key is the issue, the
+   category and the counter. An all-digit issue folds through `int`.
+   An issue that starts with `+` is cleared and the counter comes from
+   a per-category count that starts at 0. A digit `int` cannot read is
+   an error that names the file.
 
 Releases up to and including BASELINE shipped before this check and are not
 held to rule 1. Many of them, 0.45.4 among them, have a Features section
@@ -30,15 +36,18 @@ under a patch number, and they are tagged. BASELINE does not move.
     python3 scripts/changelog-check.py
     python3 scripts/changelog-check.py --selftest
 
+The draft command in this repo is `towncrier build --draft --version <version>`.
 Run it from the checkout root.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tempfile
 import tomllib
+from fnmatch import fnmatch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,29 +64,107 @@ SECTION = re.compile(r"^### (.+?)\s*$")
 ADVISORY = re.compile(r"\b(RUSTSEC-\d{4}-\d{4}|GHSA(?:-[0-9a-z]{4}){3}|CVE-\d{4}-\d{4,})\b", re.I)
 
 
-def compile_fragment() -> re.Pattern[str]:
+def load_fragment_config() -> tuple[tuple[str, ...], str, set[str]]:
     with open(ROOT / "towncrier.toml", "rb") as handle:
         loaded = tomllib.load(handle)
-    entries = loaded["tool"]["towncrier"]["type"]
-    names = [entry["directory"] for entry in entries]
-    kind = "|".join(re.escape(name) for name in names)
-    return re.compile(
-        rf"^(?P<issue>.*)\.(?P<type>{kind})(?:\.\d+)?(?:\..*)?\Z",
-        re.DOTALL,
-    )
+    tool = loaded["tool"]["towncrier"]
+    names = tuple(entry["directory"] for entry in tool["type"])
+    prefix = tool.get("orphan_prefix", "+")
+    skip = {
+        ".gitignore",
+        ".gitkeep",
+        ".keep",
+        "readme",
+        "readme.md",
+        "readme.rst",
+    }
+    skip.update(name.lower() for name in (tool.get("ignore") or []))
+    return names, prefix, skip
 
 
-# `FRAGMENT` ends with `\Z`. `fullmatch` covers the whole
-# file name. The type is the rightmost `.`-separated part
-# that equals a `directory` value in `towncrier.toml` and
-# has a part before it. A counter and a suffix may follow
-# that part. A trailing newline stays on the last part, so
-# `123.feature.bugfix\n` is a `feature` fragment and
-# `123.feature\n` is unread. An empty issue matches. A
-# newline in the issue matches. `.feature.rst` and
-# `123.feature` are `feature` fragments.
-# `123.feature.bugfix.md` is a `bugfix` fragment.
-FRAGMENT = compile_fragment()
+TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES = load_fragment_config()
+
+
+def skipped(name: str) -> bool:
+    """`.gitignore`, `.gitkeep`, `.keep`, `readme`, `readme.md` and `readme.rst`.
+
+    Towncrier matches these in any letter case before it parses a name.
+    """
+    lowered = name.lower()
+    return any(fnmatch(lowered, pattern) for pattern in SKIP_NAMES)
+
+
+# The category is the rightmost `.`-separated part that equals a
+# `directory` value in `towncrier.toml` and has a part before it.
+# The issue is the parts before that category, with surrounding
+# whitespace removed. An all-digit issue becomes `str(int(issue))`.
+# The counter starts at 0. It becomes `int(part)` when the next part
+# has `str.isdigit` true. A trailing newline stays on
+# the last part, so `123.feature.bugfix\n` is a `feature` fragment
+# and `123.feature\n` is unread. An empty issue matches. A newline
+# inside the issue matches. `.feature.rst` and `123.feature` are
+# `feature` fragments. `123.feature.bugfix.md` is a `bugfix`
+# fragment. A digit `int` cannot read, such as `²`, raises
+# `ValueError`.
+def parse_fragment_basename(basename: str) -> tuple[str, str, int] | None:
+    parts = basename.split(".")
+    if len(parts) == 1:
+        return None
+    for index in range(len(parts) - 1, 0, -1):
+        if parts[index] not in TYPE_NAMES:
+            continue
+        issue = ".".join(parts[:index]).strip()
+        if issue.isdigit():
+            issue = str(int(issue))
+        counter = 0
+        if len(parts) > index + 1 and parts[index + 1].isdigit():
+            counter = int(parts[index + 1])
+        return issue, parts[index], counter
+    return None
+
+
+def fragment_index(
+    names: list[str],
+) -> tuple[dict[str, tuple[str, str, int]], list[str]]:
+    """Map each parsed name to `(issue, category, counter)`.
+
+    Walk `names` in order. An issue that starts with the orphan
+    prefix is cleared, and the counter comes from a per-category
+    count that starts at 0. The first name keeps a repeated key.
+    A later name adds an error. A digit `int` cannot read adds an
+    error that names the file.
+    """
+    keys: dict[str, tuple[str, str, int]] = {}
+    errors: list[str] = []
+    seen: dict[tuple[str, str, int], str] = {}
+    orphans: dict[str, int] = {}
+    for name in names:
+        if skipped(name):
+            continue
+        try:
+            record = parse_fragment_basename(name)
+        except ValueError:
+            errors.append(
+                f"changelog.d/{name}: a digit in this fragment name cannot be read"
+            )
+            continue
+        if record is None:
+            continue
+        issue, category, counter = record
+        if ORPHAN_PREFIX and issue.startswith(ORPHAN_PREFIX):
+            issue = ""
+            counter = orphans.get(category, 0)
+            orphans[category] = counter + 1
+        key = (issue, category, counter)
+        prior = seen.get(key)
+        if prior is not None:
+            errors.append(
+                f"changelog.d/{name} and changelog.d/{prior} share one fragment key"
+            )
+            continue
+        seen[key] = name
+        keys[name] = key
+    return keys, errors
 
 
 def parse_changelog(text: str):
@@ -127,20 +214,33 @@ def duplicates(entries: list[str]) -> list[str]:
     return problems
 
 
+def collect(directory: Path):
+    """Fragments as `(name, type, text)`, plus key and digit errors.
+
+    The walk order is `os.listdir`, the order `find_fragments` uses.
+    """
+    if not directory.is_dir():
+        return [], []
+    names = [
+        name
+        for name in os.listdir(directory)
+        if (directory / name).is_file()
+    ]
+    keys, errors = fragment_index(names)
+    fragments = []
+    for name in names:
+        key = keys.get(name)
+        if key is None:
+            continue
+        text = (directory / name).read_text(encoding="utf-8")
+        fragments.append((name, key[1], text))
+    return fragments, errors
+
+
 def pending(directory: Path):
     """Fragments as (name, type, text)."""
-    found = []
-    if not directory.is_dir():
-        return found
-    for path in sorted(directory.iterdir()):
-        # `.gitignore`, `.gitkeep`, `.keep`, `readme`,
-        # `readme.md` and `readme.rst` have no `directory`
-        # part, in any letter case. `fullmatch` leaves them
-        # unread.
-        match = FRAGMENT.fullmatch(path.name)
-        if match:
-            found.append((path.name, match.group("type"), path.read_text(encoding="utf-8")))
-    return found
+    fragments, _errors = collect(directory)
+    return fragments
 
 
 def newest_release(releases):
@@ -345,6 +445,135 @@ def selftest() -> int:
             f"selftest {mark}: towncrier skip names stay unread: "
             f"{len(found)} fragment(s)"
         )
+
+    def files_case(label: str, names: tuple[str, ...], want: int, kind: str) -> None:
+        nonlocal bad
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in names:
+                (root / name).write_text(f"Body for {name}.\n", encoding="utf-8")
+            found, name_errors = collect(root)
+            got = len(check("1.3.0", top + clean, found)) + len(name_errors)
+            text = "\n".join(name_errors)
+            if kind == "digit":
+                kind_ok = (
+                    len(name_errors) == want
+                    and "cannot be read" in text
+                    and all(name in text for name in names)
+                )
+            elif kind == "key":
+                kind_ok = (
+                    len(name_errors) == want
+                    and "share one fragment key" in text
+                    and all(name in text for name in names)
+                )
+            else:
+                kind_ok = name_errors == []
+            mark = "ok" if got == want and kind_ok else "WRONG"
+            bad += mark == "WRONG"
+            print(f"selftest {mark}: {label}: {got} problem(s)")
+
+    file_cases = [
+        ("leading zeros clash", ("007.feature.md", "7.feature.md"), 1, "key"),
+        (
+            "leading zeros with another counter",
+            ("007.feature.md", "7.feature.1.md"),
+            0,
+            "ok",
+        ),
+        (
+            "orphan fragments stay distinct",
+            ("+a.feature.md", "+a.feature.0.md"),
+            0,
+            "ok",
+        ),
+        (
+            "orphan key clashes with an empty issue",
+            (".feature.md", "+a.feature.md"),
+            1,
+            "key",
+        ),
+        (
+            "missing counter clashes with counter zero",
+            ("123.feature.md", "123.feature.0.md"),
+            1,
+            "key",
+        ),
+        (
+            "counter one stays distinct",
+            ("123.feature.md", "123.feature.1.md"),
+            0,
+            "ok",
+        ),
+        ("fullwidth digits clash", ("７.feature.md", "7.feature.md"), 1, "key"),
+        (
+            "fullwidth digits stay distinct",
+            ("７.feature.md", "8.feature.md"),
+            0,
+            "ok",
+        ),
+        ("superscript counter", ("123.feature.².md",), 1, "digit"),
+        ("superscript issue", ("².feature.md",), 1, "digit"),
+        ("circled digit issue", ("①.feature.md",), 1, "digit"),
+        (
+            "stripped newline shares the issue",
+            ("123\n.feature.md", "123.feature.md"),
+            1,
+            "key",
+        ),
+    ]
+    for label, names, want, kind in file_cases:
+        files_case(label, names, want, kind)
+
+    indexed = [
+        (
+            "folded leading zeros",
+            ["007.feature.md", "7.feature.1.md"],
+            {
+                "007.feature.md": ("7", "feature", 0),
+                "7.feature.1.md": ("7", "feature", 1),
+            },
+            0,
+        ),
+        (
+            "orphan counters in list order",
+            ["+a.feature.md", "+a.feature.0.md"],
+            {
+                "+a.feature.md": ("", "feature", 0),
+                "+a.feature.0.md": ("", "feature", 1),
+            },
+            0,
+        ),
+        (
+            "orphan then empty issue",
+            ["+a.feature.md", ".feature.md"],
+            {"+a.feature.md": ("", "feature", 0)},
+            1,
+        ),
+        (
+            "empty issue then orphan",
+            [".feature.md", "+a.feature.md"],
+            {".feature.md": ("", "feature", 0)},
+            1,
+        ),
+        (
+            "fullwidth decimal issue",
+            ["７.bugfix.md"],
+            {"７.bugfix.md": ("7", "bugfix", 0)},
+            0,
+        ),
+        (
+            "fullwidth decimal counter",
+            ["7.feature.１.md", "7.feature.1.md"],
+            {"7.feature.１.md": ("7", "feature", 1)},
+            1,
+        ),
+    ]
+    for label, names, want_keys, want_errors in indexed:
+        keys, errors = fragment_index(names)
+        mark = "ok" if keys == want_keys and len(errors) == want_errors else "WRONG"
+        bad += mark == "WRONG"
+        print(f"selftest {mark}: {label}: {len(errors)} problem(s)")
     return 1 if bad else 0
 
 
@@ -355,10 +584,11 @@ def main() -> int:
         print(__doc__)
         return 2
     version = workspace_version()
-    errors = check(
+    fragments, name_errors = collect(ROOT / "changelog.d")
+    errors = name_errors + check(
         version,
         (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"),
-        pending(ROOT / "changelog.d"),
+        fragments,
         (ROOT / "CITATION.cff").read_text(encoding="utf-8"),
     )
     for error in errors:
