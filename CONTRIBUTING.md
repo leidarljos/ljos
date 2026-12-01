@@ -4,6 +4,8 @@
 
 Do not edit `CHANGELOG.md` in a pull request.
 Add one fragment per change under `changelog.d/`, named `<PR number>.<type>.md`.
+A change needs no fragment when every edit in it is formatting, a lint attribute such as `#[expect(clippy::disallowed_methods)]`, or a CI-only fix with no user-visible effect.
+`scripts/changelog-check.py` passes that change with no file under `changelog.d/`.
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 A second fragment for the same number and type is `<PR number>.<type>.1.md`, then `.2`, and so on.
