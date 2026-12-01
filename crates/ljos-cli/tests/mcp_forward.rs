@@ -123,7 +123,15 @@ fn wait_exec_open(fd: i32) {
             events: libc::POLLIN,
             revents: 0,
         };
-        let ms = i32::try_from(left.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+        // `poll` takes milliseconds. `Duration::as_millis` truncates.
+        // Adding 999_999 ns rounds a nonzero remainder up.
+        let ms = i32::try_from(
+            left.checked_add(std::time::Duration::from_nanos(999_999))
+                .unwrap_or(left)
+                .as_millis()
+                .min(i32::MAX as u128),
+        )
+        .unwrap_or(i32::MAX);
         // SAFETY: one pollfd for the inotify descriptor this test owns.
         let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
         if rc == 0 {

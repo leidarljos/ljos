@@ -777,6 +777,32 @@ fn drive_accepts(steps: Vec<AcceptWait>) {
     });
 }
 
+/// Milliseconds for `poll`.
+///
+/// `Duration::as_millis` truncates. Adding 999_999 ns before that
+/// conversion rounds a nonzero remainder up to the next millisecond.
+/// An exact number of milliseconds stays on that number.
+/// `i32::try_from` returns `Err` past `i32::MAX`, and
+/// `unwrap_or(i32::MAX)` turns that into the cap.
+fn poll_timeout_ms(left: Duration) -> i32 {
+    let ms = left
+        .checked_add(Duration::from_nanos(999_999))
+        .unwrap_or(left)
+        .as_millis();
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
+#[test]
+fn a_sub_millisecond_poll_remainder_rounds_up() {
+    assert_eq!(
+        (
+            poll_timeout_ms(Duration::from_micros(1)),
+            poll_timeout_ms(Duration::from_millis(5)),
+        ),
+        (1, 5)
+    );
+}
+
 fn buffered_response(client: &mut TcpStream) -> String {
     client
         .set_nonblocking(true)
@@ -797,9 +823,9 @@ fn buffered_response(client: &mut TcpStream) -> String {
             events: libc::POLLIN,
             revents: 0,
         };
-        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        let ms = poll_timeout_ms(left);
         // SAFETY: `pfd` is one pollfd for this client. The timeout is the
-        // milliseconds still left, at most 2s.
+        // time left rounded up to a whole millisecond, at most 2000.
         let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
         if ready == 0 {
             break;
