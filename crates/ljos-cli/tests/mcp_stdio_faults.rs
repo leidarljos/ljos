@@ -1617,11 +1617,11 @@ fn response_within(client: &mut TcpStream, bound: Duration) -> String {
 /// this test spawns its accept thread and before `StopJoin` exists.
 /// `StopJoin` covers panics once the `StopJoin` value exists.
 /// When `recv_timeout` returns `Timeout`, the test drops the `JoinHandle` and then panics.
-/// That drop detaches the thread. `StopJoin::drop` stores `stop`, connects,
+/// That drop detaches the thread. `StopJoin::drop` stores `stop`, calls `connect`,
 /// and `take()` returns `None`, so the drop ends there.
 #[test]
 fn serve_until_stop_answers_after_wouldblock() {
-    /// Sets `stop` and joins the accept thread when the handle is still here.
+    /// Sets `stop` and calls `join` on the accept thread when the handle is still here.
     /// The timeout arm takes the handle out and drops it before `panic!`.
     struct StopJoin {
         stop: Arc<std::sync::atomic::AtomicBool>,
@@ -1632,8 +1632,10 @@ fn serve_until_stop_answers_after_wouldblock() {
     impl Drop for StopJoin {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Release);
-            // A connect wakes `poll`. The timeout is 20ms. The stream then
-            // closes, so a blocking read on the accepted socket returns.
+            // `connect` wakes `poll` while the server still waits in
+            // `wait_accept`. The timeout is 20ms. In that `wait_accept`
+            // case the stream then closes, so a blocking read on the
+            // accepted socket returns.
             let _ = TcpStream::connect(("127.0.0.1", self.port));
             // `join` runs when the handle is still here. The timeout arm
             // drops the handle before `panic!`, and that drop detaches the thread.
@@ -1658,18 +1660,29 @@ fn serve_until_stop_answers_after_wouldblock() {
         let _ = done_tx.send(());
     });
     // `release_second()` runs on the normal path before the later asserts.
-    // A panic at the `entered` assert happens before any paused `accept`.
-    // This guard covers asserts after the server thread is spawned and
-    // `StopJoin` is built. `StopJoin::drop` stores `stop` and connects
-    // to the port, and it joins when `take()` returns the `JoinHandle`.
-    // The connect wakes `poll` only when the accept thread is still
-    // serving (the timeout path or an unwind) and waits in `wait_accept`.
-    // On the passing path the thread has already been joined, and the
-    // connect lands on the socket `drainer` keeps open with `try_clone`
-    // without waking anyone.
+    // `wait_take` can return false and release the mutex before the
+    // `assert!`, and `pause_second` can set `entered` in that gap, so the
+    // `entered` assert can panic during a paused `accept`.
+    // A panic during the paused `accept` (the `entered` assert, the
+    // `set_nonblocking` `expect`, or the `panic!`) unwinds `ReleaseSecond`
+    // first, and `release_second` notifies `TAKE_CV` before `StopJoin::drop`
+    // calls `connect`.
+    // `StopJoin::drop` stores `stop` and calls
+    // `connect` to the port, and it calls `join` when `take()` returns
+    // the `JoinHandle`.
+    // `connect` wakes `poll` while the accept thread is still serving
+    // (the timeout path, or an unwind after `StopJoin` is built and
+    // before `join`) and waits in `wait_accept`.
+    // On the passing path the test calls `join` and then
+    // `.expect("the accept loop panicked")`. `join` returns only after
+    // the accept thread has finished, so the `join().expect` unwind and
+    // the passing-path drop run with the thread already joined and
+    // `server` taken. `connect` then lands on the socket that `drainer`
+    // keeps open with `try_clone`. The joined thread has left
+    // `wait_accept`.
     // The earlier `dlsym` assert in `load_next`, reached from
     // `prepare_accept_symbol`, fails before this test spawns its accept
-    // thread at `thread::spawn` and before `StopJoin` is built.
+    // thread at `std::thread::spawn` and before `StopJoin` is built.
     let mut stop_join = StopJoin {
         stop: Arc::clone(&stop),
         port,
@@ -1681,8 +1694,8 @@ fn serve_until_stop_answers_after_wouldblock() {
     std::thread::sleep(Duration::from_millis(50));
     // `ReleaseSecond::drop` calls `release_second`. The timeout arm takes
     // the handle out of `StopJoin`, drops it (that drop detaches the
-    // thread) and panics. On that unwind `StopJoin::drop` stores `stop`,
-    // connects to wake `poll`, and then `take()` returns `None`.
+    // thread) and panics. The doc comment on this test states the
+    // `StopJoin::drop` steps for that `Timeout` unwind.
     let _release = ReleaseSecond;
     arm_second(fd);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
