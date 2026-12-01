@@ -28,6 +28,14 @@ checks:
    An issue that starts with `+` is cleared and the counter comes from
    a per-category count that starts at 0. A digit `int` cannot read is
    an error that names the file.
+6. When `ignore` is set, a name outside the skip set whose category is
+   absent from the configured types is an error that names the file.
+   `towncrier.toml` sets `ignore = []`, and `build.py` passes
+   `strict=(config.ignore is not None)`. The skip set holds
+   `.gitignore`, `.gitkeep`, `.keep`, `readme`, `readme.md`,
+   `readme.rst` and each `ignore` entry, matched through `fnmatch` on
+   the lower-cased name, for files and directories alike. Any other
+   directory from `os.listdir` is an error that names it.
 
 Releases up to and including BASELINE shipped before this check and are not
 held to rule 1. Many of them, 0.45.4 among them, have a Features section
@@ -64,7 +72,7 @@ SECTION = re.compile(r"^### (.+?)\s*$")
 ADVISORY = re.compile(r"\b(RUSTSEC-\d{4}-\d{4}|GHSA(?:-[0-9a-z]{4}){3}|CVE-\d{4}-\d{4,})\b", re.I)
 
 
-def load_fragment_config() -> tuple[tuple[str, ...], str, set[str]]:
+def load_fragment_config() -> tuple[tuple[str, ...], str, set[str], bool]:
     with open(ROOT / "towncrier.toml", "rb") as handle:
         loaded = tomllib.load(handle)
     tool = loaded["tool"]["towncrier"]
@@ -78,11 +86,16 @@ def load_fragment_config() -> tuple[tuple[str, ...], str, set[str]]:
         "readme.md",
         "readme.rst",
     }
-    skip.update(name.lower() for name in (tool.get("ignore") or []))
-    return names, prefix, skip
+    # `build.py` sets `strict=(config.ignore is not None)`. An empty
+    # `ignore` list leaves the skip set unchanged and turns strict on.
+    ignore = tool["ignore"] if "ignore" in tool else None
+    if ignore:
+        skip.update(name.lower() for name in ignore)
+    return names, prefix, skip, ignore is not None
 
 
-TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES = load_fragment_config()
+# `ignore = []` is a list, so strict mode is on for this checkout.
+TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT = load_fragment_config()
 
 
 def skipped(name: str) -> bool:
@@ -99,13 +112,12 @@ def skipped(name: str) -> bool:
 # The issue is the parts before that category, with surrounding
 # whitespace removed. An all-digit issue becomes `str(int(issue))`.
 # The counter starts at 0. It becomes `int(part)` when the next part
-# has `str.isdigit` true. A trailing newline stays on
-# the last part, so `123.feature.bugfix\n` is a `feature` fragment
-# and `123.feature\n` is unread. An empty issue matches. A newline
-# inside the issue matches. `.feature.rst` and `123.feature` are
-# `feature` fragments. `123.feature.bugfix.md` is a `bugfix`
-# fragment. A digit `int` cannot read, such as `²`, raises
-# `ValueError`.
+# has `str.isdigit` true. A trailing newline stays on the last part,
+# so `123.feature.bugfix\n` is a `feature` fragment. `123.feature\n`
+# has no category. An empty issue matches. A newline inside the issue
+# matches. `.feature.rst` and `123.feature` are `feature` fragments.
+# `123.feature.bugfix.md` is a `bugfix` fragment. A digit `int` cannot
+# read, such as `²`, raises `ValueError`.
 def parse_fragment_basename(basename: str) -> tuple[str, str, int] | None:
     parts = basename.split(".")
     if len(parts) == 1:
@@ -132,7 +144,9 @@ def fragment_index(
     prefix is cleared, and the counter comes from a per-category
     count that starts at 0. The first name keeps a repeated key.
     A later name adds an error. A digit `int` cannot read adds an
-    error that names the file.
+    error that names the file. In strict mode, a name outside the
+    skip set whose category is absent adds an error that names the
+    file.
     """
     keys: dict[str, tuple[str, str, int]] = {}
     errors: list[str] = []
@@ -149,6 +163,8 @@ def fragment_index(
             )
             continue
         if record is None:
+            if STRICT:
+                errors.append(f"changelog.d/{name}: invalid news fragment name")
             continue
         issue, category, counter = record
         if ORPHAN_PREFIX and issue.startswith(ORPHAN_PREFIX):
@@ -215,24 +231,28 @@ def duplicates(entries: list[str]) -> list[str]:
 
 
 def collect(directory: Path):
-    """Fragments as `(name, type, text)`, plus key and digit errors.
+    """Fragments as `(name, type, text)`, plus key, digit and name errors.
 
     The walk order is `os.listdir`, the order `find_fragments` uses.
+    A directory whose name parses to a key is an error that names
+    it. A directory with a skipped name, such as `.gitkeep` or
+    `README.md`, stays skipped as `find_fragments` skips it.
     """
     if not directory.is_dir():
         return [], []
-    names = [
-        name
-        for name in os.listdir(directory)
-        if (directory / name).is_file()
-    ]
+    names = list(os.listdir(directory))
     keys, errors = fragment_index(names)
     fragments = []
     for name in names:
+        path = directory / name
         key = keys.get(name)
+        if path.is_dir():
+            if key is not None:
+                errors.append(f"changelog.d/{name}: reading this directory fails")
+            continue
         if key is None:
             continue
-        text = (directory / name).read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
         fragments.append((name, key[1], text))
     return fragments, errors
 
@@ -408,15 +428,59 @@ def selftest() -> int:
             bad += mark == "WRONG"
             print(f"selftest {mark}: {label}: {got} problem(s)")
 
+    reported_names = (
+        ("trailing newline is reported", "123.feature\n"),
+        ("notes.txt is reported", "notes.txt"),
+        ("swapped type is reported", "feature.124"),
+        ("template name is reported", "default.md"),
+    )
+    for label, name in reported_names:
+        with tempfile.TemporaryDirectory() as directory:
+            fragment = Path(directory) / name
+            fragment.write_text("A fragment.\n", encoding="utf-8")
+            found, name_errors = collect(Path(directory))
+            text = "\n".join(name_errors)
+            got = len(name_errors)
+            mark = (
+                "ok"
+                if found == []
+                and got == 1
+                and name in text
+                and "invalid news fragment name" in text
+                else "WRONG"
+            )
+            bad += mark == "WRONG"
+            print(f"selftest {mark}: {label}: {got} problem(s)")
+
     with tempfile.TemporaryDirectory() as directory:
-        name = "123.feature\n"
-        fragment = Path(directory) / name
-        fragment.write_text("A fragment.\n", encoding="utf-8")
-        found = pending(Path(directory))
-        got = len(check("1.2.4", top + clean, found))
-        mark = "ok" if found == [] and got == 0 else "WRONG"
+        root = Path(directory)
+        (root / "7.feature.md").mkdir()
+        found, name_errors = collect(root)
+        text = "\n".join(name_errors)
+        got = len(name_errors)
+        mark = (
+            "ok"
+            if found == []
+            and got == 1
+            and "7.feature.md" in text
+            and "reading this directory fails" in text
+            else "WRONG"
+        )
         bad += mark == "WRONG"
-        print(f"selftest {mark}: trailing newline is unread: {got} problem(s)")
+        print(f"selftest {mark}: directory is reported: {got} problem(s)")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / ".gitkeep").write_text("", encoding="utf-8")
+        (root / "README.md").write_text("Notes.\n", encoding="utf-8")
+        found, name_errors = collect(root)
+        got = len(found) + len(name_errors)
+        mark = "ok" if got == 0 else "WRONG"
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: .gitkeep and README.md stay skipped: "
+            f"{got} problem(s)"
+        )
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -438,12 +502,13 @@ def selftest() -> int:
             "ReadMe.Rst",
         ):
             (root / name).write_text("skip\n", encoding="utf-8")
-        found = pending(root)
-        mark = "ok" if found == [] else "WRONG"
+        found, name_errors = collect(root)
+        got = len(found) + len(name_errors)
+        mark = "ok" if got == 0 else "WRONG"
         bad += mark == "WRONG"
         print(
             f"selftest {mark}: towncrier skip names stay unread: "
-            f"{len(found)} fragment(s)"
+            f"{got} fragment(s)"
         )
 
     def files_case(label: str, names: tuple[str, ...], want: int, kind: str) -> None:
