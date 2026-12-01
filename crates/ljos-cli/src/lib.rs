@@ -54084,7 +54084,16 @@ unsafe fn wait_holding(fd: libc::c_int) {
 #[cfg(target_os = "linux")]
 unsafe fn close_all_but(keep: libc::c_int) -> bool {
     let keep = keep as libc::c_uint;
-    let below = keep <= 3 || libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep - 1, 0) == 0;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "close_range closes descriptors; it does not publish a file"
+    )]
+    let below =
+        keep <= 3 || libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep - 1, 0) == 0;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "close_range closes descriptors; it does not publish a file"
+    )]
     let above = libc::syscall(libc::SYS_close_range, keep.max(2) + 1, libc::c_uint::MAX, 0) == 0;
     below && above
 }
@@ -71884,6 +71893,10 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ljos-commit.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -71891,6 +71904,10 @@ mod tests {
             .unwrap();
         // The command leaves a child running, as git leaves its credential
         // cache daemon, and exits 7.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & exit 7"])
             .stdin(std::process::Stdio::null());
@@ -71899,12 +71916,23 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         drop(file);
         let status = child.wait().unwrap();
-        assert_eq!(status.code(), Some(7), "the holder exits with the command's status");
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "the holder exits with the command's status"
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "the holder waited for the helper"
         );
-        let again = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let again = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         // SAFETY: flock on a descriptor this test owns.
         let free = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
         assert!(free, "the helper still holds the lock");
@@ -81005,7 +81033,8 @@ mod tests {
             let err = anyhow::anyhow!("claimdag failed (exit 1): {why}");
             assert!(node_missing(&err), "{why}");
         }
-        let said = format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
+        let said =
+            format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
         assert!(unheld_refusal(&said).is_some(), "{said}");
         for why in ["get: status done", "lock held by another writer", ""] {
             assert!(!claim_node_unknown(why), "{why}");
