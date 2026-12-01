@@ -42919,8 +42919,21 @@ fn node_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let text = cause.to_string();
         text.strip_prefix(PREFIX)
-            .is_some_and(|why| why == "not found" || claim_graph_absent(why).is_some())
+            .is_some_and(|why| claim_node_unknown(why) || claim_graph_absent(why).is_some())
     })
+}
+
+/// `true` when `said` is claimdag naming a node its graph does not hold:
+/// `not found`, or `VERB: unknown id HEX. claimdag list --all` as claimdag
+/// 0.9 words it. The graph sits in the runtime directory, so a reboot
+/// empties it while the tracker keeps every id.
+fn claim_node_unknown(said: &str) -> bool {
+    let said = said.trim();
+    said == "not found"
+        || said
+            .split_once(": ")
+            .map_or(said, |(_, rest)| rest)
+            .starts_with("unknown id ")
 }
 
 /// The memories a task activates: the pack's island around the cue. With
@@ -44503,7 +44516,9 @@ fn graph_holds(issue: &str) -> bool {
         Ok(_) => true,
         Err(err) => {
             let text = format!("{err:#}");
-            !(text.contains("not found") || text.contains("no work graph"))
+            !(text.contains("not found")
+                || text.contains(": unknown id ")
+                || text.contains("no work graph"))
         }
     }
 }
@@ -44675,7 +44690,7 @@ fn finished_release_refusal(text: &str) -> bool {
 fn unheld_refusal(text: &str) -> Option<&str> {
     let (_, said) = text.rsplit_once("release: ")?;
     let said = said.trim();
-    (said.starts_with("status ") || said == "not found").then_some(said)
+    (said.starts_with("status ") || claim_node_unknown(said)).then_some(said)
 }
 
 /// Drop the tracker's claim on `issue` when `holder` holds it. The claim
@@ -49670,7 +49685,7 @@ pub fn sitting_stream_started(
     }
     let mut out = String::new();
     let _claim_mark = ClaimGraphMark;
-    let (down, claim_missed, next) = sitting_hard_down();
+    let (down, claim_missed, next, why) = sitting_hard_down();
     let mut deferred =
         match sitting_budget_left("the deed, tracker and claim-graph checks", budget.total) {
             Ok(()) => None,
@@ -49678,8 +49693,11 @@ pub fn sitting_stream_started(
         };
     if !down.is_empty() {
         bail!(
-            "sitting: {} does not answer; nothing was claimed, so run `{next}`.",
-            down.join(", ")
+            "sitting: {} does not answer; nothing was claimed, so run `{next}`.{}",
+            down.join(", "),
+            why.iter()
+                .map(|line| format!("\n  {line}"))
+                .collect::<String>()
         );
     }
     let title = match issue_title(issue) {
@@ -50223,7 +50241,7 @@ fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
 /// graph is asked for about two seconds; if it does not answer, the
 /// sitting still stamps the tracker. None of the three is a pack read.
 /// A `warn` tracker row answered: unpushed commits do not refuse the claim.
-fn sitting_hard_down() -> (Vec<String>, bool, &'static str) {
+fn sitting_hard_down() -> (Vec<String>, bool, &'static str, Vec<String>) {
     let mut rows = Vec::new();
     for (name, bin, args) in [
         ("deed store", "deedar", &["log", "head"][..]),
@@ -50266,12 +50284,19 @@ fn sitting_hard_down() -> (Vec<String>, bool, &'static str) {
     if claim_missed {
         CLAIM_GRAPH_DOWN.with(|cell| cell.set(true));
     }
-    let down = failing_for_sitting(&rows)
+    let down: Vec<String> = failing_for_sitting(&rows)
         .into_iter()
         .filter(|name| *name != "claim graph")
         .map(str::to_string)
         .collect();
-    (down, claim_missed, sitting_next_command(&rows))
+    // What each refused store said. A tracker whose mirrors disagree answers
+    // and is still refused, and only its state says so.
+    let why = rows
+        .iter()
+        .filter(|row| down.iter().any(|name| name == row.name) && !row.state.is_empty())
+        .map(|row| format!("{}: {}", row.name, row.state))
+        .collect();
+    (down, claim_missed, sitting_next_command(&rows), why)
 }
 
 /// The command a refused sitting names. A deed store nobody has made yet is
@@ -50521,7 +50546,9 @@ fn complete_with_grant(
         Err(e) => {
             let text = e.to_string();
             let missing = gen.is_none()
-                && (text.contains("not found") || claim_graph_absent(&text).is_some());
+                && (text.contains("not found")
+                    || text.contains(": unknown id ")
+                    || claim_graph_absent(&text).is_some());
             if !missing {
                 return Err(e);
             }
@@ -52999,9 +53026,9 @@ fn board_project(board: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The file that holds `issue` on the split board `board`: the name vissue
-/// wrote it under ([`vissue_ledger_file_name`]), else its name in the
-/// layout ([`ledger_file_name`]). `None` when neither is there.
+/// The file that holds `issue` on the split board `board`: the name
+/// vissue wrote it under ([`vissue_ledger_file_name`]), else its name in
+/// the layout ([`ledger_file_name`]). `None` when neither is there.
 fn ledger_issue_file(board: &Path, issue: &str) -> Option<PathBuf> {
     let dir = board.parent()?.join("issues");
     let written = dir.join(vissue_ledger_file_name(issue));
@@ -53904,11 +53931,13 @@ pub(crate) fn git_text_index_busy(said: &str) -> bool {
 }
 
 /// `git push` as its own process. The child takes [`TRACKER_LOCK`] with
-/// `flock(2)` and keeps that descriptor across exec, so the lock covers the
-/// push and its hook and drops when git exits. macOS has the syscall and
-/// does not ship the `flock` command, which is why a shell `flock -w` held
-/// nothing there. The wait is [`TRACKER_FLOCK_WAIT_SECS`]. A lock that is
-/// still held when that wait ends does not stop the push.
+/// `flock(2)`, forks, and waits: git runs in the fork without the descriptor,
+/// so the lock covers the push and its hook and drops when git exits. A
+/// helper git leaves running, such as `git credential-cache--daemon` on an
+/// https remote, cannot keep the lock. macOS has the syscall and does not
+/// ship the `flock` command, which is why a shell `flock -w` held nothing
+/// there. The wait is [`TRACKER_FLOCK_WAIT_SECS`]. A lock that is still held
+/// when that wait ends does not stop the push.
 fn spawn_background_push(
     dir: &Path,
     remote: &str,
@@ -53916,7 +53945,6 @@ fn spawn_background_push(
     out: std::fs::File,
 ) -> std::io::Result<std::process::Child> {
     use std::os::unix::io::AsRawFd;
-    use std::os::unix::process::CommandExt;
     let args = tracker_push::push_args_explicit(remote, branch);
     let mut push = git_cmd();
     push.current_dir(dir)
@@ -53940,26 +53968,35 @@ fn spawn_background_push(
             .ok()
     });
     if let Some(file) = &lock {
-        let fd = file.as_raw_fd();
-        let wait = TRACKER_FLOCK_WAIT_SECS;
-        // SAFETY: `pre_exec` runs in the forked child before exec. The
-        // closure only issues syscalls. `fd` is open in this process until
-        // `spawn` returns, so the child inherits it.
-        unsafe {
-            push.pre_exec(move || {
-                hold_inherited_lock(fd, wait);
-                Ok(())
-            });
-        }
+        hold_lock_while_child_runs(&mut push, file.as_raw_fd(), TRACKER_FLOCK_WAIT_SECS);
     }
     let spawned = push.spawn();
     drop(lock);
     spawned
 }
 
-/// Take an exclusive `flock(2)` on `fd` and clear close-on-exec so the
-/// descriptor, and the lock, survive exec. After `wait_secs` the descriptor
-/// is closed and the push runs without the lock.
+/// Make `cmd` run under an exclusive `flock(2)` on `fd`, a descriptor open in
+/// this process until `cmd` is spawned. The process `spawn` returns is the
+/// holder: it exits with the command's status.
+fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, wait_secs: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `pre_exec` runs in the forked child before exec. The closure
+    // only issues syscalls. `fd` is open in this process until `spawn`
+    // returns, so the child inherits it.
+    unsafe {
+        cmd.pre_exec(move || {
+            hold_inherited_lock(fd, wait_secs);
+            Ok(())
+        });
+    }
+}
+
+/// Take an exclusive `flock(2)` on `fd`, then fork. The fork returns and goes
+/// on to exec with `fd` closed. This process keeps `fd`, waits for the fork,
+/// and exits with its status, so the lock lasts exactly as long as the
+/// command and no process the command starts can inherit it. After
+/// `wait_secs` without the lock the descriptor is closed and the command
+/// runs unlocked.
 ///
 /// # Safety
 ///
@@ -53969,7 +54006,7 @@ unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
     let mut left_ms = wait_secs.saturating_mul(1_000);
     loop {
         if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
-            libc::fcntl(fd, libc::F_SETFD, 0);
+            wait_holding(fd);
             return;
         }
         if left_ms == 0 {
@@ -53984,6 +54021,77 @@ unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
         libc::nanosleep(&req, std::ptr::null_mut());
         left_ms -= step;
     }
+}
+
+/// Fork with the lock on `fd` held. Returns in the fork, where `fd` is
+/// closed. The caller's process never returns: it waits and exits with the
+/// fork's status. When the fork fails, the descriptor is left open across
+/// exec, so the command itself holds the lock.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+unsafe fn wait_holding(fd: libc::c_int) {
+    let pid = libc::fork();
+    if pid < 0 {
+        libc::fcntl(fd, libc::F_SETFD, 0);
+        return;
+    }
+    if pid == 0 {
+        libc::close(fd);
+        return;
+    }
+    // The holder keeps only the lock and its standard streams. `spawn` in
+    // the grandparent reads a pipe until every copy of its write end is
+    // closed, and this process would hold one until the command ended.
+    if !close_all_but(fd) {
+        // The table can be a billion entries long; descriptors past this
+        // bound stay open, which only delays the caller's `spawn`.
+        let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
+            n if n > 0 && n < 65_536 => n as libc::c_int,
+            _ => 65_536,
+        };
+        let mut other = 3;
+        while other < limit {
+            if other != fd {
+                libc::close(other);
+            }
+            other += 1;
+        }
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        let done = libc::waitpid(pid, &mut status, 0);
+        if done == pid {
+            break;
+        }
+        if done < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            libc::_exit(1);
+        }
+    }
+    if libc::WIFEXITED(status) {
+        libc::_exit(libc::WEXITSTATUS(status));
+    }
+    libc::_exit(128 + libc::WTERMSIG(status));
+}
+
+/// Close every descriptor from 3 up except `keep` with `close_range(2)`.
+/// `false` where the kernel has no such call.
+///
+/// # Safety
+///
+/// Async-signal-safe: one or two raw syscalls and no allocation.
+#[cfg(target_os = "linux")]
+unsafe fn close_all_but(keep: libc::c_int) -> bool {
+    let keep = keep as libc::c_uint;
+    let below = keep <= 3 || libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep - 1, 0) == 0;
+    let above = libc::syscall(libc::SYS_close_range, keep.max(2) + 1, libc::c_uint::MAX, 0) == 0;
+    below && above
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn close_all_but(_keep: libc::c_int) -> bool {
+    false
 }
 
 /// How old an `index.lock` with no git in its checkout must be before ljos
@@ -71771,6 +71879,38 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_the_command_leaves_running_does_not_keep_the_lock() {
+        use std::os::unix::io::AsRawFd;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ljos-commit.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // The command leaves a child running, as git leaves its credential
+        // cache daemon, and exits 7.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & exit 7"])
+            .stdin(std::process::Stdio::null());
+        hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 5);
+        let started = std::time::Instant::now();
+        let mut child = cmd.spawn().unwrap();
+        drop(file);
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7), "the holder exits with the command's status");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the holder waited for the helper"
+        );
+        let again = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        let free = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        assert!(free, "the helper still holds the lock");
+    }
+
+    #[test]
     fn a_second_commit_lock_waits_for_the_first() {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -80854,6 +80994,25 @@ mod tests {
     }
 
     #[test]
+    fn a_node_the_graph_lost_reads_as_missing_in_both_wordings() {
+        let _env_read = crate::test_env_read_lock();
+        let id = "69533437b095cf852401ee14666ba2f2";
+        for why in [
+            "not found".to_string(),
+            format!("get: unknown id {id}. claimdag list --all"),
+        ] {
+            assert!(claim_node_unknown(&why), "{why}");
+            let err = anyhow::anyhow!("claimdag failed (exit 1): {why}");
+            assert!(node_missing(&err), "{why}");
+        }
+        let said = format!("claimdag failed (exit 1): release: unknown id {id}. claimdag list --all");
+        assert!(unheld_refusal(&said).is_some(), "{said}");
+        for why in ["get: status done", "lock held by another writer", ""] {
+            assert!(!claim_node_unknown(why), "{why}");
+        }
+    }
+
+    #[test]
     fn a_ready_line_names_only_the_parts_that_work() {
         let _env_read = crate::test_env_read_lock();
         let tracker = habitat_row(
@@ -81505,8 +81664,8 @@ warn\ttickets\tvissue 0.22.0 root=/t prefix=Software; 3 unpushed; last push refu
         let _env_read = crate::test_env_read_lock();
         let full = "\
 == reclaim
-handed back Software-eiw4: quiet 5678s and no conversation on this host holds it; gen=5
-handed back Omni-hgn2: quiet 5675s and no conversation on this host holds it; gen=7
+handed back proj-eiw4: quiet 5678s and no conversation on this host holds it; gen=5
+handed back demo-hgn2: quiet 5675s and no conversation on this host holds it; gen=7
 kept ljos-au1w: quiet 5521s, but the runner is still running
 could not hand back ljos-bad: the graph refused
 == claim
@@ -81556,7 +81715,7 @@ sync: the remote was not reached
         assert!(!short.contains("within a day"), "{short}");
         assert!(!short.contains("not fetched"), "{short}");
         assert!(!short.contains("16 due"), "{short}");
-        assert!(!short.contains("Software-eiw4"), "{short}");
+        assert!(!short.contains("proj-eiw4"), "{short}");
         assert!(short.contains("ljos-u5he is yours"), "{short}");
         let refused = "tracker git: commit refused: Author identity unknown\n";
         let plain = without_routine_git(refused);
