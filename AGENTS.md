@@ -68,7 +68,7 @@ Add one fragment per change.
 A change needs no fragment when every edit in it is formatting, a lint attribute, or a CI-only fix with no user-visible effect.
 [Changelog entries](CONTRIBUTING.md#changelog-entries) states that exception.
 That section gives the name, the types and the draft check.
-So does [`towncrier.toml`](towncrier.toml).
+[`towncrier.toml`](towncrier.toml) gives the types as `directory` values and sets `ignore = []`.
 
 ## Version copies
 

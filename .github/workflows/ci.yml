@@ -43,8 +43,14 @@ jobs:
           cog -I scripts --check --diff --check-fail-msg='run python3 scripts/ljos_version.py' @cogfiles.txt
   # Draft the fragments at the workspace version, the only one written
   # by hand. towncrier 26.9.0 fails an unparsable fragment name when
-  # `ignore` is set, and fails two files that parse as the same issue
-  # and type. Draft writes nothing.
+  # `ignore` is set. It keys each fragment on its issue, its category
+  # and its counter. The category is the fragment type. The key has no
+  # extension. `<PR number>.<type>.md` is counter 0 and
+  # `<PR number>.<type>.1.md` is counter 1, so that pair passes the
+  # draft. `<PR number>.<type>.0.md` is counter 0, so it and
+  # `<PR number>.<type>.md` fail the draft. `<PR number>.<type>.rst`
+  # is counter 0, so it and `<PR number>.<type>.md` fail the draft.
+  # Draft writes nothing.
   changelog:
     name: changelog fragments
     if: github.ref_type != 'tag'

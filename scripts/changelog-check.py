@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -52,7 +53,31 @@ CITATION_VERSION = re.compile(r'^version:\s*"([^"]+)"\s*$', re.M)
 CITATION_DATE = re.compile(r"^date-released:\s*(\S+)\s*$", re.M)
 SECTION = re.compile(r"^### (.+?)\s*$")
 ADVISORY = re.compile(r"\b(RUSTSEC-\d{4}-\d{4}|GHSA(?:-[0-9a-z]{4}){3}|CVE-\d{4}-\d{4,})\b", re.I)
-FRAGMENT = re.compile(r"^(?P<issue>.+?)\.(?P<type>[a-z]+)(?:\.\d+)?\.md$")
+
+
+def compile_fragment() -> re.Pattern[str]:
+    with open(ROOT / "towncrier.toml", "rb") as handle:
+        loaded = tomllib.load(handle)
+    entries = loaded["tool"]["towncrier"]["type"]
+    names = [entry["directory"] for entry in entries]
+    kind = "|".join(re.escape(name) for name in names)
+    return re.compile(
+        rf"^(?P<issue>.*)\.(?P<type>{kind})(?:\.\d+)?(?:\..*)?\Z",
+        re.DOTALL,
+    )
+
+
+# `FRAGMENT` ends with `\Z`. `fullmatch` covers the whole
+# file name. The type is the rightmost `.`-separated part
+# that equals a `directory` value in `towncrier.toml` and
+# has a part before it. A counter and a suffix may follow
+# that part. A trailing newline stays on the last part, so
+# `123.feature.bugfix\n` is a `feature` fragment and
+# `123.feature\n` is unread. An empty issue matches. A
+# newline in the issue matches. `.feature.rst` and
+# `123.feature` are `feature` fragments.
+# `123.feature.bugfix.md` is a `bugfix` fragment.
+FRAGMENT = compile_fragment()
 
 
 def parse_changelog(text: str):
@@ -108,8 +133,12 @@ def pending(directory: Path):
     if not directory.is_dir():
         return found
     for path in sorted(directory.iterdir()):
-        match = FRAGMENT.match(path.name)
-        if match and path.name != "README.md":
+        # `.gitignore`, `.gitkeep`, `.keep`, `readme`,
+        # `readme.md` and `readme.rst` have no `directory`
+        # part, in any letter case. `fullmatch` leaves them
+        # unread.
+        match = FRAGMENT.fullmatch(path.name)
+        if match:
             found.append((path.name, match.group("type"), path.read_text(encoding="utf-8")))
     return found
 
@@ -239,6 +268,83 @@ def selftest() -> int:
         mark = "ok" if got == want else "WRONG"
         bad += mark == "WRONG"
         print(f"selftest {mark}: {label}: {got} problem(s)")
+
+    with tempfile.TemporaryDirectory() as directory:
+        fragment = Path(directory) / "123.feature.rst"
+        fragment.write_text("A feature.\n", encoding="utf-8")
+        found = pending(Path(directory))
+        got = len(check("1.2.4", top + clean, found))
+        mark = (
+            "ok"
+            if found == [("123.feature.rst", "feature", "A feature.\n")] and got == 1
+            else "WRONG"
+        )
+        bad += mark == "WRONG"
+        print(f"selftest {mark}: rst feature fragment: {got} problem(s)")
+
+    fragment_cases = [
+        ("feature fragment with no suffix", "123.feature", "feature", 1),
+        ("empty issue feature name", ".feature", "feature", 1),
+        ("empty issue feature fragment", ".feature.rst", "feature", 1),
+        ("empty issue feature counter", ".feature.1.md", "feature", 1),
+        ("empty issue removal fragment", ".removal.txt", "removal", 1),
+        ("newline in the issue", "123\n.feature.rst", "feature", 1),
+        ("rightmost type is bugfix", "123.feature.bugfix.md", "bugfix", 0),
+        ("trailing newline reads feature", "123.feature.bugfix\n", "feature", 1),
+        ("trailing newline reads misc", "123.misc.feature\n", "misc", 0),
+    ]
+    for label, name, kind, want in fragment_cases:
+        with tempfile.TemporaryDirectory() as directory:
+            text = "A fragment.\n"
+            fragment = Path(directory) / name
+            fragment.write_text(text, encoding="utf-8")
+            found = pending(Path(directory))
+            got = len(check("1.2.4", top + clean, found))
+            mark = (
+                "ok"
+                if found == [(name, kind, text)] and got == want
+                else "WRONG"
+            )
+            bad += mark == "WRONG"
+            print(f"selftest {mark}: {label}: {got} problem(s)")
+
+    with tempfile.TemporaryDirectory() as directory:
+        name = "123.feature\n"
+        fragment = Path(directory) / name
+        fragment.write_text("A fragment.\n", encoding="utf-8")
+        found = pending(Path(directory))
+        got = len(check("1.2.4", top + clean, found))
+        mark = "ok" if found == [] and got == 0 else "WRONG"
+        bad += mark == "WRONG"
+        print(f"selftest {mark}: trailing newline is unread: {got} problem(s)")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name in (
+            ".gitignore",
+            ".GITIGNORE",
+            ".gitkeep",
+            ".GitKeep",
+            ".keep",
+            ".KEEP",
+            "readme",
+            "README",
+            "ReadMe",
+            "readme.md",
+            "README.md",
+            "ReadMe.Md",
+            "readme.rst",
+            "README.rst",
+            "ReadMe.Rst",
+        ):
+            (root / name).write_text("skip\n", encoding="utf-8")
+        found = pending(root)
+        mark = "ok" if found == [] else "WRONG"
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: towncrier skip names stay unread: "
+            f"{len(found)} fragment(s)"
+        )
     return 1 if bad else 0
 
 

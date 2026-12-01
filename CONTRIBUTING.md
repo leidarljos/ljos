@@ -5,7 +5,7 @@
 Do not edit `CHANGELOG.md` in a pull request.
 Add one fragment per change under `changelog.d/`, named `<PR number>.<type>.md`.
 A change needs no fragment when every edit in it is formatting, a lint attribute such as `#[expect(clippy::disallowed_methods)]`, or a CI-only fix with no user-visible effect.
-`scripts/changelog-check.py` reads `CHANGELOG.md`, `changelog.d/`, the workspace version in `Cargo.toml` and `CITATION.cff`, and never the diff, so a missing fragment is never one of its failures.
+`scripts/changelog-check.py` reads `CHANGELOG.md`, `changelog.d/`, and `[workspace.package].version` from `Cargo.toml`, checks `version` and `date-released` in `CITATION.cff` against the newest heading in `CHANGELOG.md`, and never reads the diff, so a missing fragment is never one of its failures.
 Every other check that script makes in this section still applies.
 Deciding whether a fragment is needed is the contributor's job.
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
