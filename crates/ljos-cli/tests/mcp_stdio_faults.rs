@@ -783,20 +783,42 @@ fn buffered_response(client: &mut TcpStream) -> String {
         .expect("the client reads without waiting");
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    // The reply carries `Connection: close`. The server stream is dropped
+    // after the write. `poll` waits for the client socket, at most 2s, and
+    // this loop reads until EOF.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let mut pfd = libc::pollfd {
             fd: client.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: `pfd` is one pollfd for this client. The timeout is 0.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `pfd` is one pollfd for this client. The timeout is the
+        // milliseconds still left, at most 2s.
+        let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if ready == 0 {
+            break;
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) == 0 {
             break;
         }
         match client.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
         }
     }
     String::from_utf8_lossy(&out).into_owned()
