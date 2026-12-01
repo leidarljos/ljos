@@ -80993,6 +80993,7 @@ mod tests {
 
     #[test]
     fn a_node_the_graph_lost_reads_as_missing_in_both_wordings() {
+        let _env_read = crate::test_env_read_lock();
         let id = "69533437b095cf852401ee14666ba2f2";
         for why in [
             "not found".to_string(),
