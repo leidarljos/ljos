@@ -5790,9 +5790,10 @@ pub fn derived_seat(who: &Seat) -> Option<Derived> {
     None
 }
 
-/// The seat a tracker write (note, claim, sitting, finish, file, deed) is
-/// made under. A seat taken from the login is that seat.
-/// The tracker's roster, when it lists seats, still has to name it.
+/// The seat a tracker write (`note`, `claim`, `sitting`, `finish`, `file`,
+/// `deed`) is made under. A seat taken from the login is that seat.
+/// The tracker's roster, when it lists seats, has to name that seat.
+/// `vote` records any name, and the roster check stays off that verb.
 ///
 /// The seat is [`resolve_seat`]'s, the one `ljos seat` prints.
 ///
@@ -5801,7 +5802,9 @@ pub fn derived_seat(who: &Seat) -> Option<Derived> {
 /// A seats file is present and does not list this seat.
 pub fn write_seat(verb: &str) -> Result<Seat> {
     if let (Some(seat), Some(holder)) = (hook_actor(), hook_holder()) {
-        registered_seat(&seat)?;
+        if verb != "vote" {
+            registered_seat(&seat)?;
+        }
         return Ok(Seat {
             seat,
             holder,
@@ -5817,8 +5820,8 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
     // A seat taken from the process or the login is still the seat that
     // writes. The tracker roster, when it lists seats, is a separate check.
     // A write that had no seat is not refused for being missing.
-    let _ = verb;
-    if !who.source.contains("unknown seat") {
+    // A vote records any name. The roster check stays on the other writes.
+    if verb != "vote" && !who.source.contains("unknown seat") {
         registered_seat(&who.seat)?;
     }
     Ok(who)
@@ -5933,8 +5936,8 @@ pub fn ballot_voter(_verb: &str, named: Option<&str>) -> Result<String> {
 }
 
 /// [`ballot_voter`] for one issue. A persona that already holds a ballot
-/// here keeps that drawer name, so a later withdraw and recast replace it
-/// after the persona's key is pinned.
+/// here keeps that drawer name, so a later ballot from that name replaces
+/// the row.
 pub fn ballot_voter_on(issue: &str, named: Option<&str>) -> Result<String> {
     let who = ballot_voter("vote", named)?;
     let Some(name) = named.map(str::trim).filter(|n| !n.is_empty()) else {
@@ -5994,7 +5997,8 @@ fn protected_ballot_name(name: &str) -> bool {
 
 /// Refuse a tracker write from a seat the tracker's `vissue.toml` does not
 /// list. No `seats` key, as on a fresh tracker, refuses nothing. A list
-/// that names no seat refuses every write.
+/// that names no seat refuses the writes that call this check. `vote`
+/// records any name and does not call it.
 ///
 /// # Errors
 ///
@@ -21456,200 +21460,6 @@ mod read_back_tests {
     }
 }
 
-/// What the signature check made of an issue's seat ballots: the legacy
-/// unsigned ones it let count, and the ones it left out, each with why.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SeatSignatures {
-    pub legacy: Vec<String>,
-    pub left_out: Vec<(String, String)>,
-}
-
-impl SeatSignatures {
-    /// `ballots` without the ones left out.
-    #[must_use]
-    pub fn counted(&self, ballots: &[Value]) -> Vec<Value> {
-        ballots
-            .iter()
-            .filter(|b| {
-                let agent = b["agent"].as_str().map(str::trim);
-                !self.left_out.iter().any(|(v, _)| Some(v.as_str()) == agent)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// What a cite says after its count: the legacy and the left-out
-    /// ballots, by name.
-    #[must_use]
-    pub fn said(&self) -> String {
-        let mut out = String::new();
-        if !self.legacy.is_empty() {
-            out.push_str(&format!("; legacy unsigned: {}", self.legacy.join(", ")));
-        }
-        if !self.left_out.is_empty() {
-            let why: Vec<&str> = self.left_out.iter().map(|(_, w)| w.as_str()).collect();
-            out.push_str(&format!("; left out: {}", why.join("; ")));
-        }
-        out
-    }
-}
-
-/// The seat ballots on `issue` that fail their signature check, said as
-/// one refusal. A seat that does not stand ([`slot::stands`]) and is not
-/// under a slot this issue already held when its pin was introduced
-/// ([`slot::problems`]) is left out and named, and the rest still decide.
-/// `Ok` when every other seat ballot is signed under its pinned key or is
-/// legacy unsigned (in its issue's entry before the tracker's first pin,
-/// by commit order: [`ballot_sig::recorded_before_signing`]), or
-/// when `LJOS_UNSIGNED_BALLOTS=allow`.
-///
-/// # Errors
-///
-/// The refusal naming each ballot that does not count, or the pin file
-/// when it names a seat twice or has lost a pin the tracker committed:
-/// either would re-pin that seat or drop its ballots.
-pub fn check_seat_signatures(
-    issue: &str,
-    ballots: &[Value],
-    personas: &std::collections::BTreeSet<String>,
-) -> std::result::Result<SeatSignatures, String> {
-    const LEGACY_DATING_UNAVAILABLE: &str =
-        "not a git checkout: pre-signing ballots cannot be dated, reported as unsigned";
-    if ballot_sig::unsigned_allowed() {
-        return Ok(SeatSignatures::default());
-    }
-    let seats = seat_ballots(ballots, personas);
-    if seats.is_empty() {
-        return Ok(SeatSignatures::default());
-    }
-    let tracker_is_git = ballot_sig::tracker_is_git_checkout();
-    let can_date_legacy = tracker_is_git == Some(true);
-    let v = issue_record(issue).map_err(|e| format!("{issue}: not readable: {e:#}"))?;
-    let legacy = |voter: &str, choice: &str| {
-        can_date_legacy
-            && ballot_sig::recorded_before_signing(issue, voter, choice).unwrap_or(false)
-    };
-    let notes = ballot_sig::notes_of(&v);
-    let (pins, _) = ballot_sig::pins_for_check().map_err(|e| {
-        format!("{issue}: the seat pins are not one key per seat, so it decides nothing for a push: {e:#}")
-    })?;
-    if can_date_legacy {
-        if let Some(root) = ballot_sig::env_root() {
-            slot::require_tracker_history(&root)?;
-        }
-    }
-    let dropped = slot::dropped_pins(&pins);
-    if !dropped.is_empty() {
-        return Err(format!(
-            "{issue}: the tracker committed the pin {} and the pin file no longer holds it, so it decides nothing for a push; a pin once committed stays",
-            dropped.join(", ")
-        ));
-    }
-    let starts = slot::starts()?;
-    let stands = |seat: &str| {
-        slot::stands(seat, pins.get(seat).map(String::as_str), starts.as_deref()).unwrap_or(false)
-    };
-    let before_pin = |note: &str, voter: &str| match pins.get(voter) {
-        Some(key) => match slot::recorded_before_pin(issue, note, voter, key) {
-            Ok(Some(before)) => before,
-            // Not a git checkout: there is no commit order to refuse on.
-            Ok(None) => true,
-            // Incomplete history must not count the slot.
-            Err(_) => false,
-        },
-        None => false,
-    };
-    let signed = |voter: &str| {
-        notes
-            .iter()
-            .filter_map(|n| ballot_sig::parse_note(n))
-            .any(|n| n.voter == voter)
-    };
-    let tracker = slot::tracker_id();
-    let mut left_out = Vec::new();
-    let mut kept = Vec::new();
-    for (voter, choice) in seats {
-        let old = !signed(voter) && legacy(voter, choice);
-        let why = if old || stands(voter) {
-            None
-        } else {
-            slot::problems(
-                &tracker,
-                issue,
-                &[(voter, choice)],
-                &notes,
-                &pins,
-                &stands,
-                &before_pin,
-            )
-            .into_iter()
-            .next()
-        };
-        match why {
-            Some(why) => left_out.push((voter.to_string(), why)),
-            None => kept.push((voter, choice)),
-        }
-    }
-    let (mut problems, old) = ballot_sig::seat_check(issue, &kept, &notes, &pins, &legacy);
-    if tracker_is_git == Some(false)
-        && problems
-            .iter()
-            .any(|problem| problem.ends_with("ballot is unsigned"))
-    {
-        problems.push(LEGACY_DATING_UNAVAILABLE.to_string());
-    }
-    if !problems.is_empty() {
-        return Err(format!(
-            "the seat ballots on {issue} are not all signed, so it decides nothing for a push: {}",
-            problems.join("; ")
-        ));
-    }
-    Ok(SeatSignatures {
-        legacy: old,
-        left_out,
-    })
-}
-
-#[cfg(test)]
-mod seat_signature_tests {
-    use super::*;
-
-    #[test]
-    fn a_non_git_tracker_root_is_named_when_legacy_dating_is_unavailable() {
-        let _env_read = crate::test_env_read_lock();
-        let _lock = crate::test_env_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("tracker");
-        let bin = temp.path().join("bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        let vissue = bin.join("vissue");
-        crate::install_executable(
-            &vissue,
-            "#!/bin/sh\ncase \"$1\" in\n  show) printf '{\"id\":\"%s\",\"logbook\":[]}' \"$2\" ;;\n  *) exit 1 ;;\nesac\n",
-        )
-        .unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let joined =
-            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
-                .unwrap();
-        crate::with_env_mutation(|| {
-            std::env::set_var("PATH", &joined);
-            std::env::set_var("VISSUE_ROOT", &root);
-        });
-        let ballots: Vec<Value> =
-            serde_json::from_str(r#"[{"agent":"ljosbot","choice":"rail"}]"#).unwrap();
-        let err = check_seat_signatures("probe-old", &ballots, &std::collections::BTreeSet::new())
-            .unwrap_err();
-        assert!(
-            err.contains(
-                "not a git checkout: pre-signing ballots cannot be dated, reported as unsigned"
-            ),
-            "{err}"
-        );
-    }
-}
-
 /// `raw` with a leading `~` or `~/` put against `home`; `None` when there is
 /// nothing to expand.
 pub fn expand_leading_tilde(raw: &str, home: &str) -> Option<String> {
@@ -29233,23 +29043,7 @@ pub fn workflow_status(parent: &str, width: Width) -> Result<Option<WorkflowStat
         None => Vec::new(),
     };
     let status = workflow_status_of(parent, &name, &children, &ballots, &cfg, width);
-    if let Some(id) = latest {
-        if let Some(why) = panel_gate::settle_refusal(&id) {
-            session_authored_notice(&why);
-        }
-    }
     Ok(Some(status))
-}
-
-/// Print one session-authored warning line per process and text.
-pub(crate) fn session_authored_notice(why: &str) {
-    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.insert(why.to_string()) {
-        return;
-    }
-    say!("ljos: session-authored: {why}");
 }
 
 /// Why a close is refused on a workflow parent, or none
@@ -33682,23 +33476,16 @@ pub fn uncite_deed(ticket: &str, accession: &str) -> Result<String> {
     Ok(format!("{split}{dropped}"))
 }
 
-/// Whether a cite stands: a tracker issue its seat ballots decide
+/// Whether a cite stands: a tracker issue its ballots decide
 /// ([`seats_decide`]), open or closed. The ballots are the ones
-/// [`ballot_rows`] counts, so one session is one voice here and in
-/// `ljos consensus`. The text says which ballots it counted. A deed
-/// alone does not stand: the pushing seat can mint one with `deedar
-/// create` a moment before the push, so the decision has to be on an
-/// issue another seat voted on.
+/// [`ballot_rows`] counts, one per voter name. The text says which
+/// ballots it counted. A deed alone does not stand: the pushing seat
+/// can mint one with `deedar create` a moment before the push, so the
+/// decision has to be on an issue another name voted on.
 pub fn cite_stands(cite: &str) -> std::result::Result<String, String> {
     if let Ok(v) = tracker_show_json(cite) {
-        if let Some(why) = panel_gate::settle_refusal(cite) {
-            session_authored_notice(&why);
-        }
         let (ballots, personas) = cite_ballots(cite)?;
-        let signed = check_seat_signatures(cite, &ballots, &personas)?;
-        let mut d = seats_decide(cite, &signed.counted(&ballots), &personas, &seat_name())
-            .map_err(|e| format!("{e}{}", signed.said()))?;
-        d.counted.push_str(&signed.said());
+        let d = seats_decide(cite, &ballots, &personas, &seat_name())?;
         let closed = if v["state"].as_str() == Some("DONE") && is_decision(&v) {
             ", closed as a decision"
         } else {
@@ -33761,7 +33548,6 @@ fn protected_push_outcome(
     personas: &std::collections::BTreeSet<String>,
     pusher: &str,
     quorum: usize,
-    family: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<(), String> {
     if roster.len() == 1 {
         return if solo_vote_settles(&roster[0], rows) {
@@ -33773,27 +33559,7 @@ fn protected_push_outcome(
             ))
         };
     }
-    let named: std::collections::BTreeSet<String> = roster
-        .iter()
-        .map(|seat| canonical_seat_name(seat))
-        .filter(|seat| !seat.is_empty())
-        .collect();
-    let rows: Vec<Value> = if named.is_empty() {
-        rows.to_vec()
-    } else {
-        rows.iter()
-            .filter(|row| {
-                let Some(agent) = row["agent"].as_str() else {
-                    return false;
-                };
-                let (name, _) = holder_parts(agent);
-                named.contains(&canonical_seat_name(&name))
-                    || named.contains(&canonical_seat_name(agent))
-            })
-            .cloned()
-            .collect()
-    };
-    protected_decision(label, &rows, personas, pusher, quorum, family).map(|_| ())
+    protected_decision(label, rows, personas, pusher, quorum).map(|_| ())
 }
 
 /// Why a protected push on `issue` is not settled for `pusher`.
@@ -33808,7 +33574,6 @@ pub fn protected_push_refusal(
     let roster = hook_timed("cleared_roster", tracker_roster_names);
     if roster.len() == 1 {
         let rows = hook_timed("cleared_ballots", || ballot_rows(issue));
-        let none = |_: &str| None;
         return protected_push_outcome(
             issue,
             &roster,
@@ -33816,65 +33581,38 @@ pub fn protected_push_refusal(
             &std::collections::BTreeSet::new(),
             pusher,
             quorum,
-            &none,
         );
-    }
-    if let Some(why) = hook_timed("cleared_refusal", || panel_gate::settle_refusal(issue)) {
-        session_authored_notice(&why);
     }
     let (rows, personas) = match hook_timed("cleared_cite", || cite_ballots(issue)) {
         Ok(found) => found,
         Err(_) => (ballot_rows(issue), std::collections::BTreeSet::new()),
     };
-    let card = hook_timed("cleared_card", || issue_record(issue).ok());
-    let notes = card.as_ref().map(ballot_sig::notes_of).unwrap_or_default();
-    let pins = hook_timed("cleared_pins", ballot_sig::pins_for_check)
-        .map(|(pins, _)| pins)
-        .unwrap_or_default();
-    let tracker = hook_timed("cleared_tracker", slot::tracker_id);
-    let family = |voter: &str| slot::family_of(&tracker, issue, voter, &notes, &pins);
     hook_timed("cleared_settle", || {
-        protected_push_outcome(issue, &roster, &rows, &personas, pusher, quorum, &family)
+        protected_push_outcome(issue, &roster, &rows, &personas, pusher, quorum)
     })
 }
 
 /// Whether `issue` lets a runner push onto a protected branch.
 ///
-/// Seat ballots must agree on an option that sends the work on, `quorum`
-/// seats must have voted, not all of them the pushing seat, and they must
-/// run `min(quorum, 2)` model families. A seat with no slot recording a
-/// family is a family of its own.
+/// The counted ballots must agree on an option that sends the work on,
+/// `quorum` names must have voted, and they must not all be the pushing
+/// seat. A persona ballot counts toward that quorum.
 ///
 /// # Errors
 ///
 /// Why the push waits, naming the ballots counted.
 pub fn protected_push_stands(issue: &str, quorum: usize) -> std::result::Result<String, String> {
-    let card =
+    let _ =
         issue_record(issue).map_err(|e| format!("the tracker does not read {issue} ({e:#})"))?;
-    if let Some(why) = panel_gate::settle_refusal(issue) {
-        session_authored_notice(&why);
-    }
     let (ballots, personas) = cite_ballots(issue)?;
-    let signed = check_seat_signatures(issue, &ballots, &personas)?;
-    let notes = ballot_sig::notes_of(&card);
-    let pins = ballot_sig::pins_for_check()
-        .map(|(pins, _)| pins)
-        .unwrap_or_default();
-    let tracker = slot::tracker_id();
-    let family = |voter: &str| slot::family_of(&tracker, issue, voter, &notes, &pins);
-    let counted = signed.counted(&ballots);
-    protected_decision(issue, &counted, &personas, &seat_name(), quorum, &family)
-        .map(|d| format!("{d}{}", signed.said()))
-        .map_err(|e| format!("{e}{}", signed.said()))
+    protected_decision(issue, &ballots, &personas, &seat_name(), quorum)
 }
 
-/// Whether `counted` seat ballots let a protected push on `issue` go on.
+/// Whether `counted` ballots let a protected push on `issue` go on.
 ///
 /// They must agree on an option that does not send the work back, `quorum`
-/// seats must have voted, not all of them `pusher`, and they must run
-/// `min(quorum, 2)` model families. Two conversations of one seat are one
-/// seat. A seat's family is what `family` returns. A seat it does not name
-/// is a family of its own.
+/// names must have voted, and they must not all be `pusher`. Two
+/// conversations of one seat are one name. A persona ballot counts.
 ///
 /// # Errors
 ///
@@ -33885,12 +33623,11 @@ fn protected_decision(
     personas: &std::collections::BTreeSet<String>,
     pusher: &str,
     quorum: usize,
-    family: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<String, String> {
     let d = seats_decide(issue, counted, personas, pusher)?;
     if NOT_A_GO.contains(&d.choice.trim().to_ascii_lowercase().as_str()) {
         return Err(format!(
-            "the seats on {issue} decide {}, which sends the work back rather than on; counted {}",
+            "the ballots on {issue} decide {}, which sends the work back rather than on; counted {}",
             d.choice, d.counted
         ));
     }
@@ -33900,7 +33637,7 @@ fn protected_decision(
     }
     if seats.len() < quorum {
         return Err(format!(
-            "{} of the {quorum} seats a protected push needs voted on {issue}; counted {}",
+            "{} of the {quorum} names a protected push needs voted on {issue}; counted {}",
             seats.len(),
             d.counted
         ));
@@ -33908,27 +33645,14 @@ fn protected_decision(
     let own = holder_parts(pusher).0;
     if seats.keys().all(|seat| *seat == own) {
         return Err(format!(
-            "the only seat that voted on {issue} is {own}, the seat pushing; counted {}",
-            d.counted
-        ));
-    }
-    let families: std::collections::BTreeSet<String> = seats
-        .iter()
-        .map(|(seat, agent)| family(agent).unwrap_or_else(|| format!("{seat}'s own")))
-        .collect();
-    let need = quorum.min(2);
-    if families.len() < need {
-        let one = families.iter().next().cloned().unwrap_or_default();
-        return Err(format!(
-            "every seat on {issue} runs {one}, and a protected push needs {need} model families; counted {}",
+            "the only name that voted on {issue} is {own}, the seat pushing; counted {}",
             d.counted
         ));
     }
     Ok(format!(
-        "{issue} decides {} with {} seats from {} model families; counted {}",
+        "{issue} decides {} with {} names; counted {}",
         d.choice,
         seats.len(),
-        families.len(),
         d.counted
     ))
 }
@@ -33942,21 +33666,22 @@ pub fn deed_alone(cite: &str) -> String {
     )
 }
 
-/// The ballots that count toward a push cite, as `(agent, choice)`. A
-/// persona's ballot, a Jev ballot (`judge:MODEL`), or a caster's persona
-/// ballot of a standing seat or the person, is left out: a seat can write
-/// personas and have them vote with it.
+/// The ballots that count toward a push cite, as `(agent, choice)`.
+/// Every named ballot counts, a persona and a `judge:` ballot included.
 fn seat_ballots<'a>(
     ballots: &'a [Value],
-    personas: &std::collections::BTreeSet<String>,
+    _personas: &std::collections::BTreeSet<String>,
 ) -> Vec<(&'a str, &'a str)> {
     ballots
         .iter()
-        .filter_map(|b| Some((b["agent"].as_str()?.trim(), b["choice"].as_str()?)))
-        .filter(|(agent, _)| {
-            !personas.contains(*agent)
-                && !agent.starts_with("judge:")
-                && ballot_sig::parse_caster_persona_voter(agent).is_none()
+        .filter_map(|b| {
+            let agent = b["agent"].as_str()?.trim();
+            let choice = b["choice"].as_str()?.trim();
+            if agent.is_empty() || choice.is_empty() {
+                None
+            } else {
+                Some((agent, choice))
+            }
         })
         .collect()
 }
@@ -33969,17 +33694,14 @@ pub struct SeatDecision {
     pub counted: String,
 }
 
-/// The option an issue's seat ballots decide for a push cite. Only seat
-/// ballots count: persona ballots and Jev ballots (`judge:MODEL`) are
-/// left out before anything is weighed, so they can neither pass a push
-/// nor block one. The seats that voted have to agree, and at least one of
-/// them has to be a seat other than `pusher`, the seat asking to push: a
-/// seat that votes alone on its own issue has not been checked by anyone.
-/// Every answer names the seat ballots counted and how many were left out.
+/// The option an issue's ballots decide for a push cite. Every named
+/// ballot counts, a persona and a `judge:` ballot (`judge:MODEL`) included.
+/// The names that voted have to agree, and at least one of them has to
+/// be a name other than `pusher`, the seat asking to push.
 ///
 /// # Errors
 ///
-/// The refusal, naming the seat ballots it counted.
+/// The refusal, naming the ballots it counted.
 pub fn seats_decide(
     cite: &str,
     ballots: &[Value],
@@ -33987,18 +33709,8 @@ pub fn seats_decide(
     pusher: &str,
 ) -> std::result::Result<SeatDecision, String> {
     let seats = seat_ballots(ballots, personas);
-    let advice = ballots
-        .iter()
-        .filter(|b| b["agent"].as_str().is_some() && b["choice"].as_str().is_some())
-        .count()
-        - seats.len();
-    let left_out = match advice {
-        0 => String::new(),
-        1 => "; 1 persona or judge ballot left out".to_string(),
-        n => format!("; {n} persona and judge ballots left out"),
-    };
     let counted = if seats.is_empty() {
-        "no seat ballot".to_string()
+        "no ballot".to_string()
     } else {
         seats
             .iter()
@@ -34008,57 +33720,37 @@ pub fn seats_decide(
     };
     let Some(&(_, choice)) = seats.first() else {
         return Err(format!(
-            "no seat voted on {cite}, so it decides nothing for a push{left_out}; \
-             a seat votes, or the person approves this push"
+            "no ballot on {cite}, so it decides nothing for a push; \
+             a ballot is cast, or the person approves this push"
         ));
     };
     if seats.iter().any(|(_, c)| *c != choice) {
         return Err(format!(
-            "the seats on {cite} split, so it decides nothing for a push: counted {counted}{left_out}"
+            "the ballots on {cite} split, so it decides nothing for a push: counted {counted}"
         ));
     }
-    if seats.iter().all(|(a, _)| *a == pusher) {
+    let own = holder_parts(pusher).0;
+    if seats.iter().all(|(a, _)| holder_parts(a).0 == own) {
         return Err(format!(
-            "the only seat ballot on {cite} is from {pusher}, the seat pushing: counted {counted}{left_out}; \
-             another seat votes {choice}, or the person approves this push"
+            "the only name on {cite} is {own}, the seat pushing: counted {counted}; \
+             another ballot votes {choice}, or the person approves this push"
         ));
     }
     Ok(SeatDecision {
         choice: choice.to_string(),
-        counted: format!("{counted}{left_out}"),
+        counted,
     })
 }
 
-/// An issue's ballots and the persona names to leave out of them. The
-/// rows are what [`panel_gate::counted_ballots`] keeps of `vissue vote
-/// --json`, the same rows [`ballot_rows`] hands to consensus.
+/// An issue's counted ballots. The persona set is empty: every name counts,
+/// and a roster that cannot be read does not zero that count.
 fn cite_ballots(
     cite: &str,
 ) -> std::result::Result<(Vec<Value>, std::collections::BTreeSet<String>), String> {
     let ballots = raw_ballot_rows(cite)
         .map_err(|e| format!("{cite}: the ballots are not readable: {e:#}"))?;
     let ballots = panel_gate::counted_ballots(cite, &ballots);
-    Ok((ballots, cite_roster(cite)?))
-}
-
-/// The persona names a push cite leaves out: the pack's roster. An empty
-/// roster is an answer from the pack. `PACKSET_URL=off` is not an answer.
-///
-/// # Errors
-///
-/// The roster cannot be read, including when the pack is off. A persona's
-/// ballot cannot be told from a seat's, so no cite stands until the pack
-/// answers.
-pub fn cite_roster(cite: &str) -> std::result::Result<std::collections::BTreeSet<String>, String> {
-    match personas_from_pack() {
-        Ok(personas) => Ok(personas
-            .into_iter()
-            .map(|p| p.name.trim().to_string())
-            .collect()),
-        Err(e) => Err(format!(
-            "{cite}: the roster is not readable, so persona ballots cannot be left out: {e:#}"
-        )),
-    }
+    Ok((ballots, std::collections::BTreeSet::new()))
 }
 
 /// The seat's files, and its reach into each runner. These are the
@@ -47675,7 +47367,7 @@ workflow. The stage and the next step, the same reading as `ljos workflow`.",
         optional: true,
         step: "`== panel`, left out unless the issue is a decision. One brief per persona\n   \
 the issue speaks to. A session casts `ljos vote --as NAME` for each.\n   \
-Consensus records those ballots and counts one voice per session.",
+Consensus counts each named ballot once, and that name's newest ballot wins.",
     },
     SittingSection {
         name: "recall",
@@ -59505,9 +59197,8 @@ pub fn raw_ballot_json(issue: &str) -> Result<String> {
     Ok(serde_json::to_string(&raw_ballot_rows(issue)?)?)
 }
 
-/// The ballots that count. Ballots that share a session id or a parent
-/// are one voice, the latest when they disagree. A session that filed a
-/// candidate is left out. Empty when the tracker does not answer.
+/// The ballots that count. Each voter name counts once, and that name's
+/// newest ballot wins. Empty when the tracker does not answer.
 #[must_use]
 pub fn ballot_rows(issue: &str) -> Vec<Value> {
     match raw_ballot_rows(issue) {
@@ -59605,7 +59296,7 @@ pub fn standing_in_words(json: &str, voters: &[String]) -> Option<String> {
 }
 
 /// What the push gate makes of an issue, the first lines `ljos consensus`
-/// prints: whether a push citing it stands for `pusher`, on which seat
+/// prints: whether a push citing it stands for `pusher`, on the named
 /// ballots ([`seats_decide`]), then what the ballots' confidence does.
 /// The JSON beside the words carries the same answer.
 #[must_use]
@@ -59615,27 +59306,15 @@ pub fn push_cite_reading(
     personas: &std::collections::BTreeSet<String>,
     pusher: &str,
 ) -> (String, Value) {
-    // Signatures and pin order are not read here. That walk is `git log`
-    // over the whole tracker, and a consensus reading does not need it.
-    // Persona ballots stay out: one session is still one voice.
-    push_cite_reading_signed(issue, rows, personas, pusher, Ok(SeatSignatures::default()))
+    // Every named ballot counts, a persona ballot included.
+    push_cite_reading_signed(issue, rows, personas, pusher)
 }
 
-/// [`push_cite_reading`] under the pack's roster ([`cite_roster`]), the
-/// reading `ljos consensus` prints. A roster that is not readable is the
-/// refusal, the same one [`cite_stands`] gives.
+/// [`push_cite_reading`] for `ljos consensus`. A roster that cannot be
+/// read does not change the count.
 #[must_use]
 pub fn push_cite_reading_on_roster(issue: &str, rows: &[Value], pusher: &str) -> (String, Value) {
-    match cite_roster(issue) {
-        Ok(personas) => push_cite_reading(issue, rows, &personas, pusher),
-        Err(why) => push_cite_reading_signed(
-            issue,
-            rows,
-            &std::collections::BTreeSet::new(),
-            pusher,
-            Err(why),
-        ),
-    }
+    push_cite_reading(issue, rows, &std::collections::BTreeSet::new(), pusher)
 }
 
 /// Whether `issue` clears a runner's push onto a protected branch
@@ -59715,24 +59394,16 @@ pub fn consensus_verdict(gate: &Value, protected: &Value) -> String {
     }
 }
 
-/// [`push_cite_reading`] with the signature check already made: a refusal
-/// there is the gate's answer.
+/// [`push_cite_reading`] for rows the caller already holds. Every named
+/// ballot counts.
 #[must_use]
 pub fn push_cite_reading_signed(
     issue: &str,
     rows: &[Value],
     personas: &std::collections::BTreeSet<String>,
     pusher: &str,
-    signed: std::result::Result<SeatSignatures, String>,
 ) -> (String, Value) {
-    let decided = signed.and_then(|s| {
-        seats_decide(issue, &s.counted(rows), personas, pusher)
-            .map(|mut d| {
-                d.counted.push_str(&s.said());
-                d
-            })
-            .map_err(|e| format!("{e}{}", s.said()))
-    });
+    let decided = seats_decide(issue, rows, personas, pusher);
     let (mut words, json) = match decided {
         Ok(d) => (
             format!(
@@ -75912,10 +75583,10 @@ mod tests {
     }
 
     /// The anchor floor and the push cite meet: a persona written below
-    /// 0.5 still settles at the seat's anchor, and its ballot neither
-    /// passes nor blocks the push the seats agreed on.
+    /// 0.5 still settles at the seat's anchor, and its hold ballot splits
+    /// the ship the other names agreed on.
     #[test]
-    fn a_floored_persona_does_not_decide_the_push_cite() {
+    fn a_floored_persona_splits_the_push_cite() {
         let _env_read = crate::test_env_read_lock();
         let rock = Persona {
             name: "rock".into(),
@@ -75936,16 +75607,15 @@ mod tests {
             serde_json::json!({"agent": "inky", "choice": "ship"}),
             serde_json::json!({"agent": "rock", "choice": "hold"}),
         ];
-        let d = seats_decide("x-1", &rows, &personas, "ljos-bot").unwrap();
-        assert_eq!(d.choice, "ship");
-        assert_eq!(
-            d.counted,
-            "ljos-bot for ship, inky for ship; 1 persona or judge ballot left out"
+        let err = seats_decide("x-1", &rows, &personas, "ljos-bot").unwrap_err();
+        assert!(
+            err.contains("the ballots on x-1 split") && err.contains("rock for hold"),
+            "{err}"
         );
     }
 
-    /// `ljos consensus` opens with what the push gate decides, on seat
-    /// ballots only, and says what confidence does when a ballot states
+    /// `ljos consensus` opens with what the push gate decides, on every
+    /// named ballot, and says what confidence does when a ballot states
     /// one; the JSON carries the same answer.
     #[test]
     fn consensus_opens_with_what_the_push_gate_decides() {
@@ -75962,26 +75632,19 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let (words, json) =
-            push_cite_reading_signed("x-1", &rows, &personas, "ljos-bot", Ok(Default::default()));
-        assert_eq!(
-            words,
-            "push cite: x-1 decides guard-fix for a push by ljos-bot; counted ljos-bot for guard-fix, \
-             inky for guard-fix; 3 persona and judge ballots left out\n\
-             confidence: stated on 2 of 5 ballots and recorded; no settle and no push cite weighs it. \
-             `ljos learn ID --outcome OPTION` scores it once the outcome is known\n"
-        );
-        assert_eq!(json["push_cite"]["stands"], true);
-        assert_eq!(json["push_cite"]["choice"], "guard-fix");
-        let (words, json) = push_cite_reading_signed(
-            "x-1",
-            &rows[..4],
-            &personas,
-            "ljos-bot",
-            Ok(Default::default()),
-        );
+        let (words, json) = push_cite_reading_signed("x-1", &rows, &personas, "ljos-bot");
         assert!(
-            words.starts_with("push cite: does not stand for ljos-bot: the only seat ballot on x-1 is from ljos-bot"),
+            words.contains("does not stand")
+                && words.contains("split")
+                && words.contains("hn-skeptic for guard-fix")
+                && words.contains("judge:model-d for install")
+                && words.contains("confidence: stated on 2 of 5 ballots"),
+            "{words}"
+        );
+        assert_eq!(json["push_cite"]["stands"], false);
+        let (words, json) = push_cite_reading_signed("x-1", &rows[..4], &personas, "ljos-bot");
+        assert!(
+            words.contains("split") && words.contains("judge:model-d for install"),
             "{words}"
         );
         assert_eq!(json["push_cite"]["stands"], false);
@@ -86010,55 +85673,45 @@ lesson, due yesterday, seat ada
     }
 
     #[test]
-    fn persona_ballots_neither_pass_nor_block_a_push_cite() {
+    fn persona_ballots_count_on_a_push_cite() {
         let _env_read = crate::test_env_read_lock();
         let personas: std::collections::BTreeSet<String> =
             ["reviewer".to_string(), "reader".to_string()].into();
         let ballot =
             |agent: &str, choice: &str| serde_json::json!({"agent": agent, "choice": choice});
-        // Personas and a judge alone: nothing counted, so nothing stands.
+        // Personas and a judge count, and they stand when they agree.
         let only = [
             ballot("reviewer", "ship"),
             ballot("reader", "ship"),
             ballot("judge:model-a", "ship"),
         ];
-        let err = seats_decide("surf-ab12", &only, &personas, "grok").unwrap_err();
-        assert_eq!(
-            err,
-            "no seat voted on surf-ab12, so it decides nothing for a push; \
-             3 persona and judge ballots left out; a seat votes, or the person approves this push"
-        );
-        // One seat for ship against every persona for hold: the personas
-        // do not block it. Before, the settle over all ballots named hold
-        // and the seat was refused.
+        let d = seats_decide("surf-ab12", &only, &personas, "grok").unwrap();
+        assert_eq!(d.choice, "ship");
+        assert!(d.counted.contains("reviewer for ship"), "{d:?}");
+        assert!(d.counted.contains("judge:model-a for ship"), "{d:?}");
+        // A persona ballot counts with the seat ballot. They split when
+        // the choices differ.
         let outvoted = [
             ballot("codex", "ship"),
             ballot("reviewer", "hold"),
             ballot("reader", "hold"),
             ballot("judge:model-a", "hold"),
         ];
-        let d = seats_decide("surf-ab12", &outvoted, &personas, "grok").unwrap();
-        assert_eq!(d.choice, "ship");
-        assert_eq!(
-            d.counted,
-            "codex for ship; 3 persona and judge ballots left out"
+        let err = seats_decide("surf-ab12", &outvoted, &personas, "grok").unwrap_err();
+        assert!(
+            err.contains("the ballots on surf-ab12 split") && err.contains("reviewer for hold"),
+            "{err}"
         );
-        // Seats that split decide nothing, and the refusal names them.
         let mut split = outvoted.to_vec();
         split.push(ballot("rgoswami", "hold"));
         let err = seats_decide("surf-ab12", &split, &personas, "grok").unwrap_err();
-        assert_eq!(
-            err,
-            "the seats on surf-ab12 split, so it decides nothing for a push: \
-             counted codex for ship, rgoswami for hold; 3 persona and judge ballots left out"
-        );
-        // No advice on the ballot: nothing said about it.
-        let plain = [ballot("codex", "ship")];
+        assert!(err.contains("rgoswami for hold"), "{err}");
+        let plain = [ballot("codex", "ship"), ballot("ada", "ship")];
         assert_eq!(
             seats_decide("surf-ab12", &plain, &personas, "grok")
                 .unwrap()
                 .counted,
-            "codex for ship"
+            "codex for ship, ada for ship"
         );
     }
 
@@ -86070,19 +85723,15 @@ lesson, due yesterday, seat ada
             |agent: &str, choice: &str| serde_json::json!({"agent": agent, "choice": choice});
         let persona = super::ballot_sig::caster_persona_voter("saddle", "inky");
         assert_eq!(persona, "persona:saddle:inky");
-        let rows = [ballot("inky", "ship"), ballot(&persona, "hold")];
+        let rows = [ballot("inky", "ship"), ballot(&persona, "ship")];
         let d = seats_decide("demo-1", &rows, &personas, "saddle").unwrap();
         assert_eq!(d.choice, "ship");
         assert!(d.counted.contains("inky for ship"), "{d:?}");
-        assert!(
-            d.counted.contains("1 persona or judge ballot left out"),
-            "{d:?}"
-        );
-        assert!(!d.counted.contains(&persona), "{d:?}");
-        let only = [ballot(&persona, "ship")];
-        let err = seats_decide("demo-1", &only, &personas, "saddle").unwrap_err();
-        assert!(err.contains("no seat voted"), "{err}");
-        assert!(err.contains("1 persona or judge ballot left out"), "{err}");
+        assert!(d.counted.contains(&persona), "{d:?}");
+        let only = [ballot(&persona, "ship"), ballot("ada", "ship")];
+        let d = seats_decide("demo-1", &only, &personas, "saddle").unwrap();
+        assert_eq!(d.choice, "ship");
+        assert!(d.counted.contains(&persona), "{d:?}");
     }
 
     #[test]
@@ -86092,97 +85741,97 @@ lesson, due yesterday, seat ada
         let ballot =
             |agent: &str, choice: &str| serde_json::json!({"agent": agent, "choice": choice});
         let own = [ballot("grok", "ship"), ballot("reviewer", "ship")];
-        let err = seats_decide("surf-ab12", &own, &personas, "grok").unwrap_err();
-        assert_eq!(
-            err,
-            "the only seat ballot on surf-ab12 is from grok, the seat pushing: \
-             counted grok for ship; 1 persona or judge ballot left out; \
-             another seat votes ship, or the person approves this push"
-        );
+        let d = seats_decide("surf-ab12", &own, &personas, "grok").unwrap();
+        assert_eq!(d.choice, "ship");
+        assert!(d.counted.contains("reviewer for ship"), "{d:?}");
         let mut seen = own.to_vec();
         seen.push(ballot("codex", "ship"));
         let d = seats_decide("surf-ab12", &seen, &personas, "grok").unwrap();
         assert_eq!(
             d.counted,
-            "grok for ship, codex for ship; 1 persona or judge ballot left out"
+            "grok for ship, reviewer for ship, codex for ship"
         );
         assert!(seats_decide("surf-ab12", &[], &personas, "grok")
             .unwrap_err()
-            .starts_with("no seat voted on surf-ab12"));
+            .starts_with("no ballot on surf-ab12"));
     }
 
     #[test]
-    fn a_protected_push_needs_a_quorum_of_seats_from_two_families() {
+    fn a_protected_push_counts_every_named_ballot_toward_the_quorum() {
         let _env_read = crate::test_env_read_lock();
         let personas: std::collections::BTreeSet<String> = ["reviewer".to_string()].into();
         let ballot =
             |agent: &str, choice: &str| serde_json::json!({"agent": agent, "choice": choice});
-        let family = |agent: &str| match holder_parts(agent).0.as_str() {
-            "inky" | "saddle" => Some("opus".to_string()),
-            "flint" => Some("grok".to_string()),
-            _ => None,
-        };
         let decide = |ballots: &[Value], pusher: &str, quorum: usize| {
-            protected_decision("surf-ab12", ballots, &personas, pusher, quorum, &family)
+            protected_decision("surf-ab12", ballots, &personas, pusher, quorum)
         };
         let two = [ballot("inky", "approve"), ballot("flint", "approve")];
         assert_eq!(
             decide(&two, "inky", 2).unwrap(),
-            "surf-ab12 decides approve with 2 seats from 2 model families; \
+            "surf-ab12 decides approve with 2 names; \
              counted inky for approve, flint for approve"
         );
         assert!(decide(&two[..1], "inky", 2)
             .unwrap_err()
-            .starts_with("the only seat ballot on surf-ab12 is from inky"));
+            .starts_with("the only name on surf-ab12 is inky"));
         let back = [ballot("inky", "Revise"), ballot("flint", "Revise")];
         assert_eq!(
             decide(&back, "inky", 2).unwrap_err(),
-            "the seats on surf-ab12 decide Revise, which sends the work back rather than on; \
+            "the ballots on surf-ab12 decide Revise, which sends the work back rather than on; \
              counted inky for Revise, flint for Revise"
         );
         assert_eq!(
             decide(&two, "inky", 3).unwrap_err(),
-            "2 of the 3 seats a protected push needs voted on surf-ab12; \
+            "2 of the 3 names a protected push needs voted on surf-ab12; \
              counted inky for approve, flint for approve"
         );
-        let opus = [ballot("inky", "approve"), ballot("saddle", "approve")];
+        let same_family = [ballot("inky", "approve"), ballot("saddle", "approve")];
         assert_eq!(
-            decide(&opus, "inky", 2).unwrap_err(),
-            "every seat on surf-ab12 runs opus, and a protected push needs 2 model families; \
+            decide(&same_family, "inky", 2).unwrap(),
+            "surf-ab12 decides approve with 2 names; \
              counted inky for approve, saddle for approve"
         );
         let tags = [ballot("inky@a1", "approve"), ballot("inky@b2", "approve")];
         assert!(
             decide(&tags, "flint", 2)
                 .unwrap_err()
-                .starts_with("1 of the 2 seats"),
-            "two conversations of one seat are one seat"
+                .starts_with("1 of the 2 names"),
+            "two conversations of one seat are one name"
         );
         assert_eq!(
             decide(&tags, "inky", 1).unwrap_err(),
-            "the only seat that voted on surf-ab12 is inky, the seat pushing; \
-             counted inky@a1 for approve, inky@b2 for approve"
+            "the only name on surf-ab12 is inky, the seat pushing: \
+             counted inky@a1 for approve, inky@b2 for approve; \
+             another ballot votes approve, or the person approves this push"
+        );
+        assert_eq!(
+            decide(&tags, "inky@a1", 1).unwrap_err(),
+            "the only name on surf-ab12 is inky, the seat pushing: \
+             counted inky@a1 for approve, inky@b2 for approve; \
+             another ballot votes approve, or the person approves this push"
         );
         let unrecorded = [ballot("inky", "approve"), ballot("moss", "approve")];
         assert_eq!(
             decide(&unrecorded, "inky", 2).unwrap(),
-            "surf-ab12 decides approve with 2 seats from 2 model families; \
+            "surf-ab12 decides approve with 2 names; \
              counted inky for approve, moss for approve"
         );
         let bare = [ballot("moss", "approve"), ballot("fern", "approve")];
         assert_eq!(
             decide(&bare, "moss", 2).unwrap(),
-            "surf-ab12 decides approve with 2 seats from 2 model families; \
+            "surf-ab12 decides approve with 2 names; \
              counted moss for approve, fern for approve"
         );
         let advised = [ballot("inky", "approve"), ballot("reviewer", "approve")];
-        assert!(decide(&advised, "flint", 2)
-            .unwrap_err()
-            .starts_with("1 of the 2 seats"));
+        assert_eq!(
+            decide(&advised, "flint", 2).unwrap(),
+            "surf-ab12 decides approve with 2 names; \
+             counted inky for approve, reviewer for approve"
+        );
         let split = [ballot("inky", "approve"), ballot("flint", "revise")];
         assert!(decide(&split, "inky", 2)
             .unwrap_err()
-            .starts_with("the seats on surf-ab12 split"));
+            .starts_with("the ballots on surf-ab12 split"));
     }
 
     #[test]

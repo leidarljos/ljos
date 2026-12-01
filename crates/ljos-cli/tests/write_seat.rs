@@ -1,6 +1,7 @@
 //! A tracker write uses the seat this process already is, including the
 //! login when nobody named a seat. The process tree does not name one.
-//! The tracker's roster, when it lists seats, still has to name it.
+//! A vote records any name. The other writes use the roster, when it
+//! lists seats.
 
 ljos_test_boot::harness!();
 
@@ -551,7 +552,7 @@ fn a_vissue_seats_array_is_the_list_of_seats() {
 }
 
 #[test]
-fn a_vissue_list_that_names_no_seat_refuses_every_write() {
+fn a_vissue_list_that_names_no_seat_refuses_a_note_and_records_a_vote() {
     let b = Bench::new();
     let path = b.roster("seats = []\n");
     let out = b.ljos(Some("saddle"), &["note", "proj-aaaa", "progress"]);
@@ -566,6 +567,20 @@ fn a_vissue_list_that_names_no_seat_refuses_every_write() {
     assert!(err.contains("vissue.toml"), "{err}");
     assert!(err.contains(&path.display().to_string()), "{err}");
     assert_eq!(b.calls(), "", "nothing reached the tracker");
+    let vote = b.ljos(
+        Some("saddle"),
+        &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&vote.stdout),
+        String::from_utf8_lossy(&vote.stderr)
+    );
+    assert!(
+        !err.contains("label seat-unlisted"),
+        "a vote is recorded for any name: {err}"
+    );
+    assert!(b.calls().contains("vissue vote proj-aaaa"), "{}", b.calls());
 }
 
 #[test]
@@ -671,10 +686,13 @@ fn a_forecast_is_recorded_as_the_seat_the_check_named() {
 }
 
 #[test]
-fn a_vissue_file_that_is_not_toml_refuses_every_write() {
+fn a_vissue_file_that_is_not_toml_refuses_a_note_and_records_a_vote() {
     let b = Bench::new();
     let path = b.roster("seats = [\"saddle\"\n");
     for args in WRITES {
+        if args[0] == "vote" {
+            continue;
+        }
         let out = b.ljos(Some("saddle"), args);
         let err = format!(
             "{}{}",
@@ -690,6 +708,20 @@ fn a_vissue_file_that_is_not_toml_refuses_every_write() {
         );
     }
     assert_eq!(b.calls(), "", "nothing reached the tracker");
+    let vote = b.ljos(
+        Some("saddle"),
+        &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&vote.stdout),
+        String::from_utf8_lossy(&vote.stderr)
+    );
+    assert!(
+        !err.contains("label seat-unlisted"),
+        "a vote is recorded for any name: {err}"
+    );
+    assert!(b.calls().contains("vissue vote proj-aaaa"), "{}", b.calls());
 }
 
 #[test]
@@ -724,7 +756,7 @@ fn ljos_seats_does_not_point_the_check_at_another_file() {
 }
 
 #[test]
-fn a_vissue_file_that_links_to_nothing_refuses_every_write() {
+fn a_vissue_file_that_links_to_nothing_refuses_a_note_and_records_a_vote() {
     let b = Bench::new();
     let path = b.roster("");
     std::fs::remove_file(&path).unwrap();
@@ -735,6 +767,9 @@ fn a_vissue_file_that_links_to_nothing_refuses_every_write() {
     std::os::unix::fs::symlink(b.root.join("gone.toml"), &path).unwrap();
     for seat in ["saddle", "rohit"] {
         for args in WRITES {
+            if args[0] == "vote" {
+                continue;
+            }
             let out = b.ljos(Some(seat), args);
             let err = format!(
                 "{}{}",
@@ -757,6 +792,20 @@ fn a_vissue_file_that_links_to_nothing_refuses_every_write() {
         }
     }
     assert_eq!(b.calls(), "", "nothing reached the tracker");
+    let vote = b.ljos(
+        Some("saddle"),
+        &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&vote.stdout),
+        String::from_utf8_lossy(&vote.stderr)
+    );
+    assert!(
+        !err.contains("label seat-unlisted"),
+        "a vote is recorded for any name: {err}"
+    );
+    assert!(b.calls().contains("vissue vote proj-aaaa"), "{}", b.calls());
 
     std::fs::remove_file(&path).unwrap();
     b.ljos(Some("rohit"), &["note", "proj-aaaa", "progress"]);

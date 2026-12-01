@@ -35,7 +35,7 @@
 #   --no-detach         run in this process tree. Without it the checks run
 #                       from a detached process, so a coding runner that is
 #                       running this script does not become the seats'
-#                       runner and make two seats one voice
+#                       runner
 #   --help              this text
 #
 # Environment: FRESH_INSTALL_ROOT is --root. The checks run with a clean

@@ -124,7 +124,7 @@ echo "$cal" | grep -q weighs || { echo "$cal"; fail calibrate; }
 # Named outcomes: alice and bob always vote alike, dave errs on his own,
 # and carol errs once alone and once with them. Five more issues name an
 # outcome beside the one that closed on hold; the settle counts the pair
-# as one voice.
+# as one voter in the settle. The push check counts each name.
 for pattern in "a a a b" "a a b a" "b b a a" "a a a a" "b b b a"; do
   set -- $pattern
   x=$(vissue create -p demo "Named outcome $*" -q | tail -1)

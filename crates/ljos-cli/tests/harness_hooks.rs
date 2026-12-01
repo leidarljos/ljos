@@ -741,12 +741,10 @@ else:
     std::fs::remove_file(state.join("hide-notes")).unwrap();
     let (ok, tally, stderr) = vote(&["vote", "Rig-uw1n"]);
     assert!(ok, "{tally}\n{stderr}");
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same session sess-holder-0001):"),
-        "{tally}"
-    );
-    assert!(tally.contains("counted delta"), "{tally}");
+    assert!(tally.contains("5 ballots count"), "{tally}");
+    for name in ["sess-1", "alpha", "beta", "gamma", "delta"] {
+        assert!(tally.contains(name), "{tally}");
+    }
     let (ok, said, stderr) = vote(&["consensus", "Rig-uw1n", "--no-file", "--json"]);
     assert!(ok, "{said}\n{stderr}");
     let logged = std::fs::read_to_string(&consensus_log).unwrap_or_default();
@@ -760,9 +758,17 @@ else:
         .next()
         .unwrap_or("");
     let rows: Vec<serde_json::Value> = serde_json::from_str(ballots.trim()).unwrap_or_default();
-    assert_eq!(rows.len(), 1, "{logged}");
-    assert_eq!(rows[0]["agent"], "delta");
-    assert_eq!(rows[0]["choice"], "B");
+    assert_eq!(rows.len(), 5, "{logged}");
+    assert!(
+        rows.iter()
+            .any(|row| row["agent"] == "delta" && row["choice"] == "B"),
+        "{logged}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["agent"] == "alpha" && row["choice"] == "A"),
+        "{logged}"
+    );
     let (ok, stdout, stderr) = vote(&["vote", "Rig-uw2n", "--for", "A", "--used", "none"]);
     assert!(ok, "{stdout}\n{stderr}");
     let (ok, stdout, stderr) = vote(&[

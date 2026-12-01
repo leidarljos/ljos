@@ -145,8 +145,8 @@ fn protected_branch_ask(calls: &[GitCall], line: &str) -> Option<Rule> {
 fn protected_ask(dest: &str, branches: &[String]) -> String {
     format!(
         "`git push` may land on {dest}, and a push onto {} warns until the sitting's ticket \
-         has a settled consensus (one active seat settles on its own vote, and two or more \
-         seats use the ordinary quorum), so run `ljos consensus`.",
+         has a settled consensus (one active seat settles on its own ballot, and two or more \
+         names use the ordinary quorum), so run `ljos consensus`.",
         quoted_list(branches)
     )
 }
@@ -298,7 +298,7 @@ pub fn doctor_row(cwd: Option<&Path>) -> crate::Habitat {
     };
     row(
         format!(
-            "active for {seat}: {sitting}; a push onto {} also waits for a quorum of {} seats \
+            "active for {seat}: {sitting}; a push onto {} also waits for a quorum of {} names \
              on that ticket",
             quoted_list(&cfg.branches),
             cfg.quorum
@@ -538,19 +538,16 @@ mod tests {
     }
 
     /// [`crate::protected_push_outcome`] for a push, as a yes or no. One
-    /// name in the roster: that seat's own go decides the push. Two or more:
-    /// the ordinary quorum and `min(quorum, 2)` model families; a seat
-    /// whose `family` returns nothing is a family of its own.
+    /// name in the roster: that seat's own go decides the push. Two or more
+    /// use the ordinary quorum. A persona ballot counts toward it.
     fn settled(
         roster: &[String],
         rows: &[serde_json::Value],
         personas: &std::collections::BTreeSet<String>,
         pusher: &str,
         quorum: usize,
-        family: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        crate::protected_push_outcome("push", roster, rows, personas, pusher, quorum, family)
-            .is_ok()
+        crate::protected_push_outcome("push", roster, rows, personas, pusher, quorum).is_ok()
     }
 
     /// One active seat: that seat's own vote settles, so a protected push
@@ -561,12 +558,11 @@ mod tests {
         let one = vec!["ada".to_string()];
         let voted = vec![row("ada", "ship")];
         let none = std::collections::BTreeSet::new();
-        let own = |agent: &str| Some(agent.to_string());
-        assert!(settled(&one, &voted, &none, "ada", 2, &own));
+        assert!(settled(&one, &voted, &none, "ada", 2));
         assert!(crate::solo_vote_settles("ada", &voted));
         let quiet = vec![row("ada", "")];
-        assert!(!settled(&one, &quiet, &none, "ada", 2, &own));
-        assert!(!settled(&one, &[], &none, "ada", 2, &own));
+        assert!(!settled(&one, &quiet, &none, "ada", 2));
+        assert!(!settled(&one, &[], &none, "ada", 2));
     }
 
     /// One active seat whose ballot is `block` refuses the protected push.
@@ -576,8 +572,7 @@ mod tests {
         let one = vec!["ada".to_string()];
         let blocked = vec![row("ada", "block")];
         let none = std::collections::BTreeSet::new();
-        let own = |agent: &str| Some(agent.to_string());
-        assert!(!settled(&one, &blocked, &none, "ada", 2, &own));
+        assert!(!settled(&one, &blocked, &none, "ada", 2));
     }
 
     #[test]
@@ -586,27 +581,21 @@ mod tests {
         let two = vec!["ada".to_string(), "bea".to_string()];
         let only_ada = vec![row("ada", "ship")];
         let none = std::collections::BTreeSet::new();
-        let own = |agent: &str| Some(agent.to_string());
-        let same = |_: &str| Some("one-model".to_string());
         assert!(
-            !settled(&two, &only_ada, &none, "ada", 2, &own),
+            !settled(&two, &only_ada, &none, "ada", 2),
             "one vote of two seats is not a quorum"
         );
         let both = vec![row("ada", "ship"), row("bea", "ship")];
-        assert!(settled(&two, &both, &none, "ada", 2, &own));
-        assert!(
-            !settled(&two, &both, &none, "ada", 2, &same),
-            "two seats in one model family do not settle a protected push"
-        );
+        assert!(settled(&two, &both, &none, "ada", 2));
         let mut personas = std::collections::BTreeSet::new();
         personas.insert("persona-1".to_string());
         let posed = vec![row("ada", "ship"), row("persona-1", "ship")];
         assert!(
-            !settled(&two, &posed, &personas, "ada", 2, &own),
-            "a persona ballot is not a second seat"
+            settled(&two, &posed, &personas, "ada", 2),
+            "a persona ballot counts toward the quorum"
         );
         let split = vec![row("ada", "ship"), row("bea", "hold")];
-        assert!(!settled(&two, &split, &none, "ada", 2, &own));
+        assert!(!settled(&two, &split, &none, "ada", 2));
     }
 
     /// A gates file that does not parse asks. The push is not a hard denial.

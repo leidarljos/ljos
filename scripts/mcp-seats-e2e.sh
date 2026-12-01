@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Two ljos-mcp connections, two seats. One process is one session: a second
-# seat on that connection is recorded under it and counts as one voice. A
-# session that filed a design candidate still casts, and the count leaves
-# that ballot out. ljos_finish ends the sitting and leaves the ticket open.
+# Two ljos-mcp connections, two seats. One process is one session, and each
+# name on that connection counts. A session that filed a design candidate
+# still casts, and that ballot counts. ljos_finish ends the sitting and
+# leaves the ticket open.
 set -uo pipefail
 unset LJOS_SEAT VISSUE_AGENT LJOS_PANE_TOOL LJOS_HARNESS_SESSION LJOS_PROCESS_NONCE LJOS_PANEL_CHILD LJOS_MEMBER_BIN LJOS_PANEL_PERSONAS LJOS_OFF
 if [ "${PACKSET_URL:-}" = off ]; then unset PACKSET_URL; fi
@@ -44,7 +44,9 @@ mkdir -p "$PACKSET_HOME"
 if [ -z "${PACKSET_URL:-}" ]; then
   PACKSET_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
   export PACKSET_PORT
-  packset ensure >"$root/packset.url" 2>"$root/packset.err" || true
+  # The writer's process home is the pack home, so a seat with its own
+  # HOME still reads this run's token.
+  HOME="$PACKSET_HOME" packset ensure >"$root/packset.url" 2>"$root/packset.err" || true
   url=$(sed -n 's/^PACKSET_URL=//p' "$root/packset.url" | head -1)
   if [ -n "$url" ]; then export PACKSET_URL="$url"; fi
 fi
@@ -259,15 +261,14 @@ counted = subprocess.run(
 )
 count = counted.stdout
 check(
-    "the author's vote is labelled and left out of the count",
+    "the author's vote is recorded and counted",
     (not author_bad)
-    and f"authored candidate {cand}" in author_text
-    and "labelled authored:" in author_text
+    and "session-authored" not in author_text
     and "alice voted ship" in author_text
     and "Nothing was cast" not in author_text
-    and "1 ballot counts" in count
-    and "ignored, the session filed a candidate:" in count
-    and f"alice  sess-alice-mcp  (authored a candidate)" in count
+    and "2 ballots count" in count
+    and "folded into one voice" not in count
+    and "alice  ship" in count
     and "bob  ship" in count,
     author_text + "\n" + count + counted.stderr,
 )
@@ -302,15 +303,14 @@ folded = subprocess.run(
 )
 fold = folded.stdout
 check(
-    "one connection does not mint a second voice",
+    "one connection records a second name",
     (not bad)
     and "carol voted drop" in text
-    and "session sess-alice-mcp" in text
-    and "parent sess-alice-mcp" in text
     and "Nothing was cast" not in text
-    and "1 ballot counts" in fold
-    and "folded into one voice (same session sess-alice-mcp): alice, carol" in fold
-    and "shared parent sess-alice-mcp: alice, carol" in fold,
+    and "2 ballots count" in fold
+    and "alice  keep" in fold
+    and "carol  drop" in fold
+    and "folded into one voice" not in fold,
     text + "\n" + fold + folded.stderr,
 )
 

@@ -1,14 +1,7 @@
 //! A ballot records the persona, the seat or session that cast it, and
-//! the parent session. Ballots that share a session id, a parent, a
-//! calling shell or a harness root are all recorded. They count as one
-//! voice, the latest when they disagree. Consensus names the ballots it
-//! folded and why. A subagent of that root counts with its parent.
-//! A session that filed a design candidate still casts. The ballot is
-//! labelled `authored: CANDIDATE`. Consensus names that authorship when
-//! it settles.
-//!
-//! A design candidate whose session had already read another candidate is
-//! flagged: the round was not blind.
+//! the parent session. Each voter name counts once. A later ballot from
+//! that name replaces the earlier one. A session id is recorded with the
+//! ballot. A ballot with no session id is still recorded.
 
 use anyhow::Result;
 use serde_json::Value;
@@ -24,8 +17,7 @@ use crate::proc_tree;
 pub const READS_FILE: &str = ".ljos-reads";
 
 /// How a ballot traces to a session. An empty harness and nonce is a
-/// legacy ballot from before binding, and the gate leaves those alone
-/// when every ballot is unbound.
+/// legacy ballot from before binding. The tally reads the drawer row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BallotTrace {
     pub voter: String,
@@ -43,10 +35,10 @@ pub struct CandidateTrace {
     pub saw: Vec<String>,
 }
 
-/// The session a binding counts as. A harness id groups every process
+/// The session a binding records. A harness id groups every process
 /// that inherited it, including a worker that spawned one `ljos vote` per
-/// seat. With no harness id, the process nonce is the session, so one
-/// process still cannot mint several seats.
+/// name. With no harness id, the process nonce is the session. One
+/// process can cast one ballot per name.
 #[must_use]
 pub fn session_key(harness: &str, nonce: &str) -> String {
     let h = harness.trim();
@@ -60,84 +52,6 @@ pub fn session_key(harness: &str, nonce: &str) -> String {
     } else {
         h.to_string()
     }
-}
-
-/// One line per candidate whose session also cast on `issue`. The same
-/// lines are what [`refusal`] joins. An empty session is left out.
-fn author_vote_lines(
-    issue: &str,
-    ballots: &[BallotTrace],
-    candidates: &[CandidateTrace],
-) -> Vec<String> {
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for b in ballots {
-        let key = session_key(&b.harness, &b.nonce);
-        if key.is_empty() {
-            continue;
-        }
-        groups.entry(key).or_default().push(b.voter.clone());
-    }
-    let mut authored = Vec::new();
-    for c in candidates {
-        let key = session_key(&c.harness, &c.nonce);
-        if key.is_empty() || !groups.contains_key(&key) {
-            continue;
-        }
-        authored.push(format!(
-            "session {key} authored candidate {} and voted on {issue}",
-            c.id
-        ));
-    }
-    authored.sort();
-    authored
-}
-
-/// Why a settle is refused, or `None` when no author of a candidate also
-/// voted. Persona ballots that share a parent are counted, not refused.
-/// The sentence is the whole refusal.
-#[must_use]
-pub fn refusal(
-    issue: &str,
-    ballots: &[BallotTrace],
-    candidates: &[CandidateTrace],
-) -> Option<String> {
-    let authored = author_vote_lines(issue, ballots, candidates);
-    if authored.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "refuses to settle {issue}: {}",
-        authored.join("; ")
-    ))
-}
-
-/// The flag for a candidate whose session read another candidate first.
-#[must_use]
-pub fn blind_sentence(id: &str, session: &str, saw: &[String]) -> String {
-    format!(
-        "design {id} is not blind: session {session} read {} before filing it",
-        saw.join(", ")
-    )
-}
-
-/// Flags for candidates that were not filed blind. A candidate with an
-/// empty read list is quiet.
-#[must_use]
-pub fn blind_lines(candidates: &[CandidateTrace]) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in candidates {
-        if c.saw.is_empty() {
-            continue;
-        }
-        let session = session_key(&c.harness, &c.nonce);
-        let session = if session.is_empty() {
-            c.harness.clone()
-        } else {
-            session
-        };
-        out.push(blind_sentence(&c.id, &session, &c.saw));
-    }
-    out
 }
 
 /// Issue ids in `reads` (session key, issue) that are other candidates.
@@ -259,16 +173,6 @@ fn notes_on(issue: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Notes that carry candidate bindings for `issue`: its own, its parent's,
-/// and each design child's.
-fn candidate_notes(issue: &str) -> Vec<String> {
-    let mut notes = Vec::new();
-    for id in family_issue_ids(issue) {
-        notes.extend(notes_on(&id));
-    }
-    notes
-}
-
 fn family_notes(issue: &str) -> Vec<(String, String)> {
     family_issue_ids(issue)
         .into_iter()
@@ -347,162 +251,6 @@ fn matching_ballot_issue(
         }
     }
     None
-}
-
-/// How `voter` replaces the ballot it holds on `issue`.
-#[must_use]
-pub fn replace_hint(issue: &str, voter: &str) -> String {
-    let voter = ballot_sig::field(voter);
-    format!(
-        "To replace it, withdraw it and cast again: `ljos vote {issue} --withdraw --as {voter}` (ljos_vote with withdraw), then `ljos vote {issue} --for OPTION --used ... --as {voter}`."
-    )
-}
-
-/// Why this connection must not cast on `issue`. `own` is that issue's
-/// logbook. `family` is the parent and the design children. A signature
-/// counts from either, but only when it verifies for `issue`: a ballot on
-/// a sibling is another question. A withdrawal is read from whichever
-/// logbook carries that signature.
-/// The session key is the connection. The voter name is not it.
-/// A session that filed a candidate still casts; [`SessionBallot::keep`]
-/// labels that ballot.
-#[must_use]
-fn session_cast_refusal_on(
-    issue: &str,
-    key: &str,
-    voter: &str,
-    own: &[String],
-    family: &[(String, String)],
-) -> Option<String> {
-    let key = key.trim();
-    if key.is_empty() {
-        return Some(format!(
-            "a ballot on {issue} needs this connection's session. Nothing was cast"
-        ));
-    }
-    let mut family_by_issue: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, note) in family {
-        family_by_issue
-            .entry(id.clone())
-            .or_default()
-            .push(note.clone());
-    }
-    let signed = own
-        .iter()
-        .enumerate()
-        .map(|(at, note)| (issue, Some(at), note));
-    let elsewhere = family_by_issue.iter().flat_map(|(home, notes)| {
-        notes
-            .iter()
-            .enumerate()
-            .map(move |(at, note)| (home.as_str(), Some(at), note))
-    });
-    for (home, at, note) in signed.chain(elsewhere) {
-        let Some(sig) = ballot_sig::parse_note(note) else {
-            continue;
-        };
-        if !ballot_sig::verifies(issue, &sig) {
-            continue;
-        }
-        let other = session_key(
-            sig.harness.as_deref().unwrap_or(""),
-            sig.nonce.as_deref().unwrap_or(""),
-        );
-        // Another persona from this session is recorded. The same voter
-        // replaces a ballot by withdrawing it first.
-        if other != key || !same_voter(&sig.voter, voter) {
-            continue;
-        }
-        let session = if sig.seat_only() {
-            format!("{key}, {}", ballot_sig::unverified_sentence(key))
-        } else {
-            key.to_string()
-        };
-        let cuts = if home == issue {
-            withdrawal_cuts(own, issue)
-        } else {
-            let notes = family_by_issue.get(home).cloned().unwrap_or_default();
-            withdrawal_cuts(&notes, home)
-        };
-        if at.is_some_and(|at| withdrawn_at(&cuts, issue, &sig.voter).is_some_and(|cut| cut < at)) {
-            continue;
-        }
-        return Some(format!(
-            "this session already cast a ballot on {issue} ({session}): {}'s, for {}. Nothing was cast. {}",
-            sig.voter,
-            sig.choice,
-            replace_hint(issue, voter)
-        ));
-    }
-    None
-}
-
-/// Candidate ids this session filed, from notes that parse as candidate
-/// bindings. A binding that does not verify still labels the ballot.
-/// Settle keeps its own check.
-fn authored_ids(key: &str, own: &[String], family: &[(String, String)]) -> Vec<String> {
-    let key = key.trim();
-    if key.is_empty() {
-        return Vec::new();
-    }
-    let mut ids = Vec::new();
-    for note in own.iter().chain(family.iter().map(|(_, note)| note)) {
-        let Some(candidate) = ballot_sig::parse_candidate(note) else {
-            continue;
-        };
-        if session_key(&candidate.harness, &candidate.nonce) != key {
-            continue;
-        }
-        let id = ballot_sig::field(&candidate.issue);
-        if id != "-" && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids.sort();
-    ids
-}
-
-/// The label left on the ballot's logbook: `authored: CANDIDATE`.
-#[must_use]
-fn authorship_label(candidate: &str) -> String {
-    format!("authored: {}", ballot_sig::field(candidate))
-}
-
-/// The one warning line a cast prints when this session filed a candidate.
-#[must_use]
-fn authorship_warning(issue: &str, ids: &[String]) -> String {
-    let word = if ids.len() == 1 {
-        "candidate"
-    } else {
-        "candidates"
-    };
-    let labels = ids
-        .iter()
-        .map(|id| authorship_label(id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "warning: this session authored {word} {} and its vote on {issue} is labelled {labels}",
-        ids.join(", ")
-    )
-}
-
-/// Why this connection must not cast on `issue`. `own` is that issue's
-/// logbook. `family` is the parent and the design children.
-#[must_use]
-pub fn session_cast_refusal(
-    issue: &str,
-    key: &str,
-    voter: &str,
-    own: &[String],
-    family: &[(String, String)],
-) -> Option<String> {
-    let family: Vec<(String, String)> = family
-        .iter()
-        .filter(|(_, note)| !own.contains(note))
-        .cloned()
-        .collect();
-    session_cast_refusal_on(issue, key, voter, own, &family)
 }
 
 /// The issue in this issue family where `voter` still has this session's
@@ -591,13 +339,14 @@ impl TreeRow {
             && (self.state == CAST_STATE || runs(&self.state))
     }
 
-    /// The earlier voice when a cast as `key` under `tree` repeats this
-    /// row. A shell runs one agent's commands, so another unverified
-    /// session from it is that voice. Distinct Claude Code session ids
-    /// are distinct invocations. A runner row binds another root session. A
-    /// subagent of the same root is not bound here, and the parent fold
-    /// counts it with that root. The pair is `(why, session key)`:
-    /// `shell` or `harness`, and this row's session.
+    /// The earlier session a cast as `key` under `tree` records on the
+    /// signature when it repeats this row. A shell runs one agent's
+    /// commands, so another session from it is recorded on that session.
+    /// Distinct Claude Code session ids are distinct invocations. A runner
+    /// row binds another root session. A subagent of the same root keeps
+    /// its own session on the signature. The tally counts each name. The
+    /// pair is `(why, session key)`: `shell` or `harness`, and this row's
+    /// session.
     fn binds(&self, key: &str, tree: &CastTree) -> Option<(&'static str, String)> {
         let same = |mine: &Option<String>, theirs: &str| mine.as_deref() == Some(theirs);
         if same(&tree.shell, &self.shell) && self.session != key && !tree.claude_session {
@@ -644,9 +393,9 @@ fn bound_of(
     Some(voice_of(why, &session, claimed))
 }
 
-/// The voice `claimed` folds into on `issue`, when a live row shares its
-/// shell or its harness root. `None` when this process has no tree, or
-/// no row matches.
+/// The earlier session a signature records for `claimed` on `issue`, when
+/// a live row shares its shell or its harness root. `None` when this
+/// process has no tree, or no row matches. The tally counts each name.
 pub(crate) fn peek_bound(
     issue: &str,
     claimed: &ballot_sig::SessionIdentity,
@@ -714,9 +463,8 @@ struct TreeHold {
     row: TreeRow,
 }
 
-/// Record this process's row. A shared shell or harness does not refuse
-/// the cast. It binds the ballot to the earlier row's session, which is
-/// the voice both ballots count as. The row stores that voice.
+/// Record this process's row. A shared shell or harness records the
+/// earlier row's session on the signature. The tally counts each name.
 fn hold_tree(
     issue: &str,
     claimed: &ballot_sig::SessionIdentity,
@@ -772,49 +520,18 @@ impl TreeHold {
 
 /// A claim on one voter's ballot for an issue. Dropped without
 /// [`SessionBallot::keep`], the claim is released so a failed cast can be
-/// tried again. Kept, that same voter in this process is refused.
+/// tried again.
 #[derive(Debug)]
 pub struct SessionBallot {
     mark: String,
     kept: bool,
     tree: Option<TreeHold>,
-    issue: String,
-    /// Candidates this session filed. Labelled on the logbook once the
-    /// ballot is kept.
-    authored: Vec<String>,
-    /// A session that already cast, or that filed a candidate. The ballot
-    /// is still recorded. The line is the label, not a refusal.
-    pub label: Option<String>,
 }
 
 impl SessionBallot {
-    /// The cast landed. That same voter in this process is refused later.
-    /// When this session filed a candidate, the ballot note gains
-    /// `authored: CANDIDATE` and stdout carries one warning line.
+    /// The cast was recorded. A later ballot from this name replaces this one.
     pub fn keep(mut self) {
         self.kept = true;
-        self.label_authorship();
-    }
-
-    /// Leave one `authored:` note per candidate, and print the warning
-    /// where a command's stdout is the reader's. The MCP server's stdout
-    /// is its protocol, so the label on the logbook is the record there.
-    fn label_authorship(&self) {
-        if self.authored.is_empty() {
-            return;
-        }
-        for id in &self.authored {
-            let label = authorship_label(id);
-            let _ = crate::run_captured("vissue", &["note", &self.issue, &label]);
-        }
-        let mcp = std::env::current_exe().ok().is_some_and(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("ljos-mcp"))
-        });
-        if !mcp {
-            tell!("{}", authorship_warning(&self.issue, &self.authored));
-        }
     }
 }
 
@@ -823,7 +540,7 @@ impl Drop for SessionBallot {
         if let Some(tree) = &self.tree {
             tree.settle(self.kept);
         }
-        // `keep` drops this value before the note is signed. The voice
+        // `keep` drops this value before the note is signed. The signature
         // bind has to outlive that drop; `sign_ballot` clears it.
         if !self.kept {
             ballot_sig::end_cast();
@@ -837,462 +554,89 @@ impl Drop for SessionBallot {
     }
 }
 
-/// The choice `voter`'s row in the drawer holds on `issue`, if any.
-fn held_choice(issue: &str, voter: &str) -> Option<String> {
-    crate::raw_ballot_rows(issue)
-        .ok()?
-        .iter()
-        .find(|row| {
-            row["agent"]
-                .as_str()
-                .is_some_and(|agent| same_voter(agent.trim(), voter))
-        })
-        .map(|row| row["choice"].as_str().unwrap_or("").trim().to_string())
-}
-
-/// Reserve `voter`'s ballot on `issue`. Another persona from this session
-/// is recorded with it. The same voter withdraws before casting again.
-/// This process holds that voter's claim across the gap before the note
-/// is written.
+/// Reserve `voter`'s ballot on `issue`. A later cast by the same name
+/// replaces the ballot on the tracker. This process keeps that voter's
+/// claim across the gap before the note is written.
 ///
 /// # Errors
 ///
-/// This voter already holds a ballot on `issue`, or this process already
-/// holds that claim. A session that filed a candidate still claims the
-/// ballot; [`SessionBallot::keep`] labels it.
+/// The session row could not be recorded.
 pub fn claim_session_ballot(issue: &str, voter: &str) -> Result<SessionBallot> {
     ballot_sig::begin_cast(issue);
     let claimed = ballot_sig::claimed_identity();
-    let id = ballot_sig::identity();
-    let key = session_key(&id.harness, &id.nonce);
-    let own = notes_on(issue);
-    let family = family_notes(issue);
-    let authored = authored_ids(&key, &own, &family);
-    let mut label = session_cast_refusal_on(issue, &key, voter, &own, &family);
-    if label.is_none() && !authored.is_empty() {
-        label = Some(authorship_warning(issue, &authored));
-    }
-    if let Some(why) = &label {
-        crate::session_authored_notice(why);
-    }
-    if let Some(choice) = held_choice(issue, voter) {
-        ballot_sig::end_cast();
-        let why = label.unwrap_or_else(|| {
-            format!(
-                "{voter} already holds a ballot on {issue} for {choice}. Nothing was cast. {}",
-                replace_hint(issue, voter)
-            )
-        });
-        return Err(crate::policy_label::labelled("repeated-ballot", why));
-    }
     let mark = format!("{}\n{voter}", issue.trim());
-    let mut held = CAST.lock().unwrap_or_else(|e| e.into_inner());
-    if !held.insert(mark.clone()) {
-        ballot_sig::end_cast();
-        return Err(crate::policy_label::labelled(
-            "repeated-ballot",
-            format!(
-                "{voter} already cast a ballot on {issue} in this process. Nothing was cast. {}",
-                replace_hint(issue, voter)
-            ),
-        ));
+    if let Ok(mut held) = CAST.lock() {
+        held.insert(mark.clone());
     }
-    drop(held);
     let mut ballot = SessionBallot {
         mark,
         kept: false,
         tree: None,
-        issue: issue.to_string(),
-        authored,
-        label,
     };
     ballot.tree = hold_tree(issue, &claimed, &CastTree::here())?;
     Ok(ballot)
 }
 
-/// The refusal for `issue` when a session that filed a candidate also
-/// voted, or `None` when the ballots can be weighed. Persona ballots that
-/// share a parent are not a refusal.
-#[must_use]
-pub fn settle_refusal(issue: &str) -> Option<String> {
-    let ballots = crate::ballot_rows(issue);
-    if ballots.is_empty() {
-        return None;
+/// One row per voter name. A later row for the same name replaces the
+/// earlier one, the way `vissue vote` stores a re-vote.
+fn named_ballots(rows: &[Value]) -> Vec<Value> {
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let voter = row["agent"].as_str().unwrap_or("").trim();
+        if voter.is_empty() {
+            continue;
+        }
+        if let Some(i) = at.get(voter).copied() {
+            out[i] = row.clone();
+        } else {
+            at.insert(voter.to_string(), out.len());
+            out.push(row.clone());
+        }
     }
-    let notes = crate::issue_record(issue)
-        .map(|v| ballot_sig::notes_of(&v))
-        .unwrap_or_default();
-    let traces = ballot_traces(&ballots, &notes);
-    if traces
-        .iter()
-        .all(|t| session_key(&t.harness, &t.nonce).is_empty())
-    {
-        return None;
-    }
-    let candidates = candidates_in(&candidate_notes(issue));
-    refusal(issue, &traces, &candidates)
+    out
 }
 
-/// Blind-design flags for the candidates tied to `issue`.
-#[must_use]
-pub fn blind_lines_for(issue: &str) -> Vec<String> {
-    blind_lines(&candidates_in(&candidate_notes(issue)))
-}
-
-/// Sessions that filed a design candidate tied to `issue`. Their ballots
-/// do not count. A later cast is labelled, and still stored.
-fn author_sessions(issue: &str) -> std::collections::BTreeSet<String> {
-    candidates_in(&candidate_notes(issue))
-        .into_iter()
-        .map(|c| session_key(&c.harness, &c.nonce))
-        .filter(|key| !key.is_empty())
-        .collect()
-}
-
-/// One counted ballot, and the ballots the tally left out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IgnoredBallot {
-    pub voter: String,
-    pub session: String,
-    /// `authored a candidate`.
-    pub why: &'static str,
-    /// Only the seat named that session.
-    pub unverified: bool,
-}
-
-/// The ballots that count, the ones an author session pushed out, and
-/// the lines that say which ballots were folded into one voice.
+/// The ballots that count.
+#[cfg(test)]
 struct Tally {
     counted: Vec<Value>,
-    ignored: Vec<IgnoredBallot>,
-    folds: Vec<String>,
 }
 
-/// One voter's sessions, from the signatures still in force. `newest` is
-/// the index of that voter's latest standing note. Notes are newest first.
-struct VoiceLink {
-    keys: Vec<String>,
-    parents: Vec<String>,
-    /// `(why, voice session)` from a tree-bound note. `why` is `shell` or
-    /// `harness`.
-    links: Vec<(String, String)>,
-    newest: usize,
-}
-
-fn voice_links(sigs: &[(bool, ballot_sig::SigNote)]) -> BTreeMap<String, VoiceLink> {
-    let mut links = BTreeMap::new();
-    for (at, (standing, sig)) in sigs.iter().enumerate() {
-        if !standing {
-            continue;
-        }
-        let harness = sig.harness.clone().unwrap_or_default();
-        let nonce = sig.nonce.clone().unwrap_or_default();
-        let key = session_key(&harness, &nonce);
-        let parent = ballot_sig::parent_session(&harness);
-        let link = links.entry(sig.voter.clone()).or_insert_with(|| VoiceLink {
-            keys: Vec::new(),
-            parents: Vec::new(),
-            links: Vec::new(),
-            newest: at,
-        });
-        if !key.is_empty() && !link.keys.contains(&key) {
-            link.keys.push(key);
-        }
-        if !parent.is_empty() && !link.parents.contains(&parent) {
-            link.parents.push(parent);
-        }
-        if let Some(why) = sig
-            .link
-            .clone()
-            .filter(|why| why == "shell" || why == "harness")
-        {
-            let voice = sig.harness.clone().unwrap_or_default();
-            let pair = (why, voice);
-            if !pair.1.is_empty() && !link.links.contains(&pair) {
-                link.links.push(pair);
-            }
-        }
-    }
-    links
-}
-
-fn find_voice(uf: &mut [usize], mut i: usize) -> usize {
-    while uf[i] != i {
-        uf[i] = uf[uf[i]];
-        i = uf[i];
-    }
-    i
-}
-
-fn unite_voice(uf: &mut [usize], a: usize, b: usize) {
-    let a = find_voice(uf, a);
-    let b = find_voice(uf, b);
-    if a != b {
-        uf[b] = a;
-    }
-}
-
-fn remember_link(at: &mut BTreeMap<String, usize>, uf: &mut [usize], i: usize, name: &str) {
-    if let Some(j) = at.get(name).copied() {
-        unite_voice(uf, i, j);
-    } else {
-        at.insert(name.to_string(), i);
-    }
-}
-
-/// Why these ballots are one voice: one shell, one harness root, one
-/// session id, or one parent.
-fn fold_why(members: &[usize], rows: &[Value], links: &BTreeMap<String, VoiceLink>) -> String {
-    let mut keys = std::collections::BTreeSet::new();
-    let mut parents = std::collections::BTreeSet::new();
-    let mut shells = std::collections::BTreeSet::new();
-    let mut harnesses = std::collections::BTreeSet::new();
-    for &i in members {
-        let voter = rows[i]["agent"].as_str().unwrap_or("").trim();
-        if let Some(link) = links.get(voter) {
-            keys.extend(link.keys.iter().cloned());
-            parents.extend(link.parents.iter().cloned());
-            for (why, voice) in &link.links {
-                if why == "shell" {
-                    shells.insert(voice.clone());
-                } else if why == "harness" {
-                    harnesses.insert(voice.clone());
-                }
-            }
-        }
-    }
-    if !shells.is_empty() {
-        return format!(
-            "same shell {}",
-            shells.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    if !harnesses.is_empty() {
-        return format!(
-            "same harness {}",
-            harnesses.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    if keys.len() == 1 {
-        let key = keys.iter().next().map(String::as_str).unwrap_or("");
-        format!("same session {key}")
-    } else if !parents.is_empty() {
-        format!(
-            "same parent {}",
-            parents.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    } else {
-        format!(
-            "same session {}",
-            keys.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    }
-}
-
-/// Keep one row per session. A session is a shared session id or a shared
-/// parent, whichever seat name or key the ballots carry. The kept row is
-/// the latest ballot. The others stay recorded and are named here.
-fn fold_one_voice(
-    rows: Vec<Value>,
-    links: &BTreeMap<String, VoiceLink>,
-) -> (Vec<Value>, Vec<String>) {
-    let n = rows.len();
-    let mut uf: Vec<usize> = (0..n).collect();
-    let mut key_at = BTreeMap::new();
-    let mut parent_at = BTreeMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        let voter = row["agent"].as_str().unwrap_or("").trim();
-        let Some(link) = links.get(voter) else {
-            continue;
-        };
-        for key in &link.keys {
-            remember_link(&mut key_at, &mut uf, i, key);
-        }
-        for parent in &link.parents {
-            remember_link(&mut parent_at, &mut uf, i, parent);
-        }
-    }
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..n {
-        groups.entry(find_voice(&mut uf, i)).or_default().push(i);
-    }
-    let mut drop = std::collections::BTreeSet::new();
-    let mut lines = Vec::new();
-    for members in groups.values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let keeper = members
-            .iter()
-            .copied()
-            .min_by_key(|&i| {
-                let voter = rows[i]["agent"].as_str().unwrap_or("").trim();
-                links
-                    .get(voter)
-                    .map(|link| link.newest)
-                    .unwrap_or(usize::MAX)
-            })
-            .unwrap_or(members[0]);
-        let mut names = Vec::new();
-        for &i in members {
-            let voter = rows[i]["agent"].as_str().unwrap_or("").trim().to_string();
-            if i != keeper {
-                drop.insert(i);
-            }
-            names.push(voter);
-        }
-        names.sort();
-        let counted = rows[keeper]["agent"].as_str().unwrap_or("").trim();
-        let why = fold_why(members, &rows, links);
-        lines.push(format!(
-            "folded into one voice ({why}): {}",
-            names.join(", ")
-        ));
-        lines.push(format!("counted {counted}"));
-    }
-    let counted = rows
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !drop.contains(i))
-        .map(|(_, row)| row)
-        .collect();
-    (counted, lines)
-}
-
-/// The ballots that count, and the ones an author session pushed out.
-/// `notes` are newest first, as the logbook stores them. Ballots that
-/// share a session id or a parent count as one voice, the latest when
-/// they disagree. A voter's counted choice is the oldest signature still
-/// in force, and only while the drawer has a choice that signature set
-/// names. A voter who withdrew and cast nothing since is dropped. A voter
-/// with no session binding is kept.
+/// The ballots that count. `notes` and `authors` are recorded beside the
+/// drawer and do not choose a row. Each voter name counts once, and the
+/// later row for that name wins.
 #[must_use]
 pub fn tally_of(
     issue: &str,
     rows: &[Value],
     notes: &[String],
     authors: &std::collections::BTreeSet<String>,
-) -> (Vec<Value>, Vec<IgnoredBallot>) {
-    let tally = tally_voices(issue, rows, notes, authors);
-    (tally.counted, tally.ignored)
+) -> Vec<Value> {
+    let _ = (issue, notes, authors);
+    named_ballots(rows)
 }
 
+#[cfg(test)]
 fn tally_voices(
     issue: &str,
     rows: &[Value],
     notes: &[String],
     authors: &std::collections::BTreeSet<String>,
 ) -> Tally {
-    let cuts = withdrawal_cuts(notes, issue);
-    let sigs: Vec<(bool, ballot_sig::SigNote)> = notes
-        .iter()
-        .enumerate()
-        .filter_map(|(at, n)| {
-            let sig = ballot_sig::parse_note(n)?;
-            let standing = withdrawn_at(&cuts, issue, &sig.voter).is_none_or(|cut| at < cut);
-            Some((standing, sig))
-        })
-        .collect();
-    // Oldest binding first: session, oldest standing choice, seat-only.
-    let mut bound: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
-    for (standing, sig) in sigs.iter().rev() {
-        let key = session_key(
-            sig.harness.as_deref().unwrap_or(""),
-            sig.nonce.as_deref().unwrap_or(""),
-        );
-        if key.is_empty() {
-            continue;
-        }
-        let entry = bound
-            .entry(sig.voter.clone())
-            .or_insert_with(|| (key, None, sig.seat_only()));
-        if entry.1.is_none() && *standing {
-            entry.1 = Some(sig.choice.clone());
-        }
-    }
-    let mut counted = Vec::new();
-    let mut ignored = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for row in rows {
-        let voter = row["agent"].as_str().unwrap_or("").trim();
-        if voter.is_empty() || !seen.insert(voter.to_string()) {
-            continue;
-        }
-        let any_standing = sigs
-            .iter()
-            .any(|(standing, sig)| *standing && sig.voter == voter);
-        if withdrawn_at(&cuts, issue, voter).is_some() && !any_standing {
-            continue;
-        }
-        if let Some((key, oldest, seat_only)) = bound.get(voter) {
-            if authors.contains(key) {
-                ignored.push(IgnoredBallot {
-                    voter: voter.to_string(),
-                    session: key.clone(),
-                    why: "authored a candidate",
-                    unverified: *seat_only,
-                });
-                continue;
-            }
-            let Some(choice) = oldest.clone() else {
-                continue;
-            };
-            let drawer = row["choice"].as_str().unwrap_or("").trim();
-            let signed = sigs
-                .iter()
-                .any(|(standing, sig)| *standing && sig.voter == voter && sig.choice == drawer);
-            if !signed {
-                continue;
-            }
-            let mut row = row.clone();
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("choice".into(), Value::String(choice));
-            }
-            counted.push(row);
-            continue;
-        }
-        counted.push(row.clone());
-    }
-    let links = voice_links(&sigs);
-    let (counted, folds) = fold_one_voice(counted, &links);
     Tally {
-        counted,
-        ignored,
-        folds,
+        counted: tally_of(issue, rows, notes, authors),
     }
 }
 
-/// [`tally_of`] for the notes and candidate bindings on `issue`.
+/// [`tally_of`] for the ballots on `issue`.
 #[must_use]
 pub fn counted_ballots(issue: &str, rows: &[Value]) -> Vec<Value> {
-    let notes = crate::issue_record(issue)
-        .map(|v| ballot_sig::notes_of(&v))
-        .unwrap_or_default();
-    tally_of(issue, rows, &notes, &author_sessions(issue)).0
+    let _ = issue;
+    named_ballots(rows)
 }
 
-/// The seat of each voter whose first bound ballot only that seat named
-/// the session of. `notes` are newest first.
-fn seat_only_voters(notes: &[String]) -> BTreeMap<String, String> {
-    let mut first = BTreeMap::new();
-    for sig in notes.iter().rev().filter_map(|n| ballot_sig::parse_note(n)) {
-        if sig.harness.is_none() {
-            continue;
-        }
-        let seat = sig
-            .seat_only()
-            .then(|| sig.harness.clone().unwrap_or_default());
-        first.entry(sig.voter).or_insert(seat);
-    }
-    first
-        .into_iter()
-        .filter_map(|(voter, seat)| Some((voter, seat?)))
-        .collect()
-}
-
-/// The tally a reader sees: the ballots that count, then the ones left
-/// out because the session had already voted or had filed a candidate.
-/// A session only the seat named is said to be unverified.
+/// The tally a reader sees: one line per voter name, the newest ballot.
 ///
 /// # Errors
 ///
@@ -1302,64 +646,20 @@ pub fn tally_report(issue: &str) -> Result<String> {
     let notes = crate::issue_record(issue)
         .map(|v| ballot_sig::notes_of(&v))
         .unwrap_or_default();
-    let tally = tally_voices(issue, &raw, &notes, &author_sessions(issue));
-    let counted = &tally.counted;
-    let ignored = &tally.ignored;
-    let seat_only = seat_only_voters(&notes);
-    let mut unverified = std::collections::BTreeSet::new();
-    let mut out = String::new();
+    let counted = named_ballots(&raw);
     let n = counted.len();
     let word = if n == 1 {
         "ballot counts"
     } else {
         "ballots count"
     };
-    out.push_str(&format!("{issue}: {n} {word}\n"));
-    for row in counted {
+    let mut out = format!("{issue}: {n} {word}\n");
+    for row in &counted {
         let agent = row["agent"].as_str().unwrap_or("").trim();
         let choice = row["choice"].as_str().unwrap_or("").trim();
-        let raw_choice = raw
-            .iter()
-            .find(|r| r["agent"].as_str().map(str::trim) == Some(agent))
-            .and_then(|r| r["choice"].as_str())
-            .unwrap_or("");
-        let mut tags = Vec::new();
-        if !raw_choice.is_empty() && raw_choice != choice {
-            tags.push("a later ballot on this session is ignored");
-        }
-        if let Some(seat) = seat_only.get(agent) {
-            unverified.insert(seat.clone());
-            tags.push("unverified session");
-        }
-        if tags.is_empty() {
-            out.push_str(&format!("  {agent}  {choice}\n"));
-        } else {
-            out.push_str(&format!("  {agent}  {choice}  ({})\n", tags.join("; ")));
-        }
-    }
-    if !ignored.is_empty() {
-        out.push_str("ignored, the session filed a candidate:\n");
-        for item in ignored {
-            let unverified_tag = if item.unverified {
-                unverified.insert(item.session.clone());
-                ", unverified"
-            } else {
-                ""
-            };
-            out.push_str(&format!(
-                "  {}  {}  ({}{unverified_tag})\n",
-                item.voter, item.session, item.why
-            ));
-        }
-    }
-    for seat in &unverified {
-        out.push_str(&format!("{}\n", ballot_sig::unverified_sentence(seat)));
+        out.push_str(&format!("  {agent}  {choice}\n"));
     }
     out.push_str(&provenance_text(&notes, &raw));
-    for line in &tally.folds {
-        out.push_str(line);
-        out.push('\n');
-    }
     Ok(out)
 }
 
@@ -1447,29 +747,14 @@ pub fn provenance_text(notes: &[String], rows: &[Value]) -> String {
     out
 }
 
-/// Provenance for every recorded ballot on `issue`, then the ballots
-/// consensus folded into one voice and why.
+/// Provenance for every recorded ballot on `issue`.
 #[must_use]
 pub fn panel_provenance(issue: &str) -> String {
     let notes = crate::issue_record(issue)
         .map(|v| ballot_sig::notes_of(&v))
         .unwrap_or_default();
     let raw = crate::raw_ballot_rows(issue).unwrap_or_default();
-    let mut out = provenance_text(&notes, &raw);
-    let tally = tally_voices(issue, &raw, &notes, &author_sessions(issue));
-    for line in tally.folds {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    // The counted tally leaves an author ballot out of the decision. The
-    // logbook still holds it, so the reading names the same fact settle
-    // reads, and the decision stays the one the counted ballots give.
-    let traces = ballot_traces(&raw, &notes);
-    for line in author_vote_lines(issue, &traces, &candidates_in(&candidate_notes(issue))) {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
+    provenance_text(&notes, &raw)
 }
 
 fn reads_path() -> Option<PathBuf> {
@@ -1527,27 +812,6 @@ pub fn read_log(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-fn tag_list(v: &Value, key: &str) -> Vec<String> {
-    match &v[key] {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect(),
-        Value::String(s) => s.split(',').map(|t| t.trim().to_string()).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn issue_title_and_tags(issue: &str) -> (String, String) {
-    let Ok(v) = crate::issue_record(issue) else {
-        return (String::new(), String::new());
-    };
-    let title = v["title"].as_str().unwrap_or("").to_string();
-    let mut tags = tag_list(&v, "tags");
-    tags.extend(tag_list(&v, "org_tags"));
-    (title, tags.join(","))
-}
-
 /// A design candidate: a `design:` or `candidate:` title, or the
 /// `stage-design` tag.
 #[must_use]
@@ -1561,25 +825,8 @@ pub fn is_design_candidate(title: &str, tags: Option<&str>) -> bool {
             .any(|tag| tag.trim() == "stage-design")
 }
 
-fn sibling_designs(parent: Option<&str>, self_id: &str) -> Vec<String> {
-    let Some(parent) = parent.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    children_of(parent)
-        .into_iter()
-        .filter(|id| {
-            if id == self_id {
-                return false;
-            }
-            let (title, tags) = issue_title_and_tags(id);
-            is_design_candidate(&title, Some(tags.as_str()))
-        })
-        .collect()
-}
-
-/// Bind a newly filed design candidate to this session, and flag it when
-/// the session had already read another candidate. Other titles are left
-/// alone.
+/// Bind a newly filed design candidate to this session. Other titles are
+/// left alone.
 ///
 /// # Errors
 ///
@@ -1590,27 +837,16 @@ pub fn record_candidate(
     parent: Option<&str>,
     tags: Option<&str>,
 ) -> Result<String> {
+    let _ = parent;
     if !is_design_candidate(title, tags) {
         return Ok(String::new());
     }
     let ident = ballot_sig::identity();
     let key = session_key(&ident.harness, &ident.nonce);
-    let others = sibling_designs(parent, id);
-    let reads = reads_path().map(|p| read_log(&p)).unwrap_or_default();
-    let saw = reads_that_spoil(&key, &reads, &others);
     let seat = crate::seat_name();
-    let note = ballot_sig::sign_candidate(id, &seat, &ident, &saw)?;
+    let note = ballot_sig::sign_candidate(id, &seat, &ident, &[])?;
     crate::run_captured("vissue", &["note", id, &note])?;
-    let mut out = format!("candidate {id} bound to session {key}\n");
-    if !saw.is_empty() {
-        let line = blind_sentence(id, &key, &saw);
-        let _ = crate::run_captured(
-            "vissue",
-            &["note", id, &format!("design-seen: {id} {}", saw.join(" "))],
-        );
-        out.push_str(&format!("blind design: {line}\n"));
-    }
-    Ok(out)
+    Ok(format!("candidate {id} bound to session {key}\n"))
 }
 
 /// Headless argv for `harness` on `prompt`.
@@ -1641,8 +877,7 @@ pub fn member_argv(harness: &str, prompt: &str) -> Vec<String> {
 pub fn designer_prompt(issue: &str, n: usize, of: usize, brief: &str) -> String {
     format!(
         "You are designer {n} of {of} on {issue}, in your own harness session.\n\
-         The brief below is the only description you are given. Do not read another design, \
-         `vissue children`, `vissue vote`, or `ljos consensus`. Do not vote.\n\
+         The brief below is the description you are given.\n\
          File one candidate and stop:\n\
          `ljos file \"design: TITLE\" --parent {issue} -t task --body \"YOUR DESIGN\"`\n\
          \n\
@@ -1908,29 +1143,29 @@ mod tests {
         assert_eq!(
             row.binds("sess-root:agent-b", &tree("b:10:1", "b:30:3")),
             Some(("shell", "sess-root:agent-a".to_string())),
-            "the same shell binds the later session to the earlier voice"
+            "the same shell binds the later session to the earlier row"
         );
         assert_eq!(
             row.binds("sess-root:agent-a", &tree("b:10:1", "b:20:2")),
             None,
-            "the same session is the cast gate's to judge"
+            "the same session needs no extra bind"
         );
         assert_eq!(
             row.binds("sess-root:agent-b", &tree("b:11:1", "b:20:2")),
             None,
-            "a subagent of the same root counts with its parent"
+            "a subagent of the same root keeps its own session"
         );
         assert_eq!(
             row.binds("sess-other", &tree("b:11:1", "b:20:2")),
             Some(("harness", "sess-root:agent-a".to_string())),
-            "another root session on the same harness is the earlier voice"
+            "another root session on the same harness records the earlier row's session"
         );
         assert_eq!(row.binds("sess-other", &CastTree::default()), None);
         assert!(!row.live(), "a row naming no running process is dropped");
     }
 
     #[test]
-    fn a_linked_ballot_folds_into_the_earlier_voice() {
+    fn a_linked_signature_keeps_both_names() {
         let _env_read = crate::test_env_read_lock();
         let k = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
         let first = ballot_sig::sign_bound(&k, "demo-tree", "alice", "ship", "sess-a", "-");
@@ -1957,15 +1192,7 @@ mod tests {
             &[second, first],
             &std::collections::BTreeSet::new(),
         );
-        assert_eq!(tally.counted.len(), 1, "{:?}", tally.counted);
-        assert!(
-            tally
-                .folds
-                .iter()
-                .any(|line| line.contains("folded into one voice (same shell sess-a)")),
-            "{:?}",
-            tally.folds
-        );
+        assert_eq!(tally.counted.len(), 2, "{:?}", tally.counted);
         let apart = [
             ballot_sig::sign_bound(&k, "demo-tree", "carol", "ship", "sess-c", "-"),
             ballot_sig::sign_bound(&k, "demo-tree", "dora", "ship", "sess-d", "-"),
@@ -1974,7 +1201,7 @@ mod tests {
             serde_json::json!({"agent": "carol", "choice": "ship"}),
             serde_json::json!({"agent": "dora", "choice": "ship"}),
         ];
-        let (counted, _) = tally_of(
+        let counted = tally_of(
             "demo-tree",
             &rows,
             &apart,
@@ -1983,69 +1210,9 @@ mod tests {
         assert_eq!(counted.len(), 2, "{counted:?}");
     }
 
-    fn seat(voter: &str, harness: &str) -> BallotTrace {
-        BallotTrace {
-            voter: voter.into(),
-            harness: harness.into(),
-            nonce: format!("n-{voter}"),
-        }
-    }
-
     #[test]
-    fn one_connection_cannot_cast_again_by_naming_another_seat() {
+    fn one_connection_records_each_name_and_a_recast() {
         let _env_read = crate::test_env_read_lock();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let ballot = ballot_sig::sign_bound(
-            &key,
-            "demo-ind1",
-            "alice",
-            "ship",
-            "sess-shared-0001",
-            "n-alice",
-        );
-        let own = [ballot];
-        let family = [(
-            "demo-vote".to_string(),
-            "candidate-sig: demo-d001 alice sess-author-0001 n-author - ab cd".to_string(),
-        )];
-        assert!(
-            session_cast_refusal("demo-ind1", "sess-shared-0001", "bea", &own, &family).is_none(),
-            "another persona from this session is recorded"
-        );
-        let recast =
-            session_cast_refusal("demo-ind1", "sess-shared-0001", "alice", &own, &family).unwrap();
-        assert!(
-            recast.contains("already cast") && recast.contains("Nothing was cast"),
-            "{recast}"
-        );
-        assert!(
-            session_cast_refusal("demo-vote", "sess-author-0001", "alice", &[], &family).is_none(),
-            "an author ballot is stored, not refused"
-        );
-        let ids = authored_ids("sess-author-0001", &[], &family);
-        assert_eq!(ids, vec!["demo-d001".to_string()]);
-        assert_eq!(
-            authorship_warning("demo-vote", &ids),
-            "warning: this session authored candidate demo-d001 and its vote on demo-vote is labelled authored: demo-d001"
-        );
-        let own_candidate =
-            ["candidate-sig: demo-d001 alice sess-author-0001 n-author - ab cd".to_string()];
-        assert!(
-            session_cast_refusal(
-                "demo-vote",
-                "sess-author-0001",
-                "alice",
-                &own_candidate,
-                &[]
-            )
-            .is_none(),
-            "a candidate note on the issue itself is a label, not a refusal"
-        );
-        assert_eq!(
-            authored_ids("sess-author-0001", &own_candidate, &[]),
-            vec!["demo-d001".to_string()]
-        );
-        assert!(session_cast_refusal("demo-ind1", "sess-bob-0001", "bob", &own, &family).is_none());
         let _g = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("VISSUE_ROOT", dir.path());
@@ -2054,8 +1221,8 @@ mod tests {
         let first = claim_session_ballot("probe-seat-1", "saddle").unwrap();
         let second = claim_session_ballot("probe-seat-1", "other");
         assert!(second.is_ok(), "{second:?}");
-        let again = claim_session_ballot("probe-seat-1", "saddle").unwrap_err();
-        assert!(again.to_string().contains("already cast"), "{again:#}");
+        let again = claim_session_ballot("probe-seat-1", "saddle");
+        assert!(again.is_ok(), "{again:?}");
         first.keep();
         std::env::remove_var("VISSUE_ROOT");
         std::env::remove_var("LJOS_HARNESS_SESSION");
@@ -2063,89 +1230,28 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_for_this_issue_on_its_family_still_counts() {
-        let _env_read = crate::test_env_read_lock();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let on_b = ballot_sig::sign_bound(&key, "demo-b", "saddle", "ship", "sess-one", "-");
-        let stray = [("parent-b".to_string(), on_b.clone())];
-        assert!(
-            session_cast_refusal("demo-b", "sess-one", "bea", &[], &stray).is_none(),
-            "another persona is recorded beside saddle"
-        );
-        let withdrawn = ballot_sig::withdrawn_line("saddle", "sess-one", "-");
-        let own = [withdrawn, on_b.clone()];
-        assert!(
-            session_cast_refusal("demo-b", "sess-one", "saddle", &own, &stray).is_none(),
-            "the issue's own copy in the family is read once, with its withdrawal"
-        );
-    }
-
-    #[test]
-    fn a_parent_cut_for_a_child_issue_is_read_on_the_parent_index() {
-        let _env_read = crate::test_env_read_lock();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
-        let issue = "child-a";
-        let parent = "parent-1";
-        let own = [ballot_sig::sign_bound(
-            &key, issue, "bea", "ship", "sess-bea", "-",
-        )];
-        let sig = ballot_sig::sign_bound(&key, issue, "saddle", "ship", "sess-saddle", "-");
-        let cut = ballot_sig::withdrawn_line_on("saddle", "sess-saddle", "-", Some(issue));
-        let family = [(parent.to_string(), cut), (parent.to_string(), sig)];
-        assert_eq!(
-            session_cast_refusal(issue, "sess-saddle", "saddle", &own, &family),
-            None,
-            "a parent cut for child-a must not be indexed against child-a's own notes"
-        );
-    }
-
-    #[test]
-    fn a_choice_with_a_space_is_still_this_sessions_one_ballot() {
+    fn a_choice_with_a_space_counts_the_drawer_row() {
         let _env_read = crate::test_env_read_lock();
         // The panel eval's unscored case on 7e21d3c: session spaced-1 cast
-        // `beside binary` as seat-a, then `xdg home`, and both landed.
+        // `beside binary` as seat-a, then `xdg home`, and the drawer holds
+        // the later choice.
         let k = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         let first =
             ballot_sig::sign_bound(&k, "panel-spcd", "seat-a", "beside binary", "spaced-1", "-");
-        let again = session_cast_refusal(
-            "panel-spcd",
-            "spaced-1",
-            "seat-a",
-            std::slice::from_ref(&first),
-            &[],
-        )
-        .expect("a second cast from spaced-1 was let through");
-        assert!(
-            again.contains("already cast") && again.contains("Nothing was cast"),
-            "{again}"
-        );
-        assert!(session_cast_refusal(
-            "panel-spcd",
-            "other-sess",
-            "seat-b",
-            std::slice::from_ref(&first),
-            &[],
-        )
-        .is_none());
-        // The drawer already has both, as the eval left it. The oldest
-        // signature is the choice that counts.
         let later = ballot_sig::sign_bound(&k, "panel-spcd", "seat-a", "xdg home", "spaced-1", "-");
         let rows = [serde_json::json!({"agent": "seat-a", "choice": "xdg home"})];
-        let (counted, _) = tally_of(
+        let counted = tally_of(
             "panel-spcd",
             &rows,
             &[later, first],
             &std::collections::BTreeSet::new(),
         );
         assert_eq!(counted.len(), 1, "{counted:?}");
-        assert_eq!(counted[0]["choice"], "beside binary");
-        // A note that does not parse, and does not verify, does not bind.
-        let odd = "ballot-sig: seat-a beside binary ab cd spaced-1 -".to_string();
-        assert!(session_cast_refusal("panel-spcd", "spaced-1", "seat-a", &[odd], &[]).is_none());
+        assert_eq!(counted[0]["choice"], "xdg home");
     }
 
     #[test]
-    fn five_personas_one_sand_session_count_as_the_first_ballot() {
+    fn five_personas_in_one_session_count_as_five() {
         let _env_read = crate::test_env_read_lock();
         let session = "sand-subagent-fcdb9c57-9988-7d91-4311-9fc5e42f7529";
         let personas = ["academic", "transit", "safety", "cat-owner", "finance"];
@@ -2172,29 +1278,19 @@ mod tests {
             &notes,
             &std::collections::BTreeSet::new(),
         );
-        assert_eq!(tally.counted.len(), 1, "{:?}", tally.counted);
-        assert_eq!(tally.counted[0]["agent"], "finance");
-        assert_eq!(tally.counted[0]["choice"], "rail");
-        assert!(tally.ignored.is_empty(), "{:?}", tally.ignored);
-        let said = provenance_text(&notes, &rows);
+        assert_eq!(tally.counted.len(), 5, "{:?}", tally.counted);
         assert!(
-            said.contains(&format!("shared parent {session}:")),
-            "{said}"
+            personas
+                .iter()
+                .all(|persona| tally.counted.iter().any(|row| row["agent"] == *persona)),
+            "{:?}",
+            tally.counted
         );
-        let folded = tally.folds.join("\n");
-        assert!(
-            folded.contains(&format!("same session {session}"))
-                && personas.iter().all(|persona| folded.contains(persona)),
-            "{folded}"
-        );
+        assert!(tally.counted.iter().all(|row| row["choice"] == "bus"));
         let mut authors = std::collections::BTreeSet::new();
         authors.insert(session.to_string());
-        let (none, dropped) = tally_of("travel-rx1d", &rows, &notes, &authors);
-        assert!(none.is_empty(), "{none:?}");
-        assert_eq!(dropped.len(), 5, "{dropped:?}");
-        assert!(dropped
-            .iter()
-            .all(|item| item.why == "authored a candidate"));
+        let counted = tally_of("travel-rx1d", &rows, &notes, &authors);
+        assert_eq!(counted.len(), 5, "{counted:?}");
     }
 
     fn note_of(voter: &str, choice: &str, harness: &str) -> String {
@@ -2202,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn one_session_that_switches_seats_counts_the_latest_ballot() {
+    fn one_session_that_names_two_seats_counts_both() {
         let _env_read = crate::test_env_read_lock();
         let session = "sess-switch-0001";
         let notes = vec![
@@ -2219,21 +1315,12 @@ mod tests {
             &notes,
             &std::collections::BTreeSet::new(),
         );
-        assert_eq!(tally.counted.len(), 1, "{:?}", tally.counted);
-        assert_eq!(tally.counted[0]["agent"], "bob");
-        assert_eq!(tally.counted[0]["choice"], "hold");
-        let folded = tally.folds.join("\n");
-        assert!(
-            folded.contains(&format!("same session {session}"))
-                && folded.contains("alice")
-                && folded.contains("bob")
-                && folded.contains("counted bob"),
-            "{folded}"
-        );
+        assert_eq!(tally.counted.len(), 2, "{:?}", tally.counted);
+        let _ = session;
     }
 
     #[test]
-    fn three_subagents_of_one_parent_are_one_voice() {
+    fn three_subagents_of_one_parent_count_as_three() {
         let _env_read = crate::test_env_read_lock();
         let parent = "sess-parent-0001";
         let notes = vec![
@@ -2252,21 +1339,12 @@ mod tests {
             &notes,
             &std::collections::BTreeSet::new(),
         );
-        assert_eq!(tally.counted.len(), 1, "{:?}", tally.counted);
-        assert_eq!(tally.counted[0]["agent"], "cee");
-        assert_eq!(tally.counted[0]["choice"], "ship");
-        let folded = tally.folds.join("\n");
-        assert!(
-            folded.contains(&format!("same parent {parent}"))
-                && folded.contains("aye")
-                && folded.contains("bee")
-                && folded.contains("cee"),
-            "{folded}"
-        );
+        assert_eq!(tally.counted.len(), 3, "{:?}", tally.counted);
+        let _ = parent;
     }
 
     #[test]
-    fn two_sessions_count_as_two_voices() {
+    fn two_sessions_count_as_two_ballots() {
         let _env_read = crate::test_env_read_lock();
         let notes = vec![
             note_of("bob", "hold", "sess-bob-0001"),
@@ -2283,51 +1361,84 @@ mod tests {
             &std::collections::BTreeSet::new(),
         );
         assert_eq!(tally.counted.len(), 2, "{:?}", tally.counted);
-        assert!(tally.folds.is_empty(), "{:?}", tally.folds);
     }
 
     #[test]
-    fn one_session_of_n_seats_is_weighed() {
+    fn eight_names_in_one_session_count_as_eight() {
         let _env_read = crate::test_env_read_lock();
-        let ballots = vec![
-            seat("carol", "sess-shared-0001"),
-            seat("alice", "sess-shared-0001"),
-            seat("bob", "sess-shared-0001"),
-        ];
-        assert_eq!(refusal("demo-ind1", &ballots, &[]), None);
-    }
-
-    #[test]
-    fn n_sessions_settle() {
-        let _env_read = crate::test_env_read_lock();
-        let ballots = vec![
-            seat("alice", "sess-alice-0001"),
-            seat("bob", "sess-bob-0001"),
-            seat("carol", "sess-carol-0001"),
-        ];
-        assert_eq!(refusal("demo-ind2", &ballots, &[]), None);
-    }
-
-    #[test]
-    fn an_author_who_votes_is_refused_even_when_the_other_ballots_are_not_theirs() {
-        let _env_read = crate::test_env_read_lock();
-        let ballots = vec![
-            seat("alice", "sess-alice-0001"),
-            seat("bob", "sess-bob-0001"),
-        ];
-        let candidates = vec![CandidateTrace {
-            id: "demo-d001".into(),
-            harness: "sess-alice-0001".into(),
-            nonce: "n-alice".into(),
-            saw: vec![],
-        }];
-        let msg = refusal("demo-vote", &ballots, &candidates).unwrap();
-        assert_eq!(
-            msg,
-            "refuses to settle demo-vote: session sess-alice-0001 authored candidate demo-d001 \
-             and voted on demo-vote"
-                .to_string()
+        let session = "sess-eight";
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let notes: Vec<String> = names
+            .iter()
+            .map(|name| note_of(name, "FIX", session))
+            .collect();
+        let rows: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let choice = if i < 6 { "FIX" } else { "PASS" };
+                serde_json::json!({"agent": name, "choice": choice})
+            })
+            .collect();
+        let tally = tally_voices(
+            "ridley-ok0k",
+            &rows,
+            &notes,
+            &std::collections::BTreeSet::new(),
         );
+        assert_eq!(tally.counted.len(), 8, "{:?}", tally.counted);
+        let fix = tally
+            .counted
+            .iter()
+            .filter(|row| row["choice"] == "FIX")
+            .count();
+        let pass = tally
+            .counted
+            .iter()
+            .filter(|row| row["choice"] == "PASS")
+            .count();
+        assert_eq!((fix, pass), (6, 2));
+    }
+
+    #[test]
+    fn a_revote_replaces_the_older_ballot() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = [
+            serde_json::json!({"agent": "ada", "choice": "PASS"}),
+            serde_json::json!({"agent": "ada", "choice": "FIX"}),
+        ];
+        let counted = counted_ballots("demo-revote", &rows);
+        assert_eq!(counted.len(), 1, "{counted:?}");
+        assert_eq!(counted[0]["choice"], "FIX");
+    }
+
+    #[test]
+    fn an_unsigned_ballot_from_an_unlisted_name_counts() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = [
+            serde_json::json!({"agent": "stranger", "choice": "FIX"}),
+            serde_json::json!({"agent": "bob", "choice": "FIX"}),
+        ];
+        let counted = counted_ballots("demo-open", &rows);
+        assert_eq!(counted.len(), 2, "{counted:?}");
+        assert!(counted.iter().any(|row| row["agent"] == "stranger"));
+        let personas = std::collections::BTreeSet::new();
+        let d = crate::seats_decide("demo-open", &counted, &personas, "pusher").unwrap();
+        assert_eq!(d.choice, "FIX");
+        assert!(d.counted.contains("stranger for FIX"), "{d:?}");
+    }
+
+    #[test]
+    fn an_author_ballot_counts_with_the_others() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = [
+            serde_json::json!({"agent": "alice", "choice": "FIX"}),
+            serde_json::json!({"agent": "bob", "choice": "FIX"}),
+        ];
+        let mut authors = std::collections::BTreeSet::new();
+        authors.insert("sess-alice-0001".to_string());
+        let counted = tally_of("demo-vote", &rows, &[], &authors);
+        assert_eq!(counted.len(), 2, "{counted:?}");
     }
 
     #[test]
@@ -2339,11 +1450,6 @@ mod tests {
         ];
         let saw = reads_that_spoil("sess-1", &reads, &["demo-a".into(), "demo-b".into()]);
         assert_eq!(saw, vec!["demo-b".to_string()]);
-        let line = blind_sentence("demo-a", "sess-1", &saw);
-        assert_eq!(
-            line,
-            "design demo-a is not blind: session sess-1 read demo-b before filing it"
-        );
         let quiet = reads_that_spoil("sess-2", &reads, &["demo-b".into()]);
         assert!(quiet.is_empty(), "{quiet:?}");
     }
@@ -2354,8 +1460,10 @@ mod tests {
         let prompt = designer_prompt("demo-1", 1, 3, "Ship the cache.\nKeep the ledger.");
         assert!(prompt.contains("== brief"), "{prompt}");
         assert!(prompt.contains("Ship the cache."), "{prompt}");
-        assert!(prompt.contains("Do not read another design"), "{prompt}");
-        assert!(prompt.contains("Do not vote"), "{prompt}");
+        assert!(
+            prompt.contains("The brief below is the description you are given."),
+            "{prompt}"
+        );
         assert!(!prompt.contains("OTHER-CANDIDATE-BODY"), "{prompt}");
         let argv = harness_argv("cursor-agent", "hello");
         assert_eq!(argv, vec!["cursor-agent", "-p", "hello"]);
@@ -2378,7 +1486,12 @@ mod tests {
                 nonce: "-".into(),
             },
         ];
-        assert_eq!(refusal("old-tracker", &ballots, &[]), None);
+        let rows = [
+            serde_json::json!({"agent": "alice", "choice": "FIX"}),
+            serde_json::json!({"agent": "bob", "choice": "PASS"}),
+        ];
+        let _ = ballots;
+        assert_eq!(counted_ballots("old-tracker", &rows).len(), 2);
     }
 
     #[test]
@@ -2397,7 +1510,12 @@ mod tests {
             },
         ];
         assert_eq!(session_key("-", "same-nonce"), "nonce:same-nonce");
-        assert_eq!(refusal("demo-n", &ballots, &[]), None);
+        let rows = [
+            serde_json::json!({"agent": "alice", "choice": "FIX"}),
+            serde_json::json!({"agent": "bob", "choice": "PASS"}),
+        ];
+        let _ = ballots;
+        assert_eq!(counted_ballots("demo-n", &rows).len(), 2);
     }
 
     #[test]
@@ -2407,121 +1525,34 @@ mod tests {
             session_key("ljosbot", ballot_sig::SEAT_NONCE),
             session_key("ljosbot", "-")
         );
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        // A ballot the seat cast before the marker still holds its session.
-        let old = ballot_sig::sign_bound(&key, "demo-s", "alice", "ship", "ljosbot", "-");
-        assert!(
-            session_cast_refusal("demo-s", "ljosbot", "bea", std::slice::from_ref(&old), &[])
-                .is_none()
-        );
-        let again = session_cast_refusal("demo-s", "ljosbot", "alice", &[old], &[]).unwrap();
-        assert!(again.contains("already cast"), "{again}");
-        assert!(!again.contains("unverified"), "{again}");
-        let marked = ballot_sig::sign_bound(
-            &key,
-            "demo-s",
-            "alice",
-            "ship",
-            "ljosbot",
-            ballot_sig::SEAT_NONCE,
-        );
-        assert!(session_cast_refusal(
-            "demo-s",
-            "ljosbot",
-            "bea",
-            std::slice::from_ref(&marked),
-            &[],
-        )
-        .is_none());
-        let again = session_cast_refusal("demo-s", "ljosbot", "alice", &[marked], &[]).unwrap();
-        assert!(
-            again.contains("already cast")
-                && again.contains(&ballot_sig::unverified_sentence("ljosbot")),
-            "{again}"
-        );
     }
 
     #[test]
-    fn a_siblings_signature_does_not_block_this_issue() {
-        let _env_read = crate::test_env_read_lock();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        let sibling =
-            ballot_sig::sign_bound(&key, "rgpot-9ot3", "saddle", "ship", "sess-saddle", "-");
-        assert!(session_cast_refusal(
-            "eOn-1stn",
-            "sess-saddle",
-            "saddle",
-            &[],
-            &[("rgpot-9ot3".to_string(), sibling.clone())],
-        )
-        .is_none());
-        assert!(
-            session_cast_refusal(
-                "eOn-1stn",
-                "sess-saddle",
-                "saddle",
-                std::slice::from_ref(&sibling),
-                &[],
-            )
-            .is_none(),
-            "a signature for another issue does not verify here"
-        );
-        let here = ballot_sig::sign_bound(&key, "eOn-1stn", "saddle", "ship", "sess-saddle", "-");
-        let blocked = session_cast_refusal(
-            "eOn-1stn",
-            "sess-saddle",
-            "saddle",
-            std::slice::from_ref(&here),
-            &[],
-        )
-        .unwrap();
-        assert!(
-            blocked.contains("already cast") && blocked.contains("Nothing was cast"),
-            "{blocked}"
-        );
-    }
-
-    #[test]
-    fn a_withdrawn_ballot_drops_out_of_the_tally_until_its_voter_casts_again() {
+    fn the_tally_reads_the_drawer_and_a_later_row_replaces_it() {
         let _env_read = crate::test_env_read_lock();
         let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
         let sig = ballot_sig::sign_bound(&key, "demo-w", "reviewer", "ship", "sess-r", "-");
         let authors = std::collections::BTreeSet::new();
-        let (gone, _) = tally_of("demo-w", &[], std::slice::from_ref(&sig), &authors);
+        // `vissue vote --withdraw` removes the drawer row. A signature
+        // with no row is absent from the tally.
+        let gone = tally_of("demo-w", &[], std::slice::from_ref(&sig), &authors);
         assert!(gone.is_empty(), "{gone:?}");
         let rows = [serde_json::json!({"agent": "reviewer", "choice": "ship"})];
         let note = ballot_sig::withdrawn_line("reviewer", "sess-r", "-");
         let taken_back = [note.clone(), sig.clone()];
-        let (counted, ignored) = tally_of("demo-w", &rows, &taken_back, &authors);
-        assert!(counted.is_empty(), "{counted:?}");
-        assert!(ignored.is_empty(), "{ignored:?}");
-        assert!(
-            session_cast_refusal("demo-w", "sess-r", "editor", &taken_back, &[]).is_none(),
-            "another persona is recorded after a withdrawal"
-        );
-        // The voter that withdrew casts again, and that ballot counts.
-        assert_eq!(
-            session_cast_refusal("demo-w", "sess-r", "reviewer", &taken_back, &[]),
-            None
-        );
+        let counted = tally_of("demo-w", &rows, &taken_back, &authors);
+        assert_eq!(counted.len(), 1, "{counted:?}");
+        assert_eq!(counted[0]["choice"], "ship");
         let recast = ballot_sig::sign_bound(&key, "demo-w", "reviewer", "hold", "sess-r", "-");
         let notes = [recast, note, sig];
         let rows = [serde_json::json!({"agent": "reviewer", "choice": "hold"})];
-        let (counted, _) = tally_of("demo-w", &rows, &notes, &authors);
+        let counted = tally_of("demo-w", &rows, &notes, &authors);
         assert_eq!(counted.len(), 1, "{counted:?}");
         assert_eq!(counted[0]["choice"], "hold");
-        // A third cast with no withdrawal says how to replace the ballot.
-        let again = session_cast_refusal("demo-w", "sess-r", "reviewer", &notes, &[]).unwrap();
-        assert!(
-            again.contains("already cast a ballot on demo-w (sess-r): reviewer's, for hold.")
-                && again.contains("`ljos vote demo-w --withdraw --as reviewer`")
-                && again.contains("Nothing was cast"),
-            "{again}"
-        );
     }
 
     #[test]
-    fn a_withdrawn_seat_ballot_does_not_decide_a_push() {
+    fn a_withdrawal_note_leaves_both_drawer_rows_in_the_cite() {
         let _env_read = crate::test_env_read_lock();
         let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
         let ship = ballot_sig::sign_bound(&key, "cite-1", "seat-a", "ship", "sess-a", "-");
@@ -2533,34 +1564,17 @@ mod tests {
         ];
         let notes = vec![withdrawn, hold, ship];
         let authors = std::collections::BTreeSet::new();
-        let (counted, _) = tally_of("cite-1", &rows, &notes, &authors);
-        assert_eq!(counted.len(), 1, "{counted:?}");
-        assert_eq!(counted[0]["agent"], "seat-b");
-        assert_eq!(counted[0]["choice"], "hold");
+        let counted = tally_of("cite-1", &rows, &notes, &authors);
+        assert_eq!(counted.len(), 2, "{counted:?}");
         let personas = std::collections::BTreeSet::new();
-        let (words, json) = crate::push_cite_reading_signed(
-            "cite-1",
-            &counted,
-            &personas,
-            "seat-c",
-            Ok(Default::default()),
-        );
-        assert!(words.contains("decides hold"), "{words}");
-        assert!(!words.contains("split"), "{words}");
-        assert_eq!(json["push_cite"]["stands"].as_bool(), Some(true), "{json}");
-        let (only, _) = tally_of("cite-1", &rows[..1], &notes, &authors);
-        assert!(only.is_empty(), "{only:?}");
-        let (words, json) = crate::push_cite_reading_signed(
-            "cite-1",
-            &only,
-            &personas,
-            "seat-c",
-            Ok(Default::default()),
-        );
-        assert!(
-            words.contains("does not stand") && words.contains("no seat voted"),
-            "{words}"
-        );
+        let (words, json) =
+            crate::push_cite_reading_signed("cite-1", &counted, &personas, "seat-c");
+        assert!(words.contains("split"), "{words}");
         assert_eq!(json["push_cite"]["stands"].as_bool(), Some(false), "{json}");
+        let only = tally_of("cite-1", &rows[..1], &notes, &authors);
+        assert_eq!(only.len(), 1, "{only:?}");
+        let (words, json) = crate::push_cite_reading_signed("cite-1", &only, &personas, "seat-c");
+        assert!(words.contains("decides ship"), "{words}");
+        assert_eq!(json["push_cite"]["stands"].as_bool(), Some(true), "{json}");
     }
 }

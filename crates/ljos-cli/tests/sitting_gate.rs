@@ -363,10 +363,7 @@ fn a_runner_pushes_onto_develop_or_main_once_the_seats_clear_it() {
     let pack = empty_pack();
     // The stub tracker holds no signature notes; signed ballots have
     // their own suite.
-    let env = [
-        ("PACKSET_URL", pack.as_str()),
-        ("LJOS_UNSIGNED_BALLOTS", "allow"),
-    ];
+    let env = [("PACKSET_URL", pack.as_str())];
     for line in [
         "git push origin topic",
         "git push -u origin HEAD:topic",
@@ -550,7 +547,6 @@ fn a_cloud_seat_warns_on_a_protected_push_when_no_seat_has_voted() {
     let pack = empty_pack();
     let env = [
         ("PACKSET_URL", pack.as_str()),
-        ("LJOS_UNSIGNED_BALLOTS", "allow"),
         // A temporary HOME would leave the cloud rules unread. This seat
         // is a cloud seat, so those rules have to run.
         ("LJOS_GUARD", "on"),
@@ -633,7 +629,6 @@ fn a_solo_seat_clears_policy_and_the_git_hook() {
         ("VISSUE_ROOT", root),
         ("ISSUE_ROOT", root),
         ("VISSUE_NO_ROUTE", "1"),
-        ("LJOS_UNSIGNED_BALLOTS", "allow"),
     ];
     seat.sit();
     let develop = "git push origin develop";
@@ -647,11 +642,10 @@ fn a_solo_seat_clears_policy_and_the_git_hook() {
         out.status.success(),
         "the git hook refused a solo seat\n{said}"
     );
-    assert!(!said.contains("1 of the 2 seats"), "{said}");
+    assert!(!said.contains("1 of the 2 names"), "{said}");
 }
 
-/// Two roster seats with no slot each count as their own family. Both
-/// voting `push` clears a protected push. One vote names the shortfall.
+/// Two named ballots clear a protected push. One ballot names the shortfall.
 #[test]
 fn two_unslotted_seats_clear_a_protected_push() {
     let seat = Seat::new();
@@ -681,7 +675,6 @@ fn two_unslotted_seats_clear_a_protected_push() {
         ("VISSUE_ROOT", root),
         ("ISSUE_ROOT", root),
         ("VISSUE_NO_ROUTE", "1"),
-        ("LJOS_UNSIGNED_BALLOTS", "allow"),
         ("PACKSET_URL", "off"),
     ];
     seat.card("STARTED", "moss");
@@ -701,7 +694,7 @@ fn two_unslotted_seats_clear_a_protected_push() {
         said.contains("the sitting has no settled consensus:"),
         "{said}"
     );
-    assert!(said.contains("1 of the 2 seats"), "{said}");
+    assert!(said.contains("1 of the 2 names"), "{said}");
 }
 
 /// A gates file that does not parse is a warning on the policy line, and
@@ -719,7 +712,7 @@ fn a_gates_file_that_does_not_parse_warns_and_holds_the_git_hook() {
     let develop = "git push origin develop";
     let said = seat.policy(develop, &[]);
     assert!(said.contains("do not read"), "{said}");
-    assert!(!said.contains("1 of the 2 seats"), "{said}");
+    assert!(!said.contains("1 of the 2 names"), "{said}");
     assert!(
         said.contains("\nwarning: sitting-gate: "),
         "a malformed gates file was not a warning\n{said}"
@@ -733,7 +726,7 @@ fn a_gates_file_that_does_not_parse_warns_and_holds_the_git_hook() {
     );
     assert!(hooked.contains("sitting-gate"), "{hooked}");
     assert!(hooked.contains("do not read"), "{hooked}");
-    assert!(!hooked.contains("1 of the 2 seats"), "{hooked}");
+    assert!(!hooked.contains("1 of the 2 names"), "{hooked}");
 }
 
 /// One commit check returns while the adopt lock is held and the tracker
@@ -927,7 +920,6 @@ fn a_stalled_tracker_refuses_a_protected_push_and_passes_another() {
         ("VISSUE_ROOT", root),
         ("ISSUE_ROOT", root),
         ("VISSUE_NO_ROUTE", "1"),
-        ("LJOS_UNSIGNED_BALLOTS", "allow"),
         ("CURSOR_CONVERSATION_ID", SESSION),
     ];
     let run = |refs: &str| {

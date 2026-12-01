@@ -141,7 +141,6 @@ is closed, withdraw the no ballot and vote again, then ``ljos consensus``.
      one ballot only: no, which nobody has agreed with yet
    recorded on the tracker: perf-reviewer for no on demo-0gmm
    ballot signed by perf-reviewer with key d1e96e866f17… session alice
-   unverified session: nothing named the run but seat alice, so every run of that seat is one session
    perf-reviewer cast by alice, parent alice
    tracker git: committed chore(issues): demo-0gmm ballot cast by alice; no remote, kept local
    demo-0gmm: noted

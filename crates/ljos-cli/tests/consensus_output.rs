@@ -79,7 +79,6 @@ fn ljos_on(dir: &Path, home: &Path, args: &[&str], pack: &str) -> Output {
         .env("LJOS_SEAT", "saddle")
         // The stub tracker holds no signature notes; this test reads the
         // shape of the JSON, and signed ballots have their own suite.
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .output()
         .unwrap();
 }
@@ -157,7 +156,7 @@ fn the_reading_says_whether_a_protected_push_clears() {
     assert!(out.status.success(), "{out:?}");
     let doc = one_document(&out.stdout);
     let protected = &doc["protected_push"];
-    // Two seats with no recorded family each count as their own, so quorum 2 settles.
+    // Two named ballots clear quorum 2.
     assert_eq!(protected["stands"], true, "{doc}");
     assert!(protected.get("refusal").is_none(), "{doc}");
     assert_eq!(protected["quorum"], 2, "{doc}");
@@ -180,7 +179,7 @@ fn the_reading_says_whether_a_protected_push_clears() {
     assert!(
         text.contains(
             "protected push: proj-v0te does not clear a push onto `develop` or `main`: \
-             the sitting has no settled consensus: 2 of the 3 seats"
+             the sitting has no settled consensus: 2 of the 3 names"
         ),
         "{text}"
     );
@@ -196,19 +195,17 @@ fn the_reading_says_whether_a_protected_push_clears() {
 }
 
 #[test]
-fn a_pack_that_does_not_answer_leaves_the_push_cite_unread() {
+fn a_pack_that_does_not_answer_still_counts_the_ballots() {
     let (dir, home) = fakes(r#"[{"agent":"alice","choice":"rrf"},{"agent":"bob","choice":"rrf"}]"#);
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let down = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let out = consensus_on(dir.path(), &home, &["proj-v0te", "--json"], &down);
     let doc = one_document(&out.stdout);
-    assert_eq!(doc["push_cite"]["stands"], false, "{doc}");
-    let refusal = doc["push_cite"]["refusal"].as_str().unwrap_or_default();
-    assert!(
-        refusal.starts_with("proj-v0te: the roster is not readable"),
-        "{doc}"
-    );
+    assert_eq!(doc["push_cite"]["stands"], true, "{doc}");
+    let counted = doc["push_cite"]["counted"].as_str().unwrap_or_default();
+    assert!(counted.contains("alice for rrf"), "{doc}");
+    assert!(counted.contains("bob for rrf"), "{doc}");
 }
 
 #[test]
@@ -310,7 +307,6 @@ fn the_tracker_settle_page_wraps_on_a_tty() {
         .env("VISSUE_ROOT", home.join("tracker"))
         .env("PACKSET_URL", "off")
         .env("LJOS_SEAT", "saddle")
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .env("COLUMNS", cols.to_string())
         .stdin(std::process::Stdio::null());
     let term = pty::Pty::open();

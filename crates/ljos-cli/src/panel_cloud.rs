@@ -47,12 +47,10 @@ comes from the launcher \
 as LJOS_TRACKER_REMOTE and is not written here. When that variable is set, \
 `cloud up` turns push mode on.
 
-Cast the ballot as the seat `cloud up` wrote, not as {persona}. Load \
+Cast the ballot as the seat `cloud up` wrote. Load \
 that seat with `set -a; . \"$HOME/.config/ljos/env\"; set +a`, then run \
-the brief's `ljos vote {issue}` line with `--as \"$LJOS_SEAT\"` in place \
-of `--as {persona}`. That seat's key signs the ballot, and it is the \
-seat the slot below names. A ballot cast `--as {persona}` is signed \
-with {persona}'s own key, and no slot names it.
+the brief's `ljos vote {issue}` line with `--as \"$LJOS_SEAT\"`. \
+That seat's key signs the ballot, and the slot below records this seat.
 
 == slot
 slot: {seat} model={family}

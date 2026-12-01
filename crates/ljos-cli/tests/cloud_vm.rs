@@ -5604,127 +5604,51 @@ fn a_launcher_does_not_slot_a_seat_that_already_ends_with_the_run_id() {
     );
 }
 
+/// A launcher pinned after the first slot is not standing. The slot it
+/// signs is still recorded on the issue.
 #[test]
-fn a_run_ballot_counts_for_a_push_under_its_slot_and_not_without_one() {
+fn a_launcher_pinned_after_the_first_slot_records_the_slot() {
     let _process = ljos_test_boot::env_lock();
     let _g = Guard::new();
     let root = tempfile::tempdir().unwrap();
-    let (origin, box_repo) = slot_world(root.path(), &["probe-slot", "probe-bare"]);
-    pin_standing(&box_repo, "ljosbot");
+    let (origin, repo) = slot_world(root.path(), &["probe-slot", "probe-late"]);
+    pin_standing(&repo, "ljosbot");
     slot_run("probe-slot", "ridley-review", "cafebabe0001abcd").unwrap();
     let pushed = ljos_cli::persist_tracker("probe-slot", "slotted");
     assert!(pushed.contains("pushed"), "{pushed}");
-
-    let vm = clone_of(root.path(), &origin, "vm");
-    std::env::set_var("VISSUE_ROOT", &vm);
-    std::env::set_var("ISSUE_ROOT", &vm);
-    std::env::set_var("XDG_DATA_HOME", root.path().join("vm-data"));
-    let seat = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    std::env::set_var("LJOS_SEAT", &seat);
-    std::env::set_var("VISSUE_AGENT", &seat);
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    for issue in ["probe-slot", "probe-bare"] {
-        vissue_core::ops::vote_with(&layout, issue, Some("ship"), &seat, Some("none"), None)
-            .unwrap();
-        let signed = ljos_cli::ballot_sig::sign_own_ballot(issue).unwrap();
-        assert!(signed.contains("ballot signed"), "{signed}");
-        let pushed = ljos_cli::persist_tracker(issue, "voted");
-        assert!(pushed.contains("pushed"), "{pushed}");
-    }
-
-    git(&box_repo, &["pull", "-q", "--ff-only"]);
-    std::env::set_var("VISSUE_ROOT", &box_repo);
-    std::env::set_var("ISSUE_ROOT", &box_repo);
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let rows = [serde_json::json!({"agent": seat, "choice": "ship"})];
-    let personas = std::collections::BTreeSet::new();
-    let slotted = ljos_cli::check_seat_signatures("probe-slot", &rows, &personas);
-    assert_eq!(slotted, Ok(ljos_cli::SeatSignatures::default()));
-    let bare = ljos_cli::check_seat_signatures("probe-bare", &rows, &personas).unwrap();
-    assert_eq!(
-        bare.left_out,
-        vec![(
-            seat.clone(),
-            format!("{seat} is not a standing seat, and no slot on probe-bare names it")
-        )]
+    let public = pin_standing(&repo, "mallory");
+    let began = ljos_cli::slot::starts().unwrap();
+    let pins = ljos_cli::ballot_sig::pins();
+    let pinned = pins.get("mallory").map(String::as_str);
+    assert!(
+        !ljos_cli::slot::stands("mallory", pinned, began.as_deref()).unwrap(),
+        "mallory stood after the first slot"
     );
-}
-
-/// A writer that sees the slot and pins the run's seat first, under its
-/// own key, does not vote as the run: the slot names the key the run
-/// minted, and only that key's ballots count.
-#[test]
-fn a_seat_pinned_first_under_another_key_does_not_vote_as_the_run() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-k"]);
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-k", "ridley-review", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-k", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("mallory-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    cast(&run, "probe-k", "hold");
-
-    let rows = [serde_json::json!({"agent": run, "choice": "hold"})];
-    let left =
-        ljos_cli::check_seat_signatures("probe-k", &rows, &std::collections::BTreeSet::new())
-            .unwrap()
-            .left_out;
-    assert_eq!(
-        left,
-        vec![(
-            run.clone(),
-            format!("{run} is pinned to a key other than the one its slot names")
-        )]
+    std::env::set_var("LJOS_SEAT", "mallory");
+    std::env::set_var("VISSUE_AGENT", "mallory");
+    let said = slot_run("probe-late", "ridley-other", "feedface0003abcd").unwrap();
+    assert!(
+        said.contains("slot: ridley-other-feedface0003abcd on probe-late"),
+        "{said}"
     );
-}
-
-/// A slot signed on another tracker, for an issue with the same id under
-/// a launcher pinned to the same key, does not count here: the slot
-/// signs the tracker's root commits.
-#[test]
-fn a_slot_copied_from_another_tracker_does_not_count() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let other = tempfile::tempdir().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let (origin, repo) = slot_world(other.path(), &["probe-e", "probe-a"]);
-    std::env::set_var("XDG_DATA_HOME", root.path().join("box-data"));
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-e", "ridley-review", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-e", "slotted");
+    let pushed = ljos_cli::persist_tracker("probe-late", "slotted");
     assert!(pushed.contains("pushed"), "{pushed}");
     let text = show(&origin, "Software/probe/issues.org");
     let note = text
         .lines()
-        .find_map(|line| line.split('"').find(|part| part.starts_with("slot: ")))
-        .unwrap_or_else(|| panic!("no slot on the other tracker: {text}"))
-        .to_string();
-
-    let (_origin, repo) = slot_world(root.path(), &["probe-e"]);
-    pin_standing(&repo, "ljosbot");
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::note(&layout, "probe-e", &note).unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-e", "copied the slot");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    std::env::set_var("XDG_DATA_HOME", other.path().join("vm-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    cast(&run, "probe-e", "hold");
-
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let rows = [serde_json::json!({"agent": run, "choice": "hold"})];
-    let left =
-        ljos_cli::check_seat_signatures("probe-e", &rows, &std::collections::BTreeSet::new())
-            .unwrap()
-            .left_out;
-    assert_eq!(
-        left,
-        vec![(run.clone(), format!("{run}'s slot does not verify"))]
-    );
+        .find_map(|line| {
+            line.split('"')
+                .find(|part| part.starts_with("slot: ridley-other"))
+        })
+        .unwrap_or_else(|| panic!("no late slot on the remote: {text}"));
+    let slot = ljos_cli::slot::parse(note).unwrap();
+    assert_eq!(slot.launcher, "mallory");
+    assert_eq!(slot.key, public);
+    assert!(ljos_cli::slot::verifies(
+        &ljos_cli::slot::tracker_id(),
+        "probe-late",
+        &slot
+    ));
 }
 
 /// Cast and sign `seat`'s ballot for `choice` on `issue`, and push it.
@@ -5740,11 +5664,10 @@ fn cast(seat: &str, issue: &str, choice: &str) {
 }
 
 /// A box seat off the list whose key was pinned before the first slot
-/// stands without one, and launches. A seat first pinned after the slot
-/// votes against it without a slot: that ballot is left out and named,
-/// and the issue still decides.
+/// stands without one, and launches. An unslotted ballot still counts.
+/// `eessi` for ship and `mallory` for hold split the cite.
 #[test]
-fn a_seat_pinned_before_slots_stands_and_an_unslotted_one_is_left_out() {
+fn a_seat_pinned_before_slots_stands_and_an_unslotted_ballot_splits_the_cite() {
     let _process = ljos_test_boot::env_lock();
     let _g = Guard::new();
     let root = tempfile::tempdir().unwrap();
@@ -5785,562 +5708,6 @@ fn a_seat_pinned_before_slots_stands_and_an_unslotted_one_is_left_out() {
     );
 }
 
-/// A second pin line for a standing seat, appended under another key,
-/// does not re-pin it: the gate refuses the pin file instead of letting
-/// the last line win.
-#[test]
-fn an_appended_pin_line_does_not_re_pin_a_standing_seat() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-c"]);
-    pin_standing(&repo, "ljosbot");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("mallory-data"));
-    pin_standing(&repo, "ljosbot");
-    cast("ljosbot", "probe-c", "hold");
-
-    let rows = [serde_json::json!({"agent": "ljosbot", "choice": "hold"})];
-    let err = ljos_cli::check_seat_signatures("probe-c", &rows, &std::collections::BTreeSet::new())
-        .unwrap_err();
-    assert!(err.contains("duplicate pin voter `ljosbot`"), "{err}");
-}
-
-/// Rewrite `.ljos-seat-keys` line by line with `edit`, dropping a line it
-/// maps to `None`, then commit and push it.
-fn rewrite_pins(repo: &Path, edit: impl Fn(&str) -> Option<String>) {
-    let path = repo.join(".ljos-seat-keys");
-    let text: String = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .filter_map(edit)
-        .map(|line| format!("{line}\n"))
-        .collect();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    fs::write(&path, text).unwrap();
-    git(repo, &["commit", "-q", "-am", "rewrite pins"]);
-    git(repo, &["push", "-q", "origin", "HEAD"]);
-}
-
-/// A standing seat's pin changed in place to another key does not re-pin
-/// it: a pin once committed stays.
-#[test]
-fn a_pin_changed_in_place_does_not_re_pin_a_standing_seat() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-c"]);
-    pin_standing(&repo, "ljosbot");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("mallory-data"));
-    let key = ljos_cli::ballot_sig::load_or_create(
-        &ljos_cli::cloud::prepare_seat_key("ljosbot").unwrap(),
-    )
-    .unwrap();
-    let (mine, _) = ljos_cli::ballot_sig::signed_hex(&key, b"pin");
-    rewrite_pins(&repo, |line| {
-        Some(if line.starts_with("ljosbot ") {
-            format!("ljosbot {mine}")
-        } else {
-            line.to_string()
-        })
-    });
-    cast("ljosbot", "probe-c", "hold");
-
-    let rows = [serde_json::json!({"agent": "ljosbot", "choice": "hold"})];
-    let err = ljos_cli::check_seat_signatures("probe-c", &rows, &std::collections::BTreeSet::new())
-        .unwrap_err();
-    assert!(
-        err.contains("the tracker committed the pin ljosbot ")
-            && err.contains("no longer holds it"),
-        "{err}"
-    );
-}
-
-/// A run seat's pin removed after it voted is refused. Before, the run's
-/// ballot was only left out, so dropping its pin dropped its vote.
-#[test]
-fn a_removed_pin_does_not_drop_a_run_ballot() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-d"]);
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-d", "ridley-review", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-d", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    cast("ljosbot", "probe-d", "ship");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("vm-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    cast(&run, "probe-d", "hold");
-
-    let rows = [
-        serde_json::json!({"agent": "ljosbot", "choice": "ship"}),
-        serde_json::json!({"agent": run, "choice": "hold"}),
-    ];
-    let personas = std::collections::BTreeSet::new();
-    assert_eq!(
-        ljos_cli::check_seat_signatures("probe-d", &rows, &personas),
-        Ok(ljos_cli::SeatSignatures::default())
-    );
-    rewrite_pins(&repo, |line| {
-        (!line.starts_with(&format!("{run} "))).then(|| line.to_string())
-    });
-    let err = ljos_cli::check_seat_signatures("probe-d", &rows, &personas).unwrap_err();
-    assert!(
-        err.contains(&format!("the tracker committed the pin {run} ")),
-        "{err}"
-    );
-}
-
-/// A pin whose author date is before slots began, committed after the
-/// first slot, does not make a seat standing, and a standing seat still
-/// launches when its pin is dated after.
-#[test]
-fn a_backdated_pin_does_not_make_a_standing_seat() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-bare", "probe-slot"]);
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-slot", "ridley-first", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-slot", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    let public = pin_at(&repo, "mallory", "1700000000");
-    let needle = format!("-Smallory {public}");
-    let when = git(
-        &repo,
-        &[
-            "log",
-            "-1",
-            "--format=%at",
-            &needle,
-            "--",
-            ".ljos-seat-keys",
-        ],
-    );
-    let when: i64 = when.trim().parse().unwrap();
-    assert!(
-        when < ljos_cli::slot::SLOTS_SINCE,
-        "the forged author time {when} is not before slots"
-    );
-
-    std::env::set_var("LJOS_SEAT", "mallory");
-    std::env::set_var("VISSUE_AGENT", "mallory");
-    let err = slot_run("probe-bare", "ridley-review", "feedface0002abcd")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("mallory is not a standing seat"), "{err}");
-
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::vote_with(
-        &layout,
-        "probe-bare",
-        Some("ship"),
-        "mallory",
-        Some("none"),
-        None,
-    )
-    .unwrap();
-    let signed = ljos_cli::ballot_sig::sign_own_ballot("probe-bare").unwrap();
-    assert!(signed.contains("ballot signed"), "{signed}");
-    let rows = [serde_json::json!({"agent": "mallory", "choice": "ship"})];
-    let bare =
-        ljos_cli::check_seat_signatures("probe-bare", &rows, &std::collections::BTreeSet::new())
-            .unwrap();
-    assert_eq!(
-        bare.left_out,
-        vec![(
-            "mallory".to_string(),
-            "mallory is not a standing seat, and no slot on probe-bare names it".to_string()
-        )]
-    );
-
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let said = slot_run("probe-bare", "ridley-review", "feedface0002abcd");
-    assert!(
-        said.is_ok(),
-        "a seat pinned before slots, dated after them, was refused: {said:?}"
-    );
-}
-
-/// A listed name this tracker had not pinned when slots began does not
-/// stand when a writer pins it after: the first to sign as `disk-saver`
-/// is not the box seat, so its ballot needs a slot and it cannot launch.
-#[test]
-fn an_unpinned_listed_name_pinned_after_slots_does_not_stand() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-b", "probe-slot"]);
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-slot", "ridley-first", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-slot", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("mallory-data"));
-    cast("disk-saver", "probe-b", "hold");
-
-    let rows = [serde_json::json!({"agent": "disk-saver", "choice": "hold"})];
-    let left =
-        ljos_cli::check_seat_signatures("probe-b", &rows, &std::collections::BTreeSet::new())
-            .unwrap()
-            .left_out;
-    assert_eq!(
-        left,
-        vec![(
-            "disk-saver".to_string(),
-            "disk-saver is not a standing seat, and no slot on probe-b names it".to_string()
-        )]
-    );
-    let err = slot_run("probe-b", "ridley-review", "feedface0002abcd")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("disk-saver is not a standing seat"), "{err}");
-}
-
-/// Stage `paths` and commit them at author time `unix`.
-fn commit_dated(repo: &Path, paths: &[&str], message: &str, unix: &str) {
-    let mut args = vec!["add", "--"];
-    args.extend_from_slice(paths);
-    git(repo, &args);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["commit", "-q", "-m", message])
-        .env("GIT_AUTHOR_DATE", format!("@{unix} +0000"))
-        .env("GIT_COMMITTER_DATE", format!("@{unix} +0000"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "commit {message}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// An unsigned ballot is legacy by commit order: one already on its issue
-/// when the first pin was committed counts whatever its dates say, and
-/// one committed after does not, however far back its dates are set.
-#[test]
-fn a_legacy_ballot_is_decided_by_commit_order_not_by_date() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-old", "probe-new"]);
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    let issues = ["Software/probe/issues.org"];
-    vissue_core::ops::vote_with(&layout, "probe-old", Some("ship"), "eessi", None, None).unwrap();
-    commit_dated(&repo, &issues, "vote before signing", "1792800000");
-    pin_standing(&repo, "inky");
-    vissue_core::ops::vote_with(&layout, "probe-new", Some("hold"), "inky", None, None).unwrap();
-    commit_dated(&repo, &issues, "vote after signing", "1700000000");
-
-    let personas = std::collections::BTreeSet::new();
-    let old = [serde_json::json!({"agent": "eessi", "choice": "ship"})];
-    assert_eq!(
-        ljos_cli::check_seat_signatures("probe-old", &old, &personas),
-        Ok(ljos_cli::SeatSignatures {
-            legacy: vec!["eessi".to_string()],
-            left_out: Vec::new(),
-        })
-    );
-    let new = [serde_json::json!({"agent": "inky", "choice": "hold"})];
-    let err = ljos_cli::check_seat_signatures("probe-new", &new, &personas).unwrap_err();
-    assert!(err.contains("inky's ballot is unsigned"), "{err}");
-}
-
-/// The same slot line, committed earlier on another issue, does not make
-/// this issue's pin look later than the slot. The oldest author time of
-/// the line is before the pin; the gate still refuses.
-#[test]
-fn a_slot_line_replayed_from_another_issue_does_not_backdate_it() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-slot", "probe-other"]);
-    pin_standing(&repo, "ljosbot");
-    let launcher = ljos_cli::ballot_sig::load_or_create(
-        &ljos_cli::cloud::prepare_seat_key("ljosbot").unwrap(),
-    )
-    .unwrap();
-    let run = "review-replay-0001";
-    let run_key =
-        ljos_cli::ballot_sig::load_or_create(&ljos_cli::cloud::prepare_seat_key(run).unwrap())
-            .unwrap();
-    let (public, _) = ljos_cli::ballot_sig::signed_hex(&run_key, b"pin");
-    let note = ljos_cli::slot::sign(
-        &launcher,
-        &ljos_cli::slot::tracker_id(),
-        "probe-slot",
-        run,
-        "grok",
-        "r1",
-        &public,
-        "ljosbot",
-    );
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::note(&layout, "probe-other", &note).unwrap();
-    commit_dated(
-        &repo,
-        &["Software/probe/issues.org"],
-        "note the slot on the other issue",
-        "1700000000",
-    );
-
-    let pins = repo.join(".ljos-seat-keys");
-    let mut text = fs::read_to_string(&pins).unwrap();
-    text.push_str(&format!("{run} {public}\n"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    fs::write(&pins, text).unwrap();
-    commit_dated(
-        &repo,
-        &[".ljos-seat-keys"],
-        "pin the run seat",
-        "1792700000",
-    );
-
-    let pick = format!("-S{note}");
-    let times = git(&repo, &["log", "--format=%at", &pick]);
-    let earliest: i64 = times
-        .lines()
-        .filter_map(|t| t.trim().parse().ok())
-        .min()
-        .unwrap();
-    let pin_time: i64 = git(
-        &repo,
-        &[
-            "log",
-            "-1",
-            "--format=%at",
-            &format!("-S{run} {public}"),
-            "--",
-            ".ljos-seat-keys",
-        ],
-    )
-    .trim()
-    .parse()
-    .unwrap();
-    assert!(
-        earliest < pin_time,
-        "the replayed line at {earliest} is not older than the pin at {pin_time}"
-    );
-    assert_eq!(
-        ljos_cli::slot::recorded_before_pin("probe-other", &note, run, &public),
-        Ok(Some(true)),
-        "the other issue's own entry did not hold the replayed line"
-    );
-    assert_eq!(
-        ljos_cli::slot::recorded_before_pin("probe-slot", &note, run, &public),
-        Ok(Some(false)),
-        "the replay counted as this issue's slot"
-    );
-
-    vissue_core::ops::note(&layout, "probe-slot", &note).unwrap();
-    std::env::set_var("LJOS_SEAT", run);
-    std::env::set_var("VISSUE_AGENT", run);
-    vissue_core::ops::vote_with(&layout, "probe-slot", Some("ship"), run, Some("none"), None)
-        .unwrap();
-    let signed = ljos_cli::ballot_sig::sign_own_ballot("probe-slot").unwrap();
-    assert!(signed.contains("ballot signed"), "{signed}");
-    commit_dated(
-        &repo,
-        &["Software/probe/issues.org"],
-        "slot this issue after the pin",
-        "1792710000",
-    );
-    assert_eq!(
-        ljos_cli::slot::recorded_before_pin("probe-slot", &note, run, &public),
-        Ok(Some(false)),
-        "a later copy on this issue backdated the pin"
-    );
-    let rows = [serde_json::json!({"agent": run, "choice": "ship"})];
-    let left =
-        ljos_cli::check_seat_signatures("probe-slot", &rows, &std::collections::BTreeSet::new())
-            .unwrap()
-            .left_out;
-    assert_eq!(
-        left,
-        vec![(
-            run.to_string(),
-            "review-replay-0001's key was pinned before its slot".to_string()
-        )]
-    );
-}
-
-/// A run's pin that is only in the working tree has no commit to read its
-/// slot at, so the ballot is left out until the pin is committed.
-#[test]
-fn an_uncommitted_run_pin_does_not_count_under_its_slot() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-u"]);
-    pin_standing(&repo, "ljosbot");
-    slot_run("probe-u", "ridley-review", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-u", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("vm-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    std::env::set_var("LJOS_SEAT", &run);
-    std::env::set_var("VISSUE_AGENT", &run);
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::vote_with(&layout, "probe-u", Some("ship"), &run, Some("none"), None)
-        .unwrap();
-    let signed = ljos_cli::ballot_sig::sign_own_ballot("probe-u").unwrap();
-    assert!(signed.contains("ballot signed"), "{signed}");
-
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let rows = [serde_json::json!({"agent": run, "choice": "ship"})];
-    let personas = std::collections::BTreeSet::new();
-    let left = ljos_cli::check_seat_signatures("probe-u", &rows, &personas)
-        .unwrap()
-        .left_out;
-    assert_eq!(
-        left,
-        vec![(
-            run.clone(),
-            format!("{run}'s key was pinned before its slot")
-        )]
-    );
-    let pushed = ljos_cli::persist_tracker("probe-u", "voted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    assert_eq!(
-        ljos_cli::check_seat_signatures("probe-u", &rows, &personas),
-        Ok(ljos_cli::SeatSignatures::default())
-    );
-}
-
-/// A run's pin introduced twice, once under its slot and once on a branch
-/// whose issue had no slot, then merged, was pinned before its slot: one
-/// introduction under the slot is not enough.
-#[test]
-fn a_run_pin_merged_from_a_branch_without_its_slot_does_not_count() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    let (_origin, repo) = slot_world(root.path(), &["probe-m"]);
-    pin_standing(&repo, "ljosbot");
-    let main = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let main = main.trim();
-    git(&repo, &["branch", "side"]);
-    slot_run("probe-m", "ridley-review", "cafebabe0001abcd").unwrap();
-    let pushed = ljos_cli::persist_tracker("probe-m", "slotted");
-    assert!(pushed.contains("pushed"), "{pushed}");
-    std::env::set_var("XDG_DATA_HOME", root.path().join("vm-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    cast(&run, "probe-m", "ship");
-
-    git(&repo, &["checkout", "-q", "side"]);
-    let pins = repo.join(".ljos-seat-keys");
-    let mut text = fs::read_to_string(&pins).unwrap();
-    text.push_str(&format!(
-        "{run} {}\n",
-        run_key("ridley-review", "cafebabe0001abcd")
-    ));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    fs::write(&pins, text).unwrap();
-    git(
-        &repo,
-        &["commit", "-q", "-am", "pin the run without its slot"],
-    );
-    git(&repo, &["checkout", "-q", main]);
-    git(
-        &repo,
-        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
-    );
-    git(&repo, &["push", "-q", "origin", "HEAD"]);
-
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let rows = [serde_json::json!({"agent": run, "choice": "ship"})];
-    let left =
-        ljos_cli::check_seat_signatures("probe-m", &rows, &std::collections::BTreeSet::new())
-            .unwrap()
-            .left_out;
-    assert_eq!(
-        left,
-        vec![(
-            run.clone(),
-            format!("{run}'s key was pinned before its slot")
-        )]
-    );
-}
-
-/// A tracker that is not a git repository keeps no commit order to read a
-/// pin against its slot, so a run pinned to the key its slot names counts
-/// there under a launcher on the standing list.
-#[test]
-fn a_slotted_run_counts_on_a_tracker_that_is_not_a_git_repository() {
-    let _process = ljos_test_boot::env_lock();
-    let _g = Guard::new();
-    let root = tempfile::tempdir().unwrap();
-    isolate_git(root.path());
-    clear_agent_ids();
-    std::env::set_var("LJOS_TRACKER_GIT", "off");
-    std::env::set_var("LJOS_ORG_DRIVER", "false");
-    std::env::set_var("HOME", root.path().join("home"));
-    std::env::set_var("XDG_RUNTIME_DIR", root.path().join("run"));
-    std::env::set_var("XDG_DATA_HOME", root.path().join("box-data"));
-    fs::create_dir_all(root.path().join("run")).unwrap();
-    let tracker = root.path().join("tracker");
-    write_project(
-        &tracker,
-        "probe",
-        &board(&[issue_block("probe-n", "TODO", "", &[])]),
-    );
-    std::env::set_var("VISSUE_ROOT", &tracker);
-    std::env::set_var("ISSUE_ROOT", &tracker);
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let key = ljos_cli::ballot_sig::load_or_create(
-        &ljos_cli::cloud::prepare_seat_key("ljosbot").unwrap(),
-    )
-    .unwrap();
-    let (public, _) = ljos_cli::ballot_sig::signed_hex(&key, b"pin");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    fs::write(
-        tracker.join(".ljos-seat-keys"),
-        format!("ljosbot {public}\n"),
-    )
-    .unwrap();
-    assert_eq!(ljos_cli::slot::tracker_id(), "-");
-    slot_run("probe-n", "ridley-review", "cafebabe0001abcd").unwrap();
-
-    std::env::set_var("XDG_DATA_HOME", root.path().join("vm-data"));
-    let run = ljos_cli::cloud::run_seat("ridley-review", "cafebabe0001abcd").unwrap();
-    std::env::set_var("LJOS_SEAT", &run);
-    std::env::set_var("VISSUE_AGENT", &run);
-    let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::vote_with(&layout, "probe-n", Some("ship"), &run, Some("none"), None)
-        .unwrap();
-    let signed = ljos_cli::ballot_sig::sign_own_ballot("probe-n").unwrap();
-    assert!(signed.contains("ballot signed"), "{signed}");
-
-    std::env::set_var("LJOS_SEAT", "ljosbot");
-    std::env::set_var("VISSUE_AGENT", "ljosbot");
-    let rows = [serde_json::json!({"agent": run, "choice": "ship"})];
-    assert_eq!(
-        ljos_cli::check_seat_signatures("probe-n", &rows, &std::collections::BTreeSet::new()),
-        Ok(ljos_cli::SeatSignatures::default())
-    );
-}
-
 /// A writer that answers `GET /v1/atoms` with an empty roster.
 fn serve_empty_pack() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6372,8 +5739,7 @@ fn serve_empty_pack() -> String {
 }
 
 /// Two standing seats vote ship from one harness session. Both ballots
-/// are recorded. They count as one voice in the push count, the later
-/// seat, and consensus does not refuse the shared session.
+/// are recorded and both count.
 #[test]
 fn ballots_that_share_a_session_still_count() {
     let _process = ljos_test_boot::env_lock();
@@ -6406,16 +5772,12 @@ fn ballots_that_share_a_session_still_count() {
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     std::env::set_var("PACKSET_URL", serve_empty_pack());
     std::env::set_var("PACKSET_WORKSPACE", "seat");
-    std::env::remove_var("LJOS_UNSIGNED_BALLOTS");
     std::env::set_var("LJOS_SEAT", "ljosbot");
     std::env::set_var("VISSUE_AGENT", "ljosbot");
 
     assert_eq!(ljos_cli::seat_name(), "ljosbot");
     let rows = ljos_cli::ballot_rows(issue);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    let voice = rows[0]["agent"].as_str().unwrap_or("");
-    assert!(voice == "ljosbot" || voice == "inky", "{rows:?}");
-    assert!(ljos_cli::panel_gate::settle_refusal(issue).is_none());
+    assert_eq!(rows.len(), 2, "{rows:?}");
     let cite = ljos_cli::cite_stands(issue);
     let (words, _json) = ljos_cli::push_cite_reading(
         issue,
@@ -6424,21 +5786,11 @@ fn ballots_that_share_a_session_still_count() {
         &ljos_cli::seat_name(),
     );
     let said = format!("{cite:?}\n{words}");
-    let hits = ["ljosbot for ship", "inky for ship"]
-        .into_iter()
-        .filter(|name| said.contains(name))
-        .count();
-    assert_eq!(hits, 1, "{said}");
-    let push = ljos_cli::protected_push_stands(issue, 2).unwrap_err();
-    let push_hits = ["ljosbot for ship", "inky for ship"]
-        .into_iter()
-        .filter(|name| push.contains(name))
-        .count();
-    assert_eq!(push_hits, 1, "{push}");
-    assert!(
-        push.contains("1 of the 2 seats") || push.contains("the only seat"),
-        "{push}"
-    );
+    assert!(said.contains("ljosbot for ship"), "{said}");
+    assert!(said.contains("inky for ship"), "{said}");
+    let push = ljos_cli::protected_push_stands(issue, 2).unwrap();
+    assert!(push.contains("ljosbot for ship"), "{push}");
+    assert!(push.contains("inky for ship"), "{push}");
 }
 
 /// A tracker under `root` where `inky`, pinned before any slot, voted
@@ -6484,12 +5836,11 @@ fn the_push_gate_denies_a_cite_that_does_not_stand() {
     );
 }
 
-/// The push gate and the push cite `ljos consensus` prints read the
-/// roster the same way. A pack that does not answer, and a pack that is
-/// off, both leave the cite standing on nothing, for the same reason: a
-/// persona's ballot cannot be told from a seat's.
+/// The push cite `ljos consensus` prints counts the ballots when the
+/// pack does not answer and when the pack is off. A roster that cannot
+/// be read does not zero that count.
 #[test]
-fn the_gate_and_consensus_agree_when_the_roster_is_not_readable() {
+fn the_cite_counts_ballots_when_the_roster_is_not_readable() {
     let _process = ljos_test_boot::env_lock();
     let _g = Guard::new();
     let root = tempfile::tempdir().unwrap();
@@ -6500,11 +5851,17 @@ fn the_gate_and_consensus_agree_when_the_roster_is_not_readable() {
     drop(closed);
     std::env::set_var("PACKSET_URL", &down);
 
-    let why = ljos_cli::cite_stands("probe-cite").unwrap_err();
-    assert!(why.contains("the roster is not readable"), "{why}");
+    let stood = ljos_cli::cite_stands("probe-cite").unwrap();
+    assert!(stood.contains("counted inky for ship"), "{stood}");
     let (words, json) = ljos_cli::push_cite_reading_on_roster("probe-cite", &rows, "ljosbot");
-    assert_eq!(json["push_cite"]["stands"], false, "{words}");
-    assert_eq!(json["push_cite"]["refusal"], why.as_str(), "{words}");
+    assert_eq!(json["push_cite"]["stands"], true, "{words}");
+    assert!(
+        json["push_cite"]["counted"]
+            .as_str()
+            .unwrap_or("")
+            .contains("inky for ship"),
+        "{words}"
+    );
     let refused = ljos_cli::gate_push(None, "LJOS_CITE=probe-cite git push origin main", None);
     assert!(
         refused.is_none(),
@@ -6512,18 +5869,23 @@ fn the_gate_and_consensus_agree_when_the_roster_is_not_readable() {
     );
 
     std::env::set_var("PACKSET_URL", "off");
-    let why = ljos_cli::cite_stands("probe-cite").unwrap_err();
-    assert!(why.contains("the roster is not readable"), "{why}");
+    let stood = ljos_cli::cite_stands("probe-cite").unwrap();
+    assert!(stood.contains("counted inky for ship"), "{stood}");
     let (words, json) = ljos_cli::push_cite_reading_on_roster("probe-cite", &rows, "ljosbot");
-    assert_eq!(json["push_cite"]["stands"], false, "{words}");
-    assert_eq!(json["push_cite"]["refusal"], why.as_str(), "{words}");
+    assert_eq!(json["push_cite"]["stands"], true, "{words}");
+    assert!(
+        json["push_cite"]["counted"]
+            .as_str()
+            .unwrap_or("")
+            .contains("inky for ship"),
+        "{words}"
+    );
 }
 
-/// `hn-skeptic` is a persona: pinned and signed, and the only ballot on
-/// the issue besides the pusher's absence. With the pack off that ballot
-/// used to count as a seat, and the push cite stood on it.
+/// `hn-skeptic` is a persona name. With the pack off that ballot still
+/// counts, and the push cite stands on it.
 #[test]
-fn a_persona_ballot_does_not_count_as_a_seat_when_the_pack_is_off() {
+fn a_persona_ballot_counts_when_the_pack_is_off() {
     let _process = ljos_test_boot::env_lock();
     let _g = Guard::new();
     let root = tempfile::tempdir().unwrap();
@@ -6541,24 +5903,19 @@ fn a_persona_ballot_does_not_count_as_a_seat_when_the_pack_is_off() {
     std::env::set_var("PACKSET_URL", "off");
     std::env::set_var("PACKSET_WORKSPACE", "seat");
     std::env::set_var("LJOS_GUARD", "on");
-    std::env::remove_var("LJOS_UNSIGNED_BALLOTS");
     std::env::set_var("LJOS_SEAT", "ljosbot");
     std::env::set_var("VISSUE_AGENT", "ljosbot");
 
-    let why = ljos_cli::cite_stands("probe-cite").unwrap_err();
-    assert!(why.contains("the roster is not readable"), "{why}");
-    assert!(
-        !why.contains("counted hn-skeptic"),
-        "a persona was counted as a seat: {why}"
-    );
+    let stood = ljos_cli::cite_stands("probe-cite").unwrap();
+    assert!(stood.contains("counted hn-skeptic for ship"), "{stood}");
     let rows = [serde_json::json!({"agent": "hn-skeptic", "choice": "ship"})];
     let (words, json) = ljos_cli::push_cite_reading_on_roster("probe-cite", &rows, "ljosbot");
-    assert_eq!(json["push_cite"]["stands"], false, "{words}");
+    assert_eq!(json["push_cite"]["stands"], true, "{words}");
     assert!(
-        json["push_cite"]["refusal"]
+        json["push_cite"]["counted"]
             .as_str()
             .unwrap_or("")
-            .contains("the roster is not readable"),
+            .contains("hn-skeptic for ship"),
         "{words}"
     );
     let refused = ljos_cli::gate_push(None, "LJOS_CITE=probe-cite git push origin main", None);

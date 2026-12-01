@@ -1,13 +1,9 @@
-//! One harness session is one voice. Replays the failure where one worker
-//! minted N seats and cast every ballot, and a run where each seat is its
-//! own session.
+//! Each voter name counts once. Replays a run where one worker casts under
+//! several names, and a run where each name is its own session.
 
 ljos_test_boot::harness!();
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-const BLIND: &str = "\
-design demo-a is not blind: session sess-designer-0001 read demo-b before filing it";
 
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
@@ -382,20 +378,17 @@ fn one_session_of_n_seats_is_recorded_and_weighed() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
+    assert!(stdout.contains("3 ballots count"), "{said}");
     assert!(stdout.contains("carol  ship"), "{said}");
-    assert!(
-        stdout.contains("folded into one voice (same session sess-shared-0001):"),
-        "{said}"
-    );
-    assert!(stdout.contains("counted carol"), "{said}");
+    assert!(stdout.contains("alice  ship"), "{said}");
+    assert!(stdout.contains("bob  ship"), "{said}");
     for seat in ["alice", "bob", "carol"] {
         assert!(stdout.contains(seat), "{said}");
     }
 }
 
 #[test]
-fn a_choice_with_a_space_is_one_ballot_per_session() {
+fn a_spaced_choice_is_replaced_by_the_same_names_later_ballot() {
     // The panel eval's unscored case on 7e21d3c: session spaced-1 cast
     // `beside binary` as seat-a, then `xdg home`, and both landed.
     let world = World::new();
@@ -415,9 +408,8 @@ fn a_choice_with_a_space_is_one_ballot_per_session() {
     );
     let said = text(&again);
     assert!(again.status.success(), "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
     assert!(
-        said.contains("already cast") && said.contains("Nothing was cast"),
+        said.contains("recorded on the tracker: seat-a for xdg home"),
         "{said}"
     );
     let notes: serde_json::Value =
@@ -430,21 +422,17 @@ fn a_choice_with_a_space_is_one_ballot_per_session() {
         .filter_map(|n| n["note"].as_str())
         .filter(|n| n.starts_with("ballot-sig: "))
         .collect();
-    assert_eq!(sigs.len(), 1, "{sigs:?}");
-    assert!(
-        sigs[0].starts_with("ballot-sig: seat-a beside binary "),
-        "{sigs:?}"
-    );
+    assert!(sigs.iter().any(|sig| sig.contains("xdg home")), "{sigs:?}");
     let tally = world.ljos("seat-b", "sess-reader-0001", &["vote", issue]);
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
     assert!(stdout.contains("1 ballot counts"), "{said}");
-    assert!(stdout.contains("seat-a  beside binary"), "{said}");
+    assert!(stdout.contains("seat-a  xdg home"), "{said}");
 }
 
 #[test]
-fn one_sand_subagent_five_personas_count_as_the_first_ballot() {
+fn one_sand_subagent_five_personas_count_as_five() {
     let world = World::new();
     let session = "sand-subagent-fcdb9c57-9988-7d91-4311-9fc5e42f7529";
     let personas = ["academic", "transit", "safety", "cat-owner", "finance"];
@@ -505,17 +493,13 @@ fn one_sand_subagent_five_personas_count_as_the_first_ballot() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
-    assert!(stdout.contains("finance  rail"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same session {session}):")),
-        "{said}"
-    );
+    assert!(stdout.contains("5 ballots count"), "{said}");
+    assert!(stdout.contains("finance  bus"), "{said}");
     for persona in &personas {
         assert!(stdout.contains(persona), "{said}");
     }
     assert!(stdout.contains(session), "{said}");
-    assert!(!stdout.contains("finance  bus"), "{said}");
+    assert!(stdout.contains("academic  bus"), "{said}");
 
     for persona in personas {
         let out = world.ljos(
@@ -527,11 +511,8 @@ fn one_sand_subagent_five_personas_count_as_the_first_ballot() {
         );
         let said = text(&out);
         assert!(out.status.success(), "{persona}: {said}");
-        assert!(said.contains("label repeated-ballot"), "{persona}: {said}");
         assert!(
-            said.contains("already cast")
-                && said.contains("Nothing was cast")
-                && said.contains(session),
+            said.contains(&format!("recorded on the tracker: {persona} for bus")),
             "{persona}: {said}"
         );
     }
@@ -548,21 +529,16 @@ fn one_sand_subagent_five_personas_count_as_the_first_ballot() {
     let said = text(&again);
     assert!(again.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&again.stdout);
-    assert!(stdout.contains("2 ballots count"), "{said}");
+    assert!(stdout.contains("6 ballots count"), "{said}");
     assert!(stdout.contains("clerk  rail"), "{said}");
-    assert!(stdout.contains("finance  rail"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same session {session}):")),
-        "{said}"
-    );
+    assert!(stdout.contains("finance  bus"), "{said}");
 }
 
 #[test]
 fn n_distinct_sessions_settle() {
     let world = World::new();
-    // A cite stands for these seats because they are on the standing list.
-    // A seat off that list needs a slot, which this panel does not write,
-    // so carol's ballot is left out and named and the rest still decide.
+    // Four names vote. carol is off the standing list and this panel writes
+    // no slot for her. The cite counts carol with the standing seats.
     // The pack answers with no personas. An off pack has not answered, and
     // that refusal comes before any seat is counted.
     for seat in ["ljosbot", "inky", "disk-saver", "carol"] {
@@ -590,22 +566,16 @@ fn n_distinct_sessions_settle() {
     assert!(!stdout.contains("refuses to settle"), "{said}");
 }
 
-fn assert_author_label(world: &World, out: &Output, issue: &str, candidate: &str) {
+fn assert_author_vote(world: &World, out: &Output, _issue: &str, _candidate: &str) {
     let said = text(out);
     assert!(out.status.success(), "{said}");
-    assert!(
-        said.contains(&format!(
-            "warning: this session authored candidate {candidate} and its vote on {issue} is labelled authored: {candidate}"
-        )),
-        "{said}"
-    );
+    assert!(said.contains("recorded on the tracker"), "{said}");
     let notes = std::fs::read_to_string(world.state.join("notes.json")).unwrap_or_default();
-    assert!(notes.contains(&format!("authored: {candidate}")), "{notes}");
     assert!(notes.contains("ballot-sig:"), "{notes}");
 }
 
 #[test]
-fn an_author_who_votes_is_labelled_and_the_settle_stands() {
+fn an_author_who_votes_is_recorded_and_the_settle_counts_that_name() {
     let world = World::new();
     let filed = world.ljos(
         "alice",
@@ -632,29 +602,24 @@ fn an_author_who_votes_is_labelled_and_the_settle_stands() {
         "sess-alice-0001",
         &["vote", "demo-vote", "--for", "ship", "--used", "none"],
     );
-    assert_author_label(&world, &author, "demo-vote", "demo-d001");
+    assert_author_vote(&world, &author, "demo-vote", "demo-d001");
     let said = text(&author);
+    assert!(!said.contains("session-authored"), "{said}");
     assert!(
-        said.contains("ljos: session-authored:") && said.contains("authored candidate"),
+        said.contains("recorded on the tracker: alice for ship"),
         "{said}"
     );
-    assert_eq!(said.matches("ljos: session-authored:").count(), 1, "{said}");
     vote(&world, "bob", "sess-bob-0001", "demo-vote");
     let out = world.ljos("bob", "sess-bob-0001", &["consensus", "demo-vote"]);
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(
-            "session sess-alice-0001 authored candidate demo-d001 and voted on demo-vote"
-        ),
-        "{said}"
-    );
+    assert!(stdout.contains("alice for ship"), "{said}");
     assert!(!stdout.contains("refuses to settle"), "{said}");
 }
 
 #[test]
-fn a_session_that_filed_a_candidate_stores_its_vote_with_a_label() {
+fn a_session_that_filed_a_candidate_stores_its_vote_and_the_settle_counts_it() {
     let world = World::new();
     let filed = world.ljos(
         "alice",
@@ -677,18 +642,13 @@ fn a_session_that_filed_a_candidate_stores_its_vote_with_a_label() {
         "sess-alice-0001",
         &["vote", "demo-vote", "--for", "ship", "--used", "none"],
     );
-    assert_author_label(&world, &author, "demo-vote", "demo-d001");
+    assert_author_vote(&world, &author, "demo-vote", "demo-d001");
     vote(&world, "bob", "sess-bob-0001", "demo-vote");
     let out = world.ljos("bob", "sess-bob-0001", &["consensus", "demo-vote"]);
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(
-            "session sess-alice-0001 authored candidate demo-d001 and voted on demo-vote"
-        ),
-        "{said}"
-    );
+    assert!(stdout.contains("alice for ship"), "{said}");
     assert!(!stdout.contains("refuses to settle"), "{said}");
 }
 
@@ -727,7 +687,7 @@ fn a_design_that_saw_another_candidate_is_flagged_and_distinct_sessions_still_se
     );
     let said = text(&filed);
     assert!(filed.status.success(), "{said}");
-    assert!(said.contains(&format!("blind design: {BLIND}")), "{said}");
+    assert!(!said.contains("blind design"), "{said}");
     for seat in ["ljosbot", "inky", "disk-saver"] {
         vote(&world, seat, &format!("sess-{seat}-0001"), "demo-blind");
     }
@@ -743,7 +703,7 @@ fn a_design_that_saw_another_candidate_is_flagged_and_distinct_sessions_still_se
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&format!("blind design: {BLIND}")), "{said}");
+    assert!(!stdout.contains("blind design"), "{said}");
     assert!(stdout.contains("decides ship"), "{said}");
     assert!(!stdout.contains("refuses to settle"), "{said}");
 }
@@ -775,8 +735,10 @@ fn panel_run_gives_each_designer_its_own_session_and_only_the_brief() {
     assert_eq!(stdout.matches("designer, brief only").count(), 3, "{said}");
     assert_eq!(stdout.matches("argv: cursor-agent -p").count(), 3, "{said}");
     assert!(stdout.contains("Ship the cache only."), "{said}");
-    assert!(stdout.contains("Do not read another design"), "{said}");
-    assert!(stdout.contains("Do not vote"), "{said}");
+    assert!(
+        stdout.contains("The brief below is the description you are given."),
+        "{said}"
+    );
     assert!(!stdout.contains("OTHER-CANDIDATE-BODY"), "{said}");
     let mut sessions = Vec::new();
     for line in stdout.lines() {
@@ -899,8 +861,10 @@ fn panel_run_gives_each_designer_its_own_session_and_only_the_brief() {
         let id = path.file_stem().unwrap().to_string_lossy().into_owned();
         let prompt = std::fs::read_to_string(&path).unwrap();
         assert!(prompt.contains("Ship the cache only."), "{prompt}");
-        assert!(prompt.contains("Do not read another design"), "{prompt}");
-        assert!(prompt.contains("Do not vote"), "{prompt}");
+        assert!(
+            prompt.contains("The brief below is the description you are given."),
+            "{prompt}"
+        );
         assert!(!prompt.contains("OTHER-CANDIDATE-BODY"), "{prompt}");
         assert_eq!(
             std::fs::read_to_string(members.join(format!("{id}.flag")))
@@ -978,12 +942,13 @@ fn a_session_that_cast_on_one_child_can_cast_on_its_sibling() {
         "sess-author-0001",
         &["vote", "child-b", "--for", "ship", "--used", "none"],
     );
-    assert_author_label(&world, &author, "child-b", "child-a");
+    assert_author_vote(&world, &author, "child-b", "child-a");
     let said = text(&author);
     assert!(
-        said.contains("ljos: session-authored:") && said.contains("authored candidate"),
+        said.contains("recorded on the tracker: alice for ship"),
         "{said}"
     );
+    assert!(!said.contains("session-authored"), "{said}");
     let first = world.ljos(
         "saddle",
         "sess-saddle-0001",
@@ -1044,9 +1009,8 @@ fn one_session_casts_once_per_sibling_on_the_command_line() {
     let again = cast("child-a", "hold");
     let said = text(&again);
     assert!(again.status.success(), "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
     assert!(
-        said.contains("already cast a ballot on child-a (sess-saddle-0001)"),
+        said.contains("recorded on the tracker: saddle for hold"),
         "{said}"
     );
 }
@@ -1077,15 +1041,11 @@ fn one_session_casts_once_per_sibling_over_mcp() {
     assert!(!error, "a ballot on a sibling is another question: {said}");
     let (error, said) = cast("child-a", "hold");
     assert!(!error, "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
-    assert!(
-        said.contains("already cast a ballot on child-a (sess-mcp-0001)"),
-        "{said}"
-    );
+    assert!(said.contains("ballot signed by saddle"), "{said}");
 }
 
 #[test]
-fn a_family_only_ballot_blocks_a_second_cli_vote() {
+fn a_second_cli_vote_is_recorded_beside_a_family_ballot() {
     let world = siblings();
     let key = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
     let note = ljos_cli::ballot_sig::sign_bound(
@@ -1116,14 +1076,14 @@ fn a_family_only_ballot_blocks_a_second_cli_vote() {
     let said = text(&again);
     assert!(again.status.success(), "{said}");
     assert!(
-        said.contains("ljos: session-authored:")
-            && said.contains("already cast a ballot on child-a (sess-saddle-0001)"),
+        said.contains("recorded on the tracker: saddle for hold"),
         "{said}"
     );
+    assert!(!said.contains("session-authored"), "{said}");
 }
 
 #[test]
-fn a_family_only_ballot_blocks_a_second_mcp_vote() {
+fn a_second_mcp_vote_is_recorded_beside_a_family_ballot() {
     let world = siblings();
     let key = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
     let note = ljos_cli::ballot_sig::sign_bound(
@@ -1163,15 +1123,12 @@ fn a_family_only_ballot_blocks_a_second_mcp_vote() {
         .unwrap_or_default()
         .to_string();
     assert!(found["result"]["isError"] != true, "{said}");
-    assert!(
-        said.contains("ljos: session-authored:")
-            && said.contains("already cast a ballot on child-a (sess-mcp-0001)"),
-        "{said}"
-    );
+    assert!(said.contains("ballot signed by saddle"), "{said}");
+    assert!(!said.contains("session-authored"), "{said}");
 }
 
 #[test]
-fn a_family_ballot_names_where_to_withdraw_over_cli() {
+fn a_later_cli_vote_is_recorded_and_a_withdraw_clears_it() {
     let world = siblings();
     let key = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
     let note = ljos_cli::ballot_sig::sign_bound(
@@ -1202,10 +1159,10 @@ fn a_family_ballot_names_where_to_withdraw_over_cli() {
     let said = text(&refused);
     assert!(refused.status.success(), "{said}");
     assert!(
-        said.contains("ljos: session-authored:")
-            && said.contains("`ljos vote child-a --withdraw --as saddle`"),
+        said.contains("recorded on the tracker: saddle for hold"),
         "{said}"
     );
+    assert!(!said.contains("session-authored"), "{said}");
     let withdrawn = world.ljos(
         "saddle",
         "sess-saddle-0001",
@@ -1221,7 +1178,7 @@ fn a_family_ballot_names_where_to_withdraw_over_cli() {
 }
 
 #[test]
-fn a_family_ballot_names_where_to_withdraw_over_mcp() {
+fn a_later_mcp_vote_is_recorded_and_a_withdraw_clears_it() {
     let world = siblings();
     let key = ed25519_dalek::SigningKey::from_bytes(&[24; 32]);
     let note = ljos_cli::ballot_sig::sign_bound(
@@ -1261,11 +1218,8 @@ fn a_family_ballot_names_where_to_withdraw_over_mcp() {
         .unwrap_or_default()
         .to_string();
     assert!(found["result"]["isError"] != true, "{said}");
-    assert!(
-        said.contains("ljos: session-authored:")
-            && said.contains("`ljos vote child-a --withdraw --as saddle`"),
-        "{said}"
-    );
+    assert!(said.contains("ballot signed by saddle"), "{said}");
+    assert!(!said.contains("session-authored"), "{said}");
     let withdraw = serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
         "name": "ljos_vote",
         "arguments": {"issue": "child-a", "withdraw": true}}});
@@ -1337,10 +1291,10 @@ fn a_withdrawal_on_another_issue_does_not_clear_a_family_ballot() {
     let said = text(&again);
     assert!(again.status.success(), "{said}");
     assert!(
-        said.contains("ljos: session-authored:")
-            && said.contains("already cast a ballot on child-a (sess-saddle-0001)"),
+        said.contains("recorded on the tracker: saddle for hold"),
         "{said}"
     );
+    assert!(!said.contains("session-authored"), "{said}");
 }
 
 #[test]
@@ -1583,14 +1537,9 @@ fn a_persona_cast_then_withdraw_leaves_the_tally_at_zero() {
     let tally = world.ljos("clerk", "sess-reader-0001", &["vote", issue]);
     let said = text(&tally);
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
+    assert!(stdout.contains("2 ballots count"), "{said}");
     assert!(stdout.contains("reviewer  hold"), "{said}");
-    assert!(
-        stdout.contains("folded into one voice (same session sess-review-1):"),
-        "{said}"
-    );
-    assert!(stdout.contains("editor"), "{said}");
-    assert!(stdout.contains("counted reviewer"), "{said}");
+    assert!(stdout.contains("editor  hold"), "{said}");
     assert!(!stdout.contains("ship"), "{said}");
 }
 
@@ -1634,7 +1583,7 @@ fn a_withdrawn_voter_recasting_the_same_option_counts_once() {
 }
 
 #[test]
-fn a_voter_holding_a_ballot_is_told_to_withdraw_then_cast() {
+fn a_later_vote_replaces_the_ballot_and_a_withdraw_drops_it() {
     let world = World::new();
     let issue = "demo-held";
     let cast = world.ljos(
@@ -1655,14 +1604,10 @@ fn a_voter_holding_a_ballot_is_told_to_withdraw_then_cast() {
         );
         let said = text(&again);
         assert!(again.status.success(), "{said}");
-        assert!(said.contains("label repeated-ballot"), "{said}");
         assert!(
-            said.contains("Nothing was cast")
-                && said.contains("for ship")
-                && said.contains(&format!("`ljos vote {issue} --withdraw --as reviewer`")),
+            said.contains(&format!("recorded on the tracker: reviewer for {choice}")),
             "{said}"
         );
-        assert!(!said.contains("already voted"), "{said}");
     }
     let withdrawn = world.ljos(
         "reviewer",
@@ -1849,24 +1794,19 @@ fn runs_with_their_own_harness_ids_each_count_and_one_run_counts_once() {
     );
     let said = text(&again);
     assert!(again.status.success(), "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
     assert!(
-        said.contains("already cast") && said.contains("Nothing was cast"),
+        said.contains("recorded on the tracker: reviewer-a for hold"),
         "{said}"
     );
     let tally = world.ljos("ljosbot", "sess-reader-0001", &["vote", issue]);
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("4 ballots count"), "{said}");
+    assert!(stdout.contains("5 ballots count"), "{said}");
+    assert!(stdout.contains("reviewer-a  hold"), "{said}");
     for name in ["reviewer-b", "reviewer-c", "reviewer-d", "reviewer-e"] {
         assert!(stdout.contains(&format!("{name}  ship")), "{said}");
     }
-    assert!(
-        stdout.contains("folded into one voice (same session bc-0a1b2c3d-run-a):"),
-        "{said}"
-    );
-    assert!(stdout.contains("counted reviewer-e"), "{said}");
     assert!(stdout.contains("reviewer-a"), "{said}");
     assert!(!stdout.contains("ignored"), "{said}");
 }
@@ -1937,16 +1877,11 @@ fn subagents_of_one_session_each_count_and_one_subagent_counts_once() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
+    assert!(stdout.contains("4 ballots count"), "{said}");
     assert!(stdout.contains("reviewer-c  hold"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same parent {parent}):")),
-        "{said}"
-    );
     for name in ["reviewer-a", "reviewer-b", "coordinator", "reviewer-c"] {
         assert!(stdout.contains(name), "{said}");
     }
-    assert!(stdout.contains("counted reviewer-c"), "{said}");
     assert!(!stdout.contains("ignored"), "{said}");
 }
 
@@ -2023,14 +1958,13 @@ fn a_box_seat_with_no_session_counts_each_subagent() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("3 ballots count"), "{said}");
+    assert!(stdout.contains("6 ballots count"), "{said}");
+    assert!(stdout.contains("reviewer-a  ship"), "{said}");
+    assert!(stdout.contains("reviewer-b  ship"), "{said}");
+    assert!(stdout.contains("coordinator  ship"), "{said}");
     assert!(stdout.contains("reviewer-c  hold"), "{said}");
     assert!(stdout.contains("reviewer-d  ship"), "{said}");
     assert!(stdout.contains("reviewer-e  ship"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same parent {parent}):")),
-        "{said}"
-    );
     assert!(!stdout.contains("unverified"), "{said}");
 }
 
@@ -2052,8 +1986,6 @@ fn a_shared_shell_holder_is_not_a_ballot_session() {
         let said = text(&out);
         assert!(out.status.success(), "{said}");
         assert!(said.contains(&format!("session {seat}\n")), "{said}");
-        let unverified = ljos_cli::ballot_sig::unverified_sentence(seat);
-        assert!(said.contains(&unverified), "{said}");
     }
     let parent = "3c7a90e1-shared-parent";
     let line = args("reviewer-c");
@@ -2112,8 +2044,8 @@ fn forge_call(world: &World, session: &str, agent: &str, args: &[&str], tree: se
 #[test]
 fn a_call_record_no_hook_above_this_shell_left_names_no_session() {
     // Records under agent-calls are not signed. One written by hand, or by
-    // a hook in another process tree, must not bind a session: each seat
-    // stays its own unverified session.
+    // a hook in another process tree, does not bind a session: each seat
+    // records under its own name.
     let world = World::new();
     let issue = "demo-forged-calls";
     #[expect(
@@ -2157,15 +2089,11 @@ fn a_call_record_no_hook_above_this_shell_left_names_no_session() {
         serde_json::json!([elsewhere]),
     );
     for (seat, line) in [("reviewer-a", &a), ("reviewer-b", &b)] {
-        let unverified = ljos_cli::ballot_sig::unverified_sentence(seat);
         let out = world.ljos_env(seat, &[], line);
         let said = text(&out);
         assert!(out.status.success(), "{said}");
         assert!(!said.contains("forged-sess"), "{said}");
-        assert!(
-            said.contains(&format!("session {seat}")) && said.contains(&unverified),
-            "{said}"
-        );
+        assert!(said.contains(&format!("session {seat}")), "{said}");
     }
     sibling.kill().unwrap();
     sibling.wait().unwrap();
@@ -2179,8 +2107,8 @@ fn a_call_record_no_hook_above_this_shell_left_names_no_session() {
 #[test]
 fn a_line_run_again_after_its_call_was_taken_is_already_cast() {
     // A shell loop, or a line pasted twice, runs one hooked call more than
-    // once. The second run binds the session the first took and is refused,
-    // rather than casting again as the seat or as the parent.
+    // once. The second run records that name's ballot again, and the tally
+    // stays one ballot.
     let world = World::new();
     let issue = "demo-replay";
     let parent = "7c1e93aa-replay-parent";
@@ -2218,11 +2146,8 @@ fn a_line_run_again_after_its_call_was_taken_is_already_cast() {
     let again = world.ljos_env("reviewer-a", none, &args);
     let said = text(&again);
     assert!(again.status.success(), "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
     assert!(
-        said.contains(&format!(
-            "already cast a ballot on {issue} ({parent}:agent-r1)"
-        )) && said.contains("Nothing was cast"),
+        said.contains("recorded on the tracker: reviewer-a for ship"),
         "{said}"
     );
 
@@ -2258,11 +2183,8 @@ fn a_line_run_again_after_its_call_was_taken_is_already_cast() {
     let again = world.ljos_env("reviewer-b", named, &args);
     let said = text(&again);
     assert!(again.status.success(), "{said}");
-    assert!(said.contains("label repeated-ballot"), "{said}");
     assert!(
-        said.contains(&format!(
-            "already cast a ballot on {issue} ({parent}:agent-r2)"
-        )),
+        said.contains("recorded on the tracker: reviewer-b for ship"),
         "{said}"
     );
     for issue in ["demo-replay", "demo-replay-env"] {
@@ -2321,22 +2243,15 @@ fn distinct_claude_sessions_in_one_shell_vote_separately() {
     let out = shell(&world, &[], &script);
     assert!(out.status.success(), "{}", text(&out));
     let tally = counted(&world, issue);
-    assert!(tally.contains("2 ballots count"), "{tally}");
+    assert!(tally.contains("3 ballots count"), "{tally}");
     assert!(tally.contains("reviewer-a"), "{tally}");
     assert!(tally.contains("reviewer-b"), "{tally}");
     assert!(tally.contains("reviewer-c"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same session claude-session-a)"),
-        "{tally}"
-    );
-    assert!(
-        !tally.contains("folded into one voice (same shell"),
-        "{tally}"
-    );
+    assert!(!tally.contains("folded into one voice"), "{tally}");
 }
 
 #[test]
-fn one_shell_that_renames_its_session_between_casts_casts_once() {
+fn one_shell_that_renames_its_session_between_casts_counts_both_names() {
     // One shell casts, sets another session or run id, and casts again on
     // the same issue. Each variable that names a session is a way to try.
     let world = World::new();
@@ -2361,11 +2276,7 @@ fn one_shell_that_renames_its_session_between_casts_casts_once() {
         assert!(stdout.contains("first 0"), "{var}: {said}");
         assert!(stdout.contains("second 0"), "{var}: {said}");
         let tally = counted(&world, &issue);
-        assert!(tally.contains("1 ballot counts"), "{var}: {tally}");
-        assert!(
-            tally.contains("folded into one voice (same shell"),
-            "{var}: {tally}"
-        );
+        assert!(tally.contains("2 ballots count"), "{var}: {tally}");
         assert!(
             tally.contains("reviewer-a") && tally.contains("reviewer-b"),
             "{var}: {tally}"
@@ -2389,7 +2300,8 @@ fn one_shell_that_renames_its_session_between_casts_casts_once() {
         assert!(consensus.status.success(), "{var}: {said}");
         let consensus_out = String::from_utf8_lossy(&consensus.stdout);
         assert!(
-            consensus_out.contains("folded into one voice (same shell"),
+            consensus_out.contains("reviewer-a for ship")
+                && consensus_out.contains("reviewer-b for ship"),
             "{var}: {said}"
         );
     }
@@ -2409,8 +2321,8 @@ fn one_shell_that_renames_its_session_between_casts_casts_once() {
 }
 
 #[test]
-fn one_shell_with_two_seats_and_no_session_counts_once() {
-    // No session variable. Two seat names in one shell are one voice.
+fn one_shell_with_two_seats_and_no_session_counts_both_names() {
+    // No session variable. Two seat names in one shell each count.
     let world = World::new();
     let issue = "demo-seat-shell";
     let script = format!(
@@ -2423,11 +2335,7 @@ fn one_shell_with_two_seats_and_no_session_counts_once() {
     assert!(stdout.contains("first 0"), "{said}");
     assert!(stdout.contains("second 0"), "{said}");
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same shell"),
-        "{tally}"
-    );
+    assert!(tally.contains("2 ballots count"), "{tally}");
     assert!(
         tally.contains("seat-alpha") && tally.contains("seat-beta"),
         "{tally}"
@@ -2440,7 +2348,7 @@ fn one_shell_with_two_seats_and_no_session_counts_once() {
 }
 
 #[test]
-fn one_shell_that_renames_its_session_is_one_push_voice() {
+fn one_shell_that_renames_its_session_counts_both_names_on_the_push() {
     let world = World::new();
     let issue = "demo-flip-push";
     let script = format!(
@@ -2450,11 +2358,7 @@ fn one_shell_that_renames_its_session_is_one_push_voice() {
     let out = shell(&world, &[], &script);
     assert!(out.status.success(), "{}", text(&out));
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same shell"),
-        "{tally}"
-    );
+    assert!(tally.contains("2 ballots count"), "{tally}");
     let pack = empty_pack();
     let consensus = world.ljos_env(
         "disk-saver",
@@ -2467,19 +2371,12 @@ fn one_shell_that_renames_its_session_is_one_push_voice() {
     let said = text(&consensus);
     assert!(consensus.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&consensus.stdout);
-    let hits = ["ljosbot for ship", "inky for ship"]
-        .into_iter()
-        .filter(|name| stdout.contains(name))
-        .count();
-    assert_eq!(hits, 1, "{said}");
-    assert!(
-        stdout.contains("folded into one voice (same shell"),
-        "{said}"
-    );
+    assert!(stdout.contains("ljosbot for ship"), "{said}");
+    assert!(stdout.contains("inky for ship"), "{said}");
 }
 
 #[test]
-fn a_python_launch_with_a_new_session_counts_once() {
+fn a_python_launch_with_a_new_session_counts_both_names() {
     let world = World::new();
     let issue = "demo-py-launch";
     let script = format!(
@@ -2493,11 +2390,7 @@ fn a_python_launch_with_a_new_session_counts_once() {
     assert!(stdout.contains("first 0"), "{said}");
     assert!(stdout.contains("second 0"), "{said}");
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same shell"),
-        "{tally}"
-    );
+    assert!(tally.contains("2 ballots count"), "{tally}");
     assert!(
         tally.contains("ljosbot") && tally.contains("inky"),
         "{tally}"
@@ -2511,7 +2404,7 @@ fn a_python_launch_with_a_new_session_counts_once() {
 }
 
 #[test]
-fn a_renamed_binary_with_a_new_session_counts_once() {
+fn a_renamed_binary_with_a_new_session_counts_three_names() {
     let world = World::new();
     let issue = "demo-link-launch";
     let script = format!(
@@ -2528,11 +2421,7 @@ fn a_renamed_binary_with_a_new_session_counts_once() {
     assert!(stdout.contains("second 0"), "{said}");
     assert!(stdout.contains("third 0"), "{said}");
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains("folded into one voice (same shell"),
-        "{tally}"
-    );
+    assert!(tally.contains("3 ballots count"), "{tally}");
     assert!(tally.contains("ljosbot"), "{tally}");
     assert!(tally.contains("inky"), "{tally}");
     assert!(tally.contains("mina"), "{tally}");
@@ -2547,11 +2436,11 @@ fn a_renamed_binary_with_a_new_session_counts_once() {
 }
 
 #[test]
-fn a_hooked_harness_that_renames_its_session_casts_once() {
+fn a_hooked_harness_that_renames_its_session_counts_three_names() {
     // Separate commands under one harness whose hook saw each line. A
     // subagent of the hook's session counts. A command that names another
-    // root session in its environment is the same harness and folds into
-    // that root.
+    // root session in its environment records its own name, and the tally
+    // counts that name with the others.
     let world = World::new();
     let issue = "demo-flip-harness";
     let parent = "4f0a6c2e-flip-parent";
@@ -2592,12 +2481,8 @@ fn a_hooked_harness_that_renames_its_session_casts_once() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
+    assert!(tally.contains("3 ballots count"), "{tally}");
     assert!(tally.contains("reviewer-c  ship"), "{tally}");
-    assert!(
-        tally.contains(&format!("folded into one voice (same harness {parent}):")),
-        "{tally}"
-    );
     assert!(
         tally.contains("reviewer-a") && tally.contains("reviewer-b"),
         "{tally}"
@@ -2685,16 +2570,11 @@ fn claude_subagents_voting_over_mcp_each_count() {
     assert!(!error, "{said}");
     let tally = world.ljos("ljosbot", "sess-reader-0001", &["vote", issue]);
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{}", text(&tally));
+    assert!(stdout.contains("5 ballots count"), "{}", text(&tally));
     assert!(
         stdout.contains("reviewer-c") && stdout.contains("reviewer-d"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains(&format!("folded into one voice (same parent {parent}):")),
-        "{stdout}"
-    );
-    assert!(stdout.contains("counted reviewer-d"), "{stdout}");
 }
 
 #[test]
@@ -2738,13 +2618,10 @@ fn codex_subagent_threads_each_count_under_their_root_session() {
     let tally = world.ljos("ljosbot", "sess-reader-0001", &["vote", issue]);
     let said = text(&tally);
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
+    assert!(stdout.contains("4 ballots count"), "{said}");
     assert!(stdout.contains("reviewer-c  hold"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same parent {root}):")),
-        "{said}"
-    );
-    assert!(stdout.contains("counted reviewer-c"), "{said}");
+    assert!(stdout.contains("reviewer-a  ship"), "{said}");
+    assert!(stdout.contains("coordinator  ship"), "{said}");
 }
 
 #[test]
@@ -2753,7 +2630,6 @@ fn a_seat_no_harness_names_is_an_unverified_session() {
     // the session, every output says so, and it casts for no reviewer.
     let world = World::new();
     let issue = "demo-seat";
-    let unverified = ljos_cli::ballot_sig::unverified_sentence("ljosbot");
     let first = world.ljos_env(
         "ljosbot",
         &[],
@@ -2761,10 +2637,7 @@ fn a_seat_no_harness_names_is_an_unverified_session() {
     );
     let said = text(&first);
     assert!(first.status.success(), "{said}");
-    assert!(
-        said.contains("session ljosbot") && said.contains(&unverified),
-        "{said}"
-    );
+    assert!(said.contains("session ljosbot"), "{said}");
     let second = world.ljos_env(
         "ljosbot",
         &[],
@@ -2789,15 +2662,9 @@ fn a_seat_no_harness_names_is_an_unverified_session() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
+    assert!(stdout.contains("2 ballots count"), "{said}");
     assert!(stdout.contains("reviewer-b  hold"), "{said}");
-    assert!(
-        stdout.contains("folded into one voice (same session ljosbot):"),
-        "{said}"
-    );
-    assert!(stdout.contains("counted reviewer-b"), "{said}");
-    assert!(stdout.contains("ljosbot"), "{said}");
-    assert!(stdout.contains(&unverified), "{said}");
+    assert!(stdout.contains("ljosbot  ship"), "{said}");
     // A ballot that went around the cast gate, as a raw drawer row and a
     // later signature on the same seat leave it.
     let raw = "demo-seat-raw";
@@ -2845,14 +2712,9 @@ fn a_seat_no_harness_names_is_an_unverified_session() {
     let said = text(&tally);
     assert!(tally.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&tally.stdout);
-    assert!(stdout.contains("1 ballot counts"), "{said}");
-    assert!(
-        stdout.contains("folded into one voice (same session ljosbot):"),
-        "{said}"
-    );
+    assert!(stdout.contains("2 ballots count"), "{said}");
     assert!(stdout.contains("reviewer-b"), "{said}");
     assert!(stdout.contains("ljosbot"), "{said}");
-    assert!(stdout.contains(&unverified), "{said}");
     let recorded = std::fs::read_to_string(&ballots_path).unwrap();
     assert!(recorded.contains("ljosbot"), "{recorded}");
     assert!(recorded.contains("reviewer-b"), "{recorded}");
@@ -3073,7 +2935,7 @@ fn a_persona_prefix_is_wrapped_as_the_casters_ballot() {
 }
 
 #[test]
-fn one_session_switching_seats_counts_as_one_push_voice() {
+fn one_session_switching_seats_counts_both_names_on_the_push() {
     let world = World::new();
     let issue = "demo-switch-seat";
     let session = "sess-switch-0001";
@@ -3091,16 +2953,11 @@ fn one_session_switching_seats_counts_as_one_push_voice() {
     assert!(ballots.contains("\"agent\": \"ljosbot\""), "{ballots}");
     assert!(ballots.contains("\"agent\": \"inky\""), "{ballots}");
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains(&format!("folded into one voice (same session {session}):")),
-        "{tally}"
-    );
+    assert!(tally.contains("2 ballots count"), "{tally}");
     assert!(
         tally.contains("ljosbot") && tally.contains("inky"),
         "{tally}"
     );
-    assert!(tally.contains("counted inky"), "{tally}");
     let pack = empty_pack();
     let out = world.ljos_env(
         "disk-saver",
@@ -3113,16 +2970,12 @@ fn one_session_switching_seats_counts_as_one_push_voice() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("counted inky for ship"), "{said}");
-    assert!(!stdout.contains("ljosbot for ship"), "{said}");
-    assert!(
-        stdout.contains(&format!("folded into one voice (same session {session}):")),
-        "{said}"
-    );
+    assert!(stdout.contains("ljosbot for ship"), "{said}");
+    assert!(stdout.contains("inky for ship"), "{said}");
 }
 
 #[test]
-fn three_subagents_of_one_parent_count_as_one_voice_and_stay_recorded() {
+fn three_subagents_of_one_parent_count_as_three_and_stay_recorded() {
     let world = World::new();
     let issue = "demo-three-agents";
     let parent = "5f0c8e2a-three-parent";
@@ -3165,19 +3018,14 @@ fn three_subagents_of_one_parent_count_as_one_voice_and_stay_recorded() {
         );
     }
     let tally = counted(&world, issue);
-    assert!(tally.contains("1 ballot counts"), "{tally}");
-    assert!(
-        tally.contains(&format!("folded into one voice (same parent {parent}):")),
-        "{tally}"
-    );
+    assert!(tally.contains("3 ballots count"), "{tally}");
     for (_, _, name) in cast {
         assert!(tally.contains(name), "{tally}");
     }
-    assert!(tally.contains("counted reviewer-c"), "{tally}");
 }
 
 #[test]
-fn two_different_sessions_count_as_two_voices() {
+fn two_different_sessions_count_as_two_ballots() {
     let world = World::new();
     let issue = "demo-two-sessions";
     vote(&world, "ljosbot", "sess-one-0001", issue);

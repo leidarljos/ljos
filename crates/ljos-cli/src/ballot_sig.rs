@@ -2,19 +2,17 @@
 //! ed25519 key, made on its first vote at
 //! `$XDG_DATA_HOME/ljos/seats/SEAT/ballot.key` (or `LJOS_SEAT_KEY`), so
 //! seats sharing one HOME still sign apart. The signature rides on the
-//! issue as a `ballot-sig:` note. A ballot the tracker held before its
-//! first pin, by commit order ([`recorded_before_signing`]), is legacy
-//! unsigned and still counts. The tracker pins each seat's public key the
-//! first time it signs (`.ljos-seat-keys` at the tracker root, committed),
-//! so a later ballot under that name signed by another key is a mismatch. The push gate counts a seat ballot only
-//! when its latest signature covers exactly that voter, issue and choice
-//! under the pinned key.
+//! issue as a `ballot-sig:` note. The tracker pins each seat's public key
+//! the first time it signs (`.ljos-seat-keys` at the tracker root,
+//! committed). A later ballot under that name signed by another key is
+//! reported, and the drawer row stays. The count reads the drawer agent.
+//! Each voter name counts once, and that name's newest row is the one
+//! that counts.
 //!
 //! A ballot carries the harness session and a marker (`ljos-ballot/v2`):
 //! `-`, or [`SEAT_NONCE`] when only the seat named the session. The
 //! session is the harness id, else `VISSUE_AGENT`, else `LJOS_SEAT`, else
-//! the MCP connection. It is never a fresh nonce of this process.
-//! Minting another seat inside the same session does not make a second voter.
+//! the MCP connection. Another name in the same session is another ballot.
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -63,7 +61,7 @@ pub fn message_v2(issue: &str, voter: &str, choice: &str, harness: &str, nonce: 
     .into_bytes()
 }
 
-/// The session the environment claimed, and why the ballot folds.
+/// The session the environment claimed, recorded on the signature.
 struct ClaimedSession<'a> {
     harness: &'a str,
     nonce: &'a str,
@@ -71,8 +69,8 @@ struct ClaimedSession<'a> {
     link: &'a str,
 }
 
-/// [`message_v2`] plus the session the environment claimed and why this
-/// ballot folds into the voice (`shell` or `harness`).
+/// [`message_v2`] plus the session the environment claimed and the link
+/// the signature records (`shell` or `harness`).
 #[must_use]
 fn message_v3(
     issue: &str,
@@ -98,9 +96,9 @@ fn message_v3(
 
 /// A signature note's fields. `harness` and `nonce` are set when the note
 /// is a v2 binding. A tree-bound note also names the session the
-/// environment claimed (`claimed_harness`, `claimed_nonce`) and why the
-/// ballot folds (`link`: `shell` or `harness`). The signature covers
-/// those fields. `harness` and `nonce` are the voice the ballot counts as.
+/// environment claimed (`claimed_harness`, `claimed_nonce`) and the link
+/// (`shell` or `harness`). The signature covers those fields. The count
+/// reads the drawer agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigNote {
     pub voter: String,
@@ -123,13 +121,13 @@ impl SigNote {
 }
 
 /// `ballot-sig: VOTER CHOICE KEYHEX SIGHEX`, or the same plus
-/// `HARNESS NONCE` when the ballot is bound to a session. A ballot folded
-/// by the process tree adds `CLAIMED_HARNESS CLAIMED_NONCE LINK`. The
-/// choice may hold spaces (`beside binary`): the key and signature are
-/// found by their hex lengths, counted from the end, and the choice is
-/// the text between the voter and the key. A note whose key is not 64 hex
-/// digits parses only in the four- or six-field shape. A six-field note
-/// has no claimed session and no link.
+/// `HARNESS NONCE` when the ballot is bound to a session. A tree-bound
+/// note adds `CLAIMED_HARNESS CLAIMED_NONCE LINK`. The choice may hold
+/// spaces (`beside binary`): the key and signature are found by their hex
+/// lengths, counted from the end, and the choice is the text between the
+/// voter and the key. A note whose key is not 64 hex digits parses only
+/// in the four- or six-field shape. A six-field note has no claimed
+/// session and no link.
 #[must_use]
 pub fn parse_note(note: &str) -> Option<SigNote> {
     let rest = note.trim().strip_prefix(SIG_NOTE)?;
@@ -141,7 +139,7 @@ pub fn parse_note(note: &str) -> Option<SigNote> {
     let tok = |i: usize| &rest[at[i].0..at[i].1];
     let key_at = |i: usize| is_hex_len(tok(i), 64) && is_hex_len(tok(i + 1), 128);
     // Where the key sits, and how many session fields follow the signature.
-    // 3: voice, claimed session, and link. 2: voice. 1: choice only.
+    // 3: session, claimed session, and link. 2: session. 1: choice only.
     let (k, kind) = if n >= 9 && key_at(n - 7) {
         (n - 7, 3)
     } else if n >= 6 && key_at(n - 4) {
@@ -527,8 +525,7 @@ pub fn load_or_create(path: &std::path::Path) -> Result<SigningKey> {
 /// line is in that issue's own entry in every parent of each commit that
 /// brought the pin file into a tree none of its parents held it in. No
 /// git date is read. `Ok(false)` on a tracker that is not a git repository
-/// or has no pin committed; `LJOS_UNSIGNED_BALLOTS=allow` is for a tracker
-/// that never signed.
+/// or has no pin committed.
 ///
 /// # Errors
 ///
@@ -689,8 +686,8 @@ pub fn sign_bound(
     )
 }
 
-/// Fields of a tree-bound signature: the voice, the claimed session, and
-/// why (`shell` or `harness`).
+/// Fields of a tree-bound signature: the bound session, the claimed
+/// session, and why (`shell` or `harness`). The tally counts each name.
 pub(crate) struct LinkedFields<'a> {
     pub harness: &'a str,
     pub nonce: &'a str,
@@ -899,15 +896,6 @@ impl SessionIdentity {
     pub fn seat_only(&self) -> bool {
         self.nonce == SEAT_NONCE
     }
-}
-
-/// What a session only the seat names means, where a ballot is cast or
-/// counted.
-#[must_use]
-pub fn unverified_sentence(seat: &str) -> String {
-    format!(
-        "unverified session: nothing named the run but seat {seat}, so every run of that seat is one session"
-    )
 }
 
 tokio::task_local! {
@@ -1214,8 +1202,8 @@ fn named_session_actor(key: &str) -> Option<String> {
     Some(name)
 }
 
-/// The voice a process-tree match binds this cast to, plus the session
-/// the environment claimed.
+/// The session a process-tree match records on this signature, plus the
+/// session the environment claimed. The tally counts each name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VoiceBind {
     pub harness: String,
@@ -1289,12 +1277,13 @@ pub fn claimed_identity() -> SessionIdentity {
     }
 }
 
-/// This process's session identity. Stable across processes of one holder.
+/// This process's session identity, the session the signature records.
+/// Stable across processes of one holder.
 /// A subagent the harness named is `SESSION:AGENT`, a session of its own.
 /// With no session in the environment, the one the hook saw run this
-/// line comes before the seat. A seat is a fresh voice only when this
-/// cast has no process tree and no earlier row: the tree-bound voice
-/// comes first.
+/// line comes before the seat. A seat's own session is recorded when this
+/// cast has no process tree and no earlier row: the tree-bound session
+/// comes first. The tally counts each name.
 #[must_use]
 pub fn identity() -> SessionIdentity {
     if let Some(bind) = current_bind() {
@@ -1322,7 +1311,7 @@ pub fn identity() -> SessionIdentity {
 /// The key `voter` signs with, pinned on first use.
 fn signing_key(voter: &str) -> Result<(SigningKey, String)> {
     let path = seat_key_path(voter)
-        .ok_or_else(|| anyhow::anyhow!("no place for a seat key: HOME and XDG_DATA_HOME are unset; the ballot is unsigned and no gate counts it"))?;
+        .ok_or_else(|| anyhow::anyhow!("no place for a seat key: HOME and XDG_DATA_HOME are unset; the signature was not written"))?;
     let key = load_or_create(&path)?;
     let mine = hex::encode(key.verifying_key().to_bytes());
     let pinned = match pin_path() {
@@ -1335,7 +1324,7 @@ fn signing_key(voter: &str) -> Result<(SigningKey, String)> {
         .filter(|k| key_fingerprint(k) != mine_fp)
     {
         bail!(
-            "seat {voter} is pinned to key {}…, and this key is {}…; the ballot is unsigned and no gate counts it",
+            "seat {voter} is pinned to key {}…, and this key is {}…; the signature was not written",
             &k[..12.min(k.len())],
             &mine[..12]
         );
@@ -1474,12 +1463,12 @@ pub fn parse_from(note: &str) -> Option<(String, String, String)> {
 /// whose agent is [`caster_persona_voter`] is signed with the caster's
 /// key, never with the named seat's key. The provenance note names the
 /// persona, the caster and the parent.
-/// A seat whose key differs from its pin is refused, and the ballot stays
-/// unsigned (so the gate will not count it).
+/// A key that differs from the pin is reported, and the drawer row stays.
+/// The count reads that row.
 ///
 /// # Errors
 ///
-/// No seat key, a key that does not match the pin, or a tracker write that
+/// No seat key, a key that differs from the pin, or a tracker write that
 /// failed.
 pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
     struct ClearCast;
@@ -1540,12 +1529,9 @@ pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
         "ballot signed by {voter} with key {}… session {session}\n",
         &mine[..12.min(mine.len())]
     );
-    if id.seat_only() {
-        said.push_str(&format!("{}\n", unverified_sentence(&id.harness)));
-    }
     if let Some(bind) = &bind {
         said.push_str(&format!(
-            "claimed session {}, folded into {session} (same {})\n",
+            "claimed session {}, same {} as {session}\n",
             bind.claimed_harness, bind.why
         ));
     }
@@ -1833,9 +1819,10 @@ pub fn sign_candidate(
     ))
 }
 
-/// Problems with the seat ballots on `issue`: each `(voter, choice)` needs
-/// its newest signature note to name that choice, verify, and use the
-/// pinned key. `notes` are the issue's logbook notes, newest first.
+/// Problems in the signature record on `issue`: each `(voter, choice)`
+/// needs its newest signature note to name that choice, verify, and use
+/// the pinned key. `notes` are the issue's logbook notes, newest first.
+/// The tally reads the drawer row.
 #[must_use]
 pub fn seat_problems(
     issue: &str,
@@ -1895,13 +1882,6 @@ pub fn notes_of(v: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|e| e["note"].as_str().map(str::to_string))
         .collect()
-}
-
-/// Whether unsigned seat ballots are let through on purpose
-/// (`LJOS_UNSIGNED_BALLOTS=allow`), for a tracker from before signing.
-#[must_use]
-pub fn unsigned_allowed() -> bool {
-    std::env::var("LJOS_UNSIGNED_BALLOTS").is_ok_and(|v| v == "allow")
 }
 
 #[cfg(test)]

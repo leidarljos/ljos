@@ -30,6 +30,5 @@ right before.
    `ljos finish ISSUE --outcome OPTION`. Voters who were wrong weigh less next time.
    When the answer was none of the options, add `--new-option`.
 
-Personas help think a choice through; their ballots do not settle a decision
-a push cites. A push that needs a decision needs a ballot from a seat other
-than the one pushing.
+A persona ballot counts in `ljos consensus` and toward a protected push.
+A push needs a ballot from a name other than the one pushing.

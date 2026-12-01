@@ -391,16 +391,15 @@ pub struct TrackerReport {
     pub bad: Vec<BadBallot>,
 }
 
-/// Hold every ballot on the tracker at `root` to the push gate's
-/// signature check ([`crate::ballot_sig::seat_check`]): the newest
-/// `ballot-sig:` note of its voter names its choice, verifies, and is
-/// under the key `.ljos-seat-keys` pins for that voter and for no other
-/// seat or voter on the issue, so one key does not count as several
-/// voters. A persona's or a judge's ballot is held to it too, since every
-/// cast signs. An unsigned ballot the tracker held before its first pin,
-/// by commit order, is legacy, as at the push gate
-/// ([`crate::ballot_sig::recorded_before_signing_in`]). Only files are
-/// read, and git for that order.
+/// Hold every ballot on the tracker at `root` to the signature record
+/// ([`crate::ballot_sig::seat_check`]): the newest `ballot-sig:` note of
+/// its voter names its choice, verifies, and is under the key
+/// `.ljos-seat-keys` pins for that voter and for no other seat or voter
+/// on the issue. A persona's or a judge's ballot is held to it too, since
+/// every cast signs. An unsigned ballot the tracker held before its first
+/// pin, by commit order, is legacy
+/// ([`crate::ballot_sig::recorded_before_signing_in`]). The tally reads
+/// the drawer row. Only files are read, and git for that order.
 ///
 /// # Errors
 ///

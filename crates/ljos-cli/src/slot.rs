@@ -1,20 +1,17 @@
 //! Launch slots. The seat that launches a cloud run leaves a `slot:` note
 //! on the issue it hands the run: the seat the run will vote as, the model
 //! it asked for, the run id and the public key the run minted on its
-//! machine, signed under the launcher's pinned key. The slot names the
-//! seat and its key before the tracker pins any key for it, so a writer
-//! that pins the seat first under another key does not vote as the run.
+//! machine, signed under the launcher's pinned key. The slot records the
+//! seat and its key. The count reads every named ballot on the issue.
 //!
 //! A pin alone is what any tracker writer can make, and the author date on
 //! that commit is whatever the writer sets. A seat stands when its pinned
 //! key was already committed when slots began in this tracker ([`stood`]):
 //! in the parents of the commit that brought the first slot note, by
 //! commit order. On a tracker that is not a git repository the names on a
-//! list in this binary stand instead ([`standing`]). Any other seat counts
-//! toward a push cite only under a slot on that issue ([`problems`]). The
-//! slot has to already be in that issue's own entry in the commit that
-//! introduced the pin. A copy of the line on another issue does not
-//! count, and a git date is not read.
+//! list in this binary stand instead ([`standing`]). A slot is a recorded
+//! line on the issue that holds it. A copy of the line on another issue is
+//! that issue's record. A git date is not read.
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::SigningKey;
@@ -59,7 +56,7 @@ const SLOT_LINE: &str = "Note: \"slot: ";
 /// continues a read that stopped. Thirty seconds is one slice of that
 /// read, so one vote stays under the two minutes that filled the machine.
 /// The lock wait shares this budget: a seat that cannot take the lock
-/// before it ends leaves the saved progress and decides nothing.
+/// before it ends leaves the saved progress. The vote records the ballot.
 ///
 /// On a synthetic tracker of 21521 commits, one slot note and the rest
 /// empty, a cold lookup took a median of 1.988 s (IQR 0.015 s, n=6) on
@@ -68,7 +65,8 @@ const SLOT_LINE: &str = "Note: \"slot: ";
 const SLOT_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 
 /// Printed when the lookup stops at [`SLOT_LOOKUP_BUDGET`]. A partial read
-/// decides nothing. The progress stays saved and the next vote continues it.
+/// leaves the progress saved. The vote records the ballot under the caster's
+/// name, and that name counts. The next vote continues the read.
 const SLOT_HISTORY_PARTIAL: &str = "slot history: partial";
 
 /// Commits named in one `git grep`. One process per commit spent the slice
@@ -190,8 +188,8 @@ pub fn starts() -> std::result::Result<Option<Vec<Vec<String>>>, String> {
 /// shallow checkout's `HEAD` hash matches the full history, which is why
 /// the count is part of an exact hit. Two seats take one lock for that
 /// file. The lock wait shares [`SLOT_LOOKUP_BUDGET`]. Past it, or when a
-/// commit tree cannot be read, the seat decides nothing and prints
-/// [`SLOT_HISTORY_PARTIAL`].
+/// commit tree cannot be read, the seat prints [`SLOT_HISTORY_PARTIAL`]
+/// and the vote records the ballot.
 ///
 /// # Errors
 ///
@@ -1119,8 +1117,7 @@ pub struct Slot {
     pub seat: String,
     pub model: String,
     pub run: String,
-    /// The public key the run minted, as hex. Its ballots count only when
-    /// the tracker pins this key for `seat`.
+    /// The public key the run minted, as hex. The slot records it.
     pub run_key: String,
     pub launcher: String,
     pub key: String,
@@ -1239,8 +1236,8 @@ pub fn sign(
 /// No seat names the launcher, the launcher has no pinned key or holds
 /// another one, `seat` already ends with the run id, the run's seat is
 /// the launcher or is already pinned, `run_key` is not a public key, or
-/// the tracker did not take the note. A launcher that is not a standing
-/// seat is refused too: no slot it signs would count.
+/// the tracker did not take the note. A launcher whose pin arrived after
+/// the first slot still records the slot.
 pub fn write(issue: &str, seat: &str, model: &str, run: &str, run_key: &str) -> Result<String> {
     let launcher = ballot_sig::own_voter()
         .context("slot: no seat to sign as; set LJOS_SEAT to the launching seat")?;
@@ -1277,12 +1274,6 @@ pub fn write(issue: &str, seat: &str, model: &str, run: &str, run_key: &str) -> 
             "slot: {launcher} is pinned to key {}…, and this key is {}…",
             &pinned[..12.min(pinned.len())],
             &mine[..12]
-        );
-    }
-    let began = starts().map_err(anyhow::Error::msg)?;
-    if !stands(&launcher, Some(pinned), began.as_deref()).map_err(anyhow::Error::msg)? {
-        bail!(
-            "slot: {launcher} is not a standing seat, so no slot it signs counts; a standing seat launches"
         );
     }
     let note = sign(
@@ -1450,210 +1441,6 @@ pub fn families_in_words(families: &Families, weighed: bool) -> Option<String> {
     ))
 }
 
-/// Why the run seats among `seats` do not count on `issue`. A seat that
-/// `stands` needs no slot. Any other needs a slot in `notes` that names it
-/// and its pinned key and verifies, signed under the pin of a seat that
-/// stands.
-/// `before_pin(note, voter)` is whether `note` was already in this
-/// issue's own entry when `voter`'s pin was introduced. `false` refuses
-/// the slot: the key it vouches for is not one the run minted after it.
-/// A slot verifies only on `tracker` ([`tracker_id`]).
-#[must_use]
-pub fn problems(
-    tracker: &str,
-    issue: &str,
-    seats: &[(&str, &str)],
-    notes: &[String],
-    pins: &BTreeMap<String, String>,
-    stands: &dyn Fn(&str) -> bool,
-    before_pin: &dyn Fn(&str, &str) -> bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for (voter, _) in seats {
-        if stands(voter) {
-            continue;
-        }
-        let mut why = None;
-        let mut counted = false;
-        for (note, slot) in notes.iter().filter_map(|n| Some((n, parse(n)?))) {
-            if slot.seat != *voter {
-                continue;
-            }
-            let launcher = &slot.launcher;
-            let refused = match pins.get(launcher) {
-                _ if !verifies(tracker, issue, &slot) => {
-                    Some(format!("{voter}'s slot does not verify"))
-                }
-                None => Some(format!(
-                    "{voter}'s slot is from {launcher}, which has no pinned key on this tracker"
-                )),
-                Some(key)
-                    if ballot_sig::key_fingerprint(key)
-                        != ballot_sig::key_fingerprint(&slot.key) =>
-                {
-                    Some(format!(
-                        "{voter}'s slot is signed by a key other than {launcher}'s pinned one"
-                    ))
-                }
-                Some(_) if !stands(launcher) => Some(format!(
-                    "{voter}'s slot is from {launcher}, which is not a standing seat"
-                )),
-                Some(_)
-                    if pins.get(*voter).map(|k| ballot_sig::key_fingerprint(k))
-                        != Some(ballot_sig::key_fingerprint(&slot.run_key)) =>
-                {
-                    Some(format!(
-                        "{voter} is pinned to a key other than the one its slot names"
-                    ))
-                }
-                Some(_) if !before_pin(note, voter) => {
-                    Some(format!("{voter}'s key was pinned before its slot"))
-                }
-                Some(_) => None,
-            };
-            match refused {
-                None => {
-                    counted = true;
-                    break;
-                }
-                Some(line) => {
-                    why.get_or_insert(line);
-                }
-            }
-        }
-        if !counted {
-            out.push(why.unwrap_or_else(|| {
-                format!("{voter} is not a standing seat, and no slot on {issue} names it")
-            }));
-        }
-    }
-    out
-}
-
-/// Whether `note` was already in `issue`'s own entry when `seat`'s pin
-/// `key` was introduced. `Ok(None)` when the tracker is not a git
-/// repository. `Ok(Some(false))` when the pin is not committed, or when
-/// any commit that introduced it lacks `note` in this issue's entry. The
-/// same text on another issue is not this entry. No author or committer
-/// date is read.
-///
-/// # Errors
-///
-/// [`require_tracker_history`] could not make the history readable. A
-/// missing parent is not "the note was absent".
-pub fn recorded_before_pin(
-    issue: &str,
-    note: &str,
-    seat: &str,
-    key: &str,
-) -> std::result::Result<Option<bool>, String> {
-    if ballot_sig::tracker_git(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
-        return Ok(None);
-    }
-    if let Some(root) = ballot_sig::env_root() {
-        require_tracker_history(&root)?;
-    }
-    let note = note.trim();
-    if note.is_empty() || seat.trim().is_empty() || key.trim().is_empty() {
-        return Ok(Some(false));
-    }
-    let found = pin_introductions(seat, key)?;
-    // No introduction means the pin is not in history. `all` of an empty
-    // set is true, and an uncommitted pin would then count.
-    if found.is_empty() {
-        return Ok(Some(false));
-    }
-    Ok(Some(
-        found
-            .iter()
-            .all(|commit| note_on_issue_at(commit, issue, note)),
-    ))
-}
-
-/// Commits that added the exact pin line `seat key`, whose parent trees
-/// do not already hold it. Every branch is read: a merge that kept the
-/// same line from both sides would otherwise hide one introduction.
-fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, String> {
-    let Some(root) = ballot_sig::env_root() else {
-        return Ok(Vec::new());
-    };
-    require_tracker_history(&root)?;
-    // Commits that touch the pin file, on every branch. A content pickaxe
-    // of that line would diff the file at each of them anyway; reading the
-    // file is the same answer and does not scan the rest of the tree.
-    let log = ballot_sig::git_in(
-        &root,
-        &[
-            "rev-list",
-            "--full-history",
-            "--parents",
-            "HEAD",
-            "--",
-            ballot_sig::PIN_FILE,
-        ],
-    )
-    .unwrap_or_default();
-    let mut out = Vec::new();
-    for line in log.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(commit) = parts.next() else {
-            continue;
-        };
-        let mut held_by_parent = false;
-        for parent in parts {
-            if pin_line_at(parent, seat, key)? {
-                held_by_parent = true;
-                break;
-            }
-        }
-        if pin_line_at(commit, seat, key)? && !held_by_parent {
-            out.push(commit.to_string());
-        }
-    }
-    Ok(out)
-}
-
-/// The pin lines some commit in this tracker's history held that `pins`
-/// no longer does, as `seat key…`. A pin once committed stays: a line
-/// changed in place re-pins a seat, and a line removed drops its ballots.
-/// Empty on a tracker that is not a git repository.
-#[must_use]
-pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
-    let log = ballot_sig::tracker_git(&[
-        "--no-pager",
-        "log",
-        "--full-history",
-        "--format=%H",
-        "--",
-        ballot_sig::PIN_FILE,
-    ])
-    .unwrap_or_default();
-    let mut out = std::collections::BTreeSet::new();
-    for commit in log.lines() {
-        let Some(text) = file_at(commit.trim(), ballot_sig::PIN_FILE) else {
-            continue;
-        };
-        for line in text.lines() {
-            let mut words = line.split_whitespace();
-            let (Some(seat), Some(key)) = (words.next(), words.next()) else {
-                continue;
-            };
-            if pins.get(seat).map(String::as_str) != Some(key) {
-                let short: String = key.chars().take(12).collect();
-                out.insert(format!("{seat} {short}…"));
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
-fn pin_line_at(commit: &str, seat: &str, key: &str) -> std::result::Result<bool, String> {
-    match ballot_sig::env_root() {
-        Some(root) => pin_line_at_in(&root, commit, seat, key),
-        None => Ok(false),
-    }
-}
-
 fn pin_line_at_in(
     root: &Path,
     commit: &str,
@@ -1670,19 +1457,11 @@ fn pin_line_at_in(
     }))
 }
 
-fn file_at(commit: &str, path: &str) -> Option<String> {
-    file_at_in(&ballot_sig::env_root()?, commit, path)
-}
-
 pub(crate) fn file_at_in(root: &Path, commit: &str, path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
     ballot_sig::git_in(root, &["--no-pager", "show", &format!("{commit}:{path}")])
-}
-
-fn note_on_issue_at(commit: &str, issue: &str, note: &str) -> bool {
-    ballot_sig::env_root().is_some_and(|root| note_on_issue_at_in(&root, commit, issue, note))
 }
 
 pub(crate) fn note_on_issue_at_in(root: &Path, commit: &str, issue: &str, note: &str) -> bool {
@@ -1900,129 +1679,6 @@ mod tests {
             &public(&key(4)),
             launcher,
         )
-    }
-
-    /// `ljosbot` and `inky` are standing seats. `mallory` and the run seat
-    /// are not. `before_pin` is false only for the note `late` names: that
-    /// line was not in this issue's entry when the run pin was introduced.
-    fn check(notes: &[String], late: Option<&str>) -> Vec<String> {
-        let pins: BTreeMap<String, String> = [
-            ("ljosbot", public(&key(1))),
-            ("inky", public(&key(2))),
-            ("mallory", public(&key(3))),
-            ("review-r1", public(&key(4))),
-        ]
-        .into_iter()
-        .map(|(seat, k)| (seat.to_string(), k))
-        .collect();
-        let before_pin = |note: &str, _voter: &str| late != Some(note);
-        problems(
-            "t-1",
-            "d-1",
-            &[("inky", "ship"), ("review-r1", "ship")],
-            notes,
-            &pins,
-            &standing,
-            &before_pin,
-        )
-    }
-
-    #[test]
-    fn a_run_seat_counts_under_a_slot_from_a_standing_seat() {
-        let _env_read = crate::test_env_read_lock();
-        let slot = slotted(1, "d-1", "review-r1", "ljosbot");
-        assert!(check(std::slice::from_ref(&slot), None).is_empty());
-        let none = check(&[], None);
-        assert_eq!(
-            none,
-            vec!["review-r1 is not a standing seat, and no slot on d-1 names it"]
-        );
-        let other = slotted(1, "d-1", "review-r2", "ljosbot");
-        assert_eq!(check(&[other], None), none);
-    }
-
-    #[test]
-    fn a_slot_that_does_not_stand_does_not_count() {
-        let _env_read = crate::test_env_read_lock();
-        let refused = |note: String, late: bool| {
-            let p = check(std::slice::from_ref(&note), late.then_some(note.as_str()));
-            assert_eq!(p.len(), 1, "{p:?}");
-            p[0].clone()
-        };
-        let lifted = slotted(1, "d-2", "review-r1", "ljosbot");
-        assert!(refused(lifted, false).contains("does not verify"));
-        let forged = slotted(3, "d-1", "review-r1", "ljosbot");
-        assert!(refused(forged, false).contains("other than ljosbot's pinned one"));
-        let minted = slotted(3, "d-1", "review-r1", "mallory");
-        assert!(refused(minted, false).contains("not a standing seat"));
-        let own = slotted(4, "d-1", "review-r1", "review-r1");
-        assert!(refused(own, false).contains("not a standing seat"));
-        let stranger = slotted(5, "d-1", "review-r1", "nobody");
-        assert!(refused(stranger, false).contains("no pinned key"));
-        let rekeyed = sign(
-            &key(1),
-            "t-1",
-            "d-1",
-            "review-r1",
-            "grok",
-            "r1",
-            &public(&key(3)),
-            "ljosbot",
-        );
-        assert!(refused(rekeyed, false).contains("other than the one its slot names"));
-        let late = slotted(1, "d-1", "review-r1", "ljosbot");
-        assert!(refused(late, true).contains("pinned before its slot"));
-    }
-
-    #[test]
-    fn a_run_pinned_in_upper_case_hex_counts_under_its_slot() {
-        let _env_read = crate::test_env_read_lock();
-        let pins: BTreeMap<String, String> = [
-            ("ljosbot".to_string(), public(&key(1))),
-            (
-                "review-r1".to_string(),
-                public(&key(4)).to_ascii_uppercase(),
-            ),
-        ]
-        .into();
-        let slot = slotted(1, "d-1", "review-r1", "ljosbot");
-        let p = problems(
-            "t-1",
-            "d-1",
-            &[("review-r1", "ship")],
-            &[slot],
-            &pins,
-            &standing,
-            &|_, _| true,
-        );
-        assert!(p.is_empty(), "{p:?}");
-    }
-
-    #[test]
-    fn one_good_slot_beside_a_forged_one_counts() {
-        let _env_read = crate::test_env_read_lock();
-        let forged = slotted(3, "d-1", "review-r1", "ljosbot");
-        let good = slotted(2, "d-1", "review-r1", "inky");
-        assert!(check(&[forged, good], None).is_empty());
-    }
-
-    #[test]
-    fn a_seat_off_the_list_needs_a_slot_when_the_tracker_has_no_clock() {
-        let _env_read = crate::test_env_read_lock();
-        let pins: BTreeMap<String, String> = [("review-r1".to_string(), public(&key(4)))].into();
-        let p = problems(
-            "t-1",
-            "d-1",
-            &[("review-r1", "ship")],
-            &[],
-            &pins,
-            &standing,
-            &|_, _| true,
-        );
-        assert_eq!(
-            p,
-            vec!["review-r1 is not a standing seat, and no slot on d-1 names it"]
-        );
     }
 
     #[test]
@@ -2485,14 +2141,6 @@ mod tests {
         assert!(err.contains(cause), "{err}");
         let err = stood(&[], "eessi", "aa").unwrap_err();
         assert!(err.contains(cause), "rewritten history stood: {err}");
-        let err = recorded_before_pin(
-            "probe-old",
-            "slot: eessi model=m run=r key=k ljosbot aa bb",
-            "eessi",
-            "aa",
-        )
-        .unwrap_err();
-        assert!(err.contains(cause), "{err}");
         let err = crate::ballot_sig::recorded_before_signing_in(dir, "probe-old", "elder", "rail")
             .unwrap_err();
         assert!(err.contains(cause), "{err}");

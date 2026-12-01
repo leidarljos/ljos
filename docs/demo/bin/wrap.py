@@ -284,10 +284,8 @@ def self_test():
         "it there is the same delete (rule: rm-rf-outside-tmp)"
     )
     cite = (
-        "push cite: does not stand for ubuntu: no seat voted on demo-1jb8, so it decides "
-        "nothing for a push; a seat votes, or the person approves this push; left out: "
-        "inky is not a standing seat, and no slot on demo-1jb8 names it; ljosbot is not "
-        "a standing seat, and no slot on demo-1jb8 names it"
+        "push cite: does not stand for ubuntu: no ballot on demo-1jb8, so it decides "
+        "nothing for a push; a ballot is cast, or the person approves this push"
     )
     protected = (
         "protected push: demo-1jb8 does not clear a push onto `develop`, `main`: "

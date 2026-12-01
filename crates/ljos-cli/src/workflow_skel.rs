@@ -3089,6 +3089,11 @@ fn deed_ids(card: &Value) -> Vec<String> {
     }
 }
 
+/// `vissue` 0.25.0 and 0.25.1 keep one ballot per identity, and the last
+/// line of a hand-edited duplicate wins (`vote_with`, `read_ballots`).
+/// That is the row `counted_ballots` keeps. With `vissue` on `PATH`, its
+/// `consensus` names the choice. With `vissue` absent, the counted rows
+/// decide when they agree.
 fn settled_choice(issue: &str) -> Result<Option<String>> {
     let from_tool = if crate::on_path("vissue") {
         crate::run_captured("vissue", &["consensus", issue])

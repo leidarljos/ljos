@@ -852,11 +852,6 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
-        name: "LJOS_UNSIGNED_BALLOTS",
-        default: "unset",
-        group: "ljos",
-    },
-    Var {
         name: "LJOS_USER_RULES_SYNC",
         default: "on",
         group: "ljos",
@@ -1411,7 +1406,7 @@ fn walk(
             if let Some(n) = value.as_integer() {
                 if name == "quorum" && n < 1 {
                     warnings.push(format!(
-                        "key `quorum` in {} is {n}, expected a whole number of seats, 1 or more",
+                        "key `quorum` in {} is {n}, expected a whole number of names, 1 or more",
                         layer.path.display()
                     ));
                     continue;

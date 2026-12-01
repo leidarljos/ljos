@@ -361,7 +361,7 @@ A row that does not fit wraps. The next line starts with ``|`` and keeps ``[end 
 ``vissue show demo-2f5j`` prints the heading and the log, newest first, including the note. ``ljos recall`` prints the issue as unverified tracker text. The note is on the timeline, not in that text.
 ``ljos digest`` reads the tracker and says what each seat filed, claimed and voted on.
 
-Both seats can vote. From one shell the two ballots are one voice, and ``ljos consensus`` says they were folded on that shell:
+Both seats can vote. From one shell each name counts, and ``ljos consensus`` names both ballots:
 
 ..
    # proseguard:off
@@ -374,7 +374,6 @@ Both seats can vote. From one shell the two ballots are one voice, and ``ljos co
      one ballot only: keep, which nobody has agreed with yet
    recorded on the tracker: alice for keep on demo-2f5j
    ballot signed by alice with key … session alice
-   unverified session: nothing named the run but seat alice, so every run of that seat is one session
    alice cast by alice, parent alice
    tracker git: committed chore(issues): demo-2f5j ballot cast by alice; no remote, kept local
    $ LJOS_SEAT=bob ljos vote demo-2f5j --for keep --used none
@@ -384,19 +383,17 @@ Both seats can vote. From one shell the two ballots are one voice, and ``ljos co
      unanimous: keep (2 of 2); `vissue consensus demo-2f5j` weighs it
    recorded on the tracker: bob for keep on demo-2f5j
    ballot signed by bob with key … session alice
-   claimed session bob, folded into alice (same shell)
+   claimed session bob, same shell as alice
    bob cast by bob, parent alice
    tracker git: committed chore(issues): demo-2f5j ballot cast by bob; no remote, kept local
    $ LJOS_SEAT=alice ljos consensus demo-2f5j --no-file
-   verdict: the ballots pick keep. They do not clear a push onto `develop` or `main`.
-   push cite: demo-2f5j decides keep for a push by alice; counted bob for keep
-   protected push: demo-2f5j does not clear a push onto `develop` or `main`: the sitting has no settled consensus: 1 of the 2 seats a protected push needs voted on demo-2f5j; counted bob for keep
+   verdict: the ballots pick keep, and that clears a push onto `develop` or `main`.
+   push cite: demo-2f5j decides keep for a push by alice; counted alice for keep, bob for keep
+   protected push: demo-2f5j has a settled consensus for a push onto `develop` or `main`
    provenance:
      alice cast by alice, parent alice
      bob cast by bob, parent alice
    shared parent alice: alice, bob
-   folded into one voice (same shell alice): alice, bob
-   counted bob
    advice, which does not decide a push: the weighted settle over every ballot
    demo-2f5j: 2 ballots over 1 option, trust default (equal weight)
      count
@@ -412,13 +409,12 @@ Both seats can vote. From one shell the two ballots are one voice, and ``ljos co
    # proseguard:on
 
 The first line is the verdict: which option the ballots pick, and whether that clears a push onto ``develop`` or ``main``. ``push cite`` and ``protected push`` are the same checks in full.
-From one shell the two ballots are one voice, so they fold and the protected-branch check still wants a second seat. A vote in its own shell is its own voice, and those two clear the push.
+From one shell the two names both count, and those two clear the protected-branch check.
 The lines under ``advice`` are the weighted settle.
-They count every recorded ballot, including ballots the verdict folds together and ballots labelled ``authored:``.
-The verdict counts one ballot per voice and leaves authored ballots out.
-The advice does not clear that push.
-``social power`` names each seat's weight in that one voice. ``holds`` names the option and its share of the group's weight.
-A signature line and ``tracker git:`` follow each vote. A ballot is its own voice when the cast has no shell, no agent runner and no earlier row that shares a session, a parent or the root session of one runner.
+They count every recorded ballot. The verdict counts every named ballot, a persona ballot included.
+The advice does not replace that count.
+``social power`` names each seat's weight. ``holds`` names the option and its share of the group's weight.
+A signature line and ``tracker git:`` follow each vote. A later ballot by the same name replaces the earlier one.
 The how-to :doc:`Vote and settle a decision <howto-vote>` is that case, and ``ljos learn``.
 The docs of beads, Mem0, Letta, Zep, Basic Memory and git-bug, read on 2026-11-10, describe no vote. The comparison is :doc:`How ljos compares <compare>`.
 

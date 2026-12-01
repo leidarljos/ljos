@@ -194,7 +194,6 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_TRACKER_TOKEN= default unset
 - =LJOS_TRACK_WORK= default off
 - =LJOS_UNATTENDED= default unset
-- =LJOS_UNSIGNED_BALLOTS= default unset
 - =LJOS_USER_RULES_SYNC= default on
 - =LJOS_USER_RULES_SYNC_MS= default 4000 after a write, 1500 at session start, 8000 for --sync
 - =LJOS_USER_RULES_TRACKER= default unset

@@ -1230,7 +1230,7 @@ pub struct VoteArgs {
     /// ballot is not a forecast and will not be scored.
     pub confidence: Option<f64>,
     /// Deed accessions this ballot used, comma-separated, or `none`.
-    /// Required when `choice` is set.
+    /// Omitted means `none`.
     pub used: Option<String>,
     /// The option you expect the others to pick, or an object of option to
     /// share. Recorded with the ballot, so the surprisingly popular reading
@@ -3097,7 +3097,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this when a decision has more than one defensible answer: cast one ballot, or omit the option to read the count. Pass `confidence` in (0, 1], the probability that the choice is the outcome (DeGroot 1974, doi:10.1080/01621459.1974.10480137). Omit it only when you are not forecasting; a hard vote is not scored. confidence is scored once the outcome is named, through `outcome` on ljos_finish; no settle and no push cite weighs it. Pass `expect` as the option you think the others will pick, or an object of option to share: that private forecast is what the surprisingly popular reading needs, and it belongs on this ballot rather than a later call. Pass `used` as comma-separated deed accessions, or `none` when the ballot used no deed (doi:10.1007/3-540-44503-X_20). The text that comes back is a count, not the settle. Call ljos_consensus before acting. `as` names the persona. The ballot is recorded with the casting seat and the parent session, and consensus counts it.",
+        description = "Call this when a decision has more than one defensible answer: cast one ballot, or omit the option to read the count. Pass `confidence` in (0, 1], the probability that the choice is the outcome (DeGroot 1974, doi:10.1080/01621459.1974.10480137). Omit it only when you are not forecasting; a hard vote is not scored. confidence is scored once the outcome is named, through `outcome` on ljos_finish; no settle and no push cite weighs it. Pass `expect` as the option you think the others will pick, or an object of option to share: that private forecast is what the surprisingly popular reading needs, and it belongs on this ballot rather than a later call. Pass `used` as comma-separated deed accessions, or `none` when the ballot used no deed (doi:10.1007/3-540-44503-X_20). Omit `used` and it is recorded as `none`. The text that comes back is a count, not the settle. Call ljos_consensus before acting. `as` names the persona. The ballot is recorded with the casting seat and the parent session, and consensus counts it.",
         annotations(
             title = "Vote",
             read_only_hint = false,
@@ -3112,17 +3112,16 @@ impl LjosServer {
     ) -> Result<Json<Said>, McpError> {
         match &args.choice {
             Some(c) => {
-                let who =
-                    ljos_cli::ballot_voter("vote", args.as_persona.as_deref()).map_err(refused)?;
+                let who = ljos_cli::ballot_voter_on(&args.issue, args.as_persona.as_deref())
+                    .map_err(refused)?;
                 let cast = ljos_cli::panel_gate::claim_session_ballot(&args.issue, &who)
                     .map_err(refused)?;
-                let session_label = cast.label.clone();
-                let used = args.used.as_deref().unwrap_or("");
-                if used.is_empty() {
-                    return Err(refused(anyhow::anyhow!(
-                        "a ballot records what it used (doi:10.1007/3-540-44503-X_20); pass used as deed accessions or none"
-                    )));
-                }
+                let used = args
+                    .used
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none");
                 let mut argv = vec![
                     "vote".to_string(),
                     args.issue.clone(),
@@ -3137,9 +3136,6 @@ impl LjosServer {
                 }
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let mut said = habitat_as("vissue", &refs, Some(&who))?;
-                if let Some(why) = session_label {
-                    said.0.text = format!("ljos: session-authored: {why}\n{}", said.0.text);
-                }
                 cast.keep();
                 match ljos_cli::ballot_sig::sign_ballot(&args.issue, &who, c) {
                     Ok(line) => said.0.text.push_str(&line),
@@ -3157,8 +3153,8 @@ impl LjosServer {
                 Ok(said)
             }
             None if args.withdraw => {
-                let who =
-                    ljos_cli::ballot_voter("vote", args.as_persona.as_deref()).map_err(refused)?;
+                let who = ljos_cli::ballot_voter_on(&args.issue, args.as_persona.as_deref())
+                    .map_err(refused)?;
                 let ballot_issue = ljos_cli::panel_gate::standing_ballot_issue(&args.issue, &who);
                 let mut said =
                     match habitat_as("vissue", &["vote", &args.issue, "--withdraw"], Some(&who)) {
@@ -3548,7 +3544,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this after the ballots are in. The first line says whether a push citing this issue passes, counting seat ballots only and naming the ballots it counted; persona and judge ballots neither pass nor block a push. Then comes the weighted settle over every ballot, which is advice. Act on the shares when polarization is about zero and two or more options were named. When polarization is away from zero, the mean is not a position the group reached. When the seats still split, the reading names the open objection children. A round count does not close the issue. Pass compare to add the tracker's own settle.",
+        description = "Call this after the ballots are in. The first line says whether a push citing this issue passes, counting every named ballot, a persona ballot and a judge ballot included, and naming the ballots it counted. Then comes the weighted settle over every ballot, which is advice. Act on the shares when polarization is about zero and two or more options were named. When polarization is away from zero, the mean is not a position the group reached. When the ballots still split, the reading names the open objection children. A round count does not close the issue. Pass compare to add the tracker's own settle.",
         annotations(title = "Consensus", read_only_hint = true, open_world_hint = false)
     )]
     async fn ljos_consensus(
@@ -3582,9 +3578,6 @@ impl LjosServer {
         // every other voter under the default one.
         let ballots = ljos_cli::ballot_rows(&args.issue);
         ljos_cli::require_ballots(&args.issue, &ballots).map_err(refused)?;
-        if let Some(msg) = ljos_cli::panel_gate::settle_refusal(&args.issue) {
-            ljos_cli::say!("ljos: session-authored: {msg}");
-        }
         let anchors = ljos_cli::settle_anchors(&personas, &ljos_cli::voters_of(&ballots));
         // As the CLI: the model crate's settle, and the tracker's only on
         // `compare` or when the model crate is not there.

@@ -1888,9 +1888,10 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
-    /// Cast this seat's vote, or show the tally when `--for` is omitted.
+    /// Cast a ballot, or show the tally when `--for` is omitted.
     ///
-    /// The tracker records the voter as `VISSUE_AGENT`, which is this seat's name.
+    /// Any name may vote. `--as NAME` is the voter this ballot records.
+    /// The tracker stores that voter as `VISSUE_AGENT`.
     ///
     /// Example: `ljos vote proj-1a2b --for keep --used none`
     Vote {
@@ -1905,7 +1906,7 @@ enum Cmd {
         #[arg(long)]
         confidence: Option<f64>,
         /// Ids of stored files this ballot used, comma-separated, or `none`.
-        /// Required when `--for` is set.
+        /// Omitted means `none`.
         #[arg(long)]
         used: Option<String>,
         /// The option you expect the others to pick, or a JSON object of
@@ -2369,20 +2370,24 @@ enum Cmd {
     },
     /// Show what the votes decide, and whether a push may proceed.
     ///
-    /// First the seat ballots alone, which are what the push check uses,
-    /// then the tracker's weighted settle over every ballot as advice:
-    /// the count, each seat's social power, and the option with its share
-    /// of the group's weight. That advice does not clear a push. The model
-    /// crate's reading, with shares and influence, is `--json`. An anchor
-    /// is how far a persona keeps its own view, from 0 to 1.
+    /// First every named ballot, which is what the push check uses. A
+    /// persona ballot and a `judge:` ballot count. Then the settle, as
+    /// advice: the count, each voter's social power, and the option with
+    /// its share of the group's weight. The push check is the named-ballot
+    /// reading printed first. The model crate's reading, with shares and
+    /// influence, is `--json`.
+    /// An anchor is how far a persona keeps its own view, from 0 to 1.
+    /// The page a person reads is the tracker's weighted settle. The
+    /// tracker's own settle also runs with `--compare`, and when the model
+    /// crate is absent.
     ///
-    /// The model crate's settle weighs each model family as one voter. A
-    /// ballot's family is the model its verified slot records, else the
-    /// model a judge ballot (`judge:MODEL`) names, else the runner its
-    /// persona runs on. Ballots that name none share one `unknown` family,
-    /// so ten of them weigh as much as one labelled ballot. The tracker's
-    /// settle weighs no family. The push gate counts families on its own
-    /// terms: there a seat with no slot is a family of its own.
+    /// The model crate's settle weighs each model family as one voter.
+    /// That weighing is advice. A ballot's family is the model its verified
+    /// slot records, else the model a judge ballot (`judge:MODEL`) names,
+    /// else the runner its persona runs on. Ballots that name none share
+    /// one `unknown` family, so ten of them weigh as much as one labelled
+    /// ballot. The tracker's settle weighs no family. The push check counts
+    /// every named ballot.
     ///
     /// Example: `ljos consensus proj-1a2b`
     Consensus {
@@ -2420,7 +2425,7 @@ enum Cmd {
         #[arg(long, value_name = "RFC3339", requires = "quorum")]
         deadline: Option<String>,
     },
-    /// Sign the record that lets a cloud run vote on a ticket.
+    /// Sign the record of a cloud run on a ticket.
     ///
     /// The record names the run's seat, the model, the run id and the run's public key, under this seat's pinned key. It is written before the run's first ballot.
     ///
@@ -2439,7 +2444,8 @@ enum Cmd {
         #[arg(long)]
         run: String,
         /// The run's public seat key, the hex `ljos cloud up` printed on
-        /// the run. Only ballots under this key count for the run.
+        /// the run. The slot records this key. The count reads the drawer
+        /// row.
         #[arg(long, value_name = "HEX")]
         key: String,
     },
@@ -7426,12 +7432,11 @@ fn run_command() -> Result<()> {
                     let cast = ljos_cli::hook_timed("vote_claim", || {
                         ljos_cli::panel_gate::claim_session_ballot(&issue, &who)
                     })?;
-                    let used = used.as_deref().unwrap_or("");
-                    if used.is_empty() {
-                        bail!(
-                        "a ballot records what it used (doi:10.1007/3-540-44503-X_20); pass --used deed-... or --used none"
-                    );
-                    }
+                    let used = used
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("none");
                     let mut args = vec![
                         "vote".to_string(),
                         issue.clone(),
@@ -7460,8 +7465,8 @@ fn run_command() -> Result<()> {
                     ljos_cli::tell!("recorded on the tracker: {who} for {} on {issue}", args[3]);
                     cast.keep();
                     // Every ballot, a persona's included, is signed and bound to
-                    // this connection. The push gate still counts only seat
-                    // ballots; the panel gate counts the session, not the seat.
+                    // this connection. The count reads the drawer: each voter
+                    // name once, and that name's newest ballot.
                     match ljos_cli::hook_timed("vote_sign", || {
                         ljos_cli::ballot_sig::sign_ballot(&issue, &who, &args[3])
                     }) {
@@ -7480,7 +7485,7 @@ fn run_command() -> Result<()> {
                         let note = format!("{who}: against: {reason} (child {child_id})");
                         run_as("vissue", &["note", &issue, &note], Some(&who))?;
                         ljos_cli::tell!(
-                        "no ballot linked to child {child_id}. {issue} stays open while {child_id} is open. After `ljos finish {child_id} --close`, replace the ballot: `ljos vote {issue} --withdraw --as {who}` then `ljos vote {issue} --for OPTION --used none --as {who}`, then `ljos consensus {issue}`."
+                        "no ballot linked to child {child_id}. {issue} stays open while {child_id} is open. After `ljos finish {child_id} --close`, a later `ljos vote {issue} --for OPTION --used none --as {who}` replaces this ballot, then `ljos consensus {issue}`."
                     );
                     }
                 }
@@ -7955,20 +7960,14 @@ fn run_command() -> Result<()> {
             let ballots = ljos_cli::hook_timed("consensus_ballots", || ljos_cli::ballot_rows(&id));
             ljos_cli::require_ballots(&id, &ballots)?;
             let provenance = ljos_cli::panel_gate::panel_provenance(&id);
-            if let Some(msg) = ljos_cli::hook_timed("consensus_refusal", || {
-                ljos_cli::panel_gate::settle_refusal(&id)
-            }) {
-                ljos_cli::tell!("ljos: session-authored: {msg}");
-            }
-            for line in ljos_cli::panel_gate::blind_lines_for(&id) {
-                ljos_cli::tell!("blind design: {line}");
-            }
             if let Some(n) = quorum {
                 quorum_or_exit(&id, n, deadline.as_deref(), json)?;
             }
             let anchors = ljos_cli::settle_anchors(&personas, &ljos_cli::voters_of(&ballots));
-            // The model crate's settle is the one printed; the tracker's
-            // runs under --compare, or when the model crate is not there.
+            // The page a person reads is the tracker's weighted settle when
+            // that command answers. `--compare` runs that tracker step in
+            // the same ask as the model crate. With no model crate on
+            // `PATH`, the tracker step is the page.
             let have_model = on_path("ljos-consensus");
             let mut steps = consensus_steps_for(
                 &id,
@@ -7982,7 +7981,7 @@ fn run_command() -> Result<()> {
             // session's later personas still sit. The counted ballots are
             // the tally.
             ljos_cli::bind_settle_ballots(&mut steps, &ballots);
-            // First what the push gate decides: seat ballots only.
+            // First what the push cite decides: every named ballot counts.
             let (gate, gate_json) = ljos_cli::hook_timed("consensus_cite", || {
                 ljos_cli::push_cite_reading_on_roster(&id, &ballots, &ljos_cli::seat_name())
             });
@@ -7991,7 +7990,8 @@ fn run_command() -> Result<()> {
             });
             // The named outcomes show which voters err together, and
             // those voters are discounted. Each model family weighs as one
-            // voter too, and ballots no record labels share one family.
+            // voter too. That weighing is advice. The push check counts
+            // every named ballot.
             let families = ljos_cli::hook_timed("consensus_families", || {
                 ljos_cli::slot::ballot_families(&id, &ballots, &personas)
             });
@@ -8626,7 +8626,7 @@ fn run_command() -> Result<()> {
                     ljos_cli::tell_raw!("{}", ljos_cli::undo::withdraw_note(&issue, &seat, &text)?);
                 }
                 None => {
-                    let who = ljos_cli::ballot_voter("withdraw", as_persona.as_deref())?;
+                    let who = ljos_cli::ballot_voter_on(&issue, as_persona.as_deref())?;
                     ljos_cli::tell_raw!("{}", ljos_cli::undo::withdraw_ballot(&issue, &who)?);
                 }
             }

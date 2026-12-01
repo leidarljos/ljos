@@ -1,6 +1,6 @@
-//! One `ljos consensus` reads each ticket of the family once. The tracker
-//! here is a fake that writes down every ask; a reading that asks again
-//! for a ticket it already read is the cost that grew with the family.
+//! One `ljos consensus` reads the ticket it was asked about once. The
+//! tracker here is a fake that writes down every ask; a reading that asks
+//! again for a ticket it already read is the cost that grew with the family.
 
 ljos_test_boot::harness!();
 
@@ -51,7 +51,6 @@ fn a_consensus_reads_each_ticket_once() {
         .env("VISSUE_ROOT", home.join("tracker"))
         .env("PACKSET_URL", "off")
         .env("LJOS_SEAT", "ada")
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -67,5 +66,5 @@ fn a_consensus_reads_each_ticket_once() {
         .collect();
     assert!(again.is_empty(), "asked again: {again:?}\n{asks}");
     let shows = asks.lines().filter(|a| a.starts_with("show ")).count();
-    assert_eq!(shows, 9, "{asks}");
+    assert_eq!(shows, 1, "{asks}");
 }

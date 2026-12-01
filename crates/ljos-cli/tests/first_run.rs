@@ -1306,11 +1306,10 @@ fn a_new_seat_follows_the_readme_and_getting_started() {
     registry::assert_only_registry(&seat.bin(), "the README and getting started");
 }
 
-/// Two votes typed in one shell are one voice. The settle this prints is
-/// the getting-started sample: the push stays closed, and the advice
-/// names social power and holds.
+/// Two votes typed in one shell count as two names. The settle this prints
+/// is the getting-started sample, and the advice names social power.
 #[test]
-fn one_shell_folds_two_votes_and_names_the_settle() {
+fn one_shell_counts_two_votes_and_names_the_settle() {
     if !tools_ready() {
         return;
     }
@@ -1350,9 +1349,9 @@ LJOS_SEAT=alice ljos consensus "$id" --no-file
     assert_eq!(code, 0, "{output}");
     assert_plain("one shell", script, &output);
     for key in [
-        "claimed session bob, folded into alice (same shell)",
-        "folded into one voice (same shell alice)",
-        "does not clear a push",
+        "claimed session bob, same shell as alice",
+        "counted alice for keep, bob for keep",
+        "has a settled consensus",
         "social power",
         "holds: keep",
         "trust default (equal weight)",

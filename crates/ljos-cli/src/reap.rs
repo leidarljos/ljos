@@ -233,7 +233,7 @@ pub fn due_quorums(export: &str, now: DateTime<chrono::Utc>) -> Vec<(String, usi
 }
 
 /// What a quorum count decided. The published tracker has no `--quorum`
-/// flag, so the count is the ballots that count: one per session.
+/// flag, so the count is the ballots that count: one per voter name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuorumGate {
     /// At least as many ballots as the note asked for.
@@ -246,8 +246,8 @@ pub enum QuorumGate {
 }
 
 /// Count the ballots on `id` against `needed`. A deadline that has passed
-/// while the count is short notes the lapse once. A session's later
-/// ballots are not in the count.
+/// while the count is short notes the lapse once. Each voter name is in
+/// the count, and a later row of that name replaces the earlier one.
 ///
 /// # Errors
 ///

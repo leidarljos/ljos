@@ -281,15 +281,15 @@ fn person_layers() -> Vec<PathBuf> {
     paths
 }
 
-/// What a runner's push onto one of `branches` waits for: `quorum` seats
-/// agreeing on the ticket it sits on.
+/// What a runner's push onto one of `branches` waits for: `quorum` names
+/// agreeing on the ticket it sits on. A persona ballot counts as a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsensusPush {
     pub quorum: usize,
     pub branches: Vec<String>,
 }
 
-/// The [`ConsensusPush`] settings: `quorum` (2 seats unless set) and
+/// The [`ConsensusPush`] settings: `quorum` (2 unless set) and
 /// `consensus_branches` (`develop` and `main` unless set), under `[gates]`
 /// or at the top of a file. The user and seat `ljos.toml` set either. The
 /// repository's `ljos.toml`, `LJOS_CONFIG` and `.ljos/gates.toml` only
@@ -342,7 +342,7 @@ fn consensus_keys(path: &Path) -> Result<(Option<usize>, Option<Vec<String>>), S
         Some(toml::Value::Integer(n)) if *n >= 1 => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
         Some(_) => {
             return Err(format!(
-                "`{}` key `quorum` must be a whole number of seats, 1 or more. Fix the file, then retry.",
+                "`{}` key `quorum` must be a whole number of names, 1 or more. Fix the file, then retry.",
                 path.display()
             ))
         }

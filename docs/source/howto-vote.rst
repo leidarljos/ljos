@@ -18,9 +18,8 @@ Vote with personas
 
 Each brief goes to its own subagent or run, which casts as its persona:
 the reviewer's runs ``ljos vote $id --for hold --used none --as reviewer`` and the
-reader's ``ljos vote $id --for ship --used none --as reader``. One session that cast
-both would be refused at the second, since a seat argument does not
-make another voice. The seat then runs ``ljos consensus $id``.
+reader's ``ljos vote $id --for ship --used none --as reader``. One session may cast
+both, and each name counts. The seat then runs ``ljos consensus $id``.
 
 Each persona is one atom in the pack; its ballots carry its name. The
 settle takes its anchor, never below the 0.5 every other voter on the
@@ -46,8 +45,7 @@ Each reviewer is its own subagent or run, such as a cloud runner or a CI job, an
 A subagent's ballot binds the parent session plus the subagent, ``SESSION:AGENT``: the ``agent_id`` the terminal harness's hook sees, or the command harness thread under its root session.
 An opencode subagent is a session of its own.
 Two subagents of one session count twice, and the parent and a subagent count as two.
-A subagent that wrote a candidate can vote.
-Its ballot is stored with an ``authored:`` label and a warning, but the verdict leaves it out of the count.
+A subagent that wrote a candidate can vote, and that ballot counts.
 A run on another machine needs ljos and the tracker there.
 ``ljos cloud up`` installs ljos on that machine and clones the shared tracker repository that ``LJOS_TRACKER_REMOTE`` names, so the ballot is pushed where the other runs fetch it.
 
@@ -68,11 +66,10 @@ The command names each missing variable:
 Set those and run the command again when the ballot has to reach the other runs.
 A machine that only needed the binaries can leave them unset.
 
-The run's harness id is the ballot's session, so two runs count twice and a run or subagent that votes again counts once.
-Two distinct ``CLAUDE_CODE_SESSION_ID`` values count as two sessions even when one parent shell starts both commands; repeated votes with the same value fold into one voice.
-When nothing names the run but the seat, ``ljos vote`` and the tally call the session unverified.
-Persona ballots and Jev ballots are advisory.
-The push check reads seat ballots only. See :doc:`Read the command check <howto-command-check>`.
+The run's harness id is recorded with the ballot. A later ballot by the same name replaces the earlier one.
+Two distinct ``CLAUDE_CODE_SESSION_ID`` values are two sessions, and each voter name still counts once.
+A persona ballot and a Jev ballot count in the verdict and toward a protected push.
+See :doc:`Read the command check <howto-command-check>`.
 
 Settle under the pack's trust
 =============================

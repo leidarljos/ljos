@@ -229,7 +229,7 @@ LJOS_SEAT=bob ljos claim ID --assignee bob
 
 Bob's claim exits 1, names alice on stderr, and tells him to run `ljos send`. The ticket stays with alice. Over `ljos mcp` the same refusal starts with `label claim-conflict:`.
 `ljos note` writes on the ticket. `ljos timeline ID` prints that note as unverified tracker text. `vissue show ID` prints the logbook.
-Votes cast from one shell are one voice. `ljos consensus` says they were folded on that shell. A vote from each seat's own runner is its own voice. The getting-started page shows the fold.
+Each voter name counts once, and that name's newest ballot is the one that counts. A persona ballot counts the same way. The getting-started page shows two names from one shell.
 
 ## How-to
 
@@ -246,7 +246,7 @@ git push --force origin topic
 allow	warn	git-force-push	a force push rewrites a published branch
 ```
 
-A push onto `main` or `develop` warns under `sitting-gate` until the ticket of the sitting has a settled consensus. When `vissue.toml` lists one active seat, that seat's own vote is enough for the push. With no seat list, the push waits for two seats.
+A push onto `main` or `develop` warns under `sitting-gate` until the ticket of the sitting has a settled consensus. When `vissue.toml` lists one active seat, that seat's own vote is enough for the push. With no seat list, the push waits for two names.
 
 ## The MCP server
 

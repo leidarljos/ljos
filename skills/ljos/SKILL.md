@@ -173,7 +173,7 @@ sitting that gets that far.
    workflow. The stage and the next step, the same reading as `ljos workflow`.
 11. `== panel`, left out unless the issue is a decision. One brief per persona
    the issue speaks to. A session casts `ljos vote --as NAME` for each.
-   Consensus records those ballots and counts one voice per session.
+   Consensus counts each named ballot once, and that name's newest ballot wins.
 12. `== recall`. `ljos recall ISSUE`. The plan, the inputs' deeds, and what the issue has
    cited so far.
 13. `== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three
@@ -185,7 +185,7 @@ binds the `company-panel` recipe, and the sitting writes one brief per
 persona the issue speaks to under `== panel`. A session casts
 `ljos vote ISSUE --for OPTION --as NAME` for each persona. The ballot
 records the casting seat, the parent session and the persona, and
-`ljos consensus ISSUE` records each ballot and counts one voice per session, one voice per shell and one voice per agent runner's root session.
+`ljos consensus ISSUE` counts each named ballot once, and that name's newest ballot is the one that counts.
 A close of a decision is refused
 with fewer than two ballots. Put any choice with more than one defensible
 answer on an issue this way before building it. A person closes the ticket.
@@ -264,8 +264,7 @@ the warning names `ljos sitting ID`; the command runs. A push onto
 `develop` or `main` (the `consensus_branches`) also wants that ticket's
 seats: run
 `ljos consensus ID --no-file`, and push once its `protected push:` line
-says the ticket clears it, with the `quorum` of seats (2) from two model
-families. A push onto your own topic branch needs only the sitting. The
+says the ticket clears it, with the `quorum` of names (2). A push onto your own topic branch needs only the sitting. The
 `pre-commit` and `pre-push` hooks `ljos git-hooks install` writes refuse a
 commit or a push a script makes, until the sitting is open and a protected
 push has cleared. `ljos doctor` says whether that check is active for this
@@ -321,7 +320,8 @@ cloud seat git runs only the hooks the repository and the login name.
   identity (`VISSUE_AGENT`). `P` in `(0, 1]` is the probability the voter
   gives that its choice is the outcome (DeGroot 1974,
   doi:10.1080/01621459.1974.10480137). Omit it and the ballot is not a
-  forecast. `--used` is the deeds the ballot drew on, or `none`
+  forecast. `--used` is the deeds the ballot drew on, or `none`.
+  Omit it and the ballot records `none`
   (Buneman, Khanna and Tan 2001, doi:10.1007/3-540-44503-X_20). The
   line it prints is a count; the settle comes from `ljos consensus`. When an outcome is named,
   a stated probability is scored by the quadratic score `(p - o)^2`
@@ -425,48 +425,29 @@ cloud seat git runs only the hooks the repository and the login name.
   the run's `CURSOR_AGENT_ID` or `GITHUB_RUN_ID`) and a marker, `-`, or
   `seat` when only the seat named the session; the signature covers both.
   When the process tree matches an earlier cast, the signature also covers
-  that voice and the session the environment claimed. A six-field note
+  that earlier session, the session the environment claimed, and the link
+  that matched them. A six-field note
   from before that field still verifies.
   No nonce of the process goes in: every process of one session signs the
-  same binding. `ljos consensus`
-  records every persona ballot, including ones cast from one session or
-  by `--as`. Ballots that share a session id, a parent, a calling shell
-  or an agent runner's root session count as one
-  voice, the latest when they disagree, and consensus names the ballots
-  it folded and why. A session that authored a candidate can vote.
-  Its ballot stays recorded with an `authored: CANDIDATE` label and a warning.
-  The verdict leaves that ballot out of the count and still settles.
+  same binding. `ljos consensus` counts every named ballot once, and that
+  name's newest ballot is the one that counts. A persona ballot and a
+  `judge:` ballot count in that verdict and toward a protected push.
+  A name that `vissue.toml` does not list can vote. A ballot with no
+  session id is still recorded. The signature is written with the ballot
+  and does not decide whether the ballot counts. A later ballot by the
+  same name replaces the earlier one. Omit `--used` and the ballot records
+  `none`. A close of a decision needs two counted ballots.
   Each reviewer casts
   `ljos vote ISSUE --for X --confidence C --used DEED --as NAME`. A verdict reported
   in prose is not a ballot.
-  A subagent's ballot binds the parent session plus the subagent,
+  A subagent's ballot records the parent session plus the subagent,
   `SESSION:AGENT`: the `agent_id` the terminal harness's hook sees, or the command harness thread
-  under its root session. An opencode subagent is a session of its own. A
-  seat whose shell names no session, as on a shared box, binds the session
-  and the subagent its hook saw run the line, not the seat. That seat is
-  its own voice only when the cast has no shell, no agent runner and no earlier
-  row. Ballots that
-  share a parent stay recorded and count as one voice. One shell is one
-  voice, and one agent runner's root session is one voice. A subagent of
-  that root counts with its parent. The tally names
-  that parent, that shell or that runner, and the ballots folded into it. A subagent
-  that wrote a candidate can vote. Its ballot gets an `authored:` label and a warning,
-  and the verdict leaves it out of the count. A voter changes its ballot by withdrawing it,
-  `ljos vote ISSUE --withdraw --as NAME`, then casting again; a cast while
-  it still has one is refused and names those two steps. A run on
+  under its root session. An opencode subagent is a session of its own. The
+  parent and the subagent each count. A run on
   another machine has ljos installed there
   (`ljos cloud up`) and the tracker synced through the shared tracker
-  repository (`LJOS_TRACKER_REMOTE`, `LJOS_TRACKER_GIT=push`). When nothing
-  names the run but the seat, every run of that seat is one session, and
-  `ljos vote` and the tally call it unverified; the `NAME-shell` holder a
-  shell runner's env file shares names no run either. A ballot from one
+  repository (`LJOS_TRACKER_REMOTE`, `LJOS_TRACKER_GIT=push`). A ballot from one
   session, including another `--as` or another session id, is recorded.
-  One shell or one agent runner's root session is one voice. Consensus counts that voice
-  once, including for a protected push, and it
-  names the ballots it folded and why.
-  Persona ballots and Jev
-  ballots are advisory. The push check counts seat ballots from another seat. A
-  design candidate whose session already read another candidate is flagged.
   `ljos panel run ISSUE` starts each designer and each persona in its own
   session (the command `LJOS_PANEL_HARNESS` names) and gives a
   designer only the brief. The kind of work sets the dynamics: tag
@@ -850,9 +831,7 @@ release the first. `ljos seat` prints both names
 and where they came from. `LJOS_SEAT` names the seat; a `*_SESSION_ID` still
 names the holder. `VISSUE_AGENT` is
 the tracker's own name for the same thing; a person at a terminal is
-their login user. `--as` on a ballot or a withdrawal may name only this
-seat; another seat is refused, so a persona votes from a session seated
-as that persona.
+their login user. `--as` on a ballot names the voter, and any name may vote.
 
 A tracker write needs a seat somebody named, as a ballot does: `note`,
 `claim`, `sitting`, `finish`, `release`, `complete`, `file`, `options`,
@@ -873,11 +852,12 @@ Every write records the seat that was checked. An `--assignee` (or MCP
 --assignee NAME` hands an issue to another seat, and NAME must itself be
 a seat the tracker's `vissue.toml` lists.
 
-Who may write is the `seats` list in that file. `ljos seat add NAME`
+A vote records any name. The other writes use the `seats` list in that file. `ljos seat add NAME`
 adds a seat. With no list, any named seat writes. A list that names no
-seat refuses every write. A file that is not TOML, or that cannot be
-read, refuses every write until it is fixed. A seat the list does not
-name is refused, and the line names `vissue.toml`. Reads need no seat.
+seat, or a file that is not TOML or that cannot be read, refuses the
+writes other than `vote`. A `vote` still records the ballot. A seat the
+list does not name is refused on those other writes, and the line names
+`vissue.toml`. Reads need no seat.
 `ljos doctor` shows the `seat source` row, a warning, never a failure,
 when the seat is derived.
 
