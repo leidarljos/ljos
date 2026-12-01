@@ -62,8 +62,8 @@ jobs:
           python -m pip install --disable-pip-version-check -q 'towncrier==26.9.0'
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           towncrier build --draft --version "$version"
-      # A patch cannot carry a feature or a removal, and one change is
-      # one entry. See CONTRIBUTING.md, Changelog entries.
+      # A patch cannot carry a feature or a removal, and a change has
+      # at most one entry. See CONTRIBUTING.md, Changelog entries.
       - name: Changelog matches the version bump
         run: |
           set -euo pipefail

@@ -65,7 +65,9 @@ If a run stops printing, check for a hook waiting on `/dev/tty` before you read 
 ## Changelog fragments
 
 Add one fragment per change.
-[Changelog entries](CONTRIBUTING.md#changelog-entries) gives the name, the types and the draft check.
+A change needs no fragment when every edit in it is formatting, a lint attribute, or a CI-only fix with no user-visible effect.
+[Changelog entries](CONTRIBUTING.md#changelog-entries) states that exception.
+That section gives the name, the types and the draft check.
 So does [`towncrier.toml`](towncrier.toml).
 
 ## Version copies

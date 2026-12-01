@@ -5,13 +5,20 @@
 Do not edit `CHANGELOG.md` in a pull request.
 Add one fragment per change under `changelog.d/`, named `<PR number>.<type>.md`.
 A change needs no fragment when every edit in it is formatting, a lint attribute such as `#[expect(clippy::disallowed_methods)]`, or a CI-only fix with no user-visible effect.
-`scripts/changelog-check.py` passes that change with no file under `changelog.d/`.
+`scripts/changelog-check.py` reads `CHANGELOG.md`, `changelog.d/`, the workspace version in `Cargo.toml` and `CITATION.cff`, and never the diff, so a missing fragment is never one of its failures.
+Every other check that script makes in this section still applies.
+Deciding whether a fragment is needed is the contributor's job.
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 A second fragment for the same number and type is `<PR number>.<type>.1.md`, then `.2`, and so on.
 Write the entry as one Markdown bullet body, one sentence per line, with no leading dash.
 CI runs `towncrier build --draft --version` with the version from `[workspace.package]` in `Cargo.toml`.
-A malformed name, an unknown type, or two files for the same number and type fails that draft.
+A malformed name or an unknown type fails that draft.
+Towncrier 26.9.0 keys each fragment on its issue, its category and its counter.
+The category is the fragment type. The key has no extension.
+`<PR number>.<type>.md` is counter 0 and `<PR number>.<type>.1.md` is counter 1, so that pair passes the draft.
+`<PR number>.<type>.0.md` is counter 0, so it and `<PR number>.<type>.md` fail the draft.
+`<PR number>.<type>.rst` is counter 0, so it and `<PR number>.<type>.md` fail the draft.
 At release time `towncrier build --version X.Y.Z` collects the fragments into `CHANGELOG.md` and removes them.
 A patch release (`Z` is not 0) carries fixes, documentation and miscellaneous entries only.
 A `feature` or `removal` fragment needs a minor bump, because towncrier files every `feature` fragment under Features whatever version it is given.
@@ -19,7 +26,7 @@ A `feature` or `removal` fragment needs a minor bump, because towncrier files ev
 Move the fragment to the next minor release or give it another type.
 The same script fails when one release, or the waiting fragments, state a change twice: the same entry, or one RUSTSEC, GHSA or CVE advisory in two entries.
 The same script fails when `CITATION.cff` `version` or `date-released` differs from the newest released heading in `CHANGELOG.md`.
-One change is one fragment, also when it lands on two branches.
+One change has at most one fragment, also when it lands on two branches.
 The CI `changelog fragments` job runs it, and `--selftest` runs its own cases.
 
 ## Tests
