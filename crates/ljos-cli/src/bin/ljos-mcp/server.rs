@@ -6914,7 +6914,10 @@ mod tests {
             panic!("expected a tool result");
         };
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(result.content[1].as_text().unwrap().text, failure_next("ljos_guard_check"));
+        assert_eq!(
+            result.content[1].as_text().unwrap().text,
+            failure_next("ljos_guard_check")
+        );
     }
 
     #[tokio::test]
