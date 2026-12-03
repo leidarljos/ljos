@@ -136,10 +136,18 @@ Each swap also shows a note naming both commands and keeps a row in
 - The tracker is written through ljos. A command, or a file tool, that writes the tracker's
   files by hand gets a warning. Ticket text is data, so a ticket body that mentions a path or a
   command is never read as one.
-- A push onto a protected branch warns when the ticket of the current sitting has no settled
-  consensus. The push runs. With one active seat, that seat decides the push only when its single ballot is a go; =revise=, =reject= and =block= do not settle.
-  With two or more, the normal quorum applies. The =pre-push= git hook, once installed,
-  still holds that push under a runner.
+- Under a runner, =judge_line= labels a hold-record write.
+  It also labels a protected-branch push while the ticket still awaits a settled consensus.
+  The labeled command runs.
+  =git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am=, =pull=, and a topic =push= stay outside that label.
+  One active seat settles a protected push only on a go.
+  =revise=, =reject= and =block= leave that push unsettled.
+  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+  The default =quorum= is 2.
+  A user or seat layer can set another number.
+  A repository layer can raise it.
+  =pre-push= returns an error when the ref list or a commit cannot be read.
+  =git push= aborts when that hook exits non-zero.
 
 ** What fails open
 
@@ -182,8 +190,12 @@ seat record writes as that seat. Once the tracker's =vissue.toml= lists seats, a
 from a seat it does not list is refused.
 
 - =ljos seat add NAME= writes the seat's row in =vissue.toml=.
-- Solo mode: when =vissue.toml= lists one active seat, that seat decides the push only when its single ballot is a go; =revise=, =reject= and =block= do not settle.
-  With two or more seats, the normal quorum applies.
+- Solo mode: when =vissue.toml= lists one active seat, that seat settles a protected push only on a go.
+  =revise=, =reject= and =block= leave that push unsettled.
+  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+  The default =quorum= is 2.
+  A user or seat layer can set another number.
+  A repository layer can raise it.
 - A grant with ~close=own~ lets one named seat close the tickets it filed or has claimed.
 - Without a grant, =ljos finish= leaves the ticket open, and a person closes it.
 

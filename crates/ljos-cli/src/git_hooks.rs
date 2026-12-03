@@ -13,15 +13,24 @@
 //! executable. Text that was already in the file is kept. Uninstall removes
 //! only that block, and deletes a file that held nothing else.
 //!
-//! `post-commit` and `post-rewrite` book the commit. Booking never fails
-//! the hook. `pre-commit` and `pre-push` run the sitting gate under an
-//! agent runner: a commit needs a live sitting, and a push onto a
-//! protected branch also needs the sitting's ticket to clear it. That
-//! refusal fails the hook. `pre-push` also refuses a commit it would
-//! send whose message has a by-trailer, a made-with line, or a
-//! generated line, and it refuses when those commits cannot be read.
-//! A Tests paragraph is not that line. The check runs with or without
-//! a runner. `pre-push` copies stdin like `post-rewrite`.
+//! `post-commit` and `post-rewrite` book the commit.
+//! A booking error leaves the hook successful.
+//! `pre-commit` returns success.
+//! Under a runner, `judge_line` labels a hold-record write.
+//! It also labels a protected-branch push while the ticket still awaits a settled consensus.
+//! The labeled command runs.
+//! `git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull`, and a topic `push` stay outside that label.
+//! One active seat settles a protected push only on a go.
+//! `revise`, `reject` and `block` leave that push unsettled.
+//! With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+//! The default `quorum` is 2.
+//! A user or seat layer can set another number.
+//! A repository layer can raise it.
+//! `pre-push` returns an error when the ref list or a commit cannot be read.
+//! `git push` aborts when that hook exits non-zero.
+//! A machine mark on a commit message is printed with `the push runs`, and the push runs.
+//! A `Tests` paragraph is a different line.
+//! `pre-push` copies stdin like `post-rewrite`.
 //!
 //! `pre-commit install` follows `core.hooksPath` and would replace stubs
 //! ljos owns. Install the framework into the repository, then let the stub
@@ -868,16 +877,19 @@ pub fn run_git_commit(hook: &str) -> Result<()> {
 
 /// Run the ljos part of git hook `name`.
 ///
-/// `post-commit` and `post-rewrite` book the commit. `pre-commit` and
-/// `pre-push` run the sitting gate ([`gate`]). `pre-push` also refuses
-/// a pushed commit whose message matches [`line_refused`]. Any other
-/// name succeeds and does nothing. Arguments git passed the hook are
-/// ignored.
+/// `post-commit` and `post-rewrite` book the commit.
+/// `pre-commit` returns success.
+/// `pre-push` reads the ref list.
+/// It returns an error when a ref read or a commit read returns `Err`.
+/// A message [`line_refused`] names is recorded, and the push runs.
+/// Any other name returns success.
+/// `std::env::args` at index 3 is the remote `pre-push` received.
+/// An empty remote reads as `origin`.
 ///
 /// # Errors
 ///
-/// The sitting gate's refusal. Booking that did not land is a line in
-/// the book log.
+/// The ref-list read or a commit read can return `Err`.
+/// A booking error is a line in the book log.
 pub fn run_named(name: &str) -> Result<()> {
     let name = name.trim();
     if books_commit(name) {
@@ -902,9 +914,8 @@ fn dropped(name: &str, err: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Refuse when a commit the push would send cannot be read, or its
-/// message has a line [`line_refused`] names. A delete sends nothing.
-/// A line that is not a ref update is refused.
+/// Return `Err` when the ref read or a commit read returns `Err`.
+/// A message [`line_refused`] names is recorded, and the push runs.
 fn refuse_push_messages(refs: &str) -> Result<()> {
     for line in refs.lines() {
         let line = line.trim();
@@ -1076,14 +1087,12 @@ fn dropped_refusal(name: &str) -> Option<String> {
     ))
 }
 
-/// The guard's sitting gate for a commit or push it did not see, such as
-/// one a script runs: under a runner, `pre-commit` needs a live sitting,
-/// and `pre-push` also needs that ticket to clear each ref it sends onto
-/// a branch [`crate::gates::consensus_push`] names. A store or a tracker
-/// checkout, which ljos writes itself, is not gated, and nor is the
-/// person. When a runner variable is the only cause, and the call would
-/// be refused, the person is asked for their passphrase on the
-/// controlling terminal; a right answer lets this one call through.
+/// The sitting check for a script's `pre-push`.
+/// `pre-commit` returns success.
+/// When the settings read, a destination outside the protected branches returns success.
+/// One active seat settles a protected push only on a go.
+/// `revise`, `reject` and `block` leave that push unsettled.
+/// The labeled command runs.
 fn gate(name: &str, refs: &str) -> Result<()> {
     if crate::runner_cause().is_none() {
         return Ok(());

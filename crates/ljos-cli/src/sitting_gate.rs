@@ -1,11 +1,18 @@
-//! Under an agent runner, the git verbs that write history wait for a
-//! sitting: a live claim this seat holds on an open tracker ticket. A push
-//! onto a protected branch warns until that ticket has a settled consensus.
-//! The git hooks hold the write. A runner's pre-command hook shows the
-//! same rule as one warning line, and the call runs.
-//! The person at their own terminal is never asked. No variable switches
-//! the gate off: `LJOS_OFF` and a temporary `HOME` keep the rest of the
-//! guard out, not this.
+//! Under an agent runner, `judge_line` labels a hold-record write.
+//! It also labels a protected-branch push while the ticket still awaits a settled consensus.
+//! The labeled command runs.
+//! `git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull`, and a topic `push` stay outside that label.
+//! One active seat settles a protected push only on a go.
+//! `revise`, `reject` and `block` leave that push unsettled.
+//! With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+//! The default `quorum` is 2.
+//! A user or seat layer can set another number.
+//! A repository layer can raise it.
+//! `pre-push` returns an error when the ref list or a commit cannot be read.
+//! `git push` aborts when that hook exits non-zero.
+//! A runner's pre-command hook shows the same rule as one warning line, and the call runs.
+//! The check lets a person at their own terminal through.
+//! `LJOS_OFF` leaves the rest of the guard out, and this check stays.
 
 use std::path::Path;
 
@@ -111,10 +118,10 @@ fn plain_protected_push(args: &[String]) -> bool {
     !(crate::cloud::cloud_seat() && args.iter().any(refused))
 }
 
-/// A push onto a protected branch is an `ask` label when the sitting has
-/// no settled consensus, and its warning names why after that sentence. One
-/// active seat settles on its own vote. Two or more use the ordinary
-/// quorum. A conversation id is not read here.
+/// A push onto a protected branch is an `ask` label while that push awaits a settled consensus.
+/// One active seat settles when its ballot is a go.
+/// `revise`, `reject` and `block` leave that push unsettled.
+/// Two or more names use the `quorum`.
 fn protected_branch_ask(calls: &[GitCall], line: &str) -> Option<Rule> {
     for push in calls
         .iter()
@@ -236,7 +243,7 @@ pub fn unread_settings(why: &str) -> String {
 pub fn seats_wait(dest: &str, branches: &[String], issue: &str, why: &str) -> String {
     format!(
         "`git push` {dest}, and a runner's push onto {} waits for the seats on the ticket \
-         it sits on: {why}, a push onto this seat's own topic branch needs only the sitting, \
+         it sits on: {why}. The shell check lets a topic push through, \
          and {NOT_GATED}, so run `ljos consensus {issue} --no-file`.",
         quoted_list(branches)
     )
@@ -257,10 +264,11 @@ pub(crate) fn quoted_list(items: &[String]) -> String {
 /// this shell; [`crate::doctor_word`] reads that row as `info`.
 pub const GATE_IDLE: &str = "not active here: no agent runner is above this shell";
 
-/// The doctor's `sitting gate` row. Under a runner: the seat it holds,
-/// the sitting it finds, and what a push onto a protected branch from
-/// `cwd` waits for; settings that do not read fail the row, since every
-/// such push is then refused. For the person, that nothing is gated.
+/// The doctor row for this check.
+/// Under a runner the row names the seat.
+/// When the settings read, it also names the sitting and the wait for a protected push from `cwd`.
+/// Settings whose read returns `Err` fail the row.
+/// For the person, the row begins with `not active here: no agent runner is above this shell`.
 #[must_use]
 pub fn doctor_row(cwd: Option<&Path>) -> crate::Habitat {
     let row = |state: String, ok: bool| crate::Habitat {
@@ -550,8 +558,7 @@ mod tests {
         crate::protected_push_outcome("push", roster, rows, personas, pusher, quorum).is_ok()
     }
 
-    /// One active seat: that seat's own vote settles, so a protected push
-    /// is not asked. Two seats: the ordinary quorum still has to be met.
+    /// One active seat settles the push when its ballot is a go.
     #[test]
     fn one_active_seat_settles_on_its_own_vote() {
         let _env_read = crate::test_env_read_lock();

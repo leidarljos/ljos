@@ -2348,7 +2348,8 @@ enum Cmd {
     GitHook {
         /// Hook name, for example `post-commit`.
         name: String,
-        /// Arguments git passed the hook. They are not read.
+        /// Remote and URL git passed the hook.
+        /// `push_lines` reads the remote from the process arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },

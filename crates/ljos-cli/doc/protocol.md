@@ -165,18 +165,21 @@ That tag is explicit. `cloud up` does not set `default_scope`.
 No issue yet? `ljos file "TITLE" --top -p PROJECT` files one. The new id is alone on the first line of stdout. `ljos file --id-only` (also `--quiet` or `-q`) prints only that id, and the status line goes to stderr, so a shell can pass it to `ljos sitting`.
 Every piece of work has an issue before it has a claim.
 
-Under a runner, git checks the sitting. The tool hook warns on `git
-commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull` and
-`push` until this conversation has a live claim on an open ticket, and
-the warning names `ljos sitting ID`; the command runs. A push onto
-`develop` or `main` (the `consensus_branches`) also wants that ticket's
-names: run
-`ljos consensus ID --no-file`, and push once its `protected push:` line
-says the ticket clears it, with the `quorum` of names (2). A push onto your own topic branch needs only the sitting. The
-`pre-commit` and `pre-push` hooks `ljos git-hooks install` writes refuse a
-commit or a push a script makes, until the sitting is open and a protected
-push has cleared. `ljos doctor` says whether that check is active for this
-seat. A person at their own terminal is not checked.
+Under a runner, `judge_line` labels a hold-record write.
+It also labels a protected-branch push while the ticket still awaits a settled consensus.
+The labeled command runs.
+`git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull`, and a topic `push` stay outside that label.
+One active seat settles a protected push only on a go.
+`revise`, `reject` and `block` leave that push unsettled.
+With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+The default `quorum` is 2.
+A user or seat layer can set another number.
+A repository layer can raise it.
+`pre-push` returns an error when the ref list or a commit cannot be read.
+`git push` aborts when that hook exits non-zero.
+`ljos consensus ID --no-file` prints a `protected push:` line.
+`ljos doctor` says whether that check is active for this seat.
+The check lets a person at their own terminal through.
 `ljos cloud up` installs no git hook and sets no `core.hooksPath`, so on a
 cloud seat git runs only the hooks the repository and the login name.
 
@@ -618,7 +621,7 @@ under equal weights is a count; under calibrated rows it is not.
   when one exists for it. A fine-grained token with no Checks permission
   uses the REST fallback when the rollup read is denied. Every automated review
   thread wants a resolve or a reply. A commit that carries a
-  machine trailer warns here, and the `pre-push` git hook refuses it. The
+  machine trailer warns here, and `pre-push` prints that the push runs. The
   author and committer are checked only when `name` and `email` are set in
   `.ljos/gates.toml` or in the user, repository, or seat `ljos.toml`.
 - Under an agent runner the guard warns on a raw `vissue` verb that

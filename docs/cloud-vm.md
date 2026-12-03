@@ -219,12 +219,34 @@ A server-side ruleset stops those.
 
 ## The sitting check
 
-An agent's history is booked on a ticket. Under an agent runner, `git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull` and `push` need a sitting: a live claim this seat took on an open ticket. When this conversation has none, ljos names the sitting already open or opens one. The command is not refused. A person at their own terminal is not checked.
+Under a runner, `judge_line` labels a hold-record write.
+It also labels a protected-branch push while the ticket still awaits a settled consensus.
+The labeled command runs.
+`git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull`, and a topic `push` stay outside that label.
+One active seat settles a protected push only on a go.
+`revise`, `reject` and `block` leave that push unsettled.
+With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+The default `quorum` is 2.
+A user or seat layer can set another number.
+A repository layer can raise it.
+`pre-push` returns an error when the ref list or a commit cannot be read.
+`git push` aborts when that hook exits non-zero.
+`ljos consensus ID --no-file` prints a `protected push:` line.
+The check lets a person at their own terminal through.
 
-A push onto `develop` or `main` from the shell warns when the sitting's ticket has no settled consensus. The push runs. One active seat settles on its own vote. Two or more seats use the quorum. `ljos consensus ID --no-file` prints a `protected push:` line saying whether the names clear it. A force, a delete and a mirror push are left to the other rules. A push onto this seat's topic branch needs only the sitting.
+`quorum` and `consensus_branches` go under `[gates]` or at the top of the file.
+The user file is `ljos/ljos.toml` under `~/.config`, or under `XDG_CONFIG_HOME` when that path is absolute.
+The seat file is `ljos/seats/SEAT/ljos.toml` under that same base, and `SEAT` is the `LJOS_SEAT` name.
+`consensus_branches` starts as `develop` and `main`.
+The repository's `ljos.toml`, `LJOS_CONFIG` and `.ljos/gates.toml` can raise the `quorum` and can add branches.
+A runner can write those files.
+Under a runner, a `quorum` below 1 makes a protected push warn until the file is fixed.
+A key of the wrong kind does the same.
 
-`quorum` (2 unless set) and `consensus_branches` (`["develop", "main"]` unless set) go under `[gates]` or at the top of `~/.config/ljos/ljos.toml` or the seat's `~/.config/ljos/seats/SEAT/ljos.toml`. The repository's `ljos.toml`, `LJOS_CONFIG` and `.ljos/gates.toml` only raise the quorum and add branches, since a runner can write them. A quorum below 1, or a key of the wrong kind, makes a protected push warn until the file is fixed.
-
-The guard reads only the lines a runner types. `ljos git-hooks install` adds `pre-commit` and `pre-push` hooks for the commits and pushes a script makes. The `pre-commit` hook books the sitting and never refuses. The `pre-push` hook is stricter. It refuses a push onto a protected branch until the ticket's names clear it, and it refuses one when the settings do not read. One listed seat clears it with its own vote. With two or more, the counted names clear it, and a persona ballot counts. The hook checks a push of the seat repository onto a protected branch. A store and a tracker checkout are repositories ljos writes, and the hook returns success for them. `--no-verify` skips these hooks as it skips any other.
+The guard reads the lines a runner types.
+`ljos git-hooks install` adds `pre-commit` and `pre-push`.
+`post-commit` and `post-rewrite` book the commit.
+`pre-commit` returns success.
+`git push --no-verify` bypasses `pre-push`.
 
 `ljos doctor` prints a `sitting gate` row. Under a runner it is `ok` and names the seat, the sitting it found and the quorum, or `warn` when the settings do not read. On the person's machine it is `info` and fails nothing.

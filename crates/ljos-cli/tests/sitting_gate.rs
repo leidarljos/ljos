@@ -602,8 +602,8 @@ fn a_cloud_seat_warns_on_a_protected_push_when_no_seat_has_voted() {
     asks_for_consensus(&back, develop);
 }
 
-/// One name on the roster settles a protected push from that seat's vote,
-/// for `ljos policy` and for the `pre-push` git hook.
+/// One name on the roster settles `ljos policy` when that seat's ballot is a go.
+/// The `pre-push` hook exits 0 after that vote.
 #[test]
 fn a_solo_seat_clears_policy_and_the_git_hook() {
     let seat = Seat::new();
@@ -697,9 +697,8 @@ fn two_unslotted_seats_clear_a_protected_push() {
     assert!(said.contains("1 of the 2 names"), "{said}");
 }
 
-/// A gates file that does not parse is a warning on the policy line, and
-/// the git hook holds the push. Neither answers with the two-seat quorum
-/// line.
+/// A gates file whose parse returns `Err` is a warning on the policy line.
+/// The git hook prints the unread-settings line and the push runs.
 #[test]
 fn a_gates_file_that_does_not_parse_warns_and_holds_the_git_hook() {
     let seat = Seat::new();

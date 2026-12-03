@@ -111,9 +111,20 @@ A ticket body that names a path or a command is never read as one.
 
 The push check warns on a push onto a protected branch when the ticket of
 the current sitting has no settled consensus. It covers ``develop`` and ``main`` unless
-``consensus_branches`` in ``ljos.toml`` names others. With one active seat in ``vissue.toml``, that seat's own vote
-settles it. This is solo mode. With two or more seats, the normal quorum applies.
-The ``pre-push`` git hook, once installed, still holds that push under a runner.
+``consensus_branches`` in ``ljos.toml`` names others.
+Under a runner, ``judge_line`` labels a hold-record write.
+It also labels a protected-branch push while the ticket still awaits a settled consensus.
+The labeled command runs.
+``git commit``, ``merge``, ``rebase``, ``cherry-pick``, ``revert``, ``am``, ``pull``, and a topic ``push`` stay outside that label.
+One active seat settles a protected push only on a go.
+``revise``, ``reject`` and ``block`` leave that push unsettled.
+With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+The default ``quorum`` is 2.
+A user or seat layer can set another number.
+A repository layer can raise it.
+``pre-push`` returns an error when the ref list or a commit cannot be read.
+``git push`` aborts when that hook exits non-zero.
+This is solo mode when ``vissue.toml`` lists one active seat.
 
 Every other push rule is policyd's. Each runs the push.
 
