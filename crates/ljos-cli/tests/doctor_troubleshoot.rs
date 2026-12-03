@@ -427,6 +427,66 @@ fn the_troubleshooting_registry_section_names_the_release_install() {
     }
 }
 
+/// A fresh `ljos doctor` reads each seat crate from the sparse index once.
+/// `1.10.0+githash` is kept as `1.10.0`, ahead of `1.9.0`.
+/// Yanked `1.11.0` and prerelease `2.0.0-rc.1` are higher and left out.
+/// A second fetch of one crate fails this test.
+#[test]
+fn doctor_reads_the_sparse_index_for_each_seat_crate() {
+    let (home, bin) = layout("sparse");
+    let log = home.join("curl-asked");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            r#"#!/bin/sh
+for arg; do url=$arg; done
+printf '%s\n' "$url" >> '{log}'
+printf '%s\n' '{{"vers":"1.2.3","yanked":false}}'
+printf '%s\n' '{{"vers":"1.9.0","yanked":false}}'
+printf '%s\n' '{{"vers":"1.11.0","yanked":true}}'
+printf '%s\n' '{{"vers":"2.0.0-rc.1","yanked":false}}'
+printf '%s\n' '{{"vers":"1.10.0+githash","yanked":false}}'
+printf '%s\n' '{{"vers":"2.0.0.1","yanked":false}}'
+printf '%s\n' '{{"vers":"02.0.0","yanked":false}}'
+"#,
+            log = log.display(),
+        ),
+    );
+    let (_, text) = doctor(&home, &format!("{}:/usr/bin:/bin", bin.display()));
+    let mut urls: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    urls.sort();
+    let mut want: Vec<String> = [
+        "https://index.crates.io/cl/ai/claimdag-cli",
+        "https://index.crates.io/de/ed/deedar-cli",
+        "https://index.crates.io/la/nd/landscape",
+        "https://index.crates.io/lj/os/ljos",
+        "https://index.crates.io/lj/os/ljos-consensus",
+        "https://index.crates.io/lj/os/ljos-hud",
+        "https://index.crates.io/lj/os/ljos-policyd",
+        "https://index.crates.io/pa/ck/packset",
+        "https://index.crates.io/pa/ck/packset-embed",
+        "https://index.crates.io/vi/ss/vissue-cli",
+        "https://index.crates.io/vi/ss/vissue-mcp",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    want.sort();
+    assert_eq!(urls, want, "{text}");
+    assert!(
+        text.contains(
+            "not on PATH, and crates.io lists 1.10.0, so run `cargo install --locked ljos`."
+        ),
+        "{text}"
+    );
+}
+
 #[test]
 fn doctor_warns_when_crates_io_does_not_answer() {
     let (home, bin) = layout("net");
@@ -462,6 +522,36 @@ fn doctor_warns_when_crates_io_does_not_answer() {
     assert!(
         text.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor` again once it answers.\n"),
         "{text}"
+    );
+    // `landscape` stays uncached, so one fresh read misses beside the day-cache hits.
+    // The cached text is the shape an older `max_version` file can hold.
+    let cache = home.join(".cache/ljos");
+    std::fs::create_dir_all(&cache).unwrap();
+    for name in [
+        "ljos",
+        "ljos-policyd",
+        "ljos-consensus",
+        "vissue-cli",
+        "vissue-mcp",
+        "deedar-cli",
+        "claimdag-cli",
+        "packset",
+        "packset-embed",
+        "ljos-hud",
+    ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(cache.join(format!("crate-{name}")), "1.10.0+githash\n").unwrap();
+    }
+    let (_, again) = doctor(&home, &format!("{}:/usr/bin:/bin", bin.display()));
+    assert!(!again.contains("version check was skipped"), "{again}");
+    assert!(
+        again.contains(
+            "not on PATH, and crates.io lists 1.10.0, so run `cargo install --locked ljos`."
+        ),
+        "{again}"
     );
 }
 

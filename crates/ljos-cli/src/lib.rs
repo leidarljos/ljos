@@ -36926,9 +36926,16 @@ fn encoder_not_runnable(line: Option<&str>) -> String {
 /// A day, in seconds: how long a crates.io answer is kept on disk.
 const CRATE_VERSION_TTL_S: u64 = 86_400;
 
-/// Where a crates.io answer is kept between processes, so a herd of seats
-/// opening sittings asks the registry once a day for each binary rather
-/// than once a sitting each.
+/// Contact string on each sparse-index read.
+/// The crates.io data-access page asks for an application name and a way
+/// to reach its authors in its API section.
+const DOCTOR_USER_AGENT: &str = concat!(
+    "ljos-doctor/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/leidarljos/ljos)"
+);
+
+/// Where `ljos doctor` keeps a crates.io answer between processes, for a day.
 fn crate_version_cache(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .filter(|r| !r.is_empty())
@@ -36946,12 +36953,9 @@ pub struct CrateVersion {
     pub cached: bool,
 }
 
-/// The newest version crates.io lists for `name`, from the day cache when
-/// it holds one. `refresh` skips the cache: a binary on `PATH` ahead of
-/// the cached answer proves the cache stale.
-/// One in-flight lookup per crate. Doctor asks the same crate from the
-/// prefetch and from the row that needs it; without this both would
-/// download it.
+/// The in-flight mutex for `name`.
+/// The prefetch and the row that needs the same crate share it, so one
+/// download runs.
 fn crate_fetch_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -36966,31 +36970,88 @@ fn crate_fetch_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
-fn crate_max_version(name: &str, refresh: bool) -> Option<CrateVersion> {
+/// Cargo sparse-index path for `name`.
+/// One-character names live in `1/`, two-character names in `2/`,
+/// three-character names in `3/<first>/`, and longer names in
+/// `<first two>/<next two>/`. The directory and the file are lowercase.
+fn sparse_index_path(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    match name.len() {
+        0 => name,
+        1 => format!("1/{name}"),
+        2 => format!("2/{name}"),
+        3 => format!("3/{}/{name}", &name[..1]),
+        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
+    }
+}
+
+/// `vers` with the build metadata removed, when the core is
+/// `major.minor.patch` as SemVer 2.0.0 section 2 defines it.
+fn release_number(vers: &str) -> Option<String> {
+    let core = match vers.split_once('+') {
+        Some((core, _)) => core,
+        None => vers,
+    };
+    if core.contains('-') || cmp_semver(core, core).is_none() {
+        return None;
+    }
+    Some(core.to_string())
+}
+
+/// Highest index line whose `yanked` field is false and whose `vers` is a
+/// release. A line that does not parse is left out.
+fn highest_published(body: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if row.get("yanked").and_then(serde_json::Value::as_bool) != Some(false) {
+            continue;
+        }
+        let Some(vers) = row.get("vers").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(plain) = release_number(vers) else {
+            continue;
+        };
+        let higher = best
+            .as_deref()
+            .is_none_or(|have| cmp_semver(&plain, have) == Some(std::cmp::Ordering::Greater));
+        if higher {
+            best = Some(plain);
+        }
+    }
+    best
+}
+
+/// The newest release the sparse index lists for `name`.
+/// A fresh day-cache file is kept once [`release_number`] accepts it.
+fn crate_max_version(name: &str) -> Option<CrateVersion> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Option<CrateVersion>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if !refresh {
-        if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.get(name) {
-                return hit.clone();
-            }
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(name) {
+            return hit.clone();
         }
     }
     let flight = crate_fetch_lock(name);
     let _flight = flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !refresh {
-        if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.get(name) {
-                return hit.clone();
-            }
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(name) {
+            return hit.clone();
         }
     }
     let on_disk = crate_version_cache(name);
-    if let Some(path) = on_disk.as_ref().filter(|_| !refresh) {
+    if let Some(path) = on_disk.as_ref() {
         let fresh = std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
@@ -36998,33 +37059,34 @@ fn crate_max_version(name: &str, refresh: bool) -> Option<CrateVersion> {
             .is_some_and(|age| age.as_secs() < CRATE_VERSION_TTL_S);
         if fresh {
             if let Ok(text) = std::fs::read_to_string(path) {
-                let v = text.trim();
-                let got = (!v.is_empty()).then(|| CrateVersion {
-                    version: v.to_string(),
-                    cached: true,
-                });
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(name.to_string(), got.clone());
+                if let Some(version) = release_number(text.trim()) {
+                    let got = Some(CrateVersion {
+                        version,
+                        cached: true,
+                    });
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.insert(name.to_string(), got.clone());
+                    }
+                    return got;
                 }
-                return got;
             }
         }
     }
-    let url = format!("https://crates.io/api/v1/crates/{name}");
+    let url = format!("https://index.crates.io/{}", sparse_index_path(name));
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut curl = std::process::Command::new("curl");
-    curl.args(["-sS", "-A", "ljos-doctor", "--max-time", "3", &url]);
+    curl.args(["-fsS", "-A", DOCTOR_USER_AGENT, "--max-time", "3", &url]);
     let said = output_within(curl, None, std::time::Duration::from_secs(4)).ok();
     let got = said.and_then(|said| {
         if !said.status.success() {
             return None;
         }
-        let v: serde_json::Value = serde_json::from_slice(&said.stdout).ok()?;
-        v["crate"]["max_version"].as_str().map(|v| CrateVersion {
-            version: v.to_string(),
+        let text = String::from_utf8(said.stdout).ok()?;
+        highest_published(&text).map(|version| CrateVersion {
+            version,
             cached: false,
         })
     });
@@ -37045,13 +37107,22 @@ fn crate_max_version(name: &str, refresh: bool) -> Option<CrateVersion> {
 }
 
 fn cmp_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    // SemVer 2.0.0 section 2: exactly three numeric identifiers. `0` is one,
+    // and any longer part starts with `1` through `9`.
     let parse = |s: &str| -> Option<[u64; 3]> {
-        let mut it = s.split('.');
-        Some([
-            it.next()?.parse().ok()?,
-            it.next()?.parse().ok()?,
-            it.next()?.parse().ok()?,
-        ])
+        let mut parts = [0u64; 3];
+        let mut n = 0usize;
+        for part in s.split('.') {
+            if n == 3 || part.is_empty() || (part.len() > 1 && part.as_bytes()[0] == b'0') {
+                return None;
+            }
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts[n] = part.parse().ok()?;
+            n += 1;
+        }
+        (n == 3).then_some(parts)
     };
     Some(parse(a)?.cmp(&parse(b)?))
 }
@@ -37136,13 +37207,24 @@ fn settle_pack_row(row: Habitat) -> Habitat {
 
 /// Which habitats answer: binaries on `PATH`, the pack over `PACKSET_URL`, the
 /// deed store, the tracker, the claim graph.
+/// A day-cache file younger than `CRATE_VERSION_TTL_S` returns with no
+/// request, and each seat crate is read from the sparse index at most once
+/// per day. [`doctor_stream`] returns this same vector. A sitting calls
+/// [`doctor_seat`] and leaves the index unread.
 pub fn doctor() -> Vec<Habitat> {
-    // The runner rows ask the runners' own command lines, which start slowly;
-    // they run beside the seat's rows rather than after them. The seat rows
-    // are emitted from [`doctor_seat`] as each one is ready.
+    doctor_rows()
+}
+
+/// The rows [`doctor`] returns. A day-cache file younger than
+/// `CRATE_VERSION_TTL_S` returns with no request, and each seat crate is
+/// read from the sparse index at most once per day.
+fn doctor_rows() -> Vec<Habitat> {
+    // The runner rows ask the runners' own command lines, which start slowly,
+    // so they run beside the seat rows. The seat rows come from
+    // `doctor_seat_at(true)` as each one is ready.
     let (mut out, runners) = std::thread::scope(|s| {
         let runners = s.spawn(harness_rows);
-        let seat = doctor_seat();
+        let seat = doctor_seat_at(true);
         (seat, runners.join().unwrap_or_default())
     });
     doctor_extend(&mut out, runners);
@@ -38374,9 +38456,8 @@ fn bin_health(path: &str, have: Option<&str>, latest: Option<&CrateVersion>) -> 
     )
 }
 
-/// One warn row when crates.io answered none of the seat crates and at
-/// least one lookup missed. A day-cache hit is an answer. The seat still
-/// starts: the version check is the only thing that needed the network.
+/// One warn row when every fresh sparse-index read missed and no read
+/// returned a version. A day-cache hit is an answer.
 fn registry_skipped_row() -> Option<Habitat> {
     let mut misses = 0u32;
     let mut hits = 0u32;
@@ -38385,10 +38466,9 @@ fn registry_skipped_row() -> Option<Habitat> {
         if !seen.insert(*name) {
             continue;
         }
-        match crate_max_version(name, false) {
-            Some(version) if !version.cached => hits += 1,
+        match crate_max_version(name) {
+            Some(_) => hits += 1,
             None => misses += 1,
-            Some(_) => {}
         }
     }
     (misses > 0 && hits == 0).then(|| Habitat {
@@ -38396,20 +38476,6 @@ fn registry_skipped_row() -> Option<Habitat> {
         state: "did not answer, so the version check was skipped; run `ljos doctor` again once it answers.".to_string(),
         ok: false,
     })
-}
-
-/// The registry answer for a seat binary. A cached answer the binary on
-/// `PATH` is already ahead of is stale by construction, so the registry
-/// is asked again before the row is written.
-fn crate_version_for(crate_name: &str, have: Option<&str>) -> Option<CrateVersion> {
-    let first = crate_max_version(crate_name, false)?;
-    let ahead = first.cached
-        && have.is_some_and(|v| cmp_semver(v, &first.version) == Some(std::cmp::Ordering::Greater));
-    if ahead {
-        crate_max_version(crate_name, true).or(Some(first))
-    } else {
-        Some(first)
-    }
 }
 
 /// Evidence citations and forecast confidence are part of the ballot protocol.
@@ -38443,18 +38509,27 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
 
 /// The seat's own rows: binaries, pack, host key, deed store, tracker,
 /// claim graph. What a sitting checks; the runner rows are onboarding.
+/// The sparse-index read belongs to [`doctor`].
 pub fn doctor_seat() -> Vec<Habitat> {
-    // Registry lookups and `--version` probes start together. Joining the
-    // probes in report order emits each row when that probe is done, so a
-    // slow later binary does not hold the earlier rows. The lookups share
-    // one request per crate; the loop reads the answer from the cache.
+    doctor_seat_at(false)
+}
+
+fn doctor_seat_at(lookup: bool) -> Vec<Habitat> {
+    // `--version` probes start together. Joining them in report order emits
+    // each row when that probe is done, so a slow later binary does not
+    // hold the earlier rows. `ljos doctor` calls `crate_max_version` for each
+    // crate beside the probes. A day-cache file younger than
+    // `CRATE_VERSION_TTL_S` returns with no request, and the loop reads the
+    // answer the first call stored.
     let mut out = std::thread::scope(|s| {
-        let mut asked = std::collections::BTreeSet::new();
-        for (_, crate_name) in SEAT_BINS {
-            if asked.insert(*crate_name) {
-                s.spawn(move || {
-                    let _ = crate_max_version(crate_name, false);
-                });
+        if lookup {
+            let mut asked = std::collections::BTreeSet::new();
+            for (_, crate_name) in SEAT_BINS {
+                if asked.insert(*crate_name) {
+                    s.spawn(move || {
+                        let _ = crate_max_version(crate_name);
+                    });
+                }
             }
         }
         let probes: Vec<_> = SEAT_BINS
@@ -38513,7 +38588,11 @@ pub fn doctor_seat() -> Vec<Habitat> {
                 );
                 continue;
             }
-            let latest = crate_version_for(crate_name, have.as_deref());
+            let latest = if lookup {
+                crate_max_version(crate_name)
+            } else {
+                None
+            };
             let ballot_protocol = found
                 .as_deref()
                 .filter(|_| *bin == "vissue")
@@ -38583,8 +38662,10 @@ pub fn doctor_seat() -> Vec<Habitat> {
         }
         out
     });
-    if let Some(row) = registry_skipped_row() {
-        doctor_push(&mut out, row);
+    if lookup {
+        if let Some(row) = registry_skipped_row() {
+            doctor_push(&mut out, row);
+        }
     }
     // The host the seat runs on: a kernel that OOM-kills keeps killing the
     // encoder, the runners and the desktop, and every other row stays green.

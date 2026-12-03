@@ -8172,10 +8172,12 @@ fn run_command() -> Result<()> {
         }
         Cmd::Doctor { all, .. } => {
             // Rows go out as each check finishes. `--all` prints every row.
-            // The short report prints the rows that need action as they
-            // are known, then the ready line, which needs every row.
-            // `doctor()` with no sink is what a JSON caller collects and
-            // prints in one document.
+            // `--verbose` is that flag. The published version is on the row
+            // of each installed seat binary whose crate answered.
+            // The short report prints the rows that need action
+            // as they are known, then the ready line, which needs every row.
+            // `doctor()` builds this same vector, and `ljos_doctor` prints
+            // it in one document. Both read the sparse index.
             let rows = ljos_cli::doctor_stream(move |row| {
                 if all || ljos_cli::doctor_shows_in_short(row) {
                     let row_text = format_doctor(std::slice::from_ref(row));

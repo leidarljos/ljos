@@ -1098,8 +1098,10 @@ def tutorial_search(ljos: Path) -> dict[str, str]:
 def _howto_seat(ljos: Path, prefix: str) -> tuple[Path, dict[str, str], Path]:
     """A scratch seat whose pack port is closed, so memory is down.
 
-    curl is a stub, so a missing program's row does not take a crates.io
-    version. The tools the sitting needs are linked under the seat.
+    A missing program's row has no crates.io version because the install
+    arm in `doctor_seat_at` returns first for `packset-embed`, `ljos-hud`,
+    `landscape` and an installer sibling. curl is a stub that exits 1.
+    The tools the sitting needs are linked under the seat.
     """
     for name in ("vissue", "claimdag", "deedar", "git", "bash", "packset", "packsetd"):
         _need_tool(name)

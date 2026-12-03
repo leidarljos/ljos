@@ -8,9 +8,9 @@
 //! the tracker, the memory writer and the deed store, which is `ljos
 //! onboard` when no coding tool is installed. That command runs in the
 //! skipped line's place. Every other command is the one the page prints.
-//! The version check doctor makes asks a crates.io stand-in on the seat's
-//! `PATH`, so no step reads the public network. The check that the registry
-//! did not answer replaces that stand-in with a curl that fails for crates.io.
+//! The version check `ljos doctor` makes asks a sparse-index stand-in on the
+//! seat's `PATH`, so no step reads the public network. The check that the
+//! index did not answer replaces that stand-in with a curl that fails for it.
 
 #![allow(
     clippy::disallowed_macros,
@@ -331,7 +331,7 @@ fn curl_stub(real: Option<&Path>) -> String {
         "#!/bin/sh\n\
          for arg in \"$@\"; do\n\
          \x20 case \"$arg\" in\n\
-         \x20   https://crates.io/*) echo 'curl: (6) Could not resolve host: crates.io' >&2; exit 6;;\n\
+         \x20   https://index.crates.io/*|https://crates.io/*) echo 'curl: (6) Could not resolve host: crates.io' >&2; exit 6;;\n\
          \x20 esac\n\
          done\n\
          {rest}"
@@ -362,7 +362,7 @@ fn the_curl_stub_runs_the_curl_on_path_for_other_urls() {
         String::from_utf8_lossy(&other.stdout),
         "real curl: -fsS https://example.invalid/x\n"
     );
-    let registry = run("https://crates.io/api/v1/crates/ljos");
+    let registry = run("https://index.crates.io/lj/os/ljos");
     assert_eq!(registry.status.code(), Some(6), "{registry:?}");
     assert!(registry.stdout.is_empty(), "{registry:?}");
 

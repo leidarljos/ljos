@@ -211,6 +211,26 @@ fn a_first_sitting_creates_the_claim_graph() {
         !seat.claims.join("work.bin").exists(),
         "the fixture started with a snapshot"
     );
+    let asked = seat.root.path().join("curl-asked");
+    script(
+        seat.root.path(),
+        "curl",
+        &format!(
+            r#"#!/bin/sh
+for arg; do url=$arg; done
+case $url in
+  https://crates.io/*|https://index.crates.io/*)
+    printf '%s\n' "$url" >> '{log}'
+    printf '%s\n' '{{"crate":{{"max_version":"9.9.9"}}}}'
+    ;;
+  *)
+    exec /usr/bin/curl "$@"
+    ;;
+esac
+"#,
+            log = asked.display(),
+        ),
+    );
     let out = seat.run(&["sitting", &seat.issue]);
     let said = text_of(&out);
     assert!(
@@ -243,6 +263,11 @@ fn a_first_sitting_creates_the_claim_graph() {
     assert!(
         said.contains("is yours"),
         "a sitting that claimed did not say so:\n{said}"
+    );
+    let urls = std::fs::read_to_string(&asked).unwrap_or_default();
+    assert!(
+        !urls.lines().any(|url| url.contains("crates.io")),
+        "sitting asked the registry:\n{urls}"
     );
 }
 

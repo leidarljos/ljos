@@ -17,10 +17,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Longer than the sitting's one-second memory read. Doctor runs between
-/// that read and the panel, and waits for the registry's answer.
-const SLOW_REGISTRY: Duration = Duration::from_millis(1500);
-
 fn script(dir: &Path, name: &str, body: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
@@ -205,12 +201,14 @@ fn a_decision_on_a_pack_with_a_persona_still_writes_the_panel() {
     writes_the_panel(&Seat::on(daemon.url()));
 }
 
+/// A sitting never calls the registry stand-in.
+/// The panel line is the one `writes_the_panel` checks.
 #[test]
-fn a_registry_that_answers_late_still_leaves_the_panel_its_read() {
+fn a_sitting_writes_the_panel_with_the_registry_stand_in_unread() {
     let Some(daemon) = pack() else {
         return;
     };
-    writes_the_panel(&Seat::with_registry(daemon.url(), SLOW_REGISTRY));
+    writes_the_panel(&Seat::on(daemon.url()));
 }
 
 fn writes_the_panel(seat: &Seat) {

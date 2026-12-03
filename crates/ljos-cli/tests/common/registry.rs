@@ -1,5 +1,5 @@
-//! A `curl` that stands in for crates.io, so the version lookup in doctor
-//! and in a sitting gets an answer without the network.
+//! A `curl` that stands in for the crates.io sparse index, so `ljos doctor`
+//! gets an answer without the network.
 //!
 //! A crate is answered with the version the program of that name on the
 //! seat's `PATH` prints, which is what an up-to-date seat reads. Any other
@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const CRATES: &str = "https://crates.io/api/v1/crates/";
+const CRATES: &str = "https://index.crates.io/";
 
 fn log_of(bin: &Path) -> PathBuf {
     bin.join(".curl-asked")
@@ -57,7 +57,7 @@ pub fn stand_in(bin: &Path, delay: Duration) {
 for arg; do url=$arg; done
 printf '%s\n' "$url" >> '{log}'
 case $url in
-  {crates}*) name=${{url#{crates}}} ;;
+  {crates}*) name=${{url##*/}} ;;
   *) echo "curl: (6) Could not resolve host: this test seat has no network" >&2; exit 6 ;;
 esac
 case $name in
@@ -71,7 +71,7 @@ for word in $line; do
     [0-9]*.[0-9]*) version=$word; break ;;
   esac
 done
-printf '{{"crate":{{"name":"%s","max_version":"%s"}}}}\n' "$name" "$version"
+printf '{{"name":"%s","vers":"%s","yanked":false}}\n' "$name" "$version"
 "#,
         fallback = env!("CARGO_PKG_VERSION"),
         log = log_of(bin).display(),
