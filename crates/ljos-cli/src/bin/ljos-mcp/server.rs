@@ -4862,6 +4862,9 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
     let meta = params
         .entry("_meta".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if meta.is_null() {
+        *meta = serde_json::Value::Object(serde_json::Map::new());
+    }
     meta.as_object_mut()?
         .insert(ORDER_META.to_string(), serde_json::Value::from(slot));
     let rewritten = serde_json::to_vec(&value).ok()?;
@@ -6389,6 +6392,41 @@ mod tests {
         let ids = response_ids_of(&got);
         assert_eq!(ids, vec![9, 10], "{got}");
         clear_call_queue();
+    }
+
+    /// An ordered HTTP `tools/call` whose `_meta` is null takes the place
+    /// ahead of the ordered call that arrives after it.
+    #[test]
+    fn a_null_meta_ordered_call_is_queued_ahead_of_the_next() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+        let null_meta = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ljos_note","arguments":{"text":"one"},"_meta":null}}"#;
+        let later = br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ljos_recall","arguments":{}}}"#;
+        let prepared = prepare_ordered_body(null_meta);
+        let following = prepare_ordered_body(later);
+        let ids = queued_ids();
+        let placed = prepared.as_ref().is_some_and(|(body, permit)| {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return false;
+            };
+            let Some(OrderKey::Slot(slot)) = permit.key.as_ref() else {
+                return false;
+            };
+            value
+                .get("params")
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| meta.get(ORDER_META))
+                .and_then(serde_json::Value::as_u64)
+                == Some(*slot)
+        });
+        drop(prepared);
+        drop(following);
+        clear_call_queue();
+        assert_eq!(ids, vec![RequestId::Number(4), RequestId::Number(5)]);
+        assert!(placed);
     }
 
     struct MemWrite(Vec<u8>);
