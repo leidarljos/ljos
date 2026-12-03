@@ -161,20 +161,50 @@ run as carol ljos reap --apply; chk "reap --apply lapses the short vote" has "la
 chk "the lapse is on the tracker once" bash -c 'test "$(vissue show --org "$0" | grep -c "quorum timed out")" = 1' "$D5"
 run as carol ljos reap --apply; chk "a second reap does not lapse it again" bash -c '! printf "%s" "$0" | grep -q "lapsed $1"' "$LAST" "$D5"
 
-# 7c. a session's end keeps its facts, once, as agent-derived memories
+# 7c. a session's end keeps its facts, once, as agent-derived memories.
+# Extraction never consults an encoder. It posts the notes when this seat
+# has a live sitting (`write_notes` in `extract.rs`). `ljos memories list`
+# prints `no memories to review` for any empty list. The finish job is
+# detached, so the wait returns when the session finish completes.
+# `wait_finish` returns when `session-finish.done` is non-empty.
+# The fact checks after that wait are what require the notes.
+run as alice vissue create -p demo "Keep the session-end facts" -q; MEM=$(echo "$LAST" | tail -1)
+chk "a ticket for the session-end sitting" test -n "$MEM"
+run as alice ljos sitting "$MEM"; chk "alice has a live sitting before the session ends" test $? -eq 0
+HOLD_NAME=""
+for f in "$XDG_RUNTIME_DIR/ljos"/hold-*; do
+  [ -f "$f" ] || continue
+  if [ "$(sed -n '2p' "$f")" = alice ] && [ "$(sed -n '6p' "$f")" = "$MEM" ]; then
+    HOLD_NAME=$(sed -n '1p' "$f")
+  fi
+done
+chk "the sitting names alice's holder" test -n "$HOLD_NAME"
 cat > "$root/transcript.jsonl" <<'TJ'
 {"type":"user","message":{"role":"user","content":"Why does the demo build fail on this box?"}}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The root cause was the demo crate pinning an old linker flag. The fix is to drop the flag from build.rs on every target. Never pass that flag to rustc on this box."}]}}
 TJ
-end_hook() { printf '{"hook_event_name":"SessionEnd","session_id":"sess-alice-end","transcript_path":"%s"}' "$root/transcript.jsonl" | as alice ljos hook >/dev/null 2>&1; }
+end_hook() { printf '{"hook_event_name":"SessionEnd","session_id":"sess-alice-end","transcript_path":"%s"}' "$root/transcript.jsonl" | LJOS_HOLD="$HOLD_NAME" as alice ljos hook >/dev/null 2>&1; }
+wait_finish() {
+  local done="$XDG_RUNTIME_DIR/ljos/session-finish.done" i
+  for i in $(seq 1 150); do
+    if [ -s "$done" ]; then return 0; fi
+    sleep 0.2
+  done
+  LAST=$(cat "$XDG_RUNTIME_DIR/ljos/session-finish.log" 2>/dev/null || true)
+  return 1
+}
 end_hook
+chk "the session finish completed" wait_finish
 run as alice ljos memories list; chk "session end wrote the facts as agent memories" has "root cause was the demo crate"
 N1=$(printf '%s' "$LAST" | grep -c "demo crate pinning\|drop the flag\|Never pass that flag")
 chk "three facts extracted, the question left out" bash -c 'test "$0" -eq 3 && ! printf "%s" "$1" | grep -q "Why does the demo"' "$N1" "$LAST"
 end_hook
+chk "the second session finish completed" wait_finish
 run as alice ljos memories list; N2=$(printf '%s' "$LAST" | grep -c "demo crate pinning\|drop the flag\|Never pass that flag")
 chk "a second session end writes no duplicates" test "$N2" -eq 3
-run as bob ljos search "linker flag demo crate"; chk "another seat recalls the extracted fact" has "linker flag"
+# `ljos search` leaves a `note` out (`SEARCH_SKIP_KINDS` in `lib.rs`).
+# The other seat reads the stored facts with `ljos memories list`.
+run as bob ljos memories list; chk "another seat recalls the extracted fact" has "linker flag"
 
 # 7d. validity windows: what held then, and what holds now
 as alice ljos remember "The demo deploys from the bluebox runner pool." --valid-from 2026-01-01 --valid-to 2026-03-31 >/dev/null 2>&1
@@ -185,14 +215,37 @@ run as bob ljos search "demo deploys runner pool" --valid-at any; chk "--valid-a
 run as alice ljos remember "Bad window." --valid-from 2026-05-01 --valid-to 2026-04-01; chk "a window that ends before it starts is refused" bash -c '! printf "%s" "$0" | grep -q "^ok\|remembered"' "$LAST"
 
 # 8. finish. A parent stays open while a child is open, so the review
-# child closes first.
+# child closes first. Under a runner, `seat_roster` refuses the close
+# before any write, and the line says `no terminal was found or a runner
+# was detected`. A person at a terminal closes the ticket.
+FINISH_RUNNER=0
+expect_finish() {
+  local refusal=$1
+  local closed=$2
+  if printf '%s' "$LAST" | grep -q "no terminal was found or a runner was detected"; then
+    ok "$refusal"
+    FINISH_RUNNER=1
+    return 0
+  fi
+  if printf '%s' "$LAST" | grep -q "closed the ticket"; then
+    ok "$closed"
+    return 0
+  fi
+  bad "$refusal" "$LAST"
+}
 run as carol ljos finish "$R1" --close --lesson "Review passed."
-chk "carol closes the review child" has "closed the ticket"
+expect_finish "the runner refuses carol's close of the review child" "carol closes the review child"
 run as bob ljos finish "$T1" --gen "$GEN" --assignee bob --lesson "The CHANGES line shipped in one commit. Review passed first time." --close
-chk "bob finishes $T1" has "closed the ticket"
-chk "$T1 is DONE in the tracker" test "$(state "$T1")" = DONE
-run vissue claims --json; chk "no claim left on $T1" bash -c '! printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"
-run as alice ljos search "CHANGES line"; chk "the lesson is recallable by another seat" has "CHANGES"
+expect_finish "the runner refuses bob's close of $T1" "bob finishes $T1"
+if [ "$FINISH_RUNNER" = 1 ]; then
+  chk "$T1 stays open when the runner refuses the close" test "$(state "$T1")" != DONE
+  run vissue claims --json; chk "the claim on $T1 stays when the runner refuses the close" bash -c 'printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"
+  run as alice ljos search "CHANGES line shipped"; chk "the lesson stays unwritten when the runner refuses the close" bash -c '! printf "%s" "$0" | grep -q "shipped in one commit"' "$LAST"
+else
+  chk "$T1 is DONE in the tracker" test "$(state "$T1")" = DONE
+  run vissue claims --json; chk "no claim left on $T1" bash -c '! printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"
+  run as alice ljos search "CHANGES line"; chk "the lesson is recallable by another seat" has "CHANGES"
+fi
 run git -C "$VISSUE_ROOT" log --oneline; chk "tracker has commits for the work" test "$(echo "$LAST" | wc -l)" -ge 5
 run vissue check; chk "tracker corpus validates" test $? -eq 0
 
