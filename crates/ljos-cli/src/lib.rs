@@ -6599,9 +6599,11 @@ const LEGACY_SEATS: &[(&str, &str)] = &[("ljos-bot", "ljosbot")];
 /// and `disk-saver` stay whole seats, and so does a version or a number
 /// such as `model-5`, `node-01` or `ridley-ci-a-555001`. A run, a judge
 /// and a subagent (`run-pr-1234`, `judge-model-a-120b`,
-/// `sand-subagent-0e61`) keep every part. An all-letter tag cannot be
-/// told from a seat's own last part here; [`same_seat`] settles it
-/// against the seats a tracker knows. The same suffix on the
+/// `judge:model-a-120b`, `sand-subagent-0e61`) keep every part. An
+/// all-letter tag cannot be told from a seat's own last part here.
+/// [`same_seat`] compares the two names with the seats in `known`.
+/// A pid-shaped `SEAT-TAG` matches `SEAT` when `known` has no seat
+/// of the whole name `SEAT-TAG`. The same suffix on the
 /// seat side of `SEAT@TAG` (`inky-n9o@deadbeef`) is that tag too. An old
 /// tag comes back as `None`: the server that wrote it is gone and no
 /// conversation holds under it again, so the seat is its holder now and
@@ -6622,11 +6624,12 @@ pub fn holder_parts(holder: &str) -> (String, Option<String>) {
 
 /// Whether `tag` after `head` has the shape of a pid in base 36: one to
 /// six lower-case letters and digits with at least one letter. A run,
-/// judge or subagent name keeps every part.
+/// a `judge-` name, a `judge:` name or a subagent keeps every part.
 fn pid_shaped(head: &str, tag: &str) -> bool {
     if head.starts_with("run-")
         || head == "run"
         || head.starts_with("judge-")
+        || head.starts_with("judge:")
         || head == "judge"
         || head.ends_with("sand-subagent")
     {
@@ -85832,6 +85835,33 @@ lesson, due yesterday, seat ada
         assert!(decide(&split, "inky", 2)
             .unwrap_err()
             .starts_with("the ballots on surf-ab12 split"));
+    }
+
+    #[test]
+    fn two_judge_rows_with_pid_shaped_suffixes_count_as_two_names() {
+        let _env_read = crate::test_env_read_lock();
+        let personas = std::collections::BTreeSet::new();
+        let ballot =
+            |agent: &str, choice: &str| serde_json::json!({"agent": agent, "choice": choice});
+        let rows = [
+            ballot("judge:model-a-120b@n9o", "approve"),
+            ballot("judge:model-a-34k@t4t", "approve"),
+        ];
+        assert_eq!(
+            protected_decision("surf-ab12", &rows, &personas, "flint", 2).unwrap(),
+            "surf-ab12 decides approve with 2 names; \
+             counted judge:model-a-120b@n9o for approve, judge:model-a-34k@t4t for approve"
+        );
+        let folded = [
+            ballot("judge:model-a-120b@aa", "approve"),
+            ballot("judge:model-a-120b@bb", "approve"),
+        ];
+        assert!(
+            protected_decision("surf-ab12", &folded, &personas, "flint", 2)
+                .unwrap_err()
+                .starts_with("1 of the 2 names"),
+            "one judge model with two @ tags is one name"
+        );
     }
 
     #[test]
