@@ -65426,6 +65426,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stopped_command_is_terminated_before_it_is_killed() {
+        let _env_read = crate::test_env_read_lock();
         use std::os::unix::process::CommandExt as _;
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("terminated");
