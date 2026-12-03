@@ -51,7 +51,6 @@ fn a_sleeping_consensus_is_killed_and_named() {
         .env("LJOS_SEAT", "ada")
         .env("LJOS_HOOKD", "off")
         .env("LJOS_TRACKER_GIT", "off")
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .env("LJOS_CALL_TIMEOUT", "4")
         .stdin(Stdio::null())
         .output()

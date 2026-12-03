@@ -235,7 +235,7 @@ fn a_parent_cursor_id_does_not_attribute_a_sitting_under_env_i() {
          XDG_STATE_HOME='{home}/.local/state' XDG_RUNTIME_DIR='{run}' \
          PATH='{path}:/usr/bin:/bin' VISSUE_ROOT='{tracker}' ISSUE_ROOT='{tracker}' \
          VISSUE_NO_ROUTE=1 LJOS_TRACKER_GIT=off LJOS_HOOKD=off PACKSET_URL=off \
-         LJOS_SEAT=alice LJOS_UNSIGNED_BALLOTS=allow {bin} \"$@\"; }}\n\
+         LJOS_SEAT=alice {bin} \"$@\"; }}\n\
          cd '{repo}' || exit 1\n\
          echo '--- sitting'; bare sitting {issue}; echo \"sitting=$?\"\n\
          echo '--- doctor'; bare doctor 2>&1; echo \"doctor=$?\"\n\

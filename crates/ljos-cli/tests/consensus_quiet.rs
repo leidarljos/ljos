@@ -75,7 +75,6 @@ fn a_quiet_pack_does_not_hold_consensus_for_every_read() {
         .env("PACKSET_URL", &pack)
         .env("PACKSET_TIMEOUT_MS", "2000")
         .env("LJOS_SEAT", "ada")
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .stdin(Stdio::null())
         .output()
         .unwrap();

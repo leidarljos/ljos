@@ -238,7 +238,6 @@ else:
             .env("PACKSET_URL", "off")
             .env("LJOS_TRACKER_GIT", "commit")
             .env("LJOS_SEAT", "saddle")
-            .env("LJOS_UNSIGNED_BALLOTS", "allow")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()

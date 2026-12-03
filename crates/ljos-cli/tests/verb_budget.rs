@@ -224,7 +224,6 @@ fn a_silent_pack_does_not_hold_a_consensus() {
         .env("PACKSET_AUTH", "off")
         .env("LJOS_SEAT", "ada")
         .env("LJOS_HOOKD", "off")
-        .env("LJOS_UNSIGNED_BALLOTS", "allow")
         .stdin(Stdio::null())
         .output()
         .unwrap();

@@ -16,25 +16,6 @@ use crate::proc_tree;
 /// `TIME HARNESS NONCE ISSUE` per recall.
 pub const READS_FILE: &str = ".ljos-reads";
 
-/// How a ballot traces to a session. An empty harness and nonce is a
-/// legacy ballot from before binding. The tally reads the drawer row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BallotTrace {
-    pub voter: String,
-    pub harness: String,
-    pub nonce: String,
-}
-
-/// A design candidate a session filed, and the other candidates that
-/// session had already read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateTrace {
-    pub id: String,
-    pub harness: String,
-    pub nonce: String,
-    pub saw: Vec<String>,
-}
-
 /// The session a binding records. A harness id groups every process
 /// that inherited it, including a worker that spawned one `ljos vote` per
 /// name. With no harness id, the process nonce is the session. One
@@ -52,81 +33,6 @@ pub fn session_key(harness: &str, nonce: &str) -> String {
     } else {
         h.to_string()
     }
-}
-
-/// Issue ids in `reads` (session key, issue) that are other candidates.
-#[must_use]
-pub fn reads_that_spoil(
-    session: &str,
-    reads: &[(String, String)],
-    others: &[String],
-) -> Vec<String> {
-    let mut saw: Vec<String> = reads
-        .iter()
-        .filter(|(key, issue)| key == session && others.iter().any(|o| o == issue))
-        .map(|(_, issue)| issue.clone())
-        .collect();
-    saw.sort();
-    saw.dedup();
-    saw
-}
-
-fn newest_sig(notes: &[String], voter: &str) -> Option<ballot_sig::SigNote> {
-    notes.iter().find_map(|n| {
-        let note = ballot_sig::parse_note(n)?;
-        (note.voter == voter).then_some(note)
-    })
-}
-
-/// Traces for the ballots on an issue, from its signature notes. A ballot
-/// with no v2 note is unbound.
-#[must_use]
-pub fn ballot_traces(ballots: &[Value], notes: &[String]) -> Vec<BallotTrace> {
-    ballots
-        .iter()
-        .filter_map(|b| {
-            let voter = b["agent"].as_str()?.trim().to_string();
-            if voter.is_empty() {
-                return None;
-            }
-            let (harness, nonce) = newest_sig(notes, &voter)
-                .map(|n| (n.harness.unwrap_or_default(), n.nonce.unwrap_or_default()))
-                .unwrap_or_default();
-            Some(BallotTrace {
-                voter,
-                harness,
-                nonce,
-            })
-        })
-        .collect()
-}
-
-fn verified_candidate(note: &str) -> Option<CandidateTrace> {
-    let parsed = ballot_sig::parse_candidate(note)?;
-    if !ballot_sig::candidate_verifies(&parsed) {
-        return None;
-    }
-    Some(CandidateTrace {
-        id: parsed.issue,
-        harness: parsed.harness,
-        nonce: parsed.nonce,
-        saw: parsed.saw,
-    })
-}
-
-/// Candidate bindings in `notes`, signatures checked.
-#[must_use]
-pub fn candidates_in(notes: &[String]) -> Vec<CandidateTrace> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for note in notes {
-        if let Some(c) = verified_candidate(note) {
-            if seen.insert(c.id.clone()) {
-                out.push(c);
-            }
-        }
-    }
-    out
 }
 
 fn parent_of(v: &Value) -> Option<String> {
@@ -1442,19 +1348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_read_another_candidate_is_flagged() {
-        let _env_read = crate::test_env_read_lock();
-        let reads = vec![
-            ("sess-1".into(), "demo-b".into()),
-            ("sess-2".into(), "demo-a".into()),
-        ];
-        let saw = reads_that_spoil("sess-1", &reads, &["demo-a".into(), "demo-b".into()]);
-        assert_eq!(saw, vec!["demo-b".to_string()]);
-        let quiet = reads_that_spoil("sess-2", &reads, &["demo-b".into()]);
-        assert!(quiet.is_empty(), "{quiet:?}");
-    }
-
-    #[test]
     fn a_designer_prompt_is_only_the_brief() {
         let _env_read = crate::test_env_read_lock();
         let prompt = designer_prompt("demo-1", 1, 3, "Ship the cache.\nKeep the ledger.");
@@ -1474,47 +1367,21 @@ mod tests {
     #[test]
     fn unbound_ballots_are_left_alone() {
         let _env_read = crate::test_env_read_lock();
-        let ballots = vec![
-            BallotTrace {
-                voter: "alice".into(),
-                harness: String::new(),
-                nonce: String::new(),
-            },
-            BallotTrace {
-                voter: "bob".into(),
-                harness: "-".into(),
-                nonce: "-".into(),
-            },
-        ];
         let rows = [
             serde_json::json!({"agent": "alice", "choice": "FIX"}),
             serde_json::json!({"agent": "bob", "choice": "PASS"}),
         ];
-        let _ = ballots;
         assert_eq!(counted_ballots("old-tracker", &rows).len(), 2);
     }
 
     #[test]
     fn the_same_nonce_without_a_harness_is_one_session() {
         let _env_read = crate::test_env_read_lock();
-        let ballots = vec![
-            BallotTrace {
-                voter: "alice".into(),
-                harness: "-".into(),
-                nonce: "same-nonce".into(),
-            },
-            BallotTrace {
-                voter: "bob".into(),
-                harness: "-".into(),
-                nonce: "same-nonce".into(),
-            },
-        ];
         assert_eq!(session_key("-", "same-nonce"), "nonce:same-nonce");
         let rows = [
             serde_json::json!({"agent": "alice", "choice": "FIX"}),
             serde_json::json!({"agent": "bob", "choice": "PASS"}),
         ];
-        let _ = ballots;
         assert_eq!(counted_ballots("demo-n", &rows).len(), 2);
     }
 

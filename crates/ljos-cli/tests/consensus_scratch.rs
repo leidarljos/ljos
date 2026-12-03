@@ -89,8 +89,6 @@ impl Scratch {
             .env("VISSUE_NO_ROUTE", "1")
             .env("PACKSET_URL", "off")
             .env("LJOS_SEAT", "ada")
-            // vissue's own votes carry no signature note.
-            .env("LJOS_UNSIGNED_BALLOTS", "allow")
             .stdin(Stdio::null());
         cmd
     }
