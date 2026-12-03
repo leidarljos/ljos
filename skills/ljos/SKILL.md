@@ -262,7 +262,7 @@ commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull` and
 `push` until this conversation has a live claim on an open ticket, and
 the warning names `ljos sitting ID`; the command runs. A push onto
 `develop` or `main` (the `consensus_branches`) also wants that ticket's
-seats: run
+names: run
 `ljos consensus ID --no-file`, and push once its `protected push:` line
 says the ticket clears it, with the `quorum` of names (2). A push onto your own topic branch needs only the sitting. The
 `pre-commit` and `pre-push` hooks `ljos git-hooks install` writes refuse a
@@ -433,8 +433,10 @@ cloud seat git runs only the hooks the repository and the login name.
   name's newest ballot is the one that counts. A persona ballot and a
   `judge:` ballot count in that verdict and toward a protected push.
   A name that `vissue.toml` does not list can vote. A ballot with no
-  session id is still recorded. The signature is written with the ballot
-  and does not decide whether the ballot counts. A later ballot by the
+  session id is still recorded. The drawer row is written with the ballot.
+  Another key is refused with `will not re-sign`. A mismatched pin stops
+  before a signature note (`the signature was not written`). The count
+  reads the drawer row. A later ballot by the
   same name replaces the earlier one. Omit `--used` and the ballot records
   `none`. A close of a decision needs two counted ballots.
   Each reviewer casts
@@ -443,7 +445,7 @@ cloud seat git runs only the hooks the repository and the login name.
   A subagent's ballot records the parent session plus the subagent,
   `SESSION:AGENT`: the `agent_id` the terminal harness's hook sees, or the command harness thread
   under its root session. An opencode subagent is a session of its own. The
-  parent and the subagent each count. A run on
+  parent and the subagent each count when their names differ. A run on
   another machine has ljos installed there
   (`ljos cloud up`) and the tracker synced through the shared tracker
   repository (`LJOS_TRACKER_REMOTE`, `LJOS_TRACKER_GIT=push`). A ballot from one

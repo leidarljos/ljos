@@ -2377,9 +2377,16 @@ enum Cmd {
     /// reading printed first. The model crate's reading, with shares and
     /// influence, is `--json`.
     /// An anchor is how far a persona keeps its own view, from 0 to 1.
-    /// The page a person reads is the tracker's weighted settle. The
-    /// tracker's own settle also runs with `--compare`, and when the model
-    /// crate is absent.
+    /// The page a person reads is the tracker's weighted settle when that
+    /// command answers. `vissue` is a step when it is on `PATH` and either
+    /// `--compare` is given or no model crate is on `PATH`. Its stdout is
+    /// printed, and a failing `vissue` ends the command. With `--compare`,
+    /// `ljos-consensus` on `PATH` and `vissue` absent, the step list is the
+    /// model settle only and the model reading is printed. With neither
+    /// binary the command errors. When the model crate is on `PATH`,
+    /// `vissue` is on `PATH` and `--compare` is absent, the settle loop runs
+    /// the model settle and a second tracker settle, and that page is
+    /// printed when it contains `social power`.
     ///
     /// The model crate's settle weighs each model family as one voter.
     /// That weighing is advice. A ballot's family is the model its verified
@@ -7964,10 +7971,10 @@ fn run_command() -> Result<()> {
                 quorum_or_exit(&id, n, deadline.as_deref(), json)?;
             }
             let anchors = ljos_cli::settle_anchors(&personas, &ljos_cli::voters_of(&ballots));
-            // The page a person reads is the tracker's weighted settle when
-            // that command answers. `--compare` runs that tracker step in
-            // the same ask as the model crate. With no model crate on
-            // `PATH`, the tracker step is the page.
+            // `vissue` is a step when it is on `PATH` and either `--compare`
+            // is given or no model crate is on `PATH`. Its stdout is printed,
+            // and a failing `vissue` ends the command. With neither binary
+            // the command errors.
             let have_model = on_path("ljos-consensus");
             let mut steps = consensus_steps_for(
                 &id,
@@ -8069,10 +8076,17 @@ fn run_command() -> Result<()> {
             if let Some(line) = ljos_cli::slot::families_in_words(&families, have_model) {
                 ljos_cli::tell_raw!("{line}");
             }
-            // The page a person reads is the tracker's weighted settle.
-            // One ask, whether or not the model crate is installed.
+            // The settle loop runs each step. On the model settle, when
+            // `vissue` is on `PATH` and the step list omitted it, a second
+            // tracker settle runs, and its page is printed when that page
+            // contains `social power`.
             // The model crate's shares and influence stay on `--json`.
-            // A stub or a refusal leaves that model reading.
+            // `vissue` is a step when it is on `PATH` and either `--compare`
+            // is given or no model crate is on `PATH`. Its stdout is printed,
+            // and a failing `vissue` ends the command. With `--compare`,
+            // `ljos-consensus` on `PATH` and `vissue` absent, the step list
+            // is the model settle only and the model reading is printed.
+            // With neither binary the command errors.
             let tracker_in_steps = steps.iter().any(|step| step.bin == "vissue");
             let mut printed_tracker = false;
             for step in steps {
@@ -8122,8 +8136,8 @@ fn run_command() -> Result<()> {
                                 }
                             }
                         }
-                        // The tracker's own settle is the page a person reads.
-                        // A stub or a refusal leaves the model crate's reading.
+                        // The tracker's own settle is the page a person reads
+                        // when this text contains `social power`.
                         if answered && page.contains("social power") {
                             ljos_cli::tell_raw!("{page}");
                             printed_tracker = true;

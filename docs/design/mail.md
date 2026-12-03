@@ -184,7 +184,7 @@ precondition, not an option.
    U+2029, anywhere in the message, so a terminal cannot hide, reorder
    or break text the person reading it sees.
 3. Consensus. The draft's send issue carries the option `send H`. It
-   passes with at least two names, a persona ballot included.
+   passes with at least two names. A persona ballot counts.
 4. Policy and content checks pass, in ljos at export and again in
    mailgate.
 5. The owner's yes. The designated mail seat (`mailseat` here) shows the

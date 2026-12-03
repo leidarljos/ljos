@@ -1161,7 +1161,7 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
         return Ok(());
     }
     // The tracker read already missed its bound. Stop before the
-    // consensus checks. Empty notes would fail as a missing family.
+    // consensus checks.
     if crate::push_tracker_slow() {
         return Err(anyhow!("sitting-gate: {}", crate::push_tracker_slow_line()));
     }

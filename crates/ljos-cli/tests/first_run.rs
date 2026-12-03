@@ -1054,10 +1054,7 @@ fn expect_documented(command: &str, output: &str) {
         assert!(output.contains("offboard"), "{command}\n{output}");
     }
     if command.contains("ljos consensus") {
-        assert!(
-            output.contains("verdict:") || output.contains("folded"),
-            "{command}\n{output}"
-        );
+        assert!(output.contains("verdict:"), "{command}\n{output}");
     }
 }
 

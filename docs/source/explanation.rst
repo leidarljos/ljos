@@ -147,7 +147,7 @@ The two checks ljos keeps
   files by hand gets a warning. Ticket text is data, so a ticket body that mentions a path or a
   command is never read as one.
 - A push onto a protected branch warns when the ticket of the current sitting has no settled
-  consensus. The push runs. With one active seat, that seat's own vote settles it.
+  consensus. The push runs. With one active seat, that seat decides the push only when its single ballot is a go; ``revise``, ``reject`` and ``block`` do not settle.
   With two or more, the normal quorum applies. The ``pre-push`` git hook, once installed,
   still holds that push under a runner.
 
@@ -196,8 +196,8 @@ seat record writes as that seat. Once the tracker's ``vissue.toml`` lists seats,
 from a seat it does not list is refused.
 
 - ``ljos seat add NAME`` writes the seat's row in ``vissue.toml``.
-- Solo mode: when ``vissue.toml`` lists one active seat, that seat's own vote settles consensus for
-  the push check. With two or more seats, the normal quorum applies.
+- Solo mode: when ``vissue.toml`` lists one active seat, that seat decides the push only when its single ballot is a go; ``revise``, ``reject`` and ``block`` do not settle.
+  With two or more seats, the normal quorum applies.
 - A grant with ``close=own`` lets one named seat close the tickets it filed or has claimed.
 - Without a grant, ``ljos finish`` leaves the ticket open, and a person closes it.
 
@@ -254,7 +254,7 @@ personas whose domains the ticket speaks to. Each persona casts its own ballot b
 the others. Chen et al. (doi:10.48550/arXiv.2403.02419) show that a count does not improve with more
 voices on hard items. A weighted settle is the alternative this seat takes.
 
-Ballots from personas and from Jev are advice.
+A persona ballot and a Jev ballot count in the verdict and toward a protected push.
 
 Jev
 ===

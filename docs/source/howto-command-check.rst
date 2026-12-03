@@ -137,7 +137,7 @@ A lease push or a force push onto a protected branch runs too, with the ``git-fo
 Deleting a remote branch runs with the ``git-push-delete`` warning, and the bypass log keeps the label.
 On a protected branch each warns on the same consensus as an ordinary push, and nothing more.
 
-With one active seat in ``vissue.toml``, that seat's own vote settles consensus for the check.
+With one active seat in ``vissue.toml``, that seat decides the push only when its single ballot is a go; ``revise``, ``reject`` and ``block`` do not settle.
 This is solo mode. With two or more seats, the normal quorum applies.
 The ``pre-push`` git hook, once installed, still holds that push under a runner.
 For a push that must never happen, protect the branch on the forge as well.

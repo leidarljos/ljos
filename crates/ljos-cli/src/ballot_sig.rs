@@ -4,8 +4,9 @@
 //! seats sharing one HOME still sign apart. The signature rides on the
 //! issue as a `ballot-sig:` note. The tracker pins each seat's public key
 //! the first time it signs (`.ljos-seat-keys` at the tracker root,
-//! committed). A later ballot under that name signed by another key is
-//! reported, and the drawer row stays. The count reads the drawer agent.
+//! committed). Another key is refused with `will not re-sign`. A mismatched
+//! pin stops before a signature note (`the signature was not written`).
+//! The drawer row stays. The count reads the drawer agent.
 //! Each voter name counts once, and that name's newest row is the one
 //! that counts.
 //!
@@ -696,8 +697,8 @@ pub(crate) struct LinkedFields<'a> {
     pub link: &'a str,
 }
 
-/// A ballot signed as the voice in `fields`, keeping the session the
-/// environment claimed.
+/// A ballot signed with the bound session in `fields`, keeping the session
+/// the environment claimed.
 #[must_use]
 pub(crate) fn sign_linked(
     key: &SigningKey,
@@ -1463,7 +1464,8 @@ pub fn parse_from(note: &str) -> Option<(String, String, String)> {
 /// whose agent is [`caster_persona_voter`] is signed with the caster's
 /// key, never with the named seat's key. The provenance note names the
 /// persona, the caster and the parent.
-/// A key that differs from the pin is reported, and the drawer row stays.
+/// A mismatched pin stops before a signature note
+/// (`the signature was not written`). The drawer row stays.
 /// The count reads that row.
 ///
 /// # Errors

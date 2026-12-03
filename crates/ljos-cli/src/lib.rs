@@ -30227,7 +30227,7 @@ fn note_jev(issue: &str, text: &str) {
     let _ = run_captured("vissue", &["note", issue, text]);
 }
 
-/// What a Jev ballot did: cast under the persona's name, or handed to a
+/// What a Jev ballot did: stored as `judge:MODEL`, or handed to a
 /// subagent because Jev was not sure enough.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JevVote {

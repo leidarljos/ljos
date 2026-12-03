@@ -65,8 +65,9 @@ const SLOT_LINE: &str = "Note: \"slot: ";
 const SLOT_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 
 /// Printed when the lookup stops at [`SLOT_LOOKUP_BUDGET`]. A partial read
-/// leaves the progress saved. The vote records the ballot under the caster's
-/// name, and that name counts. The next vote continues the read.
+/// leaves the progress saved. The vote records the ballot under
+/// `persona:CASTER:NAME`, and that name counts. The next vote continues
+/// the read.
 const SLOT_HISTORY_PARTIAL: &str = "slot history: partial";
 
 /// Commits named in one `git grep`. One process per commit spent the slice
@@ -1299,10 +1300,10 @@ pub fn write(issue: &str, seat: &str, model: &str, run: &str, run_key: &str) -> 
 }
 
 /// The model family `voter`'s slot on `issue` records: the slot's model,
-/// read as one of [`crate::panel_cloud::FAMILIES`] when it names one. A
-/// slot counts only when it verifies on `tracker`, under a key `pins`
-/// holds for its launcher, and names the key `pins` holds for `voter`.
-/// `None` when no such slot names the voter.
+/// read as one of [`crate::panel_cloud::FAMILIES`] when it names one. The
+/// slot names that family when it verifies on `tracker`, the launcher key
+/// matches the pin for that launcher, and the run key matches the pin for
+/// `voter`. `None` when no such slot names the voter.
 #[must_use]
 pub fn family_of(
     tracker: &str,
@@ -2498,8 +2499,8 @@ mod tests {
         );
     }
 
-    /// A partial read does not refuse the vote. The name is recorded under
-    /// the caster's label, the answer an unproven name gets.
+    /// A partial read still records the ballot. The name is
+    /// `persona:CASTER:NAME`.
     #[test]
     fn a_partial_read_records_the_ballot_under_the_protected_label() {
         let _env_read = crate::test_env_read_lock();

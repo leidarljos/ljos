@@ -3187,7 +3187,7 @@ impl LjosServer {
             None if args.jev => {
                 let Some(name) = args.as_persona.as_deref() else {
                     return Err(refused(anyhow::anyhow!(
-                        "jev: a Jev ballot is cast as a persona; pass as"
+                        "jev: pass as, the persona this ballot is for; the drawer stores judge:MODEL"
                     )));
                 };
                 let cast = ljos_cli::panel_gate::claim_session_ballot(&args.issue, name)

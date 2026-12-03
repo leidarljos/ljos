@@ -52,7 +52,14 @@ one ballot, a line before the settle names the ballots, the families and
 each family's count; ``--json`` carries ``families``, with ``voices`` the
 number of families and ``of`` the voters in each. The tracker's settle
 weighs no family. That weighing is advice. The push check counts every
-named ballot, so two names clear a protected push when the quorum is 2.
+named ballot. The listing shows each ballot row. The quorum counts
+``holder_parts`` names, so two conversation tags of one seat are one name
+toward quorum and toward another name beside the pushing seat. The listed
+rows clear a protected push when they agree on an option that sends the work on,
+at least the quorum have voted, and another name has voted beside the
+pushing seat. With one active seat
+in ``vissue.toml``, that seat decides the push only when its single ballot
+is a go; ``revise``, ``reject`` and ``block`` do not settle.
 
 A row carries the domains it is scoped to. An unscoped row applies to
 every issue; a scoped row applies when one of its domains is a word of the
@@ -79,14 +86,22 @@ stubborn voter pulls the rest toward it (Acemoglu, Como, Fagnani and
 Ozdaglar, doi:10.1287/moor.1120.0570). A persona at 0 would count as two
 seats and tie a 2-to-1 vote on its own. Trust rows still weigh voters as
 they say. Before the default, the seat sat at 1, so any anchored persona
-took the whole settle. The page prints the tracker's weighted settle:
-the count, each seat's social power, and the option with its share of
-the group's weight. Above that settle, ``consensus`` prints what every
+took the whole settle. The page prints the tracker's weighted settle
+when that command answers: the count, each seat's social power, and the
+option with its share of the group's weight. ``vissue`` is a step when it
+is on ``PATH`` and either ``--compare`` is given or no model crate is on
+``PATH``. Its stdout is printed, and a failing ``vissue`` ends the command.
+With ``--compare``, ``ljos-consensus`` on ``PATH`` and ``vissue`` absent,
+the step list is the model settle only and the model reading is printed.
+With neither binary the command errors. When the model crate is on
+``PATH``, ``vissue`` is on ``PATH`` and ``--compare`` is absent, the settle
+loop runs the model settle and a second tracker settle, and that page is
+printed when it contains ``social power``. Above that settle, ``consensus`` prints what every
 named ballot decides, a persona ballot and a ``judge:`` ballot included,
 or why it decides nothing. This is what the push check reads. With one
-active seat in ``vissue.toml``, that seat's own vote decides the push, and
-the single ballot must be a go. This is solo mode. The settle below is
-advice and decides no push.
+active seat in ``vissue.toml``, that seat decides the push only when its
+single ballot is a go; ``revise``, ``reject`` and ``block`` do not settle. This
+is solo mode. The settle below is advice and decides no push.
 When trust rows exist, the standing beside the settle names the voters on
 this issue; the other names in the rows are counted, and ``--json`` lists
 them.

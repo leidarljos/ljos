@@ -320,8 +320,8 @@ fn assert_withdraw_forecast_error(out: &Output, issue: &str, voter: &str) {
 }
 
 /// A writer that answers `GET /v1/atoms` with an empty roster. An empty
-/// answer means these seats are not personas. `PACKSET_URL=off` is not
-/// that answer, and a push cite refuses it before anyone is counted.
+/// answer leaves the persona set empty. `PACKSET_URL=off` leaves the
+/// persona set empty, and the cite counts the named ballots.
 fn empty_pack() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -539,8 +539,7 @@ fn n_distinct_sessions_settle() {
     let world = World::new();
     // Four names vote. carol is off the standing list and this panel writes
     // no slot for her. The cite counts carol with the standing seats.
-    // The pack answers with no personas. An off pack has not answered, and
-    // that refusal comes before any seat is counted.
+    // The pack answers with no personas.
     for seat in ["ljosbot", "inky", "disk-saver", "carol"] {
         vote(&world, seat, &format!("sess-{seat}-0001"), "demo-ind2");
     }
@@ -1971,8 +1970,8 @@ fn a_box_seat_with_no_session_counts_each_subagent() {
 #[test]
 fn a_shared_shell_holder_is_not_a_ballot_session() {
     // A shell runner's env file gives every conversation on the box the
-    // holder `example-host-shell`. Two seats are two voices, each unverified,
-    // and a subagent its hook saw still binds its own session.
+    // holder `example-host-shell`. Two seats are two names, and a subagent
+    // its hook saw still binds its own session.
     let world = World::new();
     let issue = "demo-shared-holder";
     let shared: &[(&str, &str)] = &[("LJOS_SESSION_ID", "example-host-shell")];
@@ -2105,7 +2104,7 @@ fn a_call_record_no_hook_above_this_shell_left_names_no_session() {
 }
 
 #[test]
-fn a_line_run_again_after_its_call_was_taken_is_already_cast() {
+fn a_line_run_again_after_its_call_was_taken_records_again() {
     // A shell loop, or a line pasted twice, runs one hooked call more than
     // once. The second run records that name's ballot again, and the tally
     // stays one ballot.
@@ -2625,9 +2624,9 @@ fn codex_subagent_threads_each_count_under_their_root_session() {
 }
 
 #[test]
-fn a_seat_no_harness_names_is_an_unverified_session() {
+fn a_seat_with_no_harness_name_records_its_session() {
     // A coordinator that no harness id and no run id names: the seat is
-    // the session, every output says so, and it casts for no reviewer.
+    // the session, every output says so, and the second vote is `--as reviewer-b`.
     let world = World::new();
     let issue = "demo-seat";
     let first = world.ljos_env(
