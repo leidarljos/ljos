@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -4575,10 +4575,11 @@ async fn relay_forward_request(
 /// answered before the note was stored. A lock taken inside the task is not
 /// that order: the runtime may poll the later task first. The order is the
 /// order the lines were read, recorded in [`CALL_QUEUE`] before either task
-/// runs. A call that changes what this seat reads back waits for every such
-/// call read before it, and a read waits for those too. Reads still run
-/// beside each other, and every other tool, the guard included, waits for
-/// nothing.
+/// runs. HTTP assigns each ordered call its own place when the body is read,
+/// so two sessions that reuse a JSON-RPC id take two places. A call that
+/// changes what this seat reads back waits for every such call read before
+/// it, and a read waits for those too. Reads still run beside each other,
+/// and every other tool, the guard included, waits for nothing.
 static CALL_QUEUE: std::sync::Mutex<std::collections::VecDeque<QueuedCall>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static CALL_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
@@ -4609,23 +4610,41 @@ enum Order {
 }
 
 struct QueuedCall {
+    key: OrderKey,
+    /// JSON-RPC id the stdio order tests print. HTTP keys on `key`.
+    #[cfg_attr(not(test), allow(dead_code))]
     id: RequestId,
     kind: Order,
+    /// Permits that still keep this place. It leaves when the last one drops.
+    holders: u32,
 }
 
-/// Held until the answer is built. Dropped if the call is cancelled while
+/// One ordered call. Stdio uses the JSON-RPC id. HTTP uses a counter assigned
+/// when the body is read, so two sessions that reuse an id take two places.
+#[derive(Clone, PartialEq, Eq)]
+enum OrderKey {
+    Rpc(RequestId),
+    Slot(u64),
+}
+
+/// Kept until the answer is built. Dropped if the call is cancelled while
 /// it waits, so a place in the queue does not stay forever.
-struct OrderPermit {
-    id: Option<RequestId>,
+pub(crate) struct OrderPermit {
+    key: Option<OrderKey>,
 }
 
 impl Drop for OrderPermit {
     fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            release_call(&id);
+        if let Some(key) = self.key.take() {
+            release_holder(&key);
         }
     }
 }
+
+/// `_meta` key that carries an HTTP call's queue place to `call_tool`.
+const ORDER_META: &str = "io.github.leidarljos/order";
+
+static NEXT_ORDER: AtomicU64 = AtomicU64::new(1);
 
 fn call_order(name: &str) -> Order {
     if ORDERED_WRITES.contains(&name) {
@@ -4678,35 +4697,63 @@ fn call_queue() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Que
     CALL_QUEUE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn ensure_queued(id: &RequestId, order: Order) {
+fn ensure_queued(key: OrderKey, id: RequestId, order: Order) {
     let mut queue = call_queue();
-    let fresh = !queue.iter().any(|call| &call.id == id);
-    if fresh {
-        queue.push_back(QueuedCall {
-            id: id.clone(),
-            kind: order,
-        });
+    if queue.iter().any(|call| call.key == key) {
+        return;
     }
-    drop(queue);
-    // The answer has to leave in this same order. The handler lock drops
-    // before rmcp writes the bytes, and a fast refusal would otherwise
-    // pass a later call on the way out.
-    note_ordered_response(id);
+    queue.push_back(QueuedCall {
+        key,
+        id,
+        kind: order,
+        holders: 0,
+    });
 }
 
-fn release_call(id: &RequestId) {
+fn hold(key: OrderKey) -> OrderPermit {
     {
         let mut queue = call_queue();
-        if let Some(pos) = queue.iter().position(|call| &call.id == id) {
+        if let Some(call) = queue.iter_mut().find(|call| call.key == key) {
+            call.holders = call.holders.saturating_add(1);
+        }
+    }
+    OrderPermit { key: Some(key) }
+}
+
+fn release_holder(key: &OrderKey) {
+    let removed = {
+        let mut queue = call_queue();
+        let Some(pos) = queue.iter().position(|call| &call.key == key) else {
+            return;
+        };
+        if queue[pos].holders > 1 {
+            queue[pos].holders -= 1;
+            false
+        } else {
+            queue.remove(pos);
+            true
+        }
+    };
+    if removed {
+        CALL_WAKE.notify_waiters();
+    }
+}
+
+/// Drop a stdio place when its answer is written. HTTP places use [`OrderKey::Slot`].
+fn release_call(id: &RequestId) {
+    let key = OrderKey::Rpc(id.clone());
+    {
+        let mut queue = call_queue();
+        if let Some(pos) = queue.iter().position(|call| call.key == key) {
             queue.remove(pos);
         }
     }
     CALL_WAKE.notify_waiters();
 }
 
-fn call_may_run(id: &RequestId, order: Order) -> bool {
+fn call_may_run(key: &OrderKey, order: Order) -> bool {
     let queue = call_queue();
-    let Some(pos) = queue.iter().position(|call| &call.id == id) else {
+    let Some(pos) = queue.iter().position(|call| &call.key == key) else {
         return false;
     };
     match order {
@@ -4716,26 +4763,108 @@ fn call_may_run(id: &RequestId, order: Order) -> bool {
     }
 }
 
+fn slot_is_queued(slot: u64) -> bool {
+    let key = OrderKey::Slot(slot);
+    call_queue().iter().any(|call| call.key == key)
+}
+
 /// Wait until every ordered call read before this one has finished. A free
 /// tool does not queue. The permit is created before the wait, so cancelling
-/// the call gives the place up.
-async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
+/// the call gives the place up. `note_id` records stdio answer order.
+async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) -> OrderPermit {
     if order == Order::Free {
-        return OrderPermit { id: None };
+        return OrderPermit { key: None };
     }
-    ensure_queued(id, order);
-    let mut permit = Some(OrderPermit {
-        id: Some(id.clone()),
+    let queued_id = note_id.clone().unwrap_or_else(|| match &key {
+        OrderKey::Rpc(id) => id.clone(),
+        OrderKey::Slot(_) => RequestId::Number(0),
     });
+    ensure_queued(key.clone(), queued_id, order);
+    if let Some(id) = note_id.as_ref() {
+        // The answer has to leave in this same order. The handler lock drops
+        // before rmcp writes the bytes, and a fast refusal would otherwise
+        // pass a later call on the way out.
+        note_ordered_response(id);
+    }
+    let mut permit = Some(hold(key.clone()));
     let _stage = ljos_cli::tool_bound::stage("lock");
     loop {
         let mut notified = std::pin::pin!(CALL_WAKE.notified());
         notified.as_mut().enable();
-        if call_may_run(id, order) {
+        if call_may_run(&key, order) {
             return permit.take().expect("order permit");
         }
         notified.await;
     }
+}
+
+/// Wait until every ordered call read before this one has finished.
+/// The stdio order tests call this directly.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
+    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone())).await
+}
+
+/// The integer a JSON number stands for. `1.0` is an integer written as a
+/// float, which is the id `rmcp` accepts.
+fn integral_number(number: &serde_json::Number) -> Option<i64> {
+    if let Some(id) = number.as_i64() {
+        return Some(id);
+    }
+    if let Some(id) = number.as_u64() {
+        return i64::try_from(id).ok();
+    }
+    let value = number.as_f64()?;
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    if value.fract() != 0.0 || value.abs() >= MAX_EXACT {
+        return None;
+    }
+    Some(value as i64)
+}
+
+fn json_rpc_id(value: &serde_json::Value) -> Option<RequestId> {
+    match value {
+        serde_json::Value::Number(number) => integral_number(number).map(RequestId::Number),
+        serde_json::Value::String(text) => Some(RequestId::String(text.clone().into())),
+        _ => None,
+    }
+}
+
+fn take_order_slot(context: &mut rmcp::service::RequestContext<rmcp::RoleServer>) -> Option<u64> {
+    context
+        .meta
+        .remove(ORDER_META)
+        .and_then(|value| value.as_u64())
+}
+
+/// Queue one ordered `tools/call` from an HTTP body and stamp its place into
+/// `_meta`. `call_tool` reads that place and removes the key. A free tool
+/// and any other message return `None`. The place leaves the queue when the
+/// response body drops and the handler has returned.
+pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit)> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("method").and_then(|method| method.as_str()) != Some("tools/call") {
+        return None;
+    }
+    let name = value
+        .pointer("/params/name")
+        .and_then(serde_json::Value::as_str)?;
+    let order = call_order(name);
+    if order == Order::Free {
+        return None;
+    }
+    let id = json_rpc_id(value.get("id")?)?;
+    let slot = NEXT_ORDER.fetch_add(1, Ordering::Relaxed);
+    let params = value.get_mut("params")?.as_object_mut()?;
+    let meta = params
+        .entry("_meta".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    meta.as_object_mut()?
+        .insert(ORDER_META.to_string(), serde_json::Value::from(slot));
+    let rewritten = serde_json::to_vec(&value).ok()?;
+    let key = OrderKey::Slot(slot);
+    ensure_queued(key.clone(), id, order);
+    Some((rewritten, hold(key)))
 }
 
 /// One JSON-RPC line from the client. Every tool call counts as in flight
@@ -4765,7 +4894,8 @@ fn register_inbound_line(line: &[u8]) {
     crate::lifetime::call_read(&id);
     let order = call_order(&call.params.name);
     if order != Order::Free {
-        ensure_queued(&id, order);
+        ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order);
+        note_ordered_response(&id);
     }
 }
 
@@ -4834,6 +4964,19 @@ fn clarify_outbound(body: &[u8]) -> Vec<u8> {
 
 fn response_id(line: &[u8]) -> Option<RequestId> {
     let value = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+    id_of(&value)
+}
+
+/// A finished tool answer. A notification keeps its queue place.
+fn finished_call_id(line: &[u8]) -> Option<RequestId> {
+    let value = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+    if value.get("result").is_none() && value.get("error").is_none() {
+        return None;
+    }
+    id_of(&value)
+}
+
+fn id_of(value: &serde_json::Value) -> Option<RequestId> {
     match value.get("id")? {
         serde_json::Value::Number(number) => number.as_i64().map(RequestId::Number),
         serde_json::Value::String(text) => Some(RequestId::String(text.clone().into())),
@@ -4857,7 +5000,11 @@ impl OutState {
                 body.pop();
             }
             let line = clarify_outbound(&body);
-            if let Some(id) = response_id(&line[..line.len().saturating_sub(1)]) {
+            let bare = &line[..line.len().saturating_sub(1)];
+            if let Some(id) = finished_call_id(bare) {
+                release_call(&id);
+            }
+            if let Some(id) = response_id(bare) {
                 let queued = response_order().iter().any(|queued| queued == &id);
                 if queued {
                     self.held.push((id, line));
@@ -5205,49 +5352,60 @@ fn explained_bound(line: String) -> String {
 
 /// A tool result for a call that ran out of time. A protocol error is what
 /// a client renders as an internal error and then drops the tool list for.
-fn bound_tool_error(tool: &str, line: String) -> ServerResult {
-    ServerResult::CallToolResult(CallToolResult::error(vec![
+fn bound_call_error(tool: &str, line: String) -> rmcp::model::CallToolResponse {
+    CallToolResult::error(vec![
         ContentBlock::text(explained_bound(line)),
         ContentBlock::text(next_step(tool)),
-    ]))
+    ])
+    .into()
 }
 
-/// The rmcp service for ljos. A tool call claims its lifetime slot and
-/// queue place here, before rmcp applies request checks that may refuse
-/// the call before it reaches `call_tool`.
+/// The service both transports serve.
+///
+/// `call_tool` takes the call's queue place and its deadline, then runs
+/// [`LjosServer`]. Stdio has already queued the call in the order the line
+/// was read. HTTP queues an ordered call when the body is read.
 pub struct LjosService(pub LjosServer);
 
-impl rmcp::Service<rmcp::RoleServer> for LjosService {
-    async fn handle_request(
+impl ServerHandler for LjosService {
+    fn get_info(&self) -> ServerConfig {
+        ServerHandler::get_info(&self.0)
+    }
+
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        ServerHandler::supported_protocol_versions(&self.0)
+    }
+
+    async fn call_tool(
         &self,
-        request: ClientRequest,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<ServerResult, McpError> {
-        let name = match &request {
-            ClientRequest::CallToolRequest(call) => call.params.name.to_string(),
-            _ => return rmcp::Service::handle_request(&self.0, request, context).await,
-        };
+        request: rmcp::model::CallToolRequestParams,
+        mut context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let name = request.name.to_string();
         let tool = name.clone();
+        let inner = &self.0;
+        let id = context.id.clone();
+        let slot = take_order_slot(&mut context);
+        let (key, note_id) = match slot {
+            Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
+            _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),
+        };
         ljos_cli::tool_bound::scope(&name, async move {
             let budget =
                 ljos_cli::tool_bound::remaining().unwrap_or_else(ljos_cli::tool_bound::budget);
             let order = call_order(&tool);
-            let id = context.id.clone();
             let run = async move {
                 let _in_flight = crate::lifetime::call_in_flight(&id);
-                let _order = acquire_call_order(order, &id).await;
-                rmcp::Service::handle_request(&self.0, request, context).await
+                let _order = acquire_keyed(order, key, note_id).await;
+                ServerHandler::call_tool(inner, request, context).await
             };
             match tokio::time::timeout(budget, run).await {
-                // The handler already folded a recorded timeout into a tool
-                // result. A protocol error here is what a client shows as
-                // "internal error" and then drops the tool list for.
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(err)) => match ljos_cli::tool_bound::failure() {
-                    Some(line) => Ok(bound_tool_error(&tool, line)),
+                    Some(line) => Ok(bound_call_error(&tool, line)),
                     None => Err(err),
                 },
-                Err(_) => Ok(bound_tool_error(
+                Err(_) => Ok(bound_call_error(
                     &tool,
                     ljos_cli::tool_bound::timeout_line(),
                 )),
@@ -5256,20 +5414,60 @@ impl rmcp::Service<rmcp::RoleServer> for LjosService {
         .await
     }
 
-    async fn handle_notification(
+    async fn list_tools(
         &self,
-        notification: ClientNotification,
-        context: rmcp::service::NotificationContext<rmcp::RoleServer>,
-    ) -> Result<(), McpError> {
-        rmcp::Service::handle_notification(&self.0, notification, context).await
+        request: Option<PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        ServerHandler::list_tools(&self.0, request, context).await
     }
 
-    fn get_info(&self) -> ServerConfig {
-        rmcp::Service::<rmcp::RoleServer>::get_info(&self.0)
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        ServerHandler::get_tool(&self.0, name)
     }
 
-    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        rmcp::Service::<rmcp::RoleServer>::supported_protocol_versions(&self.0)
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CustomResult, McpError> {
+        ServerHandler::on_custom_request(&self.0, request, context).await
+    }
+
+    async fn on_initialized(&self, context: rmcp::service::NotificationContext<rmcp::RoleServer>) {
+        ServerHandler::on_initialized(&self.0, context).await
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        ServerHandler::list_resources(&self.0, request, context).await
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        ServerHandler::read_resource(&self.0, request, context).await
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        ServerHandler::list_prompts(&self.0, request, context).await
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        ServerHandler::get_prompt(&self.0, request, context).await
     }
 }
 

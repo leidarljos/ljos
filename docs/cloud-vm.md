@@ -161,6 +161,35 @@ ljos slot ISSUE ridley-review --model model-a --run "$AGENT_ID" --key "$RUN_KEY"
 
 `ljos panel ISSUE --cloud` writes one prompt file per persona under `--out` (default `panel`). Start one cloud seat from each file. The file sets `LJOS_SEAT` and `VISSUE_AGENT` to the persona's slug and `LJOS_TRACKER_GIT=push`, then says to run `ljos cloud up`, which appends the run id and mints the key. It says to load `~/.config/ljos/env` and cast the ballot `--as "$LJOS_SEAT"`, not `--as` the persona, so the ballot is the run seat's and the push check reads its slot. The slot line is `slot: SEAT model=FAMILY`. Families rotate `grok`, `opus`, `codex` in persona name order. The launcher signs `slot: SEAT model=FAMILY run=RUN` when the run id exists; this command records the line and does not sign it. The file also states the push rules: only the seat's named branches and develop, no ref under `cursor/`, no `gh pr create`, no `gh pr merge`, no force-push, no deleting a ref. It says the shell guard filters a command as it is written and does not see inside a script, that `ljos cloud up` installs no git hook, and that a push a script starts or a program that calls the GitHub API with the token needs a server-side ruleset. The brief is `ljos brief NAME ISSUE` on the seat after `cloud up`. The prompt file does not carry the pack. The tracker URL stays in the launcher's environment.
 
+## A throwaway tracker on the mesh
+
+A panel run can serve a copy of the tracker for that run alone.
+Clone the tracker, then start `ljos-mcp --listen ADDR:PORT --token-file PATH --tracker COPY --seat SEAT`.
+Point the seat's client at `http://ADDR:PORT/mcp` with header `Authorization: Bearer` set to the token in that file.
+The token file is mode 0600 and owned by the user running the process. A trailing CR LF or LF is dropped.
+`ADDR` is the address this process binds, such as the mesh address of this machine.
+A present `Origin` outside the allow list is 403. A loopback bind allows a loopback `Origin`.
+An unspecified bind allows this machine's hostname and each `--host` address in the `Host` header.
+`SIGTERM`, `SIGINT` and `SIGHUP` stop the listener accepting new connections.
+The call in progress writes its result. The process then flushes the batch window's notes and exits 0.
+From the main tracker, `git fetch COPY HEAD` and `git merge --ff-only FETCH_HEAD` bring the copy's commits back.
+A fast-forward updates the main tracker.
+When `issues.org` conflicts, `.gitattributes` sets `*.org merge=ljos-org`.
+The driver command is `ljos merge-org %O %A %B`.
+
+```json
+{
+  "mcpServers": {
+    "ljos": {
+      "url": "http://100.64.0.2:9/mcp",
+      "headers": {
+        "Authorization": "Bearer TOKEN"
+      }
+    }
+  }
+}
+```
+
 ## The cloud guard
 
 `ljos cloud up` writes the push allowlist the shell guard reads.

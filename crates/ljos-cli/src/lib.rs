@@ -60550,6 +60550,22 @@ fn reap_child(child: &mut std::process::Child) {
     }
 }
 
+/// Tool children of this process ignore `SIGINT` and `SIGHUP`.
+///
+/// `ljos-mcp --listen` sets this before it accepts. The child already
+/// leads its own process group. The ignored signals cover a stop that
+/// reaches that group, so the child can exit and flush its notes.
+static TOOL_CHILD_SHIELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make tool children ignore `SIGINT` and `SIGHUP`.
+pub fn shield_tool_children() {
+    TOOL_CHILD_SHIELD.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn tool_children_shielded() -> bool {
+    TOOL_CHILD_SHIELD.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// [`run_captured_as`] that stops the child at `deadline`. Stdout and
 /// stderr are drained while it runs, so a full pipe cannot stall it
 /// past the wait.
@@ -60602,10 +60618,22 @@ fn run_captured_within(
     }
     // The child leads its own group. A shell that sleeps in a grandchild
     // would otherwise keep the pipe open after the deadline, and the
-    // caller would sit there past it.
+    // caller would sit there past it. A shielded child also ignores
+    // `SIGINT` and `SIGHUP`, which a terminal sends to a foreground group.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        if tool_children_shielded() {
+            // SAFETY: `signal` runs in the forked child before exec and
+            // only changes that process's dispositions.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
         cmd.process_group(0);
     }
     let retryable = tracker_retryable_verb(bin, args);

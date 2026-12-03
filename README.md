@@ -262,6 +262,48 @@ tools, guard and memory first: `rule`, `prefer`, `remember`,
 {"mcpServers": {"ljos": {"type": "stdio", "command": "ljos-mcp", "args": [], "env": {}}}}
 ```
 
+`ljos-mcp --listen ADDR:PORT` serves the same tools over Streamable HTTP at `/mcp`.
+With no `--listen`, the server reads JSON-RPC from standard input.
+`--token-file PATH` is the bearer token. The file is a regular file of mode 0600 owned by the user running the process, and the process refuses to start otherwise.
+A trailing CR LF or LF in that file is dropped. A file larger than 4 KiB refuses to start.
+Every request carries `Authorization: Bearer` and that token.
+A missing credential is 401 with `WWW-Authenticate: Bearer realm="ljos-mcp"`.
+A presented token that does not match is 401 with `error="invalid_token"` on that challenge.
+A repeated or malformed `Authorization` header is 400 with `error="invalid_request"`.
+A present `Origin` outside the allow list is 403, before the bearer check and on every path.
+A missing `Origin` is allowed. A loopback bind allows `http://127.0.0.1:*`, `http://localhost:*` and `http://[::1]:*`.
+`--host NAME` adds one name to the `Host` allow list. Repeat the flag for each extra name.
+An unspecified bind (`0.0.0.0` or `::`) allows this machine's hostname and each `--host` value.
+`--seat NAME` is this process's seat, the same value as `LJOS_SEAT`.
+`--tracker DIR` is the tracker directory this process serves, the same value as `VISSUE_ROOT`.
+A panel serves a throwaway clone on the mesh for one run, then folds that clone's commits back into the main tracker.
+
+```json
+{
+  "mcpServers": {
+    "ljos": {
+      "url": "http://127.0.0.1:9/mcp",
+      "headers": {
+        "Authorization": "Bearer TOKEN"
+      }
+    }
+  }
+}
+```
+
+`SIGTERM`, `SIGINT` and `SIGHUP` stop the listener accepting new connections.
+The call in progress writes its result. The process then flushes the batch window's notes and exits 0.
+From the main tracker, fold the copy's commits back with:
+
+```sh
+git fetch /path/to/copy HEAD
+git merge --ff-only FETCH_HEAD
+```
+
+A fast-forward updates the main tracker.
+When `issues.org` conflicts, the tracker's `.gitattributes` sets `*.org merge=ljos-org`.
+The driver command is `ljos merge-org %O %A %B`.
+
 The official MCP Registry lists the server from the crates.io page of `ljos`, and checks this line there:
 
 - mcp-name: io.github.leidarljos/ljos

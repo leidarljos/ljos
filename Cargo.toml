@@ -17,9 +17,9 @@ homepage = "https://leidarljos.github.io"
 description = "Memory, a work tracker and a shell-command gate for coding runners over MCP and hooks."
 
 [workspace.dependencies]
-rmcp = { version = "3.9", features = ["server", "transport-io", "transport-async-rw", "macros", "elicitation"] }
+rmcp = { version = "3.9", features = ["server", "transport-io", "transport-async-rw", "transport-streamable-http-server", "macros", "elicitation"] }
 schemars = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "net", "signal", "sync", "time"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 packset-client = "0.18.1"
