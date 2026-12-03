@@ -307,3 +307,33 @@ fn seats_on_a_fresh_graph_never_fail_to_mint() {
         );
     }
 }
+
+/// A graph that holds other nodes but not this ticket's: the read says the
+/// id is unknown, and the seat mints and claims the node. The real
+/// claimdag answers, so a change in how it words an unknown id fails here.
+#[test]
+fn a_ticket_missing_from_a_populated_graph_is_minted_and_claimed() {
+    let world = World::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let seeded = Command::new(&world.claimdag)
+        .args(["--dir"])
+        .arg(world.graph())
+        .args(["upsert", "--id", &ljos_cli::work_id("demo-t01")])
+        .args(["--summary", "demo-t01"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{}", text(&seeded));
+    let unknown = world.node(TICKET);
+    assert!(unknown.contains("exit Some(1)"), "{unknown}");
+
+    let out = world.command("seat0", &["claim", TICKET]).output().unwrap();
+    let said = text(&out);
+
+    assert!(out.status.success(), "{said}");
+    assert!(!said.contains("could not read the node"), "{said}");
+    assert!(world.node(TICKET).contains(" claimed "), "{said}");
+}

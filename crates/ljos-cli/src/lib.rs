@@ -53613,8 +53613,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// issues directory is not added as a directory: that would stage a
 /// temporary or a lock a writer left beside the issue files. The marker
 /// and each finished per-issue file are added instead.
-/// ljos never removes `index.lock`. That file belongs to the git that
-/// created it.
+/// ljos never removes a live `index.lock`: that file belongs to the git
+/// that created it. One no git holds is moved aside and the commit retried
+/// (see [`set_aside_orphaned_index_lock`]).
 pub fn commit_paths(dir: &Path, paths: &[&str], message: &str) -> PathCommit {
     if let Err(why) = refuse_ljos_checkout(dir) {
         return PathCommit::Refused(why);
@@ -53800,7 +53801,10 @@ fn commit_paths_now(dir: &Path, paths: &[&str], message: &str) -> PathCommit {
     };
     let mut result = attempt();
     if result.is_err() {
-        if let Some(orphan) = orphaned_index_lock(dir) {
+        if let Some(moved) = set_aside_orphaned_index_lock(dir) {
+            crate::say_raw!("{moved}");
+            result = attempt();
+        } else if let Some(orphan) = orphaned_index_lock(dir) {
             return PathCommit::Refused(orphan);
         }
     }
@@ -54197,6 +54201,41 @@ const ORPHAN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// git process working in the checkout. A git killed outright leaves one,
 /// and every later commit fails on it until a person removes it.
 pub fn orphaned_index_lock(dir: &Path) -> Option<String> {
+    let (lock, top, age) = orphaned_index_lock_at(dir)?;
+    Some(format!(
+        "{} is {}s old and no git process runs in {}: a git killed while it held the index left it, and every commit here fails until it is removed (`rm {}`)",
+        lock.display(),
+        age.as_secs(),
+        top.display(),
+        lock.display()
+    ))
+}
+
+/// Move an orphaned `index.lock` (see [`orphaned_index_lock`]) aside to
+/// `index.lock.orphan-SECS` beside it, so the next git can take the index.
+/// The file is renamed, not removed, and the returned line says where it
+/// went. `None` when there is no orphan or the rename failed.
+pub fn set_aside_orphaned_index_lock(dir: &Path) -> Option<String> {
+    let (lock, top, age) = orphaned_index_lock_at(dir)?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = lock.with_file_name(format!("index.lock.orphan-{secs}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "renames a git index lock aside, not a git hook"
+    )]
+    std::fs::rename(&lock, &aside).ok()?;
+    Some(format!(
+        "tracker git: {} was {}s old and no git process ran in {}, so it was moved to {}\n",
+        lock.display(),
+        age.as_secs(),
+        top.display(),
+        aside.display()
+    ))
+}
+
+fn orphaned_index_lock_at(dir: &Path) -> Option<(PathBuf, PathBuf, std::time::Duration)> {
     let mut cmd = git_at(dir);
     cmd.args(["rev-parse", "--absolute-git-dir", "--show-toplevel"])
         .stdin(std::process::Stdio::null())
@@ -54216,13 +54255,7 @@ pub fn orphaned_index_lock(dir: &Path) -> Option<String> {
     if age < ORPHAN_AFTER || git_runs_in(&top) {
         return None;
     }
-    Some(format!(
-        "{} is {}s old and no git process runs in {}: a git killed while it held the index left it, and every commit here fails until it is removed (`rm {}`)",
-        lock.display(),
-        age.as_secs(),
-        top.display(),
-        lock.display()
-    ))
+    Some((lock, top, age))
 }
 
 /// Whether a git process on this machine works in `top`, by its working
@@ -60481,13 +60514,29 @@ fn stop_output_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
+        // SIGTERM first: git removes the lock files it holds (index.lock,
+        // a ref lock) when it is terminated, and leaves them when it is
+        // killed outright. A git left that way stops every later commit.
         // SAFETY: `pid` is the child's process group, started with
         // `process_group(0)`. The signal does not go to this process.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        let until = std::time::Instant::now() + STOP_GRACE;
+        while std::time::Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: as above. The group may hold a grandchild after the
+        // child itself exited.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     let _ = child.kill();
     reap_child(child);
 }
+
+/// How long a stopped command's group has after SIGTERM before SIGKILL.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Join `handle`. When it is still blocked because a grandchild holds the
 /// pipe, stop that group. An empty buffer is what a reader that never
@@ -65341,11 +65390,11 @@ mod tests {
     }
 
     /// An empty index.lock two minutes old, with no git working in the
-    /// checkout, is named with its path and age at once, instead of six
-    /// seconds of retries ending in git's `File exists`. A fresh one may
-    /// still be a live git's.
+    /// checkout, is moved aside and the write commits, instead of every
+    /// later write failing on git's `File exists`. A fresh one may still
+    /// be a live git's and is left alone.
     #[test]
-    fn an_orphaned_index_lock_is_named_plainly() {
+    fn an_orphaned_index_lock_is_moved_aside_and_the_write_commits() {
         let _env_read = crate::test_env_read_lock();
         let _env = env_guard();
         let dir = tempfile::tempdir().unwrap();
@@ -65373,11 +65422,27 @@ mod tests {
         std::env::set_var("LJOS_SEAT", "saddle");
         let started = std::time::Instant::now();
         let said = persist_tracker_file(&issues, "probe-a1b2", "claimed");
+        assert!(!lock.exists(), "the orphan is still in place: {said}");
+        let aside: Vec<_> = std::fs::read_dir(dir.path().join(".git"))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("index.lock.orphan-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "the orphan was not kept aside: {said}");
+        let log = crate::program("git")
+            .unwrap()
+            .arg("-C")
+            .arg(dir.path())
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
         assert!(
-            said.contains("index.lock is 1")
-                && said.contains("s old and no git process runs in")
-                && said.contains("`rm "),
-            "{said}"
+            String::from_utf8_lossy(&log.stdout).contains("probe-a1b2"),
+            "the write did not commit: {said}"
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
@@ -65387,6 +65452,30 @@ mod tests {
         for var in ["LJOS_TRACKER_GIT", "LJOS_SEAT"] {
             std::env::remove_var(var);
         }
+    }
+
+    /// A command stopped at its deadline gets SIGTERM before SIGKILL, so
+    /// a git can remove its index.lock on the way out.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_command_is_terminated_before_it_is_killed() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("terminated");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
+            mark.display()
+        );
+        let mut child = crate::program("sh")
+            .unwrap()
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        stop_output_group(&mut child);
+        assert!(mark.exists(), "the group was killed without a SIGTERM");
     }
 
     /// A tracker write sweeps whole-file temporaries an interrupted writer

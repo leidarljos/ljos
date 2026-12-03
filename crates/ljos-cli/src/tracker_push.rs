@@ -1228,6 +1228,11 @@ fn commit_attributes(root: &Path) -> Result<(), String> {
             Ok(()) => return Ok(()),
             Err(why) if crate::git_text_index_busy(&why) => {
                 if attempt == 0 {
+                    if let Some(moved) = crate::set_aside_orphaned_index_lock(root) {
+                        crate::say_raw!("{moved}");
+                        last = why;
+                        continue;
+                    }
                     if let Some(orphan) = crate::orphaned_index_lock(root) {
                         crate::note_deferred_paths(root, &[".gitattributes"]);
                         return Err(orphan);
