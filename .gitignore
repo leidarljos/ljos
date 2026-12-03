@@ -144,3 +144,6 @@ __pycache__/
 
 # Seat state. An empty or relative state home used to create this in a crate.
 /crates/*/ljos/
+
+# pixi environments
+.pixi/
