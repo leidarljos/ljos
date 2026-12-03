@@ -86,7 +86,7 @@ the group's weight. Above that settle, ``consensus`` prints what the
 seat ballots decide: the option every seat ballot names and the
 seat ballots it counted, or why it decides nothing, with the persona and
 judge ballots it left out. This is what the push check reads. With one active seat in ``vissue.toml``, that
-seat's own vote settles it. This is solo mode. The settle below is advice and decides no push.
+seat's own vote decides the push, and the single ballot must be a go. This is solo mode. The settle below is advice and decides no push.
 When trust rows exist, the standing beside the settle names the voters on
 this issue; the other names in the rows are counted, and ``--json`` lists
 them.

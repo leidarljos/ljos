@@ -33728,7 +33728,8 @@ pub fn cite_stands(cite: &str) -> std::result::Result<String, String> {
 const NOT_A_GO: &[&str] = &["revise", "reject", "block"];
 
 /// Whether `seat`'s own ballot on `rows` settles a protected push.
-/// One active seat is enough: that seat's choice is the consensus.
+/// One active seat is enough when that seat's ballots name one option
+/// and that option is a go. `revise`, `reject` and `block` leave the push refused.
 #[must_use]
 pub fn solo_vote_settles(seat: &str, rows: &[Value]) -> bool {
     let want = canonical_seat_name(seat);
@@ -33746,7 +33747,11 @@ pub fn solo_vote_settles(seat: &str, rows: &[Value]) -> bool {
                 .filter(|choice| !choice.is_empty())
         })
         .collect();
-    !choices.is_empty() && choices.iter().all(|choice| *choice == choices[0])
+    if choices.is_empty() || choices.iter().any(|choice| *choice != choices[0]) {
+        return false;
+    }
+    let choice = choices[0].to_ascii_lowercase();
+    !NOT_A_GO.contains(&choice.as_str())
 }
 
 fn protected_push_outcome(

@@ -538,7 +538,7 @@ mod tests {
     }
 
     /// [`crate::protected_push_outcome`] for a push, as a yes or no. One
-    /// name in the roster: that seat's own vote settles it. Two or more:
+    /// name in the roster: that seat's own go decides the push. Two or more:
     /// the ordinary quorum and `min(quorum, 2)` model families; a seat
     /// whose `family` returns nothing is a family of its own.
     fn settled(
@@ -567,6 +567,17 @@ mod tests {
         let quiet = vec![row("ada", "")];
         assert!(!settled(&one, &quiet, &none, "ada", 2, &own));
         assert!(!settled(&one, &[], &none, "ada", 2, &own));
+    }
+
+    /// One active seat whose ballot is `block` refuses the protected push.
+    #[test]
+    fn one_active_seat_block_refuses_the_push() {
+        let _env_read = crate::test_env_read_lock();
+        let one = vec!["ada".to_string()];
+        let blocked = vec![row("ada", "block")];
+        let none = std::collections::BTreeSet::new();
+        let own = |agent: &str| Some(agent.to_string());
+        assert!(!settled(&one, &blocked, &none, "ada", 2, &own));
     }
 
     #[test]
