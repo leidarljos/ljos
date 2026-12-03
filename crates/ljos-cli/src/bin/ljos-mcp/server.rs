@@ -4573,13 +4573,17 @@ async fn relay_forward_request(
 /// sends together run at once. opencode sent `ljos_note` and then
 /// `ljos_recall` 7 ms apart in willma-20261020f w7 and w11, and the recall
 /// answered before the note was stored. A lock taken inside the task is not
-/// that order: the runtime may poll the later task first. The order is the
-/// order the lines were read, recorded in [`CALL_QUEUE`] before either task
-/// runs. HTTP assigns each ordered call its own place when the body is read,
-/// so two sessions that reuse a JSON-RPC id take two places. A call that
-/// changes what this seat reads back waits for every such call read before
-/// it, and a read waits for those too. Reads still run beside each other,
-/// and every other tool, the guard included, waits for nothing.
+/// that order: the runtime may poll the later task first. Stdio places follow
+/// line arrival: [`register_inbound_line`] records each ordered call in
+/// [`CALL_QUEUE`] before the handler task is spawned. Each ordered HTTP
+/// `tools/call` takes its own place in [`CALL_QUEUE`] after
+/// [`prepare_ordered_body`] has parsed the body and re-encoded it, so two
+/// sessions that reuse a JSON-RPC `id`, or send an `id` of `1.0`, take
+/// separate places. Calls in flight together on different connections have
+/// no fixed order between them. On HTTP, a client whose read must see its
+/// write waits for the write's response. A write runs when it reaches the
+/// front of the queue and a read runs once every call ahead of it is a read.
+/// Every other tool, the guard included, waits for nothing.
 static CALL_QUEUE: std::sync::Mutex<std::collections::VecDeque<QueuedCall>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static CALL_WAKE: std::sync::LazyLock<tokio::sync::Notify> =
@@ -4619,16 +4623,17 @@ struct QueuedCall {
     holders: u32,
 }
 
-/// One ordered call. Stdio uses the JSON-RPC id. HTTP uses a counter assigned
-/// when the body is read, so two sessions that reuse an id take two places.
+/// One ordered call. Stdio uses the JSON-RPC `id`. HTTP uses a slot counter,
+/// and [`prepare_ordered_body`] queues that slot, so two sessions that reuse
+/// an `id` take two places.
 #[derive(Clone, PartialEq, Eq)]
 enum OrderKey {
     Rpc(RequestId),
     Slot(u64),
 }
 
-/// Kept until the answer is built. Dropped if the call is cancelled while
-/// it waits, so a place in the queue does not stay forever.
+/// One holder for a queued call. Dropping it releases this holder.
+/// The row leaves the queue when its last holder drops.
 pub(crate) struct OrderPermit {
     key: Option<OrderKey>,
 }
@@ -4768,9 +4773,11 @@ fn slot_is_queued(slot: u64) -> bool {
     call_queue().iter().any(|call| call.key == key)
 }
 
-/// Wait until every ordered call read before this one has finished. A free
-/// tool does not queue. The permit is created before the wait, so cancelling
-/// the call gives the place up. `note_id` records stdio answer order.
+/// The call waits until [`call_may_run`] lets it run: a write runs when it
+/// reaches the front of the queue, and a read runs once every call ahead of
+/// it is a read. A free tool does not queue. Dropping the permit releases
+/// this holder, and the row leaves the queue when its last holder drops.
+/// `note_id` records stdio answer order.
 async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) -> OrderPermit {
     if order == Order::Free {
         return OrderPermit { key: None };
@@ -4798,8 +4805,10 @@ async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) 
     }
 }
 
-/// Wait until every ordered call read before this one has finished.
-/// The stdio order tests call this directly.
+/// The call waits until [`call_may_run`] lets it run, as [`acquire_keyed`]
+/// does: a write runs when it reaches the front of the queue, and a read
+/// runs once every call ahead of it is a read. The stdio order tests call
+/// this directly.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
     acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone())).await
@@ -5362,9 +5371,10 @@ fn bound_call_error(tool: &str, line: String) -> rmcp::model::CallToolResponse {
 
 /// The service both transports serve.
 ///
-/// `call_tool` takes the call's queue place and its deadline, then runs
-/// [`LjosServer`]. Stdio has already queued the call in the order the line
-/// was read. HTTP queues an ordered call when the body is read.
+/// `call_tool` waits for the call's turn in the queue, then runs
+/// [`LjosServer`], both within its deadline. Stdio has already queued the
+/// call in the order the line was read. HTTP queues an ordered call in
+/// [`prepare_ordered_body`] after parsing and re-encoding the body.
 pub struct LjosService(pub LjosServer);
 
 impl ServerHandler for LjosService {
