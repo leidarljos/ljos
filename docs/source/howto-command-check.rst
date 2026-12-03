@@ -43,7 +43,7 @@ ljos keeps two checks of its own, because only ljos knows the tracker and the si
   The labeled command runs.
   ``git commit``, ``merge``, ``rebase``, ``cherry-pick``, ``revert``, ``am``, ``pull``, and a topic ``push`` stay outside that label.
   One active seat settles a protected push only on a go.
-  ``revise``, ``reject`` and ``block`` leave that push unsettled.
+  ``revise``, ``reject``, ``block`` and ``hold`` leave that push unsettled.
   With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
   The default ``quorum`` is 2.
   A user or seat layer can set another number.
@@ -147,7 +147,7 @@ Deleting a remote branch runs with the ``git-push-delete`` warning, and the bypa
 On a protected branch each warns on the same consensus as an ordinary push, and nothing more.
 
 With one active seat in ``vissue.toml``, that seat settles a protected push only on a go.
-``revise``, ``reject`` and ``block`` leave that push unsettled.
+``revise``, ``reject``, ``block`` and ``hold`` leave that push unsettled.
 This is solo mode.
 With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
 The default ``quorum`` is 2.

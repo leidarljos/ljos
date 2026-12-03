@@ -59,7 +59,7 @@ rows clear a protected push when they agree on an option that sends the work on,
 at least the quorum have voted, and another name has voted beside the
 pushing seat. With one active seat
 in ``vissue.toml``, that seat decides the push only when its single ballot
-is a go; ``revise``, ``reject`` and ``block`` do not settle.
+is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs.
 
 A row carries the domains it is scoped to. An unscoped row applies to
 every issue; a scoped row applies when one of its domains is a word of the
@@ -100,7 +100,7 @@ printed when it contains ``social power``. Above that settle, ``consensus`` prin
 named ballot decides, a persona ballot and a ``judge:`` ballot included,
 or why it decides nothing. This is what the push check reads. With one
 active seat in ``vissue.toml``, that seat decides the push only when its
-single ballot is a go; ``revise``, ``reject`` and ``block`` do not settle. This
+single ballot is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs. This
 is solo mode. The settle below is advice and decides no push.
 When trust rows exist, the standing beside the settle names the voters on
 this issue; the other names in the rows are counted, and ``--json`` lists

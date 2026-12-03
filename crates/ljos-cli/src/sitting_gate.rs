@@ -582,6 +582,16 @@ mod tests {
         assert!(!settled(&one, &blocked, &none, "ada", 2));
     }
 
+    /// One active seat whose only ballot is `hold` leaves the protected push unsettled.
+    #[test]
+    fn one_active_seat_hold_leaves_the_push_unsettled() {
+        let _env_read = crate::test_env_read_lock();
+        let one = vec!["ada".to_string()];
+        let held = vec![row("ada", "hold")];
+        let none = std::collections::BTreeSet::new();
+        assert!(!settled(&one, &held, &none, "ada", 2));
+    }
+
     #[test]
     fn two_active_seats_keep_the_quorum() {
         let _env_read = crate::test_env_read_lock();

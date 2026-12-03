@@ -33514,12 +33514,12 @@ pub fn cite_stands(cite: &str) -> std::result::Result<String, String> {
     Err(format!("{cite} is not a tracker issue"))
 }
 
-/// Options a panel settles on that send the work back instead of on.
-const NOT_A_GO: &[&str] = &["revise", "reject", "block"];
+/// Options a panel settles on that leave the push unsettled, so it warns and runs.
+const NOT_A_GO: &[&str] = &["revise", "reject", "block", "hold"];
 
 /// Whether `seat`'s own ballot on `rows` settles a protected push.
 /// One active seat is enough when that seat's ballots name one option
-/// and that option is a go. `revise`, `reject` and `block` leave the push refused.
+/// and that option is a go. `revise`, `reject`, `block` and `hold` leave the push unsettled.
 #[must_use]
 pub fn solo_vote_settles(seat: &str, rows: &[Value]) -> bool {
     let want = canonical_seat_name(seat);
@@ -33630,7 +33630,7 @@ fn protected_decision(
     let d = seats_decide(issue, counted, personas, pusher)?;
     if NOT_A_GO.contains(&d.choice.trim().to_ascii_lowercase().as_str()) {
         return Err(format!(
-            "the ballots on {issue} decide {}, which sends the work back rather than on; counted {}",
+            "the ballots on {issue} decide {}, a no-go, so the push stays unsettled; counted {}",
             d.choice, d.counted
         ));
     }
@@ -85780,7 +85780,7 @@ lesson, due yesterday, seat ada
         let back = [ballot("inky", "Revise"), ballot("flint", "Revise")];
         assert_eq!(
             decide(&back, "inky", 2).unwrap_err(),
-            "the ballots on surf-ab12 decide Revise, which sends the work back rather than on; \
+            "the ballots on surf-ab12 decide Revise, a no-go, so the push stays unsettled; \
              counted inky for Revise, flint for Revise"
         );
         assert_eq!(

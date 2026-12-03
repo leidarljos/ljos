@@ -151,7 +151,7 @@ The two checks ljos keeps
   The labeled command runs.
   ``git commit``, ``merge``, ``rebase``, ``cherry-pick``, ``revert``, ``am``, ``pull``, and a topic ``push`` stay outside that label.
   One active seat settles a protected push only on a go.
-  ``revise``, ``reject`` and ``block`` leave that push unsettled.
+  ``revise``, ``reject``, ``block`` and ``hold`` leave that push unsettled.
   With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
   The default ``quorum`` is 2.
   A user or seat layer can set another number.
@@ -205,7 +205,7 @@ from a seat it does not list is refused.
 
 - ``ljos seat add NAME`` writes the seat's row in ``vissue.toml``.
 - Solo mode: when ``vissue.toml`` lists one active seat, that seat settles a protected push only on a go.
-  ``revise``, ``reject`` and ``block`` leave that push unsettled.
+  ``revise``, ``reject``, ``block`` and ``hold`` leave that push unsettled.
   With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
   The default ``quorum`` is 2.
   A user or seat layer can set another number.
