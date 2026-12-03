@@ -4766,10 +4766,11 @@ fn slot_is_queued(slot: u64) -> bool {
     call_queue().iter().any(|call| call.key == key)
 }
 
-/// The call waits until [`call_may_run`] lets it run: a write runs when it
-/// reaches the front of the queue, and a read runs once every call ahead of
-/// it is a read. A free tool does not queue. Dropping the permit releases
-/// this holder, and the row leaves the queue when its last holder drops.
+/// [`Order::Free`] returns at once. A write or a read waits until
+/// [`call_may_run`] lets it run: a write runs when it reaches the front of
+/// the queue, and a read runs once every call ahead of it is a read. A free
+/// tool does not queue. Dropping the permit releases this holder, and the
+/// row leaves the queue when its last holder drops.
 /// `note_id` records stdio answer order.
 async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) -> OrderPermit {
     if order == Order::Free {
@@ -5366,7 +5367,8 @@ fn bound_call_error(tool: &str, line: String) -> rmcp::model::CallToolResponse {
 ///
 /// `call_tool` waits for the call's turn in the queue, then runs
 /// [`LjosServer`], both within its deadline. Stdio has already queued the
-/// call in the order the line was read. HTTP queues an ordered call in
+/// ordered call in the order the line was read. A free tool is not queued.
+/// HTTP queues an ordered call in
 /// [`prepare_ordered_body`] after parsing and re-encoding the body.
 pub struct LjosService(pub LjosServer);
 
@@ -5389,6 +5391,12 @@ impl ServerHandler for LjosService {
         let inner = &self.0;
         let id = context.id.clone();
         let slot = take_order_slot(&mut context);
+        // `OrderKey::Rpc` runs when `take_order_slot` gives no slot or
+        // `slot_is_queued` is false. That arm keys the call by its JSON-RPC
+        // id as `OrderKey::Rpc`, the key `register_inbound_line` uses for
+        // an ordered stdio call.
+        // `prepare_ordered_body` queues its slot before the handler, so a
+        // number that is not queued is not that slot.
         let (key, note_id) = match slot {
             Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
             _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),

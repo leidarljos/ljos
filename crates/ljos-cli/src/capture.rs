@@ -886,10 +886,9 @@ fn latest_words(text: &str) -> Latest {
 
 /// Whether `text` is the person's words: whole clauses of the prompt they
 /// sent last ([`quotes`]), within [`LATEST_PROMPT_SECS`], and the file
-/// still matches the bind the hook wrote for this runner session. Four
-/// words or more, so "use bun" alone is not taken as a quote. A file
-/// written without that bind does not count. A runner with no positive
-/// record of the prompt is not this: see [`unverified_latest_prompt`].
+/// still matches the bind the hook wrote for this runner session
+/// ([`note_latest_prompt_from`]). Four words or more, so "use bun" alone is not
+/// taken as a quote. A file written without that bind does not count.
 #[must_use]
 pub fn said_in_latest_prompt(text: &str) -> bool {
     matches!(latest_words(text), Latest::Said)
