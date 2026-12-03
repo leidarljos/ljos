@@ -5347,7 +5347,14 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     if named_slug.is_empty() || named_slug == "runner" || omitted_actor_name(&named_slug) {
         return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
     }
-    let known = seat_roster(&named_slug);
+    // A seat in the configured roster already has an authoritative name.
+    // Only an unlisted seat needs the historical claim holders.
+    let roster = tracker_roster();
+    let known = if roster.contains(&named_slug) {
+        roster
+    } else {
+        seat_roster(&named_slug)
+    };
     // The initialized connection names its own seat even when this tracker
     // has only historical holders. A different name still needs the roster.
     let slug = if let Some(seat) = listed_harness_seat(&named_slug) {

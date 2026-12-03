@@ -5208,7 +5208,7 @@ fn explained_bound(line: String) -> String {
 fn bound_tool_error(tool: &str, line: String) -> ServerResult {
     ServerResult::CallToolResult(CallToolResult::error(vec![
         ContentBlock::text(explained_bound(line)),
-        ContentBlock::text(next_step(tool)),
+        ContentBlock::text(failure_next(tool)),
     ]))
 }
 
@@ -6904,6 +6904,17 @@ mod tests {
             .await
             .expect("a commit is not refused");
         assert_eq!(out.0.verdict, "allow");
+    }
+
+    #[test]
+    fn timed_out_guard_returns_a_refusal_and_retry_instruction() {
+        let ServerResult::CallToolResult(result) =
+            bound_tool_error("ljos_guard_check", "ljos_guard_check timed out".into())
+        else {
+            panic!("expected a tool result");
+        };
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.content[1].as_text().unwrap().text, failure_next("ljos_guard_check"));
     }
 
     #[tokio::test]
