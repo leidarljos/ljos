@@ -1,11 +1,11 @@
 //! The ranking reads each ticket once, and the page it builds is the page
 //! the per-call ranking built.
 //!
-//! [`develop`] is that per-call ranking, kept as it was except that the
-//! seat and the tracker come from a [`Here`] instead of the process, and
-//! that it ends with the same [`weigh_projects`](super::weigh_projects)
-//! step, judged per call. The tracker here is generated: ids, titles,
-//! notes and seats are made up.
+//! [`develop`] reads each ticket on the call and places rows by the same
+//! coverage order. The seat and the tracker come from a [`Here`], and the
+//! copy ends with the same [`weigh_projects`](super::weigh_projects) step,
+//! judged per call. The tracker here is generated: ids, titles, notes and
+//! seats are made up.
 
 use super::{merge_records, Here};
 use packset_client::Hit;
@@ -247,6 +247,39 @@ mod develop {
             };
             stamp_ticket(hit, rec, facts, &scope, &mine);
         }
+        let asked = crate::word_rank::QueryTerms::of(query);
+        let covered: Vec<Vec<String>> = hits
+            .iter()
+            .map(|hit| {
+                if is_ticket_hit(hit) {
+                    if let Some(rec) = hit.id.as_deref().and_then(|id| index.get(id).copied()) {
+                        return super::super::covered_in(&asked, &search_blob(rec));
+                    }
+                }
+                super::super::covered_in(&asked, &hit.text)
+            })
+            .collect();
+        let scores = super::super::idf_weights(&covered);
+        let mut weights = BTreeMap::<String, f64>::new();
+        for (hit, score) in hits.iter().zip(scores) {
+            if let Some(id) = hit.id.clone() {
+                weights.insert(id, score);
+            }
+        }
+        let weight = |hit: &Hit| -> f64 {
+            hit.id
+                .as_deref()
+                .and_then(|id| weights.get(id))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let recency = |hit: &Hit| {
+            hit.id
+                .as_deref()
+                .and_then(|id| known.get(id))
+                .map(|facts| facts.recency(&mine))
+                .unwrap_or(0)
+        };
         let mut lead = Vec::new();
         let mut owned = Vec::new();
         let mut home = Vec::new();
@@ -278,23 +311,9 @@ mod develop {
             }
         }
         owned.sort_by(|left, right| {
-            let recency = |hit: &Hit| {
-                hit.id
-                    .as_deref()
-                    .and_then(|id| known.get(id))
-                    .map(|facts| facts.recency(&mine))
-                    .unwrap_or(0)
-            };
-            let cover = |hit: &Hit| {
-                hit.id
-                    .as_deref()
-                    .and_then(|id| index.get(id).copied())
-                    .map(|rec| ticket_coverage(query, rec))
-                    .unwrap_or(0)
-            };
-            recency(right)
-                .cmp(&recency(left))
-                .then_with(|| cover(right).cmp(&cover(left)))
+            weight(right)
+                .total_cmp(&weight(left))
+                .then_with(|| recency(right).cmp(&recency(left)))
                 .then_with(|| left.id.cmp(&right.id))
         });
         demote_unrelated(&mut open, &index, &scope, query);
@@ -320,14 +339,34 @@ mod develop {
                 far: Vec::new(),
             }
         };
+        let mut tail = Vec::new();
+        for hit in owned {
+            tail.push((0u8, hit));
+        }
+        for hit in home {
+            tail.push((0, hit));
+        }
+        for hit in weighed.owned {
+            tail.push((0, hit));
+        }
+        for hit in open {
+            tail.push((1, hit));
+        }
+        for hit in away {
+            tail.push((2, hit));
+        }
+        for hit in weighed.far {
+            tail.push((2, hit));
+        }
+        tail.sort_by(|left, right| {
+            weight(&right.1)
+                .total_cmp(&weight(&left.1))
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| recency(&right.1).cmp(&recency(&left.1)))
+        });
         let mut ordered = Vec::new();
         ordered.extend(lead);
-        ordered.extend(owned);
-        ordered.extend(home);
-        ordered.extend(weighed.owned);
-        ordered.extend(open);
-        ordered.extend(away);
-        ordered.extend(weighed.far);
+        ordered.extend(tail.into_iter().map(|(_, hit)| hit));
         *hits = ordered;
     }
 
@@ -1009,9 +1048,9 @@ fn long_mixed_queries_cost_work_linear_in_words_and_tickets() {
 
 /// `ljos search "LTO metatensor link"` on seat amsel-paper, word ranked
 /// because memory was busy: nine of ten rows were other repos' tickets
-/// that share one word. The seat's project comes first, a project the
-/// query names and another repo's ticket with every word follow, and the
-/// matches from other repos that miss a word are last.
+/// that share one word. The closest title stays first. A row that covers
+/// more of the query comes next. Among rows that cover the same words,
+/// this seat's rows come first.
 #[test]
 fn the_seats_project_comes_before_one_word_matches_from_other_repos() {
     let _env_read = crate::test_env_read_lock();
@@ -1089,17 +1128,17 @@ fn the_seats_project_comes_before_one_word_matches_from_other_repos() {
         placed,
         [
             "amsel-paper-lto",
+            "chem-0002",
+            "amsel-paper-figs",
             "mem-mine",
             "mem-cam",
-            "amsel-paper-figs",
+            "ljos-0007",
+            "media-0008",
             "metatensor-0001",
-            "chem-0002",
             "Kiln-0003",
             "Kiln-0004",
             "docs-site-0005",
             "ljos-0006",
-            "ljos-0007",
-            "media-0008",
             "media-0009",
             "vissue-0010",
         ]
@@ -1123,9 +1162,8 @@ fn the_seats_project_comes_before_one_word_matches_from_other_repos() {
         "a project the query names still comes first: {unplaced:?}"
     );
 
-    // The seat filed two of the other repos' one-word matches. They are its
-    // own rows, so they follow its memories and stay ahead of another
-    // seat's rows. The rest of those projects still weigh less.
+    // The seat filed two of the one-word matches. They cover the same
+    // words as another seat's copies, so they come first among those copies.
     let filed = records_filed(&["Kiln-0003", "ljos-0007"]);
     let own_filed = page_of(&filed, &["amsel-paper"]);
     say!("page with two filed by amsel-paper: {own_filed:?}");
@@ -1133,17 +1171,17 @@ fn the_seats_project_comes_before_one_word_matches_from_other_repos() {
         own_filed,
         [
             "amsel-paper-lto",
-            "mem-mine",
-            "Kiln-0003",
-            "ljos-0007",
-            "mem-cam",
-            "amsel-paper-figs",
-            "metatensor-0001",
             "chem-0002",
+            "amsel-paper-figs",
+            "ljos-0007",
+            "mem-mine",
+            "mem-cam",
+            "media-0008",
+            "Kiln-0003",
+            "metatensor-0001",
             "Kiln-0004",
             "docs-site-0005",
             "ljos-0006",
-            "media-0008",
             "media-0009",
             "vissue-0010",
         ]

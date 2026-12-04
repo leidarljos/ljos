@@ -912,7 +912,9 @@ pub struct SearchArgs {
     #[serde(default)]
     pub as_of: Option<String>,
     /// Lowest score to return. A score runs from 0 to 100. Omit for 34.
-    /// `0` returns every row, including a weak word match.
+    /// On a search of now, another seat's row that does not name the subject
+    /// stays off under cosine 0.66 even at 0, because `drop_weak_cross_seat`
+    /// still applies. A dated `as_of` search does not apply that cosine line.
     #[serde(default)]
     pub min_score: Option<f64>,
     /// Keep this project's tickets and lessons, and lessons that name no
@@ -1731,14 +1733,26 @@ pub struct LearnPage {
 
 /// The reading `ljos_search` returns. A row carries a score and no checks
 /// fraction, so the sentence does not mention one.
+///
+/// `seat_ahead` is a call with `project` and no `as_of` whose tracker
+/// merge reordered the page. Closer rows come first, and among equally
+/// close rows this seat's rows come first. A call with no `project`, a
+/// call with `as_of`, and a tracker that did not reorder leave it false,
+/// and this seat's rows come first.
 fn mcp_search_reading(n: usize, seat_ahead: bool) -> &'static str {
     if n == 0 {
         "Nothing matched."
     } else if seat_ahead {
-        "The first row is the closest match, and this seat's rows come before another seat's. The score on a row runs from 0 to 100. It is not whether the sentence is true. A later line on the same matter replaces an earlier one."
+        "Closer rows come first. Among equally close rows, this seat's rows come first. The score on a row runs from 0 to 100. It is not whether the sentence is true. A later line on the same matter replaces an earlier one."
     } else {
-        "The first row is the closest match. The score on a row runs from 0 to 100. It is not whether the sentence is true."
+        "This seat's rows come first. The score on a row runs from 0 to 100. It is not whether the sentence is true."
     }
+}
+
+/// Closer rows are the reading when `project` is set, the call is not
+/// dated, and the tracker merge reordered the page.
+fn mcp_seat_ahead(project: bool, dated: bool, reordered: bool) -> bool {
+    project && !dated && reordered
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -2419,7 +2433,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this at the start of any task, before reading code or files, with the topic in a few words. It returns rows of what this seat and other seats learned, each with a score from 0 to 100. The score ranks the match and does not say the claim is true. This seat's rows come first, and another seat's row appears only when it names the subject. An empty list means nothing matched. When the encoder or the pack is busy or still starting, the reading says the rows are word matches, and a repeat call ranks them. A failure means the pack writer is down, so call ljos_doctor. Pass as_of to ask what the seat knew at an earlier time, min_score to change the cutoff (34 by default, 0 returns every row), and project to keep one project's tickets and lessons. Each row has id, kind, label, text, score and ts.",
+        description = "Call this at the start of any task, with the topic in a few words. It returns rows of what this seat and other seats learned. The score runs from 0 to 100 and is how well the stored text matched. It is not the page order, and it does not say the claim is true. With project, when the tracker orders the page, the page order is coverage and closer rows come first, and on equal coverage this seat's rows come first. Otherwise this seat's rows come first. On a search of now, another seat's row appears when it covers at least half the distinctive query terms, rounded up, and names the subject, when it shares a distinctive word and its cosine is at least 0.66, or when it shares no word, is the encoder's first hit, and its cosine is at least 0.80. When the pack is busy or still starting, the reading says the rows are word matches. A failure means the pack writer is down, so call ljos_doctor. Pass as_of to ask what the seat knew at an earlier time, min_score to change the cutoff (34 by default; on a search of now, another seat's row that does not name the subject stays off under cosine 0.66 even at 0). A dated as_of search does not apply that cosine line. Pass project to keep one project's tickets and lessons. Each row has id, kind, label, text, score, ts, age and from.",
         annotations(
             title = "Search the pack",
             read_only_hint = true,
@@ -2511,8 +2525,9 @@ impl LjosServer {
             .as_of
             .as_deref()
             .is_some_and(|at| !at.trim().is_empty());
+        let mut reordered = false;
         if project.is_some() && !dated {
-            ljos_cli::ticket_search::merge(&mut hits, &args.query);
+            reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
         }
         ljos_cli::conceal_search_noise(&mut hits, false);
         if let Some(name) = project.as_deref() {
@@ -2543,7 +2558,7 @@ impl LjosServer {
         } else {
             mcp_search_reading(
                 hits.len(),
-                args.as_of.as_deref().is_none_or(|at| at.trim().is_empty()),
+                mcp_seat_ahead(project.is_some(), dated, reordered),
             )
             .to_string()
         };
@@ -7626,11 +7641,32 @@ ticked day-ord2\n";
         for seat_ahead in [true, false] {
             let reading = mcp_search_reading(1, seat_ahead);
             assert!(!reading.contains("Place 1"), "{reading}");
-            assert!(
-                reading.starts_with("The first row is the closest match"),
-                "{reading}"
-            );
+            let start = if seat_ahead {
+                "Closer rows come first"
+            } else {
+                "This seat's rows come first"
+            };
+            assert!(reading.starts_with(start), "{reading}");
         }
         assert_eq!(mcp_search_reading(0, false), "Nothing matched.");
+        assert_eq!(mcp_search_reading(0, true), "Nothing matched.");
+        // No project: this seat's rows come first. Project with a tracker
+        // that ordered the page: closer rows. Project with an empty
+        // tracker, and any as_of call: this seat's rows come first.
+        assert!(!mcp_seat_ahead(false, false, false));
+        assert!(!mcp_seat_ahead(false, false, true));
+        assert!(mcp_seat_ahead(true, false, true));
+        assert!(!mcp_seat_ahead(true, false, false));
+        assert!(!mcp_seat_ahead(true, true, true));
+        assert!(!mcp_seat_ahead(true, true, false));
+        let closer = mcp_search_reading(2, mcp_seat_ahead(true, false, true));
+        assert!(closer.starts_with("Closer rows come first"), "{closer}");
+        let seat = mcp_search_reading(2, mcp_seat_ahead(false, false, false));
+        assert!(seat.starts_with("This seat's rows come first"), "{seat}");
+        assert!(!seat.contains("Closer rows"), "{seat}");
+        let dated = mcp_search_reading(2, mcp_seat_ahead(true, true, true));
+        assert!(dated.starts_with("This seat's rows come first"), "{dated}");
+        let empty = mcp_search_reading(2, mcp_seat_ahead(true, false, false));
+        assert!(empty.starts_with("This seat's rows come first"), "{empty}");
     }
 }

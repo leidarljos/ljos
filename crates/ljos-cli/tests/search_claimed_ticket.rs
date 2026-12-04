@@ -3,7 +3,7 @@
 //!
 //! The encoder ranks titles. `sign-in` then matches every sign-in title,
 //! and the claimed ticket, whose title does not say those words, used to
-//! fall off the page. The header says this seat's rows come first.
+//! fall off the page. The header says closer rows come first.
 
 ljos_test_boot::harness!();
 
@@ -224,7 +224,9 @@ fn a_claimed_ticket_with_matching_notes_outranks_generic_sign_in_titles() {
         "the page was not ranked by meaning:\n{said}"
     );
     assert!(
-        stdout.contains("This seat's rows come first."),
+        stdout.contains(
+            "Closer rows come first. Among equally close rows, this seat's rows come first."
+        ),
         "the header does not say what the order does:\n{said}"
     );
     let ours = stdout

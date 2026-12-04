@@ -5,29 +5,37 @@
 //! `Nothing relevant was found.` This module reads the tracker after that
 //! ranking, on the word path and the encoder path alike.
 //!
-//! A title match comes before a notes match. An exact title, or one a word
-//! or a typo away, is placed first. The printed text is the title. The id
-//! is the ticket id, which `ljos recall` accepts.
+//! An exact title, or one a word or a typo away, stays first. That lead is
+//! ordered by project only, so the equal-coverage keys apply to every other
+//! row. When the tracker orders the page, every other row is ordered by
+//! coverage, the sum of page-local `word_rank::idf` of the query terms it
+//! covers. The printed text is the title. The id is the ticket id, which
+//! `ljos recall` accepts.
 //!
 //! The encoder ranks a stored title, so `sign-in` sits next to every other
-//! sign-in title and a ticket whose body or notes hold the query never
-//! moves. After the merge, a ticket this seat filed, claimed, or noted is
-//! placed with this seat's rows when its title, body or notes match. The
-//! newest note weighs more than an older one. A ticket in a project this
-//! seat works in comes before another project's ticket that only shares a
-//! generic word such as docs, release, or video.
+//! sign-in title. After the merge, an exact or near title stays first.
+//! On equal coverage, this seat's rows come first, then a newer filing,
+//! claim, or note from this seat, then a nearer project, then the earlier
+//! order. A ticket this
+//! seat filed, claimed, or noted, whose title, body or notes cover two
+//! query terms, is added to the page by `ensure_matches`, and then it
+//! competes on that coverage.
 //!
 //! The seat's own project is the one `LJOS_PROJECT`, the checkout or
 //! `vissue identity` names, and the repo it runs in. That project and a
 //! project the query names are nearest, then a project the seat's facts
-//! name, then any other. A ticket in a farther project comes after nearer
-//! ones in its group. When it also misses a query word it leaves the
-//! group: the seat's own ticket goes after the seat's memories, and any
-//! other goes to the end of the page. That is the word match from another
-//! repo that shares one word.
+//! name, then any other. Among rows with the same coverage, the same seat
+//! group and the same recency, a nearer project stays ahead of a farther
+//! one. A ticket that misses a query word moves down in that earlier order.
 //!
-//! Another seat's ticket stays after this seat's rows. That is the line
-//! the page prints, that this seat's rows come before another seat's.
+//! When a meaning search reorders the page, the line is `Closer rows come
+//! first. Among equally close rows, this seat's rows come first.` On a
+//! word page the CLI prints `The first row is the closest match.` An empty
+//! tracker, or one that cannot be read, returns before that order, so
+//! this seat's rows come first and the line is `This seat's rows come
+//! first.`
+//! `--as-of`, `--source-machine`, `--source-seat` and `--import-id`
+//! skip this merge, so this seat's rows come first on those pages.
 //!
 //! A pack row with no `seat:` tag is this seat's memory: the pack stamps
 //! another seat when the row is theirs. A ticket is not that store. Who
@@ -67,6 +75,9 @@ struct Found {
 pub struct LoadedClaims {
     by_id: BTreeMap<String, Claim>,
     complete: bool,
+    /// The coverage order ran. False when the tracker was empty or could
+    /// not be read, and when the query was empty.
+    reordered: bool,
 }
 
 /// The claim on the heading search kept for one id.
@@ -90,6 +101,12 @@ pub(crate) enum LoadedClaim<'a> {
 }
 
 impl LoadedClaims {
+    /// Whether [`merge`] ordered the page by coverage.
+    #[must_use]
+    pub fn reordered(&self) -> bool {
+        self.reordered
+    }
+
     pub(crate) fn claim(&self, id: &str, seat: &str) -> Option<LoadedClaim<'_>> {
         let seat = crate::canonical_seat_name(seat);
         match self.by_id.get(id) {
@@ -109,12 +126,17 @@ impl LoadedClaims {
 /// Insert tracker tickets that match `query`.
 ///
 /// Exact and near titles go in front of the memories already ranked, so
-/// they stay first after the limit cut. Other title matches, then notes
-/// matches, follow those memories. `hits` is unchanged when the tracker
-/// has no match, or when it cannot be read.
+/// they stay first after the limit cut. That lead is ordered by project
+/// only, so the equal-coverage keys apply to every other row. When the
+/// tracker orders the page, every other row is ordered by coverage, the
+/// sum of page-local `word_rank::idf` of the query terms it covers. On
+/// equal coverage this seat's rows come first, then a newer filing, claim,
+/// or note from this seat, then a nearer project, then the earlier order.
+/// `hits` is unchanged when the tracker has no match, or when it cannot
+/// be read.
 pub fn merge(hits: &mut Vec<Hit>, query: &str) -> LoadedClaims {
-    let (records, claims) = tickets();
-    merge_records(hits, query, &records, Here::current);
+    let (records, mut claims) = tickets();
+    claims.reordered = merge_records(hits, query, &records, Here::current);
     claims
 }
 
@@ -160,9 +182,9 @@ fn merge_records(
     query: &str,
     records: &[IssueRec],
     here: impl FnOnce() -> Here,
-) {
+) -> bool {
     if query.trim().is_empty() {
-        return;
+        return false;
     }
     let tickets = read_tickets(records, query);
     let mut found = collect_records(&tickets);
@@ -192,7 +214,7 @@ fn merge_records(
     // The pack may already have returned these tickets, ranked by the
     // title embedding. Who filed, claimed, or noted them still has to
     // move them, including a match the title embedding never returned.
-    place_rows(hits, &tickets, here);
+    place_rows(hits, &tickets, query, here)
 }
 
 fn score_intrinsic(rows: &mut [Found]) {
@@ -440,6 +462,7 @@ fn tickets() -> (Vec<IssueRec>, LoadedClaims) {
         LoadedClaims {
             by_id: claims,
             complete,
+            reordered: false,
         },
     )
 }
@@ -461,8 +484,7 @@ fn each_note(heading: &vissue_core::IssueHeading, mut each: impl FnMut(&str)) {
     }
 }
 
-#[cfg(test)]
-fn notes_text(heading: &vissue_core::IssueHeading) -> String {
+fn joined_notes(heading: &vissue_core::IssueHeading) -> String {
     let mut notes = String::new();
     each_note(heading, |text| {
         if text.is_empty() {
@@ -477,15 +499,24 @@ fn notes_text(heading: &vissue_core::IssueHeading) -> String {
 }
 
 /// Title, body and logbook notes, which is what a lexical match reads.
-#[cfg(test)]
-fn search_blob(rec: &IssueRec) -> String {
-    let notes = notes_text(&rec.heading);
+fn match_text(rec: &IssueRec) -> String {
+    let notes = joined_notes(&rec.heading);
     let title = rec.heading.title.trim();
     if notes.is_empty() {
         title.to_string()
     } else {
         format!("{title}\n{notes}")
     }
+}
+
+#[cfg(test)]
+fn notes_text(heading: &vissue_core::IssueHeading) -> String {
+    joined_notes(heading)
+}
+
+#[cfg(test)]
+fn search_blob(rec: &IssueRec) -> String {
+    match_text(rec)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,7 +694,7 @@ fn project_rank(rec: &IssueRec, scope: &Scope, named: bool, anchored: bool) -> u
 /// The ticket rows [`weigh_projects`] moved out of their groups.
 struct Weighed {
     /// This seat's own tickets that miss a query word, outside its nearest
-    /// project. They stay ahead of another seat's rows.
+    /// project. On equal coverage they stay ahead of another seat's rows.
     owned: Vec<Hit>,
     /// Other tickets that miss a query word, outside the nearest project.
     far: Vec<Hit>,
@@ -671,8 +702,10 @@ struct Weighed {
 
 /// Another project weighs less than this seat's own. Within each group a
 /// ticket in a nearer project comes first. A ticket outside the nearest
-/// project that misses a query word leaves its group: this seat's own goes
-/// after this seat's memories, and any other goes to the end of the page.
+/// project that misses a query word leaves its group. That order is the
+/// earlier order an equal-coverage tie keeps. The matching owned bucket
+/// comes before this seat's memories, and only the weak owned bucket
+/// follows those memories.
 ///
 /// `judge` gives a ticket row its [`project_rank`] and whether it covers
 /// every query word. Other rows are left in place.
@@ -861,26 +894,105 @@ fn demote_unrelated(rows: &mut Vec<Hit>, index: &BTreeMap<&str, &Ticket<'_>>, sc
     *rows = keep;
 }
 
-/// Exact and near titles stay first. Then a ticket this seat filed, claimed,
-/// or noted, when the title, body, or notes match. The newest of those facts
-/// is first. Then this seat's memories, and a ticket in the one-seat roster.
-/// Then tickets nobody's facts name. Another seat's rows are last.
+/// Query terms `text` covers. [`Cover`] skips a token that cannot match,
+/// which is how a long log stays cheap.
+fn covered_in(query: &QueryTerms, text: &str) -> Vec<String> {
+    let one = [query];
+    let mut cover = Cover::of(&one);
+    cover.read(text);
+    query.covered(&cover)
+}
+
+/// Query terms one row covers. A ticket reads its title, body and notes.
+/// A memory reads its text.
+fn hit_terms(query: &QueryTerms, hit: &Hit, index: &BTreeMap<&str, &Ticket<'_>>) -> Vec<String> {
+    if is_ticket_hit(hit) {
+        if let Some(ticket) = hit.id.as_deref().and_then(|id| index.get(id).copied()) {
+            return covered_in(query, &match_text(ticket.rec));
+        }
+    }
+    covered_in(query, &hit.text)
+}
+
+/// Sum of IDF for each covered query term. `n` is the number of rows on
+/// the page, and document frequency is how many of those rows cover the term.
+fn idf_weights(covered: &[Vec<String>]) -> Vec<f64> {
+    let n = covered.len() as f64;
+    let mut df = BTreeMap::<&str, usize>::new();
+    for row in covered {
+        let mut seen = BTreeSet::new();
+        for term in row {
+            if seen.insert(term.as_str()) {
+                *df.entry(term.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    covered
+        .iter()
+        .map(|row| {
+            let mut seen = BTreeSet::new();
+            let mut sum = 0.0;
+            for term in row {
+                if seen.insert(term.as_str()) {
+                    sum += crate::word_rank::idf(n, df.get(term.as_str()).copied().unwrap_or(0));
+                }
+            }
+            sum
+        })
+        .collect()
+}
+
+fn coverage_by_id(
+    query: &str,
+    hits: &[Hit],
+    index: &BTreeMap<&str, &Ticket<'_>>,
+) -> BTreeMap<String, f64> {
+    let asked = QueryTerms::of(query);
+    let covered: Vec<Vec<String>> = hits
+        .iter()
+        .map(|hit| hit_terms(&asked, hit, index))
+        .collect();
+    let weights = idf_weights(&covered);
+    let mut by_id = BTreeMap::new();
+    for (hit, weight) in hits.iter().zip(weights) {
+        if let Some(id) = hit.id.clone() {
+            by_id.insert(id, weight);
+        }
+    }
+    by_id
+}
+
+/// Exact and near titles stay first. That lead is ordered by project only,
+/// so the equal-coverage keys apply to every other row. When the tracker
+/// orders the page, every other row is ordered by coverage, the sum of
+/// page-local `word_rank::idf` of the query terms it covers. On equal
+/// coverage this seat's rows come first, then a newer filing, claim, or
+/// note from this seat, then a nearer project, then the earlier order.
+/// Owned rows are sorted by weight, recency, then id before that stable
+/// sort.
 ///
-/// An untagged ticket is not put in this seat's group. It sits before a row
-/// that names another seat, so the header stays true, and a project this
-/// seat works in still outranks an unrelated ticket that only shares a
-/// generic word. A farther project's ticket comes after a nearer one, and
-/// one that misses a query word moves down; see [`weigh_projects`].
-fn place_rows(hits: &mut Vec<Hit>, tickets: &[Ticket<'_>], here: impl FnOnce() -> Here) {
+/// An untagged ticket is not this seat's, unless the tracker roster names
+/// only this seat. On equal coverage a strong untagged ticket sits before
+/// a row that names another seat. An untagged weak ticket moves into group
+/// 2 with the other seats. A nearer project stays ahead of a farther one
+/// when the coverage, the seat group and the recency are equal. A ticket
+/// that misses a query word moves down in that earlier order; see
+/// [`weigh_projects`].
+fn place_rows(
+    hits: &mut Vec<Hit>,
+    tickets: &[Ticket<'_>],
+    query: &str,
+    here: impl FnOnce() -> Here,
+) -> bool {
     if tickets.is_empty() {
-        return;
+        return false;
     }
     let here = here();
     let mine = here.mine.as_str();
     let scope = scope_of(tickets, &here);
     ensure_matches(hits, tickets, mine, &scope);
     if hits.is_empty() {
-        return;
+        return false;
     }
     let index = by_id(tickets);
     let known = facts_by_id(tickets);
@@ -896,6 +1008,21 @@ fn place_rows(hits: &mut Vec<Hit>, tickets: &[Ticket<'_>], here: impl FnOnce() -
         };
         stamp_ticket(hit, ticket.rec, facts, &scope, mine);
     }
+    let weights = coverage_by_id(query, hits, &index);
+    let weight = |hit: &Hit| -> f64 {
+        hit.id
+            .as_deref()
+            .and_then(|id| weights.get(id))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let recency = |hit: &Hit| {
+        hit.id
+            .as_deref()
+            .and_then(|id| known.get(id))
+            .map(|facts| facts.recency(mine))
+            .unwrap_or(0)
+    };
     let mut lead = Vec::new();
     let mut owned = Vec::new();
     let mut home = Vec::new();
@@ -927,22 +1054,9 @@ fn place_rows(hits: &mut Vec<Hit>, tickets: &[Ticket<'_>], here: impl FnOnce() -
         }
     }
     owned.sort_by(|left, right| {
-        let recency = |hit: &Hit| {
-            hit.id
-                .as_deref()
-                .and_then(|id| known.get(id))
-                .map(|facts| facts.recency(mine))
-                .unwrap_or(0)
-        };
-        let cover = |hit: &Hit| {
-            hit.id
-                .as_deref()
-                .and_then(|id| index.get(id))
-                .map_or(0, |ticket| ticket.cover)
-        };
-        recency(right)
-            .cmp(&recency(left))
-            .then_with(|| cover(right).cmp(&cover(left)))
+        weight(right)
+            .total_cmp(&weight(left))
+            .then_with(|| recency(right).cmp(&recency(left)))
             .then_with(|| left.id.cmp(&right.id))
     });
     demote_unrelated(&mut open, &index, &scope);
@@ -966,23 +1080,45 @@ fn place_rows(hits: &mut Vec<Hit>, tickets: &[Ticket<'_>], here: impl FnOnce() -
             far: Vec::new(),
         }
     };
-    let mut ordered = Vec::with_capacity(
-        lead.len()
-            + owned.len()
+    let mut tail = Vec::with_capacity(
+        owned.len()
             + home.len()
             + weighed.owned.len()
             + open.len()
             + away.len()
             + weighed.far.len(),
     );
+    // 0 is this seat, 1 is open, 2 is another seat. Equal coverage keeps
+    // that order, which is the order the buckets already have.
+    for hit in owned {
+        tail.push((0u8, hit));
+    }
+    for hit in home {
+        tail.push((0, hit));
+    }
+    for hit in weighed.owned {
+        tail.push((0, hit));
+    }
+    for hit in open {
+        tail.push((1, hit));
+    }
+    for hit in away {
+        tail.push((2, hit));
+    }
+    for hit in weighed.far {
+        tail.push((2, hit));
+    }
+    tail.sort_by(|left, right| {
+        weight(&right.1)
+            .total_cmp(&weight(&left.1))
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| recency(&right.1).cmp(&recency(&left.1)))
+    });
+    let mut ordered = Vec::with_capacity(lead.len() + tail.len());
     ordered.extend(lead);
-    ordered.extend(owned);
-    ordered.extend(home);
-    ordered.extend(weighed.owned);
-    ordered.extend(open);
-    ordered.extend(away);
-    ordered.extend(weighed.far);
+    ordered.extend(tail.into_iter().map(|(_, hit)| hit));
     *hits = ordered;
+    true
 }
 
 #[cfg(test)]

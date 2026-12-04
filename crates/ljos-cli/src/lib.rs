@@ -12434,8 +12434,9 @@ fn alias_bridge(text: &str, cue: &str) -> u8 {
 }
 
 /// Indices of the rows [`most_relevant`] may keep, best match first.
-/// The printed page does not use this order. It keeps the pack's fused
-/// order and only moves this seat ahead of another seat.
+/// The printed page does not use this order. The tracker page reorders
+/// by coverage after the pack order. Equal coverage keeps this seat's
+/// rows first.
 fn relevance_order<H: std::borrow::Borrow<Hit>>(rows: &[H], cue: &str) -> Vec<usize> {
     let texts: Vec<&str> = rows.iter().map(|h| h.borrow().text.as_str()).collect();
     let docs: Vec<Tokens> = texts.iter().map(|text| match_token_stream(text)).collect();
@@ -56000,16 +56001,32 @@ pub fn calibrate(project: &str, rounds: usize) -> Result<Vec<Trust>> {
 
 /// What `ljos search --explain` prints above the rows.
 ///
-/// `seat_ahead` is a meaning search: this seat's rows come first, so a
-/// meaning score does not order the page. A word search leaves it false.
-/// The human page does not print either number. Empty and nonempty are
-/// different facts.
+/// `seat_ahead` is a meaning search whose tracker page reordered the rows.
+/// Closer rows come first, and among equally close rows this seat's rows
+/// come first. `kept_seat` is `--as-of` or a source filter. Those pages
+/// skip the tracker merge, so this seat's rows come first. `seat_kept` is
+/// a merge that returned before ordering the page, which is an empty
+/// tracker or one that could not be read, so this seat's rows come first.
+/// A word search leaves `seat_ahead` false. When the tracker did order
+/// that page, the line says the first row is the closest match. The human
+/// page does not print either number. Empty and nonempty are different facts.
 #[must_use]
-pub fn search_reading(n: usize, seat_ahead: bool) -> &'static str {
+pub fn search_reading(
+    n: usize,
+    seat_ahead: bool,
+    kept_seat: bool,
+    seat_kept: bool,
+) -> &'static str {
     if n == 0 {
         "Nothing matched."
+    } else if kept_seat {
+        "This seat's rows come first. `--as-of`, `--source-machine`, `--source-seat` and `--import-id` skip the tracker, so that order stays. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true."
+    } else if seat_kept && seat_ahead {
+        "This seat's rows come first. CombMNZ fuses the word and meaning ballots, MMR diversifies them, and FSRS scales them by retrievability. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true."
+    } else if seat_kept {
+        "This seat's rows come first. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true."
     } else if seat_ahead {
-        "The first row is the closest match, and this seat's rows come first. CombMNZ fuses the word and meaning ballots, MMR diversifies them, and FSRS scales them by retrievability. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true. A later line on the same matter replaces an earlier one."
+        "Closer rows come first. Among equally close rows, this seat's rows come first. CombMNZ fuses the word and meaning ballots, MMR diversifies them, and FSRS scales them by retrievability. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true. A later line on the same matter replaces an earlier one."
     } else {
         "The first row is the closest match. A score from 0 to 100 is how well the sentence matched. The fraction is how many stored checks picked this row. Neither says whether the text is true."
     }
@@ -56120,7 +56137,11 @@ pub fn format_search_stored_with_flags_and_claims(
 ) -> String {
     let now = now_utc();
     let mine = seat_name();
-    let reading = search_reading(hits.len(), seat_ahead);
+    let kept_seat = scan::kept_seat_page(extra_flags);
+    // An empty or unreadable tracker returns before the coverage order,
+    // and the page is still this seat's rows first.
+    let seat_kept = claims.is_some_and(|loaded| !loaded.reordered());
+    let reading = search_reading(hits.len(), seat_ahead, kept_seat, seat_kept);
     let mut owned: Vec<(String, String, Option<String>, bool)> = Vec::new();
     for hit in hits {
         let local = hit.labels.iter().any(|label| label == "kept-local");
@@ -56167,6 +56188,7 @@ pub fn format_search_stored_with_flags_and_claims(
             query,
             reading,
             seat_ahead,
+            seat_kept,
             store: &refs,
             width,
         },
@@ -95348,7 +95370,7 @@ lesson, due yesterday, seat ada
             "",
             "an empty page does not say the rows were matched by the fused rank"
         );
-        let explained = search_reading(1, true);
+        let explained = search_reading(1, true, false, false);
         for method in ["CombMNZ", "MMR", "FSRS"] {
             assert!(explained.contains(method), "{explained}");
         }
@@ -98009,12 +98031,56 @@ lesson, due yesterday, seat ada
         let plain = format_hits(&hits, false, crate::output_wrap::Width::FIXED);
         assert_eq!(
             plain,
-            "shown 1 of 1.\nThe first row is the closest match. This seat's rows come first.\n\npreference\n  Use pnpm instead of npm.\n  place 1, 2 of 3 checks, id id-24\n"
+            "shown 1 of 1.\nCloser rows come first. Among equally close rows, this seat's rows come first.\n\npreference\n  Use pnpm instead of npm.\n  place 1, 2 of 3 checks, id id-24\n"
+        );
+        assert!(plain.contains("Closer rows come first"), "{plain}");
+        let dated = format_search_stored_with_flags(
+            &hits,
+            hits.len(),
+            false,
+            false,
+            "pnpm",
+            true,
+            &[],
+            &["--as-of".into(), "2026-01-01".into()],
+            crate::output_wrap::Width::FIXED,
+        );
+        assert_eq!(
+            dated.lines().nth(1),
+            Some("This seat's rows come first."),
+            "{dated}"
+        );
+        let sourced = format_search_stored_with_flags(
+            &hits,
+            hits.len(),
+            false,
+            true,
+            "pnpm",
+            true,
+            &[],
+            &["--source-seat".into(), "ada".into()],
+            crate::output_wrap::Width::FIXED,
         );
         assert!(
-            plain.contains("The first row is the closest match"),
-            "{plain}"
+            sourced.contains("This seat's rows come first."),
+            "{sourced}"
         );
+        assert!(sourced.contains("skip the tracker"), "{sourced}");
+        assert!(sourced.contains("so that order stays"), "{sourced}");
+        let unordered = search_reading(1, true, false, true);
+        assert!(
+            unordered.starts_with("This seat's rows come first."),
+            "{unordered}"
+        );
+        assert!(!unordered.contains("--as-of"), "{unordered}");
+        assert!(!unordered.contains("Closer rows"), "{unordered}");
+        assert!(unordered.contains("CombMNZ"), "{unordered}");
+        let word_kept = search_reading(1, false, false, true);
+        assert!(
+            word_kept.starts_with("This seat's rows come first."),
+            "{word_kept}"
+        );
+        assert!(!word_kept.contains("CombMNZ"), "{word_kept}");
         assert!(!plain.contains("score"), "{plain}");
         assert!(plain.contains("2 of 3 checks"), "{plain}");
         assert!(plain.contains("Use pnpm instead of npm."), "{plain}");

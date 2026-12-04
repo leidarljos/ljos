@@ -101,7 +101,7 @@ Search and recall treat every session of one runner as one family. The second se
    matched by words (encoder not installed), so run
    `cargo install --locked packset-embed`.
    shown 1 of 1.
-   The first row is the closest match.
+   This seat's rows come first.
 
    lesson, from an agent, today
      Measure the files before picking a codec.
@@ -111,7 +111,7 @@ Search and recall treat every session of one runner as one family. The second se
    matched by words (encoder not installed), so run
    `cargo install --locked packset-embed`.
    shown 1 of 1.
-   The first row is the closest match.
+   This seat's rows come first.
 
    lesson, from an agent, today, from claude-f2pu9d56g0
      Measure the files before picking a codec.

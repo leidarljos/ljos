@@ -3,7 +3,7 @@ stderr:
 Matched by meaning and words.
 stdout:
 shown 10 of 19. Run `ljos search kiln -n 19` to see all 19.
-The first row is the closest match. This seat's rows come first.
+Closer rows come first. Among equally close rows, this seat's rows come first.
 
 lesson, from an agent, today, ticket demo-kiln
   The damper sticks when the kiln is cold.

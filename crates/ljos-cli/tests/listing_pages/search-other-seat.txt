@@ -3,7 +3,7 @@ stderr:
 Matched by the memory search.
 stdout:
 shown 2 of 2.
-The first row is the closest match. This seat's rows come first.
+Closer rows come first. Among equally close rows, this seat's rows come first.
 
 ticket demo-tile
   Glaze the tile after reading

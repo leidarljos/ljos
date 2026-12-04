@@ -992,21 +992,36 @@ enum Cmd {
     /// `-p PROJECT` keeps that project's tickets and lessons, and lessons that name no project.
     /// An unknown name exits 1 and names the projects.
     ///
-    /// This seat's hits come first. Another seat's hit is kept when it names
-    /// the subject, or when the encoder's cosine reaches 0.66. The cosine is
-    /// how close the stored text is to the query, from 0 to 1. A generic word
-    /// is not the subject. Another seat then needs a high similarity. A short list
+    /// Closer rows come first when the tracker orders the page, and among
+    /// equally close rows this seat's rows come first. `--as-of`,
+    /// `--source-machine`, `--source-seat` and `--import-id` skip the
+    /// tracker, so this seat's rows come first on those pages. An empty
+    /// tracker, or one that cannot be read, keeps this seat's rows first.
+    /// On a search of now, another seat's row appears when it covers at
+    /// least half the distinctive query terms, rounded up, and names the
+    /// subject, when it shares a distinctive word and its cosine is at
+    /// least 0.66, or when it shares no word, is the encoder's first hit,
+    /// and its cosine is at least 0.80. A single shared alias is not enough
+    /// for that half, though a shared alias still names the subject and
+    /// can appear at cosine 0.80 without being that first hit. A word
+    /// ranking keeps a half-coverage row without naming the subject.
+    /// The cosine, from 0 to 1, is how close the stored text is. A short list
     /// is not padded with a weaker cross-seat hit. When those were the only
     /// rows, the line is `Nothing relevant was found.` No match-mode line is
-    /// printed on that empty page. A tracker ticket whose
-    /// title matches is included, and then one whose body or notes match. An exact or
-    /// near-exact title is the first row, while the encoder is loading and
-    /// after. A ticket this seat filed, claimed, or noted, whose title, body
-    /// or notes cover two query terms, is placed with this seat's rows. The
-    /// newest note weighs more than an older one. A ticket in a project this
-    /// seat works in comes before another project's ticket that only shares a
-    /// generic word such as docs, release, or video. A ticket with no seat
-    /// tag is not this seat's, unless the tracker roster names only this seat.
+    /// printed on that empty page. A ticket is included when its title, body
+    /// or notes cover the query. A title that shares only one common word
+    /// with a longer query is left out. A distinctive word, or two shared
+    /// words, still matches. The notes band needs every query term. An exact
+    /// or near title leads and is ordered by project only, while the encoder
+    /// is loading and after, so the equal-coverage keys apply to every other
+    /// row. When the tracker orders the page, every other row is ordered by
+    /// coverage, the sum of page-local `word_rank::idf` of the query terms
+    /// the row covers. On equal coverage, this seat's rows come first, then
+    /// a newer filing, claim, or note from this seat, then a nearer project,
+    /// then the earlier order. A ticket this seat filed, claimed, or noted,
+    /// whose title, body or notes cover two query terms, is added to the
+    /// page. A ticket with no seat tag is not this seat's, unless the tracker
+    /// roster names only this seat.
     /// The row names the ticket id and the title, so `ljos recall ID`
     /// opens it. The page names the place and the checks. It does not print
     /// the ranker score.
@@ -1023,12 +1038,21 @@ enum Cmd {
     /// `--json` adds `suggestion`
     /// with the command the line names, and leaves the other fields as they
     /// are. A row that does not name a subject word is left out when its
-    /// score is under `--min-score`. A score runs from 0 to 100. A row that only
-    /// shares a stopword or a common weak word is left out. `--min-score 0`
-    /// prints every row. When that floor removes every row, the line is
-    /// `No relevant matches for "QUERY".` and it names `--min-score 0`.
-    /// A meaning row from another seat that only shares a generic word is
-    /// left out unless the encoder's similarity is high.
+    /// score is under `--min-score`. A score runs from 0 to 100. On a search
+    /// of now, at the default floor, a row that shares only a stopword is
+    /// left out; when the query also names a distinctive term, a row that
+    /// shares only a common weak word stays off under cosine 0.66 for this
+    /// seat and under 0.80 for another seat; a query made only of weak
+    /// words keeps a covered row whose score clears the floor; another
+    /// seat's row that shares no word stays off unless it is the encoder's
+    /// first hit and its cosine is at least 0.80. On a search of now,
+    /// another seat's row that does not name the subject stays off under
+    /// cosine 0.66 even at `--min-score 0`, because `drop_weak_cross_seat`
+    /// still applies. On a meaning ranking, a dated `--as-of` search does
+    /// not read the cosine, so that line does not keep such a row. A word
+    /// ranking skips `drop_weak_cross_seat`. When that floor removes every
+    /// row, the line is `No relevant matches for "QUERY".` and it names
+    /// `--min-score 0`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
     /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
     /// When it answers, the rows are ranked by meaning. When it stays
@@ -1103,7 +1127,7 @@ enum Cmd {
         /// Include failed commands. They are stored as attempts and left out of the default list.
         #[arg(long)]
         attempts: bool,
-        /// Lowest score to keep. 34 when omitted. 0 prints every row, including a weak word match.
+        /// Lowest score to keep. 34 when omitted. On a search of now, another seat's row that does not name the subject stays off under cosine 0.66 even at 0, because `drop_weak_cross_seat` still applies. On a meaning ranking, a dated `--as-of` search does not read the cosine, so that line does not keep such a row. A word ranking skips `drop_weak_cross_seat`.
         #[arg(long, value_name = "SCORE", default_value = "34")]
         min_score: f64,
         /// Only this project's tickets and lessons, plus lessons that name no project.
@@ -6425,8 +6449,8 @@ fn run_command() -> Result<()> {
                 );
             }
             // A word ranking re-scores the rows it was given. The fused
-            // path keeps the pack's order, and this seat's rows come
-            // before another seat's.
+            // path keeps the pack's order. The tracker page reorders by
+            // coverage after that pack order.
             let (mut close_miss, unrelated) = if ranking.mode == "lexical" {
                 let missed = match ljos_cli::word_rank::order_hits(&mut hits, &asked, attempts) {
                     ljos_cli::word_rank::WordList::NoClose { suggest } => Some(suggest),

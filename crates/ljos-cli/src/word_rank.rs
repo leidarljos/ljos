@@ -47,11 +47,11 @@ const COMMON_ROWS: usize = 4;
 /// those are what a query is often about.
 const STOP: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "did",
-    "do", "does", "for", "from", "had", "has", "have", "if", "in", "into", "is", "it", "its",
-    "just", "me", "more", "most", "my", "no", "not", "of", "on", "or", "our", "please", "should",
-    "so", "than", "that", "the", "their", "them", "then", "there", "these", "this", "those", "to",
-    "too", "was", "we", "were", "what", "when", "where", "which", "who", "will", "with", "would",
-    "you", "your",
+    "do", "does", "for", "from", "had", "has", "have", "id", "if", "in", "into", "is", "it", "its",
+    "just", "me", "more", "most", "my", "no", "not", "of", "ok", "on", "or", "our", "please",
+    "should", "so", "than", "that", "the", "their", "them", "then", "there", "these", "this",
+    "those", "to", "too", "up", "us", "vs", "was", "we", "were", "what", "when", "where", "which",
+    "who", "will", "with", "would", "you", "your",
 ];
 
 /// What one search row is ranked on. `own` is this seat, or a row with no seat.
@@ -328,16 +328,27 @@ fn hit_blob(hit: &Hit) -> String {
     blob
 }
 
+/// Whether every raw word the query shares with `text` is a stopword or a
+/// fragment too short to name a subject. A version concept from the query
+/// that shares a term with `text` names that version, and this returns false.
 fn shares_only_stopwords(query: &str, text: &str) -> bool {
+    if concepts(query)
+        .iter()
+        .any(|term| is_version_token(term) && shares_term(term, text))
+    {
+        return false;
+    }
     let have: std::collections::BTreeSet<String> = raw_words(text).into_iter().collect();
     let shared: Vec<String> = raw_words(query)
         .into_iter()
         .filter(|word| have.contains(word))
         .collect();
     !shared.is_empty()
-        && shared
-            .iter()
-            .all(|word| is_stop(word) || word.chars().count() < 3)
+        && shared.iter().all(|word| {
+            is_stop(word)
+                || word.chars().count() < 2
+                || (word.chars().count() < 3 && word.chars().any(|ch| !ch.is_alphabetic()))
+        })
 }
 
 fn raw_words(text: &str) -> Vec<String> {
@@ -960,12 +971,112 @@ fn concepts(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// A version is digits joined by `.`, with an optional leading `v`.
+/// `0.13.7`, `1.99.1` and `v0.13.7` are versions. A bare integer is not.
+fn is_version_token(token: &str) -> bool {
+    let rest = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    if rest.is_empty() {
+        return false;
+    }
+    let chars: Vec<(usize, char)> = rest.char_indices().collect();
+    version_end(&chars, 0).is_some_and(|end| end == rest.len())
+}
+
+/// Byte index where a version starting at `start` ends, when it has at
+/// least two numeric groups. The end may sit before the last character.
+fn version_end(chars: &[(usize, char)], start: usize) -> Option<usize> {
+    let mut index = start;
+    if index >= chars.len() || !chars[index].1.is_ascii_digit() {
+        return None;
+    }
+    while index < chars.len() && chars[index].1.is_ascii_digit() {
+        index += 1;
+    }
+    let mut groups = 1usize;
+    while index < chars.len() && chars[index].1 == '.' {
+        let dot = index;
+        index += 1;
+        let digits = index;
+        while index < chars.len() && chars[index].1.is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits {
+            index = dot;
+            break;
+        }
+        groups += 1;
+    }
+    if groups < 2 {
+        return None;
+    }
+    Some(chars.get(index).map(|(at, _)| *at).unwrap_or_else(|| {
+        let (at, ch) = chars[index - 1];
+        at + ch.len_utf8()
+    }))
+}
+
+/// Version spans in one token, lowercased. A leading `v` after a boundary
+/// is its own span and the digits are a second span, so `0.13.7` covers
+/// `v0.13.7`. A version matches as a whole: `10.13.7` is not `0.13.7`.
+fn version_spans(token: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = token.char_indices().collect();
+    let mut spans = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let boundary = index == 0 || !chars[index - 1].1.is_ascii_alphanumeric();
+        let mut number = index;
+        let mut with_v = false;
+        if boundary
+            && chars[index].1.eq_ignore_ascii_case(&'v')
+            && chars
+                .get(index + 1)
+                .is_some_and(|(_, ch)| ch.is_ascii_digit())
+        {
+            with_v = true;
+            number = index + 1;
+        }
+        let end =
+            if (with_v || boundary) && number < chars.len() && chars[number].1.is_ascii_digit() {
+                version_end(&chars, number)
+            } else {
+                None
+            };
+        if let Some(end) = end {
+            let start = if with_v {
+                chars[index].0
+            } else {
+                chars[number].0
+            };
+            spans.push(token[start..end].to_lowercase());
+            if with_v {
+                spans.push(token[chars[number].0..end].to_lowercase());
+            }
+            index = chars
+                .iter()
+                .position(|(at, _)| *at >= end)
+                .unwrap_or(chars.len());
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
 fn keep_concept(token: &str) -> bool {
-    if token.is_empty() || token.chars().all(|c| c.is_ascii_digit()) {
+    if token.is_empty() {
+        return false;
+    }
+    if is_version_token(token) {
+        return true;
+    }
+    if token.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
     let letters = token.chars().filter(|c| c.is_alphabetic()).count();
-    if letters >= 3 {
+    if letters >= 3 || (letters == 2 && token.chars().all(|c| c.is_alphabetic())) {
         let flat = token
             .chars()
             .filter(|c| c.is_alphanumeric())
@@ -1306,6 +1417,14 @@ impl Words {
                 sink.content(&self.word, self.slot);
             }
         });
+        for span in version_spans(raw) {
+            let Some(first) = span.chars().next() else {
+                continue;
+            };
+            if span.len() <= sink.longest() && sink.wants(first) {
+                sink.term(&span);
+            }
+        }
         if content == 0 && letters < 3 {
             self.slot = self.slot.saturating_add(1);
             return;
@@ -1370,6 +1489,10 @@ fn lower_first(c: char) -> char {
 
 /// `(alphanumeric join, lowercase parts before stemming)`.
 fn split_run(run: &str) -> (String, Vec<String>) {
+    if is_version_token(run) {
+        let written = run.to_lowercase();
+        return (written.clone(), vec![written]);
+    }
     let joined: String = run
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -1467,7 +1590,7 @@ fn average_body_len(docs: &[Prepared]) -> f64 {
     (total as f64 / docs.len() as f64).max(1.0)
 }
 
-fn idf(n: f64, df: usize) -> f64 {
+pub(crate) fn idf(n: f64, df: usize) -> f64 {
     if df == 0 {
         return 0.0;
     }
@@ -1650,7 +1773,9 @@ mod tests {
                 .map(|part| old_stem(part))
                 .filter(|part| part.len() >= 2 && !is_stop(part))
                 .collect();
+            let spans = super::version_spans(raw);
             if content.is_empty() && joined.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+                bag.extend(spans);
                 slot = slot.saturating_add(1);
                 continue;
             }
@@ -1666,6 +1791,7 @@ mod tests {
                 seq.push((term.clone(), slot));
                 bag.push(term.clone());
             }
+            bag.extend(spans);
             slot = slot.saturating_add(1);
         }
         let mut extra = Vec::new();
@@ -3009,5 +3135,75 @@ mod tests {
         assert!(!apply_relevance_floor(&mut hits, query, DEFAULT_MIN_SCORE));
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].text.contains("WebDAV"), "{hits:?}");
+    }
+
+    /// `uv` and `0.13.7` name a package. `go` names the Go tool. `up`, `us`,
+    /// `ok`, `vs` and `id` are stop words, and a bare integer is not a term.
+    /// A version matches as a whole.
+    #[test]
+    fn short_words_and_versions_are_query_terms() {
+        let _env_read = crate::test_env_read_lock();
+        for word in [
+            "uv", "pr", "PR", "ci", "go", "Go", "0.13.7", "1.99.1", "v0.13.7",
+        ] {
+            assert!(keep_concept(word), "{word}");
+        }
+        for word in [
+            "is", "of", "up", "us", "ok", "OK", "vs", "id", "ID", "42", "13", "0",
+        ] {
+            assert!(!keep_concept(word), "{word}");
+        }
+        let terms = concepts("EESSI software-layer uv 0.13.7 PR merge conflict");
+        for word in [
+            "eessi",
+            "software-layer",
+            "uv",
+            "0.13.7",
+            "pr",
+            "merge",
+            "conflict",
+        ] {
+            assert!(terms.iter().any(|term| term == word), "{word} in {terms:?}");
+        }
+        assert!(shares_term("0.13.7", "uv-0.13.7-GCCcore-15.2.0.eb"));
+        assert!(shares_term("0.13.7", "uv 0.13.7"));
+        assert!(shares_term("0.13.7", "v0.13.7"));
+        assert!(!shares_term("0.13.7", "0.13.8"));
+        assert!(!shares_term("0.13.7", "13"));
+        assert!(shares_term("uv", "use uv here"));
+        assert!(shares_term("pr", "the PR merge"));
+        assert!(shares_term("go", "use gofmt on the Go files"));
+        let stopped = concepts("bring us up ok vs id go");
+        assert!(stopped.iter().any(|term| term == "go"), "{stopped:?}");
+        assert!(stopped.iter().any(|term| term == "bring"), "{stopped:?}");
+        for word in ["us", "up", "ok", "vs", "id"] {
+            assert!(
+                !stopped.iter().any(|term| term == word),
+                "{word} in {stopped:?}"
+            );
+        }
+        assert!(shares_only_stopwords("is of", "is of the"));
+        assert!(shares_only_stopwords("up us ok vs id", "up us ok vs id"));
+        assert!(!shares_only_stopwords("uv", "use uv here"));
+        assert!(!shares_only_stopwords("pr", "the PR merge"));
+    }
+
+    /// A query that is only a version keeps the row that contains that
+    /// version. That version is one concept, and it shares a term with the
+    /// row, so `shares_only_stopwords` returns false and the row stays. A
+    /// row that contains only `0.13.7` does not share that version.
+    #[test]
+    fn a_version_query_keeps_the_same_version() {
+        let _env_read = crate::test_env_read_lock();
+        let same = lesson("0.13.8", 80.0);
+        let other = lesson("0.13.7", 80.0);
+        assert!(
+            keeps_row(&same, "0.13.8", DEFAULT_MIN_SCORE),
+            "the row that contains 0.13.8 stays"
+        );
+        assert!(
+            !keeps_row(&other, "0.13.8", DEFAULT_MIN_SCORE),
+            "a row that contains only 0.13.7 is left out"
+        );
     }
 }
