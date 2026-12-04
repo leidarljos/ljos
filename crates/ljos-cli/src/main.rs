@@ -2877,7 +2877,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket this conversation claimed hands the claim back. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -4430,6 +4430,13 @@ fn main() {
         ljos_cli::answer_failed_gate(&format!("{e:#}"));
         let line = ljos_cli::user_fault_line(e);
         ljos_cli::say!("{line}");
+        // A stall on `ljos finish` prints `FINISH_TIMEOUT_NEXT_CLI`
+        // on the line after the stall line.
+        if ljos_cli::call_deadline::finishing()
+            && ljos_cli::call_deadline::stalled(&format!("{e:#}"))
+        {
+            ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
+        }
         if ljos_cli::fault_detail() {
             let detail = format!("{e:#}");
             if ljos_cli::fault_detail_worth_showing(&detail, &line) {
@@ -8651,6 +8658,7 @@ fn run_command() -> Result<()> {
             json,
             quiet,
         } => {
+            ljos_cli::call_deadline::mark_finish();
             let (issue, inferred) = match issue {
                 Some(raw) => (raw, false),
                 None => {
@@ -8690,7 +8698,14 @@ fn run_command() -> Result<()> {
                 verbose,
                 page_width(json),
             )
-            .map_err(ticket_error)?;
+            .map_err(|err| {
+                let text = format!("{err:#}");
+                if ljos_cli::call_deadline::stalled(&text) {
+                    err
+                } else {
+                    ticket_error(err)
+                }
+            })?;
             warn_other_sitting(&issue, quiet, inferred, true);
             let shown = render_write(&said, git_detail(verbose), json, None);
             ljos_cli::tell_raw!("{shown}");
