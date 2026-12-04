@@ -737,6 +737,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_SITTING_CLAIM_RESERVE",
+        default: "4 seconds",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_SITTING_CLAIM_WAIT",
         default: "10 seconds",
         group: "ljos",

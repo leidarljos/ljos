@@ -15374,6 +15374,22 @@ thread_local! {
     /// and the verdict do not share one environment variable, so one
     /// thread's read cannot hold the other.
     static PACK_BUDGET_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Time a sitting holds back from readers so the claim and its lock
+    /// waits still have a slice when those readers stop. Zero once the
+    /// claim window is open, and zero when no sitting is in progress.
+    static CLAIM_RESERVE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// How many pre-claim read steps are on the stack. The reserve is
+    /// hidden from [`wall_left`] only while this is non-zero, so a lock
+    /// wait outside a read still sees the whole armed budget.
+    static IN_PRECLAIM_READ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Set for the life of [`SittingPreclaimBudget`]. Step times are kept
+    /// only then.
+    static PRECLAIM_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Elapsed time of each pre-claim step, summed under its name. The
+    /// budget line names the one that took the most.
+    static PRECLAIM_STEPS: std::cell::RefCell<Vec<(&'static str, std::time::Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Clears the wall budget when dropped, so a later call on this thread
@@ -15431,13 +15447,37 @@ pub fn arm_hook_wall_budget() -> WallGuard {
 #[cfg(test)]
 fn disarm_wall() {
     WALL_DEADLINE.with(|cell| cell.set(None));
+    CLAIM_RESERVE.with(|cell| cell.set(std::time::Duration::ZERO));
+    IN_PRECLAIM_READ.with(|cell| cell.set(0));
+    PRECLAIM_ON.with(|cell| cell.set(false));
+    PRECLAIM_STEPS.with(|cell| cell.borrow_mut().clear());
 }
 
-/// Time left in the armed wall budget. `None` when this call is not armed.
-pub(crate) fn wall_left() -> Option<std::time::Duration> {
+/// The reserve a reader must not spend. Zero outside a pre-claim read,
+/// and zero once the claim window is open.
+fn reader_hold() -> std::time::Duration {
+    if IN_PRECLAIM_READ.with(|cell| cell.get()) == 0 {
+        std::time::Duration::ZERO
+    } else {
+        CLAIM_RESERVE.with(|cell| cell.get())
+    }
+}
+
+/// Time left on the armed wall. `for_reader` hides a sitting's claim
+/// reserve, so a read stops when its share is gone and the claim still
+/// has that slice.
+fn wall_remaining(for_reader: bool) -> Option<std::time::Duration> {
+    let hold = if for_reader {
+        reader_hold()
+    } else {
+        std::time::Duration::ZERO
+    };
     let thread = WALL_DEADLINE.with(|cell| {
-        cell.get()
-            .map(|(deadline, _)| deadline.saturating_duration_since(std::time::Instant::now()))
+        cell.get().map(|(deadline, _)| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(hold)
+        })
     });
     let tool = tool_bound::remaining();
     match (thread, tool) {
@@ -15446,6 +15486,18 @@ pub(crate) fn wall_left() -> Option<std::time::Duration> {
         (None, Some(tool)) => Some(tool),
         (None, None) => None,
     }
+}
+
+/// Time left in the armed wall budget. `None` when this call is not armed.
+/// A sitting's pre-claim read does not see the claim's reserved slice.
+pub(crate) fn wall_left() -> Option<std::time::Duration> {
+    wall_remaining(true)
+}
+
+/// Time left on the armed wall, including a sitting's claim reserve.
+/// The claim, its lock waits, and [`sitting_budget_left`] use this.
+fn wall_left_full() -> Option<std::time::Duration> {
+    wall_remaining(false)
 }
 
 fn wall_deadline() -> Option<std::time::Instant> {
@@ -15474,15 +15526,82 @@ fn sitting_claim_wait() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// How much of [`sitting_claim_wait`] is kept for the claim and its lock
+/// waits. A read stops when the rest is gone, so a slow tracker status or
+/// a busy pack cannot spend the claim's time.
+///
+/// `LJOS_SITTING_CLAIM_RESERVE` sets the slice, in seconds. Unset, it is
+/// 4. `0` leaves no slice. A reserve that would leave a longer budget with
+/// under a second for the tracker checks shrinks to keep that second, and
+/// a budget of one second or less is not split: those checks still have to
+/// answer.
+fn sitting_claim_reserve(total: std::time::Duration) -> std::time::Duration {
+    let wanted = std::env::var("LJOS_SITTING_CLAIM_RESERVE")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(4);
+    let wanted = std::time::Duration::from_secs(wanted).min(total);
+    let floor = std::time::Duration::from_secs(1).min(total);
+    if total <= floor {
+        std::time::Duration::ZERO
+    } else if total.saturating_sub(wanted) < floor {
+        total - floor
+    } else {
+        wanted
+    }
+}
+
 /// A sitting's wall budget before its claim is printed.
 pub struct SittingPreclaimBudget {
     wall: Option<WallGuard>,
     total: std::time::Duration,
+    /// Slice readers cannot spend. Released by [`Self::open_claim`].
+    reserve: std::time::Duration,
+    claim_open: bool,
 }
 
 impl SittingPreclaimBudget {
+    fn close(&mut self) {
+        CLAIM_RESERVE.with(|cell| cell.set(std::time::Duration::ZERO));
+        IN_PRECLAIM_READ.with(|cell| cell.set(0));
+        PRECLAIM_ON.with(|cell| cell.set(false));
+        PRECLAIM_STEPS.with(|cell| cell.borrow_mut().clear());
+    }
+
     fn finish(mut self) {
+        self.close();
         drop(self.wall.take());
+    }
+
+    /// Readers have had their share. The claim and its lock waits may use
+    /// the reserved slice, and any of the budget the readers left. A read
+    /// that ran past its share still leaves the slice: the deadline moves
+    /// out to now plus the reserve when less than that remains.
+    fn open_claim(&mut self) {
+        if self.claim_open {
+            return;
+        }
+        self.claim_open = true;
+        CLAIM_RESERVE.with(|cell| cell.set(std::time::Duration::ZERO));
+        let reserve = self.reserve;
+        if reserve.is_zero() {
+            return;
+        }
+        WALL_DEADLINE.with(|cell| {
+            let Some((deadline, name)) = cell.get() else {
+                return;
+            };
+            let floor = std::time::Instant::now() + reserve;
+            if deadline < floor {
+                cell.set(Some((floor, name)));
+            }
+        });
+    }
+}
+
+impl Drop for SittingPreclaimBudget {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -15490,9 +15609,105 @@ impl SittingPreclaimBudget {
 #[must_use]
 pub fn begin_sitting_preclaim() -> SittingPreclaimBudget {
     let total = sitting_claim_wait();
+    begin_sitting_preclaim_for(total, sitting_claim_reserve(total))
+}
+
+/// [`begin_sitting_preclaim`] with an explicit total and reserve. The
+/// reserve is cut down to `total`.
+fn begin_sitting_preclaim_for(
+    total: std::time::Duration,
+    reserve: std::time::Duration,
+) -> SittingPreclaimBudget {
+    let reserve = reserve.min(total);
+    PRECLAIM_STEPS.with(|cell| cell.borrow_mut().clear());
+    IN_PRECLAIM_READ.with(|cell| cell.set(0));
+    PRECLAIM_ON.with(|cell| cell.set(true));
+    CLAIM_RESERVE.with(|cell| cell.set(reserve));
     SittingPreclaimBudget {
         wall: Some(arm_wall_budget_for(total, "sitting wall budget")),
         total,
+        reserve,
+        claim_open: false,
+    }
+}
+
+/// Times one pre-claim read. While the guard is alive, [`wall_left`] hides
+/// the claim reserve, so the read stops or degrades the way it already
+/// does when the wall budget runs out. Dropping it records the elapsed
+/// time under `name`.
+#[must_use]
+pub struct PreclaimStep {
+    name: &'static str,
+    started: std::time::Instant,
+    hold: bool,
+}
+
+impl PreclaimStep {
+    fn enter(name: &'static str) -> Self {
+        let hold = PRECLAIM_ON.with(|cell| cell.get());
+        if hold {
+            IN_PRECLAIM_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
+        }
+        Self {
+            name,
+            started: std::time::Instant::now(),
+            hold,
+        }
+    }
+}
+
+impl Drop for PreclaimStep {
+    fn drop(&mut self) {
+        if self.hold {
+            IN_PRECLAIM_READ.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        }
+        note_preclaim_step(self.name, self.started.elapsed());
+    }
+}
+
+/// Time one pre-claim read named `name`. Hold the guard for the read.
+#[must_use]
+pub fn preclaim_step(name: &'static str) -> PreclaimStep {
+    PreclaimStep::enter(name)
+}
+
+/// Run `body` as the pre-claim read `name`.
+#[cfg(test)]
+fn preclaim_read<T>(name: &'static str, body: impl FnOnce() -> T) -> T {
+    let _step = preclaim_step(name);
+    body()
+}
+
+fn note_preclaim_step(name: &'static str, took: std::time::Duration) {
+    if !PRECLAIM_ON.with(|cell| cell.get()) {
+        return;
+    }
+    PRECLAIM_STEPS.with(|cell| {
+        let mut steps = cell.borrow_mut();
+        if let Some((_, so_far)) = steps.iter_mut().find(|(step, _)| *step == name) {
+            *so_far = so_far.saturating_add(took);
+        } else {
+            steps.push((name, took));
+        }
+    });
+}
+
+fn slowest_preclaim_step() -> Option<(&'static str, std::time::Duration)> {
+    PRECLAIM_STEPS.with(|cell| cell.borrow().iter().copied().max_by_key(|(_, took)| *took))
+}
+
+/// Seconds for a claim-budget line. A whole second stays whole, so the
+/// budget's own figure is `10`. A fraction keeps one decimal: `8.7`.
+fn budget_seconds(took: std::time::Duration) -> String {
+    let secs = took.as_secs_f64();
+    if !secs.is_finite() {
+        return "0".to_string();
+    }
+    let whole = secs.round();
+    if (secs - whole).abs() < 0.05 {
+        format!("{}", whole as u64)
+    } else {
+        format!("{secs:.1}")
     }
 }
 
@@ -49671,7 +49886,7 @@ pub fn sitting_stream_started(
     cards_dir: &Path,
     anyway: bool,
     playbook: Option<&str>,
-    budget: SittingPreclaimBudget,
+    mut budget: SittingPreclaimBudget,
     mut emit: impl FnMut(&str),
 ) -> Result<String> {
     // One listing for due, recall and the timeline. Each used to fetch
@@ -49683,57 +49898,78 @@ pub fn sitting_stream_started(
     // into a product checkout that is not the tracker. Any failure is that
     // miss when the working directory is the fallback root: a later probe
     // must not be what creates the tracker.
-    if let Err(err) = issue_title(issue) {
-        if tracker_misses(&err, issue) || tracker_place::vissue_would_init_cwd() {
-            return Err(search_ticket(issue));
+    {
+        // A tracker read stops when its share of the claim budget is gone.
+        // The claim's reserved slice is not part of that share.
+        let _step = preclaim_step("tracker");
+        if let Err(err) = issue_title(issue) {
+            if tracker_misses(&err, issue) || tracker_place::vissue_would_init_cwd() {
+                return Err(search_ticket(issue));
+            }
         }
     }
     let mut out = String::new();
     let _claim_mark = ClaimGraphMark;
     let (down, claim_missed, next) = sitting_hard_down();
-    let mut deferred =
-        match sitting_budget_left("the deed, tracker and claim-graph checks", budget.total) {
-            Ok(()) => None,
-            Err(err) => Some(format!("{err:#}")),
-        };
     if !down.is_empty() {
         bail!(
             "sitting: {} does not answer; nothing was claimed, so run `{next}`.",
             down.join(", ")
         );
     }
-    let title = match issue_title(issue) {
-        Ok(title) => title,
-        Err(err) if tracker_misses(&err, issue) => return Err(search_ticket(issue)),
-        Err(_) => issue.to_string(),
+    let title = {
+        let _step = preclaim_step("blockers");
+        match issue_title(issue) {
+            Ok(title) => title,
+            Err(err) if tracker_misses(&err, issue) => return Err(search_ticket(issue)),
+            Err(_) => issue.to_string(),
+        }
     };
-    let blockers = open_blockers(issue);
+    let blockers = {
+        let _step = preclaim_step("blockers");
+        open_blockers(issue)
+    };
     // `anyway` stays on the command so an older caller still parses.
     // Open blockers are a label, with or without the flag.
     let _ = anyway;
     // Resolve the recipe name up front, but run claim and refusal checks
     // before writing the playbook note or local record.
-    let name = sitting_recipe(issue, &title, playbook)?;
-    let (resolved_assignee, actor) = check_tracker_claim_conflict(issue, assignee)?;
-    if let Some((_, live)) = live_other_hold_on_ticket(issue, &actor, &resolved_assignee) {
-        if !same_claimed_seat(&live.seat, &resolved_assignee, issue) {
-            return Err(policy_label::labelled(
-                "claim-conflict",
-                held_by_another_message(issue, &resolved_assignee, &live, true),
-            ));
+    let name = {
+        let _step = preclaim_step("playbook");
+        sitting_recipe(issue, &title, playbook)?
+    };
+    {
+        let _step = preclaim_step("claim-conflict");
+        let (resolved_assignee, actor) = check_tracker_claim_conflict(issue, assignee)?;
+        if let Some((_, live)) = live_other_hold_on_ticket(issue, &actor, &resolved_assignee) {
+            if !same_claimed_seat(&live.seat, &resolved_assignee, issue) {
+                return Err(policy_label::labelled(
+                    "claim-conflict",
+                    held_by_another_message(issue, &resolved_assignee, &live, true),
+                ));
+            }
         }
-    }
-    if let Some(have) = bound_playbook(issue) {
-        if have != name {
-            return Err(policy_label::labelled(
-                "playbook-warning",
-                format!(
-                    "playbook: {issue} is bound to {have} until finish or release; \
+        if let Some(have) = bound_playbook(issue) {
+            if have != name {
+                return Err(policy_label::labelled(
+                    "playbook-warning",
+                    format!(
+                        "playbook: {issue} is bound to {have} until finish or release; \
                  a new task is a new sitting"
-                ),
-            ));
+                    ),
+                ));
+            }
         }
-    }
+    };
+    // Reads stop at their share. The claim and the lock waits take the
+    // reserved slice, including when a read ran past the moment it should
+    // have stopped.
+    budget.open_claim();
+    let mut deferred =
+        match sitting_budget_left("the deed, tracker and claim-graph checks", budget.total) {
+            Ok(()) => None,
+            Err(err) => Some(format!("{err:#}")),
+        };
     if deferred.is_none() {
         deferred = match wait_for_sitting_locks(issue, budget.total) {
             Ok(()) => None,
@@ -49755,7 +49991,7 @@ pub fn sitting_stream_started(
     sections.heading(&mut piece, "reclaim");
     piece.push_str(&reclaim_expired(lease_secs()));
     emit_piece(&mut out, &mut emit, &piece);
-    if deferred.is_none() && wall_left().is_some_and(|left| left.is_zero()) {
+    if deferred.is_none() && wall_left_full().is_some_and(|left| left.is_zero()) {
         deferred = Some(format!(
             "the claim did not finish inside the {}s claim budget",
             budget.total.as_secs()
@@ -49848,7 +50084,10 @@ pub fn sitting_stream_started(
     }
 
     let mut piece = String::new();
-    let rows = doctor_seat();
+    let rows = {
+        let _step = preclaim_step("doctor");
+        doctor_seat()
+    };
     sections.heading(&mut piece, "doctor");
     if let Some(line) = version_skew::summary_line() {
         piece.push_str(&line);
@@ -49879,8 +50118,10 @@ pub fn sitting_stream_started(
     }
     emit_piece(&mut out, &mut emit, &piece);
 
-    let synced =
-        sync::sync_repo_in_passing(true, false).unwrap_or_else(|e| format!("sync: {e:#}\n"));
+    let synced = {
+        let _step = preclaim_step("sync");
+        sync::sync_repo_in_passing(true, false).unwrap_or_else(|e| format!("sync: {e:#}\n"))
+    };
     if !synced.is_empty() {
         let mut piece = String::new();
         sections.heading(&mut piece, "sync");
@@ -49890,20 +50131,26 @@ pub fn sitting_stream_started(
 
     let mut piece = String::new();
     sections.heading(&mut piece, "cards");
-    piece.push_str(&cards(cards_dir).unwrap_or_else(|e| format!("cards: {e:#}\n")));
+    piece.push_str(&{
+        let _step = preclaim_step("cards");
+        cards(cards_dir).unwrap_or_else(|e| format!("cards: {e:#}\n"))
+    });
     emit_piece(&mut out, &mut emit, &piece);
 
     let mut piece = String::new();
     sections.heading(&mut piece, "due");
-    let (due, _atoms) = match sitting_due_and_atoms(issue, &title) {
-        Ok(pair) => pair,
-        Err(e) if is_pack_busy(&e) || pack_memory_down(&e) => {
-            if sitting_listing().is_none() {
-                degraded::say(degraded::of_error(&e).unwrap_or(degraded::State::Busy));
+    let (due, _atoms) = {
+        let _step = preclaim_step("due");
+        match sitting_due_and_atoms(issue, &title) {
+            Ok(pair) => pair,
+            Err(e) if is_pack_busy(&e) || pack_memory_down(&e) => {
+                if sitting_listing().is_none() {
+                    degraded::say(degraded::of_error(&e).unwrap_or(degraded::State::Busy));
+                }
+                (String::new(), Vec::new())
             }
-            (String::new(), Vec::new())
+            Err(e) => (format!("due: {e:#}\n"), Vec::new()),
         }
-        Err(e) => (format!("due: {e:#}\n"), Vec::new()),
     };
     piece.push_str(&due);
     emit_piece(&mut out, &mut emit, &piece);
@@ -49917,17 +50164,20 @@ pub fn sitting_stream_started(
     // The same list `ljos recall` prints: issue memories, then related
     // hits, with the same caps. The island's own ranking is a different
     // list and a sitting used to show fewer than recall.
-    match recall_memories_with(issue, true, SITTING_WIDTH) {
-        Ok(text) if text.trim().is_empty() => {
-            if sitting_listing().is_none_or(|listing| listing.ok) {
-                piece.push_str(NO_MATCHING_MEMORIES_LINE);
+    {
+        let _step = preclaim_step("recall");
+        match recall_memories_with(issue, true, SITTING_WIDTH) {
+            Ok(text) if text.trim().is_empty() => {
+                if sitting_listing().is_none_or(|listing| listing.ok) {
+                    piece.push_str(NO_MATCHING_MEMORIES_LINE);
+                }
             }
+            Ok(text) => piece.push_str(&text),
+            Err(e) if is_pack_busy(&e) => {
+                degraded::say(degraded::State::Busy);
+            }
+            Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
         }
-        Ok(text) => piece.push_str(&text),
-        Err(e) if is_pack_busy(&e) => {
-            degraded::say(degraded::State::Busy);
-        }
-        Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
     }
     note_stalled();
     emit_piece(&mut out, &mut emit, &piece);
@@ -49973,19 +50223,22 @@ pub fn sitting_stream_started(
     let mut piece = String::new();
     sections.heading(&mut piece, "recall");
     let left = pack_link::clock_left().unwrap_or(SITTING_SEARCH_BUDGET);
-    match run_captured_within(
-        "vissue",
-        &["recall", issue],
-        None,
-        left.max(std::time::Duration::from_millis(50)),
-    ) {
-        Ok(said) => piece.push_str(&fence_unverified(
-            &format!("tracker text for {issue}"),
-            &said.stdout,
-            SITTING_WIDTH,
-        )),
-        Err(e) if call_deadline::stalled(&e.to_string()) => note_stalled(),
-        Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
+    {
+        let _step = preclaim_step("recall");
+        match run_captured_within(
+            "vissue",
+            &["recall", issue],
+            None,
+            left.max(std::time::Duration::from_millis(50)),
+        ) {
+            Ok(said) => piece.push_str(&fence_unverified(
+                &format!("tracker text for {issue}"),
+                &said.stdout,
+                SITTING_WIDTH,
+            )),
+            Err(e) if call_deadline::stalled(&e.to_string()) => note_stalled(),
+            Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
+        }
     }
     note_stalled();
     emit_piece(&mut out, &mut emit, &piece);
@@ -49999,9 +50252,12 @@ pub fn sitting_stream_started(
 
     let mut piece = String::new();
     sections.heading(&mut piece, "timeline");
-    match timeline(issue, SITTING_TIMELINE, SITTING_WIDTH) {
-        Ok(text) => piece.push_str(&text),
-        Err(e) => piece.push_str(&format!("timeline: {e:#}\n")),
+    {
+        let _step = preclaim_step("timeline");
+        match timeline(issue, SITTING_TIMELINE, SITTING_WIDTH) {
+            Ok(text) => piece.push_str(&text),
+            Err(e) => piece.push_str(&format!("timeline: {e:#}\n")),
+        }
     }
     note_stalled();
     emit_piece(&mut out, &mut emit, &piece);
@@ -50114,7 +50370,14 @@ pub fn retry_pending_claim(issue: &str) -> String {
 }
 
 fn sitting_budget_left(step: &str, total: std::time::Duration) -> Result<()> {
-    if wall_left().is_some_and(|left| left.is_zero()) {
+    if wall_left_full().is_some_and(|left| left.is_zero()) {
+        if let Some((name, took)) = slowest_preclaim_step() {
+            bail!(
+                "sitting: {name} took {}s of the {}s claim budget; nothing was claimed",
+                budget_seconds(took),
+                budget_seconds(total),
+            );
+        }
         bail!(
             "sitting: {step} took the whole {}s claim budget; nothing was claimed",
             total.as_secs()
@@ -50185,6 +50448,7 @@ fn issues_lock_path(path: &Path) -> PathBuf {
 /// takes the commit lock and then the issue lock, so holding both here in
 /// the opposite order would deadlock it.
 fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()> {
+    let started = std::time::Instant::now();
     let issue_path = tracker_issue_path(issue)
         .map_err(|why| anyhow::anyhow!("sitting: could not place {issue}: {why}"))?;
     let issue_lock = issues_lock_path(&issue_path);
@@ -50197,6 +50461,9 @@ fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()>
             wait_for_sitting_lock(&commit_lock, "tracker git lock", total)?;
         }
     }
+    // Recorded before the budget check, so a fast lock is not the step
+    // the line names when an earlier read spent the time.
+    note_preclaim_step("locks", started.elapsed());
     sitting_budget_left("the tracker lock checks", total)
 }
 
@@ -50250,6 +50517,13 @@ fn sitting_hard_down() -> (Vec<String>, bool, &'static str) {
         ("tracker", "vissue", &["identity"][..]),
         ("claim graph", "claimdag", &["list"][..]),
     ] {
+        // `vissue identity` then walks uncommitted issue files. That walk
+        // is a read: it stops when the claim's reserve is all that is left.
+        let _step = preclaim_step(match name {
+            "deed store" => "deed",
+            "tracker" => "tracker",
+            _ => "claim-graph",
+        });
         rows.push(
             match run_captured_within(bin, args, None, std::time::Duration::from_secs(2)) {
                 Ok(said) if name == "tracker" => {
@@ -64823,6 +65097,102 @@ mod tests {
         assert_eq!((wait, name), (total, "claim budget"));
         assert_eq!(sitting_limit_words(name), "the claim budget");
         std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+    }
+
+    /// A read that sleeps past its share of the claim budget still leaves
+    /// the claim the reserved slice. The read sees only its share, and
+    /// opening the claim puts the reserve back when the read ran long.
+    #[test]
+    fn a_read_that_sleeps_past_its_share_leaves_the_claim_its_reserve() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        std::env::remove_var("LJOS_SITTING_CLAIM_RESERVE");
+        std::env::set_var("LJOS_SITTING_CLAIM_WAIT", "10");
+        let armed = begin_sitting_preclaim();
+        assert_eq!(armed.reserve, std::time::Duration::from_secs(4));
+        assert_eq!(armed.total, std::time::Duration::from_secs(10));
+        armed.finish();
+        std::env::set_var("LJOS_SITTING_CLAIM_WAIT", "1");
+        let armed = begin_sitting_preclaim();
+        assert_eq!(
+            armed.reserve,
+            std::time::Duration::ZERO,
+            "a one-second budget stays whole for the tracker checks"
+        );
+        armed.finish();
+        std::env::set_var("LJOS_SITTING_CLAIM_RESERVE", "2");
+        std::env::set_var("LJOS_SITTING_CLAIM_WAIT", "10");
+        let armed = begin_sitting_preclaim();
+        assert_eq!(armed.reserve, std::time::Duration::from_secs(2));
+        armed.finish();
+        std::env::set_var("LJOS_SITTING_CLAIM_RESERVE", "0");
+        let armed = begin_sitting_preclaim();
+        assert_eq!(armed.reserve, std::time::Duration::ZERO);
+        armed.finish();
+        std::env::remove_var("LJOS_SITTING_CLAIM_RESERVE");
+        std::env::remove_var("LJOS_SITTING_CLAIM_WAIT");
+
+        let total = std::time::Duration::from_millis(200);
+        let reserve = std::time::Duration::from_millis(80);
+        let share = total.saturating_sub(reserve);
+        let mut budget = begin_sitting_preclaim_for(total, reserve);
+        let seen = preclaim_read("recall", || {
+            let seen = wall_left().unwrap_or_default();
+            std::thread::sleep(share + std::time::Duration::from_millis(70));
+            seen
+        });
+        assert!(
+            seen + reserve / 2 < total,
+            "a read saw {seen:?} of {total:?} with reserve {reserve:?}"
+        );
+        budget.open_claim();
+        let left = wall_left().expect("the claim window is armed");
+        assert!(
+            left >= reserve.saturating_sub(std::time::Duration::from_millis(25)),
+            "claim left {left:?}, reserve was {reserve:?}"
+        );
+        budget.finish();
+    }
+
+    /// When the claim budget runs out, the line names the pre-claim step
+    /// that took the most time, not the check that happened to notice.
+    #[test]
+    fn a_spent_claim_budget_names_the_step_that_took_the_most() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        let total = std::time::Duration::from_millis(300);
+        let budget = begin_sitting_preclaim_for(total, std::time::Duration::from_millis(40));
+        preclaim_read("doctor", || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        preclaim_read("cards", || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        preclaim_read("recall", || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while wall_left_full().is_some_and(|left| !left.is_zero()) {
+            if std::time::Instant::now() > give_up {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = sitting_budget_left("the tracker lock checks", total).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("recall took"), "{text}");
+        assert!(text.contains("of the"), "{text}");
+        assert!(text.contains("claim budget"), "{text}");
+        assert!(text.contains("nothing was claimed"), "{text}");
+        assert!(!text.contains("tracker lock checks"), "{text}");
+        assert!(!text.contains("the whole"), "{text}");
+        assert!(!text.contains("doctor took"), "{text}");
+        assert!(!text.contains("cards took"), "{text}");
+        budget.finish();
     }
 
     /// A bare `GIT_DIR` plus `GIT_WORK_TREE` checkout still commits and

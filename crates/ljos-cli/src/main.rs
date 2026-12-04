@@ -883,7 +883,7 @@ enum Cmd {
     /// refused: the item and the kind of match are named, nothing is written
     /// and the exit status is non-zero.
     ///
-    /// Example: `ljos handbook --project Software --tag release --tree Software-8tkn --out release.org`
+    /// Example: `ljos handbook --project Software --tag release --tree ISSUE --out release.org`
     Handbook {
         /// Project scope for memories and the handbook's empty-project message.
         #[arg(short = 'p', long)]
@@ -5608,6 +5608,11 @@ fn run_command() -> Result<()> {
         }
         _ => None,
     };
+    // Reads before the claim stop at their share of the budget. The claim
+    // and its lock waits keep LJOS_SITTING_CLAIM_RESERVE.
+    let mut sitting_reads = sitting_budget
+        .as_ref()
+        .map(|_| ljos_cli::preclaim_step("setup"));
     // The first run of a new version refreshes skills and runner env
     // files ljos wrote. Doctor stays read-only unless `--fix` is set, and
     // a record check, which CI runs, always stays read-only.
@@ -8475,6 +8480,8 @@ fn run_command() -> Result<()> {
             };
             ljos_cli::begin_quiet_sitting();
             let assignee = assignee_for("sitting", assignee.as_deref(), false)?;
+            // The stream times its own reads. Setup ends here, before the claim.
+            drop(sitting_reads.take());
             let printed = sitting_stream_started(
                 &issue,
                 &assignee,
