@@ -35,4 +35,4 @@ A version such as `0.13.8` does not.
 On a search of now, a busy or starting pack gives word matches (ranks by words), and the reading says so.
 `ljos_search` asks to be called at the start of any task, before reading code or files.
 `measurements/mcp-size.txt` records the tool-list digest after that wording.
-`scripts/mcp-size.sh` with `tiktoken` 0.12.0 counts 11,082 core tokens and 25,586 for all 59 tools on `o200k_base`.
+`scripts/mcp-size.sh` with `tiktoken` 0.12.0 counts 11,183 core tokens and 25,687 for all 59 tools on `o200k_base`.
