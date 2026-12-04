@@ -661,6 +661,49 @@ pub fn status_report(parent: &str) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
+/// True when `issue` is a signoff step of a pinned skeleton run.
+///
+/// A parent card that cannot be read, a run that cannot be read, and a
+/// pinned skeleton that cannot be read are true, so that check stays in
+/// front of a checklist tick. An id with no parent, and a run with no
+/// step for this id, are false.
+pub fn recorded_signoff_step(issue: &str) -> bool {
+    let Ok(card) = crate::tracker_show_json(issue) else {
+        return false;
+    };
+    let Some(parent) = card["parent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+    else {
+        return false;
+    };
+    let parent_card = match crate::tracker_show_json(parent) {
+        Ok(card) => card,
+        Err(_) => return true,
+    };
+    let state = match run_state(parent, &parent_card) {
+        Ok(Some(state)) => state,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let Some(key) = state
+        .steps
+        .into_iter()
+        .find(|(_, id)| id == issue)
+        .map(|(key, _)| key)
+    else {
+        return false;
+    };
+    match pinned_skeleton(parent, &parent_card) {
+        Ok(pinned) => pinned
+            .steps
+            .iter()
+            .any(|step| step.key == key && step.kind == Kind::Signoff),
+        Err(_) => true,
+    }
+}
+
 /// Refuse to complete or finish a signoff step that is still missing work.
 ///
 /// The pinned skeleton decides. The step is found by the ticket id the start

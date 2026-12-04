@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Two ljos-mcp connections, two seats. One process is one session, and each
 # name on that connection counts. A session that filed a design candidate
-# still casts, and that ballot counts. ljos_finish ends the sitting and
-# leaves the ticket open.
+# still casts, and that ballot counts. On a ticket this sitting claimed,
+# other than a checklist heading, `ljos_finish` ends the sitting. A
+# `checklist` heading with no recorded signoff step is ticked done. A
+# recorded signoff step stays TODO until its checks pass. A ticket that
+# is not a checklist heading stays open. This script's ticket is not a
+# checklist heading.
 set -uo pipefail
 unset LJOS_SEAT VISSUE_AGENT LJOS_PANE_TOOL LJOS_HARNESS_SESSION LJOS_PROCESS_NONCE LJOS_PANEL_CHILD LJOS_MEMBER_BIN LJOS_PANEL_PERSONAS LJOS_OFF
 if [ "${PACKSET_URL:-}" = off ]; then unset PACKSET_URL; fi

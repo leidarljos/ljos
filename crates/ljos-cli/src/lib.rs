@@ -343,7 +343,7 @@ Close the sitting when the work is done:
 
     ljos finish ISSUE --lesson \"what held\"
 
-Finish takes the lesson, releases the claim, and syncs the tracker.
+Finish takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket this sitting claimed releases the claim. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, or the push destination is not `origin`'s default branch.
 
 ## The rest
 
@@ -28029,7 +28029,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. It hands the session node back. A `checklist` heading is ticked done, and any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ISSUE --close`.
+5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ISSUE --close`.
 ";
 
 const ARENA_BODY: &str = "\
@@ -28049,7 +28049,7 @@ Land a chosen design on the real surface.
 2. Prove on the real surface: the host the users run, the crate they install. A cheaper substitute is not the result.
 3. Keep A's fence: no 47 skills, no poteto-mode, no Benny, musl iced-free, `ljos vote --as` and DeGroot stay.
 4. One step per subagent. Open a sibling first when a second implementer is in flight.
-5. End with `ljos finish`. It leaves the ticket open. Do not ship a count as consensus.
+5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. Do not count a tally as consensus.
 ";
 
 const COMPANY_PANEL_BODY: &str = "\
@@ -34685,8 +34685,14 @@ fn raw_tracker_write(line: &str) -> Option<Rule> {
 
 /// The tracker verb a command writes with and the ljos command to run
 /// instead, its issue carried over. `None` for a read. A close or a state
-/// of DONE maps to a finish with no `--close`. That finish ends the
-/// sitting and leaves the ticket open, so it is not the same write. A
+/// of DONE maps to a finish with no `--close`. On a `checklist` heading
+/// with no recorded signoff step, that finish ticks the heading done and
+/// the claim on its parent stays. On a ticket this sitting claimed, other
+/// than a checklist heading, that finish ends the sitting. A recorded
+/// signoff step stays TODO until its checks pass. A ticket that is not a
+/// checklist heading stays open until a person, or a seat with the owner's
+/// grant, runs `ljos finish ID --close`. The finish is a different
+/// command from the tracker write. A
 /// cancel or a state of CANCELLED maps to `--status cancelled --close`,
 /// since a cancelled finish with no `--close` only releases the claim.
 /// A runner is refused on that close unless a standing grant covers this
@@ -45529,23 +45535,47 @@ pub fn issue_record(issue: &str) -> Result<Value> {
 }
 
 fn issue_record_afresh(issue: &str) -> Result<Value> {
-    if let Ok(v) = tracker_show_json(issue) {
-        if v.get("id").is_some() || v.get("title").is_some() || v.get("logbook").is_some() {
+    // A stub `vissue` in a test answers when the crate has no card. When
+    // that command also fails, `IssueNotFound` stays on the error.
+    let missed = match tracker_show_json(issue) {
+        Ok(v)
+            if v.get("id").is_some() || v.get("title").is_some() || v.get("logbook").is_some() =>
+        {
             return Ok(v);
         }
-    }
+        Ok(_) => None,
+        Err(err) => Some(err),
+    };
     let deadline = if in_push_check() {
         PUSH_TRACKER_WAIT
     } else {
         CAPTURE_DEADLINE
     };
-    let said = run_captured_within("vissue", &["show", issue, "--json"], None, deadline)
+    let captured = run_captured_within("vissue", &["show", issue, "--json"], None, deadline)
         .inspect_err(|err| {
             if in_push_check() && capture_timed_out(err) {
                 note_push_tracker_slow();
             }
-        })?;
-    serde_json::from_str(&said.stdout).context("vissue show --json")
+        });
+    let said = match captured {
+        Ok(said) => said,
+        Err(err) => {
+            return Err(match missed {
+                Some(prior) => prior.context(err),
+                None => err,
+            });
+        }
+    };
+    match serde_json::from_str(&said.stdout) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let parsed = anyhow::Error::from(err).context("vissue show --json");
+            Err(match missed {
+                Some(prior) => prior.context(parsed),
+                None => parsed,
+            })
+        }
+    }
 }
 
 /// One reading of the tracker, for `ljos consensus` alone. While the
@@ -51315,9 +51345,12 @@ pub fn finish(
     verbose: bool,
     width: Width,
 ) -> Result<String> {
-    // A signoff step stays open until its workflow gates pass, even when it
-    // is also a checklist item.
-    workflow_skel::signoff_block(issue)?;
+    // A recorded signoff step stays open until its workflow checks pass.
+    // Any other checklist heading is ticked first.
+    let signoff_first = workflow_skel::recorded_signoff_step(issue);
+    if signoff_first {
+        workflow_skel::signoff_block(issue)?;
+    }
     if let Some(mut ticked) = plan::tick_checklist(issue, width)? {
         if let Some(text) = lesson.map(str::trim).filter(|text| !text.is_empty()) {
             for claim in lesson_claims(text) {
@@ -51325,6 +51358,9 @@ pub fn finish(
             }
         }
         return Ok(ticked);
+    }
+    if !signoff_first {
+        workflow_skel::signoff_block(issue)?;
     }
     // A close asks whether a person is present, before any write. A
     // runner with no terminal is refused unless a standing grant covers
@@ -99103,8 +99139,8 @@ lesson, due yesterday, seat ada
         assert!(sitting.contains("ljos sitting") && sitting.contains("$ARGUMENTS"));
         assert!(
             finish.contains("ljos finish")
-                &&             finish.contains(
-                    "A `checklist` heading is ticked done, and any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`"
+                && finish.contains(
+                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`"
                 )
         );
         let launcher = read("bin/ljos-plugin");

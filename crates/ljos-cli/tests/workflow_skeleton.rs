@@ -469,6 +469,37 @@ fn signoff_refuses_until_the_run_the_votes_and_the_deed_are_in() {
     );
 }
 
+/// A recorded signoff step that is also a checklist heading is refused
+/// and stays `TODO`.
+/// A missing skeleton index and a parent card that cannot be read keep
+/// that refusal, and the heading stays `TODO`.
+#[test]
+fn a_recorded_signoff_step_that_is_also_a_checklist_heading_stays_todo() {
+    let board = Board::new();
+    let (_, _, _, signoff) = start_release(&board);
+    let layout = vissue_core::Layout::new(&board.root, "Software");
+    vissue_core::ops::retag(&layout, &signoff, &["checklist".to_string()], &[]).unwrap();
+    let refused = board.fail(&["finish", &signoff]);
+    assert!(refused.contains("signoff:"), "{refused}");
+    assert!(refused.contains("changelog is TODO"), "{refused}");
+    assert!(!refused.contains("ticked "), "{refused}");
+    assert_eq!(board.heading(&signoff).state, "TODO");
+
+    board.remove_run_index("release");
+    let missing = board.fail(&["finish", &signoff]);
+    assert!(
+        missing.contains("no run in the skeleton index"),
+        "{missing}"
+    );
+    assert!(!missing.contains("ticked "), "{missing}");
+    assert_eq!(board.heading(&signoff).state, "TODO");
+
+    board.set_parent(&signoff, "gone-zzzz");
+    let unread = board.fail(&["finish", &signoff]);
+    assert!(!unread.contains("ticked "), "{unread}");
+    assert_eq!(board.heading(&signoff).state, "TODO");
+}
+
 fn start_release(board: &Board) -> (String, String, String, String) {
     let path = board.write_skel("release.org", SKEL);
     board.ok(&["workflow", "define", path.to_str().unwrap()]);

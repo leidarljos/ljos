@@ -112,7 +112,7 @@ pub fn add(name: &str) -> Result<String> {
 /// A named grant is refused when the honored row is `close=own`: no
 /// `close=` value combines `close=own` with a ticket the seat neither
 /// filed nor claimed.
-/// A grant that would drop a ticket is refused when that ticket cannot be read, and nothing is written.
+/// A grant that would drop a ticket is refused when a directory `list_projects` reads cannot be stated, or a present `issues.org` cannot be opened, and nothing is written.
 /// A named grant is refused when it would drop an open ticket, and the
 /// line names that ticket and the merged `close=` list.
 pub fn grant(
@@ -281,7 +281,7 @@ fn refuse_own_over_named(target: &str, old_ids: Vec<String>) -> Result<()> {
             Ok(true) => {}
             Ok(false) => lost.push(id),
             Err(err) if record_missing(&err, &id) => {
-                if let Some(blocked) = board_unreadable(&id) {
+                if let Some(blocked) = board_unreadable() {
                     return Err(unreadable(&id, &blocked));
                 }
             }
@@ -321,12 +321,13 @@ fn english_ids(ids: &[String]) -> String {
 ///
 /// # Errors
 ///
-/// The record cannot be read. The label is `grant-unverified`.
+/// The record cannot be read, a directory `list_projects` reads cannot be stated, or a present `issues.org` cannot be opened.
+/// The stored label is `grant-unverified`, and the process exits non-zero.
 fn issue_still_open(id: &str) -> Result<bool> {
     let card = match crate::issue_record(id) {
         Ok(card) => card,
         Err(err) if record_missing(&err, id) => {
-            if let Some(blocked) = board_unreadable(id) {
+            if let Some(blocked) = board_unreadable() {
                 return Err(unreadable(id, &blocked));
             }
             return Ok(false);
@@ -341,21 +342,97 @@ fn issue_still_open(id: &str) -> Result<bool> {
     Ok(state != "DONE" && state != "CANCELLED")
 }
 
-/// `vissue-core` says a missing id as `issue {id} not found`.
-/// `issue_record` carries those words on from `vissue show`.
+/// `vissue-core` says a missing id as `Error::IssueNotFound` and as `issue {id} not found`.
+/// `issue_record` keeps that error when `vissue show` also fails.
 /// A read error names the failure instead.
-/// A caller runs `std::fs::metadata` on the board before it trusts a missing id.
 fn record_missing(err: &anyhow::Error, id: &str) -> bool {
+    let matches_id = |typed: &vissue_core::Error| {
+        matches!(
+            typed,
+            vissue_core::Error::IssueNotFound { id: found } if found == id
+        )
+    };
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<vissue_core::Error>()
+            .is_some_and(matches_id)
+    }) {
+        return true;
+    }
     let missing = format!("issue {id} not found");
     err.chain()
         .any(|cause| cause.to_string().contains(&missing))
 }
 
-/// The metadata error when `id`'s board file cannot be stated.
-/// `None` when `std::fs::metadata` returns `Ok` or `ErrorKind::NotFound`.
-fn board_unreadable(id: &str) -> Option<anyhow::Error> {
-    let project = crate::issue_spot::project_of(id)?;
-    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+/// `Ok(true)` when `path` is present. `Ok(false)` when it is absent.
+/// Any other `std::fs::metadata` error is returned.
+fn stated(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// State each directory `list_projects` reads, and open a present `issues.org`.
+/// `depth` 1 is the one nested directory level that function reads.
+///
+/// A nested `issues.org` is opened by the tracker. A `NotFound` from that
+/// open is an absent board. Any other open error refuses.
+fn walk_boards(dir: &std::path::Path, depth: u8) -> std::io::Result<()> {
+    if !stated(dir)? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let tracker = path.join("issues.org");
+        if stated(&tracker)? {
+            open_tracker(&tracker)?;
+        }
+        if depth > 0 {
+            walk_boards(&path, depth - 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Ok` when `path` opens.
+/// `NotFound` from `File::open` is absent.
+/// Any other open error is returned.
+fn open_tracker(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::File::open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// A directory that cannot be stated, or a present `issues.org` that cannot be opened.
+/// `None` when every such path is absent or readable.
+/// `Layout::resolve` failing is an error here.
+/// `find_by_id` scans every board under `projects_dir`, so an unreadable
+/// directory is refused even when the id is filed on another board.
+/// A nested `issues.org` that cannot be opened is omitted from that scan,
+/// so an open error here refuses the grant.
+fn board_unreadable() -> Option<anyhow::Error> {
+    let layout = match vissue_core::Layout::resolve(None, None) {
+        Ok(layout) => layout,
+        Err(err) => return Some(anyhow::Error::from(err)),
+    };
     let layouts = vissue_core::Router::load(layout.clone())
         .map(|router| {
             router
@@ -366,19 +443,17 @@ fn board_unreadable(id: &str) -> Option<anyhow::Error> {
         })
         .unwrap_or_else(|_| vec![layout]);
     for layout in &layouts {
-        match std::fs::metadata(layout.project_issues_path(project)) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Some(err.into()),
+        if let Err(err) = walk_boards(&layout.projects_dir(), 1) {
+            return Some(err.into());
         }
     }
     None
 }
 
 fn unreadable(id: &str, err: &anyhow::Error) -> anyhow::Error {
-    crate::policy_label::labelled(
+    crate::policy_label::failed(
         "grant-unverified",
-        format!("seat grant: `{id}` could not be read ({err:#}). Nothing was written"),
+        anyhow::anyhow!("seat grant: `{id}` could not be read ({err:#}). Nothing was written"),
     )
 }
 
@@ -1097,5 +1172,45 @@ via = \"bea\"
         assert!(said.contains("Nothing was written"), "{said}");
         let roster = std::fs::read_to_string(root.join("vissue.toml")).unwrap();
         assert!(!roster.contains("dave"), "{roster}");
+    }
+
+    /// `vissue show` fails without the missing-id sentence. The crate's
+    /// `IssueNotFound` stays on the error, and `record_missing` matches it.
+    #[test]
+    fn a_missing_id_keeps_issue_not_found_when_vissue_show_fails() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(
+            &bin.join("vissue"),
+            "#!/bin/sh\necho stub-refused >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::env::set_var("VISSUE_ROOT", root);
+        std::env::set_var("ISSUE_ROOT", root);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("VISSUE_PREFIX", "Software");
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        std::env::set_var("HOME", root);
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        let err = crate::issue_record("gone-zzzz").unwrap_err();
+        assert!(super::record_missing(&err, "gone-zzzz"), "{err:#}");
+        let typed = |cause: &(dyn std::error::Error + 'static)| {
+            matches!(
+                cause.downcast_ref::<vissue_core::Error>(),
+                Some(vissue_core::Error::IssueNotFound { id }) if id == "gone-zzzz"
+            )
+        };
+        assert!(
+            err.downcast_ref::<vissue_core::Error>()
+                .is_some_and(|found| {
+                    matches!(found, vissue_core::Error::IssueNotFound { id } if id == "gone-zzzz")
+                })
+                || err.chain().any(typed),
+            "{err:#}"
+        );
     }
 }

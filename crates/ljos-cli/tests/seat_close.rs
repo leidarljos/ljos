@@ -966,10 +966,161 @@ fn a_named_grant_that_cannot_read_a_dropped_ticket_writes_nothing() {
     )]
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
     let said = text(&second);
+    assert!(
+        !second.status.success(),
+        "unreadable grant exited 0: {said}"
+    );
     assert!(said.contains("could not be read"), "second grant: {said}");
     assert!(said.contains("Nothing was written"), "{said}");
     let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
     assert_eq!(after, before, "the second grant wrote\n{said}");
+}
+
+/// Honored `close=away-k9k9,box-abcd,proj-filed`. `away-k9k9` is filed under
+/// `home`, and `box-abcd` under `nest/box`. Each of those directories is mode
+/// `000` in turn, and then the nested `issues.org` file is mode `000`, while
+/// `away` stays readable. A named grant that drops the hidden id is refused
+/// and the roster stays.
+#[test]
+fn a_grant_that_drops_an_id_on_another_unreadable_board_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let write_board = |rel: &str, body: &str| {
+        let file = w.tracker.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        #[expect(clippy::disallowed_methods, reason = "writes a fixture issue file")]
+        std::fs::write(&file, body).unwrap();
+    };
+    write_board(
+        "Software/away/issues.org",
+        "\
+#+TITLE: away issues
+#+TODO: TODO | DONE
+
+* TODO readable own project
+:PROPERTIES:
+:ID:         away-own1
+:END:
+",
+    );
+    write_board(
+        "Software/home/issues.org",
+        "\
+#+TITLE: home issues
+#+TODO: TODO | DONE
+
+* TODO filed under home
+:PROPERTIES:
+:ID:         away-k9k9
+:END:
+",
+    );
+    write_board(
+        "Software/nest/box/issues.org",
+        "\
+#+TITLE: box issues
+#+VISSUE: 1
+#+TODO: TODO | DONE
+
+* TODO nested board
+:PROPERTIES:
+:ID:         box-abcd
+:END:
+",
+    );
+    let quote = "Yes, close away-k9k9, box-abcd and proj-filed when CI is green";
+    let at = "2026-10-29T00:00:00Z";
+    let granted = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=away-k9k9,box-abcd,proj-filed",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    assert!(granted.status.success(), "first grant: {}", text(&granted));
+    let before = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+    let log_s = w.log.display().to_string();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        &format!(
+            "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  show) echo \"issue $2 not found\" >&2; exit 1 ;;\nesac\nexit 0\n"
+        ),
+    );
+
+    let hide = |rel: &str| {
+        let path = w.tracker.join(rel);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        let restore = DirMode {
+            path: path.clone(),
+            mode,
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sets a path mode; `change_mode` cannot open mode `000` to put it back"
+        )]
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        (path, mode, restore)
+    };
+    let show = |path: &std::path::Path, mode: u32| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "puts the path mode back before the next case"
+        )]
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let narrow = |label: &str, close: &str, quote: &str| {
+        let second = w.ljos(
+            "papers",
+            &[
+                "seat", "grant", "papers", close, "--quote", quote, "--at", at, "--via", "papers",
+            ],
+            false,
+        );
+        let said = text(&second);
+        assert!(!second.status.success(), "{label} exited 0: {said}");
+        assert!(said.contains("could not be read"), "{label}: {said}");
+        assert!(said.contains("Nothing was written"), "{label}: {said}");
+        let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+        assert_eq!(after, before, "{label} wrote\n{said}");
+    };
+
+    let (home, home_mode, _home_restore) = hide("Software/home");
+    narrow(
+        "other project",
+        "close=box-abcd,proj-filed",
+        "Yes, close box-abcd and proj-filed when CI is green",
+    );
+    show(&home, home_mode);
+
+    let (nested, nested_mode, _nested_restore) = hide("Software/nest/box");
+    narrow(
+        "nested board",
+        "close=away-k9k9,proj-filed",
+        "Yes, close away-k9k9 and proj-filed when CI is green",
+    );
+    show(&nested, nested_mode);
+
+    let (file, file_mode, _file_restore) = hide("Software/nest/box/issues.org");
+    narrow(
+        "nested file",
+        "close=away-k9k9,proj-filed",
+        "Yes, close away-k9k9 and proj-filed when CI is green",
+    );
+    show(&file, file_mode);
 }
 
 /// The hook used to refuse every finish close before finish could read a

@@ -2809,9 +2809,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson and hand the claim back. Without `--close` the ticket stays open.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket this conversation claimed hands the claim back. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
     ///
     /// A sitting is one conversation's claim on an issue.
+    /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
     /// With no id, this finishes that issue.
     /// With none open, it exits 1 and names `ljos sitting ISSUE`.
     /// An empty id exits 1 and writes nothing.

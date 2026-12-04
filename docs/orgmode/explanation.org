@@ -29,10 +29,9 @@ before it runs. The first is the seat. The second is =ljos-policyd=.
 =ljos search= reads the pack and the tracker. A ticket whose title matches the query is included, and then one whose notes match. An exact or near-exact title is the first row, while the encoder is loading and after it has answered. The row names the ticket id and the title, so =ljos recall ID= opens it. A search that found nothing prints no match-mode line. The line is =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion=.
 
 The claim graph shows itself least, by design. It answers one question while work runs: is
-anyone already on this ticket, here, now? =ljos sitting= takes the ticket's node before it
-returns. A second sitting on the same ticket learns who has it. =ljos finish= hands the node
-back and leaves the ticket open. With =--close= and a status of =done= or =cancelled= it completes
-the node and closes the ticket. With =failed=, =--close= still hands the node back. A reboot clears the store, and a lease never outlives its holder.
+anyone already on this ticket, here, now? =ljos sitting= takes the ticket's node before the command
+returns. A second sitting on the same ticket learns who has the ticket. =ljos finish= ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs =ljos finish ID --close=. With =--close= on a ticket that is not a checklist heading and a status of =done= or =cancelled=, that close completes
+the node and closes the ticket. With =failed= on a ticket that is not a checklist heading, =--close= still hands the node back. A reboot clears the store, and a lease never outlives its holder.
 
 A deed accession is the one identifier the writable stores share. The tracker cites it on a
 ticket, and the pack cites it in a memory. The deed store answers for it.
@@ -40,8 +39,8 @@ ticket, and the pack cites it in a memory. The deed store answers for it.
 * The contracts
 
 - Citing a deed names it. The bytes stay in deedar.
-- A finish ends the sitting. A person, or a seat with the owner's grant, closes the ticket with =ljos finish ID --close= when the work is accepted.
-- A plain finish hands the claim back and puts the ticket in the state it had before the claim.
+- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. A person, or a seat with the owner's grant, closes the ticket with =ljos finish ID --close= when the work is accepted.
+- A plain finish ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs =ljos finish ID --close=.
 - Cards are read-only. The seat writes to the pack, and a person writes the cards.
 - A tool that fails is a store refusing or down, and it says which. It is never an empty answer.
 - ljos calls no model, unless the person turns on Jev.
@@ -197,7 +196,7 @@ from a seat it does not list is refused.
   A user or seat layer can set another number.
   A repository layer can raise it.
 - A grant with ~close=own~ lets one named seat close the tickets it filed or has claimed.
-- Without a grant, =ljos finish= leaves the ticket open, and a person closes it.
+- A =checklist= heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs =ljos finish ID --close=.
 
 A grant is made with ~ljos seat grant SEAT close=own --quote "..." --at ISO --via RECORDER~. The
 row lives in =vissue.toml=. It holds the quote, the time, the recorder and the tracker commit. A

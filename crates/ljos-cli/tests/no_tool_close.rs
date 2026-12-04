@@ -20,6 +20,6 @@ fn the_mcp_finish_tool_has_no_close_flag() {
     assert!(!src.contains("ljos_finish` with close does"));
     assert!(!src.contains("again, A round"));
     assert!(src.contains(
-        "Any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
+        "A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
     ));
 }
