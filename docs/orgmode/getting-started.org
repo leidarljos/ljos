@@ -287,7 +287,7 @@ When the pack answers but nothing matches, it prints =No matching memories for t
 =ljos note "TEXT"= writes on that ticket, and =ljos finish= with no id ends the sitting and leaves the ticket open.
 =ljos finish --close= closes it, once the work is accepted.
 From a container, a CI runner, =setsid=, or a parent that carries a runner's variables, that close is refused unless a standing grant covers this seat and this ticket.
-The refusal is one sentence: no terminal was found or a runner was detected, so a person closes the ticket from their own login terminal, or with =ljos seat grant=.
+The refusal is one sentence: no terminal was found or a runner was detected, so a person closes a ticket from their own login terminal, or this seat records the owner's yes with ~ljos seat grant SLUG close=ID --quote TEXT --at TIME --via SLUG~ and runs ~ljos finish ID --close~ again.
 Nothing was written.
 An agent is not that person.
 A plain =ljos finish= has ended the sitting, so close that ticket by its id with =ljos finish ID --close=.

@@ -613,6 +613,8 @@ fn a_close_without_a_login_terminal_names_the_terminal() {
     assert!(err.contains("own login terminal"), "{err}");
     assert!(err.contains("a person closes a ticket"), "{err}");
     assert!(err.contains("ljos seat grant"), "{err}");
+    assert!(err.contains("close=proj-aaaa"), "{err}");
+    assert!(err.contains("`ljos finish proj-aaaa --close`"), "{err}");
     assert!(err.contains("Nothing was written"), "{err}");
     let why = err.split("Nothing was written").next().unwrap_or("");
     assert_eq!(

@@ -529,7 +529,7 @@ enum SeatAction {
         /// When the owner said it, as RFC 3339.
         #[arg(long)]
         at: String,
-        /// The seat writing the grant down. It has to be this process's seat (`LJOS_SEAT`), not the seat the grant names.
+        /// The seat writing the grant down. It has to be this process's seat (`LJOS_SEAT`). It may be the seat the grant names for `close=ID[,ID...]`. For `close=own` it is another seat.
         #[arg(long)]
         via: String,
     },

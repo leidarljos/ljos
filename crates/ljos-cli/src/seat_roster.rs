@@ -95,13 +95,15 @@ pub fn add(name: &str) -> Result<String> {
 ///
 /// `spec` is `close=own` or `close=ID[,ID...]`. `ids_file`, when set, lists
 /// more ids, one per line. `quote` is the owner's words, `at` is when they
-/// were said, and `via` is the seat writing them down. That seat is this
-/// process, and it is not `seat`.
+/// were said, and `via` is the seat writing them down. `via` is this
+/// process. For `close=ID[,ID...]`, `via` may be `seat`. For `close=own`,
+/// `via` is a different seat.
 ///
 /// # Errors
 ///
-/// The arguments do not name that grant, this seat is the one being
-/// granted, the tracker is not a git checkout, or the file cannot be written.
+/// The arguments do not name that grant, this seat grants itself
+/// `close=own`, the tracker is not a git checkout, or the file cannot be
+/// written.
 pub fn grant(
     seat: &str,
     spec: &str,
@@ -126,18 +128,16 @@ pub fn grant(
     }
     let target = seat_slug_of(seat).context("seat grant")?;
     let via = seat_slug_of(via).context("seat grant")?;
-    if via == target {
-        return Err(crate::policy_label::labelled(
-            "grant-unverified",
-            "seat grant: a seat cannot grant itself. Nothing was written",
-        ));
-    }
     let caller = crate::write_seat("seat grant")?;
     let caller_slug = crate::canonical_seat_name(&caller.seat);
-    if caller_slug == target {
+    if close == "own" && (via == target || caller_slug == target) {
         return Err(crate::policy_label::labelled(
             "grant-unverified",
-            "seat grant: a seat cannot grant itself. Nothing was written",
+            format!(
+                "seat grant: a seat cannot grant itself `close=own`, so name the tickets with \
+                 `ljos seat grant {target} close=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
+                 Nothing was written"
+            ),
         ));
     }
     if caller_slug != via {
@@ -201,14 +201,14 @@ pub fn close_note(issue: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let seat = crate::seat_name();
+    let slug = crate::canonical_seat_name(&seat);
     let Some(grant) = honored_grant(&seat) else {
-        let slug = crate::canonical_seat_name(&seat);
         return Err(crate::policy_label::labelled(
             "close-unverified",
             format!(
-                "finish: no terminal was found or a runner was detected, so a person closes a ticket from their own login terminal, or with \
-             `ljos seat grant {slug} close=own --quote TEXT --at TIME --via SEAT`. \
-             Nothing was written."
+                "finish: no terminal was found or a runner was detected, so a person closes a ticket from their own login terminal, or this seat records the owner's yes with \
+                 `ljos seat grant {slug} close={issue} --quote TEXT --at TIME --via {slug}` and runs `ljos finish {issue} --close` again. \
+                 Nothing was written."
             ),
         ));
     };
@@ -216,7 +216,9 @@ pub fn close_note(issue: &str) -> Result<Option<String>> {
         return Err(crate::policy_label::labelled(
             "close-unverified",
             format!(
-                "finish: {issue} is not {seat}'s to close. A grant of own covers a ticket this seat filed or holds. Nothing was written."
+                "finish: {issue} is not {slug}'s to close, so record the owner's yes with \
+                 `ljos seat grant {slug} close={issue} --quote TEXT --at TIME --via {slug}` and run `ljos finish {issue} --close` again. \
+                 Nothing was written."
             ),
         ));
     }
@@ -252,7 +254,9 @@ fn honored_grant(seat: &str) -> Option<Grant> {
     {
         return None;
     }
-    if row.commit.is_empty() || row.via == slug {
+    // A named-ticket row may name this seat in `via`. `close=own` counts
+    // when `via` is a different seat.
+    if row.commit.is_empty() || (row.close == "own" && row.via == slug) {
         return None;
     }
     let root = path.parent()?;

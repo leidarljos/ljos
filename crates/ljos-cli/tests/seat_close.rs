@@ -697,6 +697,59 @@ fn a_named_list_closes_those_tickets_and_a_hand_edit_does_not() {
     assert_eq!(log_updates(&w, "proj-else"), before);
 }
 
+/// A seat records `close=ID` for itself. The row keeps the quote and that
+/// seat as `via`. That ticket closes. Another ticket stays open.
+#[test]
+fn a_seat_records_a_named_ticket_for_itself_and_closes_that_ticket() {
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let quote = "Yes, close proj-else when CI is green";
+    let at = "2026-10-29T00:00:00Z";
+    let granted = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-else",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    let said = text(&granted);
+    assert!(granted.status.success(), "self grant: {said}");
+    assert!(!said.contains("grant-unverified"), "{said}");
+    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+    let doc: toml::Value = toml::from_str(&roster).unwrap();
+    let row = &doc["seats"]["papers"];
+    assert_eq!(row["via"].as_str(), Some("papers"), "{roster}");
+    assert_eq!(row["quote"].as_str(), Some(quote), "{roster}");
+    let commit = row["commit"].as_str().expect("commit");
+    assert_eq!(commit.len(), 40, "{commit}");
+
+    let closed = finish_close(&w, "papers", "proj-else");
+    let said = text(&closed);
+    assert!(closed.status.success(), "named close: {said}");
+    assert!(said.contains("standing grant allowed this close"), "{said}");
+    assert!(said.contains(quote), "{said}");
+    assert!(said.contains("via: papers"), "{said}");
+    assert_eq!(log_updates(&w, "proj-else"), 1);
+
+    let other = finish_close(&w, "papers", "proj-filed");
+    let said = text(&other);
+    assert!(other.status.success(), "other ticket: {said}");
+    assert!(said.contains("close=proj-filed"), "{said}");
+    assert_eq!(log_updates(&w, "proj-filed"), 0);
+}
+
 /// The hook used to refuse every finish close before finish could read a
 /// grant. A grant that covers the ticket is allowed, and running it closes
 /// the ticket and notes the grant. With no grant, finish refuses and the

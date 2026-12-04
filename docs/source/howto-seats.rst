@@ -34,7 +34,16 @@ this command runs as:
    $ ljos seat grant carol close=own --quote "carol may close what she files" --at 2026-10-29T02:00:00Z --via alice
 
 The row lives in ``vissue.toml``. It holds the quote, the time, the recorder named by ``--via`` and
-the tracker commit. A grant edited into the file by hand is ignored. A seat cannot grant itself.
+the tracker commit. A grant edited into the file by hand is ignored.
+A seat cannot grant itself ``close=own``. A seat may record a named-ticket grant for itself.
+Here carol writes the owner's yes for one ticket and then closes that ticket:
+
+.. code:: console
+
+   $ export LJOS_SEAT=carol
+   $ ljos seat grant carol close=day-ab12 --quote "Yes, close day-ab12 when CI is green" --at 2026-10-29T00:00:00Z --via carol
+   $ ljos finish day-ab12 --close
+
 Every close that uses the grant cites the record.
 
 A seat that holds a ticket notes it with ``ljos note "TEXT"`` and ends it with ``ljos finish --lesson "..."``.

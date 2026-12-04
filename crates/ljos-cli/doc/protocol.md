@@ -779,11 +779,12 @@ records the owner's yes that SEAT may close tickets it filed or has.
 The row keeps the quote, the time, the seat that wrote it down, and the
 tracker commit of that write. `ljos finish ID --close` from that seat
 closes the ticket and notes the grant. With no grant, a person closes
-the ticket. A grant written into the file by hand is ignored. `--via`
-is a seat other than SEAT.
+the ticket. A grant written into the file by hand is ignored. For
+`close=own`, `--via` is a seat other than SEAT.
 
 `ljos seat grant SEAT close=ID[,ID...] --quote TEXT --at TIME --via SEAT`
 records a quoted yes that SEAT may close those tickets and no others.
+A seat may record that grant for itself, with `--via` equal to SEAT.
 `--ids-file PATH` reads the ids, one per line, and the row stores them.
 The same commit, quote, time and recording seat checks apply, so a row
 written by hand still does not count. `ljos finish ID --close` from that
