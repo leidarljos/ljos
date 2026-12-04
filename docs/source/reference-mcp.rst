@@ -30,7 +30,7 @@ By default the server lists the core set, in this order: ``ljos_rule``,
 ``ljos_inbox``, ``ljos_reply``, ``ljos_vote``, ``ljos_consensus`` and ``ljos_doctor``.
 ``LJOS_MCP_TOOLS=all`` lists every tool above: the core set first, then the rest
 by name, then the persona and playbook tools.
-A description in the core set names only tools the core set lists, so a call it suggests is one the server answers. ``ljos_finish`` frees a claim and names the outcome that scores a vote.
+A description in the core set names only tools the core set lists, so a call it suggests is one the server answers. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
 ``LJOS_MCP_TOOLS`` also takes names split on commas or spaces, with or
 without the ``ljos_`` prefix, where ``core`` stands for the core set. A call
 to a tool the server does not list is refused. The line asks the person to set ``LJOS_MCP_TOOLS`` and restart the server, and names the shell command to run meanwhile when the tool has one. A tool that fails answers with ``isError`` set and the reason
@@ -59,8 +59,8 @@ A holder that is running, or whose claim moved inside the lease, is refused with
 The old holder is named in a note on the ticket.
 ``ljos_start`` claims when you call it, as the bare seat or as ``SEAT@TAG`` from ``_meta.conversation_id``.
 ``ljos_sitting`` claims when you call it the same way.
-``ljos_note`` and ``ljos_finish`` claim once more when a sitting left its claim pending.
-``ljos_finish`` then releases the claim and does not complete the node; a node a gone conversation of this seat has claimed is released under that conversation's name.
+``ljos_note`` claims once more when a sitting left its claim pending, and so does ``ljos_finish`` on a non-checklist ticket this sitting claimed.
+``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. On a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not complete the node; a node a gone conversation of this seat has claimed is released under that conversation's name.
 ``ljos_complete`` completes such a node under that conversation's name and takes no claim.
 Only when that conversation's hold record was written for another claim graph does ``ljos_complete`` claim the node first, then complete it.
 Call ``ljos_claim`` only to name the issue yourself without ``ljos_start`` or ``ljos_sitting``.
@@ -83,7 +83,7 @@ A git commit is written as one ``note:`` line to the book log and is not cited a
 
 Most tools answer with ``text``, the answer as the command prints it, and ``aside``, the lines it printed apart from the answer or null. The aside leaves out the ``file:`` line that names the tracker file on disk.
 
-``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` ticks a ``checklist`` heading done. Any other ticket stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
+``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
 
 ``ljos_ready`` prints the same first page as ``ljos ready``. The default is 20 tickets. ``limit`` changes that count and ``all`` prints every ticket. The last line of a short page names ``--limit`` and ``--all``. This seat's claims come first, then unclaimed work by priority and recent activity, then other seats' claims, with long-stale claims last. The id breaks the final tie.
 

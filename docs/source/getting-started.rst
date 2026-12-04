@@ -297,8 +297,8 @@ This seat's claims come first, then unclaimed work by priority and recent activi
 To work one ticket with no plan, run ``ljos sitting ID``.
 It claims the ticket and prints what the seat remembers about it.
 When the pack answers but nothing matches, it prints ``No matching memories for this task.`` instead of leaving that part blank.
-``ljos note "TEXT"`` writes on that ticket, and ``ljos finish`` with no id ends the sitting and leaves the ticket open.
-``ljos finish --close`` closes it, once the work is accepted.
+``ljos note "TEXT"`` writes on that ticket, and ``ljos finish`` with no id ends the sitting of a ticket this sitting claimed, other than a checklist heading. A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
+``ljos finish ID --close`` closes a ticket that is not a checklist heading, once the work is accepted.
 From a container, a CI runner, ``setsid``, or a parent that carries a runner's variables, that close is refused unless a standing grant covers this seat and this ticket.
 The refusal is one sentence: no terminal was found or a runner was detected, so a person closes a ticket from their own login terminal, or this seat records the owner's yes with ``ljos seat grant SLUG close=ID --quote TEXT --at TIME --via SLUG`` and runs ``ljos finish ID --close`` again.
 Nothing was written.

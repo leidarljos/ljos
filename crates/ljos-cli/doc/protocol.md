@@ -62,10 +62,8 @@ the prompt fact block, whether the prompt names the issue or the seat
 already has it. `ljos recall` lists those working notes apart from the
 facts, under an `unverified logbook notes` heading, each labelled by its
 agent-derived origin.
-`finish` takes the lesson, releases the claim, syncs, and pushes the
-tracker. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
-claim. `ljos_note` and `ljos_finish` claim once more when a sitting left
-its claim pending. `ljos_finish` then releases the claim and does not
+`finish` takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket this sitting claimed releases the claim. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, or the push destination is not `origin`'s default branch. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
+claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. On a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
 complete the node; a node a gone conversation of this seat has claimed
 is released under that conversation's name. `ljos_complete` completes
 such a node under that conversation's name and takes no claim. Only
@@ -486,18 +484,19 @@ acceptance: `ljos accept ID --quote "their words" --at TIME --via SEAT`
 keeps the sentence, the time and the seat that carried it. All three are
 needed, and the quote is the person's sentence word for word. A
 lesson the person types with `ljos remember` stays `user-declared`. The
-verb then hands the session node back to ready; with `--close` and a
-status of `done` or `cancelled` it completes the node instead. It links
+verb then hands the session node back to ready on a ticket this sitting claimed, other than a checklist heading. With `--close` on a ticket that is not a checklist heading, a
+status of `done` or `cancelled` completes the node instead. It links
 related memories only with `--verbose`, and learns from an outcome only
 when `--outcome` names one. Without
 `--lesson` it says so;
-a sitting that taught nothing worth two sentences is rare. By hand, a
+a sitting that taught nothing worth two sentences is rare. A `checklist`
+heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person,
+or a seat with the owner's grant, runs `ljos finish ID --close`. By hand, a
 plain `finish` is two steps:
 
 1. `ljos remember "..."` when the sitting taught a lesson. `finish` files
    its lesson tagged with the ticket's id.
-2. `ljos release ISSUE`. The session node goes back to ready and the
-   ticket stays open, whatever the status.
+2. On a ticket this sitting claimed, other than a checklist heading, `ljos release ISSUE`. The session node goes back to ready.
 
 Each flag adds a step:
 
@@ -509,17 +508,17 @@ Each flag adds a step:
   outcome; the record moves a voter's weight once it sets the voter apart
   from the panel, which a first outcome cannot. A persona it refuted
   weighs less on its next ballot.
-- `--close` with a status of `done` or `cancelled` completes the node, as
+- `--close` on a ticket that is not a checklist heading, with a status of `done` or `cancelled`, completes the node, as
   `ljos complete ISSUE --status done` (`cancelled`) does, in place of the
   release, and then closes the ticket as `DONE` or `CANCELLED`.
-  `ljos complete` alone leaves the ticket open. With `failed`, `--close`
+  `ljos complete` alone leaves the ticket open. With `failed` on a ticket that is not a checklist heading, `--close`
   still releases the node and leaves the ticket open.
 
 A person, or a seat with the owner's grant, closes the ticket with `ljos finish ID --close` when the work is accepted.
 
 Whatever the outcome, the claim and the finish commit the ticket when the tracker is a git checkout.
 `ljos claim` commits that claim, `sitting` commits after its claim and `finish` at the end of the work.
-Each commits the ticket's `issues.org` (that file alone) and pushes it.
+Each commits the ticket's `issues.org` (that file alone) and pushes it unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, or the push destination is not `origin`'s default branch.
 `ljos claim` prints a `tracker git:` line.
 `ljos sitting`, `ljos note`, `ljos finish` and `ljos file` print that line with `--verbose`.
 A refusal is printed either way.
