@@ -508,9 +508,16 @@ pub struct SearchPage<'a> {
     pub query: &'a str,
     /// The paragraph `--explain` prints. Ignored when `explain` is false.
     pub reading: &'a str,
-    /// This seat's rows come first. A word ranking leaves this false: the
-    /// word score already includes a small boost, and a closer row stays ahead.
+    /// A meaning search whose tracker page reordered the rows. Closer
+    /// rows come first, and among equally close rows this seat's rows
+    /// come first. A word ranking whose tracker page reordered leaves
+    /// this false, and the line says the first row is the closest match.
+    /// `--as-of` and a source filter print another line: this seat's rows
+    /// come first, because those pages skip the tracker merge.
     pub seat_ahead: bool,
+    /// The tracker merge ran and did not reorder the page, so the legend
+    /// says this seat's rows come first.
+    pub seat_kept: bool,
     /// Ids the printed prefix is unique among. Empty means the rows on
     /// this page.
     pub store: &'a [&'a str],
@@ -522,6 +529,28 @@ pub struct SearchPage<'a> {
 #[must_use]
 pub fn search_page(page: &SearchPage<'_>) -> String {
     search_page_with_flags(page, &[])
+}
+
+/// `--as-of` and the source filters skip the tracker merge, so the page
+/// keeps this seat's rows first.
+pub(crate) fn kept_seat_page(flags: &[String]) -> bool {
+    flags.iter().any(|flag| {
+        matches!(
+            flag.as_str(),
+            "--as-of" | "--source-machine" | "--source-seat" | "--import-id"
+        )
+    })
+}
+
+/// The one line under the count.
+pub(crate) fn search_legend(seat_ahead: bool, kept_seat: bool) -> &'static str {
+    if kept_seat {
+        "This seat's rows come first."
+    } else if seat_ahead {
+        "Closer rows come first. Among equally close rows, this seat's rows come first."
+    } else {
+        "The first row is the closest match."
+    }
 }
 
 /// [`search_page`] with active filter flags included in the command that
@@ -547,11 +576,10 @@ pub fn search_page_with_flags(page: &SearchPage<'_>, extra_flags: &[String]) -> 
             out.push('\n');
         }
     } else {
-        let legend = if page.seat_ahead {
-            "The first row is the closest match. This seat's rows come first."
-        } else {
-            "The first row is the closest match."
-        };
+        let legend = search_legend(
+            page.seat_ahead,
+            page.seat_kept || kept_seat_page(extra_flags),
+        );
         out.push_str(&wrap_for(legend, page.width));
         out.push('\n');
     }
@@ -1217,7 +1245,7 @@ mod tests {
             local: false,
         };
         let rows = [row(1, 68.0, "idkiln01"), row(2, 101.0, "idkiln02")];
-        let reading = "The first row is the closest match, and this seat's rows come first. A score from 0 to 100 is how well the sentence matched.";
+        let reading = "Closer rows come first. Among equally close rows, this seat's rows come first. A score from 0 to 100 is how well the sentence matched.";
         let page = |explain: bool, seat_ahead: bool| SearchPage {
             rows: &rows,
             shown: 2,
@@ -1228,14 +1256,36 @@ mod tests {
             query: "kiln",
             reading,
             seat_ahead,
+            seat_kept: false,
             store: &[],
             width: Width::FIXED,
         };
+        let mut kept_page = page(false, true);
+        kept_page.seat_kept = true;
+        let kept = search_page(&kept_page);
+        assert_eq!(kept.lines().nth(1), Some("This seat's rows come first."));
+        let mut word_kept = page(false, false);
+        word_kept.seat_kept = true;
+        let word_kept = search_page(&word_kept);
+        assert_eq!(
+            word_kept.lines().nth(1),
+            Some("This seat's rows come first.")
+        );
         let meaning = search_page(&page(false, true));
         assert_eq!(
             meaning.lines().nth(1),
-            Some("The first row is the closest match. This seat's rows come first.")
+            Some("Closer rows come first. Among equally close rows, this seat's rows come first.")
         );
+        let dated = search_page_with_flags(
+            &page(false, true),
+            &["--as-of".to_string(), "2026-01-01".to_string()],
+        );
+        assert_eq!(dated.lines().nth(1), Some("This seat's rows come first."));
+        let sourced = search_page_with_flags(
+            &page(false, false),
+            &["--import-id".to_string(), "abc".to_string()],
+        );
+        assert_eq!(sourced.lines().nth(1), Some("This seat's rows come first."));
         assert!(
             !meaning.contains("68.00") && !meaning.contains("101.00"),
             "{meaning}"
@@ -1288,6 +1338,7 @@ mod tests {
             query: "kiln",
             reading: "",
             seat_ahead: false,
+            seat_kept: false,
             store: &[],
             width: Width::FIXED,
         };
@@ -1308,6 +1359,7 @@ mod tests {
             query: "a \"b\" $c",
             reading: "",
             seat_ahead: false,
+            seat_kept: false,
             store: &[],
             width: Width::FIXED,
         };
@@ -1331,6 +1383,7 @@ mod tests {
             query: "-flag",
             reading: "",
             seat_ahead: false,
+            seat_kept: false,
             store: &[],
             width: Width::FIXED,
         };
@@ -1351,6 +1404,7 @@ mod tests {
                 query: "",
                 reading: "",
                 seat_ahead: false,
+                seat_kept: false,
                 store: &[],
                 width: Width::FIXED,
             },

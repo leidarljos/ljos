@@ -27,8 +27,8 @@ ljos rule '*--force*' --verdict deny --why "Never force push."
 - Before answering from memory, search: `ljos search TOPIC`. A miss prints
   `Nothing matched "TOPIC".` and, when one content word is shorter, names
   `ljos search WORD` in plain text. `Nothing relevant was found.` means
-  the only rows were another seat's lessons under the similarity floor:
-  a hit that names the subject, or an encoder cosine of at least 0.66.
+  the only rows were another seat's lessons the keep rule left out.
+  On a search of now, another seat's row appears when it covers at least half the distinctive query terms, rounded up, and names the subject, when it shares a distinctive word and its cosine is at least 0.66, or when it shares no word, is the encoder's first hit, and its cosine is at least 0.80. A single shared alias is not enough for that half, though a shared alias still names the subject and can appear at cosine 0.80 without being that first hit. A word ranking keeps a half-coverage row without naming the subject.
   A failure means the store is down; run `ljos doctor`. A busy pack still
   answers by words.
 - When the person states a standing choice in a prompt ("from now on use

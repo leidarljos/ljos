@@ -1,14 +1,14 @@
 //! The page follows the pack's fused order.
 //!
 //! `dense_rank` is the encoder's order. It can disagree with the fused
-//! list. This seat's rows come before another seat's, and that is the
-//! only move.
+//! list. The tracker page reorders by coverage after the pack order.
 
 ljos_test_boot::harness!();
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -158,5 +158,114 @@ fn the_page_follows_fused_order_when_dense_rank_disagrees() {
     assert!(
         !stderr.contains("matched by meaning"),
         "dense rank is not the order:\n{stderr}"
+    );
+}
+
+fn search_at(seat: &Seat, args: &[&str], tracker: &Path) -> Output {
+    let home = seat.home.path();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("TMPDIR", home)
+        .env("PACKSET_URL", &seat.url)
+        .env("PACKSET_WORKSPACE", "seat")
+        .env("PACKSET_AUTH", "off")
+        .env("LJOS_NO_AUTOSTART", "1")
+        .env("LJOS_HOOKD", "off")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("LJOS_SEARCH_WAIT", "0")
+        .env("LJOS_SEARCH_WARMUP_WAIT", "0")
+        .env("VISSUE_ROOT", tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("NO_COLOR", "1")
+        .env("LJOS_SEAT", "travel")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+const SEAT_FIRST: &str = "This seat's rows come first.";
+
+/// No tracker, and a tracker path that is not a tracker, both leave this
+/// seat's rows first. The legend says that. `--as-of` says it too, and
+/// names the flag that skips the tracker.
+#[test]
+fn a_seat_with_no_tracker_prints_the_seat_first_legend() {
+    let seat = serve();
+    let home = seat.home.path();
+    let empty = home.join("empty-tracker");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = search_at(&seat, &["search", "kiln", "schedule"], &empty);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("{stdout}{stderr}");
+    assert!(out.status.success(), "{said}");
+    assert!(stderr.contains(ljos_cli::MEANING_AND_WORDS_LINE), "{said}");
+    assert!(stdout.contains(SEAT_FIRST), "{said}");
+    assert!(!stdout.contains("Closer rows come first"), "{said}");
+    let morning = stdout.find(MORNING).expect(&said);
+    let ada = stdout.find(ADA).expect(&said);
+    assert!(morning < ada, "{stdout}");
+
+    let explained = search_at(&seat, &["search", "--explain", "kiln", "schedule"], &empty);
+    let explain = String::from_utf8_lossy(&explained.stdout);
+    assert!(explained.status.success(), "{explain}");
+    assert!(explain.contains(SEAT_FIRST), "{explain}");
+    assert!(!explain.contains("Closer rows come first"), "{explain}");
+    assert!(!explain.contains("--as-of"), "{explain}");
+    assert!(explain.contains("0 to 100"), "{explain}");
+    assert!(explain.contains("CombMNZ"), "{explain}");
+
+    let dated = search_at(
+        &seat,
+        &["search", "--as-of", "2026-01-01", "kiln", "schedule"],
+        &empty,
+    );
+    let dated_out = String::from_utf8_lossy(&dated.stdout);
+    assert!(dated.status.success(), "{dated_out}");
+    assert!(dated_out.contains(SEAT_FIRST), "{dated_out}");
+    let dated_explain = search_at(
+        &seat,
+        &[
+            "search",
+            "--explain",
+            "--as-of",
+            "2026-01-01",
+            "kiln",
+            "schedule",
+        ],
+        &empty,
+    );
+    let dated_page = String::from_utf8_lossy(&dated_explain.stdout);
+    assert!(dated_explain.status.success(), "{dated_page}");
+    assert!(dated_page.contains("skip the tracker"), "{dated_page}");
+    assert!(dated_page.contains("so that order stays"), "{dated_page}");
+
+    let bogus = home.join("not-a-tracker");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&bogus, "not a tracker\n").unwrap();
+    let unread = search_at(&seat, &["search", "kiln", "schedule"], &bogus);
+    let unread_out = String::from_utf8_lossy(&unread.stdout);
+    assert!(unread.status.success(), "{unread_out}");
+    assert!(unread_out.contains(SEAT_FIRST), "{unread_out}");
+    assert!(
+        !unread_out.contains("Closer rows come first"),
+        "{unread_out}"
     );
 }

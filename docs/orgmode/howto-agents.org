@@ -89,7 +89,7 @@ $ CLAUDE_CODE_SESSION_ID=0199a1b2-claude-session-two ljos search "measure the fi
 matched by words (encoder not installed), so run
 `cargo install --locked packset-embed`.
 shown 1 of 1.
-The first row is the closest match.
+This seat's rows come first.
 
 lesson, from an agent, today
   Measure the files before picking a codec.
@@ -99,7 +99,7 @@ $ CURSOR_CONVERSATION_ID=0199c0de-cursor-conversation-one ljos search "measure t
 matched by words (encoder not installed), so run
 `cargo install --locked packset-embed`.
 shown 1 of 1.
-The first row is the closest match.
+This seat's rows come first.
 
 lesson, from an agent, today, from claude-f2pu9d56g0
   Measure the files before picking a codec.

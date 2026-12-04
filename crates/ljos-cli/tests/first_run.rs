@@ -1151,6 +1151,14 @@ fn the_getting_started_search_sample_is_a_terminal() {
             !search.contains("from an agent"),
             "{rel} search sample is a runner transcript:\n{search}"
         );
+        assert!(
+            search.contains("This seat's rows come first."),
+            "{rel} search sample dropped the seat-first legend:\n{search}"
+        );
+        assert!(
+            !search.contains("The first row is the closest match."),
+            "{rel} search sample still says the first row is the closest match:\n{search}"
+        );
     }
     for rel in [
         "../../docs/source/getting-started.rst",
@@ -1166,10 +1174,26 @@ fn the_getting_started_search_sample_is_a_terminal() {
             !prefer.contains("from an agent"),
             "{rel} preference sample is a runner transcript:\n{prefer}"
         );
+        assert!(
+            prefer.contains("This seat's rows come first."),
+            "{rel} preference sample dropped the seat-first legend:\n{prefer}"
+        );
+        assert!(
+            !prefer.contains("The first row is the closest match."),
+            "{rel} preference sample still says the first row is the closest match:\n{prefer}"
+        );
         let script = sample_region(&text, "script");
         assert!(
             script.contains("lesson, from an agent"),
             "{rel} script sample is not the no-terminal row:\n{script}"
+        );
+        assert!(
+            script.contains("This seat's rows come first."),
+            "{rel} script sample dropped the seat-first legend:\n{script}"
+        );
+        assert!(
+            !script.contains("The first row is the closest match."),
+            "{rel} script sample still says the first row is the closest match:\n{script}"
         );
         assert!(
             text.contains("script or cron"),

@@ -3,7 +3,7 @@ stderr:
 Matched by meaning and words.
 stdout:
 shown 3 of 13. Run `ljos search glaze -n 13` to see all 13.
-The first row is the closest match. This seat's rows come first.
+Closer rows come first. Among equally close rows, this seat's rows come first.
 
 lesson, from an agent, today, ticket demo-tile
   Glaze batch 1 waits until the kiln is cool enough to open.

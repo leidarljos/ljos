@@ -3,7 +3,7 @@ stderr:
 Matched by meaning and words.
 stdout:
 shown 1 of 1.
-The first row is the closest match. This seat's rows come first.
+Closer rows come first. Among equally close rows, this seat's rows come first.
 
 lesson, from an agent, yesterday, ticket demo-kiln
   The damper sticks.

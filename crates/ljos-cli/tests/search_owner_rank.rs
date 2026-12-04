@@ -274,7 +274,9 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
         "the page was not ranked by meaning:\n{said}"
     );
     assert!(
-        stdout.contains("This seat's rows come first."),
+        stdout.contains(
+            "Closer rows come first. Among equally close rows, this seat's rows come first."
+        ),
         "the header does not say what the order does:\n{said}"
     );
     before(&stdout, "HaoZeke-0ex1", "readcon-6zv0");
@@ -353,8 +355,128 @@ fn a_project_this_seat_works_in_outranks_generic_docs_tickets() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(ljos_cli::FUSED_RANK_LINE), "{said}");
-    assert!(stdout.contains("This seat's rows come first."), "{said}");
+    assert!(
+        stdout.contains(
+            "Closer rows come first. Among equally close rows, this seat's rows come first."
+        ),
+        "{said}"
+    );
     before(&stdout, "d-SEAMS-vid1", "d-SEAMS-vid2");
     before(&stdout, "d-SEAMS-vid2", "cpmdc-u6t1");
     before(&stdout, "d-SEAMS-vid2", "rgmin-js40");
+}
+
+fn owned_ticket(title: &str, id: &str, when: &str, note: &str) -> String {
+    format!(
+        "\
+* TODO [#B] {title}
+:PROPERTIES:
+:ID:         {id}
+:CLAIMED_BY: eessi
+:CLAIMED_AT: [{when}]
+:END:
+:LOGBOOK:
+- Noted by eessi [{when}]
+- Note: \"{note}\" [{when}]
+:END:
+{note}
+"
+    )
+}
+
+/// A rare query word outranks a newer ticket from this seat that only
+/// shares ordinary words. Two rows that cover the same words keep this
+/// seat's row first.
+#[test]
+fn a_rare_query_word_outranks_newer_own_tickets_that_share_generic_words() {
+    let mut body = String::from(
+        "\
+#+TITLE: layer issues
+#+VISSUE: 1
+#+CATEGORY: layer
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+",
+    );
+    for index in 1..=12 {
+        let when = format!("2026-12-03 Wed {hour:02}:00", hour = 8 + index);
+        let note = if index % 2 == 0 {
+            "EESSI merge queue"
+        } else {
+            "EESSI PR queue"
+        };
+        body.push_str(&owned_ticket(
+            &format!("Queue the next batch {index:02}"),
+            &format!("eessi-g{index:02}"),
+            &when,
+            note,
+        ));
+        body.push('\n');
+    }
+    body.push_str(&owned_ticket(
+        "uv 0.13.7 + Rust 1.99.1 upstream",
+        "eessi-uv01",
+        "2026-11-14 Sat 09:00",
+        "Rust 1.99.1 upstream",
+    ));
+    body.push('\n');
+    body.push_str(&heading(
+        "software-layer uv 0.13.7 merge conflict on the EESSI PR",
+        "layer-uv02",
+        "\
+- Noted by haozeke [2026-12-02 Tue 11:00]
+- Note: \"software-layer merge conflict\" [2026-12-02 Tue 11:00]
+",
+        "software-layer uv 0.13.7 merge conflict on the EESSI PR\n",
+    ));
+    body.push('\n');
+    body.push_str(&owned_ticket(
+        "binder cache refresh",
+        "eessi-tie",
+        "2026-10-01 Thu 09:00",
+        "binder cache refresh",
+    ));
+    body.push('\n');
+    body.push_str(&heading(
+        "binder cache refresh",
+        "layer-tie",
+        "\
+- Noted by haozeke [2026-12-04 Fri 16:00]
+- Note: \"binder cache refresh\" [2026-12-04 Fri 16:00]
+",
+        "binder cache refresh\n",
+    ));
+    let seat = Seat::open(
+        "eessi",
+        &[("layer", &body)],
+        ticket("lesson-kept", "kept aside", "0.40"),
+    );
+    let query = "EESSI software-layer uv 0.13.7 PR merge conflict";
+    let out = seat.search(&["search", query, "-n", "5"]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let generic = stdout
+        .find("eessi-g")
+        .unwrap_or_else(|| panic!("no generic ticket on the page:\n{said}"));
+    for id in ["eessi-uv01", "layer-uv02"] {
+        let at = stdout
+            .find(id)
+            .unwrap_or_else(|| panic!("{id} missing:\n{said}"));
+        assert!(
+            at < generic,
+            "{id} should come before a generic ticket:\n{said}"
+        );
+    }
+    let uv = seat.search(&["search", "uv", "-n", "5"]);
+    let uv_said = text(&uv);
+    assert!(uv.status.success(), "{uv_said}");
+    let uv_page = String::from_utf8_lossy(&uv.stdout);
+    assert!(uv_page.contains("eessi-uv01"), "{uv_said}");
+    assert!(uv_page.contains("layer-uv02"), "{uv_said}");
+    let tie = seat.search(&["search", "binder cache refresh quarterly report", "-n", "5"]);
+    let tie_said = text(&tie);
+    assert!(tie.status.success(), "{tie_said}");
+    let tie_page = String::from_utf8_lossy(&tie.stdout);
+    before(&tie_page, "eessi-tie", "layer-tie");
 }

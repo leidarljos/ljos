@@ -335,7 +335,25 @@ fn the_longest_descriptions_say_what_to_pass_and_what_to_do_on_failure() {
             "search does not name {word}: {search}"
         );
     }
-    assert!(!search.contains("cosine"), "{search}");
+    assert!(search.contains("at the start of any task,"), "{search}");
+    assert!(
+        search.contains("With project, when the tracker orders the page"),
+        "{search}"
+    );
+    assert!(
+        search.contains("Otherwise this seat's rows come first."),
+        "{search}"
+    );
+    assert!(
+        !search.contains("With as_of, this seat's rows come first."),
+        "{search}"
+    );
+    assert!(
+        search.contains(
+            "or when it shares no word, is the encoder's first hit, and its cosine is at least 0.80"
+        ),
+        "{search}"
+    );
     let consensus = description_of(&tools, "ljos_consensus");
     assert!(
         consensus.starts_with("Call this after the ballots are in."),
@@ -783,7 +801,7 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
         ),
         (
             "ljos_search",
-            "Each row has id, kind, label, text, score and ts.",
+            "Each row has id, kind, label, text, score, ts, age and from.",
         ),
         (
             "ljos_start",

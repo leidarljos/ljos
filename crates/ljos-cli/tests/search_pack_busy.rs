@@ -563,7 +563,7 @@ fn a_busy_pack_with_a_word_match_prints_one_line() {
     assert_eq!(stderr, format!("{BUSY}\n"), "{text}");
     assert_eq!(
         stdout,
-        "shown 1 of 1.\nThe first row is the closest match.\n\nlesson, from an agent\n  Seat the kiln door only when cold.\n  place 1, id kiln1\n",
+        "shown 1 of 1.\nThis seat's rows come first.\n\nlesson, from an agent\n  Seat the kiln door only when cold.\n  place 1, id kiln1\n",
         "{text}"
     );
     assert!(!text.contains("pack busy, try again"), "{text}");
