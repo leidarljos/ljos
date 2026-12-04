@@ -576,12 +576,12 @@ fn write_needs_named_seat(
 }
 
 /// One line on whether `ljos_finish` closed `issue`, and why not.
-/// Empty when `text` already says the ticket was closed.
+/// Empty when `text` already says the ticket was closed, or a line starts with `ticked `.
 fn finish_close_line(issue: &str, text: &str) -> String {
     if text.contains("was not closed:")
         || text
             .lines()
-            .any(|line| line.starts_with("closed the ticket "))
+            .any(|line| line.starts_with("closed the ticket ") || line.starts_with("ticked "))
     {
         return String::new();
     }
@@ -1539,8 +1539,9 @@ pub struct PlaybookRow {
     pub body: String,
 }
 
-/// A sitting to close. A `close` field is refused: this tool does not
-/// close the tracker ticket.
+/// A sitting to close. A `close` field is refused. A `checklist` heading
+/// is ticked done. Any other ticket stays open until a person, or a seat
+/// with the owner's grant, runs `ljos finish ID --close`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishSittingArgs {
@@ -3381,7 +3382,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this when the task is done. Pass the lesson. It retries a claim the sitting left pending, files the lesson, releases the claim so the session node goes back to ready, syncs, and pushes the tracker unless LJOS_TRACKER_GIT is commit or off. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. This tool does not close the tracker ticket. A person does.",
+        description = "Call this when the task is done. Pass the lesson. It retries a claim the sitting left pending, files the lesson, releases the claim so the session node goes back to ready, syncs, and pushes the tracker unless LJOS_TRACKER_GIT is commit or off. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A `checklist` heading is ticked done. Any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.",
         annotations(
             title = "Close a sitting",
             read_only_hint = false,
@@ -4348,8 +4349,10 @@ impl LjosServer {
             "Begin a sitting on {work}.\n\
              \n\
              Prefer `ljos_sitting` for the whole opening and `ljos_finish` for\n\
-             the end of the sitting. Neither completing a session node nor\n\
-             `ljos_finish` closes a ticket.\n\
+             the end of the sitting. Completing a session node leaves the\n\
+             ticket open, and `ljos_finish` ticks a `checklist` heading done\n\
+             and leaves any other ticket open until a person, or a seat with\n\
+             the owner's grant, runs `ljos finish ID --close`.\n\
              \n\
              By hand, in order:\n\
              \n\
@@ -5957,6 +5960,7 @@ mod tests {
         assert!(
             finish_close_line("probe-a1b2", "closed the ticket probe-a1b2 as DONE\n").is_empty()
         );
+        assert!(finish_close_line("probe-a1b2", "ticked probe-a1b2\n").is_empty());
         let claimed = "tracker: probe-a1b2 stays claimed by ada\n";
         assert!(finish_close_line("probe-a1b2", claimed).contains("stays claimed"));
         assert!(missing_seat_line("ljos_note").contains("seat"));

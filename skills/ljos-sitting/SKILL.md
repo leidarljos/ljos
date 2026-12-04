@@ -43,7 +43,6 @@ With no id this finishes the open ticket. `ljos finish ISSUE --lesson "..."` fin
 
 An agent's lesson is stored at once at L0 (`derived`) with origin `agent-derived`, and search finds it right away. `ljos accept` raises it to `explicit`.
 A lesson the person types at `ljos finish` in their own terminal is written at once as `user-declared`.
-Finishing does not close the ticket. A person closes it when the work is
-accepted. To stop without finishing, `ljos release ISSUE`.
+A finish that omits `--close` ticks a `checklist` heading done, and any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. To stop without finishing, `ljos release ISSUE`.
 
 `/sitting ISSUE` and `/finish ISSUE --lesson "..."` run the same verbs.

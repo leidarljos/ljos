@@ -24,7 +24,7 @@ The recent-write fallback applies only to a session id recorded with that write;
 If you added another seat first, the next line tells you to run ``ljos seat add`` for your own seat.
 That row is how you get back on the list.
 
-By default a seat cannot close a ticket. ``ljos finish`` leaves the ticket open, and a person closes it.
+By default a seat cannot close a ticket. A ``checklist`` heading is ticked done, and any other ticket stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
 A grant changes that for one seat. Here a person says in their own words that carol may close
 the tickets she filed or has claimed, and alice writes it down. ``--via`` has to be the seat
 this command runs as:

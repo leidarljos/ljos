@@ -1206,7 +1206,8 @@ struct Node {
 /// Lines for trees that have run away: more descendants than the budget,
 /// or panel rounds that grew without a new blocking objection. The top of
 /// the tree is named, not every child. `apply` names the open ticket and
-/// does not change its state. A person closes the ticket.
+/// does not change its state. A person, or a seat with the owner's grant,
+/// closes the ticket with `ljos finish ID --close`.
 #[must_use]
 pub fn reap_runaways(apply: bool) -> String {
     let Ok(said) = crate::run_captured("vissue", &["export"]) else {
@@ -1217,7 +1218,9 @@ pub fn reap_runaways(apply: bool) -> String {
     for (id, why) in flag_runaways(&said.stdout, &budget) {
         out.push_str(&format!("runaway: {id} {why}\n"));
         if apply {
-            out.push_str(&format!("reap: {id} stays open; a person closes it\n"));
+            out.push_str(&format!(
+                "reap: {id} stays open; a person, or a seat with the owner's grant, closes it with `ljos finish ID --close`\n"
+            ));
         }
     }
     out

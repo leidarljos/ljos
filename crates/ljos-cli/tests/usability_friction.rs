@@ -383,6 +383,34 @@ fn seat_grant_names_this_seat_when_via_does_not_match() {
     assert!(text.contains("--via names bob"), "{text}");
 }
 
+/// Caller `saddle` passes `--via carol` on `close=own`. The hint names
+/// `--via saddle`.
+#[test]
+fn seat_grant_close_own_via_the_target_names_this_seat() {
+    let out = run(
+        &[
+            "seat",
+            "grant",
+            "carol",
+            "close=own",
+            "--quote",
+            "carol may close what she files",
+            "--at",
+            "2026-10-29T02:00:00Z",
+            "--via",
+            "carol",
+        ],
+        &[],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("--via saddle"), "{text}");
+    assert!(!text.contains("--via carol"), "{text}");
+}
+
 #[test]
 fn a_question_is_not_read_from_stdin() {
     let home = tempfile::tempdir().unwrap();

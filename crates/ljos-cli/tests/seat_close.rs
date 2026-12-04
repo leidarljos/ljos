@@ -167,6 +167,23 @@ impl World {
     }
 }
 
+/// Puts a directory's mode back when the test ends, including after a panic.
+struct DirMode {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl Drop for DirMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "restores a directory mode; `change_mode` cannot open mode `000`"
+        )]
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
 fn text(out: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -748,6 +765,211 @@ fn a_seat_records_a_named_ticket_for_itself_and_closes_that_ticket() {
     assert!(other.status.success(), "other ticket: {said}");
     assert!(said.contains("close=proj-filed"), "{said}");
     assert_eq!(log_updates(&w, "proj-filed"), 0);
+}
+
+/// A second `close=ID` self-grant that leaves an open ticket off the list
+/// names `close=proj-else,proj-filed` and writes nothing. The first quote
+/// closes `proj-else`.
+#[test]
+fn a_named_self_grant_that_omits_an_open_ticket_writes_nothing() {
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let quote = "Yes, close proj-else when CI is green";
+    let at = "2026-10-29T00:00:00Z";
+    let granted = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-else",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    assert!(granted.status.success(), "first grant: {}", text(&granted));
+    let before = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+
+    let second = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-filed",
+            "--quote",
+            "Yes, close proj-filed too",
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    let said = text(&second);
+    assert!(
+        said.contains("close=proj-else,proj-filed"),
+        "second grant: {said}"
+    );
+    assert!(said.contains("Nothing was written"), "{said}");
+    let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+    assert_eq!(after, before, "the second grant wrote\n{said}");
+
+    let closed = finish_close(&w, "papers", "proj-else");
+    let said = text(&closed);
+    assert!(closed.status.success(), "close: {said}");
+    assert!(said.contains(quote), "{said}");
+    assert_eq!(log_updates(&w, "proj-else"), 1);
+}
+
+/// `papers` has honored `close=proj-else`. `clerk` records `close=own`.
+/// The line names `proj-else`, the roster row stays, and the first quote
+/// still closes `proj-else`.
+#[test]
+fn a_close_own_grant_over_an_unowned_open_ticket_writes_nothing() {
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let quote = "Yes, close proj-else when CI is green";
+    let at = "2026-10-29T00:00:00Z";
+    let granted = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-else",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    assert!(granted.status.success(), "first grant: {}", text(&granted));
+    let before = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+
+    let second = w.ljos(
+        "clerk",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=own",
+            "--quote",
+            "papers may close what papers filed",
+            "--at",
+            at,
+            "--via",
+            "clerk",
+        ],
+        false,
+    );
+    let said = text(&second);
+    assert!(said.contains("proj-else"), "second grant: {said}");
+    assert!(said.contains("Nothing was written"), "{said}");
+    let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+    assert_eq!(after, before, "the second grant wrote\n{said}");
+
+    let closed = finish_close(&w, "papers", "proj-else");
+    let said = text(&closed);
+    assert!(closed.status.success(), "close: {said}");
+    assert!(said.contains(quote), "{said}");
+    assert_eq!(log_updates(&w, "proj-else"), 1);
+}
+
+/// Honored `close=proj-else,proj-filed`. The project directory is mode `000`.
+/// `vissue show` answers `issue {id} not found`, the line a deleted id gets.
+/// A named grant that drops `proj-else` is refused and the roster stays.
+#[test]
+fn a_named_grant_that_cannot_read_a_dropped_ticket_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let quote = "Yes, close proj-else and proj-filed when CI is green";
+    let at = "2026-10-29T00:00:00Z";
+    let granted = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-else,proj-filed",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    assert!(granted.status.success(), "first grant: {}", text(&granted));
+    let before = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+
+    // `issue_record` asks `vissue show` when the in-process read misses the id.
+    // This stand-in prints the missing-id line `record_missing` matches.
+    let log_s = w.log.display().to_string();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        &format!(
+            "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  show) echo \"issue $2 not found\" >&2; exit 1 ;;\nesac\nexit 0\n"
+        ),
+    );
+    let project = w.tracker.join("Software/proj");
+    let mode = std::fs::metadata(&project).unwrap().permissions().mode() & 0o7777;
+    let _restore = DirMode {
+        path: project.clone(),
+        mode,
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sets a directory mode; `change_mode` cannot open mode `000` to put it back"
+    )]
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let second = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-filed",
+            "--quote",
+            "Yes, close proj-filed when CI is green",
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "puts the directory mode back before the assertions"
+    )]
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
+    let said = text(&second);
+    assert!(said.contains("could not be read"), "second grant: {said}");
+    assert!(said.contains("Nothing was written"), "{said}");
+    let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
+    assert_eq!(after, before, "the second grant wrote\n{said}");
 }
 
 /// The hook used to refuse every finish close before finish could read a

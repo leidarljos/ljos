@@ -607,7 +607,7 @@ Each flag adds a step:
   `ljos complete` alone leaves the ticket open. With `failed`, `--close`
   still releases the node and leaves the ticket open.
 
-A person closes the ticket when the work is accepted.
+A person, or a seat with the owner's grant, closes the ticket with `ljos finish ID --close` when the work is accepted.
 
 Whatever the outcome, the claim and the finish commit the ticket when the tracker is a git checkout.
 `ljos claim` commits that claim, `sitting` commits after its claim and `finish` at the end of the work.
@@ -866,13 +866,13 @@ list does not name is refused on those other writes, and the line names
 `ljos doctor` shows the `seat source` row, a warning, never a failure,
 when the seat is derived.
 
-`ljos seat grant SEAT close=own --quote TEXT --at TIME --via SEAT`
+`ljos seat grant SEAT close=own --quote TEXT --at TIME --via RECORDER`
 records the owner's yes that SEAT may close tickets it filed or has.
 The row keeps the quote, the time, the seat that wrote it down, and the
 tracker commit of that write. `ljos finish ID --close` from that seat
 closes the ticket and notes the grant. With no grant, a person closes
 the ticket. A grant written into the file by hand is ignored. For
-`close=own`, `--via` is a seat other than SEAT.
+`close=own`, `--via` is RECORDER, a seat other than SEAT.
 
 `ljos seat grant SEAT close=ID[,ID...] --quote TEXT --at TIME --via SEAT`
 records a quoted yes that SEAT may close those tickets and no others.

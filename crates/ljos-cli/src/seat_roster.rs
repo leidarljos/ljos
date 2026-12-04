@@ -97,13 +97,24 @@ pub fn add(name: &str) -> Result<String> {
 /// more ids, one per line. `quote` is the owner's words, `at` is when they
 /// were said, and `via` is the seat writing them down. `via` is this
 /// process. For `close=ID[,ID...]`, `via` may be `seat`. For `close=own`,
-/// `via` is a different seat.
+/// `via` is a different seat. An honored row stays when a new grant would
+/// replace `close=own` with a named list. It stays when a new named list would
+/// omit an open ticket the old list names. It stays when `close=own` would
+/// leave an open ticket the seat neither filed nor claimed.
 ///
 /// # Errors
 ///
 /// The arguments do not name that grant, this seat grants itself
 /// `close=own`, the tracker is not a git checkout, or the file cannot be
 /// written.
+/// `close=own` is refused when an honored named row lists an open ticket
+/// the seat neither filed nor claimed.
+/// A named grant is refused when the honored row is `close=own`: no
+/// `close=` value combines `close=own` with a ticket the seat neither
+/// filed nor claimed.
+/// A grant that would drop a ticket is refused when that ticket cannot be read, and nothing is written.
+/// A named grant is refused when it would drop an open ticket, and the
+/// line names that ticket and the merged `close=` list.
 pub fn grant(
     seat: &str,
     spec: &str,
@@ -131,14 +142,20 @@ pub fn grant(
     let caller = crate::write_seat("seat grant")?;
     let caller_slug = crate::canonical_seat_name(&caller.seat);
     if close == "own" && (via == target || caller_slug == target) {
-        return Err(crate::policy_label::labelled(
-            "grant-unverified",
+        let detail = if caller_slug == target {
             format!(
                 "seat grant: a seat cannot grant itself `close=own`, so name the tickets with \
                  `ljos seat grant {target} close=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
                  Nothing was written"
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "seat grant: `--via` names {target}, and a `close=own` grant is recorded by another seat, so run \
+                 `ljos seat grant {target} close=own --quote TEXT --at TIME --via {caller_slug}`. \
+                 Nothing was written"
+            )
+        };
+        return Err(crate::policy_label::labelled("grant-unverified", detail));
     }
     if caller_slug != via {
         bail!("seat grant: --via names {via}, and this seat is {caller_slug}. Nothing was written");
@@ -158,6 +175,7 @@ pub fn grant(
             "seat grant: the tracker is not a git checkout, so the grant has no commit. Nothing was written"
         );
     }
+    refuse_dropped_coverage(&target, &close, &via)?;
     let verb = if close == "own" {
         "grant close own"
     } else {
@@ -187,6 +205,181 @@ pub fn grant(
             "granted {target} close of {close}, commit {sha}, recorded by {via}\n"
         ))
     }
+}
+
+/// An honored grant stays when the new row would replace `close=own` with a named list.
+/// It stays when a new named list would omit an open ticket the old list names.
+/// It stays when `close=own` would leave an open ticket the seat neither
+/// filed nor claimed.
+fn refuse_dropped_coverage(target: &str, close: &str, via: &str) -> Result<()> {
+    let Some(old) = honored_grant(target) else {
+        return Ok(());
+    };
+    if old.close == "own" && close != "own" {
+        let old_via = old.via;
+        let named = listed_ids(close)
+            .map(|ids| english_ids(&ids))
+            .unwrap_or_else(|| format!("`{close}`"));
+        return Err(crate::policy_label::labelled(
+            "grant-unverified",
+            format!(
+                "seat grant: {target} has `close=own` recorded by {old_via}, and this grant would replace it. No `close=` value combines `close=own` with a ticket the seat neither filed nor claimed. A person at a login terminal closes {named} with `ljos finish ID --close`. Nothing was written"
+            ),
+        ));
+    }
+    if old.close == "own" {
+        return Ok(());
+    }
+    let Some(old_ids) = listed_ids(&old.close) else {
+        return Ok(());
+    };
+    if close == "own" {
+        return refuse_own_over_named(target, old_ids);
+    }
+    let Some(new_ids) = listed_ids(close) else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    for id in old_ids {
+        if new_ids.iter().any(|have| have == &id) {
+            continue;
+        }
+        if issue_still_open(&id)? {
+            missing.push(id);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let dropped = english_ids(&missing);
+    let (be, it) = if missing.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    let mut merged = missing;
+    merged.extend(new_ids);
+    let merged = merged.join(",");
+    Err(crate::policy_label::labelled(
+        "grant-unverified",
+        format!(
+            "seat grant: {dropped} {be} open and this grant would drop {it}, so run \
+             `ljos seat grant {target} close={merged} --quote TEXT --at TIME --via {via}`. \
+             The quote must be the owner's words for every id. Nothing was written"
+        ),
+    ))
+}
+
+/// Refuse `close=own` when a named row still lists an open id `owns_issue` rejects.
+fn refuse_own_over_named(target: &str, old_ids: Vec<String>) -> Result<()> {
+    let mut lost = Vec::new();
+    for id in old_ids {
+        if !issue_still_open(&id)? {
+            continue;
+        }
+        match owns_issue(&id, target) {
+            Ok(true) => {}
+            Ok(false) => lost.push(id),
+            Err(err) if record_missing(&err, &id) => {
+                if let Some(blocked) = board_unreadable(&id) {
+                    return Err(unreadable(&id, &blocked));
+                }
+            }
+            Err(err) => return Err(unreadable(&id, &err)),
+        }
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let names = english_ids(&lost);
+    let (is, them) = if lost.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    Err(crate::policy_label::labelled(
+        "grant-unverified",
+        format!(
+            "seat grant: {names} {is} open and would lose coverage, because the new grant covers only tickets the seat filed or claimed. A person closes {them} from their own login terminal with `ljos finish ID --close`, then `close=own` can be recorded. Nothing was written"
+        ),
+    ))
+}
+
+fn english_ids(ids: &[String]) -> String {
+    let tagged: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
+    match tagged.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// `Ok(true)` when the ticket is open.
+/// `DONE` and `CANCELLED` are closed. An empty state is open, and so is every other state.
+/// A deleted id is `Ok(false)`. Its error names `issue {id} not found`.
+///
+/// # Errors
+///
+/// The record cannot be read. The label is `grant-unverified`.
+fn issue_still_open(id: &str) -> Result<bool> {
+    let card = match crate::issue_record(id) {
+        Ok(card) => card,
+        Err(err) if record_missing(&err, id) => {
+            if let Some(blocked) = board_unreadable(id) {
+                return Err(unreadable(id, &blocked));
+            }
+            return Ok(false);
+        }
+        Err(err) => return Err(unreadable(id, &err)),
+    };
+    let state = card
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    Ok(state != "DONE" && state != "CANCELLED")
+}
+
+/// `vissue-core` says a missing id as `issue {id} not found`.
+/// `issue_record` carries those words on from `vissue show`.
+/// A read error names the failure instead.
+/// A caller runs `std::fs::metadata` on the board before it trusts a missing id.
+fn record_missing(err: &anyhow::Error, id: &str) -> bool {
+    let missing = format!("issue {id} not found");
+    err.chain()
+        .any(|cause| cause.to_string().contains(&missing))
+}
+
+/// The metadata error when `id`'s board file cannot be stated.
+/// `None` when `std::fs::metadata` returns `Ok` or `ErrorKind::NotFound`.
+fn board_unreadable(id: &str) -> Option<anyhow::Error> {
+    let project = crate::issue_spot::project_of(id)?;
+    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let layouts = vissue_core::Router::load(layout.clone())
+        .map(|router| {
+            router
+                .unique_layouts()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|_| vec![layout]);
+    for layout in &layouts {
+        match std::fs::metadata(layout.project_issues_path(project)) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Some(err.into()),
+        }
+    }
+    None
+}
+
+fn unreadable(id: &str, err: &anyhow::Error) -> anyhow::Error {
+    crate::policy_label::labelled(
+        "grant-unverified",
+        format!("seat grant: `{id}` could not be read ({err:#}). Nothing was written"),
+    )
 }
 
 /// The note a granted close should write, or `None` when a person is here

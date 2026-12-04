@@ -787,7 +787,7 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
         ),
         (
             "ljos_finish",
-            "This tool does not close the tracker ticket. A person does.",
+            "A `checklist` heading is ticked done. Any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.",
         ),
     ] {
         let said = description_of(&tools, tool);

@@ -2,14 +2,14 @@ tokenizer: o200k_base
 text: initialize instructions, and the tools/list result object as the server sent it
 total: the two token counts added
 core.tools: 22
-core.tokens: 10666
+core.tokens: 10691
 core.instructions_tokens: 234
-core.tools_tokens: 10432
-core.sha256: 8648cc56d3608b8f373d68bc560d50c71e0a60ba0e4229ff79cf99c38f6feb09
+core.tools_tokens: 10457
+core.sha256: 0ba06ec2042bcc600318b2fd8aea25d8c92e384738531ac4aca5edbd84a18bb3
 core.names: ljos_rule ljos_prefer ljos_remember ljos_search ljos_start ljos_guard_check ljos_file ljos_options ljos_note ljos_recall ljos_show ljos_ready ljos_sitting ljos_finish ljos_claim ljos_release ljos_send ljos_inbox ljos_reply ljos_vote ljos_consensus ljos_doctor
 all.tools: 59
-all.tokens: 25170
+all.tokens: 25195
 all.instructions_tokens: 234
-all.tools_tokens: 24936
-all.sha256: 0f366765094a7e566a186adb1ea131bfa1bb3d1df1f2df47ee25310d8e567fde
+all.tools_tokens: 24961
+all.sha256: d7e46bbd642cc69c823b60e75e4f1d5df3e6d57ff7f850a0e759437c8948de46
 all.names: ljos_rule ljos_prefer ljos_remember ljos_search ljos_start ljos_guard_check ljos_file ljos_options ljos_note ljos_recall ljos_show ljos_ready ljos_sitting ljos_finish ljos_claim ljos_release ljos_send ljos_inbox ljos_reply ljos_vote ljos_consensus ljos_doctor ljos_bump_plan ljos_calibrate ljos_cards ljos_complete ljos_conflicts ljos_consolidate ljos_current ljos_deed ljos_deed_show ljos_digest ljos_due ljos_evidence ljos_file_from ljos_findings ljos_forget ljos_graded ljos_group ljos_habit ljos_handover ljos_island ljos_learn ljos_mail_search ljos_mail_show ljos_notes ljos_policy ljos_predict ljos_read ljos_receive ljos_show_long ljos_table ljos_timeline ljos_trust ljos_brief ljos_persona ljos_personas ljos_playbook ljos_playbooks

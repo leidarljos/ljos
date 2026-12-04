@@ -83,7 +83,7 @@ A git commit is written as one ``note:`` line to the book log and is not cited a
 
 Most tools answer with ``text``, the answer as the command prints it, and ``aside``, the lines it printed apart from the answer or null. The aside leaves out the ``file:`` line that names the tracker file on disk.
 
-``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` does not close the ticket; a person does. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
+``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` ticks a ``checklist`` heading done. Any other ticket stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
 
 ``ljos_ready`` prints the same first page as ``ljos ready``. The default is 20 tickets. ``limit`` changes that count and ``all`` prints every ticket. The last line of a short page names ``--limit`` and ``--all``. This seat's claims come first, then unclaimed work by priority and recent activity, then other seats' claims, with long-stale claims last. The id breaks the final tie.
 

@@ -28029,7 +28029,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. It hands the session node back and leaves the ticket open. A person closes the ticket with `ljos finish ISSUE --close` when the work is accepted.
+5. End with `ljos finish ISSUE --lesson \"...\"`. It hands the session node back. A `checklist` heading is ticked done, and any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ISSUE --close`.
 ";
 
 const ARENA_BODY: &str = "\
@@ -99101,7 +99101,12 @@ lesson, due yesterday, seat ada
         let sitting = read("commands/sitting.md");
         let finish = read("commands/finish.md");
         assert!(sitting.contains("ljos sitting") && sitting.contains("$ARGUMENTS"));
-        assert!(finish.contains("ljos finish") && finish.contains("A person closes it"));
+        assert!(
+            finish.contains("ljos finish")
+                &&             finish.contains(
+                    "A `checklist` heading is ticked done, and any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`"
+                )
+        );
         let launcher = read("bin/ljos-plugin");
         assert!(launcher.contains("exec \"$name\" \"$@\""));
         assert!(launcher.starts_with("#!/bin/sh\n"));

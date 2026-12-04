@@ -19,5 +19,7 @@ fn the_mcp_finish_tool_has_no_close_flag() {
     assert!(!src.contains("pub close: bool"));
     assert!(!src.contains("ljos_finish` with close does"));
     assert!(!src.contains("again, A round"));
-    assert!(src.contains("This tool does not close the tracker ticket."));
+    assert!(src.contains(
+        "Any other ticket stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
+    ));
 }
