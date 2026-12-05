@@ -997,18 +997,26 @@ enum Cmd {
     /// `--source-machine`, `--source-seat` and `--import-id` skip the
     /// tracker, so this seat's rows come first on those pages. An empty
     /// tracker, or one that cannot be read, keeps this seat's rows first.
-    /// On a search of now, another seat's row appears in four cases. It
-    /// covers at least half the distinctive query terms, rounded up, and
-    /// either names the subject or is filed on the current ticket's project
-    /// or a project the query names. It shares a distinctive topic word or a
-    /// shorter alias at cosine 0.66 or more. It shares only a common weak
-    /// word with a query that also
-    /// names a distinctive term, at cosine 0.80 or more. It shares no query
-    /// word and is the encoder's first hit at cosine 0.80 or more, or it
-    /// shares an alias at that cosine on any rank. A single shared alias is
-    /// not enough for that half, though a shared alias still names the
-    /// subject. A word ranking keeps a half-coverage row without naming the
-    /// subject.
+    /// On a meaning search of now at the default floor, another seat's row
+    /// appears in these cases. It covers at least half the distinctive query
+    /// terms, rounded up, and either names the subject or its text shares a
+    /// topic word and it is filed on the current ticket's project or a
+    /// project the query names. It shares a distinctive topic word, or a
+    /// shorter alias the query spells (such as `uv` or `js`; not `go`), at
+    /// cosine 0.66 or more. It is the encoder's first hit at cosine 0.66 or
+    /// more and shares a distinctive query term that is not a topic word or
+    /// query-side alias (such as `0.13.8`, `ox`, `pr`, `go`, `test`, or
+    /// `error`). It shares only a weak topic word (such as `file` or `note`)
+    /// with a query that also names a distinctive term, at cosine 0.80 or
+    /// more. It shares no query word and is the encoder's first hit at
+    /// cosine 0.80 or more, or it shares an alias at that cosine on any
+    /// rank. On a query made only of weak words, it shares a weak topic word
+    /// at cosine 0.66 or more, or under 0.66 when its score clears the floor
+    /// and it either names the subject or is filed on the current ticket's
+    /// project or a project the query names. An alias the query does not
+    /// spell does not count toward that half, though a shared alias still
+    /// names the subject. A word ranking keeps a half-coverage row without
+    /// naming the subject.
     /// The cosine, from 0 to 1, is how close the stored text is. A short list
     /// is not padded with a weaker cross-seat hit. When those were the only
     /// rows, the line is `Nothing relevant was found.` No match-mode line is
@@ -1046,15 +1054,21 @@ enum Cmd {
     /// of now, at the default floor, a row that shares only a stopword is
     /// left out. At that floor, when the query also names a distinctive
     /// term, a row that shares only a common weak word stays off under
-    /// cosine 0.66 for this seat and under 0.80 for another seat. A query
-    /// made only of weak words keeps a covered row whose score clears the
-    /// floor. At that floor, another seat's row that shares no word stays
-    /// off under cosine 0.80, and must also be the encoder's first hit
+    /// cosine 0.66 for this seat and under 0.80 for another seat. On a query
+    /// made only of weak words, this seat's covered topic-word row stays
+    /// when its score clears the floor or its cosine is 0.66 or more.
+    /// Another seat's covered topic-word row stays at cosine 0.66 or more,
+    /// or under 0.66 when its score clears the floor and it either names the
+    /// subject or is filed on the current ticket's project or a project the
+    /// query names. At that floor, another seat's row that shares no word
+    /// stays off under cosine 0.80, and must also be the encoder's first hit
     /// unless it shares an alias. On a search of now, another seat's row
     /// that does not name the subject stays off under cosine 0.66 even at
-    /// `--min-score 0`. That holds unless its text shares a query word of 3
-    /// or more characters and it is filed on the current ticket's project or
-    /// a project the query names. `drop_weak_cross_seat` still applies. On a
+    /// `--min-score 0`. It stays when its text shares a topic word and it is
+    /// filed on the current ticket's project or a project the query names.
+    /// A topic word is 3 or more characters and not a stop word or a
+    /// standing-rule word, so `the`, `test`, `error`, `keep`, and `0.13.8`
+    /// do not qualify. `drop_weak_cross_seat` still applies. On a
     /// meaning ranking, a dated `--as-of` search does
     /// not read the cosine, so that line does not keep such a row. A word
     /// ranking skips `drop_weak_cross_seat`. When that floor removes every
@@ -1136,12 +1150,11 @@ enum Cmd {
         attempts: bool,
         /// Lowest score to keep. 34 when omitted. On a search of now, another
         /// seat's row that does not name the subject stays off under cosine
-        /// 0.66 even at 0. That holds unless its text shares a query word of
-        /// 3 or more characters and it is filed on the current ticket's
-        /// project or a project the query names. `drop_weak_cross_seat` still
-        /// applies. On a meaning ranking, a dated `--as-of` search does not
-        /// read the cosine, so that line does not keep such a row. A word
-        /// ranking skips `drop_weak_cross_seat`.
+        /// 0.66 even at 0. It stays when its text shares a topic word and it is
+        /// filed on the current ticket's project or a project the query names.
+        /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
+        /// `--as-of` search does not read the cosine, so that line does not
+        /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
         #[arg(long, value_name = "SCORE", default_value = "34")]
         min_score: f64,
         /// Only this project's tickets and lessons, plus lessons that name no project.
