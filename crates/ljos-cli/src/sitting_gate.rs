@@ -357,6 +357,11 @@ pub(crate) fn live_sitting_for(expected: Option<&str>) -> Result<String, String>
         if expected.is_some_and(|id| id != issue) {
             continue;
         }
+        if expected.is_some() && crate::hold_names_other_tracker(&issue) {
+            return Err(format!(
+                "the release ticket {issue} is held on another tracker"
+            ));
+        }
         let card = match crate::held_issue_record(&issue) {
             Ok(c) => c,
             Err(e) => {

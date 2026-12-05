@@ -1186,6 +1186,30 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
         &seat.repo,
         &["config", "--local", "ljos.releaseTicket", ISSUE],
     );
+    let other = seat._dir.path().join("other-card.json");
+    std::fs::write(
+        &other,
+        serde_json::json!({
+            "id": "proj-later", "state": "STARTED", "claimed_by": holder
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let adapter = seat.bin.join("vissue");
+    let original = std::fs::read_to_string(&adapter).unwrap();
+    script(
+        &adapter,
+        &original.replacen(
+            "#!/bin/sh\n",
+            &format!(
+        "#!/bin/sh\nif [ \"$1\" = show ] && [ \"$2\" = proj-later ]; then cat '{}'; exit; fi\n",
+        other.display()
+    ),
+            1,
+        ),
+    );
+    let extra = seat.runner(&["claim", "proj-later"], &[]);
+    assert!(extra.status.success(), "{}", text_of(&extra));
     let approved = seat.git_hook_push(&refs, &env);
     assert!(approved.status.success(), "{}", text_of(&approved));
     for (state, by, sign_for) in [
