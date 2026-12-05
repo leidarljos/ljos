@@ -997,14 +997,18 @@ enum Cmd {
     /// `--source-machine`, `--source-seat` and `--import-id` skip the
     /// tracker, so this seat's rows come first on those pages. An empty
     /// tracker, or one that cannot be read, keeps this seat's rows first.
-    /// On a search of now, another seat's row appears when it covers at
-    /// least half the distinctive query terms, rounded up, and names the
-    /// subject, when it shares a distinctive word and its cosine is at
-    /// least 0.66, or when it shares no word, is the encoder's first hit,
-    /// and its cosine is at least 0.80. A single shared alias is not enough
-    /// for that half, though a shared alias still names the subject and
-    /// can appear at cosine 0.80 without being that first hit. A word
-    /// ranking keeps a half-coverage row without naming the subject.
+    /// On a search of now, another seat's row appears in four cases. It
+    /// covers at least half the distinctive query terms, rounded up, and
+    /// either names the subject or is filed on the current ticket's project
+    /// or a project the query names. It shares a distinctive topic word or a
+    /// shorter alias at cosine 0.66 or more. It shares only a common weak
+    /// word with a query that also
+    /// names a distinctive term, at cosine 0.80 or more. It shares no query
+    /// word and is the encoder's first hit at cosine 0.80 or more, or it
+    /// shares an alias at that cosine on any rank. A single shared alias is
+    /// not enough for that half, though a shared alias still names the
+    /// subject. A word ranking keeps a half-coverage row without naming the
+    /// subject.
     /// The cosine, from 0 to 1, is how close the stored text is. A short list
     /// is not padded with a weaker cross-seat hit. When those were the only
     /// rows, the line is `Nothing relevant was found.` No match-mode line is
@@ -1040,15 +1044,18 @@ enum Cmd {
     /// are. A row that does not name a subject word is left out when its
     /// score is under `--min-score`. A score runs from 0 to 100. On a search
     /// of now, at the default floor, a row that shares only a stopword is
-    /// left out; when the query also names a distinctive term, a row that
-    /// shares only a common weak word stays off under cosine 0.66 for this
-    /// seat and under 0.80 for another seat; a query made only of weak
-    /// words keeps a covered row whose score clears the floor; another
-    /// seat's row that shares no word stays off unless it is the encoder's
-    /// first hit and its cosine is at least 0.80. On a search of now,
-    /// another seat's row that does not name the subject stays off under
-    /// cosine 0.66 even at `--min-score 0`, because `drop_weak_cross_seat`
-    /// still applies. On a meaning ranking, a dated `--as-of` search does
+    /// left out. At that floor, when the query also names a distinctive
+    /// term, a row that shares only a common weak word stays off under
+    /// cosine 0.66 for this seat and under 0.80 for another seat. A query
+    /// made only of weak words keeps a covered row whose score clears the
+    /// floor. At that floor, another seat's row that shares no word stays
+    /// off under cosine 0.80, and must also be the encoder's first hit
+    /// unless it shares an alias. On a search of now, another seat's row
+    /// that does not name the subject stays off under cosine 0.66 even at
+    /// `--min-score 0`. That holds unless its text shares a query word of 3
+    /// or more characters and it is filed on the current ticket's project or
+    /// a project the query names. `drop_weak_cross_seat` still applies. On a
+    /// meaning ranking, a dated `--as-of` search does
     /// not read the cosine, so that line does not keep such a row. A word
     /// ranking skips `drop_weak_cross_seat`. When that floor removes every
     /// row, the line is `No relevant matches for "QUERY".` and it names
@@ -1127,7 +1134,14 @@ enum Cmd {
         /// Include failed commands. They are stored as attempts and left out of the default list.
         #[arg(long)]
         attempts: bool,
-        /// Lowest score to keep. 34 when omitted. On a search of now, another seat's row that does not name the subject stays off under cosine 0.66 even at 0, because `drop_weak_cross_seat` still applies. On a meaning ranking, a dated `--as-of` search does not read the cosine, so that line does not keep such a row. A word ranking skips `drop_weak_cross_seat`.
+        /// Lowest score to keep. 34 when omitted. On a search of now, another
+        /// seat's row that does not name the subject stays off under cosine
+        /// 0.66 even at 0. That holds unless its text shares a query word of
+        /// 3 or more characters and it is filed on the current ticket's
+        /// project or a project the query names. `drop_weak_cross_seat` still
+        /// applies. On a meaning ranking, a dated `--as-of` search does not
+        /// read the cosine, so that line does not keep such a row. A word
+        /// ranking skips `drop_weak_cross_seat`.
         #[arg(long, value_name = "SCORE", default_value = "34")]
         min_score: f64,
         /// Only this project's tickets and lessons, plus lessons that name no project.

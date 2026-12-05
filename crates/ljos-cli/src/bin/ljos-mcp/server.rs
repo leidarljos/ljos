@@ -913,8 +913,10 @@ pub struct SearchArgs {
     pub as_of: Option<String>,
     /// Lowest score to return. A score runs from 0 to 100. Omit for 34.
     /// On a search of now, another seat's row that does not name the subject
-    /// stays off under cosine 0.66 even at 0, because `drop_weak_cross_seat`
-    /// still applies. A dated `as_of` search does not apply that cosine line.
+    /// stays off under cosine 0.66 even at 0. That holds unless its text
+    /// shares a query word of 3 or more characters and it is filed on a
+    /// project the query names. `drop_weak_cross_seat` still applies. A dated
+    /// `as_of` search does not apply that cosine line.
     #[serde(default)]
     pub min_score: Option<f64>,
     /// Keep this project's tickets and lessons, and lessons that name no
@@ -2433,7 +2435,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this at the start of any task, with the topic in a few words. It returns rows of what this seat and other seats learned. The score runs from 0 to 100 and is how well the stored text matched. It is not the page order, and it does not say the claim is true. With project, when the tracker orders the page, the page order is coverage and closer rows come first, and on equal coverage this seat's rows come first. Otherwise this seat's rows come first. On a search of now, another seat's row appears when it covers at least half the distinctive query terms, rounded up, and names the subject, when it shares a distinctive word and its cosine is at least 0.66, or when it shares no word, is the encoder's first hit, and its cosine is at least 0.80. When the pack is busy or still starting, the reading says the rows are word matches. A failure means the pack writer is down, so call ljos_doctor. Pass as_of to ask what the seat knew at an earlier time, min_score to change the cutoff (34 by default; on a search of now, another seat's row that does not name the subject stays off under cosine 0.66 even at 0). A dated as_of search does not apply that cosine line. Pass project to keep one project's tickets and lessons. Each row has id, kind, label, text, score, ts, age and from.",
+        description = "Call this at the start of any task, before reading code or files. The score does not say the claim is true. With project, when the tracker orders the page, closer rows come first. Otherwise this seat's rows come first. On a meaning search of now, another seat's row appears in four cases. It covers at least half the distinctive query terms, rounded up, and either names the subject or is filed on a project the query names. It shares a distinctive topic word or a shorter alias at cosine 0.66 or more. It shares only a common weak word with a query that also names a distinctive term, at cosine 0.80 or more. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. On a search of now, a busy or starting pack gives word matches (ranks by words), and the reading says so. A failure means the pack writer is down, so call ljos_doctor. Pass as_of, and min_score (34 by default). On a search of now, another seat's row that does not name the subject stays off under cosine 0.66 even at 0. That holds unless its text shares a query word of 3 or more characters and it is filed on a project the query names. A dated as_of search does not apply that cosine line. Each row has id, kind, label, text, score, ts, age and from.",
         annotations(
             title = "Search the pack",
             read_only_hint = true,
