@@ -1230,3 +1230,70 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
         text_of(&rejected)
     );
 }
+
+#[test]
+fn release_ticket_is_scoped_to_its_linked_worktree() {
+    let mut seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let main = seat.repo.clone();
+    let sibling = seat._dir.path().join("second-checkout");
+    git_ok(
+        &main,
+        &["config", "--local", "extensions.worktreeConfig", "true"],
+    );
+    git_ok(
+        &main,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git_ok(
+        &main,
+        &["config", "--worktree", "ljos.releaseTicket", "proj-first"],
+    );
+    let first = seat.git_hook_push(&refs, &[]);
+    assert!(!first.status.success(), "{}", text_of(&first));
+    assert!(
+        text_of(&first).contains("proj-first"),
+        "{}",
+        text_of(&first)
+    );
+    seat.repo = sibling;
+    let unbound = seat.git_hook_push(&refs, &[]);
+    assert!(!unbound.status.success(), "{}", text_of(&unbound));
+    assert!(
+        !text_of(&unbound).contains("proj-first"),
+        "{}",
+        text_of(&unbound)
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--worktree", "ljos.releaseTicket", "proj-second"],
+    );
+    let second = seat.git_hook_push(&refs, &[]);
+    assert!(!second.status.success(), "{}", text_of(&second));
+    assert!(
+        text_of(&second).contains("proj-second"),
+        "{}",
+        text_of(&second)
+    );
+    git_ok(
+        &main,
+        &["config", "--local", "ljos.releaseTicket", "proj-common"],
+    );
+    let conflict = seat.git_hook_push(&refs, &[]);
+    assert!(!conflict.status.success(), "{}", text_of(&conflict));
+    assert!(
+        text_of(&conflict).contains("conflicting"),
+        "{}",
+        text_of(&conflict)
+    );
+}
