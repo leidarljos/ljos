@@ -1109,7 +1109,10 @@ fn repository_can_require_the_protected_push_decision() {
 }
 
 #[test]
-#[allow(clippy::disallowed_methods, reason = "writes the synthetic tracker and its evidence")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "writes the synthetic tracker and its evidence"
+)]
 fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot() {
     let seat = Seat::new();
     let refs = seat.same_commit_refs();
@@ -1122,11 +1125,19 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
     std::fs::write(
         tracker.join(ljos_cli::ballot_sig::PIN_FILE),
         format!("inky {}\n", hex::encode(key.verifying_key().to_bytes())),
-    ).unwrap();
+    )
+    .unwrap();
     let root = tracker.to_str().unwrap();
     let pack = empty_pack();
-    let env = [("VISSUE_ROOT", root), ("ISSUE_ROOT", root), ("VISSUE_NO_ROUTE", "1"), ("PACKSET_URL", &pack)];
-    let signature = |issue| ljos_cli::ballot_sig::sign_bound(&key, issue, "inky", "approve", SESSION, "-");
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+    ];
+    let signature = |issue: &str| {
+        ljos_cli::ballot_sig::sign_bound(&key, issue, "inky", "approve", SESSION, "-")
+    };
     let card = |state: &str, by: &str, sign_for: &str| {
         let card = serde_json::json!({
             "id": ISSUE, "state": state, "claimed_by": by, "logbook": [{"note": signature(sign_for)}],
@@ -1136,12 +1147,25 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
     let holder = format!("inky@{}", ljos_cli::session_tag(SESSION));
     seat.vote(&[("inky", "approve")]);
     card("STARTED", &holder, ISSUE);
-    git_ok(&seat.repo, &["config", "--local", "ljos.requirePushConsensus", "true"]);
-    git_ok(&seat.repo, &["config", "--local", "ljos.releaseTicket", "proj-other"]);
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", "proj-other"],
+    );
     let wrong_hold = seat.git_hook_push(&refs, &env);
     assert!(!wrong_hold.status.success(), "{}", text_of(&wrong_hold));
-    assert!(text_of(&wrong_hold).contains("proj-other"), "{}", text_of(&wrong_hold));
-    git_ok(&seat.repo, &["config", "--local", "ljos.releaseTicket", ISSUE]);
+    assert!(
+        text_of(&wrong_hold).contains("proj-other"),
+        "{}",
+        text_of(&wrong_hold)
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", ISSUE],
+    );
     let approved = seat.git_hook_push(&refs, &env);
     assert!(approved.status.success(), "{}", text_of(&approved));
     for (state, by, sign_for) in [
