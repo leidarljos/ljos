@@ -33905,8 +33905,17 @@ pub fn protected_push_refusal(
     pusher: &str,
     quorum: usize,
 ) -> std::result::Result<(), String> {
+    protected_push_decision(issue, pusher, quorum, false)
+}
+
+fn protected_push_decision(
+    issue: &str,
+    pusher: &str,
+    quorum: usize,
+    require_signed: bool,
+) -> std::result::Result<(), String> {
     let roster = hook_timed("cleared_roster", tracker_roster_names);
-    if roster.len() == 1 {
+    if roster.len() == 1 && !require_signed {
         let rows = hook_timed("cleared_ballots", || ballot_rows(issue));
         let none = |_: &str| None;
         return protected_push_outcome(
@@ -33924,7 +33933,23 @@ pub fn protected_push_refusal(
     }
     let (rows, personas) = match hook_timed("cleared_cite", || cite_ballots(issue)) {
         Ok(found) => found,
+        Err(why) if require_signed => return Err(why),
         Err(_) => (ballot_rows(issue), std::collections::BTreeSet::new()),
+    };
+    let rows = if require_signed {
+        if ballot_sig::unsigned_allowed() {
+            return Err(format!("{issue} requires signed ballots"));
+        }
+        let signatures = check_seat_signatures(issue, &rows, &personas)?;
+        if !signatures.legacy.is_empty() {
+            return Err(format!(
+                "{issue} requires signed ballots; {}",
+                signatures.said()
+            ));
+        }
+        signatures.counted(&rows)
+    } else {
+        rows
     };
     let card = hook_timed("cleared_card", || issue_record(issue).ok());
     let notes = card.as_ref().map(ballot_sig::notes_of).unwrap_or_default();

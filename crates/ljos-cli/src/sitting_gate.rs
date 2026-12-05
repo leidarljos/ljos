@@ -335,6 +335,10 @@ fn writes_history(call: &GitCall) -> bool {
 ///
 /// Why there is no live sitting, in words that follow "and".
 pub fn live_sitting() -> Result<String, String> {
+    live_sitting_for(None)
+}
+
+pub(crate) fn live_sitting_for(expected: Option<&str>) -> Result<String, String> {
     if crate::call_conversation_unusable() {
         return Err(
             "the hook payload's conversation id names no conversation, so this conversation holds no live sitting"
@@ -350,6 +354,9 @@ pub fn live_sitting() -> Result<String, String> {
     }
     let mut first_err = None;
     for (issue, hold) in candidates {
+        if expected.is_some_and(|id| id != issue) {
+            continue;
+        }
         let card = match crate::held_issue_record(&issue) {
             Ok(c) => c,
             Err(e) => {
@@ -359,6 +366,11 @@ pub fn live_sitting() -> Result<String, String> {
                 continue;
             }
         };
+        if expected.is_some() && card["id"].as_str() != Some(issue.as_str()) {
+            return Err(format!(
+                "the tracker did not return the release ticket {issue}"
+            ));
+        }
         let state = card["state"].as_str().unwrap_or("").trim();
         if state.is_empty() || matches!(state, "DONE" | "CANCELLED") {
             let state = if state.is_empty() {

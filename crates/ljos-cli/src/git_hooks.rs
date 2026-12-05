@@ -1164,11 +1164,16 @@ fn gate(name: &str, refs: &str) -> Result<()> {
     if crate::runner_cause().is_none() {
         return Ok(());
     }
-    let refused = match gate_runner(name, refs) {
+    let expected = if name == "pre-push" {
+        release_ticket()?
+    } else {
+        None
+    };
+    let refused = match gate_runner(name, refs, expected.as_deref()) {
         Ok(()) => return Ok(()),
         Err(refused) => refused,
     };
-    if name == "pre-push" && requires_push_consensus()? {
+    if name == "pre-push" && (expected.is_some() || requires_push_consensus()?) {
         return Err(refused);
     }
     say!("ljos: sitting-gate: {refused:#}");
@@ -1202,7 +1207,40 @@ fn requires_push_consensus() -> Result<bool> {
     }
 }
 
-fn gate_runner(name: &str, refs: &str) -> Result<()> {
+/// Only the repository setting selects a release ticket. Multiple values
+/// leave the selection ambiguous, including an empty one.
+fn release_ticket() -> Result<Option<String>> {
+    let result = crate::bounded_output(&mut git_command(
+        &[
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "ljos.releaseTicket",
+        ],
+        &[],
+    ))
+    .context("pre-push: cannot read ljos.releaseTicket")?;
+    if result.status.code() == Some(1) && result.stdout.is_empty() {
+        return Ok(None);
+    }
+    let id = result
+        .stdout
+        .strip_suffix(&[0])
+        .and_then(|raw| std::str::from_utf8(raw).ok());
+    if let Some(id) = id.filter(|id| {
+        result.status.success()
+            && !id.is_empty()
+            && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return Ok(Some(id.to_owned()));
+    }
+    Err(anyhow!(
+        "pre-push: ljos.releaseTicket must name one release ticket in the repository config"
+    ))
+}
+
+fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
     let repo = git_line(&["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .or_else(git_dir);
@@ -1225,20 +1263,6 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
     let seat = crate::git_hook_seat();
     let _actor = seat.as_deref().map(crate::HookActor::enter);
     let _push = crate::PushCheck::enter();
-    let issue = match crate::sitting_gate::live_sitting() {
-        Ok(issue) => issue,
-        Err(_) => {
-            let named = crate::sitting_gate::open_or_name_sitting().unwrap_or_default();
-            if crate::push_slow() {
-                if named.is_empty() {
-                    say!("{}", crate::push_slow_line());
-                } else {
-                    say!("{}; sitting {named}", crate::push_slow_line());
-                }
-            }
-            named
-        }
-    };
     let cfg = match crate::gates::consensus_push(repo.as_deref()) {
         Ok(cfg) => cfg,
         Err(why) => {
@@ -1249,20 +1273,43 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
         }
     };
     let dest = protected_ref(refs, &cfg.branches);
+    let issue = if let Some(id) = expected {
+        if dest.is_none() {
+            return Ok(());
+        }
+        crate::sitting_gate::live_sitting_for(Some(id))
+            .map_err(|why| anyhow!("sitting-gate: release ticket {id}: {why}"))?
+    } else {
+        match crate::sitting_gate::live_sitting() {
+            Ok(issue) => issue,
+            Err(_) => {
+                let named = crate::sitting_gate::open_or_name_sitting().unwrap_or_default();
+                if crate::push_slow() {
+                    if named.is_empty() {
+                        say!("{}", crate::push_slow_line());
+                    } else {
+                        say!("{}; sitting {named}", crate::push_slow_line());
+                    }
+                }
+                named
+            }
+        }
+    };
     let Some(dest) = dest else {
         return Ok(());
     };
     // The person's own allow for this push, as a user rule over the line
     // `git push REMOTE BRANCH` or `git push REMOTE LOCAL:BRANCH`, clears
     // the sitting check: their yes is what the check exists to get.
-    if refs
-        .lines()
-        .filter(|row| protected_ref(row, &cfg.branches).is_some())
-        .all(|row| {
-            push_lines(row, &cfg.branches)
-                .iter()
-                .any(|line| crate::user_rules::allows(line).is_some())
-        })
+    if expected.is_none()
+        && refs
+            .lines()
+            .filter(|row| protected_ref(row, &cfg.branches).is_some())
+            .all(|row| {
+                push_lines(row, &cfg.branches)
+                    .iter()
+                    .any(|line| crate::user_rules::allows(line).is_some())
+            })
     {
         return Ok(());
     }
@@ -1276,7 +1323,9 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
         return Err(anyhow!("sitting-gate: {wait}"));
     }
-    if let Err(reason) = crate::protected_push_refusal(&issue, &crate::seat_name(), cfg.quorum) {
+    if let Err(reason) =
+        crate::protected_push_decision(&issue, &crate::seat_name(), cfg.quorum, expected.is_some())
+    {
         let why = format!("the sitting has no settled consensus: {reason}");
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
         return Err(anyhow!("sitting-gate: {wait}"));
