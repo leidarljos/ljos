@@ -2081,13 +2081,13 @@ pub fn hook_runner() -> Result<(Proc, &'static str), String> {
             parent.pid
         ));
     }
-    // The editor harness app also hosts the person's own terminals; its agent's
-    // shells carry `the runner mark`, which the stamp above reads.
-    let own = chain[1..].iter().take_while(|p| !ends_the_walk(p));
-    if let Some((p, other)) = own
-        .filter_map(|p| exe_runner(p.pid).map(|r| (p, r)))
-        .find(|(_, r)| *r != "cursor")
-    {
+    let above: Vec<(Proc, Option<&'static str>)> = chain[1..]
+        .iter()
+        .take_while(|p| !ends_the_walk(p))
+        .map(|p| (p.clone(), exe_runner(p.pid)))
+        .collect();
+    let hosted = exe(parent.pid).is_some_and(|exe| hosted_runtime(&exe, own_home().as_deref()));
+    if let Some((p, other)) = other_runner_above(runner, hosted, &above) {
         return Err(format!(
             "{runner} (pid {}) runs under {other} (pid {}), inside a tool call",
             parent.pid, p.pid
@@ -2095,6 +2095,39 @@ pub fn hook_runner() -> Result<(Proc, &'static str), String> {
     }
     confirm_runner(parent)?;
     Ok((parent.clone(), runner))
+}
+
+/// Whether `exe` is an agent host a runner unpacked under its own dot
+/// directory ([`APP_HOMES`]), which the runner starts as a program of its own.
+fn hosted_runtime(exe: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| {
+        APP_HOMES
+            .iter()
+            .any(|app| exe.starts_with(home.join(app).join("runtime")))
+    })
+}
+
+/// The first runner in `above`, the processes over a hook's `runner`
+/// nearest first, that puts it inside a tool call. A `hosted` runner's
+/// agent host ([`hosted_runtime`]) is started through a shell, so the
+/// nearest runner of the same name with only shells between is that
+/// runner, not another. The editor harness app also hosts the person's own
+/// terminals; its agent's shells carry `the runner mark`, which the stamp
+/// reads.
+fn other_runner_above<'a>(
+    runner: &str,
+    hosted: bool,
+    above: &'a [(Proc, Option<&'static str>)],
+) -> Option<(&'a Proc, &'static str)> {
+    let launcher = above
+        .iter()
+        .position(|(p, r)| r.is_some() || !is_shell(p))
+        .filter(|&i| hosted && above[i].1 == Some(runner));
+    above
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != launcher)
+        .find_map(|(_, (p, r))| r.filter(|r| *r != "cursor").map(|r| (p, r)))
 }
 
 /// The one line a prompt hook prints when the prompt is not stored as the
@@ -2173,6 +2206,55 @@ mod tests {
         assert!(is_editor_name("cursor-agent"));
         assert!(!is_editor_name("bash"));
         assert!(!is_editor_name("python3"));
+    }
+
+    #[test]
+    fn a_runner_over_its_own_agent_host_is_not_another_runner() {
+        let at = |pid: u32, comm: &str, runner: Option<&'static str>| {
+            (
+                Proc {
+                    pid,
+                    start: u64::from(pid),
+                    comm: comm.into(),
+                },
+                runner,
+            )
+        };
+        // node (the agent host) <- sh (its supervisor) <- grok.real
+        let own = [at(11, "sh", None), at(10, "grok.real", Some("grok"))];
+        assert_eq!(other_runner_above("grok", true, &own), None);
+        // A runner that is not an agent host under its own home is not
+        // started by another copy of itself.
+        let pinned = other_runner_above("grok", false, &own).map(|(p, _)| p.pid);
+        assert_eq!(pinned, Some(10));
+        // The same agent host started from a shell another grok's tool call
+        // runs is inside that call.
+        let nested = [
+            at(21, "sh", None),
+            at(20, "grok.real", Some("grok")),
+            at(12, "bash", None),
+            at(11, "node", Some("grok")),
+        ];
+        let inside = other_runner_above("grok", true, &nested).map(|(p, _)| p.pid);
+        assert_eq!(inside, Some(11));
+        // A program between them is not a supervisor.
+        let wrapped = [at(31, "python3", None), at(30, "grok.real", Some("grok"))];
+        let inside = other_runner_above("grok", true, &wrapped).map(|(p, _)| p.pid);
+        assert_eq!(inside, Some(30));
+        let other = [at(41, "sh", None), at(40, "claude", Some("claude"))];
+        let named = other_runner_above("grok", true, &other).map(|(_, r)| r);
+        assert_eq!(named, Some("claude"));
+        let editor = [at(51, "zsh", None), at(50, "Cursor", Some("cursor"))];
+        assert_eq!(other_runner_above("claude", false, &editor), None);
+        let home = Path::new("/home/u");
+        let host = home.join(".grok/runtime/7d21c2/node/bin/node");
+        assert!(hosted_runtime(&host, Some(home)));
+        assert!(!hosted_runtime(
+            Path::new("/opt/grok-build/grok.real"),
+            Some(home)
+        ));
+        assert!(!hosted_runtime(&home.join(".grok/bin/grok"), Some(home)));
+        assert!(!hosted_runtime(&host, None));
     }
 
     #[test]
