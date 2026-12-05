@@ -704,16 +704,28 @@ fn layout_component(component: &str) -> bool {
         || crate::PLACES.contains(&name)
         || crate::ENTRY_STEMS.contains(&name)
         || RUNTIMES.contains(&name)
-        || matches!(name, "vendor" | "share")
+        || matches!(name, "vendor" | "share" | "runtime")
+        || content_hash(name)
         || name.starts_with('@')
         || name.contains("unknown-linux")
         || matches!(name, "x86_64" | "aarch64" | "arm64")
         || name.starts_with("armv")
 }
 
+/// A directory named by a content hash: 32 or more hexadecimal digits.
+fn content_hash(name: &str) -> bool {
+    name.len() >= 32 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// The runner a component names, after an architecture suffix is dropped.
+/// A runner's dot directory ([`APP_HOMES`]) names it without the dot.
 fn hook_name(component: &str) -> Option<&'static str> {
     let name = component_stem(component);
+    let name = if APP_HOMES.contains(&name) {
+        &name[1..]
+    } else {
+        name
+    };
     let name = name.split_once("-x86_64").map_or(name, |(head, _)| head);
     let name = name.split_once("-aarch64").map_or(name, |(head, _)| head);
     HOOK_RUNNERS
@@ -797,6 +809,11 @@ pub fn own_home() -> Option<std::path::PathBuf> {
 /// placed elsewhere, not the person's own account.
 const HOME_ROOTS: &[&str] = &[".local/bin", ".cargo/bin", ".npm-global"];
 
+/// A runner's own dot directory in the home, where it unpacks the runtime
+/// its agent host runs on (`~/.grok/runtime/HASH/node/bin/node`) and which
+/// spawns the hooks.
+const APP_HOMES: &[&str] = &[".grok"];
+
 /// Where a runner is installed for every user, and where npm keeps a
 /// global package.
 const SYSTEM_ROOTS: &[&str] = &[
@@ -818,6 +835,7 @@ fn install_roots(home: Option<&Path>) -> Vec<PathBuf> {
     let mut shares = vec![PathBuf::from("/usr/share")];
     if let Some(home) = home {
         roots.extend(HOME_ROOTS.iter().map(|root| home.join(root)));
+        roots.extend(APP_HOMES.iter().map(|root| home.join(root)));
         shares.push(home.join(".local/share"));
     }
     for share in shares {
@@ -2180,6 +2198,14 @@ mod tests {
             ("/usr/local/bin/codex", Some("codex")),
             ("/usr/bin/claude", Some("claude")),
             ("/bin/grok", Some("grok")),
+            (
+                "/home/u/.grok/runtime/7d21c225e4822da54c488cb3eb6f251c7b39a625d317886850a9723c7378ffe4/node/bin/node",
+                Some("grok"),
+            ),
+            ("/home/u/.grok/bin/grok", Some("grok")),
+            ("/home/u/.grokx/runtime/node/bin/node", None),
+            ("/home/u/.claude/local/node", None),
+            ("/home/u/plant/.grok/runtime/node", None),
             ("/home/u/.cargo/bin/codex", Some("codex")),
             (
                 "/home/u/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js",
@@ -2316,6 +2342,7 @@ mod tests {
             home.join(".local/bin/claude"),
             home.join(".cargo/bin/codex"),
             home.join(".npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            home.join(".grok/runtime/7d21c225e4822da54c488cb3eb6f251c7b39a625d317886850a9723c7378ffe4/node/bin/node"),
         ];
         files.extend(
             HOOK_RUNNERS
