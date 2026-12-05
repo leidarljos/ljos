@@ -2519,6 +2519,13 @@ pub fn bind_call_conversation(raw: &str, call: &HookCall) {
             Some(id) => CallConversation::Named(id.to_string()),
             None => CallConversation::Unusable,
         }
+    } else if own_mark("GROK_HOOK_EVENT") {
+        // The build harness's payload names the conversation only by its
+        // session id, which its agent shells carry as the conversation id.
+        match call.session.as_deref().and_then(usable_session_id) {
+            Some(id) if !subagent_id(id) => CallConversation::Named(id.to_string()),
+            _ => CallConversation::Unbound,
+        }
     } else if !cursor && call.session.is_none() && HOOK_SESSION_KEYS.iter().any(|key| has(key)) {
         if no_conversation_source(&v) && env().is_none() {
             CallConversation::Unattributed
@@ -5631,21 +5638,20 @@ pub fn stamped_session_seat() -> Option<Seat> {
 }
 
 /// The prompt line that names this conversation's seat, for a runner whose
-/// `ljos-mcp` is started without the session in its environment and so
-/// refuses a write that passes no `seat`. `session` is the id the hook
-/// payload carries, which names the conversation before any id the hook
-/// inherited. `None` when `LJOS_SEAT` names the seat for the server too,
-/// or this hook has no session of its own.
+/// `ljos-mcp` is started without the session in its environment. The
+/// conversation the hook call bound names it before any id the hook
+/// inherited from the shell that started the runner. `None` when
+/// `LJOS_SEAT` names the seat for the server too, or this hook has no
+/// session of its own.
 #[must_use]
-pub fn prompt_seat_line(session: Option<&str>) -> Option<String> {
+pub fn prompt_seat_line() -> Option<String> {
     if std::env::var("LJOS_SEAT").is_ok_and(|v| !v.trim().is_empty()) {
         return None;
     }
-    let from_payload = session
-        .and_then(usable_session_id)
+    let bound = call_cursor_conversation()
         .filter(|id| !subagent_id(id))
-        .and_then(|id| Some(session_seat_name(marked_family()?, id)));
-    let seat = match from_payload {
+        .and_then(|id| Some(session_seat_name(marked_family()?, &id)));
+    let seat = match bound {
         Some(seat) => seat,
         None => stamped_session_seat()?.seat,
     };
@@ -77443,24 +77449,26 @@ mod tests {
         let id = "69ed415d-b080-4c0d-9fd7-aea5e7b332b9";
         std::env::set_var("CURSOR_CONVERSATION_ID", id);
         let seat = session_seat_name("cursor", id);
-        let line = prompt_seat_line(None).expect("a session names a seat");
+        let line = prompt_seat_line().expect("a session names a seat");
         assert!(line.contains(&format!("\"seat\": \"{seat}\"")), "{line}");
-        // The payload's session names the conversation; an id the hook
-        // inherited from the shell that started the runner does not.
-        let payload = "81b93f96-8f0a-4902-a5bd-50d5dcda4fa9";
-        std::env::set_var("CURSOR_AGENT", "1");
-        let line = prompt_seat_line(Some(payload)).expect("the payload names a seat");
-        let own = session_seat_name("cursor", payload);
-        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
-        // The build harness's hook carries a Claude compatibility variable
-        // beside its own mark; its shells name the cursor seat.
-        std::env::remove_var("CURSOR_AGENT");
+        // The build harness's payload names its conversation by session id
+        // and its hook carries a Claude compatibility variable; the bound
+        // conversation, not the id inherited from the shell, names the seat.
         std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/project");
         std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
-        let line = prompt_seat_line(Some(payload)).expect("the hook names a seat");
+        let payload = "81b93f96-8f0a-4902-a5bd-50d5dcda4fa9";
+        let raw = format!(
+            r#"{{"hookEventName":"user_prompt_submit","sessionId":"{payload}","prompt":"x","hook_event_name":"UserPromptSubmit","session_id":"{payload}"}}"#
+        );
+        let call = hook_call_as(&raw, Some("UserPromptSubmit"));
+        bind_call_conversation(&raw, &call);
+        assert_eq!(call_cursor_conversation().as_deref(), Some(payload));
+        let line = prompt_seat_line().expect("the hook names a seat");
+        let own = session_seat_name("cursor", payload);
         assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
         std::env::set_var("LJOS_SEAT", "named");
-        assert_eq!(prompt_seat_line(Some(payload)), None);
+        assert_eq!(prompt_seat_line(), None);
+        rebind_call_conversation(CallConversation::Unbound);
         for key in [
             "CLAUDE_PROJECT_DIR",
             "GROK_HOOK_EVENT",

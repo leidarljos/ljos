@@ -5326,7 +5326,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
                 let mut line = ljos_cli::PACK_LINE.to_string();
-                if let Some(seat) = ljos_cli::prompt_seat_line(call.session.as_deref()) {
+                if let Some(seat) = ljos_cli::prompt_seat_line() {
                     line = format!("{line}\n{seat}");
                 }
                 ctx = if ctx.is_empty() {
