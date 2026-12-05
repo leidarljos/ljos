@@ -9,7 +9,7 @@ It reads `mesh.toml`.
 ## `ljos mesh up`
 
 ```
-ljos mesh up [--key-file PATH] [--login-server URL] [--hostname NAME]
+ljos mesh up [--key-file PATH] [--login-server URL] [--hostname NAME] [--socks-port PORT] [--shields-up]
 ```
 
 The key file is `--key-file`, or `LJOS_MESH_KEY_FILE` when the flag is omitted.
@@ -17,8 +17,9 @@ The login server is `--login-server`, or `LJOS_MESH_LOGIN_SERVER` when the flag 
 When both are unset the server is `https://hs.grund.rgoswami.me`.
 The hostname is `--hostname`.
 When that flag is omitted, ljos uses the system hostname.
+`--shields-up` (or `LJOS_MESH_SHIELDS_UP=1`, or `shields_up = true` in `mesh.toml`) adds `--shields-up=true` so no peer can open an incoming connection to this node.
 
-The join runs `tailscale up` with these flags and no others:
+The join runs `tailscale up` with these flags (plus `--shields-up=true` when requested):
 
 ```
 --accept-routes=false --accept-dns=false --login-server=URL --auth-key=file:PATH --hostname=NAME --reset
@@ -45,10 +46,10 @@ It checks the tarball against the sha256 published at `https://pkgs.tailscale.co
 A mismatch installs nothing.
 The downloaded binaries stay after `mesh down`, so the next join does not download them again.
 
-When `/dev/net/tun` is missing, cannot be opened, or this process lacks `CAP_NET_ADMIN`, tailscaled runs with `--tun=userspace-networking --socks5-server=localhost:1055`.
+When `/dev/net/tun` is missing, cannot be opened, or this process lacks `CAP_NET_ADMIN`, tailscaled runs with `--tun=userspace-networking --socks5-server=localhost:PORT --port=0` and `TS_DEBUG_DISABLE_PORTMAP=true`.
 Opening the device node is not enough to create an interface.
 `LJOS_MESH_TUN` names a different device node.
-1055 is the port in Tailscale's userspace networking guide.
+`PORT` comes from `--socks-port`, `LJOS_MESH_SOCKS_PORT`, `ports.socks` in `mesh.toml`, or `1055` when none are set.
 The proxy listens on localhost only.
 Otherwise tailscaled uses a kernel TUN device.
 A machine with no `/proc` to read the capability from, such as macOS, takes userspace mode.

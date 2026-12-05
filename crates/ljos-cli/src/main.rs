@@ -438,6 +438,12 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
+        /// Local SOCKS5 port in userspace mode. `LJOS_MESH_SOCKS_PORT`, then `ports.socks` in `mesh.toml`, then `1055`.
+        #[arg(long, value_name = "PORT")]
+        socks_port: Option<u16>,
+        /// Block incoming mesh connections on this node (`--shields-up=true`). `LJOS_MESH_SHIELDS_UP` or `shields_up` in `mesh.toml` when omitted.
+        #[arg(long)]
+        shields_up: bool,
     },
     /// Log out and stop the tailscaled `mesh up` started.
     ///
@@ -883,7 +889,7 @@ enum Cmd {
     /// refused: the item and the kind of match are named, nothing is written
     /// and the exit status is non-zero.
     ///
-    /// Example: `ljos handbook --project Software --tag release --tree Software-8tkn --out release.org`
+    /// Example: `ljos handbook --project Software --tag release --tree ROOT_ISSUE --out release.org`
     Handbook {
         /// Project scope for memories and the handbook's empty-project message.
         #[arg(short = 'p', long)]
@@ -5325,9 +5331,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 ids.extend(keys);
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
-                let line = ljos_cli::PACK_LINE;
+                let mut line = ljos_cli::PACK_LINE.to_string();
+                if let Some(seat) = ljos_cli::prompt_seat_line(call.session.as_deref()) {
+                    line = format!("{line}\n{seat}");
+                }
                 ctx = if ctx.is_empty() {
-                    line.to_string()
+                    line
                 } else {
                     format!("{line}\n{ctx}")
                 };
@@ -6101,11 +6110,15 @@ fn run_command() -> Result<()> {
                 key_file,
                 login_server,
                 hostname,
+                socks_port,
+                shields_up,
             } => {
                 let out = ljos_cli::mesh::up(ljos_cli::mesh::UpArgs {
                     key_file,
                     login_server,
                     hostname,
+                    socks_port,
+                    shields_up,
                 });
                 let failed = out.failed();
                 out.write();

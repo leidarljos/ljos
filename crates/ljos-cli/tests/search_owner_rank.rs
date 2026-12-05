@@ -2,9 +2,9 @@
 //!
 //! Seat readcon-paper noted `readcon-6zv0` and had filed it, and filed
 //! `readcon-4ms0`, neither claimed. A search for the release notes put other
-//! seats' untagged tickets first. Seat bounty works in `d-SEAMS`. A search
-//! for that video work put OmniPotentRPC docs tickets, which only share
-//! generic words, above the d-SEAMS rows.
+//! seats' untagged tickets first. Seat bounty works in `d-seams`. A search
+//! for that video work put cobalt docs tickets, which only share
+//! generic words, above the d-seams rows.
 
 ljos_test_boot::harness!();
 
@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 const READCON: &str = "readcon 0.23.3 release scaling records";
-const SEAMS: &str = "d-SEAMS migrate video docs embed";
+const SEAMS: &str = "d-seams migrate video docs embed";
 
 struct Seat {
     root: PathBuf,
@@ -200,16 +200,16 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
         "readcon 0.23.3 release scaling records from the earlier pass.\n",
     );
     let foreign = [
-        ("HaoZeke-6il2", "Release records index"),
-        ("HaoZeke-c64s", "Release scaling notes"),
-        ("OmniPotentRPC-1fs8", "Docs release video"),
-        ("HaoZeke-aa01", "Video release records"),
-        ("HaoZeke-aa02", "Embed the release docs"),
-        ("HaoZeke-aa03", "Records for the release video"),
+        ("beacon-6il2", "Release records index"),
+        ("beacon-c64s", "Release scaling notes"),
+        ("cobalt-1fs8", "Docs release video"),
+        ("beacon-aa01", "Video release records"),
+        ("beacon-aa02", "Embed the release docs"),
+        ("beacon-aa03", "Records for the release video"),
     ];
     let exact = heading(
         phrase,
-        "HaoZeke-0ex1",
+        "beacon-0ex1",
         "",
         "Another seat wrote this title.\n",
     );
@@ -225,9 +225,9 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
     );
     let mut hao = String::from(
         "\
-#+TITLE: HaoZeke issues
+#+TITLE: beacon issues
 #+VISSUE: 1
-#+CATEGORY: HaoZeke
+#+CATEGORY: beacon
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 ",
@@ -235,9 +235,9 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
     hao.push_str(&exact);
     let mut omni = String::from(
         "\
-#+TITLE: OmniPotentRPC issues
+#+TITLE: cobalt issues
 #+VISSUE: 1
-#+CATEGORY: OmniPotentRPC
+#+CATEGORY: cobalt
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 ",
@@ -250,7 +250,7 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
             hao.push_str(&block);
         }
     }
-    let mut hits = vec![ticket("HaoZeke-0ex1", phrase, "0.99")];
+    let mut hits = vec![ticket("beacon-0ex1", phrase, "0.99")];
     for (index, (id, title)) in foreign.iter().enumerate() {
         let score = format!("{:.2}", 0.95 - index as f64 * 0.02);
         hits.push(ticket(id, title, &score));
@@ -259,8 +259,8 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
         "readcon-paper",
         &[
             ("readcon", &readcon),
-            ("HaoZeke", &hao),
-            ("OmniPotentRPC", &omni),
+            ("beacon", &hao),
+            ("cobalt", &omni),
         ],
         hits.join(","),
     );
@@ -277,17 +277,17 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
         stdout.contains("This seat's rows come first."),
         "the header does not say what the order does:\n{said}"
     );
-    before(&stdout, "HaoZeke-0ex1", "readcon-6zv0");
+    before(&stdout, "beacon-0ex1", "readcon-6zv0");
     before(&stdout, "readcon-6zv0", "readcon-4ms0");
-    for id in ["HaoZeke-6il2", "HaoZeke-c64s", "OmniPotentRPC-1fs8"] {
+    for id in ["beacon-6il2", "beacon-c64s", "cobalt-1fs8"] {
         if stdout.contains(id) {
             before(&stdout, "readcon-4ms0", id);
         }
     }
     assert!(
-        stdout.contains("HaoZeke-6il2")
-            || stdout.contains("HaoZeke-c64s")
-            || stdout.contains("OmniPotentRPC-1fs8"),
+        stdout.contains("beacon-6il2")
+            || stdout.contains("beacon-c64s")
+            || stdout.contains("cobalt-1fs8"),
         "an untagged ticket from another project should stay on the page, below:\n{said}"
     );
 }
@@ -296,25 +296,25 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
 fn a_project_this_seat_works_in_outranks_generic_docs_tickets() {
     let noted = heading(
         "Capture the walk",
-        "d-SEAMS-vid1",
+        "d-seams-vid1",
         "\
 - Noted by bounty [2026-11-16 Mon 18:40]
-- Note: \"d-SEAMS migrate video docs embed is the row to cut\" [2026-11-16 Mon 18:40]
+- Note: \"d-seams migrate video docs embed is the row to cut\" [2026-11-16 Mon 18:40]
 - Filed by bounty [2026-10-02 Fri 11:00]
 ",
-        "d-SEAMS migrate video docs embed stays with this seat.\n",
+        "d-seams migrate video docs embed stays with this seat.\n",
     );
     let sibling = heading(
-        "Show the d-SEAMS video",
-        "d-SEAMS-vid2",
+        "Show the d-seams video",
+        "d-seams-vid2",
         "",
         "The walk is the video for the project.\n",
     );
     let seams = format!(
         "\
-#+TITLE: d-SEAMS issues
+#+TITLE: d-seams issues
 #+VISSUE: 1
-#+CATEGORY: d-SEAMS
+#+CATEGORY: d-seams
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 {noted}
@@ -328,9 +328,9 @@ fn a_project_this_seat_works_in_outranks_generic_docs_tickets() {
     ];
     let mut omni = String::from(
         "\
-#+TITLE: OmniPotentRPC issues
+#+TITLE: cobalt issues
 #+VISSUE: 1
-#+CATEGORY: OmniPotentRPC
+#+CATEGORY: cobalt
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 ",
@@ -344,7 +344,7 @@ fn a_project_this_seat_works_in_outranks_generic_docs_tickets() {
     }
     let seat = Seat::open(
         "bounty",
-        &[("d-SEAMS", &seams), ("OmniPotentRPC", &omni)],
+        &[("d-seams", &seams), ("cobalt", &omni)],
         hits.join(","),
     );
     let out = seat.search(&["search", SEAMS, "-n", "6"]);
@@ -354,7 +354,7 @@ fn a_project_this_seat_works_in_outranks_generic_docs_tickets() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(ljos_cli::FUSED_RANK_LINE), "{said}");
     assert!(stdout.contains("This seat's rows come first."), "{said}");
-    before(&stdout, "d-SEAMS-vid1", "d-SEAMS-vid2");
-    before(&stdout, "d-SEAMS-vid2", "cpmdc-u6t1");
-    before(&stdout, "d-SEAMS-vid2", "rgmin-js40");
+    before(&stdout, "d-seams-vid1", "d-seams-vid2");
+    before(&stdout, "d-seams-vid2", "cpmdc-u6t1");
+    before(&stdout, "d-seams-vid2", "rgmin-js40");
 }

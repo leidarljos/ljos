@@ -704,16 +704,28 @@ fn layout_component(component: &str) -> bool {
         || crate::PLACES.contains(&name)
         || crate::ENTRY_STEMS.contains(&name)
         || RUNTIMES.contains(&name)
-        || matches!(name, "vendor" | "share")
+        || matches!(name, "vendor" | "share" | "runtime")
+        || content_hash(name)
         || name.starts_with('@')
         || name.contains("unknown-linux")
         || matches!(name, "x86_64" | "aarch64" | "arm64")
         || name.starts_with("armv")
 }
 
+/// A directory named by a content hash: 32 or more hexadecimal digits.
+fn content_hash(name: &str) -> bool {
+    name.len() >= 32 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// The runner a component names, after an architecture suffix is dropped.
+/// A runner's dot directory ([`APP_HOMES`]) names it without the dot.
 fn hook_name(component: &str) -> Option<&'static str> {
     let name = component_stem(component);
+    let name = if APP_HOMES.contains(&name) {
+        &name[1..]
+    } else {
+        name
+    };
     let name = name.split_once("-x86_64").map_or(name, |(head, _)| head);
     let name = name.split_once("-aarch64").map_or(name, |(head, _)| head);
     HOOK_RUNNERS
@@ -797,6 +809,11 @@ pub fn own_home() -> Option<std::path::PathBuf> {
 /// placed elsewhere, not the person's own account.
 const HOME_ROOTS: &[&str] = &[".local/bin", ".cargo/bin", ".npm-global"];
 
+/// A runner's own dot directory in the home, where it unpacks the runtime
+/// its agent host runs on (`~/.grok/runtime/HASH/node/bin/node`) and which
+/// spawns the hooks.
+const APP_HOMES: &[&str] = &[".grok"];
+
 /// Where a runner is installed for every user, and where npm keeps a
 /// global package.
 const SYSTEM_ROOTS: &[&str] = &[
@@ -818,6 +835,7 @@ fn install_roots(home: Option<&Path>) -> Vec<PathBuf> {
     let mut shares = vec![PathBuf::from("/usr/share")];
     if let Some(home) = home {
         roots.extend(HOME_ROOTS.iter().map(|root| home.join(root)));
+        roots.extend(APP_HOMES.iter().map(|root| home.join(root)));
         shares.push(home.join(".local/share"));
     }
     for share in shares {
@@ -2063,13 +2081,13 @@ pub fn hook_runner() -> Result<(Proc, &'static str), String> {
             parent.pid
         ));
     }
-    // The editor harness app also hosts the person's own terminals; its agent's
-    // shells carry `the runner mark`, which the stamp above reads.
-    let own = chain[1..].iter().take_while(|p| !ends_the_walk(p));
-    if let Some((p, other)) = own
-        .filter_map(|p| exe_runner(p.pid).map(|r| (p, r)))
-        .find(|(_, r)| *r != "cursor")
-    {
+    let above: Vec<(Proc, Option<&'static str>)> = chain[1..]
+        .iter()
+        .take_while(|p| !ends_the_walk(p))
+        .map(|p| (p.clone(), exe_runner(p.pid)))
+        .collect();
+    let hosted = exe(parent.pid).is_some_and(|exe| hosted_runtime(&exe, own_home().as_deref()));
+    if let Some((p, other)) = other_runner_above(runner, hosted, &above) {
         return Err(format!(
             "{runner} (pid {}) runs under {other} (pid {}), inside a tool call",
             parent.pid, p.pid
@@ -2077,6 +2095,39 @@ pub fn hook_runner() -> Result<(Proc, &'static str), String> {
     }
     confirm_runner(parent)?;
     Ok((parent.clone(), runner))
+}
+
+/// Whether `exe` is an agent host a runner unpacked under its own dot
+/// directory ([`APP_HOMES`]), which the runner starts as a program of its own.
+fn hosted_runtime(exe: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| {
+        APP_HOMES
+            .iter()
+            .any(|app| exe.starts_with(home.join(app).join("runtime")))
+    })
+}
+
+/// The first runner in `above`, the processes over a hook's `runner`
+/// nearest first, that puts it inside a tool call. A `hosted` runner's
+/// agent host ([`hosted_runtime`]) is started through a shell, so the
+/// nearest runner of the same name with only shells between is that
+/// runner, not another. The editor harness app also hosts the person's own
+/// terminals; its agent's shells carry `the runner mark`, which the stamp
+/// reads.
+fn other_runner_above<'a>(
+    runner: &str,
+    hosted: bool,
+    above: &'a [(Proc, Option<&'static str>)],
+) -> Option<(&'a Proc, &'static str)> {
+    let launcher = above
+        .iter()
+        .position(|(p, r)| r.is_some() || !is_shell(p))
+        .filter(|&i| hosted && above[i].1 == Some(runner));
+    above
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != launcher)
+        .find_map(|(_, (p, r))| r.filter(|r| *r != "cursor").map(|r| (p, r)))
 }
 
 /// The one line a prompt hook prints when the prompt is not stored as the
@@ -2158,6 +2209,55 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_over_its_own_agent_host_is_not_another_runner() {
+        let at = |pid: u32, comm: &str, runner: Option<&'static str>| {
+            (
+                Proc {
+                    pid,
+                    start: u64::from(pid),
+                    comm: comm.into(),
+                },
+                runner,
+            )
+        };
+        // node (the agent host) <- sh (its supervisor) <- grok.real
+        let own = [at(11, "sh", None), at(10, "grok.real", Some("grok"))];
+        assert_eq!(other_runner_above("grok", true, &own), None);
+        // A runner that is not an agent host under its own home is not
+        // started by another copy of itself.
+        let pinned = other_runner_above("grok", false, &own).map(|(p, _)| p.pid);
+        assert_eq!(pinned, Some(10));
+        // The same agent host started from a shell another grok's tool call
+        // runs is inside that call.
+        let nested = [
+            at(21, "sh", None),
+            at(20, "grok.real", Some("grok")),
+            at(12, "bash", None),
+            at(11, "node", Some("grok")),
+        ];
+        let inside = other_runner_above("grok", true, &nested).map(|(p, _)| p.pid);
+        assert_eq!(inside, Some(11));
+        // A program between them is not a supervisor.
+        let wrapped = [at(31, "python3", None), at(30, "grok.real", Some("grok"))];
+        let inside = other_runner_above("grok", true, &wrapped).map(|(p, _)| p.pid);
+        assert_eq!(inside, Some(30));
+        let other = [at(41, "sh", None), at(40, "claude", Some("claude"))];
+        let named = other_runner_above("grok", true, &other).map(|(_, r)| r);
+        assert_eq!(named, Some("claude"));
+        let editor = [at(51, "zsh", None), at(50, "Cursor", Some("cursor"))];
+        assert_eq!(other_runner_above("claude", false, &editor), None);
+        let home = Path::new("/home/u");
+        let host = home.join(".grok/runtime/7d21c2/node/bin/node");
+        assert!(hosted_runtime(&host, Some(home)));
+        assert!(!hosted_runtime(
+            Path::new("/opt/grok-build/grok.real"),
+            Some(home)
+        ));
+        assert!(!hosted_runtime(&home.join(".grok/bin/grok"), Some(home)));
+        assert!(!hosted_runtime(&host, None));
+    }
+
+    #[test]
     fn a_runner_is_read_from_the_file_it_runs_from() {
         let _env_read = crate::test_env_read_lock();
         let roots = install_roots(Some(Path::new("/home/u")));
@@ -2180,6 +2280,14 @@ mod tests {
             ("/usr/local/bin/codex", Some("codex")),
             ("/usr/bin/claude", Some("claude")),
             ("/bin/grok", Some("grok")),
+            (
+                "/home/u/.grok/runtime/7d21c225e4822da54c488cb3eb6f251c7b39a625d317886850a9723c7378ffe4/node/bin/node",
+                Some("grok"),
+            ),
+            ("/home/u/.grok/bin/grok", Some("grok")),
+            ("/home/u/.grokx/runtime/node/bin/node", None),
+            ("/home/u/.claude/local/node", None),
+            ("/home/u/plant/.grok/runtime/node", None),
             ("/home/u/.cargo/bin/codex", Some("codex")),
             (
                 "/home/u/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js",
@@ -2316,6 +2424,7 @@ mod tests {
             home.join(".local/bin/claude"),
             home.join(".cargo/bin/codex"),
             home.join(".npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            home.join(".grok/runtime/7d21c225e4822da54c488cb3eb6f251c7b39a625d317886850a9723c7378ffe4/node/bin/node"),
         ];
         files.extend(
             HOOK_RUNNERS
