@@ -5628,6 +5628,13 @@ fn marked_family() -> Option<&'static str> {
     }
 }
 
+/// The seat a hook's runner names for session `id`, for a server that
+/// sees the call without the session.
+#[must_use]
+pub(crate) fn hook_session_seat(id: &str) -> Option<String> {
+    Some(session_seat_name(marked_family()?, id))
+}
+
 /// The seat this process's own stamped session names.
 ///
 /// The id is read from this process. An ancestor's id, `LJOS_SEAT`, a

@@ -5383,6 +5383,20 @@ impl ServerHandler for LjosServer {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        let mut seat_text = seat_text;
+        if seat_text.is_none()
+            && stamped.is_none()
+            && write_needs_named_seat(&name, request.arguments.as_ref())
+        {
+            // A runner that starts one server for many conversations puts
+            // no session in its environment; the hook saw the call.
+            if let Some(seat) = ljos_cli::subagent::lone_waiting_seat(&name) {
+                ljos_cli::bookkeep::log_line(&format!(
+                    "{name}: no seat argument; sitting {seat} as the hook saw this call"
+                ));
+                seat_text = Some(seat);
+            }
+        }
         if seat_text.is_none()
             && stamped.is_none()
             && write_needs_named_seat(&name, request.arguments.as_ref())
