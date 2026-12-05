@@ -985,10 +985,6 @@ mod tests {
         );
         assert_eq!(seat_in(dir.path()).as_deref(), Some("cursor-aaaa"));
         assert_eq!(
-            lone_waiting_seat_in(dir.path(), "ljos_note", 1_000 + MCP_CALL_TTL_MS + 1, &mine),
-            None
-        );
-        assert_eq!(
             lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &[]),
             None,
             "a call under another runner seats nothing"
@@ -1023,6 +1019,17 @@ mod tests {
             put(&mcp_path(dir.path(), &format!("toolu_r{i}")), &rival);
             assert_eq!(seat_in(dir.path()), None, "rival {i}");
         }
+        // A record past its time seats nothing, and the scan drops it.
+        let old = tempfile::tempdir().unwrap();
+        put(
+            &mcp_path(old.path(), "toolu_a"),
+            &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
+        );
+        assert_eq!(
+            lone_waiting_seat_in(old.path(), "ljos_note", 1_000 + MCP_CALL_TTL_MS + 1, &mine),
+            None
+        );
+        assert_eq!(seat_in(old.path()), None);
         assert_eq!(short_tool("ljos__ljos_note"), "ljos_note");
         assert_eq!(short_tool("mcp__ljos__ljos_note"), "ljos_note");
         assert_eq!(short_tool("MCP:ljos_note"), "ljos_note");
