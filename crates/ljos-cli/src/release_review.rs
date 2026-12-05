@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MAX_BYTES: usize = 32 * 1024;
@@ -48,7 +49,15 @@ fn oid(value: &str) -> bool {
 
 impl Request {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).context("open release review request")?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens an operator-supplied request for reading"
+        )]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .context("open release review request")?;
         ensure!(
             file.metadata()?.is_file(),
             "release review needs a regular file"

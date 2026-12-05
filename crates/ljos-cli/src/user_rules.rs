@@ -108,6 +108,22 @@ pub fn rules_path() -> Option<PathBuf> {
 /// The most a user-rules file may hold. A larger file is not read.
 pub const RULES_FILE_CAP: u64 = 1024 * 1024;
 
+/// Inspect active user rules from the primary file without updating the read cache.
+///
+/// # Errors
+///
+/// An unreadable or malformed primary file cannot confirm an audit receipt.
+pub fn inspect_active() -> Result<Vec<UserRule>> {
+    let path = rules_path().context("user rules: no config directory")?;
+    match read_rules_text(&path)? {
+        Some(text) => Ok(parse_rules(&text)?
+            .into_iter()
+            .filter(|r| !r.deleted)
+            .collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// The rows on disk that are still in force. An absent file is an empty
 /// list. Tombstones are left out. A file caught empty or half-written
 /// is the last copy that parsed, so a rewrite does not drop the rules.

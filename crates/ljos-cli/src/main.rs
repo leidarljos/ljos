@@ -7883,7 +7883,7 @@ fn run_command() -> Result<()> {
                     .map(|_| release_review::Request::lock_writes())
                     .transpose()?;
                 let saved = if let Some(request) = &review {
-                    let rows = ljos_cli::user_rules::load()?;
+                    let rows = ljos_cli::user_rules::inspect_active()?;
                     request.existing(&why, &rows)?.cloned()
                 } else {
                     None
@@ -7937,7 +7937,7 @@ fn run_command() -> Result<()> {
         } => {
             let request = release_review::Request::read(&path)?;
             let rules = if receipt.is_some() {
-                ljos_cli::user_rules::load()?
+                ljos_cli::user_rules::inspect_active()?
             } else {
                 Vec::new()
             };

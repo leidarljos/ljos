@@ -1157,9 +1157,7 @@ fn dropped_refusal(name: &str) -> Option<String> {
 /// and `pre-push` also needs that ticket to clear each ref it sends onto
 /// a branch [`crate::gates::consensus_push`] names. A store or a tracker
 /// checkout, which ljos writes itself, is not gated, and nor is the
-/// person. When a runner variable is the only cause, and the call would
-/// be refused, the person is asked for their passphrase on the
-/// controlling terminal; a right answer lets this one call through.
+/// person. A release ticket binds the runner to that ticket’s signed decision.
 fn gate(name: &str, refs: &str) -> Result<()> {
     if crate::runner_cause().is_none() {
         return Ok(());
@@ -1349,6 +1347,9 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
     {
         let why = format!("the sitting has no settled consensus: {reason}");
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
+        if expected.is_some() {
+            return Err(anyhow!("sitting-gate: {wait} This checkout requires signed ticket consensus. A standing rule receipt records only the owner's rule."));
+        }
         return Err(anyhow!("sitting-gate: {wait}"));
     }
     Ok(())
