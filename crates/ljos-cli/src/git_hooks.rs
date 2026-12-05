@@ -527,11 +527,38 @@ fn has_block(text: &str, name: &str) -> bool {
     text.contains(&hook_block(name))
 }
 
+/// Git falls back to sh for executable text without a shebang. When a
+/// hook names an interpreter, the inserted block needs shell syntax.
+fn shell_hook(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
+    let Some(line) = text.lines().next().and_then(|line| line.strip_prefix("#!")) else {
+        return true;
+    };
+    let mut args = line.split_ascii_whitespace();
+    let mut interpreter = args.next().unwrap_or("").rsplit('/').next();
+    if interpreter == Some("env") {
+        let mut command = args.next();
+        if matches!(command, Some("-S" | "--")) {
+            command = args.next();
+        }
+        interpreter = command.and_then(|word| word.rsplit('/').next());
+    }
+    matches!(
+        interpreter,
+        Some("sh" | "bash" | "dash" | "ash" | "ksh" | "mksh" | "zsh")
+    )
+}
+
 /// Whether `text` holds the block this build writes for `name`, whatever
 /// binary it falls back to. Another `ljos` on the box wrote a different
 /// path into the same block. A block from an older build, such as one
 /// whose gated call ends in `|| true`, does not count.
 fn carries_block(text: &str, name: &str) -> bool {
+    if name == "pre-push" && !shell_hook(text) {
+        return false;
+    }
     // A path cannot hold NUL, so it marks where the fallback goes.
     let template = hook_block_for(name, "\0");
     let mut parts = template.split('\0');
@@ -727,6 +754,16 @@ fn chain_user_hooks(dir: &Path) -> Result<()> {
         let existing = held
             .read(name)
             .with_context(|| format!("git-hooks: {}", path.display()))?;
+        if name == "pre-push"
+            && existing
+                .as_ref()
+                .is_some_and(|entry| !std::str::from_utf8(&entry.bytes).is_ok_and(shell_hook))
+        {
+            bail!(
+                "git-hooks: {} cannot be chained as a shell hook; the hooks were left in place",
+                path.display()
+            );
+        }
         entries.push((name, existing));
     }
     for (name, existing) in entries {
@@ -2167,6 +2204,43 @@ mod tests {
         strip_user_hooks(&hooks).unwrap();
         strip_user_hooks(&hooks).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_preserves_pre_push_hooks_with_other_interpreters() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-push");
+        for shebang in [
+            "#!/usr/bin/python3",
+            "#!/usr/bin/env python3",
+            "#!/usr/bin/env -S python3 -B",
+            "#!/usr/bin/fish",
+        ] {
+            let source = format!("{shebang}\nprint(123)\n");
+            crate::install_executable_mode(&path, source.as_bytes(), 0o750).unwrap();
+            let err = format!("{:#}", chain_user_hooks(dir.path()).unwrap_err());
+            assert!(err.contains("pre-push") && err.contains("shell"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+            assert_eq!(mode_of(&path), 0o750);
+            assert!(!dir.path().join("pre-commit").exists());
+            assert!(!carries_block(
+                &format!("{shebang}\n{}", hook_block("pre-push")),
+                "pre-push"
+            ));
+        }
+        for shebang in [
+            "#!/bin/sh -e",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S dash -e",
+        ] {
+            let source = format!("{shebang}\nexit 0\n");
+            crate::install_executable(&path, source.as_bytes()).unwrap();
+            chain_user_hooks(dir.path()).unwrap();
+            strip_user_hooks(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        }
     }
 
     /// The `pre-push` block a build before 64e489f5 wrote. `|| true`
