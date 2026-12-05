@@ -883,7 +883,7 @@ enum Cmd {
     /// refused: the item and the kind of match are named, nothing is written
     /// and the exit status is non-zero.
     ///
-    /// Example: `ljos handbook --project Software --tag release --tree Software-8tkn --out release.org`
+    /// Example: `ljos handbook --project Software --tag release --tree ROOT_ISSUE --out release.org`
     Handbook {
         /// Project scope for memories and the handbook's empty-project message.
         #[arg(short = 'p', long)]
@@ -5325,9 +5325,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 ids.extend(keys);
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
-                let line = ljos_cli::PACK_LINE;
+                let mut line = ljos_cli::PACK_LINE.to_string();
+                if let Some(seat) = ljos_cli::prompt_seat_line(call.session.as_deref()) {
+                    line = format!("{line}\n{seat}");
+                }
                 ctx = if ctx.is_empty() {
-                    line.to_string()
+                    line
                 } else {
                     format!("{line}\n{ctx}")
                 };
