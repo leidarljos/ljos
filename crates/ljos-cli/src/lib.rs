@@ -160,6 +160,7 @@ pub mod gates;
 pub mod git_hooks;
 mod git_identity;
 pub mod graphify;
+mod grok_config;
 pub mod handbook;
 mod handbook_ids;
 mod handover_scope;
@@ -8697,6 +8698,9 @@ fn onboard_in_at_inner(
         if let Some(h) = &declared {
             let server = server_path()?;
             steps.push(register_step(h, &server, dry));
+            if let Some(cfg) = &h.config {
+                steps.push(grok_config::onboard_step(&expand(cfg), dry));
+            }
             if let Some(dir) = &h.skills {
                 steps.push(write_skill(&expand(dir), dry));
             }
@@ -19954,17 +19958,45 @@ fn harness_rows() -> Vec<Habitat> {
             if registered && h.name == "grok" {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
-                    let passed =
-                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains("XDG_RUNTIME_DIR"));
-                    if !passed {
-                        rows.push(Habitat {
-                            name: "runner mcp env",
-                            state: format!(
-                                "{}: the ljos server in {} is given no XDG_RUNTIME_DIR, so it cannot read the seat records the hooks write and names another seat, so add `XDG_RUNTIME_DIR = \"${{XDG_RUNTIME_DIR}}\"` under [mcp_servers.ljos.env].",
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let wanted = grok_config::wanted_env();
+                    let missing = grok_config::missing_env(&text, &wanted);
+                    rows.push(Habitat {
+                        name: "runner mcp env",
+                        state: if missing.is_empty() {
+                            format!(
+                                "{}: the ljos server in {} is given {}",
                                 h.name,
-                                path.display()
-                            ),
-                            ok: false,
+                                path.display(),
+                                wanted.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+                            )
+                        } else {
+                            format!(
+                                "{}: the ljos server in {} is not given {}, and its agent host passes no other environment, so it reads another seat, tracker or pack; run `ljos onboard --harness {}`.",
+                                h.name,
+                                path.display(),
+                                missing.join(", "),
+                                h.name
+                            )
+                        },
+                        ok: missing.is_empty(),
+                    });
+                    if let Some(dir) = grok_config::wanted_skills() {
+                        let listed = grok_config::has_skill_path(&text, &dir);
+                        rows.push(Habitat {
+                            name: "runner skills path",
+                            state: if listed {
+                                format!("{}: reads skills from {}", h.name, dir.display())
+                            } else {
+                                format!(
+                                    "{}: [skills] paths in {} leaves out {}; run `ljos onboard --harness {}`.",
+                                    h.name,
+                                    path.display(),
+                                    dir.display(),
+                                    h.name
+                                )
+                            },
+                            ok: listed,
                         });
                     }
                 }
