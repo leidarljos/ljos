@@ -1502,7 +1502,9 @@ int main(void) {
     }
 
     /// A packsetd for another home, started after this process, listening
-    /// on the default port. Exit must leave it running.
+    /// on a port the kernel picked, so a writer already serving the default
+    /// port on the host does not stop it starting. Exit must leave it
+    /// running.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_foreign_packsetd_survives_the_test_process_exit() {
@@ -1598,7 +1600,6 @@ int main(int argc, char **argv) {
             .env("LJOS_FOREIGN_BIN", &bin)
             .env("LJOS_FOREIGN_HOME", &home)
             .env("LJOS_FOREIGN_PIDFILE", &pidfile)
-            .env("LJOS_FOREIGN_PORT", "8761")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1660,22 +1661,28 @@ int main(int argc, char **argv) {
         let home = std::env::var("LJOS_FOREIGN_HOME").unwrap();
         let bin = std::env::var("LJOS_FOREIGN_BIN").unwrap();
         let pidfile = std::env::var("LJOS_FOREIGN_PIDFILE").unwrap();
-        let port: u16 = std::env::var("LJOS_FOREIGN_PORT").unwrap().parse().unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"
         )]
         let mut writer = Command::new(&bin)
-            .arg(port.to_string())
+            .arg("0")
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("foreign packsetd");
         let pid = writer.id();
+        let mut said = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(writer.stdout.take().expect("piped stdout")),
+            &mut said,
+        )
+        .expect("the foreign writer's port");
+        let port: u16 = said.trim().parse().expect("a port number");
         let deadline = Instant::now() + Duration::from_secs(2);
         while super::proc_listen_port(pid) != Some(port) {
             if let Some(status) = writer.try_wait().unwrap() {
