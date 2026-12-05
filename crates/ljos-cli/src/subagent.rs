@@ -535,6 +535,20 @@ pub fn peek_recent_mcp_session() -> Option<String> {
     recent_mcp_session(false)
 }
 
+/// The top-level sessions of every MCP hook call still waiting for a
+/// server, under its call id or not, without taking any.
+#[must_use]
+pub fn waiting_mcp_sessions() -> Vec<String> {
+    let mut found: Vec<String> = waiting_mcp(&root().join("mcp"), now_ms())
+        .into_iter()
+        .filter(|(_, c)| c.agent.is_empty() && !crate::subagent_id(&c.session))
+        .map(|(_, c)| c.session)
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 fn recent_mcp_session(consume: bool) -> Option<String> {
     let dir = root().join("mcp");
     let now = now_ms();

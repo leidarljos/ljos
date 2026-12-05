@@ -5372,6 +5372,11 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
             "note: the tracker lists no seat {named_slug}; sitting it as the seat this server was given"
         ));
         named_slug
+    } else if waiting_session_seat(&named_slug) {
+        bookkeep::log_line(&format!(
+            "note: the tracker lists no seat {named_slug}; sitting it as the session the hook saw call this server"
+        ));
+        named_slug
     } else if is_harness_name(&named_slug) {
         let seat = harness_seat(&named_slug, &known).unwrap_or_else(|| named_slug.clone());
         bookkeep::log_line(&format!(
@@ -5439,6 +5444,18 @@ fn listed_harness_seat(name: &str) -> Option<String> {
         return None;
     }
     harness_seat(name, &roster)
+}
+
+/// Whether `slug` is the session seat of a conversation whose MCP call the
+/// hook recorded for a server ([`subagent::waiting_mcp_sessions`]). A new
+/// conversation is on no roster yet, and its seat is a hash of a session
+/// the runner gave the hook, so a mistyped name does not match.
+fn waiting_session_seat(slug: &str) -> bool {
+    subagent::waiting_mcp_sessions().iter().any(|id| {
+        ["cursor", "claude", "codex", "gemini"]
+            .iter()
+            .any(|family| session_seat_name(family, id) == slug)
+    })
 }
 
 /// What a call that named an unknown seat is told: the name, the seat
@@ -77452,6 +77469,27 @@ mod tests {
         ] {
             std::env::remove_var(key);
         }
+    }
+
+    #[test]
+    fn a_new_conversations_seat_is_taken_from_the_call_its_hook_saw() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        let id = "5ba65bcd-6c2a-4eb0-812b-d9cf49bd175a";
+        let seat = session_seat_name("cursor", id);
+        assert!(!waiting_session_seat(&seat), "no call is waiting yet");
+        let payload = format!(
+            r#"{{"hook_event_name":"PreToolUse","session_id":"{id}","tool_name":"ljos__ljos_note","tool_use_id":"0_tool_1cc4d9fe","tool_input":{{"issue":"proj-aaaa","text":"x","seat":"{seat}"}}}}"#
+        );
+        subagent::note_hook_call(&payload, "PreToolUse");
+        assert!(waiting_session_seat(&seat));
+        assert!(!waiting_session_seat("cursor-zzzzzzzzzz"));
+        assert!(!waiting_session_seat(&session_seat_name(
+            "cursor",
+            "another-0000-4000-8000-000000000001"
+        )));
     }
 
     #[test]
