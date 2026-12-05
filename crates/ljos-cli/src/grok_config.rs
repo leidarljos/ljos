@@ -37,7 +37,7 @@ fn wanted_env_from(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, S
         .iter()
         .filter_map(|&key| {
             let value = get(key)?.trim().to_string();
-            if value.is_empty() || value.contains('"') || value.contains('\\') {
+            if value.is_empty() || value.contains(['"', '\\', '}']) {
                 return None;
             }
             Some((key, format!("${{{key}:-{value}}}")))
@@ -52,7 +52,7 @@ pub(crate) fn wanted_skills() -> Option<PathBuf> {
     let root = std::env::var("VISSUE_ROOT")
         .ok()
         .filter(|r| !r.trim().is_empty())?;
-    let dir = PathBuf::from(root.trim()).join("skills");
+    let dir = crate::expand(root.trim()).join("skills");
     dir.is_dir().then_some(dir)
 }
 
@@ -88,10 +88,32 @@ pub(crate) fn names_server(text: &str) -> bool {
         .is_some()
 }
 
+/// The table a header line names, with the spaces, quotes and trailing
+/// comment TOML allows around it left out: `[ mcp_servers."ljos" ] # x`
+/// names `[mcp_servers.ljos]`. Not a header, or an array of tables: None.
+fn header_of(line: &str) -> Option<String> {
+    let line = line.trim();
+    if !line.starts_with('[') || line.starts_with("[[") {
+        return None;
+    }
+    let close = line.find(']')?;
+    let rest = line[close + 1..].trim();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let name: String = line[1..close]
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .collect();
+    Some(format!("[{name}]"))
+}
+
 /// The line range `[start, end)` of the table whose header line is
 /// `header`: the header itself up to the next header.
 fn section(lines: &[&str], header: &str) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|l| l.trim() == header)?;
+    let start = lines
+        .iter()
+        .position(|l| header_of(l).as_deref() == Some(header))?;
     let end = lines[start + 1..]
         .iter()
         .position(|l| l.trim_start().starts_with('['))
@@ -99,12 +121,43 @@ fn section(lines: &[&str], header: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn joined(lines: &[String], newline_at_end: bool) -> String {
-    let mut text = lines.join("\n");
-    if newline_at_end {
-        text.push('\n');
+/// `lines` joined with the line ending `like` uses.
+fn joined(lines: &[String], like: &str) -> String {
+    let eol = if like.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = lines.join(eol);
+    if like.ends_with('\n') || like.is_empty() {
+        text.push_str(eol);
     }
     text
+}
+
+/// `key` as TOML writes it: bare when it can be, quoted otherwise.
+fn toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if bare {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
+/// Whether every key `before` holds is in `after` unchanged.
+fn kept(before: &toml::Table, after: &toml::Table) -> bool {
+    fn walk(before: &toml::Value, after: &toml::Value) -> bool {
+        match (before, after) {
+            (toml::Value::Table(b), toml::Value::Table(a)) => {
+                b.iter().all(|(k, v)| a.get(k).is_some_and(|w| walk(v, w)))
+            }
+            (b, a) => b == a,
+        }
+    }
+    walk(
+        &toml::Value::Table(before.clone()),
+        &toml::Value::Table(after.clone()),
+    )
 }
 
 /// `text` with every key in `wanted` the server's environment lacks, or
@@ -122,7 +175,7 @@ pub(crate) fn with_env(text: &str, wanted: &[(&'static str, String)]) -> Option<
     let add: Vec<String> = wanted
         .iter()
         .filter(|(key, _)| missing.contains(key))
-        .map(|(key, value)| format!("{key} = {}", toml::Value::String(value.clone())))
+        .map(|(key, value)| format!("{} = {}", toml_key(key), toml::Value::String(value.clone())))
         .collect();
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
@@ -138,7 +191,7 @@ pub(crate) fn with_env(text: &str, wanted: &[(&'static str, String)]) -> Option<
         let mut body: Vec<String> = server_env(&table)
             .into_iter()
             .flat_map(|env| env.iter())
-            .map(|(key, value)| format!("{key} = {value}"))
+            .map(|(key, value)| format!("{} = {value}", toml_key(key)))
             .collect();
         body.extend(add);
         let mut block = vec![ENV_TABLE.to_string()];
@@ -155,8 +208,9 @@ pub(crate) fn with_env(text: &str, wanted: &[(&'static str, String)]) -> Option<
             out.remove(i);
         }
     }
-    let edited = joined(&out, text.ends_with('\n') || text.is_empty());
-    missing_env(&edited, wanted).is_empty().then_some(edited)
+    let edited = joined(&out, text);
+    let after = parsed(&edited)?;
+    (missing_env(&edited, wanted).is_empty() && kept(&table, &after)).then_some(edited)
 }
 
 fn skill_paths(table: &toml::Table) -> Vec<String> {
@@ -186,6 +240,13 @@ pub(crate) fn has_skill_path(text: &str, dir: &Path) -> bool {
 pub(crate) fn with_skill_path(text: &str, dir: &Path) -> Option<String> {
     let table = parsed(text)?;
     if has_skill_path(text, dir) {
+        return None;
+    }
+    if table
+        .get("skills")
+        .and_then(|s| s.get("paths"))
+        .is_some_and(|p| !p.is_array())
+    {
         return None;
     }
     let mut paths: Vec<toml::Value> = skill_paths(&table)
@@ -218,8 +279,9 @@ pub(crate) fn with_skill_path(text: &str, dir: &Path) -> Option<String> {
         out.push("[skills]".into());
         out.push(line);
     }
-    let edited = joined(&out, true);
-    has_skill_path(&edited, dir).then_some(edited)
+    let edited = joined(&out, text);
+    let after = parsed(&edited)?;
+    (has_skill_path(&edited, dir) && kept(&table, &after)).then_some(edited)
 }
 
 /// The onboard step that fills the server's environment and the skills
@@ -249,6 +311,25 @@ pub(crate) fn onboard_step(config: &Path, dry: bool) -> Step {
         if let Some(next) = with_skill_path(&edited, dir) {
             edited = next;
         }
+    }
+    // An edit the file's layout did not allow is said, not passed over.
+    let mut refused = missing_env(&edited, &wanted);
+    if skills
+        .as_deref()
+        .is_some_and(|dir| !has_skill_path(&edited, dir))
+    {
+        refused.push("[skills] paths");
+    }
+    if !refused.is_empty() {
+        return Step {
+            what,
+            detail: format!(
+                "{} is laid out in a way this edit does not handle, so add {} by hand",
+                config.display(),
+                refused.join(", ")
+            ),
+            ok: false,
+        };
     }
     if edited == text {
         return Step {
@@ -345,6 +426,29 @@ mod tests {
         let edited = with_env(bare, &wanted()).unwrap();
         assert!(missing_env(&edited, &wanted()).is_empty(), "{edited}");
         assert_eq!(with_env("model = 1\n", &wanted()), None);
+    }
+
+    #[test]
+    fn a_header_toml_allows_is_found_and_a_key_that_needs_quotes_keeps_them() {
+        let text =
+            "[ mcp_servers.\"ljos\" ] # mine\r\ncommand = \"c\"\r\nenv = { \"A.B\" = \"x\" }\r\n";
+        let edited = with_env(text, &wanted()).unwrap();
+        let table = parsed(&edited).unwrap();
+        let env = server_env(&table).unwrap();
+        assert_eq!(env["A.B"].as_str(), Some("x"), "{edited}");
+        assert!(env.contains_key("VISSUE_ROOT"));
+        assert!(!edited.replace("\r\n", "").contains('\n'), "{edited:?}");
+    }
+
+    #[test]
+    fn a_layout_the_edit_cannot_follow_is_refused_not_rewritten() {
+        let dotted = "mcp_servers.ljos.command = \"c\"\n";
+        assert_eq!(with_env(dotted, &wanted()), None);
+        assert!(!missing_env(dotted, &wanted()).is_empty());
+        let scalar = "[skills]\npaths = \"/a\"\n";
+        assert_eq!(with_skill_path(scalar, Path::new("/v/skills")), None);
+        let spread = "[skills]\npaths = [\n  \"/a\",\n]\n";
+        assert_eq!(with_skill_path(spread, Path::new("/v/skills")), None);
     }
 
     #[test]

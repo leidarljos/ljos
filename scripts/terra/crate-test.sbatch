@@ -9,10 +9,11 @@
 #SBATCH --output=%x-%j.out
 # fmt, clippy and the tests of one Rust checkout on the build host:
 #   sbatch crate-test.sbatch ~/Git/Github/OmniPotentRPC/rgmin [cargo test args]
-# With --baseline REF the same cargo test argv also runs in a worktree at
-# REF, and the failures are compared: NEW failed here and not at REF,
+# With --baseline REF the same cargo test argv also runs in a shared clone
+# of REF, and the failures are compared: NEW failed here and not at REF,
 # FIXED failed at REF and not here. Both sides run the same scope, so a
-# crate only one side tested is not reported as broken.
+# crate only one side tested is not reported as broken. The job exits 1
+# when there is a NEW failure.
 #   sbatch --time=03:00:00 --mem=16G crate-test.sbatch --baseline origin/main ~/Git/Github/ljos
 # Failures that come from the job's environment rather than the code show
 # on both sides and cancel out: no vissue or shellcheck on the job's PATH,
@@ -25,19 +26,50 @@ if [ "${1:-}" = --baseline ]; then
 fi
 repo=${1:?repository path}; shift || true
 cd "$repo" || exit 1
-echo "== $(basename "$repo") $(git log --oneline -1 | cut -c1-70)"
 # A tree synced over the checkout is not what upstream holds; it is tested as it is.
-if git diff --quiet 2>/dev/null; then git pull -q --ff-only 2>&1 | tail -1; fi
+dirty=
+[ -z "$(git status --porcelain 2>/dev/null)" ] || dirty=" (dirty)"
+echo "== $(basename "$repo") $(git log --oneline -1 | cut -c1-70)$dirty"
+[ -n "$dirty" ] || git pull -q --ff-only 2>&1 | tail -1
 cargo fmt --all --check && echo FMT-CLEAN
 cargo clippy --workspace --all-targets -- -D warnings 2>&1 | grep -E "^(error|warning)" -A 8 | head -30
 
-# The failing tests of one full run, one name per line, sorted. A test
-# target that does not build is named by its compile error.
+# The failing tests of one full run, sorted, each named with its test
+# binary: `ljos_cli tests::x`. A doc test's line number is left out, so a
+# moved line is not a new failure. A target that does not build is
+# `BUILD crate`, one that failed is `TARGET argv`, and one a signal ended
+# is `CRASH binary`.
 failures() {
     # shellcheck disable=SC2016 # the backticks are cargo's, not a command
-    grep -E '^---- .* stdout ----$|^error: could not compile' "$1" |
-        sed -E 's/^---- (.*) stdout ----$/\1/; s/^error: could not compile `([^`]*)`.*/BUILD \1/' |
-        sort -u
+    awk '
+        /^ *Running .*\(.*\)$/ {
+            t = $0; sub(/.*\(/, "", t); sub(/\)$/, "", t)
+            n = split(t, part, "/"); t = part[n]; sub(/-[0-9a-f]+$/, "", t); next
+        }
+        /^ *Doc-tests / { t = "doc-" $2; next }
+        /^failures:$/ { listed = 1; next }
+        /^successes:$/ || /^test result:/ { listed = 0; next }
+        listed && /^---- .* stdout ----$/ {
+            name = $0; sub(/^---- /, "", name); sub(/ stdout ----$/, "", name)
+            sub(/ \(line [0-9]+\)/, "", name); print t " " name; next
+        }
+        /^error: could not compile `/ {
+            c = $0; sub(/^error: could not compile `/, "", c); sub(/`.*/, "", c)
+            print "BUILD " c; next
+        }
+        /^error: test failed, to rerun pass / {
+            r = $0; sub(/^error: test failed, to rerun pass /, "", r); print "TARGET " r; next
+        }
+        /process didn.t exit successfully: .*\(signal: / {
+            b = $0; sub(/^[^`]*`/, "", b); sub(/[` ].*/, "", b)
+            n = split(b, part, "/"); b = part[n]; sub(/-[0-9a-f]+$/, "", b)
+            print "CRASH " b; next
+        }
+    ' "$1" | sort -u
+}
+
+totals() {
+    grep -E '^test result:' "$1" | awk -v side="$2" '{p+=$4; f+=$6} END {print "== " side " totals: " p+0 " passed, " f+0 " failed"}'
 }
 
 if [ -z "$baseline" ]; then
@@ -51,20 +83,33 @@ mkdir -p "$out"
 cargo test --locked --workspace --no-fail-fast "$@" >"$out/branch.log" 2>&1
 failures "$out/branch.log" >"$out/branch.fail"
 
-base_tree=$repo/target/crate-test/baseline
-git worktree remove --force "$base_tree" 2>/dev/null
-git fetch -q origin 2>&1 | tail -1
-if ! git worktree add -q --detach "$base_tree" "$baseline"; then
-    echo "BASELINE-FAILED: no worktree at $baseline"
+if ! sha=$(git rev-parse --verify -q "$baseline^{commit}"); then
+    git fetch -q origin 2>&1 | tail -1
+    sha=$(git rev-parse --verify -q "$baseline^{commit}") || { echo "BASELINE-FAILED: no commit $baseline"; exit 1; }
+fi
+# A clone, not a worktree, so .git is a directory on both sides, and
+# outside the checkout, so cargo reads only the baseline's own config. Its
+# build stays in the checkout's target, where the next run finds it.
+base_tree=$(mktemp -d "${TMPDIR:-/tmp}/crate-test-baseline.XXXXXX")
+trap 'rm -rf "$base_tree"' EXIT
+if ! git clone -q --shared --no-checkout "$repo" "$base_tree" ||
+    ! git -C "$base_tree" checkout -q --detach "$sha"; then
+    echo "BASELINE-FAILED: no clone at $baseline"
     exit 1
 fi
-(cd "$base_tree" && cargo test --locked --workspace --no-fail-fast "$@") >"$out/baseline.log" 2>&1
+(cd "$base_tree" && CARGO_TARGET_DIR=$out/baseline-target cargo test --locked --workspace --no-fail-fast "$@") >"$out/baseline.log" 2>&1
 failures "$out/baseline.log" >"$out/baseline.fail"
-git worktree remove --force "$base_tree"
 
-echo "== branch: $(grep -c '' "$out/branch.fail") failing; $baseline: $(grep -c '' "$out/baseline.fail") failing"
-grep -E '^test result:' "$out/branch.log" | awk '{p+=$4; f+=$6} END {print "== branch totals: " p " passed, " f " failed"}'
-comm -23 "$out/branch.fail" "$out/baseline.fail" | sed 's/^/NEW: /'
-comm -13 "$out/branch.fail" "$out/baseline.fail" | sed 's/^/FIXED: /'
+echo "== branch: $(grep -c '' "$out/branch.fail") failing; $baseline ($(git rev-parse --short "$sha")): $(grep -c '' "$out/baseline.fail") failing"
+totals "$out/branch.log" branch
+totals "$out/baseline.log" "$baseline"
+comm -23 "$out/branch.fail" "$out/baseline.fail" >"$out/new"
+sed 's/^/NEW: /' "$out/new"
+if grep -q '^BUILD ' "$out/branch.fail"; then
+    echo "== a crate does not build on the branch, so its tests did not run and FIXED is not listed"
+else
+    comm -13 "$out/branch.fail" "$out/baseline.fail" | sed 's/^/FIXED: /'
+fi
 echo "== logs in $out"
 echo CRATE-TEST-DONE
+[ ! -s "$out/new" ]

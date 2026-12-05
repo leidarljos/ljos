@@ -8710,8 +8710,16 @@ fn onboard_in_at_inner(
             h.skills = Some(dir.display().to_string());
         }
         if let Some(h) = &declared {
-            let server = server_path()?;
-            steps.push(register_step(h, &server, dry));
+            // A first onboard before ljos-mcp is installed still writes the
+            // rest, and names what is missing.
+            match server_path() {
+                Ok(server) => steps.push(register_step(h, &server, dry)),
+                Err(e) => steps.push(Step {
+                    what: "register".into(),
+                    detail: format!("{e:#}"),
+                    ok: false,
+                }),
+            }
             if let Some(cfg) = &h.config {
                 steps.push(grok_config::onboard_step(&expand(cfg), dry));
             }
@@ -19975,7 +19983,8 @@ fn harness_rows() -> Vec<Habitat> {
                     let text = std::fs::read_to_string(&path).unwrap_or_default();
                     let wanted = grok_config::wanted_env();
                     let missing = grok_config::missing_env(&text, &wanted);
-                    rows.push(Habitat {
+                    if !wanted.is_empty() {
+                        rows.push(Habitat {
                         name: "runner mcp env",
                         state: if missing.is_empty() {
                             format!(
@@ -19995,6 +20004,7 @@ fn harness_rows() -> Vec<Habitat> {
                         },
                         ok: missing.is_empty(),
                     });
+                    }
                     if let Some(dir) = grok_config::wanted_skills() {
                         let listed = grok_config::has_skill_path(&text, &dir);
                         rows.push(Habitat {
@@ -77543,6 +77553,14 @@ mod tests {
     fn the_prompt_names_the_seat_a_bare_server_needs() {
         let _env_read = crate::test_env_read_lock();
         let _g = env_guard();
+        struct Unbind;
+        impl Drop for Unbind {
+            fn drop(&mut self) {
+                rebind_call_conversation(CallConversation::Unbound);
+            }
+        }
+        rebind_call_conversation(CallConversation::Unbound);
+        let _unbind = Unbind;
         let id = "69ed415d-b080-4c0d-9fd7-aea5e7b332b9";
         std::env::set_var("CURSOR_CONVERSATION_ID", id);
         let seat = session_seat_name("cursor", id);
