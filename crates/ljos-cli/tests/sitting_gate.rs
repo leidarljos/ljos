@@ -1297,3 +1297,55 @@ fn release_ticket_is_scoped_to_its_linked_worktree() {
         text_of(&conflict)
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "uses a temporary tracker and records synthetic Git reads"
+)]
+fn insufficient_release_ticket_quorum_refuses_without_key_history() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    seat.sit();
+    let tracker = seat.home.join("tracker");
+    std::fs::create_dir_all(&tracker).unwrap();
+    git_ok(&tracker, &["init", "-q"]);
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "seats = [\"inky\", \"flint\"]\n",
+    )
+    .unwrap();
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", ISSUE],
+    );
+    let marker = seat._dir.path().join("history-read");
+    script(
+        &seat.bin.join("git"),
+        &format!("#!/bin/sh\nif [ \"$1\" = --no-replace-objects ] && [ \"$3\" = '{}' ]; then\n  case \"$4\" in rev-list|for-each-ref|log|show) touch '{}'; exit 1;; esac\nfi\nexec /usr/bin/git \"$@\"\n",
+            tracker.display(), marker.display()),
+    );
+    let pack = empty_pack();
+    let root = tracker.to_str().unwrap();
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+    ];
+    seat.vote(&[("inky", "approve")]);
+    let short = seat.git_hook_push(&refs, &env);
+    assert!(!short.status.success(), "{}", text_of(&short));
+    assert!(
+        !marker.exists(),
+        "a lone pusher triggered the key-history read"
+    );
+    assert!(text_of(&short).contains("quorum"), "{}", text_of(&short));
+    seat.vote(&[("inky", "approve"), ("flint", "approve")]);
+    let unverified = seat.git_hook_push(&refs, &env);
+    assert!(!unverified.status.success(), "{}", text_of(&unverified));
+    assert!(
+        marker.exists(),
+        "a possible quorum must reach the native verifier"
+    );
+}
