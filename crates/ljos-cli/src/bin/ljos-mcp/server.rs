@@ -5384,18 +5384,21 @@ impl ServerHandler for LjosServer {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let mut seat_text = seat_text;
-        if seat_text.is_none()
+        // A runner that starts one server for many conversations puts no
+        // session in its environment; the hook under this server's runner
+        // saw the call. A ballot is never cast under a seat taken this way.
+        let from_hook = (seat_text.is_none()
             && stamped.is_none()
-            && write_needs_named_seat(&name, request.arguments.as_ref())
-        {
-            // A runner that starts one server for many conversations puts
-            // no session in its environment; the hook saw the call.
-            if let Some(seat) = ljos_cli::subagent::lone_waiting_seat(&name) {
-                ljos_cli::bookkeep::log_line(&format!(
-                    "{name}: no seat argument; sitting {seat} as the hook saw this call"
-                ));
-                seat_text = Some(seat);
-            }
+            && name != "ljos_vote"
+            && write_needs_named_seat(&name, request.arguments.as_ref()))
+        .then(|| ljos_cli::subagent::lone_waiting_seat(&name))
+        .flatten();
+        if let Some(waiting) = &from_hook {
+            ljos_cli::bookkeep::log_line(&format!(
+                "{name}: no seat argument; sitting {} as the hook saw this call",
+                waiting.seat
+            ));
+            seat_text = Some(waiting.seat.clone());
         }
         if seat_text.is_none()
             && stamped.is_none()
@@ -5420,6 +5423,9 @@ impl ServerHandler for LjosServer {
             .await
             .map_err(|e| McpError::internal_error(format!("seat: {e}"), None))?
         };
+        if let (Some(waiting), true) = (from_hook, resolved.is_ok()) {
+            waiting.take();
+        }
         // The guard and the reading tools act under no seat, so a seat
         // this tracker does not know never stops them.
         let seat = match resolved {

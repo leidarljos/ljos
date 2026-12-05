@@ -590,36 +590,55 @@ fn short_tool(tool: &str) -> &str {
     tool.rsplit_once("__").map_or(tool, |(_, name)| name)
 }
 
-/// The seat for a seatless `tool` write: the one seat every top-level MCP
-/// hook call for `tool` still waiting for a server names. Two conversations
-/// calling it at once name none, and a call recorded with no seat names
-/// none. The records stay for the seat check that follows.
-#[must_use]
-pub fn lone_waiting_seat(tool: &str) -> Option<String> {
-    lone_waiting_seat_in(&root(), tool, now_ms())
+/// A seat a hook recorded for a seatless write, and the record that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingSeat {
+    pub seat: String,
+    path: PathBuf,
 }
 
-fn lone_waiting_seat_in(root: &Path, tool: &str, now: u64) -> Option<String> {
-    let mut seats = waiting_mcp(&root.join("mcp"), now)
+impl WaitingSeat {
+    /// Use the record up, so one hook call seats at most one write.
+    pub fn take(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The seat for a seatless `tool` write: the one seat every MCP hook call
+/// for `tool` still waiting under this server's own runner names. None
+/// when any such call is a subagent's, names no seat, or names another
+/// seat, or when no hook recorded the call at all. The record stays until
+/// [`WaitingSeat::take`], for the seat check that follows.
+#[must_use]
+pub fn lone_waiting_seat(tool: &str) -> Option<WaitingSeat> {
+    lone_waiting_seat_in(&root(), tool, now_ms(), &crate::proc_tree::ancestors())
+}
+
+fn lone_waiting_seat_in(root: &Path, tool: &str, now: u64, mine: &[Proc]) -> Option<WaitingSeat> {
+    let mut calls: Vec<(PathBuf, Call)> = waiting_mcp(&root.join("mcp"), now)
         .into_iter()
-        .filter(|(_, c)| {
-            c.agent.is_empty() && !crate::subagent_id(&c.session) && c.tool.as_deref() == Some(tool)
-        })
-        .map(|(_, c)| c.seat);
-    let first = seats.next()??;
-    seats
-        .all(|seat| seat.as_deref() == Some(first.as_str()))
-        .then_some(first)
+        .filter(|(_, c)| c.tool.as_deref() == Some(tool) && harness_of(c, mine).is_some())
+        .collect();
+    let top = |c: &Call| c.agent.is_empty() && !crate::subagent_id(&c.session);
+    let seat = calls.first()?.1.seat.clone()?;
+    if !calls
+        .iter()
+        .all(|(_, c)| top(c) && c.seat.as_deref() == Some(seat.as_str()))
+    {
+        return None;
+    }
+    calls.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| b.0.cmp(&a.0)));
+    let (path, _) = calls.into_iter().next()?;
+    Some(WaitingSeat { seat, path })
 }
 
-/// The top-level sessions of every MCP hook call still waiting for a
-/// server, under its call id or not, without taking any.
+/// The seats the top-level MCP hook calls still waiting for a server name.
 #[must_use]
-pub fn waiting_mcp_sessions() -> Vec<String> {
+pub fn waiting_mcp_seats() -> Vec<String> {
     let mut found: Vec<String> = waiting_mcp(&root().join("mcp"), now_ms())
         .into_iter()
         .filter(|(_, c)| c.agent.is_empty() && !crate::subagent_id(&c.session))
-        .map(|(_, c)| c.session)
+        .filter_map(|(_, c)| c.seat)
         .collect();
     found.sort();
     found.dedup();
@@ -940,39 +959,52 @@ mod tests {
     fn a_seatless_write_takes_the_seat_of_the_one_conversation_calling() {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
-        let named = |session: &str, seat: Option<&str>, tool: &str| Call {
+        let mine = crate::proc_tree::ancestors();
+        let named = |session: &str, agent: &str, seat: Option<&str>, tool: &str| Call {
             seat: seat.map(String::from),
             tool: Some(tool.into()),
-            ..call(session, "", "", 1_000)
+            ..call(session, agent, "", 1_000)
         };
-        assert_eq!(lone_waiting_seat_in(dir.path(), "ljos_note", 2_000), None);
+        let seat_in =
+            |dir: &Path| lone_waiting_seat_in(dir, "ljos_note", 2_000, &mine).map(|w| w.seat);
+        assert_eq!(seat_in(dir.path()), None);
         put(
             &mcp_path(dir.path(), "toolu_a"),
-            &named("sess-1", Some("cursor-aaaa"), "ljos_note"),
+            &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
         );
         put(
             &mcp_path(dir.path(), "toolu_s"),
-            &named("sess-2", Some("cursor-bbbb"), "ljos_search"),
+            &named("sess-2", "", Some("cursor-bbbb"), "ljos_search"),
         );
+        assert_eq!(seat_in(dir.path()).as_deref(), Some("cursor-aaaa"));
         assert_eq!(
-            lone_waiting_seat_in(dir.path(), "ljos_note", 2_000).as_deref(),
-            Some("cursor-aaaa")
-        );
-        assert_eq!(
-            lone_waiting_seat_in(dir.path(), "ljos_note", 1_000 + MCP_CALL_TTL_MS + 1),
+            lone_waiting_seat_in(dir.path(), "ljos_note", 1_000 + MCP_CALL_TTL_MS + 1, &mine),
             None
         );
-        put(
-            &mcp_path(dir.path(), "toolu_b"),
-            &named("sess-2", Some("cursor-bbbb"), "ljos_note"),
+        assert_eq!(
+            lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &[]),
+            None,
+            "a call under another runner seats nothing"
         );
-        assert_eq!(lone_waiting_seat_in(dir.path(), "ljos_note", 2_000), None);
-        let other = tempfile::tempdir().unwrap();
-        put(
-            &mcp_path(other.path(), "toolu_c"),
-            &named("sess-3", None, "ljos_note"),
-        );
-        assert_eq!(lone_waiting_seat_in(other.path(), "ljos_note", 2_000), None);
+        let taken = lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &mine).unwrap();
+        taken.take();
+        assert_eq!(seat_in(dir.path()), None, "a record seats one write");
+        for (i, rival) in [
+            named("sess-2", "", Some("cursor-bbbb"), "ljos_note"),
+            named("sess-1", "agent-a", Some("cursor-aaaa"), "ljos_note"),
+            named("sess-3", "", None, "ljos_note"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            put(
+                &mcp_path(dir.path(), "toolu_a"),
+                &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
+            );
+            put(&mcp_path(dir.path(), &format!("toolu_r{i}")), &rival);
+            assert_eq!(seat_in(dir.path()), None, "rival {i}");
+        }
         assert_eq!(short_tool("ljos__ljos_note"), "ljos_note");
         assert_eq!(short_tool("mcp__ljos__ljos_note"), "ljos_note");
         assert_eq!(short_tool("MCP:ljos_note"), "ljos_note");

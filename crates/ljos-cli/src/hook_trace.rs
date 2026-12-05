@@ -9,10 +9,17 @@
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::IntoRawFd as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The copy's pid, for the exit handler that waits for it.
+static COPY: AtomicI32 = AtomicI32::new(0);
 
 /// `ljos hook` modes that read no payload, or one of their own.
 const UNTRACED: &[&str] = &[
+    "-h",
+    "--help",
+    "--git-hook",
     "--text",
     "--drain",
     "--apply-book",
@@ -51,18 +58,27 @@ pub fn start() {
         .append(true)
         .create(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
     else {
         return;
     };
+    // The file holds prompts. One another user can read, or one this user
+    // does not own, is not written to.
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    // SAFETY: getuid has no preconditions.
+    if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::getuid() } {
+        return;
+    }
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
         return;
     }
     let event = std::env::var("GROK_HOOK_EVENT").unwrap_or_default();
-    let _ = write!(
-        file,
-        "=== {} pid {} ppid {} {}{}\n--- payload\n",
+    let header = format!(
+        "=== {} pid {} ppid {} {}{}\n--- payload {}\n",
         crate::subagent::now_ms(),
         std::process::id(),
         std::os::unix::process::parent_id(),
@@ -71,10 +87,13 @@ pub fn start() {
             String::new()
         } else {
             format!(" (runner event {event})")
-        }
+        },
+        std::process::id(),
     );
-    let _ = file.write_all(&payload);
-    let _ = file.write_all(b"\n");
+    let mut record = header.into_bytes();
+    record.extend_from_slice(&payload);
+    record.push(b'\n');
+    let _ = file.write_all(&record);
     crate::hookd::keep_stdin(payload);
     tee_output(file.into_raw_fd());
 }
@@ -94,6 +113,12 @@ fn tee_output(file: libc::c_int) {
         close_all(&[file, out[0], out[1]]);
         return;
     }
+    let hook = std::process::id();
+    let headers = [
+        format!("--- stdout {hook}\n").into_bytes(),
+        format!("--- stderr {hook}\n").into_bytes(),
+        format!("\n=== end {hook}\n").into_bytes(),
+    ];
     // SAFETY: the process has one thread here; the child makes only
     // poll, read, write, close and _exit calls.
     let pid = unsafe { libc::fork() };
@@ -103,7 +128,7 @@ fn tee_output(file: libc::c_int) {
     }
     if pid == 0 {
         close_all(&[out[1], err[1]]);
-        copy_streams([out[0], err[0]], [1, 2], file);
+        copy_streams([out[0], err[0]], [1, 2], file, &headers);
         // SAFETY: _exit ends the copy without this process's destructors.
         unsafe { libc::_exit(0) };
     }
@@ -113,6 +138,25 @@ fn tee_output(file: libc::c_int) {
         libc::dup2(err[1], 2);
     }
     close_all(&[file, out[0], out[1], err[0], err[1]]);
+    COPY.store(pid, Ordering::Relaxed);
+    // SAFETY: wait_for_copy is an extern "C" fn that lives for the process.
+    unsafe { libc::atexit(wait_for_copy) };
+}
+
+/// At exit, after std has flushed stdout: close this process's ends of
+/// the pipes and wait until the copy has handed everything to the runner,
+/// so a runner that reads output when the hook exits sees all of it.
+extern "C" fn wait_for_copy() {
+    let pid = COPY.swap(0, Ordering::Relaxed);
+    if pid <= 0 {
+        return;
+    }
+    close_all(&[1, 2]);
+    let mut status = 0;
+    // SAFETY: pid is the copy this process forked; status is writable.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    {}
 }
 
 fn close_all(fds: &[libc::c_int]) {
@@ -123,9 +167,14 @@ fn close_all(fds: &[libc::c_int]) {
 }
 
 /// Copy each of `from`, the hook's stdout and stderr, to the same place
-/// in `to` until both close, appending each to `file` under a header
-/// when the stream changes.
-fn copy_streams(from: [libc::c_int; 2], to: [libc::c_int; 2], file: libc::c_int) {
+/// in `to` until both close, appending each to `file` under its header
+/// in `headers` when the stream changes, and the last header at the end.
+fn copy_streams(
+    from: [libc::c_int; 2],
+    to: [libc::c_int; 2],
+    file: libc::c_int,
+    headers: &[Vec<u8>; 3],
+) {
     let mut fds = [
         libc::pollfd {
             fd: from[0],
@@ -170,20 +219,13 @@ fn copy_streams(from: [libc::c_int; 2], to: [libc::c_int; 2], file: libc::c_int)
             let chunk = &buf[..n];
             write_all(to[i], chunk);
             if last != Some(i) {
-                write_all(
-                    file,
-                    if i == 0 {
-                        b"--- stdout\n"
-                    } else {
-                        b"--- stderr\n"
-                    },
-                );
+                write_all(file, &headers[i]);
                 last = Some(i);
             }
             write_all(file, chunk);
         }
     }
-    write_all(file, b"\n=== end\n");
+    write_all(file, &headers[2]);
 }
 
 fn write_all(fd: libc::c_int, mut bytes: &[u8]) {
@@ -219,6 +261,9 @@ mod tests {
         assert!(!traced(&words("hook --text")));
         assert!(!traced(&words("hook --apply-book=x")));
         assert!(!traced(&words("hookd")));
+        assert!(!traced(&words("hook --help")));
+        assert!(!traced(&words("hook -h")));
+        assert!(!traced(&words("hook --git-hook=post-commit")));
         assert!(!traced(&words("note ljos-1 hook")));
         assert!(!traced(&[]));
     }
@@ -246,7 +291,12 @@ mod tests {
         let mut runner = [0; 2];
         // SAFETY: as above.
         assert_eq!(unsafe { libc::pipe(runner.as_mut_ptr()) }, 0);
-        copy_streams([out[0], err[0]], [runner[1], runner[1]], file);
+        let headers = [
+            b"--- stdout 7\n".to_vec(),
+            b"--- stderr 7\n".to_vec(),
+            b"\n=== end 7\n".to_vec(),
+        ];
+        copy_streams([out[0], err[0]], [runner[1], runner[1]], file, &headers);
         close_all(&[out[0], err[0], file, runner[1]]);
         let mut seen = [0u8; 64];
         // SAFETY: runner[0] is open for reading and seen is writable.
@@ -254,8 +304,8 @@ mod tests {
         close_all(&[runner[0]]);
         assert_eq!(&seen[..usize::try_from(n).unwrap()], b"answeraside");
         let text = std::fs::read_to_string(&trace).unwrap();
-        assert!(text.contains("--- stdout\nanswer"), "{text}");
-        assert!(text.contains("--- stderr\naside"), "{text}");
-        assert!(text.ends_with("=== end\n"), "{text}");
+        assert!(text.contains("--- stdout 7\nanswer"), "{text}");
+        assert!(text.contains("--- stderr 7\naside"), "{text}");
+        assert!(text.ends_with("=== end 7\n"), "{text}");
     }
 }

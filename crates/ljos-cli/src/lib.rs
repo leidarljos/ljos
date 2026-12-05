@@ -2524,9 +2524,13 @@ pub fn bind_call_conversation(raw: &str, call: &HookCall) {
     } else if build_harness_hook() {
         // The build harness's payload names the conversation only by its
         // session id, which its agent shells carry as the conversation id.
+        // An id it cannot use is not a reason to read the ids it inherited.
         match call.session.as_deref().and_then(usable_session_id) {
-            Some(id) if !subagent_id(id) => CallConversation::Named(id.to_string()),
-            _ => CallConversation::Unbound,
+            Some(id) if subagent_id(id) => CallConversation::Unbound,
+            Some(id) => CallConversation::Named(id.to_string()),
+            None if no_conversation_source(&v) && env().is_none() => CallConversation::Unattributed,
+            None if HOOK_SESSION_KEYS.iter().any(|key| has(key)) => CallConversation::UnusableOther,
+            None => CallConversation::Unbound,
         }
     } else if !cursor && call.session.is_none() && HOOK_SESSION_KEYS.iter().any(|key| has(key)) {
         if no_conversation_source(&v) && env().is_none() {
@@ -5455,16 +5459,15 @@ fn listed_harness_seat(name: &str) -> Option<String> {
     harness_seat(name, &roster)
 }
 
-/// Whether `slug` is the session seat of a conversation whose MCP call the
-/// hook recorded for a server ([`subagent::waiting_mcp_sessions`]). A new
-/// conversation is on no roster yet, and its seat is a hash of a session
-/// the runner gave the hook, so a mistyped name does not match.
+/// Whether `slug` is the seat a hook recorded with a conversation's MCP
+/// call for a server ([`subagent::waiting_mcp_seats`]): the session under
+/// the family of the runner that ran the hook. A new conversation is on no
+/// roster yet, and its seat is a hash of a session the runner gave the
+/// hook, so a mistyped name does not match.
 fn waiting_session_seat(slug: &str) -> bool {
-    subagent::waiting_mcp_sessions().iter().any(|id| {
-        ["cursor", "claude", "codex", "gemini"]
-            .iter()
-            .any(|family| session_seat_name(family, id) == slug)
-    })
+    subagent::waiting_mcp_seats()
+        .iter()
+        .any(|seat| seat == slug)
 }
 
 /// What a call that named an unknown seat is told: the name, the seat
@@ -5586,6 +5589,12 @@ fn live_from(family: &'static str, key: &'static str, id: String) -> LiveSession
 /// this process is used when this process names the runner and not the id.
 /// An ancestor's environment is not read.
 fn live_harness_session() -> Option<LiveSession> {
+    // A build-harness hook may inherit another runner's ids from the shell
+    // that started the harness; the payload's own session is the one.
+    if build_harness_hook() {
+        let id = call_cursor_conversation().filter(|id| !subagent_id(id))?;
+        return Some(live_from(marked_family()?, "hook session", id));
+    }
     if let Some(id) = own_session_id("CODEX_THREAD_ID") {
         return Some(live_from("codex", "CODEX_THREAD_ID", id));
     }
@@ -5660,15 +5669,20 @@ pub fn stamped_session_seat() -> Option<Seat> {
 /// session of its own.
 #[must_use]
 pub fn prompt_seat_line() -> Option<String> {
-    if std::env::var("LJOS_SEAT").is_ok_and(|v| !v.trim().is_empty()) {
-        return None;
-    }
-    let bound = call_cursor_conversation()
-        .filter(|id| !subagent_id(id))
-        .and_then(|id| Some(session_seat_name(marked_family()?, &id)));
-    let seat = match bound {
-        Some(seat) => seat,
-        None => stamped_session_seat()?.seat,
+    let named = std::env::var("LJOS_SEAT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let harness = build_harness_hook();
+    // The build harness's agent host passes its server no LJOS_SEAT, so a
+    // seat named in the shell still has to reach the model.
+    let seat = match (named, harness) {
+        (Some(seat), true) => seat,
+        (Some(_), false) => return None,
+        (None, true) => call_cursor_conversation()
+            .filter(|id| !subagent_id(id))
+            .map(|id| session_seat_name("cursor", &id))?,
+        (None, false) => stamped_session_seat()?.seat,
     };
     Some(format!(
         "This conversation's seat is {seat}. Every ljos MCP write takes \
@@ -77549,6 +77563,18 @@ mod tests {
         let line = prompt_seat_line().expect("the hook names a seat");
         let own = session_seat_name("cursor", payload);
         assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        std::env::set_var("LJOS_SEAT", "named");
+        let line = prompt_seat_line().expect("the harness's server has no LJOS_SEAT");
+        assert!(line.contains("\"seat\": \"named\""), "{line}");
+        std::env::remove_var("LJOS_SEAT");
+        // An unusable payload session binds nothing, and the id inherited
+        // from the shell does not name the seat in its place.
+        let unusable = raw.replace(payload, "null");
+        let call = hook_call_as(&unusable, Some("UserPromptSubmit"));
+        bind_call_conversation(&unusable, &call);
+        assert_ne!(call_cursor_conversation().as_deref(), Some(id));
+        assert_eq!(prompt_seat_line(), None);
+        std::env::remove_var("GROK_HOOK_EVENT");
         std::env::set_var("LJOS_SEAT", "named");
         assert_eq!(prompt_seat_line(), None);
         rebind_call_conversation(CallConversation::Unbound);
