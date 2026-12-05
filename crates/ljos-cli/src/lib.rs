@@ -18927,10 +18927,26 @@ fn file_correction(call: &HookCall, key: &str) {
 pub const PACK_LINE: &str = "\
 The pack is packset, through use_tool, with no search_tool call first: \
 ljos__ljos_search {\"query\": \"...\"}, ljos__ljos_remember {\"text\": \"...\"}, \
-ljos__ljos_prefer {\"text\": \"...\"}. A runner that lists tool namespaces \
-instead takes CallDynamicTool with namespace ljos and toolName ljos_search, \
-ljos_remember or ljos_prefer. Search it before answering from memory. \
+ljos__ljos_prefer {\"text\": \"...\"}. Search it before answering from memory. \
 A lesson is remember. A standing choice is prefer.";
+
+/// [`PACK_LINE`] for a runner that lists its MCP tools by namespace.
+pub const NAMESPACE_PACK_LINE: &str = "\
+The pack is packset, through CallDynamicTool with namespace ljos: toolName \
+ljos_search {\"query\": \"...\"}, ljos_remember {\"text\": \"...\"}, \
+ljos_prefer {\"text\": \"...\"}. Search it before answering from memory. \
+A lesson is remember. A standing choice is prefer.";
+
+/// The pack line for the runner that spawned this hook: the build
+/// harness marks its hooks and reaches MCP tools by namespace.
+#[must_use]
+pub fn pack_line() -> &'static str {
+    if own_mark("GROK_HOOK_EVENT") {
+        NAMESPACE_PACK_LINE
+    } else {
+        PACK_LINE
+    }
+}
 
 /// The note for a prompt Jev judged to carry instructions the person did not
 /// write: quoted logs, pages, issues or files that address the agent. Keyed
@@ -77440,6 +77456,19 @@ mod tests {
         assert_eq!(correction_cue("fix the parser"), None);
         assert!(PACK_LINE.contains("ljos__ljos_search"));
         assert!(PACK_LINE.contains("ljos__ljos_prefer"));
+    }
+
+    #[test]
+    fn each_runner_is_told_only_its_own_way_to_the_pack() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        std::env::remove_var("GROK_HOOK_EVENT");
+        assert_eq!(pack_line(), PACK_LINE);
+        std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
+        assert_eq!(pack_line(), NAMESPACE_PACK_LINE);
+        assert!(!pack_line().contains("use_tool"));
+        assert!(pack_line().contains("CallDynamicTool"));
+        std::env::remove_var("GROK_HOOK_EVENT");
     }
 
     #[test]
