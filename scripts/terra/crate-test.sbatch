@@ -80,24 +80,39 @@ fi
 
 out=$repo/target/crate-test
 mkdir -p "$out"
-cargo test --locked --workspace --no-fail-fast "$@" >"$out/branch.log" 2>&1
+
+# One side's tests; a run that ends with no test result is RUN-FAILED.
+run_side() {
+    local log=$1
+    shift
+    cargo test --locked --workspace --no-fail-fast "$@" >"$log" 2>&1
+    local code=$?
+    if [ "$code" -ne 0 ] && ! grep -q '^test result:' "$log"; then
+        echo "RUN-FAILED: cargo exited $code before any test ran; see $log"
+        tail -5 "$log"
+        exit 1
+    fi
+}
+
+run_side "$out/branch.log" "$@"
 failures "$out/branch.log" >"$out/branch.fail"
 
-if ! sha=$(git rev-parse --verify -q "$baseline^{commit}"); then
-    git fetch -q origin 2>&1 | tail -1
-    sha=$(git rev-parse --verify -q "$baseline^{commit}") || { echo "BASELINE-FAILED: no commit $baseline"; exit 1; }
-fi
-# A clone, not a worktree, so .git is a directory on both sides, and
-# outside the checkout, so cargo reads only the baseline's own config. Its
-# build stays in the checkout's target, where the next run finds it.
-base_tree=$(mktemp -d "${TMPDIR:-/tmp}/crate-test-baseline.XXXXXX")
-trap 'rm -rf "$base_tree"' EXIT
-if ! git clone -q --shared --no-checkout "$repo" "$base_tree" ||
-    ! git -C "$base_tree" checkout -q --detach "$sha"; then
-    echo "BASELINE-FAILED: no clone at $baseline"
+git fetch -q origin 2>&1 | tail -1
+sha=$(git rev-parse --verify -q "$baseline^{commit}") || { echo "BASELINE-FAILED: no commit $baseline"; exit 1; }
+# A clone, not a worktree, so .git is a directory on both sides, and with
+# its own config. It keeps one path, so the next run reuses its build.
+base_tree=$out/baseline-src
+if [ ! -d "$base_tree/.git" ] && ! git clone -q --shared --no-checkout "$repo" "$base_tree"; then
+    echo "BASELINE-FAILED: no clone in $base_tree"
     exit 1
 fi
-(cd "$base_tree" && CARGO_TARGET_DIR=$out/baseline-target cargo test --locked --workspace --no-fail-fast "$@") >"$out/baseline.log" 2>&1
+# The clone shares the checkout's objects, so every commit it has is there.
+if ! git -C "$base_tree" checkout -q --force --detach "$sha"; then
+    echo "BASELINE-FAILED: cannot check out $baseline in $base_tree"
+    exit 1
+fi
+(cd "$base_tree" && CARGO_TARGET_DIR=$out/baseline-target run_side "$out/baseline.log" "$@")
+[ -s "$out/baseline.log" ] && grep -q '^test result:' "$out/baseline.log" || exit 1
 failures "$out/baseline.log" >"$out/baseline.fail"
 
 echo "== branch: $(grep -c '' "$out/branch.fail") failing; $baseline ($(git rev-parse --short "$sha")): $(grep -c '' "$out/baseline.fail") failing"
@@ -105,6 +120,9 @@ totals "$out/branch.log" branch
 totals "$out/baseline.log" "$baseline"
 comm -23 "$out/branch.fail" "$out/baseline.fail" >"$out/new"
 sed 's/^/NEW: /' "$out/new"
+if grep -q '^BUILD ' "$out/baseline.fail"; then
+    echo "== a crate does not build at $baseline, so a NEW failure in it may have failed there too"
+fi
 if grep -q '^BUILD ' "$out/branch.fail"; then
     echo "== a crate does not build on the branch, so its tests did not run and FIXED is not listed"
 else

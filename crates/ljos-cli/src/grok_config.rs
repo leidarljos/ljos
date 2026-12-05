@@ -157,12 +157,16 @@ fn toml_key(key: &str) -> String {
     }
 }
 
-/// Whether every key `before` holds is in `after` unchanged.
+/// Whether every key `before` holds is in `after` unchanged. An array may
+/// grow at its end.
 fn kept(before: &toml::Table, after: &toml::Table) -> bool {
     fn walk(before: &toml::Value, after: &toml::Value) -> bool {
         match (before, after) {
             (toml::Value::Table(b), toml::Value::Table(a)) => {
                 b.iter().all(|(k, v)| a.get(k).is_some_and(|w| walk(v, w)))
+            }
+            (toml::Value::Array(b), toml::Value::Array(a)) => {
+                b.len() <= a.len() && b.iter().zip(a).all(|(v, w)| v == w)
             }
             (b, a) => b == a,
         }

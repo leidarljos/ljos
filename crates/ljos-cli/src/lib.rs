@@ -5674,15 +5674,18 @@ pub fn prompt_seat_line() -> Option<String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let harness = build_harness_hook();
-    // The build harness's agent host passes its server no LJOS_SEAT, so a
-    // seat named in the shell still has to reach the model.
-    let seat = match (named, harness) {
-        (Some(seat), true) => seat,
-        (Some(_), false) => return None,
-        (None, true) => call_cursor_conversation()
+    // The build harness's agent host passes its server no LJOS_SEAT. The
+    // payload's session names the conversation; an LJOS_SEAT the harness
+    // inherited from its shell names it only when the payload binds none.
+    let seat = if harness {
+        call_cursor_conversation()
             .filter(|id| !subagent_id(id))
-            .map(|id| session_seat_name("cursor", &id))?,
-        (None, false) => stamped_session_seat()?.seat,
+            .map(|id| session_seat_name("cursor", &id))
+            .or(named)?
+    } else if named.is_some() {
+        return None;
+    } else {
+        stamped_session_seat()?.seat
     };
     Some(format!(
         "This conversation's seat is {seat}. Every ljos MCP write takes \
@@ -77581,9 +77584,10 @@ mod tests {
         let line = prompt_seat_line().expect("the hook names a seat");
         let own = session_seat_name("cursor", payload);
         assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        // An LJOS_SEAT the harness inherited does not outrank the payload.
         std::env::set_var("LJOS_SEAT", "named");
-        let line = prompt_seat_line().expect("the harness's server has no LJOS_SEAT");
-        assert!(line.contains("\"seat\": \"named\""), "{line}");
+        let line = prompt_seat_line().expect("the payload names a seat");
+        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
         std::env::remove_var("LJOS_SEAT");
         // An unusable payload session binds nothing, and the id inherited
         // from the shell does not name the seat in its place.
@@ -77592,6 +77596,12 @@ mod tests {
         bind_call_conversation(&unusable, &call);
         assert_ne!(call_cursor_conversation().as_deref(), Some(id));
         assert_eq!(prompt_seat_line(), None);
+        // With no payload session, an LJOS_SEAT still reaches the model,
+        // since the harness's server is not given it.
+        std::env::set_var("LJOS_SEAT", "named");
+        let line = prompt_seat_line().expect("the harness's server has no LJOS_SEAT");
+        assert!(line.contains("\"seat\": \"named\""), "{line}");
+        std::env::remove_var("LJOS_SEAT");
         std::env::remove_var("GROK_HOOK_EVENT");
         std::env::set_var("LJOS_SEAT", "named");
         assert_eq!(prompt_seat_line(), None);
