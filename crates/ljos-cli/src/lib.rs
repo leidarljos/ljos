@@ -5577,9 +5577,13 @@ fn live_harness_session() -> Option<LiveSession> {
 }
 
 /// The runner family this process's own marks name, for a session id
-/// that came without one.
+/// that came without one. The build harness sets `CLAUDE_PROJECT_DIR` on
+/// every hook for compatibility, and its agent shells name the session
+/// with `CURSOR_CONVERSATION_ID`, so its hook mark is read first.
 fn marked_family() -> Option<&'static str> {
-    if own_mark("CLAUDECODE")
+    if own_mark("GROK_HOOK_EVENT") {
+        Some("cursor")
+    } else if own_mark("CLAUDECODE")
         || env_vars().any(|(key, value)| key.starts_with("CLAUDE_") && !value.is_empty())
     {
         Some("claude")
@@ -77431,8 +77435,23 @@ mod tests {
         let line = prompt_seat_line(Some(payload)).expect("the payload names a seat");
         let own = session_seat_name("cursor", payload);
         assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        // The build harness's hook carries a Claude compatibility variable
+        // beside its own mark; its shells name the cursor seat.
+        std::env::remove_var("CURSOR_AGENT");
+        std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/project");
+        std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
+        let line = prompt_seat_line(Some(payload)).expect("the hook names a seat");
+        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
         std::env::set_var("LJOS_SEAT", "named");
         assert_eq!(prompt_seat_line(Some(payload)), None);
+        for key in [
+            "CLAUDE_PROJECT_DIR",
+            "GROK_HOOK_EVENT",
+            "LJOS_SEAT",
+            "CURSOR_CONVERSATION_ID",
+        ] {
+            std::env::remove_var(key);
+        }
     }
 
     #[test]
