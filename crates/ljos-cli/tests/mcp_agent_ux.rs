@@ -350,7 +350,7 @@ fn the_longest_descriptions_say_what_to_pass_and_what_to_do_on_failure() {
     );
     assert!(
         search.contains(
-            "or when it shares no word, is the encoder's first hit, and its cosine is at least 0.80"
+            "It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank."
         ),
         "{search}"
     );
