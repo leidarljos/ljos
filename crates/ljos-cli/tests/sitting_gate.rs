@@ -1085,3 +1085,25 @@ fn the_person_at_a_terminal_is_not_refused() {
         not_refused(&text_of(&out), line);
     }
 }
+
+#[test]
+fn repository_can_require_the_protected_push_decision() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let advisory = seat.git_hook_push(&refs, &[]);
+    assert!(advisory.status.success(), "{}", text_of(&advisory));
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    let denied = seat.git_hook_push(&refs, &[]);
+    assert!(!denied.status.success(), "{}", text_of(&denied));
+    assert!(
+        text_of(&denied).contains("consensus"),
+        "{}",
+        text_of(&denied)
+    );
+    let topic = refs.replace("refs/heads/develop", "refs/heads/topic");
+    let allowed = seat.git_hook_push(&topic, &[]);
+    assert!(allowed.status.success(), "{}", text_of(&allowed));
+}

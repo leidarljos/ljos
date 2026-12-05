@@ -1092,13 +1092,38 @@ fn gate(name: &str, refs: &str) -> Result<()> {
         Ok(()) => return Ok(()),
         Err(refused) => refused,
     };
-    // A sitting that has not settled is a label. The push or commit runs.
-    // The cloud seat push rule is judged on the shell line, not here.
+    if name == "pre-push" && requires_push_consensus()? {
+        return Err(refused);
+    }
     say!("ljos: sitting-gate: {refused:#}");
     if let Some(why) = dropped_refusal(name) {
         say!("ljos: {why}");
     }
     Ok(())
+}
+
+/// Git normalizes boolean settings and distinguishes a missing key from an
+/// unreadable configuration. A release checkout can enforce the decision
+/// while ordinary checkouts retain the advisory behavior.
+fn requires_push_consensus() -> Result<bool> {
+    let mut command = git_command(
+        &[
+            "config",
+            "--type=bool",
+            "--get",
+            "ljos.requirePushConsensus",
+        ],
+        &[],
+    );
+    let result = crate::bounded_output(&mut command)
+        .context("pre-push: cannot read ljos.requirePushConsensus")?;
+    match (result.status.code(), result.stdout.as_slice()) {
+        (Some(0), b"true\n") => Ok(true),
+        (Some(0), b"false\n") | (Some(1), b"") => Ok(false),
+        _ => Err(anyhow!(
+            "pre-push: ljos.requirePushConsensus must be a readable Git boolean"
+        )),
+    }
 }
 
 fn gate_runner(name: &str, refs: &str) -> Result<()> {
@@ -1154,9 +1179,14 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
     // The person's own allow for this push, as a user rule over the line
     // `git push REMOTE BRANCH` or `git push REMOTE LOCAL:BRANCH`, clears
     // the sitting check: their yes is what the check exists to get.
-    if push_lines(refs, &cfg.branches)
-        .iter()
-        .any(|line| crate::user_rules::allows(line).is_some())
+    if refs
+        .lines()
+        .filter(|row| protected_ref(row, &cfg.branches).is_some())
+        .all(|row| {
+            push_lines(row, &cfg.branches)
+                .iter()
+                .any(|line| crate::user_rules::allows(line).is_some())
+        })
     {
         return Ok(());
     }
