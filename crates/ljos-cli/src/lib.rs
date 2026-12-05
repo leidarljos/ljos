@@ -58792,11 +58792,11 @@ fn static_guard_judged(line: &str, cwd: Option<&Path>) -> Option<Rule> {
     if let Some(rule) = destructive_delete(line) {
         label(rule, line);
     }
-        if local_branch_delete(line) {
-            label("git-branch-delete", line);
-        }
-        None
+    if local_branch_delete(line) {
+        label("git-branch-delete", line);
     }
+    None
+}
 
 const SESSION_KILL_RULE: &str = "session-kill";
 
@@ -58860,10 +58860,7 @@ fn session_kill_guard(line: &str) -> Option<Rule> {
 }
 
 fn nsenter_user_without_pid_kills(words: &[String]) -> bool {
-    let Some(ns_idx) = words
-        .iter()
-        .position(|w| base_name(w) == "nsenter")
-    else {
+    let Some(ns_idx) = words.iter().position(|w| base_name(w) == "nsenter") else {
         return false;
     };
     let mut has_user = false;
@@ -58879,10 +58876,7 @@ fn nsenter_user_without_pid_kills(words: &[String]) -> bool {
         }
         if w == "--user" || w.starts_with("--user=") {
             has_user = true;
-        } else if w == "--pid"
-            || w.starts_with("--pid=")
-            || w == "--all"
-        {
+        } else if w == "--pid" || w.starts_with("--pid=") || w == "--all" {
             has_pid = true;
         } else if !w.starts_with("--") {
             let flags = &w[1..];
@@ -58921,10 +58915,12 @@ fn nsenter_user_without_pid_kills(words: &[String]) -> bool {
             for seg in raw_segments(&inner) {
                 let iw = shell_words(&seg);
                 let (at, _) = prefix_end(&iw);
-                if iw
-                    .get(at)
-                    .is_some_and(|h| matches!(base_name(h), "kill" | "pkill" | "killall" | "skill" | "killall5"))
-                {
+                if iw.get(at).is_some_and(|h| {
+                    matches!(
+                        base_name(h),
+                        "kill" | "pkill" | "killall" | "skill" | "killall5"
+                    )
+                }) {
                     return true;
                 }
             }
@@ -58945,11 +58941,7 @@ fn kill_targets_minus_one(cmd: &[String]) -> bool {
                 i += 1;
                 continue;
             }
-            if w == "-l"
-                || w == "-L"
-                || w == "--list"
-                || w == "--table"
-                || w.starts_with("--list=")
+            if w == "-l" || w == "-L" || w == "--list" || w == "--table" || w.starts_with("--list=")
             {
                 return false;
             }
@@ -59019,7 +59011,10 @@ fn systemctl_exits_user_manager(cmd: &[String]) -> bool {
     }
     matches!(sub, Some("exit"))
         || (matches!(sub, Some("isolate" | "start"))
-            && matches!(arg, Some("exit.target" | "shutdown.target" | "systemd-exit.service")))
+            && matches!(
+                arg,
+                Some("exit.target" | "shutdown.target" | "systemd-exit.service")
+            ))
 }
 
 /// Whether `line` deletes a branch in this checkout: `git branch` with
@@ -92626,7 +92621,8 @@ lesson, due yesterday, seat ada
             "{segs:?}"
         );
         assert!(
-            segs.iter().any(|s| s.starts_with("ssh builder.example sbatch")),
+            segs.iter()
+                .any(|s| s.starts_with("ssh builder.example sbatch")),
             "{segs:?}"
         );
         let rules = vec![Rule {

@@ -257,11 +257,7 @@ fn a_filed_unclaimed_ticket_with_a_fresh_note_outranks_untagged_generic_rows() {
     }
     let seat = Seat::open(
         "readcon-paper",
-        &[
-            ("readcon", &readcon),
-            ("beacon", &hao),
-            ("cobalt", &omni),
-        ],
+        &[("readcon", &readcon), ("beacon", &hao), ("cobalt", &omni)],
         hits.join(","),
     );
     let out = seat.search(&["search", phrase, "-n", "6"]);

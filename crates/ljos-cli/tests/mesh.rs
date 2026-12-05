@@ -1032,7 +1032,9 @@ fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out(
     assert!(out.status.success(), "{said}");
     assert!(said.contains("mesh status: self laptop-local"), "{said}");
     assert!(
-        world.recorded("invocations").contains("leidarljos-mesh/tailscaled.sock"),
+        world
+            .recorded("invocations")
+            .contains("leidarljos-mesh/tailscaled.sock"),
         "{}",
         world.recorded("invocations")
     );
@@ -1044,15 +1046,20 @@ fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out(
         "{}",
         text_of(&down)
     );
-    assert_eq!(world.count("logouts"), 0, "down touched the managed user service");
+    assert_eq!(
+        world.count("logouts"),
+        0,
+        "down touched the managed user service"
+    );
 }
 
 #[test]
 fn userspace_reads_socks_port_and_shields_up_from_config_or_flags() {
     let world = World::new();
-    let cfg = EXAMPLE
-        .replace("socks = 1055", "socks = 1065")
-        .replace("swarm = \"example\"", "swarm = \"example\"\nshields_up = true");
+    let cfg = EXAMPLE.replace("socks = 1055", "socks = 1065").replace(
+        "swarm = \"example\"",
+        "swarm = \"example\"\nshields_up = true",
+    );
     #[expect(
         clippy::disallowed_methods,
         reason = "writes test fixtures outside git hook code"
@@ -1060,8 +1067,15 @@ fn userspace_reads_socks_port_and_shields_up_from_config_or_flags() {
     std::fs::write(world.path("home/.config/ljos/mesh.toml"), cfg).unwrap();
 
     let missing = world.path("no-such-tun");
-    let out = world.up_cmd().env("LJOS_MESH_TUN", &missing).output().unwrap();
-    let line = one_line(&out, "userspace up with config socks=1065 and shields_up=true");
+    let out = world
+        .up_cmd()
+        .env("LJOS_MESH_TUN", &missing)
+        .output()
+        .unwrap();
+    let line = one_line(
+        &out,
+        "userspace up with config socks=1065 and shields_up=true",
+    );
     assert!(status_line_ok(&line), "{line}");
     let dargs = world.recorded("daemon-args");
     assert!(dargs.contains("--socks5-server=localhost:1065"), "{dargs}");
@@ -1081,11 +1095,15 @@ fn userspace_reads_socks_port_and_shields_up_from_config_or_flags() {
         .env("LJOS_MESH_SHIELDS_UP", "0")
         .output()
         .unwrap();
-    one_line(&flag_out, "userspace up with --socks-port 1075 and shields_up=0");
+    one_line(
+        &flag_out,
+        "userspace up with --socks-port 1075 and shields_up=0",
+    );
     let dargs2 = world.recorded("daemon-args");
-    assert!(dargs2.contains("--socks5-server=localhost:1075"), "{dargs2}");
+    assert!(
+        dargs2.contains("--socks5-server=localhost:1075"),
+        "{dargs2}"
+    );
     let up2 = up_invocation(&world);
     assert!(!up2.contains("--shields-up"), "{up2}");
 }
-
-
