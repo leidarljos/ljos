@@ -163,6 +163,7 @@ pub mod graphify;
 pub mod handbook;
 mod handbook_ids;
 mod handover_scope;
+pub mod hook_trace;
 pub mod hookd;
 pub mod hud;
 pub mod idle_drop;
@@ -19899,6 +19900,14 @@ fn harness_rows() -> Vec<Habitat> {
                 differs.len(),
                 differs.join("; ")
             ),
+            ok: true,
+        });
+    }
+    let now = subagent::now_ms();
+    for (runner, record) in proc_tree::prompt_origins() {
+        rows.push(Habitat {
+            name: "prompt origin",
+            state: proc_tree::prompt_origin_line(&runner, &record, now),
             ok: true,
         });
     }

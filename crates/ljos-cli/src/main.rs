@@ -4261,6 +4261,7 @@ fn main() {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     ljos_cli::output::set_output_kind(output_kind(&argv));
     ljos_cli::output::install_panic_hook();
+    ljos_cli::hook_trace::start();
     // Both run before the seat's environment, the tracker or the pack is
     // read: the server stays small, and a hook call waits its turn before
     // it costs anything.
@@ -5276,7 +5277,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                     origin_note = Some(ljos_cli::proc_tree::prompt_not_person_label(why));
                     None
                 } else {
-                    match ljos_cli::proc_tree::hook_runner() {
+                    let decision = ljos_cli::proc_tree::hook_runner();
+                    ljos_cli::proc_tree::note_prompt_origin(&decision, call.session.as_deref());
+                    match decision {
                         Ok((runner, _)) => Some(runner),
                         Err(why) => {
                             origin_note = Some(ljos_cli::proc_tree::prompt_origin_label(&why));

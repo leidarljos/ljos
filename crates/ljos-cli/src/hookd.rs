@@ -76,6 +76,14 @@ pub fn take_stdin() -> Option<Vec<u8>> {
         .take()
 }
 
+/// Keep `bytes`, a payload already read from stdin, for [`admit`] and
+/// the hook to read in its place.
+pub(crate) fn keep_stdin(bytes: Vec<u8>) {
+    *STDIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
+}
+
 /// Wait for this hook call's turn before any heavy start-up. Returns at
 /// once for anything but a plain `ljos hook`. A gate that gets no turn
 /// within [`ADMIT_MS`], or finds no server, is judged in this process.
@@ -89,10 +97,16 @@ pub fn admit() {
     {
         return;
     }
-    let mut bytes = Vec::new();
-    if std::io::stdin().read_to_end(&mut bytes).is_err() {
-        return;
-    }
+    let bytes = match take_stdin() {
+        Some(bytes) => bytes,
+        None => {
+            let mut bytes = Vec::new();
+            if std::io::stdin().read_to_end(&mut bytes).is_err() {
+                return;
+            }
+            bytes
+        }
+    };
     let event = flag_value(&args, "--event");
     if !args.iter().any(|a| a == "--prompt") {
         if let Some(code) = crate::answer_cursor_read_bytes(&bytes) {
