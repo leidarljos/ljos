@@ -1013,3 +1013,37 @@ fn mesh_status_shows_a_tagged_broker_from_the_status_document() {
         "a broker belongs in the fixture, not in the parser"
     );
 }
+
+#[test]
+fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out() {
+    let world = World::new();
+    let managed_dir = world.path("run/leidarljos-mesh");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures outside git hook code"
+    )]
+    {
+        std::fs::write(managed_dir.join("tailscaled.sock"), "").unwrap();
+        std::fs::write(world.path("fake/node"), "laptop-local").unwrap();
+    }
+    let out = world.ljos(&["mesh", "status"]).output().unwrap();
+    let said = text_of(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("mesh status: self laptop-local"), "{said}");
+    assert!(
+        world.recorded("invocations").contains("leidarljos-mesh/tailscaled.sock"),
+        "{}",
+        world.recorded("invocations")
+    );
+
+    let down = world.down();
+    assert!(down.status.success(), "{}", text_of(&down));
+    assert!(
+        String::from_utf8_lossy(&down.stdout).contains("not on the mesh"),
+        "{}",
+        text_of(&down)
+    );
+    assert_eq!(world.count("logouts"), 0, "down touched the managed user service");
+}
+

@@ -1088,6 +1088,33 @@ fn logout_bin(dir: &Path) -> Option<PathBuf> {
 /// Nothing here names a particular host. `true` is a missing `tailscale`
 /// or a status call that did not finish. Not being on the mesh is an
 /// answer, so that line is `false`.
+/// The socket [`status_text`] reads: `LJOS_MESH_SOCKET` when set, then the
+/// daemon `ljos mesh up` started, then a managed `leidarljos-mesh` user
+/// service under `XDG_RUNTIME_DIR`. `down` never reads this: it only stops
+/// what `up` started in [`state_dir`].
+fn status_socket() -> PathBuf {
+    if let Some(sock) = std::env::var_os("LJOS_MESH_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return sock;
+    }
+    let own = state_dir().join(SOCKET);
+    if own.exists() {
+        return own;
+    }
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        let managed = run.join("leidarljos-mesh").join(SOCKET);
+        if managed.exists() {
+            return managed;
+        }
+    }
+    own
+}
+
 #[must_use]
 pub fn status_text() -> (String, bool) {
     let key_env = load().map(|c| c.key_env).unwrap_or_default();
@@ -1097,7 +1124,7 @@ pub fn status_text() -> (String, bool) {
             true,
         );
     };
-    let socket = state_dir().join(SOCKET);
+    let socket = status_socket();
     match status_for_text(&tailscale, &socket, &key_env) {
         Ok(Some(value)) => (format_status(&value), false),
         Ok(None) => ("mesh status: not on the mesh".into(), false),
