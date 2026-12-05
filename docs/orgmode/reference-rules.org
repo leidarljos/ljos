@@ -107,6 +107,11 @@ the current sitting has no settled consensus. It covers =develop= and =main= unl
 settles it. This is solo mode. With two or more seats, the normal quorum applies.
 The =pre-push= git hook, once installed, still holds that push under a runner.
 
+For a release checkout, set =ljos.releaseTicket= with =git config --local ljos.releaseTicket PROJECT-ID=.
+A runner pushing to a protected branch must hold that exact open ticket in its current conversation.
+The hook checks the ticket's signed ballots against the tracker pins and applies the configured quorum.
+A branch-level command allowance carries no ticket signature. Other live tickets cannot supply the release decision.
+
 Every other push rule is policyd's. Each runs the push.
 
 | Push | Answer |
