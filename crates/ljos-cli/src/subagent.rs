@@ -617,7 +617,14 @@ pub fn lone_waiting_seat(tool: &str) -> Option<WaitingSeat> {
 fn lone_waiting_seat_in(root: &Path, tool: &str, now: u64, mine: &[Proc]) -> Option<WaitingSeat> {
     let mut calls: Vec<(PathBuf, Call)> = waiting_mcp(&root.join("mcp"), now)
         .into_iter()
-        .filter(|(_, c)| c.tool.as_deref() == Some(tool) && harness_of(c, mine).is_some())
+        .filter(|(_, c)| {
+            // The runner that ran the hook must be this server's own parent:
+            // a server a proxy or a nested runner started under it did not
+            // receive the call the hook saw.
+            c.tool.as_deref() == Some(tool)
+                && harness_of(c, mine)
+                    .is_some_and(|runner| mine.first().is_some_and(|p| p.same(runner)))
+        })
         .collect();
     let top = |c: &Call| c.agent.is_empty() && !crate::subagent_id(&c.session);
     let seat = calls.first()?.1.seat.clone()?;
@@ -985,6 +992,17 @@ mod tests {
             lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &[]),
             None,
             "a call under another runner seats nothing"
+        );
+        let mut deeper = vec![Proc {
+            pid: u32::MAX,
+            start: 0,
+            comm: "mcp-dispatch".into(),
+        }];
+        deeper.extend(mine.iter().cloned());
+        assert_eq!(
+            lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &deeper),
+            None,
+            "a server a proxy started under the runner did not get the call"
         );
         let taken = lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &mine).unwrap();
         taken.take();

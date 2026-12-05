@@ -145,19 +145,29 @@ fn tee_output(file: libc::c_int) {
 
 /// At exit, after std has flushed stdout: close this process's ends of
 /// the pipes and wait until the copy has handed everything to the runner,
-/// so a runner that reads output when the hook exits sees all of it.
+/// so a runner that reads output when the hook exits sees all of it. A
+/// descendant still holding the pipes keeps the copy open, so the wait
+/// ends after [`COPY_WAIT`].
 extern "C" fn wait_for_copy() {
     let pid = COPY.swap(0, Ordering::Relaxed);
     if pid <= 0 {
         return;
     }
     close_all(&[1, 2]);
+    let deadline = std::time::Instant::now() + COPY_WAIT;
     let mut status = 0;
-    // SAFETY: pid is the copy this process forked; status is writable.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-    {}
+    while std::time::Instant::now() < deadline {
+        // SAFETY: pid is the copy this process forked; status is writable.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => std::thread::sleep(std::time::Duration::from_millis(10)),
+            -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            _ => return,
+        }
+    }
 }
+
+/// How long the hook waits at exit for its copy.
+const COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn close_all(fds: &[libc::c_int]) {
     for &fd in fds {
@@ -167,8 +177,8 @@ fn close_all(fds: &[libc::c_int]) {
 }
 
 /// Copy each of `from`, the hook's stdout and stderr, to the same place
-/// in `to` until both close, appending each to `file` under its header
-/// in `headers` when the stream changes, and the last header at the end.
+/// in `to` until both close, appending each chunk to `file` under its
+/// header in `headers`, and the last header at the end.
 fn copy_streams(
     from: [libc::c_int; 2],
     to: [libc::c_int; 2],
@@ -188,7 +198,6 @@ fn copy_streams(
         },
     ];
     let mut open = fds.len();
-    let mut last: Option<usize> = None;
     let mut buf = [0u8; 8192];
     while open > 0 {
         // SAFETY: fds is a writable array of two pollfd entries.
@@ -218,11 +227,15 @@ fn copy_streams(
             }
             let chunk = &buf[..n];
             write_all(to[i], chunk);
-            if last != Some(i) {
-                write_all(file, &headers[i]);
-                last = Some(i);
+            // Header and chunk in one write, so hooks sharing the file do
+            // not split them.
+            let mut labelled = Vec::with_capacity(headers[i].len() + n + 1);
+            labelled.extend_from_slice(&headers[i]);
+            labelled.extend_from_slice(chunk);
+            if !chunk.ends_with(b"\n") {
+                labelled.push(b'\n');
             }
-            write_all(file, chunk);
+            write_all(file, &labelled);
         }
     }
     write_all(file, &headers[2]);
@@ -304,8 +317,8 @@ mod tests {
         close_all(&[runner[0]]);
         assert_eq!(&seen[..usize::try_from(n).unwrap()], b"answeraside");
         let text = std::fs::read_to_string(&trace).unwrap();
-        assert!(text.contains("--- stdout 7\nanswer"), "{text}");
-        assert!(text.contains("--- stderr 7\naside"), "{text}");
+        assert!(text.contains("--- stdout 7\nanswer\n"), "{text}");
+        assert!(text.contains("--- stderr 7\naside\n"), "{text}");
         assert!(text.ends_with("=== end 7\n"), "{text}");
     }
 }

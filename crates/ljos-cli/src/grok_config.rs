@@ -101,9 +101,22 @@ fn header_of(line: &str) -> Option<String> {
     if !(rest.is_empty() || rest.starts_with('#')) {
         return None;
     }
-    let name: String = line[1..close]
+    let inner = &line[1..close];
+    // A quoted part holding a dot is one key, not a path, so it keeps its
+    // quotes and names no table this edit looks for.
+    let mut quote = None;
+    let mut dotted = false;
+    for c in inner.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), '.') => dotted = true,
+            _ => {}
+        }
+    }
+    let name: String = inner
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .filter(|c| !c.is_whitespace() && (dotted || (*c != '"' && *c != '\'')))
         .collect();
     Some(format!("[{name}]"))
 }
@@ -438,6 +451,11 @@ mod tests {
         assert_eq!(env["A.B"].as_str(), Some("x"), "{edited}");
         assert!(env.contains_key("VISSUE_ROOT"));
         assert!(!edited.replace("\r\n", "").contains('\n'), "{edited:?}");
+        assert_eq!(
+            header_of("[mcp_servers.\"ljos.env\"]").as_deref(),
+            Some("[mcp_servers.\"ljos.env\"]")
+        );
+        assert_eq!(header_of("[[mcp_servers.ljos]]"), None);
     }
 
     #[test]
