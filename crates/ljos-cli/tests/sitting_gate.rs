@@ -1127,6 +1127,26 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
         format!("inky {}\n", hex::encode(key.verifying_key().to_bytes())),
     )
     .unwrap();
+    git_ok(
+        &tracker,
+        &["add", "vissue.toml", ljos_cli::ballot_sig::PIN_FILE],
+    );
+    git_ok(
+        &tracker,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Record fixture reviewer pin",
+        ],
+    );
     let root = tracker.to_str().unwrap();
     let pack = empty_pack();
     let env = [
