@@ -195,8 +195,39 @@ pub(crate) fn is_confirmed_seat_call(
     }
 }
 
+/// `SERVER__NAME`, the shape the build harness's hooks give an MCP tool,
+/// with no `mcp__` in front. Only read when `namespaced`: another runner's
+/// built-in tool could have the same shape.
+fn namespaced_tool(tool: &str, namespaced: bool) -> Option<(&str, &str)> {
+    if !namespaced || tool.starts_with("mcp__") {
+        return None;
+    }
+    let (server, name) = tool.rsplit_once("__")?;
+    (!server.is_empty() && !name.is_empty()).then_some((server, name))
+}
+
+/// [`mcp_prefixed_tool`], else [`namespaced_tool`] in a build-harness hook.
+fn server_tool(tool: &str, namespaced: bool) -> Option<(&str, &str)> {
+    mcp_prefixed_tool(tool).or_else(|| namespaced_tool(tool, namespaced))
+}
+
+/// The server and tool an MCP tool name carries in this hook's runner.
+#[must_use]
+pub(crate) fn server_prefixed_tool(tool: &str) -> Option<(&str, &str)> {
+    server_tool(tool, crate::build_harness_hook())
+}
+
 pub(crate) fn seat_call_matches(tool: &str, field: Option<&str>, keys: &BTreeSet<String>) -> bool {
-    if let Some((embedded, short)) = mcp_prefixed_tool(tool) {
+    seat_call_matches_as(tool, field, keys, crate::build_harness_hook())
+}
+
+fn seat_call_matches_as(
+    tool: &str,
+    field: Option<&str>,
+    keys: &BTreeSet<String>,
+    namespaced: bool,
+) -> bool {
+    if let Some((embedded, short)) = server_tool(tool, namespaced) {
         if !short.starts_with("ljos_") {
             return false;
         }
@@ -215,13 +246,14 @@ pub(crate) fn seat_call_matches(tool: &str, field: Option<&str>, keys: &BTreeSet
 /// vote binds to the agent on this call even when `SERVER` is not one
 /// the seat configured.
 fn seat_shaped_mcp_tool(tool: &str) -> bool {
-    mcp_prefixed_tool(tool).is_some_and(|(_, name)| name.starts_with("ljos_"))
+    server_tool(tool, crate::build_harness_hook())
+        .is_some_and(|(_, name)| name.starts_with("ljos_"))
 }
 
 fn is_any_seat_mcp_tool(tool: &str) -> bool {
     let tool = tool.trim();
     seat_shaped_mcp_tool(tool)
-        || tool.starts_with("ljos_")
+        || (tool.starts_with("ljos_") && !tool.contains("__"))
         || tool
             .strip_prefix("MCP:")
             .is_some_and(|rest| rest.starts_with("ljos_"))
@@ -233,8 +265,11 @@ pub fn payload_names_mcp_tool(input: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(input.trim()) else {
         return false;
     };
-    text(&v, &["tool_name", "toolName"])
-        .is_some_and(|name| name.starts_with("mcp__") || name.starts_with("MCP:"))
+    text(&v, &["tool_name", "toolName"]).is_some_and(|name| {
+        name.starts_with("mcp__")
+            || name.starts_with("MCP:")
+            || namespaced_tool(&name, crate::build_harness_hook()).is_some()
+    })
 }
 
 /// Leave what a hook payload says about its tool call. On `PreToolUse`,
@@ -577,6 +612,28 @@ fn recent_mcp_session(consume: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_harness_tool_name_is_read_with_its_server() {
+        let keys: BTreeSet<String> = ["ljos".to_string()].into();
+        assert_eq!(
+            namespaced_tool("ljos__ljos_note", true),
+            Some(("ljos", "ljos_note"))
+        );
+        assert_eq!(namespaced_tool("ljos__ljos_note", false), None);
+        assert_eq!(namespaced_tool("run_terminal_command", true), None);
+        assert_eq!(namespaced_tool("mcp__ljos__ljos_note", true), None);
+        assert!(seat_call_matches_as("ljos__ljos_note", None, &keys, true));
+        assert!(!seat_call_matches_as("other__ljos_note", None, &keys, true));
+        assert!(!seat_call_matches_as("ljos__search", None, &keys, true));
+        assert!(!seat_call_matches_as("ljos__ljos_note", None, &keys, false));
+        assert!(seat_call_matches_as(
+            "mcp__ljos__ljos_note",
+            None,
+            &keys,
+            false
+        ));
+    }
 
     fn claim_command_in(
         root: &Path,

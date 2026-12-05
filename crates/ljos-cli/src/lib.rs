@@ -2519,7 +2519,7 @@ pub fn bind_call_conversation(raw: &str, call: &HookCall) {
             Some(id) => CallConversation::Named(id.to_string()),
             None => CallConversation::Unusable,
         }
-    } else if own_mark("GROK_HOOK_EVENT") {
+    } else if build_harness_hook() {
         // The build harness's payload names the conversation only by its
         // session id, which its agent shells carry as the conversation id.
         match call.session.as_deref().and_then(usable_session_id) {
@@ -5564,6 +5564,12 @@ fn own_mark(key: &str) -> bool {
     std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
+/// Whether the build harness spawned this hook: it marks each hook
+/// process with the event that ran it.
+pub(crate) fn build_harness_hook() -> bool {
+    own_mark("GROK_HOOK_EVENT")
+}
+
 fn live_from(family: &'static str, key: &'static str, id: String) -> LiveSession {
     LiveSession {
         name: session_seat_name(family, &id),
@@ -5605,7 +5611,7 @@ fn live_harness_session() -> Option<LiveSession> {
 /// every hook for compatibility, and its agent shells name the session
 /// with `CURSOR_CONVERSATION_ID`, so its hook mark is read first.
 fn marked_family() -> Option<&'static str> {
-    if own_mark("GROK_HOOK_EVENT") {
+    if build_harness_hook() {
         Some("cursor")
     } else if own_mark("CLAUDECODE")
         || env_vars().any(|(key, value)| key.starts_with("CLAUDE_") && !value.is_empty())
@@ -18941,7 +18947,7 @@ A lesson is remember. A standing choice is prefer.";
 /// harness marks its hooks and reaches MCP tools by namespace.
 #[must_use]
 pub fn pack_line() -> &'static str {
-    if own_mark("GROK_HOOK_EVENT") {
+    if build_harness_hook() {
         NAMESPACE_PACK_LINE
     } else {
         PACK_LINE
@@ -77516,6 +77522,7 @@ mod tests {
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
         let id = "5ba65bcd-6c2a-4eb0-812b-d9cf49bd175a";
         let seat = session_seat_name("cursor", id);
+        std::env::set_var("GROK_HOOK_EVENT", "pre_tool_use");
         assert!(!waiting_session_seat(&seat), "no call is waiting yet");
         let payload = format!(
             r#"{{"hook_event_name":"PreToolUse","session_id":"{id}","tool_name":"ljos__ljos_note","tool_use_id":"0_tool_1cc4d9fe","tool_input":{{"issue":"proj-aaaa","text":"x","seat":"{seat}"}}}}"#
@@ -77527,6 +77534,7 @@ mod tests {
             "cursor",
             "another-0000-4000-8000-000000000001"
         )));
+        std::env::remove_var("GROK_HOOK_EVENT");
     }
 
     #[test]
