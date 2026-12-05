@@ -8,7 +8,8 @@
 //! and the chained hook both see the old and new shas.
 //!
 //! When `core.hooksPath` already names a directory, install leaves that
-//! setting alone and appends a delimited block to each hook there. The
+//! setting alone and adds a delimited block to each hook there. Pre-push
+//! runs its guard before the user’s commands and restores stdin. The
 //! block calls `ljos git-hook <name>`. A missing hook file is created
 //! executable. Text that was already in the file is kept. Uninstall removes
 //! only that block, and deletes a file that held nothing else.
@@ -447,7 +448,7 @@ fn ljos_executable() -> String {
         .unwrap_or_else(|_| "ljos".to_string())
 }
 
-/// The block appended to a hook. `post-commit` and `post-rewrite` book
+/// The block installed in a hook. `post-commit` and `post-rewrite` book
 /// through `ljos git-hook`, and the `pre-commit` and `pre-push` blocks
 /// fail the hook when it refuses. The absolute path is the fallback when
 /// `ljos` is not on `PATH`; a `pre-commit` or `pre-push` with neither
@@ -465,7 +466,28 @@ fn hook_block_for(name: &str, bin: &str) -> String {
     } else {
         ("else".to_string(), "true")
     };
-    if matches!(name, "post-rewrite" | "pre-push") {
+    if name == "pre-push" {
+        // Opening stdin twice gives the guard and the user hook independent offsets.
+        return format!(
+            r#"{BLOCK_BEGIN}
+_ljos_in=$(mktemp) || exit 1
+trap 'rm -f -- "$_ljos_in"' 0
+trap 'exit 1' HUP INT TERM
+cat > "$_ljos_in" || exit 1
+exec < "$_ljos_in" || exit 1
+if command -v ljos >/dev/null 2>&1; then
+    ljos git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+{otherwise}
+    {bin} git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+fi
+rm -f -- "$_ljos_in" || exit 1
+trap - 0 HUP INT TERM
+unset _ljos_in
+{BLOCK_END}
+"#
+        );
+    }
+    if name == "post-rewrite" {
         return format!(
             "{BLOCK_BEGIN}\n\
              if [ -z \"${{_ljos_in:-}}\" ]; then\n\
@@ -517,6 +539,14 @@ fn carries_block(text: &str, name: &str) -> bool {
         return text.contains(&template);
     };
     text.match_indices(head).any(|(at, _)| {
+        if name == "pre-push"
+            && text[..at].lines().any(|line| {
+                let line = line.trim_start();
+                !line.is_empty() && !line.starts_with('#')
+            })
+        {
+            return false;
+        }
         let rest = &text[at + head.len()..];
         let line = rest.find('\n').unwrap_or(rest.len());
         rest.match_indices(next)
@@ -554,13 +584,22 @@ fn strip_all(text: &str) -> String {
 }
 
 fn merge_block(text: &str, name: &str) -> String {
-    if has_block(text, name) {
+    if name != "pre-push" && has_block(text, name) {
         return text.to_string();
     }
     let stripped = strip_all(text);
     let block = hook_block(name);
     if stripped.trim().is_empty() {
         return format!("#!/bin/sh\n{block}");
+    }
+    if name == "pre-push" {
+        if stripped.starts_with("#!") {
+            if let Some((shebang, body)) = stripped.split_once('\n') {
+                return format!("{shebang}\n{block}{body}");
+            }
+            return format!("{stripped}\n{block}");
+        }
+        return format!("{block}{stripped}");
     }
     if stripped.ends_with('\n') {
         format!("{stripped}{block}")
@@ -2069,6 +2108,67 @@ mod tests {
         assert!(text.starts_with(PRIOR), "{text}");
     }
 
+    /// Exercise the installed script against a stand-in guard, with a real pipe
+    /// supplying both hooks and a private directory for the stdin copy.
+    #[cfg(unix)]
+    #[test]
+    fn installed_pre_push_runs_the_guard_first_and_replays_stdin() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        let spool = dir.path().join("spool");
+        fs::create_dir(&hooks).unwrap();
+        fs::create_dir(&spool).unwrap();
+        let path = hooks.join("pre-push");
+        let original = "#!/bin/sh\nprintf '%s\\n' \"$@\" > user.args\ncat > user.in\nexit 17";
+        crate::install_executable(&path, original).unwrap();
+        crate::install_executable(
+            &dir.path().join("ljos"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > guard.args\ncat > guard.in\nexit \"$VERDICT\"\n",
+        )
+        .unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        let refs = b"first ref line\nsecond ref line\n";
+        for (verdict, status) in [("1", 1), ("0", 17)] {
+            let mut script = crate::program("sh").unwrap();
+            let mut child = script
+                .arg(&path)
+                .args(["origin", "remote with spaces"])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("TMPDIR", &spool)
+                .env("VERDICT", verdict)
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(refs).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(status));
+            assert_eq!(fs::read(dir.path().join("guard.in")).unwrap(), refs);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("guard.args")).unwrap(),
+                "git-hook\npre-push\norigin\nremote with spaces\n"
+            );
+            assert!(fs::read_dir(&spool).unwrap().next().is_none());
+            if verdict == "1" {
+                assert!(!dir.path().join("user.in").exists());
+            } else {
+                assert_eq!(fs::read(dir.path().join("user.in")).unwrap(), refs);
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("user.args")).unwrap(),
+                    "origin\nremote with spaces\n"
+                );
+            }
+        }
+        strip_user_hooks(&hooks).unwrap();
+        strip_user_hooks(&hooks).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
     /// The `pre-push` block a build before 64e489f5 wrote. `|| true`
     /// drops the gate's refusal, so git pushes anyway.
     const OLD_PRE_PUSH: &str = "# ljos:begin git-hook\n\
@@ -2120,9 +2220,18 @@ mod tests {
         let (ok, state) = super::hooks_state(&ours, Some(&user_s));
         assert!(ok, "install left the stale block: {state}");
         let hooked = std::fs::read_to_string(user.join("pre-push")).unwrap();
-        assert!(hooked.starts_with("#!/bin/sh\necho mine\n"), "{hooked}");
+        assert!(hooked.starts_with("#!/bin/sh\n# ljos:begin"), "{hooked}");
+        assert!(hooked.ends_with("echo mine\n"), "{hooked}");
         assert_eq!(hooked.matches("# ljos:begin git-hook").count(), 1);
         assert!(!hooked.contains("\"$@\" >&2 || true"), "{hooked}");
+        let appended = format!("#!/bin/sh\nexit 17\n{}", super::hook_block("pre-push"));
+        crate::install_executable(&user.join("pre-push"), &appended).unwrap();
+        assert!(!super::hooks_state(&ours, Some(&user_s)).0);
+        super::chain_user_hooks(&user).unwrap();
+        assert!(super::hooks_state(&ours, Some(&user_s)).0);
+        let upgraded = fs::read_to_string(user.join("pre-push")).unwrap();
+        assert_eq!(upgraded.matches(BLOCK_BEGIN).count(), 1);
+        assert!(upgraded.ends_with("exit 17\n"));
     }
 
     #[test]
