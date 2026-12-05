@@ -33949,6 +33949,20 @@ fn protected_push_decision(
         if ballot_sig::unsigned_allowed() {
             return Err(format!("{issue} requires signed ballots"));
         }
+        if roster.len() != 1 {
+            // Verification can only remove candidates from this upper bound.
+            let possible: std::collections::BTreeSet<_> = seat_ballots(&rows, &personas)
+                .into_iter()
+                .map(|(agent, _)| holder_parts(agent).0)
+                .collect();
+            let own = holder_parts(pusher).0;
+            if possible.len() < quorum || possible.iter().all(|seat| seat == &own) {
+                return Err(format!(
+                    "{issue} cannot reach the independent quorum of {quorum}: ballots from {} distinct seats",
+                    possible.len()
+                ));
+            }
+        }
         let signatures = check_seat_signatures(issue, &rows, &personas)?;
         if !signatures.legacy.is_empty() {
             return Err(format!(
