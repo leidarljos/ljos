@@ -913,8 +913,12 @@ pub struct SearchArgs {
     pub as_of: Option<String>,
     /// Lowest score to return. A score runs from 0 to 100. Omit for 34.
     /// On a search of now, another seat's row that does not name the subject
-    /// stays off under cosine 0.66 even at 0. It stays when its text shares
-    /// a topic word and it is filed on a project the query names.
+    /// stays off under cosine 0.66 even at 0.
+    /// It stays when its text shares a topic word and it is filed on a project
+    /// the query names. A topic word is a word of 3 or more characters that is
+    /// not a stop word. `the`, `test`, `code`, `error`, `keep`, `work`, and
+    /// `task` are stop words. A version such as `0.13.8` splits into shorter
+    /// pieces, so it is not a topic word.
     /// `drop_weak_cross_seat` still applies. A dated `as_of` search does not
     /// apply that cosine line.
     #[serde(default)]
@@ -2435,7 +2439,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this at the start of any task, before reading code or files. The score does not say the claim is true. With project, when the tracker orders the page, closer rows come first. Otherwise this seat's rows come first. At the default floor, a meaning search of now keeps another seat's row in these main cases. It covers at least half the distinctive query terms, rounded up, and either names the subject or shares a text topic word and is filed on a project the query names. At cosine 0.66+, it shares a distinctive topic word, a spelled short alias (uv or js, not go), or a distinctive term as the first hit. It shares only a weak topic word (file, note) with a distinctive query at cosine 0.80 or more. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. On now, a busy or starting pack gives word matches (ranks by words), and the reading says so. A failure means the pack writer is down, so call ljos_doctor. Pass project, as_of, and min_score (default 34). At 0 on now, a non-subject cross-seat row stays off under cosine 0.66. It stays when its text shares a topic word and is filed on a project the query names. Dated as_of skips that cosine line. Each row has id, kind, label, text, score, ts, age and from.",
+        description = "Call this at the start of any task, before reading code or files. With project, when the tracker orders the page, closer rows come first. Otherwise this seat's rows come first. On a search of now, at the default floor, another seat's row stays in these cases. Half the score-rule terms, rounded up, keeps a row that names the subject or one with a topic word filed on the query's project. A later row on only test, error, pr, ci, or 0.13.8 stays out. Cosine 0.66 keeps a distinctive topic word or spelled uv or js. Spelled go is not the alias. A first hit at 0.66 stays on pr, ox, go, test, error, ci, or a version. It shares only file or note at 0.80 with a distinctive term. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. Weak-only, this seat's covered topic-word row stays when the score clears the floor or at cosine 0.66, and another seat's covered topic-word row stays at cosine 0.66 or more, or under 0.66 when the score clears the floor and it either names the subject or is filed on a project the query names. A failure means the pack writer is down, so call ljos_doctor. Pass project to keep one project's rows, as_of, and min_score (default 34). Each row has id, kind, label, text, score, ts, age and from.",
         annotations(
             title = "Search the pack",
             read_only_hint = true,
