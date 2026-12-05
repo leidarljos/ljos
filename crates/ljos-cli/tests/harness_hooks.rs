@@ -730,7 +730,7 @@ else:
     let personas = ["", "alpha", "beta", "gamma", "delta"];
     for (i, persona) in personas.iter().enumerate() {
         let choice = if i < 3 { "A" } else { "B" };
-        let mut args = vec!["vote", "Rig-uw1n", "--for", choice, "--used", "none"];
+        let mut args = vec!["vote", "atlas-uw1n", "--for", choice, "--used", "none"];
         if !persona.is_empty() {
             args.push("--as");
             args.push(persona);
@@ -739,7 +739,7 @@ else:
         assert!(ok, "vote {persona}: {stdout}\n{stderr}");
     }
     std::fs::remove_file(state.join("hide-notes")).unwrap();
-    let (ok, tally, stderr) = vote(&["vote", "Rig-uw1n"]);
+    let (ok, tally, stderr) = vote(&["vote", "atlas-uw1n"]);
     assert!(ok, "{tally}\n{stderr}");
     assert!(tally.contains("1 ballot counts"), "{tally}");
     assert!(
@@ -747,7 +747,7 @@ else:
         "{tally}"
     );
     assert!(tally.contains("counted delta"), "{tally}");
-    let (ok, said, stderr) = vote(&["consensus", "Rig-uw1n", "--no-file", "--json"]);
+    let (ok, said, stderr) = vote(&["consensus", "atlas-uw1n", "--no-file", "--json"]);
     assert!(ok, "{said}\n{stderr}");
     let logged = std::fs::read_to_string(&consensus_log).unwrap_or_default();
     assert!(logged.contains("--ballots"), "{logged}");
@@ -763,10 +763,10 @@ else:
     assert_eq!(rows.len(), 1, "{logged}");
     assert_eq!(rows[0]["agent"], "delta");
     assert_eq!(rows[0]["choice"], "B");
-    let (ok, stdout, stderr) = vote(&["vote", "Rig-uw2n", "--for", "A", "--used", "none"]);
+    let (ok, stdout, stderr) = vote(&["vote", "atlas-uw2n", "--for", "A", "--used", "none"]);
     assert!(ok, "{stdout}\n{stderr}");
     let (ok, stdout, stderr) = vote(&[
-        "vote", "Rig-uw2n", "--for", "B", "--used", "none", "--as", "alpha",
+        "vote", "atlas-uw2n", "--for", "B", "--used", "none", "--as", "alpha",
     ]);
     assert!(ok, "{stdout}\n{stderr}");
     assert!(
@@ -1100,7 +1100,7 @@ fn rule_row(id: &str, pattern: &str, verdict: Option<&str>, basis: &str, reason:
 #[test]
 fn an_unverified_user_rule_is_a_label_on_the_hook() {
     let (_dir, hab) = habitat();
-    let line = "ssh -F /dev/null rg.terra 'notmuch search x'";
+    let line = "ssh -F /dev/null builder.example 'notmuch search x'";
     let bare = bash_hook(&hab, "echo hi");
     let before = ljos_cmd(&hab, &["hook"], &bare, &[]);
     let before_out = before.stdout.clone();

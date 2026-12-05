@@ -26,7 +26,7 @@ store-ro = 8401
 docs-ro = 8402
 drop = 8403
 
-# Not a box port, and the policy does not name it. `mesh up` uses 1055 on
-# its own when it has no TUN device: the port tailscale's userspace
-# networking guide uses. Kept so a file from an earlier mesh still parses.
+# Not a box port, and the policy does not name it. `mesh up` uses this
+# localhost SOCKS5 port in userspace mode unless `--socks-port` or
+# `LJOS_MESH_SOCKS_PORT` overrides it.
 socks = 1055

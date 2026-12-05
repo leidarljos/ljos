@@ -71247,12 +71247,12 @@ mod tests {
         let specialists = vec![mk("reviewer", &["docs"]), mk("cuda", &["gpu"])];
         assert!(personas_speaking_to(&specialists, &["fortran".to_string()]).is_empty());
         let scoped = vec![
-            mk("seatkeeper", &["seat", "ballot", "sync:rgsurflat"]),
-            mk("cuda", &["gpu", "sync:rgsurflat"]),
+            mk("seatkeeper", &["seat", "ballot", "sync:laptop-b"]),
+            mk("cuda", &["gpu", "sync:laptop-b"]),
         ];
         let seated = personas_speaking_to(
             &scoped,
-            &["ballot".to_string(), "sync:rgsurflat".to_string()],
+            &["ballot".to_string(), "sync:laptop-b".to_string()],
         );
         assert_eq!(
             seated.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
@@ -92571,7 +92571,7 @@ lesson, due yesterday, seat ada
     #[test]
     fn a_heredoc_body_is_data_not_commands() {
         let _env_read = crate::test_env_read_lock();
-        let line = "cat > job.sbatch <<'EOF'\n#!/bin/bash\ncargo build --release\nEOF\nscp job.sbatch rg.terra: && ssh rg.terra sbatch job.sbatch";
+        let line = "cat > job.sbatch <<'EOF'\n#!/bin/bash\ncargo build --release\nEOF\nscp job.sbatch builder.example: && ssh builder.example sbatch job.sbatch";
         let segs = command_segments(line);
         assert!(
             segs.iter().all(|s| !s.starts_with("cargo build")),
@@ -92582,13 +92582,13 @@ lesson, due yesterday, seat ada
             "{segs:?}"
         );
         assert!(
-            segs.iter().any(|s| s.starts_with("ssh rg.terra sbatch")),
+            segs.iter().any(|s| s.starts_with("ssh builder.example sbatch")),
             "{segs:?}"
         );
         let rules = vec![Rule {
             pattern: "cargo build*".into(),
             verdict: "deny".into(),
-            reason: "terra".into(),
+            reason: "remote builder".into(),
         }];
         assert!(
             verdict_for(&rules, line).is_none(),
@@ -92828,8 +92828,8 @@ lesson, due yesterday, seat ada
             },
         ];
         for line in [
-            "cd ~/x && sed -n 1,5p a.rs; ssh -o BatchMode=yes rg.terra 'cd ~/wt/x && CARGO_TARGET_DIR=~/t ~/.cargo/bin/cargo test --test cli 2>&1 | head -40'",
-            "ssh -o BatchMode=yes rg.terra 'cd ~/wt/x && env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/t nice cargo test -p ljos 2>&1 | head'",
+            "cd ~/x && sed -n 1,5p a.rs; ssh -o BatchMode=yes builder.example 'cd ~/wt/x && CARGO_TARGET_DIR=~/t ~/.cargo/bin/cargo test --test cli 2>&1 | head -40'",
+            "ssh -o BatchMode=yes builder.example 'cd ~/wt/x && env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/t nice cargo test -p ljos 2>&1 | head'",
             "ssh h 'cd ~/x && srun -c 16 cargo test --workspace'",
             "ssh h \"bash -c 'cargo test'\"",
         ] {
@@ -97375,7 +97375,7 @@ lesson, due yesterday, seat ada
             &serde_json::json!({
                 "format": "ljos-memory-1",
                 "record": "export",
-                "machine": "grok-bot-vm-428302341",
+                "machine": "worker-vm-01",
                 "seat": "dseams-paper",
                 "exported_at": "2026-03-01T15:00:00Z",
             })
@@ -97391,7 +97391,7 @@ lesson, due yesterday, seat ada
                     "origin": "agent-derived",
                     "atom_id": source,
                     "exported_at": "2026-03-01T15:00:00Z",
-                    "source": {"machine": "grok-bot-vm-428302341", "seat": "dseams-paper"},
+                    "source": {"machine": "worker-vm-01", "seat": "dseams-paper"},
                 })
                 .to_string(),
             );

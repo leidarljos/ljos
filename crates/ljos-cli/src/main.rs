@@ -438,6 +438,12 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
+        /// Local SOCKS5 port in userspace mode. `LJOS_MESH_SOCKS_PORT`, then `ports.socks` in `mesh.toml`, then `1055`.
+        #[arg(long, value_name = "PORT")]
+        socks_port: Option<u16>,
+        /// Block incoming mesh connections on this node (`--shields-up=true`). `LJOS_MESH_SHIELDS_UP` or `shields_up` in `mesh.toml` when omitted.
+        #[arg(long)]
+        shields_up: bool,
     },
     /// Log out and stop the tailscaled `mesh up` started.
     ///
@@ -6104,11 +6110,15 @@ fn run_command() -> Result<()> {
                 key_file,
                 login_server,
                 hostname,
+                socks_port,
+                shields_up,
             } => {
                 let out = ljos_cli::mesh::up(ljos_cli::mesh::UpArgs {
                     key_file,
                     login_server,
                     hostname,
+                    socks_port,
+                    shields_up,
                 });
                 let failed = out.failed();
                 out.write();

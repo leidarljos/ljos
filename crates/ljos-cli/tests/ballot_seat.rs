@@ -1,6 +1,6 @@
 //! A ballot needs a seat somebody named. A subagent with no `LJOS_SEAT`
 //! cast 25 forecasts under `exec-daemon`, the program above its shell,
-//! and nothing said so (Software-o9bu).
+//! and nothing said so.
 
 ljos_test_boot::harness!();
 

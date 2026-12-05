@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// `mesh.toml` in the ljos config directory. `ljos mesh acl` reads it.
-/// `up` and `down` do not: the join comes from flags and the environment.
+/// `mesh.toml` in the ljos config directory. `ljos mesh acl` reads the
+/// policy fields; `ljos mesh up` reads `ports.socks` and `shields_up` as
+/// config defaults when flags and environment variables omit them.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -22,6 +23,8 @@ struct Config {
     #[allow(dead_code)]
     key_env: String,
     swarm: String,
+    #[serde(default)]
+    shields_up: bool,
     ports: Ports,
 }
 
@@ -32,8 +35,8 @@ struct Ports {
     store_ro: u16,
     docs_ro: u16,
     drop: u16,
-    /// Not a box port. `up` uses [`SOCKS_PORT`] on its own.
-    #[allow(dead_code)]
+    /// Local SOCKS5 port in userspace mode when `--socks-port` and
+    /// `LJOS_MESH_SOCKS_PORT` are unset.
     socks: u16,
 }
 
@@ -106,6 +109,8 @@ pub struct UpArgs {
     pub key_file: Option<PathBuf>,
     pub login_server: Option<String>,
     pub hostname: Option<String>,
+    pub socks_port: Option<u16>,
+    pub shields_up: bool,
 }
 
 /// What `up` or `down` prints. `error` goes to stderr and the process
@@ -410,9 +415,18 @@ fn bring_up(args: &UpArgs) -> Result<String, Fail> {
     }
     let key = key_file(args).map_err(|e| Fail::step("key file", e))?;
     let kernel = tun_usable();
-    let (started, stale) = daemon_for(&tailscaled, &dir, &socket, answered.is_none(), kernel)?;
+    let socks_port = socks_port_of(args);
+    let shields_up = shields_up_of(args);
+    let (started, stale) = daemon_for(
+        &tailscaled,
+        &dir,
+        &socket,
+        answered.is_none(),
+        kernel,
+        socks_port,
+    )?;
     let started_here = started.is_some();
-    if let Err(e) = login(&tailscale, &socket, &server, &key, &hostname) {
+    if let Err(e) = login(&tailscale, &socket, &server, &key, &hostname, shields_up) {
         reap(started, &dir);
         return Err(Fail::step("tailscale up", e));
     }
@@ -531,13 +545,14 @@ fn daemon_for(
     socket: &Path,
     start: bool,
     kernel: bool,
+    socks_port: u16,
 ) -> Result<(Option<Child>, Option<String>), Fail> {
     if !start {
         return Ok((None, None));
     }
     let stale = stop_daemon(dir, Instant::now() + GRACE);
     let _ = std::fs::remove_file(socket);
-    let mut child = match start_daemon(tailscaled, dir, kernel) {
+    let mut child = match start_daemon(tailscaled, dir, kernel, socks_port) {
         Ok(child) => child,
         Err(e) => return Err(Fail::step("tailscaled", e)),
     };
@@ -586,6 +601,32 @@ fn system_hostname() -> Result<String> {
         bail!("the system hostname is empty");
     }
     Ok(name)
+}
+
+fn socks_port_of(args: &UpArgs) -> u16 {
+    args.socks_port
+        .filter(|p| *p > 0)
+        .or_else(|| {
+            std::env::var("LJOS_MESH_SOCKS_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p > 0)
+        })
+        .or_else(|| load().ok().map(|c| c.ports.socks).filter(|p| *p > 0))
+        .unwrap_or(SOCKS_PORT)
+}
+
+fn shields_up_of(args: &UpArgs) -> bool {
+    if args.shields_up {
+        return true;
+    }
+    if let Ok(raw) = std::env::var("LJOS_MESH_SHIELDS_UP") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+        }
+    }
+    load().ok().is_some_and(|c| c.shields_up)
 }
 
 fn login_server_of(args: &UpArgs) -> String {
@@ -868,7 +909,7 @@ fn status_json(tailscale: &Path, socket: &Path) -> Result<Option<Value>> {
 /// tailscaled in its own process group, so `mesh down` can stop it and
 /// what it started. The node key stays in memory (`--state=mem:`), its
 /// state and logs stay in `dir`, and no log leaves for a log server.
-fn start_daemon(tailscaled: &Path, dir: &Path, kernel: bool) -> Result<Child> {
+fn start_daemon(tailscaled: &Path, dir: &Path, kernel: bool, socks_port: u16) -> Result<Child> {
     use std::os::unix::process::CommandExt as _;
     #[expect(
         clippy::disallowed_methods,
@@ -888,7 +929,9 @@ fn start_daemon(tailscaled: &Path, dir: &Path, kernel: bool) -> Result<Child> {
         .env_remove("LJOS_MESH_KEY_FILE");
     if !kernel {
         cmd.arg("--tun=userspace-networking")
-            .arg(format!("--socks5-server=localhost:{SOCKS_PORT}"));
+            .arg(format!("--socks5-server=localhost:{socks_port}"))
+            .arg("--port=0")
+            .env("TS_DEBUG_DISABLE_PORTMAP", "true");
     }
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -926,7 +969,14 @@ fn wait_for_socket(socket: &Path, mut child: Option<&mut Child>, deadline: Insta
     Ok(())
 }
 
-fn login(tailscale: &Path, socket: &Path, server: &str, key: &Path, hostname: &str) -> Result<()> {
+fn login(
+    tailscale: &Path,
+    socket: &Path,
+    server: &str,
+    key: &Path,
+    hostname: &str,
+    shields_up: bool,
+) -> Result<()> {
     let mut cmd = tailscale_cmd(tailscale, socket);
     // The key already carries the tag. Headscale refuses a second request
     // ("requested tags are invalid or not permitted", seen 2026-11-03),
@@ -937,8 +987,11 @@ fn login(tailscale: &Path, socket: &Path, server: &str, key: &Path, hostname: &s
         .arg("--accept-dns=false")
         .arg(format!("--login-server={server}"))
         .arg(format!("--auth-key=file:{}", key.display()))
-        .arg(format!("--hostname={hostname}"))
-        .arg("--reset");
+        .arg(format!("--hostname={hostname}"));
+    if shields_up {
+        cmd.arg("--shields-up=true");
+    }
+    cmd.arg("--reset");
     let out = run(cmd)?;
     if out.status.success() {
         return Ok(());
@@ -1082,6 +1135,25 @@ fn logout_bin(dir: &Path) -> Option<PathBuf> {
         .or_else(|| cached(dir).map(|(tailscale, _)| tailscale))
 }
 
+fn runtime_dir() -> Option<PathBuf> {
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(run);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let fallback = PathBuf::from(format!("/run/user/{uid}"));
+        if fallback.is_dir() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
 /// `ljos mesh status`: the nodes `tailscale status --json` reports, each
 /// with the tags, addresses and id the daemon gave it, and whether the
 /// command could not read them. A node the JSON marks ephemeral says so.
@@ -1090,7 +1162,8 @@ fn logout_bin(dir: &Path) -> Option<PathBuf> {
 /// answer, so that line is `false`.
 /// The socket [`status_text`] reads: `LJOS_MESH_SOCKET` when set, then the
 /// daemon `ljos mesh up` started, then a managed `leidarljos-mesh` user
-/// service under `XDG_RUNTIME_DIR`. `down` never reads this: it only stops
+/// service under `XDG_RUNTIME_DIR` (or `/run/user/<uid>` on Linux when
+/// `XDG_RUNTIME_DIR` is unset). `down` never reads this: it only stops
 /// what `up` started in [`state_dir`].
 fn status_socket() -> PathBuf {
     if let Some(sock) = std::env::var_os("LJOS_MESH_SOCKET")
@@ -1103,10 +1176,7 @@ fn status_socket() -> PathBuf {
     if own.exists() {
         return own;
     }
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(run) = runtime_dir() {
         let managed = run.join("leidarljos-mesh").join(SOCKET);
         if managed.exists() {
             return managed;
