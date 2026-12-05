@@ -108,6 +108,8 @@ settles it. This is solo mode. With two or more seats, the normal quorum applies
 The =pre-push= git hook, once installed, still holds that push under a runner.
 
 For a release checkout, set =ljos.releaseTicket= with =git config --local ljos.releaseTicket PROJECT-ID=.
+With =extensions.worktreeConfig= enabled, use =git config --worktree ljos.releaseTicket PROJECT-ID= to bind a single checkout.
+A shared repository binding and a checkout binding must agree. A sibling checkout reads its own binding and the shared binding.
 A runner pushing to a protected branch must hold that exact open ticket in its current conversation.
 The hook checks the ticket's signed ballots against the tracker pins and applies the configured quorum.
 A branch-level command allowance carries no ticket signature. Other live tickets cannot supply the release decision.

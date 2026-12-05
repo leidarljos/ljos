@@ -1207,17 +1207,38 @@ fn requires_push_consensus() -> Result<bool> {
     }
 }
 
-/// Only the repository setting selects a release ticket. Multiple values
-/// leave the selection ambiguous, including an empty one.
+/// A shared repository binding also applies to its linked worktrees.
 fn release_ticket() -> Result<Option<String>> {
-    let result = crate::bounded_output(&mut git_command(
+    let shared = release_ticket_in("--local")?;
+    let enabled = crate::bounded_output(&mut git_command(
         &[
             "config",
             "--local",
-            "--null",
-            "--get-all",
-            "ljos.releaseTicket",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "extensions.worktreeConfig",
         ],
+        &[],
+    ))
+    .context("pre-push: cannot read extensions.worktreeConfig")?;
+    match (enabled.status.success(), enabled.stdout.as_slice()) {
+        (true, b"false\n") => return Ok(shared),
+        (true, b"true\n") => {}
+        _ => return Err(anyhow!("pre-push: cannot read extensions.worktreeConfig")),
+    }
+    let checkout = release_ticket_in("--worktree")?;
+    if matches!((&shared, &checkout), (Some(a), Some(b)) if a != b) {
+        return Err(anyhow!(
+            "pre-push: conflicting repository and worktree ljos.releaseTicket settings"
+        ));
+    }
+    Ok(shared.or(checkout))
+}
+
+fn release_ticket_in(scope: &str) -> Result<Option<String>> {
+    let result = crate::bounded_output(&mut git_command(
+        &["config", scope, "--null", "--get-all", "ljos.releaseTicket"],
         &[],
     ))
     .context("pre-push: cannot read ljos.releaseTicket")?;
@@ -1236,7 +1257,7 @@ fn release_ticket() -> Result<Option<String>> {
         return Ok(Some(id.to_owned()));
     }
     Err(anyhow!(
-        "pre-push: ljos.releaseTicket must name one release ticket in the repository config"
+        "pre-push: ljos.releaseTicket must name one release ticket in {scope} config"
     ))
 }
 
