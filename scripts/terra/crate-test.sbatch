@@ -87,8 +87,10 @@ run_side() {
     shift
     cargo test --locked --workspace --no-fail-fast "$@" >"$log" 2>&1
     local code=$?
-    if [ "$code" -ne 0 ] && ! grep -q '^test result:' "$log"; then
-        echo "RUN-FAILED: cargo exited $code before any test ran; see $log"
+    # No test result at all, or cargo ended by a signal (Slurm's time or
+    # memory limit) with targets left unrun.
+    if { [ "$code" -ne 0 ] && ! grep -q '^test result:' "$log"; } || [ "$code" -gt 128 ]; then
+        echo "RUN-FAILED: cargo exited $code before every test ran; see $log"
         tail -5 "$log"
         exit 1
     fi
@@ -100,14 +102,15 @@ failures "$out/branch.log" >"$out/branch.fail"
 git fetch -q origin 2>&1 | tail -1
 sha=$(git rev-parse --verify -q "$baseline^{commit}") || { echo "BASELINE-FAILED: no commit $baseline"; exit 1; }
 # A clone, not a worktree, so .git is a directory on both sides, and with
-# its own config. It keeps one path, so the next run reuses its build.
+# its own config; cargo also reads the checkout's .cargo/config.toml above
+# it. It keeps one path, so the next run reuses its build.
 base_tree=$out/baseline-src
 if [ ! -d "$base_tree/.git" ] && ! git clone -q --shared --no-checkout "$repo" "$base_tree"; then
     echo "BASELINE-FAILED: no clone in $base_tree"
     exit 1
 fi
 # The clone shares the checkout's objects, so every commit it has is there.
-if ! git -C "$base_tree" checkout -q --force --detach "$sha"; then
+if ! git -C "$base_tree" checkout -q --force --detach "$sha" || ! git -C "$base_tree" clean -fdxq; then
     echo "BASELINE-FAILED: cannot check out $baseline in $base_tree"
     exit 1
 fi
