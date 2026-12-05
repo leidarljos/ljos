@@ -33836,22 +33836,31 @@ const NOT_A_GO: &[&str] = &["revise", "reject", "block"];
 /// One active seat is enough: that seat's choice is the consensus.
 #[must_use]
 pub fn solo_vote_settles(seat: &str, rows: &[Value]) -> bool {
+    solo_choice(
+        seat,
+        rows.iter()
+            .filter_map(|row| Some((row["agent"].as_str()?, row["choice"].as_str()?))),
+    )
+    .is_some()
+}
+
+fn solo_choice<'a>(
+    seat: &str,
+    votes: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
     let want = canonical_seat_name(seat);
     if want.is_empty() {
-        return false;
+        return None;
     }
-    let choices: Vec<&str> = rows
-        .iter()
-        .filter_map(|row| {
-            let agent = row["agent"].as_str()?.trim();
-            let (name, _) = holder_parts(agent);
-            let same = canonical_seat_name(&name) == want || canonical_seat_name(agent) == want;
-            same.then(|| row["choice"].as_str().map(str::trim))
-                .flatten()
-                .filter(|choice| !choice.is_empty())
-        })
-        .collect();
-    !choices.is_empty() && choices.iter().all(|choice| *choice == choices[0])
+    let mut choices = votes.into_iter().filter_map(|(agent, choice)| {
+        let agent = agent.trim();
+        let (name, _) = holder_parts(agent);
+        let same = canonical_seat_name(&name) == want || canonical_seat_name(agent) == want;
+        let choice = choice.trim();
+        (same && !choice.is_empty()).then_some(choice)
+    });
+    let first = choices.next()?;
+    choices.all(|choice| choice == first).then_some(first)
 }
 
 fn protected_push_outcome(
@@ -33947,7 +33956,17 @@ fn protected_push_decision(
                 signatures.said()
             ));
         }
-        signatures.counted(&rows)
+        let counted = signatures.counted(&rows);
+        if let [seat] = roster.as_slice() {
+            let choice = solo_choice(seat, seat_ballots(&counted, &personas))
+                .ok_or_else(|| format!("{seat} has no settled signed ballot on {issue}"))?;
+            return if NOT_A_GO.contains(&choice.to_ascii_lowercase().as_str()) {
+                Err(format!("{seat} voted {choice} on {issue}"))
+            } else {
+                Ok(())
+            };
+        }
+        counted
     } else {
         rows
     };

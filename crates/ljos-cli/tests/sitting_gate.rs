@@ -1155,18 +1155,16 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
         ("VISSUE_NO_ROUTE", "1"),
         ("PACKSET_URL", &pack),
     ];
-    let signature = |issue: &str| {
-        ljos_cli::ballot_sig::sign_bound(&key, issue, "inky", "approve", SESSION, "-")
-    };
-    let card = |state: &str, by: &str, sign_for: &str| {
+    let card = |state: &str, by: &str, sign_for: &str, choice: &str| {
+        let note = ljos_cli::ballot_sig::sign_bound(&key, sign_for, "inky", choice, SESSION, "-");
         let card = serde_json::json!({
-            "id": ISSUE, "state": state, "claimed_by": by, "logbook": [{"note": signature(sign_for)}],
+            "id": ISSUE, "state": state, "claimed_by": by, "logbook": [{"note": note}],
         });
         std::fs::write(&seat.card, card.to_string()).unwrap();
     };
     let holder = format!("inky@{}", ljos_cli::session_tag(SESSION));
     seat.vote(&[("inky", "approve")]);
-    card("STARTED", &holder, ISSUE);
+    card("STARTED", &holder, ISSUE, "approve");
     git_ok(
         &seat.repo,
         &["config", "--local", "ljos.requirePushConsensus", "true"],
@@ -1217,9 +1215,18 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
         ("STARTED", "other-seat", ISSUE),
         ("STARTED", holder.as_str(), "proj-other"),
     ] {
-        card(state, by, sign_for);
+        card(state, by, sign_for, "approve");
         let refused = seat.git_hook_push(&refs, &env);
         assert!(!refused.status.success(), "{}", text_of(&refused));
         assert!(text_of(&refused).contains(ISSUE), "{}", text_of(&refused));
     }
+    seat.vote(&[("inky", "reject")]);
+    card("STARTED", &holder, ISSUE, "reject");
+    let rejected = seat.git_hook_push(&refs, &env);
+    assert!(!rejected.status.success(), "{}", text_of(&rejected));
+    assert!(
+        text_of(&rejected).contains("reject"),
+        "{}",
+        text_of(&rejected)
+    );
 }
