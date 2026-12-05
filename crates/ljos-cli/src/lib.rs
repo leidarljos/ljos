@@ -30864,14 +30864,16 @@ impl Rule {
         format!("warning: {} (ljos rule `{}`)", self.reason, self.pattern)
     }
 
-    /// Whether this rule stops the call. Only the cloud seat push rule
-    /// does: a push to a branch outside the allowlist, a force push, or a
-    /// remote branch or tag delete. A pack, seat, user or policyd rule,
-    /// including one a `policyd_config` would have blocked, is a warning.
-    /// The call runs.
+    /// Whether this rule stops the call. The cloud seat push rule and
+    /// [`session_kill_guard`] do: a push outside the allowlist, a force
+    /// push, a remote branch or tag delete, or a broadcast process kill
+    /// (`kill ... -1`, `killall5`, `loginctl terminate-user`, or
+    /// `nsenter --user` without `--pid` running `kill`/`pkill`). A pack,
+    /// seat, user or policyd rule, including one a `policyd_config` would
+    /// have blocked, is a warning. The call runs.
     #[must_use]
     pub fn blocks(&self) -> bool {
-        cloud::refuses(self)
+        cloud::refuses(self) || session_kill_refuses(self)
     }
 
     /// The reason a runner shows when this rule [blocks](Rule::blocks) the
@@ -32783,6 +32785,10 @@ const SEGMENT_PREFIXES: &[(&str, &[&str])] = &[
             "--monotonic",
             "--boottime",
         ],
+    ),
+    (
+        "nsenter",
+        &["-t", "--target", "-N", "--net-socket", "-W", "--wdns"],
     ),
     (
         "ionice",
@@ -57596,7 +57602,7 @@ fn policy_reading_known(
         if static_clear {
             None
         } else if off {
-            sitting_gate::guard_line(&line, cwd)
+            sitting_gate::guard_line(&line, cwd).or_else(|| session_kill_guard(&line))
         } else {
             static_guard_in(&line, cwd)
         }
@@ -58692,6 +58698,9 @@ fn static_guard_judged(line: &str, cwd: Option<&Path>) -> Option<Rule> {
     if let Some(rule) = sitting_gate::guard_line(line, cwd) {
         return Some(rule);
     }
+    if let Some(rule) = session_kill_guard(line) {
+        return Some(rule);
+    }
     if bookkeep::guard_suspended() {
         return None;
     }
@@ -58739,10 +58748,234 @@ fn static_guard_judged(line: &str, cwd: Option<&Path>) -> Option<Rule> {
     if let Some(rule) = destructive_delete(line) {
         label(rule, line);
     }
-    if local_branch_delete(line) {
-        label("git-branch-delete", line);
+        if local_branch_delete(line) {
+            label("git-branch-delete", line);
+        }
+        None
+    }
+
+const SESSION_KILL_RULE: &str = "session-kill";
+
+fn session_kill_refuses(rule: &Rule) -> bool {
+    rule.pattern == SESSION_KILL_RULE && rule.verdict == "deny"
+}
+
+/// Hard-refuse commands that broadcast signals across the user's host
+/// session (`kill ... -1`, `killall5`, `loginctl terminate-user` /
+/// `kill-user` / `terminate-session` / `kill-session`,
+/// `systemctl --user exit`, and `nsenter --user` without `--pid` running
+/// `kill`/`pkill`/`killall`).
+fn session_kill_guard(line: &str) -> Option<Rule> {
+    let deny = |reason: &str| Rule {
+        pattern: SESSION_KILL_RULE.into(),
+        verdict: "deny".into(),
+        reason: reason.into(),
+    };
+    let lines = nested_lines(line, 0);
+    for part in &lines {
+        for segment in raw_segments(part) {
+            let words = shell_words(&segment);
+            if nsenter_user_without_pid_kills(&words) {
+                return Some(deny(
+                    "nsenter with --user/-U and without --pid/-p stays in the host PID namespace; \
+                     add --pid or signal the specific child PID directly",
+                ));
+            }
+            let (at, _) = prefix_end(&words);
+            let cmd = &words[at..];
+            let Some(first) = cmd.first() else {
+                continue;
+            };
+            match base_name(first) {
+                "kill" if kill_targets_minus_one(cmd) => {
+                    return Some(deny(
+                        "kill targeting PID -1 broadcasts to every process owned by this user and \
+                         destroys the host session; pass explicit child PIDs instead",
+                    ));
+                }
+                "killall5" => {
+                    return Some(deny(
+                        "killall5 signals every process on the host; pass explicit child PIDs instead",
+                    ));
+                }
+                "loginctl" if loginctl_terminates_session(cmd) => {
+                    return Some(deny(
+                        "loginctl session/user termination tears down the desktop session",
+                    ));
+                }
+                "systemctl" if systemctl_exits_user_manager(cmd) => {
+                    return Some(deny(
+                        "systemctl --user exit tears down the desktop user manager",
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
     None
+}
+
+fn nsenter_user_without_pid_kills(words: &[String]) -> bool {
+    let Some(ns_idx) = words
+        .iter()
+        .position(|w| base_name(w) == "nsenter")
+    else {
+        return false;
+    };
+    let mut has_user = false;
+    let mut has_pid = false;
+    let mut i = ns_idx + 1;
+    while let Some(w) = words.get(i).map(String::as_str) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        if w == "--user" || w.starts_with("--user=") {
+            has_user = true;
+        } else if w == "--pid"
+            || w.starts_with("--pid=")
+            || w == "--all"
+        {
+            has_pid = true;
+        } else if !w.starts_with("--") {
+            let flags = &w[1..];
+            if flags.starts_with('t') || flags.starts_with('N') || flags.starts_with('W') {
+                if flags.len() == 1 {
+                    i += 2;
+                    continue;
+                }
+            } else {
+                if flags.contains('U') {
+                    has_user = true;
+                }
+                if flags.contains('p') || flags.contains('a') {
+                    has_pid = true;
+                }
+            }
+        } else if matches!(w, "--target" | "--net-socket" | "--wdns") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if !has_user || has_pid {
+        return false;
+    }
+    let rest = &words[i..];
+    let Some(prog) = rest.first().map(|s| base_name(s)) else {
+        return false;
+    };
+    if matches!(prog, "kill" | "pkill" | "killall" | "skill" | "killall5") {
+        return true;
+    }
+    if SHELLS.contains(&prog) {
+        let joined = join_shell_words(rest);
+        if let Some(inner) = shell_c_script(&joined) {
+            for seg in raw_segments(&inner) {
+                let iw = shell_words(&seg);
+                let (at, _) = prefix_end(&iw);
+                if iw
+                    .get(at)
+                    .is_some_and(|h| matches!(base_name(h), "kill" | "pkill" | "killall" | "skill" | "killall5"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn kill_targets_minus_one(cmd: &[String]) -> bool {
+    let mut opts = true;
+    let mut saw_sig = false;
+    let mut i = 1;
+    while i < cmd.len() {
+        let w = cmd[i].as_str();
+        if opts {
+            if w == "--" {
+                opts = false;
+                i += 1;
+                continue;
+            }
+            if w == "-l"
+                || w == "-L"
+                || w == "--list"
+                || w == "--table"
+                || w.starts_with("--list=")
+            {
+                return false;
+            }
+            if matches!(w, "-s" | "-n" | "--signal" | "-q" | "--queue") {
+                saw_sig = true;
+                i += 2;
+                continue;
+            }
+            if w.starts_with("--signal=") || w.starts_with("--queue=") {
+                saw_sig = true;
+                i += 1;
+                continue;
+            }
+            if w == "--timeout" {
+                i += 3;
+                continue;
+            }
+            if w == "-1" {
+                if saw_sig || i + 1 == cmd.len() {
+                    return true;
+                }
+                saw_sig = true;
+                i += 1;
+                continue;
+            }
+            if w.starts_with('-') && w.len() > 1 {
+                if !matches!(w, "-v" | "--verbose" | "-a" | "--all" | "-p" | "--pid") {
+                    saw_sig = true;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if w == "-1" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn loginctl_terminates_session(cmd: &[String]) -> bool {
+    cmd.iter().skip(1).any(|w| {
+        matches!(
+            w.as_str(),
+            "terminate-user" | "kill-user" | "terminate-session" | "kill-session"
+        )
+    })
+}
+
+fn systemctl_exits_user_manager(cmd: &[String]) -> bool {
+    let has_user = cmd.iter().skip(1).any(|w| w == "--user");
+    if !has_user {
+        return false;
+    }
+    let mut sub = None;
+    let mut arg = None;
+    for w in cmd.iter().skip(1) {
+        if w.starts_with('-') {
+            continue;
+        }
+        if sub.is_none() {
+            sub = Some(w.as_str());
+        } else if arg.is_none() {
+            arg = Some(w.as_str());
+        }
+    }
+    matches!(sub, Some("exit"))
+        || (matches!(sub, Some("isolate" | "start"))
+            && matches!(arg, Some("exit.target" | "shutdown.target" | "systemd-exit.service")))
 }
 
 /// Whether `line` deletes a branch in this checkout: `git branch` with
@@ -58950,6 +59183,11 @@ pub fn policyd_reason(token: &str) -> String {
         "raw-disk" => {
             "this writes to a raw disk device and can destroy a filesystem. Ask the person to \
              run it"
+        }
+        "session-kill" => {
+            "this signals every process in the host user session (`kill -1`, `killall5`, \
+             `loginctl terminate-user`, or `nsenter --user` without `--pid`). Pass explicit \
+             child PIDs instead"
         }
         "chmod-setuid" => {
             "a setuid bit lets anyone run the file as its owner. Ask the person if the file \
@@ -90833,6 +91071,84 @@ lesson, due yesterday, seat ada
             assert!(
                 !note.contains("git-branch-delete"),
                 "{line} is not a local branch delete: {note}"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_session_kill_commands_block_on_every_runner_and_targeted_signals_run() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let home = SeatDir::new("session-kill");
+        let _env = HoldEnv::set(&[
+            ("HOME", home.path().to_str().unwrap()),
+            ("XDG_DATA_HOME", home.path().join("data").to_str().unwrap()),
+            ("LJOS_OFF", "0"),
+        ]);
+        for line in [
+            "nsenter --preserve-credentials --user -t 2029514 sh -c 'kill -TERM -1'",
+            "nsenter --user -t 2029514 pkill tailscaled",
+            "nsenter -U -t 1234 killall tailscaled",
+            "kill -TERM -1",
+            "kill -9 -1",
+            "kill -s KILL -1",
+            "kill --signal=TERM -1",
+            "kill -- -1",
+            "kill -1",
+            "kill -1 -1",
+            "/usr/bin/kill -15 -1",
+            "sh -c 'kill -TERM -1'",
+            "killall5 -15",
+            "loginctl terminate-user rgoswami",
+            "loginctl kill-session 4",
+            "systemctl --user exit",
+            "systemctl --user isolate exit.target",
+        ] {
+            let rule = static_guard(line).unwrap_or_else(|| panic!("{line} must be refused"));
+            assert!(rule.blocks(), "{line} must hard-block: {rule:?}");
+            let cursor_out = hook_output_ruled(
+                &HookCall {
+                    event: "PreToolUse".into(),
+                    cue: line.into(),
+                    session: None,
+                    shape: HookShape::CursorShell,
+                },
+                "",
+                Some(&rule),
+            );
+            assert!(answer_denies(&cursor_out), "{line}: {cursor_out}");
+            let claude_out = hook_output_ruled(
+                &HookCall {
+                    event: "PreToolUse".into(),
+                    cue: line.into(),
+                    session: None,
+                    shape: HookShape::Asks,
+                },
+                "",
+                Some(&rule),
+            );
+            assert!(answer_denies(&claude_out), "{line}: {claude_out}");
+        }
+
+        for safe in [
+            "kill -0 12345",
+            "kill -TERM 12345",
+            "kill -9 12345 67890",
+            "kill -1 12345",
+            "kill -TERM -12345",
+            "kill -l",
+            "kill -l 9",
+            "pkill -9 -P 12345",
+            "nsenter --preserve-credentials --user --pid -t 2029514 sh -c 'pkill tailscaled'",
+            "nsenter -U -p -t 2029514 pkill tailscaled",
+            "nsenter -a -t 2029514 pkill tailscaled",
+            "systemctl --user status pipewire.service",
+            "loginctl show-session 4",
+        ] {
+            let rule = static_guard(safe);
+            assert!(
+                rule.as_ref().is_none_or(|r| !r.blocks()),
+                "{safe} should not be blocked: {rule:?}"
             );
         }
     }
