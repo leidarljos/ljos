@@ -7333,8 +7333,8 @@ ticked day-ord2\n";
 
     #[test]
     fn timed_out_guard_returns_a_refusal_and_retry_instruction() {
-        let ServerResult::CallToolResult(result) =
-            bound_tool_error("ljos_guard_check", "ljos_guard_check timed out".into())
+        let CallToolResponse::Complete(result) =
+            bound_call_error("ljos_guard_check", "ljos_guard_check timed out".into())
         else {
             panic!("expected a tool result");
         };
