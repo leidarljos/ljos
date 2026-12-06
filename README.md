@@ -52,7 +52,7 @@ When agents disagree, each casts a vote, and `ljos consensus` settles it.
 Search uses a local encoder when one is installed. A judge, an optional model that decides which lessons bear on a prompt, sees your text only when a person configures one.
 `ljos onboard --example` lists the runners, the coding agents ljos can register with, among them Claude Code, Codex and Cursor.
 
-- 10,995 tokens for the 22 core Model Context Protocol (MCP) tools, against 25,499 for all 59 ([measurements/mcp-size.txt](measurements/mcp-size.txt)). MCP is how an agent calls ljos as a tool.
+- 10,996 tokens for the 22 core Model Context Protocol (MCP) tools, against 25,500 for all 59 ([measurements/mcp-size.txt](measurements/mcp-size.txt)). MCP is how an agent calls ljos as a tool.
 - 139.1 ms warm prompt hook median on 10,000 live lessons, down from 196.3 ms, with the same output ([measurements/hook-latency.txt](measurements/hook-latency.txt), `prompt-hook.rows-10000.after`).
 - The duplicate check merged 0 of 186 near-topic lesson pairs and found 12 of 78 duplicate pairs ([measurements/lesson-duplicates.txt](measurements/lesson-duplicates.txt)).
 - packset, the program that stores and searches lessons, publishes a LongMemEval_S session retrieval run ([packset explanation](https://leidarljos.github.io/packset/explanation.html)). That page records the figures. This tree does not. The run scores retrieval, not answer accuracy.
@@ -71,7 +71,7 @@ Basic Memory is a shared notebook of Markdown. ljos's memory is short claims wit
 Letta gives the agent tools to edit its own memory. ljos has no model in that loop.
 Of these, the ljos docs are the ones that describe a ballot per agent, a settle, and a handover the receiver checks before import.
 
-Against Linear, a CLAUDE.md file or plain GitHub issues, ljos adds a claim that refuses a second holder and a lesson that comes back when a prompt bears on it. Each of the three is better at something ljos does not do.
+Against Linear, a repository instruction file or plain GitHub issues, ljos adds a claim that refuses a second holder and a lesson that comes back when a prompt bears on it. Each of the three is better at something ljos does not do.
 [Why ljos, and when not](https://leidarljos.github.io/ljos/compare.html#against-linear-claude-md-memory-files-and-github-issues) says where.
 
 [How ljos compares](https://leidarljos.github.io/ljos/compare.html) has the full table, the licences, and a link to each tool's own docs, read on 2026-11-10.
@@ -267,7 +267,7 @@ tools, guard and memory first: `rule`, `prefer`, `remember`,
 `search`, `start`, `guard_check`, `file`, `options`, `note`, `recall`, `show`, `ready`, `sitting`,
 `finish`, `claim`, `release`, `send`, `inbox`, `reply`, `vote`, `consensus` and
 `doctor`, each with the prefix `ljos_`. `measurements/mcp-size.txt` records
-10,995 tokens for the core set against 25,499 for all fifty-nine.
+10,996 tokens for the core set against 25,500 for all fifty-nine.
 `LJOS_MCP_TOOLS=all` lists every tool.
 
 ```json
@@ -325,7 +325,7 @@ The official MCP Registry lists the server from the crates.io page of `ljos`, an
 | Page | Answer |
 |---|---|
 | [What ljos does](https://leidarljos.github.io/ljos/introduction.html) | Features and every measured number |
-| [How ljos compares](https://leidarljos.github.io/ljos/compare.html) | beads, Mem0, Letta, Zep, Basic Memory, git-bug, Linear, CLAUDE.md, GitHub issues |
+| [How ljos compares](https://leidarljos.github.io/ljos/compare.html) | beads, Mem0, Letta, Zep, Basic Memory, git-bug, Linear, repository instruction files, GitHub issues |
 | [Getting started](https://leidarljos.github.io/ljos/getting-started.html) | Tutorial: install, remember, search, a ticket, a second seat |
 | [How-to guides](https://leidarljos.github.io/ljos/howto.html) | One task a page: runners, memory, sittings, votes, handover |
 | [Two agents on one repository](https://leidarljos.github.io/ljos/howto-agents.html) | The seat each session gets, mail between them, and how they split the tickets |
