@@ -53907,7 +53907,13 @@ impl CommitLock {
             return match Self::acquire_by(path, deadline) {
                 Some(lock) => lock,
                 None => {
-                    tool_bound::mark_failed("lock timed out");
+                    // A wall the caller armed can end while the tool bound
+                    // still has time. The time that remains keeps the call open.
+                    // `acquire_by` returns after its deadline, so a miss caused
+                    // by the tool bound itself leaves `remaining` at zero.
+                    if tool_bound_is_spent() {
+                        tool_bound::mark_failed("lock timed out");
+                    }
                     Self(None)
                 }
             };
@@ -63392,6 +63398,9 @@ fn tool_bound_is_spent() -> bool {
 /// Record a spent tool bound, and exit on `stall` only for the CLI.
 ///
 /// `call_deadline::stop` runs when `exit_cli` is set and no tool bound is armed.
+/// A thread wall that has run out, with no tool bound, passes `exit_cli`
+/// false, so the stall returns to the caller. A call cap that still fits
+/// in that wall keeps the exit.
 /// `tool_bound::mark_failed` runs when `tool_spent` is set.
 fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture {
     if tool_spent {
@@ -63406,19 +63415,31 @@ fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture 
 /// The CLI exits on a tracker write that did not land, and on a wait that
 /// was the shared call cap.
 /// An armed tool bound returns the stall.
-/// A thread wall skips the retry when `wall_left` is shorter than the wait,
-/// the minimum of the caller deadline and the call cap.
+/// A thread wall that has run out, with no tool bound, returns the stall
+/// to the caller. A call cap that still fits in the wall keeps the exit.
+/// A thread wall also skips the retry when `wall_left` is shorter than the
+/// wait, the minimum of the caller deadline and the call cap.
 /// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
 /// The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
-/// Unarmed, this exit then sees the first attempt's line.
+/// With no wall and no tool bound, this exit sees the first attempt's line.
 fn cli_exits_on_stall(line: &str, requested: std::time::Duration) -> bool {
     if tool_bound::armed() {
         return false;
     }
-    if line.contains("the tracker was not written") || line.contains("the note was not written") {
+    // The sitting's claim wall is shorter than the call cap, so it runs
+    // out first. The stall goes back to the caller and the sitting records
+    // its local claim. A longer wall, such as finish's, still exits when
+    // the call cap fits inside it. `call_deadline::stop` stays on the CLI
+    // path when no wall is armed.
+    let cap = call_deadline::timeout();
+    let wall_spent = WALL_DEADLINE.with(|cell| cell.get().is_some())
+        && wall_left().is_none_or(|left| left < cap);
+    if !wall_spent
+        && (line.contains("the tracker was not written")
+            || line.contains("the note was not written"))
+    {
         return true;
     }
-    let cap = call_deadline::timeout();
     requested >= cap && wall_left().map(|left| left >= cap).unwrap_or(true)
 }
 

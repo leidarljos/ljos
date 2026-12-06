@@ -83,11 +83,19 @@ impl Board {
     }
 
     fn claims(&self) -> usize {
+        self.log_lines("claim")
+    }
+
+    fn log_lines(&self, word: &str) -> usize {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
-            .filter(|line| line == &"claim")
+            .filter(|line| *line == word)
             .count()
+    }
+
+    fn set_vissue(&self, body: &str) {
+        script(self.dir.path(), "vissue", body);
     }
 
     fn ljos(&self, args: &[&str]) -> (Output, Duration) {
@@ -302,6 +310,37 @@ fn a_foreign_tag_is_not_read_back_as_this_claim() {
     assert!(
         !org.contains("saddle@mine"),
         "this sitting wrote its own tag:\n{org}"
+    );
+}
+
+/// `vissue claim` says `already DONE` and `vissue update` sleeps past the
+/// sitting's wall. The update hands its stall line back, and the sitting
+/// reaches the local claim instead of exiting.
+#[test]
+fn a_sitting_reaches_its_local_claim_when_update_passes_the_wall() {
+    let board = Board::new("exit 0");
+    let root = board.root.display();
+    board.set_vissue(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n  identity)\n    printf '%s\\n' 'vissue test' 'root={root}' 'prefix=Software' ;;\n  claim)\n    printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    echo 'already DONE' >&2\n    exit 1 ;;\n  update)\n    printf '%s\\n' update >> \"$CLAIM_LOG\"\n    exec sleep 30 ;;\n  *) exit 0 ;;\nesac\n",
+    ));
+    let (sitting, took) = board.ljos(&["sitting", &board.issue]);
+    let said = text_of(&sitting);
+    assert!(
+        took < Duration::from_secs(45),
+        "wall update waited {took:?}\n{said}"
+    );
+    assert!(
+        sitting.status.success(),
+        "the update exited the sitting\n{said}"
+    );
+    assert!(board.log_lines("update") >= 1, "update was not run\n{said}");
+    assert!(
+        said.contains("claim-pending:") || said.contains("claim graph did not answer"),
+        "the sitting did not reach its local claim\n{said}"
+    );
+    assert!(
+        board.claims() >= 2,
+        "the local claim did not run vissue claim\n{said}"
     );
 }
 
