@@ -70,9 +70,14 @@ const SLOT_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 /// the read.
 const SLOT_HISTORY_PARTIAL: &str = "slot history: partial";
 
-/// Commits named in one `git grep`. One process per commit spent the slice
-/// starting git. Sixty-four keeps a stopped batch to those commits unread
-/// on the next vote, and the argument list stays short of a page.
+/// Commits diffed in one `git diff-tree` batch. Walking changed blobs
+/// avoids scanning unchanged files on every commit while still resuming
+/// cleanly on the saved row index when the budget stops the walk.
+const TREE_DIFF_BATCH: usize = 512;
+
+/// Commits named in one `git grep`. Used only for verifying a single tip
+/// (`head_holds`) or the parents of a commit whose diff actually touched a
+/// blob carrying [`SLOT_LINE`].
 const TREE_GREP_BATCH: usize = 64;
 
 // Tests stop the lookup after this many tree reads. `None` uses the wall
@@ -594,9 +599,9 @@ enum Holds {
     Unreadable,
 }
 
-/// How far the commits could be read. [`Holds::Unreadable`] is a git error,
-/// not a commit that lacks the note.
-fn mark_holds(
+/// How far the commits could be read, honoring only the wall-clock deadline.
+/// [`Holds::Unreadable`] is a git error, not a commit that lacks the note.
+fn mark_holds_uncounted(
     root: &Path,
     commits: &[String],
     has: &mut BTreeMap<String, bool>,
@@ -612,17 +617,14 @@ fn mark_holds(
         if Instant::now() >= deadline {
             return Holds::Budget;
         }
-        let allow = take_tree_reads(rest.len().min(TREE_GREP_BATCH));
-        if allow == 0 {
-            return Holds::Budget;
-        }
+        let allow = rest.len().min(TREE_GREP_BATCH);
         let (chunk, tail) = rest.split_at(allow);
         rest = tail;
         if grep_into(root, chunk, has) {
             continue;
         }
         for commit in chunk {
-            if Instant::now() >= deadline || take_tree_reads(1) == 0 {
+            if Instant::now() >= deadline {
                 return Holds::Budget;
             }
             let mut one = BTreeMap::new();
@@ -719,6 +721,7 @@ fn walk_rows(
     }
     note_walk_start(*next);
     let mut has = BTreeMap::new();
+    let mut blob_hits: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut i = *next;
     while i < rows.len() {
         if Instant::now() >= deadline {
@@ -726,38 +729,359 @@ fn walk_rows(
             dedupe_starts(starts);
             return ScanStop::Budget;
         }
-        let end = (i + TREE_GREP_BATCH).min(rows.len());
-        let mut need = Vec::new();
-        for (commit, parents) in &rows[i..end] {
-            if !has.contains_key(commit) {
-                need.push(commit.clone());
-            }
-            for parent in parents {
-                if !has.contains_key(parent) && !need.iter().any(|have| have == parent) {
-                    need.push(parent.clone());
+        let allow = take_tree_reads((rows.len() - i).min(TREE_DIFF_BATCH));
+        if allow == 0 {
+            *next = i;
+            dedupe_starts(starts);
+            return ScanStop::Budget;
+        }
+        let end = i + allow;
+        let chunk_commits: Vec<&str> = rows[i..end]
+            .iter()
+            .map(|(commit, _)| commit.as_str())
+            .collect();
+        let Some(changed_blobs) = diff_new_blobs(root, &chunk_commits) else {
+            *next = i;
+            dedupe_starts(starts);
+            return ScanStop::Unreadable;
+        };
+        let mut unseen = Vec::new();
+        let mut unseen_set = HashSet::new();
+        for blobs in changed_blobs.values() {
+            for oid in blobs {
+                if !blob_hits.contains_key(oid) && unseen_set.insert(oid.clone()) {
+                    unseen.push(oid.clone());
                 }
             }
         }
-        let read = mark_holds(root, &need, &mut has, deadline);
-        while i < end && row_known(&has, &rows[i].0, &rows[i].1) {
-            let (commit, parents) = &rows[i];
-            push_introduction(&has, commit, parents, starts);
-            note_row_walked();
-            i += 1;
-        }
-        if read != Holds::Marked || i < end {
+        if !scan_blobs_for_slot(root, &unseen, &mut blob_hits, deadline) {
             *next = i;
             dedupe_starts(starts);
-            return if read == Holds::Unreadable {
-                ScanStop::Unreadable
-            } else {
+            return if Instant::now() >= deadline {
                 ScanStop::Budget
+            } else {
+                ScanStop::Unreadable
             };
         }
+        let mut candidates = Vec::new();
+        let mut parent_need = Vec::new();
+        for (offset, (commit, parents)) in rows[i..end].iter().enumerate() {
+            let idx = i + offset;
+            let touched_slot = changed_blobs.get(commit).is_some_and(|blobs| {
+                blobs
+                    .iter()
+                    .any(|oid| blob_hits.get(oid).copied().unwrap_or(false))
+            });
+            if touched_slot {
+                has.insert(commit.clone(), true);
+                candidates.push(idx);
+                for parent in parents {
+                    if !has.contains_key(parent) && !parent_need.iter().any(|p| p == parent) {
+                        parent_need.push(parent.clone());
+                    }
+                }
+            }
+        }
+        if !parent_need.is_empty() {
+            // Parents of a commit that added a slot blob must be checked
+            // directly without charging the row-budget counter again, since
+            // `take_tree_reads` already accounted for the rows in this chunk.
+            let read = mark_holds_uncounted(root, &parent_need, &mut has, deadline);
+            if read != Holds::Marked {
+                while i < end {
+                    let (commit, parents) = &rows[i];
+                    if candidates.binary_search(&i).is_ok() {
+                        if !row_known(&has, commit, parents) {
+                            break;
+                        }
+                        push_introduction(&has, commit, parents, starts);
+                    }
+                    note_row_walked();
+                    i += 1;
+                }
+                *next = i;
+                dedupe_starts(starts);
+                return if read == Holds::Unreadable {
+                    ScanStop::Unreadable
+                } else {
+                    ScanStop::Budget
+                };
+            }
+        }
+        for (offset, (commit, parents)) in rows[i..end].iter().enumerate() {
+            let idx = i + offset;
+            if candidates.binary_search(&idx).is_ok() {
+                push_introduction(&has, commit, parents, starts);
+            }
+            note_row_walked();
+        }
+        i = end;
     }
     *next = rows.len();
     dedupe_starts(starts);
     ScanStop::Finished
+}
+
+/// For each commit in `commits`, collect blob object IDs added or modified
+/// relative to its parents (`git diff-tree --stdin -r -c --raw --no-abbrev --root`).
+/// A commit can introduce [`SLOT_LINE`] into a tree whose parents did not hold
+/// it only by introducing a blob that differs from every parent (captured by
+/// `-c` for merges and the single-parent diff for normal or root commits).
+fn diff_new_blobs(root: &Path, commits: &[&str]) -> Option<BTreeMap<String, Vec<String>>> {
+    if commits.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    #[cfg(test)]
+    if tree_reads_fail() {
+        return None;
+    }
+    use std::io::Write as _;
+    let mut child = ballot_sig::git_history(root)
+        .args([
+            "--no-pager",
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-c",
+            "--raw",
+            "--no-abbrev",
+            "--root",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let input = {
+        let mut buf = String::with_capacity(commits.len() * 41);
+        for c in commits {
+            buf.push_str(c);
+            buf.push('\n');
+        }
+        buf
+    };
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return None;
+    }
+    let mut per_commit: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for raw_line in out.stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b':' {
+            let Some(commit) = current.as_ref() else {
+                continue;
+            };
+            let k = line.iter().take_while(|&&b| b == b':').count();
+            // Combined diff raw line with k leading colons:
+            //   :^k m_1 ... m_k m_new oid_1 ... oid_k oid_new STATUS\tPATH
+            // Split on ASCII whitespace up to the status token.
+            let mut parts = line[k..]
+                .split(|&b| b == b' ' || b == b'\t')
+                .filter(|s| !s.is_empty());
+            let new_mode = parts.nth(k);
+            let new_oid = parts.nth(k);
+            let (Some(new_mode), Some(new_oid)) = (new_mode, new_oid) else {
+                continue;
+            };
+            if new_mode == b"000000" || new_mode == b"160000" {
+                continue;
+            }
+            if new_oid.iter().all(|&b| b == b'0') {
+                continue;
+            }
+            if let Ok(oid_str) = std::str::from_utf8(new_oid) {
+                per_commit
+                    .entry(commit.clone())
+                    .or_default()
+                    .push(oid_str.to_string());
+            }
+        } else if let Ok(sha) = std::str::from_utf8(line) {
+            let sha = sha.trim();
+            if !sha.is_empty() {
+                current = Some(sha.to_string());
+            }
+        }
+    }
+    Some(per_commit)
+}
+
+/// Inspect each blob OID in `oids` via `git cat-file --batch`, recording in
+/// `blob_hits` whether its bytes contain [`SLOT_LINE`]. Returns `false` if
+/// `deadline` expires or git cannot read a requested blob.
+fn scan_blobs_for_slot(
+    root: &Path,
+    oids: &[String],
+    blob_hits: &mut std::collections::HashMap<String, bool>,
+    deadline: Instant,
+) -> bool {
+    if oids.is_empty() {
+        return true;
+    }
+    #[cfg(test)]
+    if tree_reads_fail() {
+        return false;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(4)
+        .min(oids.len());
+    let chunk_len = oids.len().div_ceil(workers);
+    let results: std::sync::Mutex<Option<Vec<(String, bool)>>> =
+        std::sync::Mutex::new(Some(Vec::with_capacity(oids.len())));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for slice in oids.chunks(chunk_len) {
+            let results = &results;
+            let failed = &failed;
+            scope.spawn(move || {
+                let Some(local) = scan_blob_slice(root, slice, deadline, failed) else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                if let Ok(mut guard) = results.lock() {
+                    if let Some(all) = guard.as_mut() {
+                        all.extend(local);
+                    }
+                }
+            });
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(mut guard) = results.lock() else {
+        return false;
+    };
+    let Some(all) = guard.take() else {
+        return false;
+    };
+    for (oid, hit) in all {
+        blob_hits.insert(oid, hit);
+    }
+    true
+}
+
+fn scan_blob_slice(
+    root: &Path,
+    oids: &[String],
+    deadline: Instant,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<(String, bool)>> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    if Instant::now() >= deadline || abort.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut child = ballot_sig::git_history(root)
+        .args(["--no-pager", "cat-file", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let input = {
+        let mut buf = String::with_capacity(oids.len() * 41);
+        for oid in oids {
+            buf.push_str(oid);
+            buf.push('\n');
+        }
+        buf
+    };
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+    let needle = SLOT_LINE.as_bytes();
+    let mut out = Vec::with_capacity(oids.len());
+    let mut header = String::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    for expected in oids {
+        if Instant::now() >= deadline || abort.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return None;
+        }
+        header.clear();
+        let n = reader.read_line(&mut header).ok()?;
+        if n == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return None;
+        }
+        let mut parts = header.split_whitespace();
+        let oid = parts.next()?;
+        let kind = parts.next()?;
+        if kind == "missing" {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return None;
+        }
+        let size: usize = parts.next()?.parse().ok()?;
+        let found = stream_contains(&mut reader, size, needle, &mut buf)?;
+        // Consume the single trailing newline emitted by `git cat-file --batch`.
+        let mut lf = [0u8; 1];
+        reader.read_exact(&mut lf).ok()?;
+        let key = if oid == expected {
+            expected.clone()
+        } else {
+            oid.to_string()
+        };
+        out.push((key, found));
+    }
+    drop(reader);
+    let status = child.wait().ok()?;
+    let _ = writer.join();
+    if !status.success() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Stream `size` bytes from `reader` and report whether `needle` appears
+/// anywhere inside them, keeping a bounded overlap across chunks so large
+/// binary blobs do not spike memory.
+fn stream_contains<R: std::io::Read>(
+    reader: &mut R,
+    mut remaining: usize,
+    needle: &[u8],
+    buf: &mut [u8],
+) -> Option<bool> {
+    if needle.is_empty() {
+        return Some(true);
+    }
+    let overlap = needle.len().saturating_sub(1);
+    let mut carry = 0usize;
+    let mut found = false;
+    while remaining > 0 {
+        let cap = buf.len().saturating_sub(carry);
+        let want = remaining.min(cap);
+        reader.read_exact(&mut buf[carry..carry + want]).ok()?;
+        remaining -= want;
+        let filled = carry + want;
+        if !found
+            && filled >= needle.len()
+            && buf[..filled].windows(needle.len()).any(|w| w == needle)
+        {
+            found = true;
+        }
+        if remaining > 0 && overlap > 0 {
+            let keep = filled.min(overlap);
+            buf.copy_within(filled - keep..filled, 0);
+            carry = keep;
+        } else {
+            carry = 0;
+        }
+    }
+    Some(found)
 }
 
 /// Introductions in commit-id order, resuming at `next`. `next` advances
@@ -2997,6 +3321,54 @@ mod tests {
         assert!(
             !stood_in(&repo, &at, "newseat", "kk").unwrap(),
             "a pin added after slots began stood: {at:?}"
+        );
+    }
+
+    /// An evil merge that adds a slot note in the merge commit itself, when
+    /// neither parent held a slot note, is still detected as an introduction.
+    #[test]
+    fn an_evil_merge_introducing_a_slot_is_detected() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::env::set_var("XDG_STATE_HOME", &state);
+        let repo = root.path().join("repo");
+        init_repo(&repo);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("issues.org"), "board\n").unwrap();
+        commit_all(&repo, "root");
+        let root_sha = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(&repo, &["checkout", "-q", "-b", "side", &root_sha]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("side-work"), "s\n").unwrap();
+        commit_all(&repo, "side work");
+        let side_sha = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(&repo, &["checkout", "-q", "main"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("main-work"), "m\n").unwrap();
+        commit_all(&repo, "main work");
+        let main_sha = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(&repo, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("evil-slot"), "Note: \"slot: evil\"\n").unwrap();
+        commit_all(&repo, "evil merge");
+        let at = starts_in(&repo).unwrap().expect("a git tracker");
+        assert!(
+            at.iter().any(|parents| parents == &vec![main_sha.clone(), side_sha.clone()]),
+            "evil merge introduction missing: {at:?}"
         );
     }
 }
