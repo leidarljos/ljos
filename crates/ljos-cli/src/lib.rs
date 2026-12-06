@@ -51866,8 +51866,13 @@ fn clear_claim_pending(issue: &str) {
 }
 
 /// Try the stamp a sitting left as `claim-pending`. Empty when nothing
-/// was waiting. On success the line is the claim. On another miss the
-/// line is `claim-pending` again and the file stays.
+/// was waiting, and empty when the tracker already shows the claim under
+/// the same holder. That holder match clears the file and leaves both
+/// `vissue claim` and the claim-graph claim uncalled, including when the
+/// pending reason is `the claim graph did not answer`. Finish releases the
+/// tracker claim on the next step, so the graph write ends with that
+/// release. On success the line is the claim. On another miss the line is
+/// `claim-pending` again and the file stays.
 #[must_use]
 pub fn retry_pending_claim(issue: &str) -> String {
     let Some(path) = claim_pending_path(issue) else {
@@ -51878,6 +51883,10 @@ pub fn retry_pending_claim(issue: &str) -> String {
     };
     let assignee = text.lines().next().unwrap_or("").trim();
     if assignee.is_empty() {
+        return String::new();
+    }
+    if claim_held_by(issue, assignee) {
+        clear_claim_pending(issue);
         return String::new();
     }
     let bound = arm_wall_budget_for(
@@ -52047,7 +52056,12 @@ fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
         Err(err) => Err(err),
     };
     WALL_DEADLINE.with(|cell| cell.set(previous));
-    stamped
+    // The stopped `vissue claim` can already have written the ticket.
+    // That write is the claim. This read uses the time still left.
+    match stamped {
+        Err(_) if claim_held_by(node, assignee) => Ok(()),
+        other => other,
+    }
 }
 
 /// Tracker and deed store. A sitting cannot open without them. The claim
@@ -62838,10 +62852,38 @@ fn tracker_retry_line(retries: usize) -> String {
     }
 }
 
-fn note_landed(issue: &str, text: &str) -> bool {
-    let Ok(card) = tracker_show_json(issue) else {
+/// Whether a timed-out `vissue note` or `vissue claim` is already on the ticket.
+///
+/// The read is one [`tracker_show_json`], the same card as `vissue show --json`,
+/// and it stops when `left` of the retry budget is gone. A note matches the
+/// newest logbook note. A claim matches a ticket that is `STARTED` under the
+/// same holder: [`same_holder`] of the two [`unscoped_holder`] names, and both
+/// names are non-empty. Either one is the write: the caller returns success
+/// and prints nothing extra.
+fn tracker_write_landed(
+    args: &[impl AsRef<str>],
+    identity: Option<&str>,
+    left: std::time::Duration,
+) -> bool {
+    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
+    let issue = args.get(1).map(AsRef::as_ref).unwrap_or("").trim();
+    if issue.is_empty() {
+        return false;
+    }
+    let Some(card) = tracker_show_within(issue, left) else {
         return false;
     };
+    match verb {
+        "note" => {
+            let text = args.get(2).map(AsRef::as_ref).unwrap_or("");
+            !text.trim().is_empty() && note_on_card(&card, text)
+        }
+        "claim" => claim_on_card(&card, identity.unwrap_or("")),
+        _ => false,
+    }
+}
+
+fn note_on_card(card: &Value, text: &str) -> bool {
     let latest = card["logbook"]
         .as_array()
         .into_iter()
@@ -62853,6 +62895,48 @@ fn note_landed(issue: &str, text: &str) -> bool {
         })
         .max_by_key(|(ts, _)| ts.to_string());
     latest.is_some_and(|(_, note)| note.trim() == text.trim())
+}
+
+/// A `STARTED` ticket counts when `CLAIMED_BY` and the identity are the same
+/// holder. Two `@`-tags of one seat stay apart: this does not call
+/// [`same_claimed_seat`].
+fn claim_on_card(card: &Value, identity: &str) -> bool {
+    let state = card["state"].as_str().unwrap_or("").trim();
+    let held = card["claimed_by"].as_str().unwrap_or("").trim();
+    let issue = card["id"].as_str().unwrap_or("").trim();
+    let held_name = unscoped_holder(held, issue);
+    let identity_name = unscoped_holder(identity, issue);
+    state == "STARTED"
+        && !held_name.is_empty()
+        && !identity_name.is_empty()
+        && same_holder(held_name, identity_name)
+}
+
+/// [`tracker_show_json`] for `issue`, given up when `left` runs out.
+/// A ticket that does not parse in that time counts as unread, so the
+/// caller retries or fails instead of waiting out the rest of the budget.
+fn tracker_show_within(issue: &str, left: std::time::Duration) -> Option<Value> {
+    if left < std::time::Duration::from_millis(1) {
+        return None;
+    }
+    let issue = issue.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(tracker_show_json(&issue).ok());
+    });
+    rx.recv_timeout(left).ok().flatten()
+}
+
+/// How long one holder read may take. An armed wall or tool bound supplies
+/// that time. Otherwise the retry budget does.
+fn claim_read_left() -> std::time::Duration {
+    wall_left().unwrap_or_else(tracker_retry_budget)
+}
+
+/// Whether the tracker shows `issue` as `STARTED` under `holder`.
+/// The read stops when [`claim_read_left`] runs out.
+fn claim_held_by(issue: &str, holder: &str) -> bool {
+    tracker_show_within(issue, claim_read_left()).is_some_and(|card| claim_on_card(&card, holder))
 }
 
 /// The most bytes one tracker note holds. Every note rewrites the issue's
@@ -62913,15 +62997,6 @@ fn check_vissue_note(bin: &str, args: &[impl AsRef<str>]) -> Result<()> {
     let issue = args[1].as_ref();
     let text: Vec<&str> = args[2..].iter().map(AsRef::as_ref).collect();
     check_note_size(issue, &text.join(" "))
-}
-
-fn tracker_note_already_written(args: &[impl AsRef<str>]) -> bool {
-    if args.first().map(AsRef::as_ref) != Some("note") || args.len() < 3 {
-        return false;
-    }
-    let issue = args.get(1).map(AsRef::as_ref).unwrap_or_default();
-    let text = args.get(2).map(AsRef::as_ref).unwrap_or_default();
-    !issue.trim().is_empty() && !text.trim().is_empty() && note_landed(issue, text)
 }
 
 /// How long [`run_captured`] waits. A habitat that never exits used to
@@ -63403,11 +63478,13 @@ fn capture_child(
     if let Some(seat) = checked_seat() {
         cmd.env("LJOS_SEAT", &seat);
     }
-    if let Some(who) = identity
+    // The same name `vissue claim` stores in `CLAIMED_BY`. The read-back
+    // after a timeout compares the ticket to this, not to a later seat.
+    let who = identity
         .map(str::to_string)
         .or_else(|| seated().map(|s| s.seat))
-        .or_else(checked_seat)
-    {
+        .or_else(checked_seat);
+    if let Some(who) = &who {
         cmd.env("VISSUE_AGENT", who);
     }
     // The configured tracker first, then the layout that holds the id.
@@ -63510,6 +63587,21 @@ fn capture_child(
                             false,
                         );
                     }
+                    // A note or a claim the stopped child already wrote is
+                    // the write. The read uses the retry budget that is left,
+                    // and an armed tool bound caps that wait. It runs before
+                    // a retry and before the stall, including when the thread
+                    // wall spent the child clock.
+                    let left = retry_budget.saturating_sub(retry_start.elapsed());
+                    let read_for = tool_bound::remaining()
+                        .map(|tool| left.min(tool))
+                        .unwrap_or(left);
+                    if retryable && tracker_write_landed(args, who.as_deref(), read_for) {
+                        return Capture::Ready(Said {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
                     // `FiredClock::Child` is the retry arm.
                     // A thread wall skips this retry when `wall_left` is
                     // shorter than the wait.
@@ -63518,12 +63610,6 @@ fn capture_child(
                     // For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
                     // The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
                     if limit.clock == FiredClock::Child && retryable && retries < 2 {
-                        if tracker_note_already_written(args) {
-                            return Capture::Ready(Said {
-                                stdout: String::new(),
-                                stderr: String::new(),
-                            });
-                        }
                         let backoff = std::time::Duration::from_millis(120 * (1u64 << retries));
                         // The next attempt reads `wall_left` again.
                         // This attempt is the last one when the backoff plus
