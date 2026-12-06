@@ -3,6 +3,8 @@
 //! that name replaces the earlier one. A session id is recorded with the
 //! ballot. A ballot with no session id is still recorded.
 
+pub(crate) mod signed_release;
+
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::BTreeMap;

@@ -1181,6 +1181,9 @@ pub struct ConsensusArgs {
     /// The issue's tracker id, as `ljos_ready` prints it, such as `proj-1a2b`.
     #[serde(alias = "id")]
     pub issue: String,
+    /// Checkout whose protected branches and quorum to read. Defaults to the server's working directory.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     /// Also run the tracker's own settle, whose numbers can differ from the
     /// model crate's once trust rows exist.
     #[serde(default)]
@@ -3613,7 +3616,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this after the ballots are in. The first line says whether a push citing this issue passes, counting every named ballot, a persona ballot and a judge ballot included, and naming the ballots it counted. Then comes the weighted settle over every ballot, which is advice. Act on the shares when polarization is about zero and two or more options were named. When polarization is away from zero, the mean is not a position the group reached. When the ballots still split, the reading names the open objection children. A round count does not close the issue. Pass compare to add the tracker's own settle.",
+        description = "Call this after the ballots are in. The verdict reports the ballot choice and the checkout's protected push decision. The citation names the counted seats. Its JSON includes push_cite and protected_push. The weighted settle is advice. Act on the shares when polarization is near zero and two or more options were named. Otherwise the mean need not be a position the seats share. Unresolved objections remain listed. Pass compare to add the tracker's own settle.",
         annotations(title = "Consensus", read_only_hint = true, open_world_hint = false)
     )]
     async fn ljos_consensus(
@@ -3662,14 +3665,18 @@ impl LjosServer {
         .map_err(refused)?;
         ljos_cli::bind_settle_ballots(&mut steps, &ballots);
         let mut out = Vec::new();
-        let (gate, gate_json) =
+        let (gate, mut reading) =
             ljos_cli::push_cite_reading_on_roster(&args.issue, &ballots, &ljos_cli::seat_name());
+        let cwd = args.cwd.or_else(|| ljos_cli::process_cwd().ok());
+        let (protected, decision) = ljos_cli::protected_push_reading(&args.issue, cwd.as_deref());
+        let verdict = ljos_cli::consensus_verdict(&reading, &decision);
+        reading["protected_push"] = decision;
         out.push(Said {
-            text: gate,
+            text: format!("{verdict}{gate}{protected}"),
             aside: None,
         });
         out.push(Said {
-            text: gate_json.to_string(),
+            text: reading.to_string(),
             aside: None,
         });
         // The CLI does the same: the named outcomes show which voters
@@ -5432,7 +5439,7 @@ fn explained_bound(line: String) -> String {
 fn bound_call_error(tool: &str, line: String) -> rmcp::model::CallToolResponse {
     CallToolResult::error(vec![
         ContentBlock::text(explained_bound(line)),
-        ContentBlock::text(next_step(tool)),
+        ContentBlock::text(failure_next(tool)),
     ])
     .into()
 }
@@ -7317,6 +7324,20 @@ ticked day-ord2\n";
             .await
             .expect("a commit is not refused");
         assert_eq!(out.0.verdict, "allow");
+    }
+
+    #[test]
+    fn timed_out_guard_returns_a_refusal_and_retry_instruction() {
+        let ServerResult::CallToolResult(result) =
+            bound_tool_error("ljos_guard_check", "ljos_guard_check timed out".into())
+        else {
+            panic!("expected a tool result");
+        };
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.content[1].as_text().unwrap().text,
+            failure_next("ljos_guard_check")
+        );
     }
 
     #[tokio::test]

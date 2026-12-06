@@ -1693,3 +1693,62 @@ fn doctor_all_formats_unset_git_hooks_with_backticks_and_so_run() {
         "{report}"
     );
 }
+
+#[test]
+fn repo_install_chains_only_the_selected_pre_push_from_a_subdirectory() {
+    let hab = Hab::new("repo-hook-install");
+    let hooks = hab.repo.join(".project-hooks");
+    let nested = hab.repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let path = hooks.join("pre-push");
+    write_hook(&path, "cat > received-refs\n");
+    hab.git(
+        &hab.repo,
+        &["config", "--local", "core.hooksPath", ".project-hooks"],
+    );
+    let config = fs::read(hab.repo.join(".git/config")).unwrap();
+    let invoke = || hab.ljos_in(&nested, &["git-hooks", "install-repo-push"], None, &[]);
+    let out = invoke();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let installed = fs::read_to_string(&path).unwrap();
+    assert!(installed.starts_with("#!/bin/sh\n# ljos:begin git-hook\n"));
+    assert!(installed.ends_with("cat > received-refs\n"));
+    assert!(invoke().status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), installed);
+    assert_eq!(fs::read_dir(hooks).unwrap().count(), 1);
+    assert_eq!(fs::read(hab.repo.join(".git/config")).unwrap(), config);
+}
+
+#[test]
+fn repo_install_leaves_an_external_hook_directory_untouched() {
+    let hab = Hab::new("external-hook-refusal");
+    let outside = hab.root.join("external");
+    let hook = outside.join("pre-push");
+    let body = "exit 0\n";
+    write_hook(&hook, body);
+    let original = fs::read(&hook).unwrap();
+    hab.git(
+        &hab.repo,
+        &[
+            "config",
+            "--local",
+            "core.hooksPath",
+            outside.to_str().unwrap(),
+        ],
+    );
+    let out = ljos_cli::program(env!("CARGO_BIN_EXE_ljos"))
+        .unwrap()
+        .args(["git-hooks", "install-repo-push"])
+        .current_dir(&hab.repo)
+        .env_clear()
+        .envs(hab.base_env())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("outside the checkout"));
+    assert_eq!(fs::read(hook).unwrap(), original);
+}

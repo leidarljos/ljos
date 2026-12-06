@@ -4186,6 +4186,9 @@ mod tests {
     #[test]
     fn two_importers_leave_one_receipt() {
         let _env_read = crate::test_env_read_lock();
+        // A reachable pack takes the row and leaves a `posted-` mark beside
+        // the receipt; this counts the import's own receipts.
+        let _env = pack_aside();
         let (_dir, target) = place("race");
         let bytes = header_and_row("host-a", "seat-a", "shared firing", "2026-02-02T00:00:00Z");
         let place_a = target.clone();
@@ -4197,10 +4200,11 @@ mod tests {
         let a = a.join().unwrap().unwrap();
         let b = b.join().unwrap().unwrap();
         assert_eq!(a.import_id, b.import_id);
-        let receipts = std::fs::read_dir(slot_dir(&target, &a.import_id).join("receipts"))
+        let receipts: Vec<_> = std::fs::read_dir(slot_dir(&target, &a.import_id).join("receipts"))
             .unwrap()
-            .count();
-        assert_eq!(receipts, 1);
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
     }
 
     #[test]

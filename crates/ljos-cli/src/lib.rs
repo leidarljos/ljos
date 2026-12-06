@@ -109,6 +109,7 @@ pub use output::{emit_text, say_text, tell_text};
 pub mod admit;
 pub mod ask_pack;
 pub mod ballot_sig;
+mod bound_release;
 pub mod book_queue;
 pub mod bookkeep;
 pub mod brief_rules;
@@ -276,7 +277,8 @@ pub fn skill_text() -> String {
     format!(
         "---\nname: ljos\ndescription: >\n  The seat protocol for vissue, packset, deedar, claimdag and \
 consensus through ljos. On a runner that hides MCP tools, the pack is use_tool \
-ljos__ljos_search, ljos__ljos_remember, and ljos__ljos_prefer. Search the pack \
+ljos__ljos_search, ljos__ljos_remember, and ljos__ljos_prefer, or CallDynamicTool \
+with namespace ljos where the runner lists tool namespaces. Search the pack \
 before answering from memory. Load before any work that touches an issue, a memory, \
 a deed, a claim or a vote.\n---\n\n{}",
         protocol_text()
@@ -1172,7 +1174,9 @@ resume = ["agent", "--continue"]
 name = "grok"
 config = "~/.grok/config.toml"
 marker = "[mcp_servers.ljos]"
-snippet = "\n[mcp_servers.ljos]\ncommand = \"{server}\"\nargs = []\nenabled = true\n"
+# The agent host starts a server with HOME, PATH and little else; the seat
+# records live under XDG_RUNTIME_DIR, which the config expands on load.
+snippet = "\n[mcp_servers.ljos]\ncommand = \"{server}\"\nargs = []\nenabled = true\nenv = { XDG_RUNTIME_DIR = \"${XDG_RUNTIME_DIR}\" }\n"
 skills = "~/.grok/skills"
 # A persona reasoning through this runner resumes the latest session of
 # its home directory with this argv.
@@ -5349,7 +5353,14 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     if named_slug.is_empty() || named_slug == "runner" || omitted_actor_name(&named_slug) {
         return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
     }
-    let known = seat_roster(&named_slug);
+    // A seat in the configured roster already has an authoritative name.
+    // Only an unlisted seat needs the historical claim holders.
+    let roster = tracker_roster();
+    let known = if roster.contains(&named_slug) {
+        roster
+    } else {
+        seat_roster(&named_slug)
+    };
     // The initialized connection names its own seat even when this tracker
     // has only historical holders. A different name still needs the roster.
     let slug = if let Some(seat) = listed_harness_seat(&named_slug) {
@@ -5362,6 +5373,11 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     } else if announced_seat().is_some_and(|seat| seat.seat == named_slug) {
         bookkeep::log_line(&format!(
             "note: the tracker lists no seat {named_slug}; sitting it as the seat this server was given"
+        ));
+        named_slug
+    } else if waiting_session_seat(&named_slug) {
+        bookkeep::log_line(&format!(
+            "note: the tracker lists no seat {named_slug}; sitting it as the session the hook saw call this server"
         ));
         named_slug
     } else if is_harness_name(&named_slug) {
@@ -5431,6 +5447,18 @@ fn listed_harness_seat(name: &str) -> Option<String> {
         return None;
     }
     harness_seat(name, &roster)
+}
+
+/// Whether `slug` is the session seat of a conversation whose MCP call the
+/// hook recorded for a server ([`subagent::waiting_mcp_sessions`]). A new
+/// conversation is on no roster yet, and its seat is a hash of a session
+/// the runner gave the hook, so a mistyped name does not match.
+fn waiting_session_seat(slug: &str) -> bool {
+    subagent::waiting_mcp_sessions().iter().any(|id| {
+        ["cursor", "claude", "codex", "gemini"]
+            .iter()
+            .any(|family| session_seat_name(family, id) == slug)
+    })
 }
 
 /// What a call that named an unknown seat is told: the name, the seat
@@ -5565,20 +5593,29 @@ fn live_harness_session() -> Option<LiveSession> {
         return Some(live_from("cursor", "CURSOR_CONVERSATION_ID", id));
     }
     let id = call_cursor_conversation().filter(|id| !subagent_id(id))?;
-    let family = if own_mark("CLAUDECODE")
+    Some(live_from(marked_family()?, "hook session", id))
+}
+
+/// The runner family this process's own marks name, for a session id
+/// that came without one. The build harness sets `CLAUDE_PROJECT_DIR` on
+/// every hook for compatibility, and its agent shells name the session
+/// with `CURSOR_CONVERSATION_ID`, so its hook mark is read first.
+fn marked_family() -> Option<&'static str> {
+    if own_mark("GROK_HOOK_EVENT") {
+        Some("cursor")
+    } else if own_mark("CLAUDECODE")
         || env_vars().any(|(key, value)| key.starts_with("CLAUDE_") && !value.is_empty())
     {
-        "claude"
+        Some("claude")
     } else if own_mark("CURSOR_AGENT") {
-        "cursor"
+        Some("cursor")
     } else if own_mark("CODEX_SANDBOX") {
-        "codex"
+        Some("codex")
     } else if own_mark("GEMINI_CLI") {
-        "gemini"
+        Some("gemini")
     } else {
-        return None;
-    };
-    Some(live_from(family, "hook session", id))
+        None
+    }
 }
 
 /// The seat this process's own stamped session names.
@@ -5594,6 +5631,31 @@ pub fn stamped_session_seat() -> Option<Seat> {
         seat: session.name,
         source: session_seat_source(session.key),
     })
+}
+
+/// The prompt line that names this conversation's seat, for a runner whose
+/// `ljos-mcp` is started without the session in its environment and so
+/// refuses a write that passes no `seat`. `session` is the id the hook
+/// payload carries, which names the conversation before any id the hook
+/// inherited. `None` when `LJOS_SEAT` names the seat for the server too,
+/// or this hook has no session of its own.
+#[must_use]
+pub fn prompt_seat_line(session: Option<&str>) -> Option<String> {
+    if std::env::var("LJOS_SEAT").is_ok_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    let from_payload = session
+        .and_then(usable_session_id)
+        .filter(|id| !subagent_id(id))
+        .and_then(|id| Some(session_seat_name(marked_family()?, id)));
+    let seat = match from_payload {
+        Some(seat) => seat,
+        None => stamped_session_seat()?.seat,
+    };
+    Some(format!(
+        "This conversation's seat is {seat}. Every ljos MCP write takes \
+\"seat\": \"{seat}\"; the shell's ljos finds it on its own."
+    ))
 }
 
 /// A seat a file or a person named. The harness default is not one of these.
@@ -8612,9 +8674,16 @@ fn onboard_in_at_inner(
     }
     if harness == "grok" {
         let mut steps = vec![write_grok_hooks(dry)?];
-        let declared = harnesses_with_shipped(file)
+        // A file that does not name the build harness still gets its shipped
+        // shape, so the server and the skill land where the harness reads them.
+        let shipped: Harnesses = toml::from_str(HARNESSES_EXAMPLE).unwrap_or_default();
+        let mut declared = harnesses_with_shipped(file)
             .ok()
-            .and_then(|all| all.harness.into_iter().find(|h| h.name == "grok"));
+            .and_then(|all| all.harness.into_iter().find(|h| h.name == "grok"))
+            .or_else(|| shipped.harness.into_iter().find(|h| h.name == "grok"));
+        if let (Some(h), Some(dir)) = (&mut declared, skills) {
+            h.skills = Some(dir.display().to_string());
+        }
         if let Some(h) = &declared {
             let server = server_path()?;
             steps.push(register_step(h, &server, dry));
@@ -8622,16 +8691,7 @@ fn onboard_in_at_inner(
                 steps.push(write_skill(&expand(dir), dry));
             }
         }
-        // The personas go to the build harness's agents directory even before the file
-        // names the build harness: a definition is a file the build harness reads, nothing it runs.
-        let shipped: Harnesses = toml::from_str(HARNESSES_EXAMPLE).unwrap_or_default();
-        let agents = declared.and_then(|h| h.agents).or_else(|| {
-            shipped
-                .harness
-                .into_iter()
-                .find(|h| h.name == "grok")
-                .and_then(|h| h.agents)
-        });
+        let agents = declared.and_then(|h| h.agents);
         if let Some(dir) = agents {
             steps.push(agents_step(
                 &expand(&dir),
@@ -18872,7 +18932,9 @@ fn file_correction(call: &HookCall, key: &str) {
 pub const PACK_LINE: &str = "\
 The pack is packset, through use_tool, with no search_tool call first: \
 ljos__ljos_search {\"query\": \"...\"}, ljos__ljos_remember {\"text\": \"...\"}, \
-ljos__ljos_prefer {\"text\": \"...\"}. Search it before answering from memory. \
+ljos__ljos_prefer {\"text\": \"...\"}. A runner that lists tool namespaces \
+instead takes CallDynamicTool with namespace ljos and toolName ljos_search, \
+ljos_remember or ljos_prefer. Search it before answering from memory. \
 A lesson is remember. A standing choice is prefer.";
 
 /// The note for a prompt Jev judged to carry instructions the person did not
@@ -19856,6 +19918,24 @@ fn harness_rows() -> Vec<Habitat> {
                 },
                 ok: registered && !matches!(probed, Some(Err(_))),
             });
+            if registered && h.name == "grok" {
+                if let Some(cfg) = &h.config {
+                    let path = expand(cfg);
+                    let passed =
+                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains("XDG_RUNTIME_DIR"));
+                    if !passed {
+                        rows.push(Habitat {
+                            name: "runner mcp env",
+                            state: format!(
+                                "{}: the ljos server in {} is given no XDG_RUNTIME_DIR, so it cannot read the seat records the hooks write and names another seat, so add `XDG_RUNTIME_DIR = \"${{XDG_RUNTIME_DIR}}\"` under [mcp_servers.ljos.env].",
+                                h.name,
+                                path.display()
+                            ),
+                            ok: false,
+                        });
+                    }
+                }
+            }
             if let Some(file) = &h.hooks {
                 let path = expand(file);
                 let installed = match &h.hooks_named {
@@ -19889,6 +19969,28 @@ fn harness_rows() -> Vec<Habitat> {
                         ok: trusted,
                     });
                 }
+            } else if h.name == "grok" {
+                let path = expand("~/.grok/hooks/ljos.json");
+                let beside = claude_seat_events(&expand("~/.claude/settings.json"));
+                let events: Vec<String> = hook_events_of(h)
+                    .into_iter()
+                    .filter(|event| !beside.contains(event))
+                    .collect();
+                let installed = hook_installed(&path, &events);
+                rows.push(Habitat {
+                    name: "runner hook",
+                    state: if installed {
+                        format!("{}: memory hook on {}", h.name, path.display())
+                    } else {
+                        format!(
+                            "{}: no memory hook in {}; ljos onboard --harness {}",
+                            h.name,
+                            path.display(),
+                            h.name
+                        )
+                    },
+                    ok: installed,
+                });
             } else if h.plugin.is_none() {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
@@ -30563,14 +30665,16 @@ impl Rule {
         format!("warning: {} (ljos rule `{}`)", self.reason, self.pattern)
     }
 
-    /// Whether this rule stops the call. Only the cloud seat push rule
-    /// does: a push to a branch outside the allowlist, a force push, or a
-    /// remote branch or tag delete. A pack, seat, user or policyd rule,
-    /// including one a `policyd_config` would have blocked, is a warning.
-    /// The call runs.
+    /// Whether this rule stops the call. The cloud seat push rule and
+    /// [`session_kill_guard`] do: a push outside the allowlist, a force
+    /// push, a remote branch or tag delete, or a broadcast process kill
+    /// (`kill ... -1`, `killall5`, `loginctl terminate-user`, or
+    /// `nsenter --user` without `--pid` running `kill`/`pkill`). A pack,
+    /// seat, user or policyd rule, including one a `policyd_config` would
+    /// have blocked, is a warning. The call runs.
     #[must_use]
     pub fn blocks(&self) -> bool {
-        cloud::refuses(self)
+        cloud::refuses(self) || session_kill_refuses(self)
     }
 
     /// The reason a runner shows when this rule [blocks](Rule::blocks) the
@@ -32484,6 +32588,10 @@ const SEGMENT_PREFIXES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "nsenter",
+        &["-t", "--target", "-N", "--net-socket", "-W", "--wdns"],
+    ),
+    (
         "ionice",
         &[
             "-c",
@@ -33523,26 +33631,31 @@ const NOT_A_GO: &[&str] = &["revise", "reject", "block", "hold"];
 /// and that option is a go. `revise`, `reject`, `block` and `hold` leave the push unsettled.
 #[must_use]
 pub fn solo_vote_settles(seat: &str, rows: &[Value]) -> bool {
+    solo_choice(
+        seat,
+        rows.iter()
+            .filter_map(|row| Some((row["agent"].as_str()?, row["choice"].as_str()?))),
+    )
+    .is_some_and(|choice| !NOT_A_GO.contains(&choice.to_ascii_lowercase().as_str()))
+}
+
+fn solo_choice<'a>(
+    seat: &str,
+    votes: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
     let want = canonical_seat_name(seat);
     if want.is_empty() {
-        return false;
+        return None;
     }
-    let choices: Vec<&str> = rows
-        .iter()
-        .filter_map(|row| {
-            let agent = row["agent"].as_str()?.trim();
-            let (name, _) = holder_parts(agent);
-            let same = canonical_seat_name(&name) == want || canonical_seat_name(agent) == want;
-            same.then(|| row["choice"].as_str().map(str::trim))
-                .flatten()
-                .filter(|choice| !choice.is_empty())
-        })
-        .collect();
-    if choices.is_empty() || choices.iter().any(|choice| *choice != choices[0]) {
-        return false;
-    }
-    let choice = choices[0].to_ascii_lowercase();
-    !NOT_A_GO.contains(&choice.as_str())
+    let mut choices = votes.into_iter().filter_map(|(agent, choice)| {
+        let agent = agent.trim();
+        let (name, _) = holder_parts(agent);
+        let same = canonical_seat_name(&name) == want || canonical_seat_name(agent) == want;
+        let choice = choice.trim();
+        (same && !choice.is_empty()).then_some(choice)
+    });
+    let first = choices.next()?;
+    choices.all(|choice| choice == first).then_some(first)
 }
 
 fn protected_push_outcome(
@@ -33575,6 +33688,18 @@ pub fn protected_push_refusal(
     pusher: &str,
     quorum: usize,
 ) -> std::result::Result<(), String> {
+    protected_push_decision(issue, pusher, quorum, false)
+}
+
+fn protected_push_decision(
+    issue: &str,
+    pusher: &str,
+    quorum: usize,
+    require_signed: bool,
+) -> std::result::Result<(), String> {
+    if require_signed {
+        return bound_release::decision(issue, pusher, quorum);
+    }
     let roster = hook_timed("cleared_roster", tracker_roster_names);
     if roster.len() == 1 {
         let rows = hook_timed("cleared_ballots", || ballot_rows(issue));
@@ -57436,7 +57561,7 @@ fn policy_reading_known(
         if static_clear {
             None
         } else if off {
-            sitting_gate::guard_line(&line, cwd)
+            sitting_gate::guard_line(&line, cwd).or_else(|| session_kill_guard(&line))
         } else {
             static_guard_in(&line, cwd)
         }
@@ -57469,19 +57594,6 @@ fn policy_reading_known(
         })
     };
     let gated = fast.or(gated);
-    // Leave a little of the budget for the verdict text after this wait.
-    let wait = wall_left()
-        .unwrap_or_else(policy_recall_wait)
-        .min(policy_recall_wait().saturating_sub(started.elapsed()))
-        .saturating_sub(std::time::Duration::from_millis(40));
-    let context = recall.recv_timeout(wait).unwrap_or_else(|_| {
-        say!(
-            "ljos policy: the memory recall had not answered after {} ms, so this verdict carries none",
-            wait.as_millis()
-        );
-        String::new()
-    });
-    let ruled = hook_output_ruled(&call, &context, gated.as_ref());
     // The person's own allow for this line is the verdict: the law is not
     // asked, and the choice is written to the book so it can be read back.
     let person_allowed = user_rules::allows(&line).is_some();
@@ -57505,6 +57617,19 @@ fn policy_reading_known(
             _ => None,
         }
     };
+    // Leave a little of the budget for the verdict text after this wait.
+    let wait = wall_left()
+        .unwrap_or_else(policy_recall_wait)
+        .min(policy_recall_wait().saturating_sub(started.elapsed()))
+        .saturating_sub(std::time::Duration::from_millis(40));
+    let context = recall.recv_timeout(wait).unwrap_or_else(|_| {
+        say!(
+            "ljos policy: the memory recall had not answered after {} ms, so this verdict carries none",
+            wait.as_millis()
+        );
+        String::new()
+    });
+    let ruled = hook_output_ruled(&call, &context, gated.as_ref());
     let refused = gated.as_ref().is_some_and(|rule| rule.verdict != "allow")
         || tcb.as_deref().is_some_and(|t| !tcb_is_allow(t));
     if refused {
@@ -58532,6 +58657,9 @@ fn static_guard_judged(line: &str, cwd: Option<&Path>) -> Option<Rule> {
     if let Some(rule) = sitting_gate::guard_line(line, cwd) {
         return Some(rule);
     }
+    if let Some(rule) = session_kill_guard(line) {
+        return Some(rule);
+    }
     if bookkeep::guard_suspended() {
         return None;
     }
@@ -58583,6 +58711,225 @@ fn static_guard_judged(line: &str, cwd: Option<&Path>) -> Option<Rule> {
         label("git-branch-delete", line);
     }
     None
+}
+
+const SESSION_KILL_RULE: &str = "session-kill";
+
+fn session_kill_refuses(rule: &Rule) -> bool {
+    rule.pattern == SESSION_KILL_RULE && rule.verdict == "deny"
+}
+
+/// Hard-refuse commands that broadcast signals across the user's host
+/// session (`kill ... -1`, `killall5`, `loginctl terminate-user` /
+/// `kill-user` / `terminate-session` / `kill-session`,
+/// `systemctl --user exit`, and `nsenter --user` without `--pid` running
+/// `kill`/`pkill`/`killall`).
+fn session_kill_guard(line: &str) -> Option<Rule> {
+    let deny = |reason: &str| Rule {
+        pattern: SESSION_KILL_RULE.into(),
+        verdict: "deny".into(),
+        reason: reason.into(),
+    };
+    let lines = nested_lines(line, 0);
+    for part in &lines {
+        for segment in raw_segments(part) {
+            let words = shell_words(&segment);
+            if nsenter_user_without_pid_kills(&words) {
+                return Some(deny(
+                    "nsenter with --user/-U and without --pid/-p stays in the host PID namespace; \
+                     add --pid or signal the specific child PID directly",
+                ));
+            }
+            let (at, _) = prefix_end(&words);
+            let cmd = &words[at..];
+            let Some(first) = cmd.first() else {
+                continue;
+            };
+            match base_name(first) {
+                "kill" if kill_targets_minus_one(cmd) => {
+                    return Some(deny(
+                        "kill targeting PID -1 broadcasts to every process owned by this user and \
+                         destroys the host session; pass explicit child PIDs instead",
+                    ));
+                }
+                "killall5" => {
+                    return Some(deny(
+                        "killall5 signals every process on the host; pass explicit child PIDs instead",
+                    ));
+                }
+                "loginctl" if loginctl_terminates_session(cmd) => {
+                    return Some(deny(
+                        "loginctl session/user termination tears down the desktop session",
+                    ));
+                }
+                "systemctl" if systemctl_exits_user_manager(cmd) => {
+                    return Some(deny(
+                        "systemctl --user exit tears down the desktop user manager",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn nsenter_user_without_pid_kills(words: &[String]) -> bool {
+    let Some(ns_idx) = words.iter().position(|w| base_name(w) == "nsenter") else {
+        return false;
+    };
+    let mut has_user = false;
+    let mut has_pid = false;
+    let mut i = ns_idx + 1;
+    while let Some(w) = words.get(i).map(String::as_str) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        if w == "--user" || w.starts_with("--user=") {
+            has_user = true;
+        } else if w == "--pid" || w.starts_with("--pid=") || w == "--all" {
+            has_pid = true;
+        } else if !w.starts_with("--") {
+            let flags = &w[1..];
+            if flags.starts_with('t') || flags.starts_with('N') || flags.starts_with('W') {
+                if flags.len() == 1 {
+                    i += 2;
+                    continue;
+                }
+            } else {
+                if flags.contains('U') {
+                    has_user = true;
+                }
+                if flags.contains('p') || flags.contains('a') {
+                    has_pid = true;
+                }
+            }
+        } else if matches!(w, "--target" | "--net-socket" | "--wdns") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if !has_user || has_pid {
+        return false;
+    }
+    let rest = &words[i..];
+    let Some(prog) = rest.first().map(|s| base_name(s)) else {
+        return false;
+    };
+    if matches!(prog, "kill" | "pkill" | "killall" | "skill" | "killall5") {
+        return true;
+    }
+    if SHELLS.contains(&prog) {
+        let joined = join_shell_words(rest);
+        if let Some(inner) = shell_c_script(&joined) {
+            for seg in raw_segments(&inner) {
+                let iw = shell_words(&seg);
+                let (at, _) = prefix_end(&iw);
+                if iw.get(at).is_some_and(|h| {
+                    matches!(
+                        base_name(h),
+                        "kill" | "pkill" | "killall" | "skill" | "killall5"
+                    )
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn kill_targets_minus_one(cmd: &[String]) -> bool {
+    let mut opts = true;
+    let mut saw_sig = false;
+    let mut i = 1;
+    while i < cmd.len() {
+        let w = cmd[i].as_str();
+        if opts {
+            if w == "--" {
+                opts = false;
+                i += 1;
+                continue;
+            }
+            if w == "-l" || w == "-L" || w == "--list" || w == "--table" || w.starts_with("--list=")
+            {
+                return false;
+            }
+            if matches!(w, "-s" | "-n" | "--signal" | "-q" | "--queue") {
+                saw_sig = true;
+                i += 2;
+                continue;
+            }
+            if w.starts_with("--signal=") || w.starts_with("--queue=") {
+                saw_sig = true;
+                i += 1;
+                continue;
+            }
+            if w == "--timeout" {
+                i += 3;
+                continue;
+            }
+            if w == "-1" {
+                if saw_sig || i + 1 == cmd.len() {
+                    return true;
+                }
+                saw_sig = true;
+                i += 1;
+                continue;
+            }
+            if w.starts_with('-') && w.len() > 1 {
+                if !matches!(w, "-v" | "--verbose" | "-a" | "--all" | "-p" | "--pid") {
+                    saw_sig = true;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if w == "-1" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn loginctl_terminates_session(cmd: &[String]) -> bool {
+    cmd.iter().skip(1).any(|w| {
+        matches!(
+            w.as_str(),
+            "terminate-user" | "kill-user" | "terminate-session" | "kill-session"
+        )
+    })
+}
+
+fn systemctl_exits_user_manager(cmd: &[String]) -> bool {
+    let has_user = cmd.iter().skip(1).any(|w| w == "--user");
+    if !has_user {
+        return false;
+    }
+    let mut sub = None;
+    let mut arg = None;
+    for w in cmd.iter().skip(1) {
+        if w.starts_with('-') {
+            continue;
+        }
+        if sub.is_none() {
+            sub = Some(w.as_str());
+        } else if arg.is_none() {
+            arg = Some(w.as_str());
+        }
+    }
+    matches!(sub, Some("exit"))
+        || (matches!(sub, Some("isolate" | "start"))
+            && matches!(
+                arg,
+                Some("exit.target" | "shutdown.target" | "systemd-exit.service")
+            ))
 }
 
 /// Whether `line` deletes a branch in this checkout: `git branch` with
@@ -58790,6 +59137,11 @@ pub fn policyd_reason(token: &str) -> String {
         "raw-disk" => {
             "this writes to a raw disk device and can destroy a filesystem. Ask the person to \
              run it"
+        }
+        "session-kill" => {
+            "this signals every process in the host user session (`kill -1`, `killall5`, \
+             `loginctl terminate-user`, or `nsenter --user` without `--pid`). Pass explicit \
+             child PIDs instead"
         }
         "chmod-setuid" => {
             "a setuid bit lets anyone run the file as its owner. Ask the person if the file \
@@ -70857,12 +71209,12 @@ mod tests {
         let specialists = vec![mk("reviewer", &["docs"]), mk("cuda", &["gpu"])];
         assert!(personas_speaking_to(&specialists, &["fortran".to_string()]).is_empty());
         let scoped = vec![
-            mk("seatkeeper", &["seat", "ballot", "sync:rgsurflat"]),
-            mk("cuda", &["gpu", "sync:rgsurflat"]),
+            mk("seatkeeper", &["seat", "ballot", "sync:laptop-b"]),
+            mk("cuda", &["gpu", "sync:laptop-b"]),
         ];
         let seated = personas_speaking_to(
             &scoped,
-            &["ballot".to_string(), "sync:rgsurflat".to_string()],
+            &["ballot".to_string(), "sync:laptop-b".to_string()],
         );
         assert_eq!(
             seated.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
@@ -77328,6 +77680,62 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_names_the_seat_a_bare_server_needs() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let id = "69ed415d-b080-4c0d-9fd7-aea5e7b332b9";
+        std::env::set_var("CURSOR_CONVERSATION_ID", id);
+        let seat = session_seat_name("cursor", id);
+        let line = prompt_seat_line(None).expect("a session names a seat");
+        assert!(line.contains(&format!("\"seat\": \"{seat}\"")), "{line}");
+        // The payload's session names the conversation; an id the hook
+        // inherited from the shell that started the runner does not.
+        let payload = "81b93f96-8f0a-4902-a5bd-50d5dcda4fa9";
+        std::env::set_var("CURSOR_AGENT", "1");
+        let line = prompt_seat_line(Some(payload)).expect("the payload names a seat");
+        let own = session_seat_name("cursor", payload);
+        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        // The build harness's hook carries a Claude compatibility variable
+        // beside its own mark; its shells name the cursor seat.
+        std::env::remove_var("CURSOR_AGENT");
+        std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/project");
+        std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
+        let line = prompt_seat_line(Some(payload)).expect("the hook names a seat");
+        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        std::env::set_var("LJOS_SEAT", "named");
+        assert_eq!(prompt_seat_line(Some(payload)), None);
+        for key in [
+            "CLAUDE_PROJECT_DIR",
+            "GROK_HOOK_EVENT",
+            "LJOS_SEAT",
+            "CURSOR_CONVERSATION_ID",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+
+    #[test]
+    fn a_new_conversations_seat_is_taken_from_the_call_its_hook_saw() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        let id = "5ba65bcd-6c2a-4eb0-812b-d9cf49bd175a";
+        let seat = session_seat_name("cursor", id);
+        assert!(!waiting_session_seat(&seat), "no call is waiting yet");
+        let payload = format!(
+            r#"{{"hook_event_name":"PreToolUse","session_id":"{id}","tool_name":"ljos__ljos_note","tool_use_id":"0_tool_1cc4d9fe","tool_input":{{"issue":"proj-aaaa","text":"x","seat":"{seat}"}}}}"#
+        );
+        subagent::note_hook_call(&payload, "PreToolUse");
+        assert!(waiting_session_seat(&seat));
+        assert!(!waiting_session_seat("cursor-zzzzzzzzzz"));
+        assert!(!waiting_session_seat(&session_seat_name(
+            "cursor",
+            "another-0000-4000-8000-000000000001"
+        )));
+    }
+
+    #[test]
     fn a_design_question_is_held_until_a_panel_votes() {
         let _env_read = crate::test_env_read_lock();
         let _g = env_guard();
@@ -79095,6 +79503,16 @@ mod tests {
         assert!(refused.contains("cloud seat rule"), "{refused}");
     }
 
+    /// An `ljos-mcp` under `dir` first on `PATH`, for an onboard that
+    /// registers the server. The caller holds the environment lock.
+    fn grok_server_on_path(dir: &Path) {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&bin.join("ljos-mcp"), "#!/bin/sh\n").unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+    }
+
     #[test]
     fn grok_onboard_names_the_frozen_hook_file() {
         let _env_read = crate::test_env_read_lock();
@@ -79102,6 +79520,7 @@ mod tests {
         let _seat = HermeticSeat::new();
         let _scratch = tempfile::tempdir().unwrap();
         let file = _scratch.path().join("harnesses.toml");
+        grok_server_on_path(_scratch.path());
         let steps = super::onboard_from(&file, "grok", true).expect("grok dry");
         assert!(steps[0].ok, "{steps:?}");
         assert!(
@@ -79203,6 +79622,7 @@ mod tests {
         let _seat = HermeticSeat::new();
         let _scratch = tempfile::tempdir().unwrap();
         let file = _scratch.path().join("harnesses.toml");
+        grok_server_on_path(_scratch.path());
         let steps = super::onboard_from(&file, "grok", true).expect("grok dry");
         let whats: Vec<&str> = steps.iter().map(|s| s.what.as_str()).collect();
         assert_eq!(whats[0], "hook", "{whats:?}");
@@ -90674,6 +91094,84 @@ lesson, due yesterday, seat ada
         }
     }
 
+    #[test]
+    fn broadcast_session_kill_commands_block_on_every_runner_and_targeted_signals_run() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let home = SeatDir::new("session-kill");
+        let _env = HoldEnv::set(&[
+            ("HOME", home.path().to_str().unwrap()),
+            ("XDG_DATA_HOME", home.path().join("data").to_str().unwrap()),
+            ("LJOS_OFF", "0"),
+        ]);
+        for line in [
+            "nsenter --preserve-credentials --user -t 2029514 sh -c 'kill -TERM -1'",
+            "nsenter --user -t 2029514 pkill tailscaled",
+            "nsenter -U -t 1234 killall tailscaled",
+            "kill -TERM -1",
+            "kill -9 -1",
+            "kill -s KILL -1",
+            "kill --signal=TERM -1",
+            "kill -- -1",
+            "kill -1",
+            "kill -1 -1",
+            "/usr/bin/kill -15 -1",
+            "sh -c 'kill -TERM -1'",
+            "killall5 -15",
+            "loginctl terminate-user rgoswami",
+            "loginctl kill-session 4",
+            "systemctl --user exit",
+            "systemctl --user isolate exit.target",
+        ] {
+            let rule = static_guard(line).unwrap_or_else(|| panic!("{line} must be refused"));
+            assert!(rule.blocks(), "{line} must hard-block: {rule:?}");
+            let cursor_out = hook_output_ruled(
+                &HookCall {
+                    event: "PreToolUse".into(),
+                    cue: line.into(),
+                    session: None,
+                    shape: HookShape::CursorShell,
+                },
+                "",
+                Some(&rule),
+            );
+            assert!(answer_denies(&cursor_out), "{line}: {cursor_out}");
+            let claude_out = hook_output_ruled(
+                &HookCall {
+                    event: "PreToolUse".into(),
+                    cue: line.into(),
+                    session: None,
+                    shape: HookShape::Asks,
+                },
+                "",
+                Some(&rule),
+            );
+            assert!(answer_denies(&claude_out), "{line}: {claude_out}");
+        }
+
+        for safe in [
+            "kill -0 12345",
+            "kill -TERM 12345",
+            "kill -9 12345 67890",
+            "kill -1 12345",
+            "kill -TERM -12345",
+            "kill -l",
+            "kill -l 9",
+            "pkill -9 -P 12345",
+            "nsenter --preserve-credentials --user --pid -t 2029514 sh -c 'pkill tailscaled'",
+            "nsenter -U -p -t 2029514 pkill tailscaled",
+            "nsenter -a -t 2029514 pkill tailscaled",
+            "systemctl --user status pipewire.service",
+            "loginctl show-session 4",
+        ] {
+            let rule = static_guard(safe);
+            assert!(
+                rule.as_ref().is_none_or(|r| !r.blocks()),
+                "{safe} should not be blocked: {rule:?}"
+            );
+        }
+    }
+
     /// A stock seat, with no rule of its own, lets a build or scratch
     /// directory and a cleanup of regenerable files go inside the tree, as
     /// ljos-policyd does, and names no rule. `.git`, a climb out, a glob,
@@ -92092,7 +92590,7 @@ lesson, due yesterday, seat ada
     #[test]
     fn a_heredoc_body_is_data_not_commands() {
         let _env_read = crate::test_env_read_lock();
-        let line = "cat > job.sbatch <<'EOF'\n#!/bin/bash\ncargo build --release\nEOF\nscp job.sbatch rg.terra: && ssh rg.terra sbatch job.sbatch";
+        let line = "cat > job.sbatch <<'EOF'\n#!/bin/bash\ncargo build --release\nEOF\nscp job.sbatch builder.example: && ssh builder.example sbatch job.sbatch";
         let segs = command_segments(line);
         assert!(
             segs.iter().all(|s| !s.starts_with("cargo build")),
@@ -92103,13 +92601,14 @@ lesson, due yesterday, seat ada
             "{segs:?}"
         );
         assert!(
-            segs.iter().any(|s| s.starts_with("ssh rg.terra sbatch")),
+            segs.iter()
+                .any(|s| s.starts_with("ssh builder.example sbatch")),
             "{segs:?}"
         );
         let rules = vec![Rule {
             pattern: "cargo build*".into(),
             verdict: "deny".into(),
-            reason: "terra".into(),
+            reason: "remote builder".into(),
         }];
         assert!(
             verdict_for(&rules, line).is_none(),
@@ -92349,8 +92848,8 @@ lesson, due yesterday, seat ada
             },
         ];
         for line in [
-            "cd ~/x && sed -n 1,5p a.rs; ssh -o BatchMode=yes rg.terra 'cd ~/wt/x && CARGO_TARGET_DIR=~/t ~/.cargo/bin/cargo test --test cli 2>&1 | head -40'",
-            "ssh -o BatchMode=yes rg.terra 'cd ~/wt/x && env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/t nice cargo test -p ljos 2>&1 | head'",
+            "cd ~/x && sed -n 1,5p a.rs; ssh -o BatchMode=yes builder.example 'cd ~/wt/x && CARGO_TARGET_DIR=~/t ~/.cargo/bin/cargo test --test cli 2>&1 | head -40'",
+            "ssh -o BatchMode=yes builder.example 'cd ~/wt/x && env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/t nice cargo test -p ljos 2>&1 | head'",
             "ssh h 'cd ~/x && srun -c 16 cargo test --workspace'",
             "ssh h \"bash -c 'cargo test'\"",
         ] {
@@ -96896,7 +97395,7 @@ lesson, due yesterday, seat ada
             &serde_json::json!({
                 "format": "ljos-memory-1",
                 "record": "export",
-                "machine": "grok-bot-vm-428302341",
+                "machine": "worker-vm-01",
                 "seat": "dseams-paper",
                 "exported_at": "2026-03-01T15:00:00Z",
             })
@@ -96912,7 +97411,7 @@ lesson, due yesterday, seat ada
                     "origin": "agent-derived",
                     "atom_id": source,
                     "exported_at": "2026-03-01T15:00:00Z",
-                    "source": {"machine": "grok-bot-vm-428302341", "seat": "dseams-paper"},
+                    "source": {"machine": "worker-vm-01", "seat": "dseams-paper"},
                 })
                 .to_string(),
             );

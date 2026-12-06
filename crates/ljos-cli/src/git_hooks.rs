@@ -8,7 +8,8 @@
 //! and the chained hook both see the old and new shas.
 //!
 //! When `core.hooksPath` already names a directory, install leaves that
-//! setting alone and appends a delimited block to each hook there. The
+//! setting alone and adds a delimited block to each hook there. Pre-push
+//! runs its guard before the user’s commands and restores stdin. The
 //! block calls `ljos git-hook <name>`. A missing hook file is created
 //! executable. Text that was already in the file is kept. Uninstall removes
 //! only that block, and deletes a file that held nothing else.
@@ -112,6 +113,11 @@ pub fn run(action: &str) -> Result<()> {
             tell!("installed {}", dir.display());
             Ok(())
         }
+        "install-repo-push" => {
+            let path = install_repo_push()?;
+            tell!("installed {}", path.display());
+            Ok(())
+        }
         "uninstall" => {
             uninstall()?;
             tell!("uninstalled");
@@ -121,7 +127,9 @@ pub fn run(action: &str) -> Result<()> {
             tell_raw!("{}", status());
             Ok(())
         }
-        other => bail!("git-hooks: {other} is not install, uninstall, or status"),
+        other => {
+            bail!("git-hooks: {other} is not install, install-repo-push, uninstall, or status")
+        }
     }
 }
 
@@ -456,7 +464,7 @@ fn ljos_executable() -> String {
         .unwrap_or_else(|_| "ljos".to_string())
 }
 
-/// The block appended to a hook. `post-commit` and `post-rewrite` book
+/// The block installed in a hook. `post-commit` and `post-rewrite` book
 /// through `ljos git-hook`, and the `pre-commit` and `pre-push` blocks
 /// fail the hook when it refuses. The absolute path is the fallback when
 /// `ljos` is not on `PATH`; a `pre-commit` or `pre-push` with neither
@@ -474,7 +482,28 @@ fn hook_block_for(name: &str, bin: &str) -> String {
     } else {
         ("else".to_string(), "true")
     };
-    if matches!(name, "post-rewrite" | "pre-push") {
+    if name == "pre-push" {
+        // Opening stdin twice gives the guard and the user hook independent offsets.
+        return format!(
+            r#"{BLOCK_BEGIN}
+_ljos_in=$(mktemp) || exit 1
+trap 'rm -f -- "$_ljos_in"' 0
+trap 'exit 1' HUP INT TERM
+cat > "$_ljos_in" || exit 1
+exec < "$_ljos_in" || exit 1
+if command -v ljos >/dev/null 2>&1; then
+    ljos git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+{otherwise}
+    {bin} git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+fi
+rm -f -- "$_ljos_in" || exit 1
+trap - 0 HUP INT TERM
+unset _ljos_in
+{BLOCK_END}
+"#
+        );
+    }
+    if name == "post-rewrite" {
         return format!(
             "{BLOCK_BEGIN}\n\
              if [ -z \"${{_ljos_in:-}}\" ]; then\n\
@@ -514,11 +543,38 @@ fn has_block(text: &str, name: &str) -> bool {
     text.contains(&hook_block(name))
 }
 
+/// Git falls back to sh for executable text without a shebang. When a
+/// hook names an interpreter, the inserted block needs shell syntax.
+fn shell_hook(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
+    let Some(line) = text.lines().next().and_then(|line| line.strip_prefix("#!")) else {
+        return true;
+    };
+    let mut args = line.split_ascii_whitespace();
+    let mut interpreter = args.next().unwrap_or("").rsplit('/').next();
+    if interpreter == Some("env") {
+        let mut command = args.next();
+        if matches!(command, Some("-S" | "--")) {
+            command = args.next();
+        }
+        interpreter = command.and_then(|word| word.rsplit('/').next());
+    }
+    matches!(
+        interpreter,
+        Some("sh" | "bash" | "dash" | "ash" | "ksh" | "mksh" | "zsh")
+    )
+}
+
 /// Whether `text` holds the block this build writes for `name`, whatever
 /// binary it falls back to. Another `ljos` on the box wrote a different
 /// path into the same block. A block from an older build, such as one
 /// whose gated call ends in `|| true`, does not count.
 fn carries_block(text: &str, name: &str) -> bool {
+    if name == "pre-push" && !shell_hook(text) {
+        return false;
+    }
     // A path cannot hold NUL, so it marks where the fallback goes.
     let template = hook_block_for(name, "\0");
     let mut parts = template.split('\0');
@@ -526,6 +582,14 @@ fn carries_block(text: &str, name: &str) -> bool {
         return text.contains(&template);
     };
     text.match_indices(head).any(|(at, _)| {
+        if name == "pre-push"
+            && text[..at].lines().any(|line| {
+                let line = line.trim_start();
+                !line.is_empty() && !line.starts_with('#')
+            })
+        {
+            return false;
+        }
         let rest = &text[at + head.len()..];
         let line = rest.find('\n').unwrap_or(rest.len());
         rest.match_indices(next)
@@ -563,13 +627,22 @@ fn strip_all(text: &str) -> String {
 }
 
 fn merge_block(text: &str, name: &str) -> String {
-    if has_block(text, name) {
+    if name != "pre-push" && has_block(text, name) {
         return text.to_string();
     }
     let stripped = strip_all(text);
     let block = hook_block(name);
     if stripped.trim().is_empty() {
         return format!("#!/bin/sh\n{block}");
+    }
+    if name == "pre-push" {
+        if stripped.starts_with("#!") {
+            if let Some((shebang, body)) = stripped.split_once('\n') {
+                return format!("{shebang}\n{block}{body}");
+            }
+            return format!("{stripped}\n{block}");
+        }
+        return format!("{block}{stripped}");
     }
     if stripped.ends_with('\n') {
         format!("{stripped}{block}")
@@ -687,16 +760,71 @@ fn write_owned_hooks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Install only the pre-push block selected by a working tree. Git resolves
+/// relative hooks paths from its working-tree root, including when this
+/// command is run from a subdirectory.
+fn install_repo_push() -> Result<PathBuf> {
+    let root = git_line(&["rev-parse", "--show-toplevel"]).context("git-hooks: no working tree")?;
+    let common = git_line(&[
+        "-C",
+        &root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ])
+    .context("git-hooks: cannot locate the shared Git directory")?;
+    let hook = git_line(&[
+        "-C",
+        &root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "hooks/pre-push",
+    ])
+    .context("git-hooks: cannot resolve the selected pre-push hook")?;
+    let hook = PathBuf::from(hook);
+    let dir = hook.parent().context("git-hooks: no hook directory")?;
+    let ancestor = dir
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .context("git-hooks: no existing hook directory ancestor")?;
+    let resolved = ancestor.canonicalize()?;
+    if dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        || !(resolved.starts_with(Path::new(&root).canonicalize()?)
+            || resolved.starts_with(Path::new(&common).canonicalize()?))
+    {
+        bail!("git-hooks: selected hook directory is outside the checkout and its Git directory");
+    }
+    chain_selected_hooks(dir, &["pre-push"])?;
+    Ok(hook)
+}
+
 fn chain_user_hooks(dir: &Path) -> Result<()> {
+    chain_selected_hooks(dir, HOOK_NAMES)
+}
+
+fn chain_selected_hooks(dir: &Path, names: &[&str]) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("git-hooks: {}", dir.display()))?;
     let held = crate::exe_publish::HeldDirectory::open(dir)
         .with_context(|| format!("git-hooks: {}", dir.display()))?;
     let mut entries = Vec::new();
-    for &name in HOOK_NAMES {
+    for &name in names {
         let path = dir.join(name);
         let existing = held
             .read(name)
             .with_context(|| format!("git-hooks: {}", path.display()))?;
+        if name == "pre-push"
+            && existing
+                .as_ref()
+                .is_some_and(|entry| !std::str::from_utf8(&entry.bytes).is_ok_and(shell_hook))
+        {
+            bail!(
+                "git-hooks: {} cannot be chained as a shell hook; the hooks were left in place",
+                path.display()
+            );
+        }
         entries.push((name, existing));
     }
     for (name, existing) in entries {
@@ -1087,22 +1215,23 @@ fn dropped_refusal(name: &str) -> Option<String> {
     ))
 }
 
-/// The sitting check for a script's `pre-push`.
-/// `pre-commit` returns success.
-/// When the settings read, a destination outside the protected branches returns success.
-/// One active seat settles a protected push only on a go.
-/// `revise`, `reject` and `block` leave that push unsettled.
-/// The labeled command runs.
+/// Report an unsettled protected push. A bound checkout requires its ticket's signed decision.
 fn gate(name: &str, refs: &str) -> Result<()> {
     if crate::runner_cause().is_none() {
         return Ok(());
     }
-    let refused = match gate_runner(name, refs) {
+    let expected = if name == "pre-push" {
+        release_ticket()?
+    } else {
+        None
+    };
+    let refused = match gate_runner(name, refs, expected.as_deref()) {
         Ok(()) => return Ok(()),
         Err(refused) => refused,
     };
-    // A sitting that has not settled is a label. The push or commit runs.
-    // The cloud seat push rule is judged on the shell line, not here.
+    if name == "pre-push" && (expected.is_some() || requires_push_consensus()?) {
+        return Err(refused);
+    }
     say!("ljos: sitting-gate: {refused:#}");
     if let Some(why) = dropped_refusal(name) {
         say!("ljos: {why}");
@@ -1110,7 +1239,85 @@ fn gate(name: &str, refs: &str) -> Result<()> {
     Ok(())
 }
 
-fn gate_runner(name: &str, refs: &str) -> Result<()> {
+/// Git normalizes boolean settings and distinguishes a missing key from an
+/// unreadable configuration. A release checkout can enforce the decision
+/// while ordinary checkouts retain the advisory behavior.
+fn requires_push_consensus() -> Result<bool> {
+    let mut command = git_command(
+        &[
+            "config",
+            "--type=bool",
+            "--get",
+            "ljos.requirePushConsensus",
+        ],
+        &[],
+    );
+    let result = crate::bounded_output(&mut command)
+        .context("pre-push: cannot read ljos.requirePushConsensus")?;
+    match (result.status.code(), result.stdout.as_slice()) {
+        (Some(0), b"true\n") => Ok(true),
+        (Some(0), b"false\n") | (Some(1), b"") => Ok(false),
+        _ => Err(anyhow!(
+            "pre-push: ljos.requirePushConsensus must be a readable Git boolean"
+        )),
+    }
+}
+
+/// A shared repository binding also applies to its linked worktrees.
+fn release_ticket() -> Result<Option<String>> {
+    let shared = release_ticket_in("--local")?;
+    let enabled = crate::bounded_output(&mut git_command(
+        &[
+            "config",
+            "--local",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "extensions.worktreeConfig",
+        ],
+        &[],
+    ))
+    .context("pre-push: cannot read extensions.worktreeConfig")?;
+    match (enabled.status.success(), enabled.stdout.as_slice()) {
+        (true, b"false\n") => return Ok(shared),
+        (true, b"true\n") => {}
+        _ => return Err(anyhow!("pre-push: cannot read extensions.worktreeConfig")),
+    }
+    let checkout = release_ticket_in("--worktree")?;
+    if matches!((&shared, &checkout), (Some(a), Some(b)) if a != b) {
+        return Err(anyhow!(
+            "pre-push: conflicting repository and worktree ljos.releaseTicket settings"
+        ));
+    }
+    Ok(shared.or(checkout))
+}
+
+fn release_ticket_in(scope: &str) -> Result<Option<String>> {
+    let result = crate::bounded_output(&mut git_command(
+        &["config", scope, "--null", "--get-all", "ljos.releaseTicket"],
+        &[],
+    ))
+    .context("pre-push: cannot read ljos.releaseTicket")?;
+    if result.status.code() == Some(1) && result.stdout.is_empty() {
+        return Ok(None);
+    }
+    let id = result
+        .stdout
+        .strip_suffix(&[0])
+        .and_then(|raw| std::str::from_utf8(raw).ok());
+    if let Some(id) = id.filter(|id| {
+        result.status.success()
+            && !id.is_empty()
+            && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return Ok(Some(id.to_owned()));
+    }
+    Err(anyhow!(
+        "pre-push: ljos.releaseTicket must name one release ticket in {scope} config"
+    ))
+}
+
+fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
     let repo = git_line(&["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .or_else(git_dir);
@@ -1133,20 +1340,6 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
     let seat = crate::git_hook_seat();
     let _actor = seat.as_deref().map(crate::HookActor::enter);
     let _push = crate::PushCheck::enter();
-    let issue = match crate::sitting_gate::live_sitting() {
-        Ok(issue) => issue,
-        Err(_) => {
-            let named = crate::sitting_gate::open_or_name_sitting().unwrap_or_default();
-            if crate::push_slow() {
-                if named.is_empty() {
-                    say!("{}", crate::push_slow_line());
-                } else {
-                    say!("{}; sitting {named}", crate::push_slow_line());
-                }
-            }
-            named
-        }
-    };
     let cfg = match crate::gates::consensus_push(repo.as_deref()) {
         Ok(cfg) => cfg,
         Err(why) => {
@@ -1157,15 +1350,43 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
         }
     };
     let dest = protected_ref(refs, &cfg.branches);
+    let issue = if let Some(id) = expected {
+        if dest.is_none() {
+            return Ok(());
+        }
+        crate::sitting_gate::live_sitting_for(Some(id))
+            .map_err(|why| anyhow!("sitting-gate: release ticket {id}: {why}"))?
+    } else {
+        match crate::sitting_gate::live_sitting() {
+            Ok(issue) => issue,
+            Err(_) => {
+                let named = crate::sitting_gate::open_or_name_sitting().unwrap_or_default();
+                if crate::push_slow() {
+                    if named.is_empty() {
+                        say!("{}", crate::push_slow_line());
+                    } else {
+                        say!("{}; sitting {named}", crate::push_slow_line());
+                    }
+                }
+                named
+            }
+        }
+    };
     let Some(dest) = dest else {
         return Ok(());
     };
     // The person's own allow for this push, as a user rule over the line
     // `git push REMOTE BRANCH` or `git push REMOTE LOCAL:BRANCH`, clears
     // the sitting check: their yes is what the check exists to get.
-    if push_lines(refs, &cfg.branches)
-        .iter()
-        .any(|line| crate::user_rules::allows(line).is_some())
+    if expected.is_none()
+        && refs
+            .lines()
+            .filter(|row| protected_ref(row, &cfg.branches).is_some())
+            .all(|row| {
+                push_lines(row, &cfg.branches)
+                    .iter()
+                    .any(|line| crate::user_rules::allows(line).is_some())
+            })
     {
         return Ok(());
     }
@@ -1179,9 +1400,14 @@ fn gate_runner(name: &str, refs: &str) -> Result<()> {
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
         return Err(anyhow!("sitting-gate: {wait}"));
     }
-    if let Err(reason) = crate::protected_push_refusal(&issue, &crate::seat_name(), cfg.quorum) {
+    if let Err(reason) =
+        crate::protected_push_decision(&issue, &crate::seat_name(), cfg.quorum, expected.is_some())
+    {
         let why = format!("the sitting has no settled consensus: {reason}");
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
+        if expected.is_some() {
+            return Err(anyhow!("sitting-gate: {wait} This checkout requires signed ticket consensus. A standing rule receipt records only the owner's rule."));
+        }
         return Err(anyhow!("sitting-gate: {wait}"));
     }
     Ok(())
@@ -2048,6 +2274,104 @@ mod tests {
         assert!(text.starts_with(PRIOR), "{text}");
     }
 
+    /// Exercise the installed script against a stand-in guard, with a real pipe
+    /// supplying both hooks and a private directory for the stdin copy.
+    #[cfg(unix)]
+    #[test]
+    fn installed_pre_push_runs_the_guard_first_and_replays_stdin() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        let spool = dir.path().join("spool");
+        fs::create_dir(&hooks).unwrap();
+        fs::create_dir(&spool).unwrap();
+        let path = hooks.join("pre-push");
+        let original = "#!/bin/sh\nprintf '%s\\n' \"$@\" > user.args\ncat > user.in\nexit 17";
+        crate::install_executable(&path, original).unwrap();
+        crate::install_executable(
+            &dir.path().join("ljos"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > guard.args\ncat > guard.in\nexit \"$VERDICT\"\n",
+        )
+        .unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        let refs = b"first ref line\nsecond ref line\n";
+        for (verdict, status) in [("1", 1), ("0", 17)] {
+            let mut script = crate::program("sh").unwrap();
+            let mut child = script
+                .arg(&path)
+                .args(["origin", "remote with spaces"])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("TMPDIR", &spool)
+                .env("VERDICT", verdict)
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(refs).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(status));
+            assert_eq!(fs::read(dir.path().join("guard.in")).unwrap(), refs);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("guard.args")).unwrap(),
+                "git-hook\npre-push\norigin\nremote with spaces\n"
+            );
+            assert!(fs::read_dir(&spool).unwrap().next().is_none());
+            if verdict == "1" {
+                assert!(!dir.path().join("user.in").exists());
+            } else {
+                assert_eq!(fs::read(dir.path().join("user.in")).unwrap(), refs);
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("user.args")).unwrap(),
+                    "origin\nremote with spaces\n"
+                );
+            }
+        }
+        strip_user_hooks(&hooks).unwrap();
+        strip_user_hooks(&hooks).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_preserves_pre_push_hooks_with_other_interpreters() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-push");
+        for shebang in [
+            "#!/usr/bin/python3",
+            "#!/usr/bin/env python3",
+            "#!/usr/bin/env -S python3 -B",
+            "#!/usr/bin/fish",
+        ] {
+            let source = format!("{shebang}\nprint(123)\n");
+            crate::install_executable_mode(&path, source.as_bytes(), 0o750).unwrap();
+            let err = format!("{:#}", chain_user_hooks(dir.path()).unwrap_err());
+            assert!(err.contains("pre-push") && err.contains("shell"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+            assert_eq!(mode_of(&path), 0o750);
+            assert!(!dir.path().join("pre-commit").exists());
+            assert!(!carries_block(
+                &format!("{shebang}\n{}", hook_block("pre-push")),
+                "pre-push"
+            ));
+        }
+        for shebang in [
+            "#!/bin/sh -e",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S dash -e",
+        ] {
+            let source = format!("{shebang}\nexit 0\n");
+            crate::install_executable(&path, source.as_bytes()).unwrap();
+            chain_user_hooks(dir.path()).unwrap();
+            strip_user_hooks(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        }
+    }
+
     /// The `pre-push` block a build before 64e489f5 wrote. `|| true`
     /// drops the gate's refusal, so git pushes anyway.
     const OLD_PRE_PUSH: &str = "# ljos:begin git-hook\n\
@@ -2099,9 +2423,18 @@ mod tests {
         let (ok, state) = super::hooks_state(&ours, Some(&user_s));
         assert!(ok, "install left the stale block: {state}");
         let hooked = std::fs::read_to_string(user.join("pre-push")).unwrap();
-        assert!(hooked.starts_with("#!/bin/sh\necho mine\n"), "{hooked}");
+        assert!(hooked.starts_with("#!/bin/sh\n# ljos:begin"), "{hooked}");
+        assert!(hooked.ends_with("echo mine\n"), "{hooked}");
         assert_eq!(hooked.matches("# ljos:begin git-hook").count(), 1);
         assert!(!hooked.contains("\"$@\" >&2 || true"), "{hooked}");
+        let appended = format!("#!/bin/sh\nexit 17\n{}", super::hook_block("pre-push"));
+        crate::install_executable(&user.join("pre-push"), &appended).unwrap();
+        assert!(!super::hooks_state(&ours, Some(&user_s)).0);
+        super::chain_user_hooks(&user).unwrap();
+        assert!(super::hooks_state(&ours, Some(&user_s)).0);
+        let upgraded = fs::read_to_string(user.join("pre-push")).unwrap();
+        assert_eq!(upgraded.matches(BLOCK_BEGIN).count(), 1);
+        assert!(upgraded.ends_with("exit 17\n"));
     }
 
     #[test]

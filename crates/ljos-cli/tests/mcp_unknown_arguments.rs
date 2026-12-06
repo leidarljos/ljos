@@ -98,7 +98,7 @@ fn unknown_argument_on_ljos_note_writes_nothing_and_names_the_field() {
 fn ljos_note_accepts_id_as_an_alias_for_issue() {
     let answer = call_tool(
         "ljos_note",
-        serde_json::json!({"id": "Software-8wki", "text": "probe"}),
+        serde_json::json!({"id": "atlas-8wki", "text": "probe"}),
     );
     let result = answer["result"].as_object().expect("result");
     assert_eq!(result["isError"], true);
@@ -130,11 +130,11 @@ fn ljos_file_accepts_kind_as_an_alias_for_issue_kind() {
 fn issue_and_id_alias_match_on_missing_tracker_refusals() {
     let issue = call_tool(
         "ljos_note",
-        serde_json::json!({"issue": "Software-8wki", "text": "probe"}),
+        serde_json::json!({"issue": "atlas-8wki", "text": "probe"}),
     );
     let id = call_tool(
         "ljos_note",
-        serde_json::json!({"id": "Software-8wki", "text": "probe"}),
+        serde_json::json!({"id": "atlas-8wki", "text": "probe"}),
     );
     assert_eq!(text_blocks(&issue), text_blocks(&id));
     assert!(
@@ -181,7 +181,7 @@ fn issue_and_id_alias_match_on_missing_seat_refusals() {
 fn id_and_issue_together_are_refused() {
     let answer = call_tool(
         "ljos_note",
-        serde_json::json!({"id": "Software-8wki", "issue": "Software-9z9z", "text": "probe"}),
+        serde_json::json!({"id": "atlas-8wki", "issue": "atlas-9z9z", "text": "probe"}),
     );
     let result = answer["result"].as_object().expect("result");
     assert_eq!(result["isError"], true);

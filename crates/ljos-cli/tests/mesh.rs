@@ -1013,3 +1013,97 @@ fn mesh_status_shows_a_tagged_broker_from_the_status_document() {
         "a broker belongs in the fixture, not in the parser"
     );
 }
+
+#[test]
+fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out() {
+    let world = World::new();
+    let managed_dir = world.path("run/leidarljos-mesh");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures outside git hook code"
+    )]
+    {
+        std::fs::write(managed_dir.join("tailscaled.sock"), "").unwrap();
+        std::fs::write(world.path("fake/node"), "laptop-local").unwrap();
+    }
+    let out = world.ljos(&["mesh", "status"]).output().unwrap();
+    let said = text_of(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("mesh status: self laptop-local"), "{said}");
+    assert!(
+        world
+            .recorded("invocations")
+            .contains("leidarljos-mesh/tailscaled.sock"),
+        "{}",
+        world.recorded("invocations")
+    );
+
+    let down = world.down();
+    assert!(down.status.success(), "{}", text_of(&down));
+    assert!(
+        String::from_utf8_lossy(&down.stdout).contains("not on the mesh"),
+        "{}",
+        text_of(&down)
+    );
+    assert_eq!(
+        world.count("logouts"),
+        0,
+        "down touched the managed user service"
+    );
+}
+
+#[test]
+fn userspace_reads_socks_port_and_shields_up_from_config_or_flags() {
+    let world = World::new();
+    let cfg = EXAMPLE.replace("socks = 1055", "socks = 1065").replace(
+        "swarm = \"example\"",
+        "swarm = \"example\"\nshields_up = true",
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures outside git hook code"
+    )]
+    std::fs::write(world.path("home/.config/ljos/mesh.toml"), cfg).unwrap();
+
+    let missing = world.path("no-such-tun");
+    let out = world
+        .up_cmd()
+        .env("LJOS_MESH_TUN", &missing)
+        .output()
+        .unwrap();
+    let line = one_line(
+        &out,
+        "userspace up with config socks=1065 and shields_up=true",
+    );
+    assert!(status_line_ok(&line), "{line}");
+    let dargs = world.recorded("daemon-args");
+    assert!(dargs.contains("--socks5-server=localhost:1065"), "{dargs}");
+    assert!(dargs.contains("--port=0"), "{dargs}");
+    let dlog = std::fs::read_to_string(world.state().join("tailscaled.log")).unwrap_or_default();
+    assert!(dlog.contains("TS_DEBUG_DISABLE_PORTMAP=true"), "{dlog}");
+    let up = up_invocation(&world);
+    assert!(up.contains("--shields-up=true"), "{up}");
+    one_line(&world.down(), "down after config up");
+
+    let _ = std::fs::remove_file(world.path("fake/daemon-args"));
+    let _ = std::fs::remove_file(world.path("fake/invocations"));
+    let flag_out = world
+        .up_cmd()
+        .args(["--socks-port", "1075"])
+        .env("LJOS_MESH_TUN", &missing)
+        .env("LJOS_MESH_SHIELDS_UP", "0")
+        .output()
+        .unwrap();
+    one_line(
+        &flag_out,
+        "userspace up with --socks-port 1075 and shields_up=0",
+    );
+    let dargs2 = world.recorded("daemon-args");
+    assert!(
+        dargs2.contains("--socks5-server=localhost:1075"),
+        "{dargs2}"
+    );
+    let up2 = up_invocation(&world);
+    assert!(!up2.contains("--shields-up"), "{up2}");
+}

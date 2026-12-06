@@ -1076,3 +1076,267 @@ fn the_person_at_a_terminal_is_not_refused() {
         not_refused(&text_of(&out), line);
     }
 }
+
+#[test]
+fn repository_can_require_the_protected_push_decision() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let advisory = seat.git_hook_push(&refs, &[]);
+    assert!(advisory.status.success(), "{}", text_of(&advisory));
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    let denied = seat.git_hook_push(&refs, &[]);
+    assert!(!denied.status.success(), "{}", text_of(&denied));
+    assert!(
+        text_of(&denied).contains("consensus"),
+        "{}",
+        text_of(&denied)
+    );
+    let topic = refs.replace("refs/heads/develop", "refs/heads/topic");
+    let allowed = seat.git_hook_push(&topic, &[]);
+    assert!(allowed.status.success(), "{}", text_of(&allowed));
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "writes the synthetic tracker and its evidence"
+)]
+fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    seat.sit();
+    let tracker = seat.home.join("tracker");
+    std::fs::create_dir_all(&tracker).unwrap();
+    git_ok(&tracker, &["init", "-q"]);
+    std::fs::write(tracker.join("vissue.toml"), "seats = [\"inky\"]\n").unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+    std::fs::write(
+        tracker.join(ljos_cli::ballot_sig::PIN_FILE),
+        format!("inky {}\n", hex::encode(key.verifying_key().to_bytes())),
+    )
+    .unwrap();
+    git_ok(
+        &tracker,
+        &["add", "vissue.toml", ljos_cli::ballot_sig::PIN_FILE],
+    );
+    git_ok(
+        &tracker,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Record fixture reviewer pin",
+        ],
+    );
+    let root = tracker.to_str().unwrap();
+    let pack = empty_pack();
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+    ];
+    let card = |state: &str, by: &str, sign_for: &str, choice: &str| {
+        let note = ljos_cli::ballot_sig::sign_bound(&key, sign_for, "inky", choice, SESSION, "-");
+        let card = serde_json::json!({
+            "id": ISSUE, "state": state, "claimed_by": by, "logbook": [{"note": note}],
+        });
+        std::fs::write(&seat.card, card.to_string()).unwrap();
+    };
+    let holder = format!("inky@{}", ljos_cli::session_tag(SESSION));
+    seat.vote(&[("inky", "approve")]);
+    card("STARTED", &holder, ISSUE, "approve");
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", "proj-other"],
+    );
+    let wrong_hold = seat.git_hook_push(&refs, &env);
+    assert!(!wrong_hold.status.success(), "{}", text_of(&wrong_hold));
+    assert!(
+        text_of(&wrong_hold).contains("proj-other"),
+        "{}",
+        text_of(&wrong_hold)
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", ISSUE],
+    );
+    let other = seat._dir.path().join("other-card.json");
+    std::fs::write(
+        &other,
+        serde_json::json!({
+            "id": "proj-later", "state": "STARTED", "claimed_by": holder
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let adapter = seat.bin.join("vissue");
+    let original = std::fs::read_to_string(&adapter).unwrap();
+    script(
+        &adapter,
+        &original.replacen(
+            "#!/bin/sh\n",
+            &format!(
+        "#!/bin/sh\nif [ \"$1\" = show ] && [ \"$2\" = proj-later ]; then cat '{}'; exit; fi\n",
+        other.display()
+    ),
+            1,
+        ),
+    );
+    let extra = seat.runner(&["claim", "proj-later"], &[]);
+    assert!(extra.status.success(), "{}", text_of(&extra));
+    let approved = seat.git_hook_push(&refs, &env);
+    assert!(approved.status.success(), "{}", text_of(&approved));
+    for (state, by, sign_for) in [
+        ("DONE", holder.as_str(), ISSUE),
+        ("STARTED", "other-seat", ISSUE),
+        ("STARTED", holder.as_str(), "proj-other"),
+    ] {
+        card(state, by, sign_for, "approve");
+        let refused = seat.git_hook_push(&refs, &env);
+        assert!(!refused.status.success(), "{}", text_of(&refused));
+        assert!(text_of(&refused).contains(ISSUE), "{}", text_of(&refused));
+    }
+    seat.vote(&[("inky", "reject")]);
+    card("STARTED", &holder, ISSUE, "reject");
+    let rejected = seat.git_hook_push(&refs, &env);
+    assert!(!rejected.status.success(), "{}", text_of(&rejected));
+    assert!(
+        text_of(&rejected).contains("reject"),
+        "{}",
+        text_of(&rejected)
+    );
+}
+
+#[test]
+fn release_ticket_is_scoped_to_its_linked_worktree() {
+    let mut seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let main = seat.repo.clone();
+    let sibling = seat._dir.path().join("second-checkout");
+    git_ok(
+        &main,
+        &["config", "--local", "extensions.worktreeConfig", "true"],
+    );
+    git_ok(
+        &main,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git_ok(
+        &main,
+        &["config", "--worktree", "ljos.releaseTicket", "proj-first"],
+    );
+    let first = seat.git_hook_push(&refs, &[]);
+    assert!(!first.status.success(), "{}", text_of(&first));
+    assert!(
+        text_of(&first).contains("proj-first"),
+        "{}",
+        text_of(&first)
+    );
+    seat.repo = sibling;
+    let unbound = seat.git_hook_push(&refs, &[]);
+    assert!(!unbound.status.success(), "{}", text_of(&unbound));
+    assert!(
+        !text_of(&unbound).contains("proj-first"),
+        "{}",
+        text_of(&unbound)
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--worktree", "ljos.releaseTicket", "proj-second"],
+    );
+    let second = seat.git_hook_push(&refs, &[]);
+    assert!(!second.status.success(), "{}", text_of(&second));
+    assert!(
+        text_of(&second).contains("proj-second"),
+        "{}",
+        text_of(&second)
+    );
+    git_ok(
+        &main,
+        &["config", "--local", "ljos.releaseTicket", "proj-common"],
+    );
+    let conflict = seat.git_hook_push(&refs, &[]);
+    assert!(!conflict.status.success(), "{}", text_of(&conflict));
+    assert!(
+        text_of(&conflict).contains("conflicting"),
+        "{}",
+        text_of(&conflict)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "uses a temporary tracker and records synthetic Git reads"
+)]
+fn insufficient_release_ticket_quorum_refuses_without_key_history() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    seat.sit();
+    let tracker = seat.home.join("tracker");
+    std::fs::create_dir_all(&tracker).unwrap();
+    git_ok(&tracker, &["init", "-q"]);
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "seats = [\"inky\", \"flint\"]\n",
+    )
+    .unwrap();
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", ISSUE],
+    );
+    let marker = seat._dir.path().join("history-read");
+    script(
+        &seat.bin.join("git"),
+        &format!("#!/bin/sh\nif [ \"$1\" = --no-replace-objects ] && [ \"$3\" = '{}' ]; then\n  case \"$4\" in rev-list|for-each-ref|log|show) touch '{}'; exit 1;; esac\nfi\nexec /usr/bin/git \"$@\"\n",
+            tracker.display(), marker.display()),
+    );
+    let pack = empty_pack();
+    let root = tracker.to_str().unwrap();
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+    ];
+    seat.vote(&[("inky", "approve")]);
+    let short = seat.git_hook_push(&refs, &env);
+    assert!(!short.status.success(), "{}", text_of(&short));
+    assert!(
+        !marker.exists(),
+        "a lone pusher triggered the key-history read"
+    );
+    assert!(text_of(&short).contains("quorum"), "{}", text_of(&short));
+    seat.vote(&[("inky", "approve"), ("flint", "approve")]);
+    let unverified = seat.git_hook_push(&refs, &env);
+    assert!(!unverified.status.success(), "{}", text_of(&unverified));
+    assert!(
+        marker.exists(),
+        "a possible quorum must reach the native verifier"
+    );
+}

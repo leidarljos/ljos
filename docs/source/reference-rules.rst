@@ -126,6 +126,13 @@ A repository layer can raise it.
 ``git push`` aborts when that hook exits non-zero.
 This is solo mode when ``vissue.toml`` lists one active seat.
 
+For a release checkout, set ``ljos.releaseTicket`` with ``git config --local ljos.releaseTicket PROJECT-ID``.
+With ``extensions.worktreeConfig`` enabled, use ``git config --worktree ljos.releaseTicket PROJECT-ID`` to bind a single checkout.
+A shared repository binding and a checkout binding must agree. A sibling checkout reads its own binding and the shared binding.
+A runner pushing to a protected branch must hold that exact open ticket in its current conversation.
+The hook checks the ticket's signed ballots against the tracker pins and applies the configured quorum.
+A branch-level command allowance carries no ticket signature. Other live tickets cannot supply the release decision.
+
 Every other push rule is policyd's. Each runs the push.
 
 ====================================================================================== ===============================
@@ -146,6 +153,50 @@ Opening or merging a pull request is not refused. Branch protection on the remot
 The remote is the one the command names, else the branch's upstream,
 else ``origin``, read in the directory a ``cd`` or ``git -C`` before the push
 names.
+
+Inspect a release acknowledgment
+================================
+
+A release review records which revisions the operator considered when issuing a standing rule.
+The receipt shows that rule's command pattern. A runner's ticket-bound protected push still needs the ticket's signed quorum.
+
+Save a request such as the following as ``review.json``. Use the repository's HTTPS URL, the full destination branch and both full commit IDs.
+The example records a rule for inspecting the proposed changes. Substitute the actual command pattern, reason and revisions for your review.
+
+.. code:: json
+
+   {
+     "version": 1,
+     "ticket": "sample-123",
+     "repository": "https://example.test/prints/catalog",
+     "pattern": "git show --stat HEAD",
+     "reason": "Inspect the proposed changes",
+     "updates": [{
+       "destination": "refs/heads/main",
+       "expected": "1111111111111111111111111111111111111111",
+       "proposed": "2222222222222222222222222222222222222222"
+     }]
+   }
+
+Run ``ljos rules --release-request review.json``. Read the ticket, repository, command pattern and each old and new revision in the output.
+The ``sha256`` field identifies the reviewed values. A change to any of them produces a different digest.
+At your own terminal, use that digest for the rule decision:
+
+.. code:: bash
+
+   ljos rule 'git show --stat HEAD' --user --verdict allow \
+     --why 'Inspect the proposed changes' --release-request review.json \
+     --review-sha256 "$reviewed_digest"
+
+The acknowledgment is JSON. Its ``rule.id`` identifies the local owner rule, which carries the digest in its reason.
+An identical submission returns the active rule's existing ID. Use it to inspect the decision without writing or syncing user rules:
+
+.. code:: bash
+
+   ljos rules --release-request review.json --receipt "$rule_id"
+
+An unknown or withdrawn rule, a different request or an unsupported version fails inspection.
+The receipt relies on the integrity of the local user-rule file. Its digest binds the request contents; it does not sign a ballot or authorize a protected push.
 
 Threat model
 ============

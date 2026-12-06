@@ -264,9 +264,9 @@ fn a_send_wakes_the_recipient_and_an_interrupt_holds_its_stop() {
         &[
             "send",
             RECIPIENT,
-            "Software-d9n6 is yours",
+            "atlas-d9n6 is yours",
             "--issue",
-            "Software-d9n6",
+            "atlas-d9n6",
         ],
         None,
     );
@@ -279,7 +279,7 @@ fn a_send_wakes_the_recipient_and_an_interrupt_holds_its_stop() {
     );
     let woke = wait_for(
         &home.dir.path().join("woke.0"),
-        "Software-d9n6 is yours",
+        "atlas-d9n6 is yours",
         Duration::from_secs(20),
     );
     let log = std::fs::read_to_string(home.dir.path().join(".local/state/ljos/mail/wake.log"))
@@ -318,7 +318,7 @@ fn a_send_wakes_the_recipient_and_an_interrupt_holds_its_stop() {
     assert_eq!(answer["decision"], "block", "{answer}");
     let reason = answer["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("stop the release, CI is red"), "{reason}");
-    assert!(!reason.contains("Software-d9n6 is yours"), "{reason}");
+    assert!(!reason.contains("atlas-d9n6 is yours"), "{reason}");
     eprintln!("measure: Claude Code Stop answer: {answer}");
 
     let again = serde_json::json!({

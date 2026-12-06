@@ -1722,12 +1722,72 @@ pub fn candidate_message(
     .into_bytes()
 }
 
+/// A signed candidate binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateNote {
+    pub issue: String,
+    pub seat: String,
+    pub harness: String,
+    pub nonce: String,
+    pub saw: Vec<String>,
+    pub key: String,
+    pub sig: String,
+}
+
 fn saw_token(saw: &[String]) -> String {
     if saw.is_empty() {
         "-".into()
     } else {
         saw.iter().map(|s| field(s)).collect::<Vec<_>>().join(",")
     }
+}
+
+fn saw_list(token: &str) -> Vec<String> {
+    if token.is_empty() || token == "-" {
+        Vec::new()
+    } else {
+        token
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// `candidate-sig: ISSUE SEAT HARNESS NONCE SAW KEYHEX SIGHEX`.
+#[must_use]
+pub fn parse_candidate(note: &str) -> Option<CandidateNote> {
+    let rest = note.trim().strip_prefix(CANDIDATE_NOTE)?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let [issue, seat, harness, nonce, saw, key, sig] = parts.as_slice() else {
+        return None;
+    };
+    Some(CandidateNote {
+        issue: (*issue).to_string(),
+        seat: (*seat).to_string(),
+        harness: (*harness).to_string(),
+        nonce: (*nonce).to_string(),
+        saw: saw_list(saw),
+        key: (*key).to_string(),
+        sig: (*sig).to_string(),
+    })
+}
+
+/// Whether `note` is a valid signature over that candidate binding.
+#[must_use]
+pub fn candidate_verifies(note: &CandidateNote) -> bool {
+    signature_ok(
+        &note.key,
+        &note.sig,
+        &candidate_message(
+            &note.issue,
+            &note.seat,
+            &note.harness,
+            &note.nonce,
+            &saw_token(&note.saw),
+        ),
+    )
 }
 
 /// Sign `issue` as a design candidate of `seat` and return the note.
@@ -1817,6 +1877,10 @@ pub fn seat_check(
 
 /// The logbook notes of an issue JSON, newest first.
 #[must_use]
+pub fn unsigned_allowed() -> bool {
+    std::env::var("LJOS_UNSIGNED_BALLOTS").is_ok_and(|v| v == "allow")
+}
+
 pub fn notes_of(v: &Value) -> Vec<String> {
     v["logbook"]
         .as_array()

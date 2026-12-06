@@ -1442,6 +1442,210 @@ pub fn families_in_words(families: &Families, weighed: bool) -> Option<String> {
     ))
 }
 
+/// Why the run seats among `seats` do not count on `issue`. A seat that
+/// `stands` needs no slot. Any other needs a slot in `notes` that names it
+/// and its pinned key and verifies, signed under the pin of a seat that
+/// stands.
+/// `before_pin(note, voter)` is whether `note` was already in this
+/// issue's own entry when `voter`'s pin was introduced. `false` refuses
+/// the slot: the key it vouches for is not one the run minted after it.
+/// A slot verifies only on `tracker` ([`tracker_id`]).
+#[must_use]
+pub fn problems(
+    tracker: &str,
+    issue: &str,
+    seats: &[(&str, &str)],
+    notes: &[String],
+    pins: &BTreeMap<String, String>,
+    stands: &dyn Fn(&str) -> bool,
+    before_pin: &dyn Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (voter, _) in seats {
+        if stands(voter) {
+            continue;
+        }
+        let mut why = None;
+        let mut counted = false;
+        for (note, slot) in notes.iter().filter_map(|n| Some((n, parse(n)?))) {
+            if slot.seat != *voter {
+                continue;
+            }
+            let launcher = &slot.launcher;
+            let refused = match pins.get(launcher) {
+                _ if !verifies(tracker, issue, &slot) => {
+                    Some(format!("{voter}'s slot does not verify"))
+                }
+                None => Some(format!(
+                    "{voter}'s slot is from {launcher}, which has no pinned key on this tracker"
+                )),
+                Some(key)
+                    if ballot_sig::key_fingerprint(key)
+                        != ballot_sig::key_fingerprint(&slot.key) =>
+                {
+                    Some(format!(
+                        "{voter}'s slot is signed by a key other than {launcher}'s pinned one"
+                    ))
+                }
+                Some(_) if !stands(launcher) => Some(format!(
+                    "{voter}'s slot is from {launcher}, which is not a standing seat"
+                )),
+                Some(_)
+                    if pins.get(*voter).map(|k| ballot_sig::key_fingerprint(k))
+                        != Some(ballot_sig::key_fingerprint(&slot.run_key)) =>
+                {
+                    Some(format!(
+                        "{voter} is pinned to a key other than the one its slot names"
+                    ))
+                }
+                Some(_) if !before_pin(note, voter) => {
+                    Some(format!("{voter}'s key was pinned before its slot"))
+                }
+                Some(_) => None,
+            };
+            match refused {
+                None => {
+                    counted = true;
+                    break;
+                }
+                Some(line) => {
+                    why.get_or_insert(line);
+                }
+            }
+        }
+        if !counted {
+            out.push(why.unwrap_or_else(|| {
+                format!("{voter} is not a standing seat, and no slot on {issue} names it")
+            }));
+        }
+    }
+    out
+}
+
+/// Whether `note` was already in `issue`'s own entry when `seat`'s pin
+/// `key` was introduced. `Ok(None)` when the tracker is not a git
+/// repository. `Ok(Some(false))` when the pin is not committed, or when
+/// any commit that introduced it lacks `note` in this issue's entry. The
+/// same text on another issue is not this entry. No author or committer
+/// date is read.
+///
+/// # Errors
+///
+/// [`require_tracker_history`] could not make the history readable. A
+/// missing parent is not "the note was absent".
+pub fn recorded_before_pin(
+    issue: &str,
+    note: &str,
+    seat: &str,
+    key: &str,
+) -> std::result::Result<Option<bool>, String> {
+    if ballot_sig::tracker_git(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        return Ok(None);
+    }
+    if let Some(root) = ballot_sig::env_root() {
+        require_tracker_history(&root)?;
+    }
+    let note = note.trim();
+    if note.is_empty() || seat.trim().is_empty() || key.trim().is_empty() {
+        return Ok(Some(false));
+    }
+    let found = pin_introductions(seat, key)?;
+    // No introduction means the pin is not in history. `all` of an empty
+    // set is true, and an uncommitted pin would then count.
+    if found.is_empty() {
+        return Ok(Some(false));
+    }
+    Ok(Some(
+        found
+            .iter()
+            .all(|commit| note_on_issue_at(commit, issue, note)),
+    ))
+}
+
+/// Commits that added the exact pin line `seat key`, whose parent trees
+/// do not already hold it. Every branch is read: a merge that kept the
+/// same line from both sides would otherwise hide one introduction.
+fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, String> {
+    let Some(root) = ballot_sig::env_root() else {
+        return Ok(Vec::new());
+    };
+    require_tracker_history(&root)?;
+    // Commits that touch the pin file, on every branch. A content pickaxe
+    // of that line would diff the file at each of them anyway; reading the
+    // file is the same answer and does not scan the rest of the tree.
+    let log = ballot_sig::git_in(
+        &root,
+        &[
+            "rev-list",
+            "--full-history",
+            "--parents",
+            "HEAD",
+            "--",
+            ballot_sig::PIN_FILE,
+        ],
+    )
+    .unwrap_or_default();
+    let mut out = Vec::new();
+    for line in log.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(commit) = parts.next() else {
+            continue;
+        };
+        let mut held_by_parent = false;
+        for parent in parts {
+            if pin_line_at(parent, seat, key)? {
+                held_by_parent = true;
+                break;
+            }
+        }
+        if pin_line_at(commit, seat, key)? && !held_by_parent {
+            out.push(commit.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The pin lines some commit in this tracker's history held that `pins`
+/// no longer does, as `seat key…`. A pin once committed stays: a line
+/// changed in place re-pins a seat, and a line removed drops its ballots.
+/// Empty on a tracker that is not a git repository.
+#[must_use]
+pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
+    let log = ballot_sig::tracker_git(&[
+        "--no-pager",
+        "log",
+        "--full-history",
+        "--format=%H",
+        "--",
+        ballot_sig::PIN_FILE,
+    ])
+    .unwrap_or_default();
+    let mut out = std::collections::BTreeSet::new();
+    for commit in log.lines() {
+        let Some(text) = file_at(commit.trim(), ballot_sig::PIN_FILE) else {
+            continue;
+        };
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(seat), Some(key)) = (words.next(), words.next()) else {
+                continue;
+            };
+            if pins.get(seat).map(String::as_str) != Some(key) {
+                let short: String = key.chars().take(12).collect();
+                out.insert(format!("{seat} {short}…"));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn pin_line_at(commit: &str, seat: &str, key: &str) -> std::result::Result<bool, String> {
+    match ballot_sig::env_root() {
+        Some(root) => pin_line_at_in(&root, commit, seat, key),
+        None => Ok(false),
+    }
+}
+
 fn pin_line_at_in(
     root: &Path,
     commit: &str,
@@ -1458,11 +1662,19 @@ fn pin_line_at_in(
     }))
 }
 
+fn file_at(commit: &str, path: &str) -> Option<String> {
+    file_at_in(&ballot_sig::env_root()?, commit, path)
+}
+
 pub(crate) fn file_at_in(root: &Path, commit: &str, path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
     ballot_sig::git_in(root, &["--no-pager", "show", &format!("{commit}:{path}")])
+}
+
+fn note_on_issue_at(commit: &str, issue: &str, note: &str) -> bool {
+    ballot_sig::env_root().is_some_and(|root| note_on_issue_at_in(&root, commit, issue, note))
 }
 
 pub(crate) fn note_on_issue_at_in(root: &Path, commit: &str, issue: &str, note: &str) -> bool {

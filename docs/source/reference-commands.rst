@@ -254,7 +254,7 @@ A word that is not a command names the verb it was reaching for as a line that r
    Stores: machine. Set, clear, or show the passphrase that unlocks this person's key. ``set`` and ``clear`` read the terminal. They are refused when a runner variable is set.
 ``cloud up [--force] [--repoint]``
    Stores: release, tracker. Install the release binaries, write the tool command a runner starts. That command is the Model Context Protocol (MCP) entry, and clone ``LJOS_TRACKER_REMOTE``. ``--force`` downloads again. ``--repoint`` replaces the repository an earlier run recorded. Example: ``ljos cloud up``.
-``mesh up [--key-file PATH] [--login-server URL] [--hostname NAME]``
+``mesh up [--key-file PATH] [--login-server URL] [--hostname NAME] [--socks-port PORT] [--shields-up]``
    Stores: machine. Join the private network and print this machine and the others on it. Headscale is the login server. A failure is one line on stderr and a non-zero status. Example: ``ljos mesh up --key-file ~/.config/ljos/mesh.key``.
 ``mesh down``
    Stores: machine. Log out and stop the tailscaled ``mesh up`` started. When this machine is not on the mesh, print ``mesh down: not on the mesh`` and exit 0. A failure is one line on stderr and a non-zero status.
@@ -435,7 +435,7 @@ mesh down
 mesh pull --from --seat
 mesh push --lane --seat --to
 mesh status
-mesh up --hostname --key-file --login-server
+mesh up --hostname --key-file --login-server --shields-up --socks-port
 note --file --json --kind --quiet --refuse-trim --title --verbose
 notes --json
 notes import --dry-run --ticket

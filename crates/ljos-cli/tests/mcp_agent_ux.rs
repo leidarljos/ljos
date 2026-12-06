@@ -841,3 +841,107 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
         "{recall}"
     );
 }
+
+#[test]
+fn consensus_reports_the_cli_protected_decision_for_the_requested_checkout() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("checkout");
+    std::fs::create_dir(&repo).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "initializes the empty fixture checkout"
+    )]
+    let mut git = Command::new("git");
+    assert!(git
+        .current_dir(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    #[expect(clippy::disallowed_methods, reason = "writes fixture gate settings")]
+    std::fs::write(
+        repo.join("ljos.toml"),
+        "[gates]\nquorum = 7\nconsensus_branches = [\"archive\"]\n",
+    )
+    .unwrap();
+    ljos_cli::install_executable(
+        &fixture.path().join("vissue"),
+        r#"#!/bin/sh
+case "$1" in
+    vote) echo '[{"agent":"one","choice":"keep"},{"agent":"two","choice":"keep"}]' ;;
+    show) echo '{"id":"probe-1","status":"open"}' ;;
+    consensus) echo 'consensus: keep 2 of 2, settled' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", fixture.path().display());
+    let mut session = Session::open(&[
+        ("PATH", &path),
+        ("PACKSET_URL", "off"),
+        ("LJOS_MCP_TOOLS", "all"),
+    ]);
+    for explicit_directory in [false, true] {
+        let home = session._home.path();
+        let cwd = if explicit_directory {
+            repo.as_path()
+        } else {
+            home
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs the CLI on a fixture checkout"
+        )]
+        let cli = Command::new(env!("CARGO_BIN_EXE_ljos"))
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("PACKSET_URL", "off")
+            .env("LJOS_TRACKER_GIT", "off")
+            .env("LJOS_SEAT", "ada")
+            .current_dir(cwd)
+            .args(["consensus", "probe-1", "--no-file", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            doc["protected_push"]["quorum"],
+            if explicit_directory { 7 } else { 2 }
+        );
+        let mut arguments = serde_json::json!({"issue":"probe-1", "compare":true});
+        if explicit_directory {
+            arguments["cwd"] = serde_json::json!(repo);
+        }
+        let reply = session.call("ljos_consensus", arguments);
+        let rows = reply["result"]["structuredContent"]["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
+        let decision: serde_json::Value =
+            serde_json::from_str(rows[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(decision["push_cite"], doc["push_cite"]);
+        assert_eq!(decision["protected_push"], doc["protected_push"]);
+        let words = rows[0]["text"].as_str().unwrap();
+        assert!(
+            words.starts_with(&ljos_cli::consensus_verdict(
+                &decision,
+                &doc["protected_push"]
+            )),
+            "{words}"
+        );
+        assert!(words.contains("protected push:"), "{words}");
+        assert!(
+            rows.iter().skip(2).any(|row| row["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("consensus: keep"))),
+            "{rows:?}"
+        );
+    }
+}

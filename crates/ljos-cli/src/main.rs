@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod help_groups;
+mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
 use ljos_cli::{
@@ -438,6 +439,12 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
+        /// Local SOCKS5 port in userspace mode. `LJOS_MESH_SOCKS_PORT`, then `ports.socks` in `mesh.toml`, then `1055`.
+        #[arg(long, value_name = "PORT")]
+        socks_port: Option<u16>,
+        /// Block incoming mesh connections on this node (`--shields-up=true`). `LJOS_MESH_SHIELDS_UP` or `shields_up` in `mesh.toml` when omitted.
+        #[arg(long)]
+        shields_up: bool,
     },
     /// Log out and stop the tailscaled `mesh up` started.
     ///
@@ -883,7 +890,7 @@ enum Cmd {
     /// refused: the item and the kind of match are named, nothing is written
     /// and the exit status is non-zero.
     ///
-    /// Example: `ljos handbook --project Software --tag release --tree Software-8tkn --out release.org`
+    /// Example: `ljos handbook --project Software --tag release --tree ROOT_ISSUE --out release.org`
     Handbook {
         /// Project scope for memories and the handbook's empty-project message.
         #[arg(short = 'p', long)]
@@ -2345,6 +2352,12 @@ enum Cmd {
         /// The reason a reader sees when the rule fires.
         #[arg(long)]
         why: String,
+        /// Bind a local audit note to an inspected release request. Requires an owner allow.
+        #[arg(long, requires_all = ["user", "review_sha256"])]
+        release_request: Option<PathBuf>,
+        /// Digest printed by rules --release-request.
+        #[arg(long, requires = "release_request")]
+        review_sha256: Option<String>,
         /// Print the atom JSON. The default is one line: id, kind, due, text.
         #[arg(long)]
         json: bool,
@@ -2365,6 +2378,12 @@ enum Cmd {
     ///
     /// Example: `ljos rules`
     Rules {
+        /// Inspect a versioned release request as JSON, without updating any store.
+        #[arg(long)]
+        release_request: Option<PathBuf>,
+        /// Check this active local rule ID against the supplied release request.
+        #[arg(long, requires = "release_request")]
+        receipt: Option<String>,
         /// Print pattern, verdict and reason as JSON.
         #[arg(long)]
         json: bool,
@@ -2408,7 +2427,7 @@ enum Cmd {
     ///
     /// Example: `ljos git-hooks status`
     GitHooks {
-        /// `install`, `uninstall`, or `status`.
+        /// `install`, `install-repo-push`, `uninstall`, or `status`.
         action: String,
     },
     /// Set, clear, or show the passphrase that unlocks this person's key.
@@ -5391,9 +5410,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 ids.extend(keys);
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
-                let line = ljos_cli::PACK_LINE;
+                let mut line = ljos_cli::PACK_LINE.to_string();
+                if let Some(seat) = ljos_cli::prompt_seat_line(call.session.as_deref()) {
+                    line = format!("{line}\n{seat}");
+                }
                 ctx = if ctx.is_empty() {
-                    line.to_string()
+                    line
                 } else {
                     format!("{line}\n{ctx}")
                 };
@@ -6167,11 +6189,15 @@ fn run_command() -> Result<()> {
                 key_file,
                 login_server,
                 hostname,
+                socks_port,
+                shields_up,
             } => {
                 let out = ljos_cli::mesh::up(ljos_cli::mesh::UpArgs {
                     key_file,
                     login_server,
                     hostname,
+                    socks_port,
+                    shields_up,
                 });
                 let failed = out.failed();
                 out.write();
@@ -7888,6 +7914,8 @@ fn run_command() -> Result<()> {
         }
         Cmd::Rule {
             pattern,
+            release_request,
+            review_sha256,
             verdict,
             why,
             json,
@@ -7897,21 +7925,49 @@ fn run_command() -> Result<()> {
             public,
         } => {
             let _hold = ljos_cli::policy_hold("rule", project, tag, public)?;
+            let review = release_request
+                .as_deref()
+                .map(release_review::Request::read)
+                .transpose()?;
+            let why = if let Some(request) = &review {
+                if !user || verdict != "allow" || !ljos_cli::person_present() {
+                    anyhow::bail!("release review requires the owner at their own terminal and a user allow rule");
+                }
+                request.confirm(review_sha256.as_deref().unwrap_or_default(), &pattern, &why)?
+            } else {
+                why
+            };
             if user {
                 let basis = if verdict == "allow" {
                     ljos_cli::allow_basis()?
                 } else {
                     ljos_cli::Basis::of_rule()
                 };
-                let rule = ljos_cli::user_rules::write_argv(
-                    &Rule {
-                        pattern,
-                        verdict,
-                        reason: why,
-                    },
-                    basis,
-                )?;
-                if json {
+                let _review_lock = review
+                    .as_ref()
+                    .map(|_| release_review::Request::lock_writes())
+                    .transpose()?;
+                let saved = if let Some(request) = &review {
+                    let rows = ljos_cli::user_rules::inspect_active()?;
+                    request.existing(&why, &rows)?.cloned()
+                } else {
+                    None
+                };
+                let rule = match saved {
+                    Some(rule) => rule,
+                    None => ljos_cli::user_rules::write_argv(
+                        &Rule {
+                            pattern,
+                            verdict,
+                            reason: why,
+                        },
+                        basis,
+                    )?,
+                };
+                if let Some(request) = &review {
+                    let receipt = request.report(Some(&rule.id), std::slice::from_ref(&rule))?;
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&receipt)?);
+                } else if json {
                     ljos_cli::emit!(
                         "{}",
                         serde_json::to_string_pretty(&ljos_cli::user_rules::to_value(&rule))?
@@ -7939,7 +7995,23 @@ fn run_command() -> Result<()> {
                 );
             }
         }
-        Cmd::Rules { json } => {
+        Cmd::Rules {
+            release_request: Some(path),
+            receipt,
+            ..
+        } => {
+            let request = release_review::Request::read(&path)?;
+            let rules = if receipt.is_some() {
+                ljos_cli::user_rules::inspect_active()?
+            } else {
+                Vec::new()
+            };
+            ljos_cli::emit!(
+                "{}",
+                serde_json::to_string_pretty(&request.report(receipt.as_deref(), &rules)?)?
+            );
+        }
+        Cmd::Rules { json, .. } => {
             match ljos_cli::rules_from_pack() {
                 Ok(rules) => ljos_cli::tell_raw!("{}", ljos_cli::format_rules(&rules, json)),
                 Err(err) => {
