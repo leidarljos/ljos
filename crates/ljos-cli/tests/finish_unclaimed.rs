@@ -122,3 +122,102 @@ fn finish_of_an_unclaimed_ticket_names_sitting_and_writes_nothing() {
     assert!(!lesson_text.contains("sitting ended"), "{lesson_text}");
     assert_eq!(std::fs::read(&file).unwrap(), before, "{lesson_text}");
 }
+
+/// Split-brain recovery: when the tracker stayed TODO with no CLAIMED_BY
+/// (for example after a stamp timeout) while claimdag and a live hold record
+/// still hold the node for this seat, `ljos finish ISSUE` must release both
+/// instead of returning early on `unclaimed_open_line`.
+#[test]
+fn finish_releases_split_brain_claimdag_claim_on_todo_ticket() {
+    let root = tempfile::tempdir().unwrap();
+    seat(root.path());
+    let home = root.path().join("home");
+    let tracker = root.path().join("tracker");
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.path().join("claimdag.log");
+    let actor = ljos_cli::work_id(&format!("alice:{ISSUE}"));
+    let node_id = ljos_cli::work_id(ISSUE);
+
+    ljos_cli::install_executable(
+        &bin.join("claimdag"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\n  get) echo '{node_id}  claimed  task  unset  gen=6  assignee={actor}  parent=00000000000000000000000000000000  {ISSUE}' ;;\n  release) echo 'gen=7' ;;\n  *) exit 0 ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    ljos_cli::install_executable(
+        &bin.join("vissue"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  show) echo '{{\"id\":\"{ISSUE}\",\"state\":\"TODO\",\"title\":\"Pick a codec\",\"claimed_by\":null}}' ;;\n  *) exit 0 ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+
+    let run_dir = home.join("run/ljos");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let hold_path = run_dir.join(format!("hold-{actor}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a hold fixture that is not a git hook"
+    )]
+    std::fs::write(
+        &hold_path,
+        format!(
+            "alice\nalice\n{}\ntest\n2026-12-06T01:17:00.000Z\n{ISSUE}\n-\n",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", ISSUE])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("TMPDIR", root.path().join("tmp"))
+        .env("VISSUE_ROOT", &tracker)
+        .env("LJOS_SEAT", "alice")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !text.contains("is not claimed and stays TODO"),
+        "split-brain claim leaked:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("sitting ended; ticket {ISSUE} is still open")),
+        "{text}"
+    );
+    assert!(
+        !hold_path.exists(),
+        "hold file {} was not removed",
+        hold_path.display()
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains(&format!("release {node_id} --actor {actor}")),
+        "claimdag release was not called:\n{calls}"
+    );
+}
