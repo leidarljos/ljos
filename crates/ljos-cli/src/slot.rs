@@ -3540,7 +3540,8 @@ mod tests {
         commit_all(&repo, "evil merge");
         let at = starts_in(&repo).unwrap().expect("a git tracker");
         assert!(
-            at.iter().any(|parents| parents == &vec![main_sha.clone(), side_sha.clone()]),
+            at.iter()
+                .any(|parents| parents == &vec![main_sha.clone(), side_sha.clone()]),
             "evil merge introduction missing: {at:?}"
         );
     }
@@ -3601,7 +3602,10 @@ mod tests {
             stream_contains(&mut reader, data.len(), needle, &mut buf, future, &abort),
             None
         );
-        assert_eq!(reader.reads, 1, "stopped after the first chunk once abort flipped");
+        assert_eq!(
+            reader.reads, 1,
+            "stopped after the first chunk once abort flipped"
+        );
     }
 
     #[test]
@@ -3623,7 +3627,11 @@ mod tests {
         commit_all(&repo, "delete slot file");
         let delete_sha = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
         let at = starts_in(&repo).unwrap().expect("a git tracker");
-        assert_eq!(at, vec![Vec::<String>::new()], "root commit has no parents: {at:?}");
+        assert_eq!(
+            at,
+            vec![Vec::<String>::new()],
+            "root commit has no parents: {at:?}"
+        );
         // Re-adding a slot after deletion records the deletion commit as a second introduction parent.
         #[expect(
             clippy::disallowed_methods,
