@@ -5,6 +5,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/seat_env.rs"]
+mod seat_env;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -828,4 +831,118 @@ fn a_quiet_graph_finish_keeps_the_claim_when_the_ballot_read_runs_out_of_time() 
             answer.text
         );
     }
+}
+
+fn ljos_text(
+    dir: &Path,
+    env: &[(String, String)],
+    seat: &str,
+    runner: bool,
+    args: &[&str],
+) -> (bool, String) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+    apply_env(&mut cmd, env);
+    seat_env::clear(&mut cmd);
+    cmd.env("LJOS_SEAT", seat);
+    if runner {
+        cmd.env("CURSOR_AGENT", "1");
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// `ljos finish --close` with `outcome` appends the learn line and closes
+/// the ticket when `vissue vote` runs out of time.
+///
+/// `claimdag` sleeps, so the claim graph times out and the finish continues.
+/// `vissue vote` exits with `vissue timed out`, the text a `raw_ballot_json`
+/// timeout returns. The answer has the `ljos learn` line and `closed the ticket`.
+#[test]
+fn a_close_prints_the_learn_line_when_the_ballot_read_runs_out_of_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = dir.path().join("tracker");
+    write_board(&tracker);
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["config", "commit.gpgsign", "false"]);
+    git(&tracker, &["config", "core.hooksPath", "/dev/null"]);
+    git(&tracker, &["add", "."]);
+    git(&tracker, &["commit", "-q", "-m", "seed"]);
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get|complete|release|claim) exec sleep 30 ;;\nesac\nexit 0\n",
+    );
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  vote) echo 'vissue timed out' >&2; exit 1 ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    env.push(("LJOS_TRACKER_GIT".into(), "off".into()));
+    let (ok, said) = ljos_text(dir.path(), &env, "clerk", false, &["seat", "add", "clerk"]);
+    assert!(ok, "seat add clerk: {said}");
+    let (ok, said) = ljos_text(dir.path(), &env, "clerk", false, &["seat", "add", "ada"]);
+    assert!(ok, "seat add ada: {said}");
+    let (ok, said) = ljos_text(
+        dir.path(),
+        &env,
+        "clerk",
+        false,
+        &[
+            "seat",
+            "grant",
+            "ada",
+            "close=demo-uqy6",
+            "--quote",
+            "yes ada may close demo-uqy6",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "clerk",
+        ],
+    );
+    assert!(ok, "seat grant: {said}");
+    let (ok, said) = ljos_text(
+        dir.path(),
+        &env,
+        "ada",
+        true,
+        &[
+            "finish",
+            "demo-uqy6",
+            "--close",
+            "--outcome",
+            "shipped",
+            "--assignee",
+            "ada",
+        ],
+    );
+    assert!(ok, "{said}");
+    assert!(said.contains("the ballots were not read"), "{said}");
+    assert!(
+        said.contains("`ljos learn demo-uqy6 --outcome shipped`"),
+        "{said}"
+    );
+    assert!(
+        said.contains("closed the ticket demo-uqy6 as DONE"),
+        "{said}"
+    );
 }
