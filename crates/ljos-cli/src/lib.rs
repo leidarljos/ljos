@@ -59750,13 +59750,43 @@ pub fn protected_push_reading(issue: &str, cwd: Option<&std::path::Path>) -> (St
     let mut json = serde_json::json!({
         "issue": issue, "quorum": cfg.quorum, "branches": cfg.branches,
     });
-    let words = match protected_push_refusal(issue, &seat_name(), cfg.quorum) {
+    let binding = match cwd.map(git_hooks::reading_release_ticket).transpose() {
+        Ok(binding) => binding.flatten(),
+        Err(error) => {
+            let why = format!("the checkout's release-ticket binding cannot be read: {error}");
+            json["stands"] = false.into();
+            json["binding_error"] = true.into();
+            json["refusal"] = why.clone().into();
+            return (format!("protected push: {why}\n"), json);
+        }
+    };
+    if let Some(ticket) = &binding {
+        json["release_ticket"] = ticket.as_str().into();
+        json["sitting_checked"] = false.into();
+        if ticket != issue {
+            let why = format!(
+                "this checkout requires release ticket {ticket}, but the reading is for {issue}"
+            );
+            json["stands"] = false.into();
+            json["refusal"] = why.clone().into();
+            return (format!("protected push: {why}\n"), json);
+        }
+    }
+    let words = match protected_push_decision(issue, &seat_name(), cfg.quorum, binding.is_some()) {
         Ok(()) => {
             json["stands"] = true.into();
-            format!("protected push: {issue} has a settled consensus for a push onto {named}\n")
+            if binding.is_some() {
+                format!("protected push: the signed ballots on {issue} meet the requirement for {named}\n")
+            } else {
+                format!("protected push: {issue} has a settled consensus for a push onto {named}\n")
+            }
         }
         Err(reason) => {
-            let why = format!("the sitting has no settled consensus: {reason}");
+            let why = if binding.is_some() {
+                format!("the signed ballot requirement is unmet: {reason}")
+            } else {
+                format!("the sitting has no settled consensus: {reason}")
+            };
             json["stands"] = false.into();
             json["refusal"] = why.clone().into();
             format!("protected push: {issue} does not clear a push onto {named}: {why}\n")
@@ -59770,6 +59800,20 @@ pub fn protected_push_reading(issue: &str, cwd: Option<&std::path::Path>) -> (St
 /// weighted settle stay on the lines under it. `--json` does not use this.
 #[must_use]
 pub fn consensus_verdict(gate: &Value, protected: &Value) -> String {
+    if protected["binding_error"] == true {
+        return "verdict: the checkout's release-ticket binding cannot be read.\n".into();
+    }
+    if let Some(ticket) = protected["release_ticket"].as_str() {
+        if protected["issue"].as_str() != Some(ticket) {
+            return format!("verdict: this checkout requires release ticket {ticket}.\n");
+        }
+        let standing = if protected["stands"] == true {
+            "satisfy"
+        } else {
+            "do not satisfy"
+        };
+        return format!("verdict: the signed ballots on {ticket} {standing} this checkout's ticket requirement. A push also checks the active sitting.\n");
+    }
     let cite = gate.get("push_cite").unwrap_or(gate);
     let stands = cite.get("stands").and_then(Value::as_bool).unwrap_or(false);
     let choice = cite.get("choice").and_then(Value::as_str).unwrap_or("");

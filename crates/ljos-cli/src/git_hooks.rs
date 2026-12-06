@@ -1221,7 +1221,7 @@ fn gate(name: &str, refs: &str) -> Result<()> {
         return Ok(());
     }
     let expected = if name == "pre-push" {
-        release_ticket()?
+        release_ticket(None)?
     } else {
         None
     };
@@ -1263,10 +1263,41 @@ fn requires_push_consensus() -> Result<bool> {
     }
 }
 
+fn release_command(cwd: Option<&Path>, args: &[&str]) -> Command {
+    match cwd {
+        Some(dir) => {
+            let mut command = crate::git_at(dir);
+            command.args(args);
+            command
+        }
+        None => git_command(args, &[]),
+    }
+}
+
+/// The diagnostic can also run outside a checkout. Only Git's ordinary
+/// outside-repository response denotes the absence of a binding.
+pub(crate) fn reading_release_ticket(cwd: &Path) -> Result<Option<String>> {
+    let mut probe = release_command(Some(cwd), &["rev-parse", "--git-dir"]);
+    probe.env("LC_ALL", "C");
+    let out = crate::bounded_output(&mut probe).context("cannot inspect the release checkout")?;
+    if out.status.success() {
+        return release_ticket(Some(cwd));
+    }
+    if out.status.code() == Some(128)
+        && out
+            .stderr
+            .starts_with(b"fatal: not a git repository (or any ")
+    {
+        return Ok(None);
+    }
+    bail!("cannot read the release checkout's Git configuration")
+}
+
 /// A shared repository binding also applies to its linked worktrees.
-fn release_ticket() -> Result<Option<String>> {
-    let shared = release_ticket_in("--local")?;
-    let enabled = crate::bounded_output(&mut git_command(
+fn release_ticket(cwd: Option<&Path>) -> Result<Option<String>> {
+    let shared = release_ticket_in(cwd, "--local")?;
+    let enabled = crate::bounded_output(&mut release_command(
+        cwd,
         &[
             "config",
             "--local",
@@ -1275,7 +1306,6 @@ fn release_ticket() -> Result<Option<String>> {
             "--get",
             "extensions.worktreeConfig",
         ],
-        &[],
     ))
     .context("pre-push: cannot read extensions.worktreeConfig")?;
     match (enabled.status.success(), enabled.stdout.as_slice()) {
@@ -1283,7 +1313,7 @@ fn release_ticket() -> Result<Option<String>> {
         (true, b"true\n") => {}
         _ => return Err(anyhow!("pre-push: cannot read extensions.worktreeConfig")),
     }
-    let checkout = release_ticket_in("--worktree")?;
+    let checkout = release_ticket_in(cwd, "--worktree")?;
     if matches!((&shared, &checkout), (Some(a), Some(b)) if a != b) {
         return Err(anyhow!(
             "pre-push: conflicting repository and worktree ljos.releaseTicket settings"
@@ -1292,10 +1322,10 @@ fn release_ticket() -> Result<Option<String>> {
     Ok(shared.or(checkout))
 }
 
-fn release_ticket_in(scope: &str) -> Result<Option<String>> {
-    let result = crate::bounded_output(&mut git_command(
+fn release_ticket_in(cwd: Option<&Path>, scope: &str) -> Result<Option<String>> {
+    let result = crate::bounded_output(&mut release_command(
+        cwd,
         &["config", scope, "--null", "--get-all", "ljos.releaseTicket"],
-        &[],
     ))
     .context("pre-push: cannot read ljos.releaseTicket")?;
     if result.status.code() == Some(1) && result.stdout.is_empty() {
@@ -1404,10 +1434,12 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
         crate::protected_push_decision(&issue, &crate::seat_name(), cfg.quorum, expected.is_some())
     {
         let why = format!("the sitting has no settled consensus: {reason}");
-        let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
         if expected.is_some() {
-            return Err(anyhow!("sitting-gate: {wait} This checkout requires signed ticket consensus. A standing rule receipt records only the owner's rule."));
+            return Err(anyhow!(
+                "sitting-gate: {dest}: {why}. This checkout requires signed ticket consensus on {issue}."
+            ));
         }
+        let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
         return Err(anyhow!("sitting-gate: {wait}"));
     }
     Ok(())
