@@ -87,7 +87,7 @@ pub fn add(name: &str) -> Result<String> {
         false
     };
     write_doc(&path, &doc).context("seat add")?;
-    if let Err(why) = commit_if_repo(&path, &commit_subject("add", &slug)) {
+    if let Err(why) = commit_if_repo_under_lock(root, &commit_subject("add", &slug)) {
         rollback_vissue_toml(root, &path, prior.as_deref());
         bail!("seat add: {why}");
     }
@@ -1316,14 +1316,10 @@ fn rollback_vissue_toml(root: &Path, path: &Path, prior: Option<&[u8]>) {
     }
 }
 
-fn commit_if_repo(path: &Path, message: &str) -> Result<()> {
-    let Some(root) = path.parent() else {
-        return Ok(());
-    };
+fn commit_if_repo_under_lock(root: &Path, message: &str) -> Result<()> {
     if !is_repo(root) {
         return Ok(());
     }
-    let _held = crate::tracker_commit_lock(root);
     match crate::commit_paths(root, &["vissue.toml"], message) {
         PathCommit::Made | PathCommit::AlreadyIn | PathCommit::Deferred(_) => Ok(()),
         PathCommit::Refused(why) => bail!("{why}"),
@@ -1472,7 +1468,8 @@ via = \"bea\"
     }
 
     /// The first `seat add` of another name starts the list and names this
-    /// seat. Adding this seat then works, even though the list omitted it.
+    /// Bootstrapping a roster by adding another seat keeps the calling seat
+    /// listed too so the caller does not lock itself out (ljos-8q25).
     #[test]
     fn adding_another_seat_first_names_this_one() {
         let _env_read = crate::test_env_read_lock();
@@ -1489,13 +1486,44 @@ via = \"bea\"
         std::env::set_var("LJOS_SEAT", "alice");
         let said = super::add("carol").unwrap();
         assert!(said.contains("added carol"), "{said}");
-        assert!(said.contains("`ljos seat add alice`"), "{said}");
-        let back = super::add("alice").unwrap();
-        assert!(back.contains("added alice"), "{back}");
-        assert!(!back.contains("only listed seats"), "{back}");
+        assert!(said.contains("alice"), "{said}");
+        assert!(crate::registered_seat("alice").is_ok());
+        assert!(crate::registered_seat("carol").is_ok());
+        let again = super::add("alice").unwrap();
+        assert!(again.contains("already"), "{again}");
         let err = crate::registered_seat("bob").unwrap_err().to_string();
         assert!(err.contains("`ljos seat add bob`"), "{err}");
         assert!(err.contains("nothing was written"), "{err}");
+    }
+
+    /// A failed git commit during `seat add` rolls back `vissue.toml` so no
+    /// half-written roster lingers on disk (ljos-8q25).
+    #[test]
+    fn failed_commit_rolls_back_vissue_toml_on_seat_add() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "ada@example.invalid"]);
+        git(root, &["config", "user.name", "ada"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        let hooks = root.join(".fail-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::install_executable(&hooks.join("pre-commit"), "#!/bin/sh\necho blocked >&2\nexit 1\n")
+            .unwrap();
+        git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        let prior = "prefix = \"Software\"\n";
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture vissue.toml")]
+        std::fs::write(root.join("vissue.toml"), prior).unwrap();
+        std::env::set_var("VISSUE_ROOT", root);
+        std::env::set_var("ISSUE_ROOT", root);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("LJOS_SEAT", "alice");
+        let err = super::add("carol").unwrap_err().to_string();
+        assert!(err.contains("seat add:"), "{err}");
+        let after = std::fs::read_to_string(root.join("vissue.toml")).unwrap();
+        assert_eq!(after, prior, "vissue.toml was not rolled back after failed commit");
     }
 
     /// Adding another name while this seat is off the list is `seat-unlisted`.
