@@ -2374,7 +2374,7 @@ enum Cmd {
     ///
     /// Example: `ljos git-hooks status`
     GitHooks {
-        /// `install`, `uninstall`, or `status`.
+        /// `install`, `install-repo-push`, `uninstall`, or `status`.
         action: String,
     },
     /// Set, clear, or show the passphrase that unlocks this person's key.

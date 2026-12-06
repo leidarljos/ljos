@@ -2,6 +2,9 @@
 #+description: The global git hooks that book commits, and how to install, remove and check them.
 #+options: toc:nil num:nil
 
+=ljos git-hooks install-repo-push= installs the release check in the pre-push hook Git selects for this checkout.
+It preserves the project hook and Git configuration. Run this from a working tree whose hooks live in the checkout or its Git directory.
+
 =ljos git-hooks install= writes a stub for every standard git hook and sets the global =core.hooksPath= to that directory.
 The directory is =$LJOS_GIT_HOOKS= when that is set, otherwise =$XDG_DATA_HOME/ljos/git-hooks=, otherwise =~/.local/share/ljos/git-hooks=.
 It prints =installed= and the directory.

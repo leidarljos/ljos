@@ -104,6 +104,11 @@ pub fn run(action: &str) -> Result<()> {
             tell!("installed {}", dir.display());
             Ok(())
         }
+        "install-repo-push" => {
+            let path = install_repo_push()?;
+            tell!("installed {}", path.display());
+            Ok(())
+        }
         "uninstall" => {
             uninstall()?;
             tell!("uninstalled");
@@ -113,7 +118,9 @@ pub fn run(action: &str) -> Result<()> {
             tell_raw!("{}", status());
             Ok(())
         }
-        other => bail!("git-hooks: {other} is not install, uninstall, or status"),
+        other => {
+            bail!("git-hooks: {other} is not install, install-repo-push, uninstall, or status")
+        }
     }
 }
 
@@ -744,12 +751,57 @@ fn write_owned_hooks(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Install only the pre-push block selected by a working tree. Git resolves
+/// relative hooks paths from its working-tree root, including when this
+/// command is run from a subdirectory.
+fn install_repo_push() -> Result<PathBuf> {
+    let root = git_line(&["rev-parse", "--show-toplevel"]).context("git-hooks: no working tree")?;
+    let common = git_line(&[
+        "-C",
+        &root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ])
+    .context("git-hooks: cannot locate the shared Git directory")?;
+    let hook = git_line(&[
+        "-C",
+        &root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "hooks/pre-push",
+    ])
+    .context("git-hooks: cannot resolve the selected pre-push hook")?;
+    let hook = PathBuf::from(hook);
+    let dir = hook.parent().context("git-hooks: no hook directory")?;
+    let ancestor = dir
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .context("git-hooks: no existing hook directory ancestor")?;
+    let resolved = ancestor.canonicalize()?;
+    if dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        || !(resolved.starts_with(Path::new(&root).canonicalize()?)
+            || resolved.starts_with(Path::new(&common).canonicalize()?))
+    {
+        bail!("git-hooks: selected hook directory is outside the checkout and its Git directory");
+    }
+    chain_selected_hooks(dir, &["pre-push"])?;
+    Ok(hook)
+}
+
 fn chain_user_hooks(dir: &Path) -> Result<()> {
+    chain_selected_hooks(dir, HOOK_NAMES)
+}
+
+fn chain_selected_hooks(dir: &Path, names: &[&str]) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("git-hooks: {}", dir.display()))?;
     let held = crate::exe_publish::HeldDirectory::open(dir)
         .with_context(|| format!("git-hooks: {}", dir.display()))?;
     let mut entries = Vec::new();
-    for &name in HOOK_NAMES {
+    for &name in names {
         let path = dir.join(name);
         let existing = held
             .read(name)

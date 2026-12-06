@@ -1701,8 +1701,7 @@ fn repo_install_chains_only_the_selected_pre_push_from_a_subdirectory() {
     let nested = hab.repo.join("nested");
     fs::create_dir(&nested).unwrap();
     let path = hooks.join("pre-push");
-    let body = "#!/bin/sh\ncat > received-refs\n";
-    write_hook(&path, body);
+    write_hook(&path, "cat > received-refs\n");
     hab.git(
         &hab.repo,
         &["config", "--local", "core.hooksPath", ".project-hooks"],
@@ -1729,8 +1728,9 @@ fn repo_install_leaves_an_external_hook_directory_untouched() {
     let hab = Hab::new("external-hook-refusal");
     let outside = hab.root.join("external");
     let hook = outside.join("pre-push");
-    let body = "#!/bin/sh\nexit 0\n";
+    let body = "exit 0\n";
     write_hook(&hook, body);
+    let original = fs::read(&hook).unwrap();
     hab.git(
         &hab.repo,
         &[
@@ -1743,5 +1743,5 @@ fn repo_install_leaves_an_external_hook_directory_untouched() {
     let out = hab.ljos(&["git-hooks", "install-repo-push"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("outside the checkout"));
-    assert_eq!(fs::read_to_string(hook).unwrap(), body);
+    assert_eq!(fs::read(hook).unwrap(), original);
 }
