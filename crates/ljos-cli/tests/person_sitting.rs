@@ -142,3 +142,141 @@ fn a_terminal_sitting_names_the_seat_and_a_runner_sitting_keeps_the_tag() {
         "a runner sitting dropped the session tag:\n{started}\n{said}"
     );
 }
+
+/// A person at their own login terminal without `LJOS_SEAT` is not hijacked
+/// by a sessionless agent write in `seat-writes.log` and can `--close` a
+/// ticket still held in `claimdag` by an agent seat.
+#[test]
+fn a_terminal_close_ignores_agent_write_log_and_completes_agent_held_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let tracker = dir.path().join("tracker");
+    let bin = dir.path().join("bin");
+    let run = dir.path().join("run");
+    let project = tracker.join("Software/demo");
+    for d in [
+        &home,
+        &home.join(".local/state/ljos"),
+        &project,
+        &bin,
+        &run,
+        &run.join("ljos"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures that are not git hooks"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures that are not git hooks"
+    )]
+    std::fs::write(
+        project.join("issues.org"),
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#A] Ship release
+:PROPERTIES:
+:ID:         demo-c0q8
+:END:
+",
+    )
+    .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures that are not git hooks"
+    )]
+    std::fs::write(
+        home.join(".local/state/ljos/seat-writes.log"),
+        "2026-12-06T06:36:19.104Z\tcursor-kp9o1rltq2\tbox\n",
+    )
+    .unwrap();
+
+    let agent_holder = "cursor-odbeldjj0k@odbeldjj0k";
+    let agent_actor = ljos_cli::work_id(&format!("{agent_holder}:demo-c0q8"));
+    let node_id = ljos_cli::work_id("demo-c0q8");
+    let hold_path = run.join("ljos").join(format!("hold-{agent_actor}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes test fixtures that are not git hooks"
+    )]
+    std::fs::write(
+        &hold_path,
+        format!(
+            "{agent_holder}\ncursor-odbeldjj0k\n{}\nnode\n2026-12-06T01:17:00.000Z\ndemo-c0q8\n-\n",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+
+    let log = dir.path().join("calls.log");
+    script(
+        &bin.join("claimdag"),
+        &format!(
+            "#!/bin/sh\necho \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  get) echo '{node_id}  claimed  task  unset  gen=6  assignee={agent_actor}  parent=00000000000000000000000000000000  demo-c0q8' ;;\n  complete)\n    actor=\"\"\n    shift\n    while [ $# -gt 0 ]; do\n      if [ \"$1\" = \"--actor\" ]; then actor=\"$2\"; shift 2; else shift; fi\n    done\n    if [ \"$actor\" != \"{agent_actor}\" ]; then\n      echo \"complete: not assignee\" >&2\n      exit 1\n    fi\n    echo 'gen=7'\n    ;;\n  *) exit 0 ;;\nesac\n",
+            log.display()
+        ),
+    );
+    script(
+        &bin.join("vissue"),
+        &format!(
+            "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"TODO\",\"title\":\"Ship release\",\"claimed_by\":null}}' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
+            log.display()
+        ),
+    );
+
+    let args = ["finish", "demo-c0q8", "--close"];
+    let shaped = terminal::shape("terminal", env!("CARGO_BIN_EXE_ljos"), &args);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(terminal::PYTHON)
+        .args(&shaped)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &home)
+        .env("USER", "alice")
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", &run)
+        .env("LJOS_SYNC_HOST", "box")
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("PACKSET_URL", "off")
+        .env("PACKSET_AUTH", "off")
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = text_of(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        !said.contains("cursor-kp9o1rltq2"),
+        "human login terminal was hijacked by sessionless agent write-log row:\n{said}"
+    );
+    assert!(
+        said.contains("closed the ticket demo-c0q8 as DONE"),
+        "{said}"
+    );
+    assert!(!hold_path.exists(), "agent hold file was not cleared");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "claimdag complete {node_id} --actor {agent_actor}"
+        )),
+        "{calls}"
+    );
+    assert!(calls.contains("vissue update demo-c0q8 -s DONE"), "{calls}");
+}

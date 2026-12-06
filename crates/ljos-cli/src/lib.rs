@@ -3832,6 +3832,9 @@ pub fn retire_seat(runner_pid: u32) {
 /// id and another conversation's id are not this conversation, so they
 /// do not name its seat.
 fn seat_from_session_records() -> Option<Seat> {
+    if person_present() {
+        return None;
+    }
     for (_, id) in own_stamped_sessions() {
         if let Some(seat) = read_record(
             &session_record_path(&id),
@@ -5752,7 +5755,7 @@ fn shared_for_want_of_id(seat: Seat) -> Seat {
 /// Give a harness default its own seat when this session has an id.
 /// `LJOS_SEAT`, `--seat`, a `seat=` line and a seats file are left as named.
 fn distinguish_harness_session(seat: Seat) -> Seat {
-    if named_seat_record(&seat) {
+    if named_seat_record(&seat) || person_present() {
         return seat;
     }
     let Some(session) = live_harness_session() else {
@@ -5798,6 +5801,9 @@ const RUNNER_ENV: &[(&str, &str)] = &[("CODEX_THREAD_ID", "codex"), ("CODEX_SESS
 /// The seat a runner's own variable names ([`RUNNER_ENV`]), tagged with
 /// the conversation id it carries.
 fn seat_from_runner_env() -> Option<Seat> {
+    if person_present() {
+        return None;
+    }
     RUNNER_ENV.iter().find_map(|(key, name)| {
         let id = named_var(key).filter(|v| v.len() >= 8)?;
         Some(Seat {
@@ -44671,6 +44677,11 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                     Err(e)
                 }
                 Ok(None) => {
+                    if has_hold_for_actor_on_ticket(&actor, node) {
+                        drop_hold(&actor);
+                        drop_playbook(node);
+                        return Ok(String::new());
+                    }
                     if unheld_refusal(&text).is_some() {
                         bail!("release: {node} is not claimed; `ljos claim {node}` claims it");
                     }
@@ -44965,6 +44976,84 @@ pub(crate) fn live_other_hold_on_ticket(
         }
     }
     None
+}
+
+fn hold_matches_ticket(path: &Path, node: &str, graph: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines.get(5).copied() == Some(node) && lines.get(6).is_none_or(|g| g.is_empty() || *g == graph)
+}
+
+fn has_hold_for_actor_on_ticket(actor: &str, node: &str) -> bool {
+    let node = node.trim();
+    if node.is_empty() {
+        return false;
+    }
+    hold_matches_ticket(&hold_record_path(actor), node, &claim_graph_scope())
+}
+
+fn any_live_hold_on_ticket(node: &str) -> bool {
+    let node = node.trim();
+    if node.is_empty() {
+        return false;
+    }
+    let graph = claim_graph_scope();
+    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(hold_actor) = name.strip_prefix("hold-") else {
+            continue;
+        };
+        if !hold_matches_ticket(&entry.path(), node, &graph) {
+            continue;
+        }
+        if read_hold(hold_actor).is_some_and(|h| hold_alive(&h)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn drop_holds_for_ticket(node: &str) {
+    let node = node.trim();
+    if node.is_empty() {
+        return;
+    }
+    let graph = claim_graph_scope();
+    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(hold_actor) = name.strip_prefix("hold-") else {
+            continue;
+        };
+        if hold_matches_ticket(&entry.path(), node, &graph) {
+            drop_hold(hold_actor);
+        }
+    }
+}
+
+/// True when the claim graph currently holds a live claim (`assignee` set)
+/// for `issue`. A `ready` or terminal node, a missing node, or a quiet graph
+/// is `false`.
+fn graph_claimed(issue: &str) -> bool {
+    let id = work_id(issue);
+    run_captured_within(
+        "claimdag",
+        &["get", &id],
+        None,
+        std::time::Duration::from_secs(2),
+    )
+    .ok()
+    .and_then(|said| holder_of(&said.stdout))
+    .is_some()
 }
 
 /// The holder `ljos claim` would take over: this seat's record, and either
@@ -50249,10 +50338,23 @@ fn graph_timed_out(err: &anyhow::Error) -> bool {
 }
 
 /// Stamp the tracker and leave the claim graph for a later call.
+///
+/// Only reports a local stamp when `vissue claim` actually stamped the
+/// tracker. If the tracker itself did not answer in time, return a
+/// `claim-pending:` line so `sitting_stream_started` does not commit a
+/// `- Claimed by` logbook entry onto an unstamped TODO heading.
 fn local_tracker_claim(issue: &str, assignee: &str) -> String {
-    note_claim_pending(issue, assignee, "the claim graph did not answer");
-    let _ = stamp_tracker_quick(issue, assignee);
-    LOCAL_CLAIM_LINE.to_string()
+    match stamp_tracker_quick(issue, assignee) {
+        Ok(()) => {
+            note_claim_pending(issue, assignee, "the claim graph did not answer");
+            LOCAL_CLAIM_LINE.to_string()
+        }
+        Err(err) => {
+            let why = format!("the tracker did not stamp {issue}: {err:#}");
+            note_claim_pending(issue, assignee, &why);
+            format!("claim-pending: {why}\n")
+        }
+    }
 }
 
 fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
@@ -50592,24 +50694,34 @@ fn complete_with_grant(
             if !missing {
                 return Err(e);
             }
-            if let Some((_, live)) = live_other_hold_on_ticket(node, &actor, assignee) {
-                bail!(
-                    "{}",
-                    not_assignee_message(
-                        node,
-                        assignee,
-                        Some(&live),
-                        tracker_claimed_by(node).as_deref()
-                    )
-                );
+            if !allow_other_tracker_holder {
+                if let Some((_, live)) = live_other_hold_on_ticket(node, &actor, assignee) {
+                    bail!(
+                        "{}",
+                        not_assignee_message(
+                            node,
+                            assignee,
+                            Some(&live),
+                            tracker_claimed_by(node).as_deref()
+                        )
+                    );
+                }
             }
             let Some(who) = tracker_claimed_by(node) else {
+                if allow_other_tracker_holder {
+                    drop_holds_for_ticket(node);
+                    drop_playbook(node);
+                    return Ok(String::new());
+                }
                 return Err(e);
             };
-            if !same_claimed_seat(&who, assignee, node) {
+            if !allow_other_tracker_holder && !same_claimed_seat(&who, assignee, node) {
                 bail!("{}", not_assignee_message(node, assignee, None, Some(&who)));
             }
             drop_hold(&actor);
+            if allow_other_tracker_holder {
+                drop_holds_for_ticket(node);
+            }
             drop_playbook(node);
             return Ok(with_unstamp_for(
                 String::new(),
@@ -50625,7 +50737,7 @@ fn complete_with_grant(
     let current_holder = run_captured("claimdag", &["get", id.as_str()])
         .ok()
         .and_then(|g| holder_of(&g.stdout));
-    if current_holder.is_none() {
+    if current_holder.is_none() && !allow_other_tracker_holder {
         if let Some((_, live)) = live_other_hold_on_ticket(node, &actor, assignee) {
             bail!(
                 "{}",
@@ -50720,19 +50832,26 @@ fn complete_with_grant(
             let hold = holder.as_deref().and_then(read_hold);
             let tracker = tracker_claimed_by(node);
             if let Some(holder) = holder.as_deref() {
-                if let Some(live) = live_other_hold_for_actor(holder, hold.as_ref(), node, assignee)
-                    .or_else(|| {
-                        live_other_hold_on_ticket(node, &actor, assignee).map(|(_, live)| live)
-                    })
-                {
-                    bail!(
-                        "{}",
-                        not_assignee_message(node, assignee, Some(&live), tracker.as_deref())
-                    );
+                if !allow_other_tracker_holder {
+                    if let Some(live) =
+                        live_other_hold_for_actor(holder, hold.as_ref(), node, assignee).or_else(
+                            || {
+                                live_other_hold_on_ticket(node, &actor, assignee)
+                                    .map(|(_, live)| live)
+                            },
+                        )
+                    {
+                        bail!(
+                            "{}",
+                            not_assignee_message(node, assignee, Some(&live), tracker.as_deref())
+                        );
+                    }
                 }
                 // The name the tracker or the hold record gives is the seat this
                 // shell asked for: the claim was taken under a conversation or
                 // host-suffixed holder of the same seat, so complete under it.
+                // A person at their own login terminal, or a seat with a standing
+                // grant, is also authorized to close a ticket held by another seat.
                 let named: Vec<&str> = hold
                     .as_ref()
                     .map(|h| h.assignee.as_str())
@@ -50745,6 +50864,9 @@ fn complete_with_grant(
                 {
                     let said = run(holder)?;
                     drop_hold(holder);
+                    if allow_other_tracker_holder {
+                        drop_holds_for_ticket(node);
+                    }
                     drop_playbook(node);
                     let old = hold
                         .as_ref()
@@ -50779,6 +50901,9 @@ fn complete_with_grant(
         Err(e) => return Err(e),
     };
     drop_hold(&actor);
+    if allow_other_tracker_holder {
+        drop_holds_for_ticket(node);
+    }
     drop_playbook(node);
     let unstamp_holder = if allow_other_tracker_holder {
         tracker_claimed_by(node).unwrap_or_else(|| assignee.to_string())
@@ -51589,8 +51714,10 @@ next: the finish did not answer in time; check the ticket with `ljos show ID` be
 /// The line for a TODO ticket nobody has claimed.
 ///
 /// Finish has no sitting to end, so it must not report the session done.
-/// `None` when the tracker cannot be read, the ticket is not TODO, or
-/// someone holds it: those stay on the ordinary finish path.
+/// `None` when the tracker cannot be read, the ticket is not TODO, someone
+/// holds it on the tracker, or the claim graph / local hold record still
+/// holds a live claim for it (split-brain after a tracker stamp timeout):
+/// those stay on the ordinary finish path so the claim is released.
 fn unclaimed_open_line(issue: &str) -> Option<String> {
     let card = tracker_show_json(issue).ok()?;
     let state = card["state"].as_str().unwrap_or("").trim();
@@ -51601,7 +51728,7 @@ fn unclaimed_open_line(issue: &str) -> Option<String> {
         .as_str()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    if claimed.is_some() {
+    if claimed.is_some() || any_live_hold_on_ticket(issue) || graph_claimed(issue) {
         return None;
     }
     Some(format!(
@@ -87459,6 +87586,186 @@ lesson, due yesterday, seat ada
             "a runner session did not tag the holder: {away:?}"
         );
         assert!(away.source.contains("CURSOR_CONVERSATION_ID"), "{away:?}");
+    }
+
+    #[test]
+    fn a_person_at_a_terminal_without_ljos_seat_is_not_overwritten_by_runner_env() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let id = "bc-872164c1-e14f-56d0-a32e-fc0bd5afad41";
+        let saved_seat = std::env::var_os("LJOS_SEAT");
+        let saved_user = std::env::var_os("USER");
+        unsafe {
+            std::env::remove_var("LJOS_SEAT");
+            std::env::set_var("USER", "alice");
+            std::env::set_var("CURSOR_CONVERSATION_ID", id);
+            std::env::set_var("CURSOR_AGENT", "1");
+        }
+        super::PERSON_AT_TERMINAL.with(|p| p.set(true));
+        let at = super::whoami();
+        let person = super::person_present();
+        super::PERSON_AT_TERMINAL.with(|p| p.set(false));
+        let away = super::whoami();
+        unsafe {
+            match saved_seat {
+                Some(v) => std::env::set_var("LJOS_SEAT", v),
+                None => std::env::remove_var("LJOS_SEAT"),
+            }
+            match saved_user {
+                Some(v) => std::env::set_var("USER", v),
+                None => std::env::remove_var("USER"),
+            }
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+            std::env::remove_var("CURSOR_AGENT");
+        }
+        if person {
+            assert_eq!(at.seat, "alice", "{at:?}");
+            assert_eq!(at.holder, "alice", "{at:?}");
+        }
+        assert!(
+            away.seat.starts_with("cursor-"),
+            "away from a terminal, runner conversation id should name the cursor seat: {away:?}"
+        );
+    }
+
+    #[test]
+    fn person_at_terminal_close_completes_agent_held_ticket_in_claimdag() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let project = tracker.join("Software/demo");
+        let bin = dir.path().join("bin");
+        let run = dir.path().join("run");
+        for d in [&project, &bin, &run, &run.join("ljos")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes test fixtures that are not git hooks"
+        )]
+        std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes test fixtures that are not git hooks"
+        )]
+        std::fs::write(
+            project.join("issues.org"),
+            "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#A] Ship release
+:PROPERTIES:
+:ID:         demo-c0q8
+:CLAIMED_BY: cursor-odbeldjj0k@odbeldjj0k
+:END:
+",
+        )
+        .unwrap();
+
+        let agent_holder = "cursor-odbeldjj0k@odbeldjj0k";
+        let agent_actor = super::work_id(&format!("{agent_holder}:demo-c0q8"));
+        let node_id = super::work_id("demo-c0q8");
+        let hold_path = run.join("ljos").join(format!("hold-{agent_actor}"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes test fixtures that are not git hooks"
+        )]
+        std::fs::write(
+            &hold_path,
+            format!(
+                "{agent_holder}\ncursor-odbeldjj0k\n{}\nnode\n2026-12-06T01:17:00.000Z\ndemo-c0q8\n-\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        let log = dir.path().join("calls.log");
+        crate::install_executable(
+            &bin.join("claimdag"),
+            format!(
+                "#!/bin/sh\necho \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  get) echo '{node_id}  claimed  task  unset  gen=6  assignee={agent_actor}  parent=00000000000000000000000000000000  demo-c0q8' ;;\n  complete)\n    actor=\"\"\n    shift\n    while [ $# -gt 0 ]; do\n      if [ \"$1\" = \"--actor\" ]; then actor=\"$2\"; shift 2; else shift; fi\n    done\n    if [ \"$actor\" != \"{agent_actor}\" ]; then\n      echo \"complete: not assignee\" >&2\n      exit 1\n    fi\n    echo 'gen=7'\n    ;;\n  *) exit 0 ;;\nesac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        crate::install_executable(
+            &bin.join("vissue"),
+            format!(
+                "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"STARTED\",\"title\":\"Ship release\",\"claimed_by\":\"{agent_holder}\"}}' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+
+        let saved_path = std::env::var_os("PATH");
+        let saved_run = std::env::var_os("XDG_RUNTIME_DIR");
+        let saved_root = std::env::var_os("VISSUE_ROOT");
+        let saved_git = std::env::var_os("LJOS_TRACKER_GIT");
+        let saved_pack = std::env::var_os("PACKSET_URL");
+        let saved_seat = std::env::var_os("LJOS_SEAT");
+        unsafe {
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::set_var("VISSUE_ROOT", &tracker);
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::set_var("PACKSET_URL", "off");
+            std::env::set_var("LJOS_SEAT", "alice");
+        }
+        super::PERSON_AT_TERMINAL.with(|p| p.set(true));
+        let person = super::person_present();
+        let res = if person {
+            Some(super::finish(
+                "demo-c0q8",
+                "done",
+                None,
+                None,
+                false,
+                1.0,
+                "alice",
+                None,
+                true,
+                false,
+                super::Width::FIXED,
+            ))
+        } else {
+            None
+        };
+        super::PERSON_AT_TERMINAL.with(|p| p.set(false));
+        unsafe {
+            for (k, v) in [
+                ("PATH", saved_path),
+                ("XDG_RUNTIME_DIR", saved_run),
+                ("VISSUE_ROOT", saved_root),
+                ("LJOS_TRACKER_GIT", saved_git),
+                ("PACKSET_URL", saved_pack),
+                ("LJOS_SEAT", saved_seat),
+            ] {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        if let Some(res) = res {
+            let said = res.expect("human terminal --close should succeed on agent-held ticket");
+            assert!(
+                said.contains("closed the ticket demo-c0q8 as DONE"),
+                "{said}"
+            );
+            assert!(!hold_path.exists(), "agent hold record was not dropped");
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                calls.contains(&format!(
+                    "claimdag complete {node_id} --actor {agent_actor}"
+                )),
+                "{calls}"
+            );
+            assert!(calls.contains("vissue update demo-c0q8 -s DONE"), "{calls}");
+        }
     }
 
     /// The cause [`super::runner_cause`] gives for a process tree, a

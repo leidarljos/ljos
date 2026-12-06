@@ -195,6 +195,12 @@ pub fn note_seat_write(seat: &str) {
         .map(|id| id.replace(['\t', '\r', '\n'], ""))
         .filter(|id| !id.is_empty())
         .collect();
+    // A per-conversation session seat (for example `cursor-kp9o1rltq2`,
+    // written via MCP without a session env var) must never append a
+    // sessionless row that later hijacks unrelated shells or a login terminal.
+    if sessions.is_empty() && crate::split_session_seat(seat).is_some() {
+        return;
+    }
     let suffix = sessions
         .iter()
         .map(|id| format!("\t{id}"))
@@ -558,6 +564,18 @@ fn recent_line(text: &str, host: &str, session_ids: &[String]) -> Option<String>
         let Some(seat) = usable(seat) else {
             continue;
         };
+        // A per-conversation session seat belongs only to its own session id,
+        // never to an unrelated sessionless shell. And a person at their own
+        // login terminal is never hijacked by an agent/harness seat from the
+        // shared write log.
+        if session_ids.is_empty() {
+            if crate::split_session_seat(&seat).is_some() {
+                continue;
+            }
+            if crate::person_present() && crate::family_key(&seat).is_some() {
+                continue;
+            }
+        }
         let ts = stamp_key(ts);
         match best.get(&seat) {
             Some(have) if have.as_str() >= ts.as_str() => {}
@@ -714,6 +732,38 @@ mod tests {
             Some("bob")
         );
         assert!(recent_line(log, "box", &["session-three-0003".into()]).is_none());
+    }
+
+    #[test]
+    fn session_seat_never_matches_sessionless_caller() {
+        let _env_read = crate::test_env_read_lock();
+        let only_session = "2026-12-06T06:36:19.104Z\tcursor-kp9o1rltq2\tbox\n";
+        assert!(
+            recent_line(only_session, "box", &[]).is_none(),
+            "session seat matched a sessionless caller"
+        );
+        let mixed = "\
+2026-12-06T06:00:00.000Z\trgoswami\tbox
+2026-12-06T06:36:19.104Z\tcursor-kp9o1rltq2\tbox
+";
+        assert_eq!(recent_line(mixed, "box", &[]).as_deref(), Some("rgoswami"));
+    }
+
+    #[test]
+    fn person_at_terminal_ignores_harness_seats_in_write_log() {
+        let _env_read = crate::test_env_read_lock();
+        let log = "\
+2026-12-06T06:00:00.000Z\trgoswami\tbox
+2026-12-06T07:41:17.775Z\tcodex\tbox
+2026-12-06T07:46:29.884Z\tcursor-8wvbejef6s\tbox
+";
+        crate::PERSON_AT_TERMINAL.with(|p| p.set(true));
+        let person = crate::person_present();
+        let at_term = recent_line(log, "box", &[]);
+        crate::PERSON_AT_TERMINAL.with(|p| p.set(false));
+        if person {
+            assert_eq!(at_term.as_deref(), Some("rgoswami"));
+        }
     }
 
     #[test]
