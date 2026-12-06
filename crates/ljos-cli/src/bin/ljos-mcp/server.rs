@@ -6086,10 +6086,10 @@ impl ServerHandler for LjosServer {
             // stall is already an error from `finish`, so it is not a success
             // here. A success keeps its answer, including a quiet-graph finish
             // whose local-claim line is already written. A ballot read that runs
-            // out of time on this server stays that success and names
-            // `ljos learn` when the finish does not close. The quiet-graph
-            // arm and that ballot arm clear the stored failure before the
-            // rest of that finish.
+            // out of time on this server stays that success and appends the
+            // `ljos learn` line. This server passes `close` false, so the
+            // ticket stays open. The quiet-graph arm and that ballot arm
+            // clear the stored failure before the rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,

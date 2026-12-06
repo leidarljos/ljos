@@ -53753,9 +53753,10 @@ pub fn finish(
         }
     }
     if let Some(option) = outcome.map(str::trim).filter(|o| !o.is_empty()) {
-        // A `raw_ballot_json` read that runs out of time keeps this answer
-        // when the finish does not close. The added line says the ballots
-        // were not read and names `ljos learn ISSUE --outcome OPTION`.
+        // A `raw_ballot_json` read that runs out of time appends the
+        // `ljos learn` line on a close and when the ticket stays open.
+        // The added line says the ballots were not read and names
+        // `ljos learn ISSUE --outcome OPTION`.
         let said = match raw_ballot_json(issue) {
             Err(err) if ballot_read_timed_out(&err) => {
                 out.push_str(&format!(

@@ -415,12 +415,13 @@ pub fn failure() -> Option<String> {
 
 /// Clear the timeout line recorded for this call.
 ///
-/// A quiet-graph finish accepts the graph timeout and continues, and
-/// a ballot read that runs out of time does the same when the finish
-/// does not close. A later child that reads `wall_left()` uses that
-/// leftover as its limit. `bounded_output` returns at once when the
-/// leftover is zero. A captured child floors that limit at one millisecond. A new
-/// timeout can be recorded. The tracker push wait is at most
+/// A quiet-graph finish accepts the graph timeout and continues.
+/// A `raw_ballot_json` timeout appends the `ljos learn` line on a close
+/// and when the ticket stays open, and the finish continues. A later child
+/// that reads `wall_left()` uses that leftover as its limit. `bounded_output`
+/// returns at once when the leftover is zero. A captured child floors that
+/// limit at one millisecond. A new timeout can be recorded. The tracker push
+/// wait is at most
 /// `LJOS_TRACKER_PUSH_WAIT`, and it stops sooner at `wall_left()` or
 /// the time left in `LJOS_CALL_TIMEOUT` during `ljos finish`. A spent
 /// budget ends the wait. A push that is still running after the wait
