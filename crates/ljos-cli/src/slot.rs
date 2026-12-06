@@ -860,10 +860,15 @@ fn diff_new_blobs(root: &Path, commits: &[&str]) -> Option<BTreeMap<String, Vec<
         }
         buf
     };
-    let mut stdin = child.stdin.take()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = child.wait_with_output().ok()?;
+    let out = child.wait_with_output();
     let _ = writer.join();
+    let out = out.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1023,8 +1028,16 @@ fn scan_blob_slice(
         }
         buf
     };
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let cleanup = ChildCleanup {
         child: Some(child),
@@ -3534,11 +3547,12 @@ mod tests {
 
     #[test]
     fn stream_contains_matches_across_chunk_boundary_and_respects_abort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let needle = b"Note: \"slot: ";
         let mut data = vec![b'a'; 20];
         data.extend_from_slice(needle);
         data.extend_from_slice(b"tail");
-        let abort = std::sync::atomic::AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
         let future = Instant::now() + Duration::from_secs(60);
         // Buffer size 16 forces `needle` (13 bytes) to straddle chunk reads.
         let mut buf = [0u8; 16];
@@ -3554,6 +3568,40 @@ mod tests {
             stream_contains(&mut cursor2, data.len(), needle, &mut buf, expired, &abort),
             None
         );
+        // Pre-set abort stops streaming immediately even when deadline is in the future.
+        abort.store(true, Ordering::Relaxed);
+        let mut cursor3 = std::io::Cursor::new(&data);
+        assert_eq!(
+            stream_contains(&mut cursor3, data.len(), needle, &mut buf, future, &abort),
+            None
+        );
+        // Mid-stream abort triggered after the first chunk read stops before reaching needle.
+        struct FlipAbortAfterFirstRead<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            abort: &'a AtomicBool,
+            reads: usize,
+        }
+        impl std::io::Read for FlipAbortAfterFirstRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.reads += 1;
+                if self.reads == 1 {
+                    self.abort.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        abort.store(false, Ordering::Relaxed);
+        let mut reader = FlipAbortAfterFirstRead {
+            inner: std::io::Cursor::new(&data),
+            abort: &abort,
+            reads: 0,
+        };
+        assert_eq!(
+            stream_contains(&mut reader, data.len(), needle, &mut buf, future, &abort),
+            None
+        );
+        assert_eq!(reader.reads, 1, "stopped after the first chunk once abort flipped");
     }
 
     #[test]
@@ -3573,7 +3621,24 @@ mod tests {
         commit_all(&repo, "root with slot");
         git_ok(&repo, &["rm", "-q", "issues.org"]);
         commit_all(&repo, "delete slot file");
+        let delete_sha = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_string();
         let at = starts_in(&repo).unwrap().expect("a git tracker");
         assert_eq!(at, vec![Vec::<String>::new()], "root commit has no parents: {at:?}");
+        // Re-adding a slot after deletion records the deletion commit as a second introduction parent.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("issues.org"), "- Note: \"slot: reborn\"\n").unwrap();
+        commit_all(&repo, "re-add slot after delete");
+        let at_readded = starts_in(&repo).unwrap().expect("a git tracker");
+        assert!(
+            at_readded.contains(&Vec::<String>::new()),
+            "root introduction preserved: {at_readded:?}"
+        );
+        assert!(
+            at_readded.contains(&vec![delete_sha.clone()]),
+            "re-addition after deletion recorded: {at_readded:?}"
+        );
     }
 }
