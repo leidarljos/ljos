@@ -15784,7 +15784,6 @@ impl Drop for PreclaimStep {
 }
 
 /// Time one pre-claim read named `name`. Hold the guard for the read.
-#[must_use]
 pub fn preclaim_step(name: &'static str) -> PreclaimStep {
     PreclaimStep::enter(name)
 }
