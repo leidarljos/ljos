@@ -37421,6 +37421,7 @@ fn doctor_rows() -> Vec<Habitat> {
     doctor_extend(&mut out, version_skew::rows());
     doctor_push(&mut out, git_hooks::doctor_row());
     doctor_extend(&mut out, git_identity_row());
+    doctor_extend(&mut out, tracker_lock_row());
     doctor_push(
         &mut out,
         sitting_gate::doctor_row(crate::process_cwd().ok().as_deref()),
@@ -53186,14 +53187,124 @@ pub fn tracker_lock_budget() -> LockWait {
     out
 }
 
+/// Report in `ljos doctor` when the tracker's commit lock (`.ljos-commit.lock`)
+/// is currently flock-held by a non-ljos process (for example a leaked
+/// `git credential-cache--daemon`), naming the process and PID.
+fn tracker_lock_row() -> Option<Habitat> {
+    let dir = git_identity_dir();
+    let lock = tracker_lock_path(&dir)?;
+    let holders = tracker_lock_holders(&lock);
+    let foreign: Vec<(u32, String)> = holders
+        .into_iter()
+        .filter(|(_, comm)| !comm.starts_with("ljos") && comm != "vissue")
+        .collect();
+    if foreign.is_empty() {
+        return None;
+    }
+    let desc = format_lock_holders(&foreign);
+    Some(Habitat {
+        name: "tracker lock",
+        state: format!("{} is {desc}", lock.display()),
+        ok: false,
+    })
+}
+
+/// Processes other than this one that hold an open descriptor to `lock` while
+/// an exclusive `flock(2)` on `lock` is currently contested. Empty when the
+/// lock file does not exist or is not locked.
+pub(crate) fn tracker_lock_holders(lock: &Path) -> Vec<(u32, String)> {
+    use std::os::unix::io::AsRawFd as _;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a lock path that is not a git hook"
+    )]
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(lock) else {
+        return Vec::new();
+    };
+    // SAFETY: non-blocking flock probe on a descriptor owned by `file`.
+    let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    if acquired {
+        // Nobody else holds the flock; drop releases our probe lock.
+        drop(file);
+        return Vec::new();
+    }
+    drop(file);
+    open_fd_holders(lock)
+}
+
+#[cfg(target_os = "linux")]
+fn open_fd_holders(lock: &Path) -> Vec<(u32, String)> {
+    let target = std::fs::canonicalize(lock).unwrap_or_else(|_| lock.to_path_buf());
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        let holds = fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path()).ok().is_some_and(|linked| {
+                linked == target
+                    || std::fs::canonicalize(&linked).ok().as_deref() == Some(target.as_path())
+            })
+        });
+        if holds {
+            let comm = std::fs::read_to_string(entry.path().join("comm"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            found.push((pid, comm));
+        }
+    }
+    found.sort_by_key(|(pid, _)| *pid);
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_fd_holders(_lock: &Path) -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+pub(crate) fn format_lock_holders(holders: &[(u32, String)]) -> String {
+    let list = holders
+        .iter()
+        .map(|(pid, comm)| format!("{comm} (pid {pid})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let has_cred_daemon = holders.iter().any(|(_, comm)| {
+        let lower = comm.to_ascii_lowercase();
+        lower.contains("credential-cache") || lower.contains("git-credential")
+    });
+    if has_cred_daemon {
+        format!("held by {list}; run `git credential-cache exit` to release it")
+    } else {
+        format!("held by {list}")
+    }
+}
+
 /// The line a tracker write prints when another writer kept the commit
 /// lock of `dir` through the whole of `waited`.
 #[must_use]
 pub fn tracker_lock_busy(dir: &Path, waited: LockWait) -> String {
-    let lock = tracker_lock_path(dir).map_or_else(
+    let lock_path = tracker_lock_path(dir);
+    let lock = lock_path.as_ref().map_or_else(
         || dir.display().to_string(),
         |path| path.display().to_string(),
     );
+    let holder_note = lock_path
+        .as_deref()
+        .map(tracker_lock_holders)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!(" ({})", format_lock_holders(&h)))
+        .unwrap_or_default();
     let wait = waited.wait;
     let tenths = wait.subsec_millis() / 100;
     let secs = if tenths == 0 {
@@ -53208,7 +53319,7 @@ pub fn tracker_lock_busy(dir: &Path, waited: LockWait) -> String {
         )
     });
     format!(
-        "tracker git: another writer held {lock} for {secs}{cut}, so this write is on disk and not committed; the commit is deferred to the next write or push\n"
+        "tracker git: another writer held {lock} for {secs}{cut}{holder_note}, so this write is on disk and not committed; the commit is deferred to the next write or push\n"
     )
 }
 
@@ -73036,6 +73147,55 @@ mod tests {
             waited >= std::time::Duration::from_millis(250),
             "{waited:?}"
         );
+    }
+
+    #[test]
+    fn tracker_lock_holders_names_a_child_holding_the_flock_and_formats_cred_hint() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(".ljos-commit.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates a tempdir fixture lock file"
+        )]
+        std::fs::write(&lock, b"").unwrap();
+        assert!(tracker_lock_holders(&lock).is_empty(), "unlocked file has no holders");
+
+        // Spawn a separate process holding flock on `lock` until killed.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "spawns python3 in a test to hold flock from another pid"
+        )]
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys, time; f=open(sys.argv[1],'r+'); fcntl.flock(f, fcntl.LOCK_EX); print('HELD', flush=True); time.sleep(30)",
+                lock.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::BufRead as _;
+            let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            assert!(line.contains("HELD"), "{line:?}");
+        }
+        let pid = child.id();
+        let holders = tracker_lock_holders(&lock);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            holders.iter().any(|(p, _)| *p == pid),
+            "expected child pid {pid} in {holders:?}"
+        );
+
+        let cred_msg = format_lock_holders(&[(1347660, "git-credential-".into())]);
+        assert!(cred_msg.contains("pid 1347660"), "{cred_msg}");
+        assert!(cred_msg.contains("git credential-cache exit"), "{cred_msg}");
     }
 
     #[test]

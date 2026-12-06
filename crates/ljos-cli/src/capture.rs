@@ -1057,7 +1057,9 @@ const PROMPT_EXCERPT_CHARS: usize = 160;
 /// The opening of the person's latest prompt, as the reason an agent wrote
 /// a memory now: whitespace folded, at most [`PROMPT_EXCERPT_CHARS`], and
 /// any word shaped like a key, token or password replaced by `[redacted]`.
-/// `None` when no prompt was kept in the last few minutes.
+/// `None` when no prompt was kept in the last few minutes, or when the kept
+/// prompt's bind does not belong to this conversation (`kept_prompt`), so an
+/// unrelated conversation's prompt never leaks onto another call's memory.
 #[must_use]
 pub fn latest_prompt_excerpt() -> Option<String> {
     let path = latest_prompt_path();
@@ -1067,6 +1069,9 @@ pub fn latest_prompt_excerpt() -> Option<String> {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() <= LATEST_PROMPT_SECS);
     if !fresh {
+        return None;
+    }
+    if matches!(kept_prompt(&path), Kept::No) {
         return None;
     }
     let prompt = std::fs::read_to_string(&path).ok()?;
@@ -1556,5 +1561,58 @@ mod tests {
             exported.is_empty(),
             "redacted in an excerpt but exported: {exported:?}"
         );
+    }
+
+    #[test]
+    fn latest_prompt_excerpt_refuses_unbound_or_other_conversation_prompt() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev_run = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_sess = std::env::var_os("LJOS_SESSION_ID");
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SESSION_ID", "conv-programmatic-a");
+        });
+
+        // A bare prompt file written without a matching conversation bind must
+        // not attach an unrelated prompt as source.reason.
+        let prompt_path = latest_prompt_path();
+        if let Some(parent) = prompt_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture prompt file under tempdir"
+        )]
+        std::fs::write(&prompt_path, "unrelated network repair prompt").unwrap();
+        assert_eq!(
+            latest_prompt_excerpt(),
+            None,
+            "an unbound latest-prompt must not become source.reason"
+        );
+
+        // A prompt bound to a different session also must not leak into this
+        // conversation's programmatic remember reason.
+        note_latest_prompt_for(
+            "unrelated network repair prompt from another chat",
+            Some("conv-other-network-repair"),
+        );
+        assert_eq!(
+            latest_prompt_excerpt(),
+            None,
+            "another conversation's prompt must not leak into write_reason"
+        );
+
+        crate::with_env_mutation(|| unsafe {
+            match prev_run {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            match prev_sess {
+                Some(v) => std::env::set_var("LJOS_SESSION_ID", v),
+                None => std::env::remove_var("LJOS_SESSION_ID"),
+            }
+        });
     }
 }
