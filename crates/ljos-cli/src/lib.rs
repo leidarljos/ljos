@@ -45433,7 +45433,7 @@ fn owner_of(chain: &[(u32, String)]) -> Option<(u32, String)> {
     shell
 }
 
-fn write_hold(actor: &str, assignee: &str, node: &str) {
+pub(crate) fn write_hold(actor: &str, assignee: &str, node: &str) {
     let (pid, comm) = conversation_process();
     let path = hold_record_path(actor);
     if let Some(dir) = path.parent() {

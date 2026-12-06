@@ -12,8 +12,11 @@ use serde_json::Value;
 
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 static DURABLE_WRITES: AtomicUsize = AtomicUsize::new(0);
-/// The issue `ljos_start` filed and claimed in this process.
-static OPEN_ISSUE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Per-conversation issue `ljos_start` / `ljos_sitting` / `ljos_claim` opened
+/// in this process, keyed by conversation/holder scope so a shared MCP server
+/// never leaks one conversation's sitting into another.
+static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Held for the body of a write that replaces a file.
 pub struct DurableWrite(());
@@ -144,10 +147,20 @@ pub fn blank_issue(id: &str) -> bool {
     )
 }
 
+fn issue_scope_key(session: Option<&str>) -> String {
+    if let Some(id) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("session:{id}");
+    }
+    if let Some(conv) = super::conversation_id() {
+        return format!("session:{conv}");
+    }
+    format!("holder:{}", super::holder_name())
+}
+
 /// The issue `raw` names. A placeholder is not an issue. A blank argument
-/// is the issue [`open_issue`] holds for this conversation.
+/// is the issue [`session_issue`] holds for this conversation.
 #[must_use]
-pub fn canonical_issue(raw: Option<&str>, _session: Option<&str>) -> Option<String> {
+pub fn canonical_issue(raw: Option<&str>, session: Option<&str>) -> Option<String> {
     if let Some(id) = raw
         .map(str::trim)
         .filter(|id| !blank_issue(id))
@@ -155,22 +168,25 @@ pub fn canonical_issue(raw: Option<&str>, _session: Option<&str>) -> Option<Stri
     {
         return Some(id);
     }
-    open_issue()
+    session_issue(session)
 }
 
-/// The issue this conversation's `ljos_start` opened.
+/// The issue this conversation's `ljos_start` / `ljos_sitting` opened.
 #[must_use]
-pub fn session_issue(_session: Option<&str>) -> Option<String> {
-    open_issue()
-}
-
-/// The issue [`start_work`] filed and claimed, until [`note_finished`].
-#[must_use]
-pub fn open_issue() -> Option<String> {
-    OPEN_ISSUE
+pub fn session_issue(session: Option<&str>) -> Option<String> {
+    let key = issue_scope_key(session);
+    OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .get(&key)
+        .cloned()
+}
+
+/// The issue [`start_work`] filed and claimed for the current conversation,
+/// until [`note_finished`].
+#[must_use]
+pub fn open_issue() -> Option<String> {
+    session_issue(None)
 }
 
 /// Remember `id` as the issue this conversation writes on.
@@ -179,23 +195,28 @@ pub fn remember_issue(id: &str) {
     if id.is_empty() {
         return;
     }
-    *OPEN_ISSUE
+    let key = issue_scope_key(None);
+    OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_string());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, id.to_string());
 }
 
-/// Drop the issue [`start_work`] opened, once that issue is finished.
+/// Drop the issue [`start_work`] opened for the current conversation, once that
+/// issue is finished or released.
 pub fn note_finished(issue: &str) {
-    let mut slot = OPEN_ISSUE
+    let key = issue_scope_key(None);
+    let mut slots = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.as_deref() == Some(issue) {
-        *slot = None;
+    if slots.get(&key).map(String::as_str) == Some(issue) {
+        slots.remove(&key);
     }
 }
 
 /// File one issue for `task` when this conversation has none, claim it, and
-/// remember it. A later write in the same conversation uses that issue.
+/// remember it. Passing an explicit `issue` switches this conversation to that
+/// issue instead of silently reusing an older sitting.
 ///
 /// # Errors
 ///
@@ -206,17 +227,22 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
     if task.is_empty() {
         return Err("ljos_start: pass the task in one sentence".into());
     }
-    let (id, fresh) = if let Some(id) = open_issue() {
-        (id, false)
-    } else if let Some(id) = issue
+    let explicit = issue
         .map(str::trim)
         .filter(|id| !blank_issue(id))
-        .map(str::to_string)
-    {
-        if super::tracker_show_json(&id).is_err() {
-            return Err(format!("issue {id} not found"));
+        .map(str::to_string);
+    let current = open_issue();
+    let (id, fresh) = if let Some(explicit_id) = explicit {
+        if current.as_deref() == Some(explicit_id.as_str()) {
+            (explicit_id, false)
+        } else {
+            if super::tracker_show_json(&explicit_id).is_err() {
+                return Err(format!("issue {explicit_id} not found"));
+            }
+            (explicit_id, true)
         }
-        (id, true)
+    } else if let Some(id) = current {
+        (id, false)
     } else {
         (file_task(&task, repo)?, true)
     };
@@ -674,5 +700,58 @@ mod temp_path_tests {
         let reason = guard_off_reason().unwrap();
         assert!(!reason.contains('\n'), "{reason:?}");
         assert!(reason.contains("\\nrun-this"), "{reason}");
+    }
+
+    #[test]
+    fn open_issues_stay_isolated_across_conversations_in_one_process() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let prev = std::env::var_os("LJOS_SESSION_ID");
+
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_SESSION_ID", "conv-alpha-isolation-test");
+        });
+        remember_issue("proj-alpha-1");
+        assert_eq!(open_issue().as_deref(), Some("proj-alpha-1"));
+
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_SESSION_ID", "conv-beta-isolation-test");
+        });
+        assert_eq!(
+            open_issue(),
+            None,
+            "a second conversation must not inherit the first conversation's sitting issue"
+        );
+        remember_issue("proj-beta-2");
+        assert_eq!(open_issue().as_deref(), Some("proj-beta-2"));
+        assert_eq!(
+            session_issue(Some("conv-alpha-isolation-test")).as_deref(),
+            Some("proj-alpha-1")
+        );
+        assert_eq!(
+            session_issue(Some("conv-beta-isolation-test")).as_deref(),
+            Some("proj-beta-2")
+        );
+
+        note_finished("proj-beta-2");
+        assert_eq!(open_issue(), None);
+        assert_eq!(
+            session_issue(Some("conv-alpha-isolation-test")).as_deref(),
+            Some("proj-alpha-1"),
+            "finishing one conversation must leave the other conversation's sitting intact"
+        );
+
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_SESSION_ID", "conv-alpha-isolation-test");
+        });
+        note_finished("proj-alpha-1");
+        assert_eq!(open_issue(), None);
+
+        crate::with_env_mutation(|| unsafe {
+            match prev {
+                Some(v) => std::env::set_var("LJOS_SESSION_ID", v),
+                None => std::env::remove_var("LJOS_SESSION_ID"),
+            }
+        });
     }
 }

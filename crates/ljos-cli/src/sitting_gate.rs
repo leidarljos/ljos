@@ -95,13 +95,15 @@ fn judge_line(line: &str, cwd: Option<&Path>) -> Option<Rule> {
     None
 }
 
-/// The open sitting this conversation already holds. A policy check does
-/// not file a ticket.
+/// The open sitting this conversation already holds. Prefers the live hold
+/// record on disk (shared authoritatively across CLI and MCP for this
+/// conversation's holder) over the in-process cache so a stale cross-project
+/// ticket never overrides the claimed issue. A policy check does not file a ticket.
 pub(crate) fn open_or_name_sitting() -> Option<String> {
-    if let Some(issue) = crate::bookkeep::open_issue() {
+    if let Some((issue, _)) = crate::live_held_issue() {
         return Some(issue);
     }
-    crate::live_held_issue().map(|(issue, _)| issue)
+    crate::bookkeep::open_issue()
 }
 
 /// A cloud seat refuses a force, mirror or delete push. So on a cloud seat
@@ -698,5 +700,47 @@ mod tests {
         }
         let _posed = Posed::runner();
         assert!(guard_line("git a", Some(dir.path())).is_none());
+    }
+
+    #[test]
+    fn open_or_name_sitting_prefers_live_hold_over_stale_bookkeep_issue() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev_run = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_seat = std::env::var_os("LJOS_SEAT");
+        let prev_sess = std::env::var_os("LJOS_SESSION_ID");
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "codex");
+            std::env::set_var("LJOS_SESSION_ID", "conv-align-hold-test");
+        });
+
+        crate::bookkeep::remember_issue("stale-cross-project-1");
+        assert_eq!(open_or_name_sitting().as_deref(), Some("stale-cross-project-1"));
+
+        let holder = crate::holder_name();
+        crate::write_hold("codex", &holder, "active-claimed-2");
+        assert_eq!(
+            open_or_name_sitting().as_deref(),
+            Some("active-claimed-2"),
+            "the guard sitting must follow the live hold rather than a stale in-process issue"
+        );
+
+        crate::bookkeep::note_finished("stale-cross-project-1");
+        crate::with_env_mutation(|| unsafe {
+            match prev_run {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            match prev_seat {
+                Some(v) => std::env::set_var("LJOS_SEAT", v),
+                None => std::env::remove_var("LJOS_SEAT"),
+            }
+            match prev_sess {
+                Some(v) => std::env::set_var("LJOS_SESSION_ID", v),
+                None => std::env::remove_var("LJOS_SESSION_ID"),
+            }
+        });
     }
 }

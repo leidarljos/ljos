@@ -3575,6 +3575,7 @@ impl LjosServer {
             claim(&node, &assignee)
         }
         .map_err(refused)?;
+        ljos_cli::bookkeep::remember_issue(&node);
         Ok(Json(Said { text, aside: None }))
     }
 
@@ -3620,6 +3621,7 @@ impl LjosServer {
             args.playbook.as_deref(),
         )
         .map_err(refused)?;
+        ljos_cli::bookkeep::remember_issue(&issue);
         Ok(Json(Said {
             text: format!("{preface}{sat}"),
             aside: None,
@@ -3721,6 +3723,7 @@ impl LjosServer {
             return Err(refused(anyhow::anyhow!(line)));
         }
         let mut text = release(&args.node, &assignee).map_err(refused)?;
+        ljos_cli::bookkeep::note_finished(&args.node);
         text.push_str(&ljos_cli::persist_tracker(&args.node, "released"));
         Ok(Json(Said { text, aside: None }))
     }
@@ -3749,6 +3752,7 @@ impl LjosServer {
             args.gen,
         )
         .map_err(refused)?;
+        ljos_cli::bookkeep::note_finished(&args.node);
         Ok(Json(Said { text, aside: None }))
     }
 
