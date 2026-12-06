@@ -174,8 +174,12 @@ fn finish_gen_stall_prints_the_show_line_on_its_own() {
             .any(|line| line.contains("did not answer in ") && !line.contains("ljos show")),
         "{stderr}"
     );
-    assert!(
-        lines.contains(&ljos_cli::FINISH_TIMEOUT_NEXT_CLI),
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == ljos_cli::FINISH_TIMEOUT_NEXT_CLI)
+            .count(),
+        1,
         "{stderr}"
     );
 }

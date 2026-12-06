@@ -6085,8 +6085,11 @@ impl ServerHandler for LjosServer {
             // `ljos_show`. `bound_call_error` appends `next_step`. A child
             // stall is already an error from `finish`, so it is not a success
             // here. A success keeps its answer, including a quiet-graph finish
-            // whose local-claim line is already written. The quiet-graph arm
-            // clears the stored failure before the rest of that finish.
+            // whose local-claim line is already written. A ballot read that runs
+            // out of time on this server stays that success and names
+            // `ljos learn` when the finish does not close. The quiet-graph
+            // arm and that ballot arm clear the stored failure before the
+            // rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,

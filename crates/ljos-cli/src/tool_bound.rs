@@ -415,9 +415,16 @@ pub fn failure() -> Option<String> {
 
 /// Clear the timeout line recorded for this call.
 ///
-/// A quiet-graph finish accepts the graph timeout and continues.
-/// A later child stays inside the call deadline, and a new timeout
-/// can be recorded.
+/// A quiet-graph finish accepts the graph timeout and continues, and
+/// a ballot read that runs out of time does the same when the finish
+/// does not close. A later child that reads `wall_left()` uses that
+/// leftover as its limit. `bounded_output` returns at once when the
+/// leftover is zero. A captured child floors that limit at one millisecond. A new
+/// timeout can be recorded. The tracker push wait is at most
+/// `LJOS_TRACKER_PUSH_WAIT`, and it stops sooner at `wall_left()` or
+/// the time left in `LJOS_CALL_TIMEOUT` during `ljos finish`. A spent
+/// budget ends the wait. A push that is still running after the wait
+/// keeps going. `git gc` keeps going after `maybe_gc_tracker` starts it.
 pub(crate) fn clear_failure() {
     if let Some(state) = current() {
         *locked(&state.failed) = None;

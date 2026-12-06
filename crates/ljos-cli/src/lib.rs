@@ -52037,6 +52037,18 @@ fn graph_timed_out(err: &anyhow::Error) -> bool {
     call_deadline::stalled(&text) || text.contains("timed out") || text.contains("claim budget")
 }
 
+/// Whether `err` is a ballot read that ran out of time.
+///
+/// This runs for every non-empty outcome. A missing binary stays a real
+/// failure. Any `timed out` text counts as a timeout.
+fn ballot_read_timed_out(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    if text.contains("not on PATH") || text.contains("not on path") {
+        return false;
+    }
+    call_deadline::stalled(&text) || text.contains("timed out")
+}
+
 /// Stamp the tracker and leave the claim graph for a later call.
 ///
 /// Only reports a local stamp when `vissue claim` actually stamped the
@@ -53652,9 +53664,10 @@ pub fn finish(
         // for that says the claim is in the tracker.
         Err(e) if graph_timed_out(&e) && !tracker_stalled(&e) => {
             // A graph timeout that is not a stopped tracker write is the
-            // quiet path. The stored failure is cleared, so the rest of
-            // this finish, including `outcome`, runs. The call deadline
-            // still bounds every later child.
+            // quiet path. Clearing the stored failure lets the rest of
+            // this finish, including `outcome`, run. The push wait is the
+            // `min` of `push_wait()`, `wall_left()`, and `finish_left()`
+            // after the background push starts.
             tool_bound::clear_failure();
             let mut timed = String::new();
             if let Ok(Some(line)) = unstamp_tracker(issue, assignee, !closing) {
@@ -53740,39 +53753,56 @@ pub fn finish(
         }
     }
     if let Some(option) = outcome.map(str::trim).filter(|o| !o.is_empty()) {
-        let said = raw_ballot_json(issue).with_context(|| {
-            format!("finish: the sitting on {issue} ended; reading its ballots failed, `ljos learn {issue} --outcome {option}` retries")
-        })?;
-        let forecasts = forecasts_from_json(&said)?;
-        if forecasts.len() < 2 {
-            out.push_str("outcome named but fewer than two ballots; nothing to learn from\n");
-        } else {
-            let (option, off) = named_outcome(
-                issue,
-                option,
-                &forecasts,
-                &options_of_issue(issue),
-                new_option,
-            )?;
-            let option = option.as_str();
-            if let Some(line) = off {
-                out.push_str(&line);
+        // A `raw_ballot_json` read that runs out of time keeps this answer
+        // when the finish does not close. The added line says the ballots
+        // were not read and names `ljos learn ISSUE --outcome OPTION`.
+        let said = match raw_ballot_json(issue) {
+            Err(err) if ballot_read_timed_out(&err) => {
+                out.push_str(&format!(
+                    "finish: the sitting on {issue} ended; the ballots were not read, `ljos learn {issue} --outcome {option}` retries\n"
+                ));
+                // A stored `vissue timed out` would make the next
+                // `bounded_output` return without running git. A spent
+                // `wall_left()` still returns `git timed out`.
+                tool_bound::clear_failure();
+                None
             }
-            let ballots: Vec<(String, String)> = forecasts
-                .iter()
-                .map(|f| (f.agent.clone(), f.choice.clone()))
-                .collect();
-            let about = island_entities(issue).unwrap_or_default();
-            let (rows, moved, calibration) =
-                learn_and_write(issue, &ballots, option, beta, &about, &forecasts)?;
-            out.push_str(&learn_reading(
-                rows.len(),
-                moved.len(),
-                &forecasts,
-                option,
-                &calibration,
-            ));
-            out.push('\n');
+            read => Some(read.with_context(|| {
+                format!("finish: the sitting on {issue} ended; reading its ballots failed, `ljos learn {issue} --outcome {option}` retries")
+            })?),
+        };
+        if let Some(said) = said {
+            let forecasts = forecasts_from_json(&said)?;
+            if forecasts.len() < 2 {
+                out.push_str("outcome named but fewer than two ballots; nothing to learn from\n");
+            } else {
+                let (option, off) = named_outcome(
+                    issue,
+                    option,
+                    &forecasts,
+                    &options_of_issue(issue),
+                    new_option,
+                )?;
+                let option = option.as_str();
+                if let Some(line) = off {
+                    out.push_str(&line);
+                }
+                let ballots: Vec<(String, String)> = forecasts
+                    .iter()
+                    .map(|f| (f.agent.clone(), f.choice.clone()))
+                    .collect();
+                let about = island_entities(issue).unwrap_or_default();
+                let (rows, moved, calibration) =
+                    learn_and_write(issue, &ballots, option, beta, &about, &forecasts)?;
+                out.push_str(&learn_reading(
+                    rows.len(),
+                    moved.len(),
+                    &forecasts,
+                    option,
+                    &calibration,
+                ));
+                out.push('\n');
+            }
         }
     }
     // A sitting ending is not the work being accepted: a review can be
@@ -57762,7 +57792,8 @@ fn persist_one_tracker_file(
     };
     match git(&["rev-parse", "--is-inside-work-tree"]) {
         Ok(o) if o.status.success() => {}
-        _ => return "tracker git: the tracker is not a git checkout\n".into(),
+        Ok(_) => return "tracker git: the tracker is not a git checkout\n".into(),
+        Err(e) => return format!("tracker git: {e}\n"),
     }
     let mut specs = Vec::new();
     if also.is_empty() {
@@ -58003,9 +58034,14 @@ fn persist_one_tracker_file(
             },
         );
     }
-    // A push can run a repository's pre-push hook that publishes data first
-    // and takes minutes. The sitting waits a bounded time; a push still going
-    // after that finishes on its own and writes its log where the line says.
+    // A push can run a repository's `pre-push` hook that publishes data
+    // first and takes minutes. The wait after the background push starts
+    // is the `min` of `push_wait()`, `wall_left()` when that is armed, and
+    // `finish_left()` during `ljos finish`. The line reports that wait's
+    // whole seconds, and `under 1s` when the wait was shorter than one
+    // second.
+    // A push still going after the wait finishes on its own and writes
+    // its log where the line says.
     let log = runtime_dir().join(format!("tracker-push-{}.log", std::process::id()));
     let _ = std::fs::create_dir_all(runtime_dir());
     #[expect(
@@ -58038,7 +58074,13 @@ fn persist_one_tracker_file(
         reason = "writes a file that is not a git hook"
     )]
     let _ = std::fs::write(push_child_record(&log), format!("{}\n", child.id()));
-    let wait = push_wait();
+    let mut wait = push_wait();
+    if let Some(left) = wall_left() {
+        wait = wait.min(left);
+    }
+    if let Some(left) = call_deadline::finish_left() {
+        wait = wait.min(left);
+    }
     let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -58084,13 +58126,20 @@ fn persist_one_tracker_file(
                     "tracker git: committed {message}; push refused: {why}\n"
                 ));
             }
-            Ok(None) if started.elapsed() < wait => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
             Ok(None) => {
+                let left = wait.saturating_sub(started.elapsed());
+                if !left.is_zero() {
+                    std::thread::sleep(std::time::Duration::from_millis(200).min(left));
+                    continue;
+                }
+                let waited = started.elapsed().as_secs();
+                let words = if waited == 0 {
+                    "under 1s".to_string()
+                } else {
+                    format!("after {waited}s")
+                };
                 return say(format!(
-                    "tracker git: committed {message}; push still running after {}s, finishing in the background (log {})\n",
-                    wait.as_secs(),
+                    "tracker git: committed {message}; push still running {words}, finishing in the background (log {})\n",
                     log.display()
                 ));
             }

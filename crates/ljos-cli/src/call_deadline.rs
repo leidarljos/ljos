@@ -11,19 +11,44 @@
 //!
 //! A hook, a sitting, and a tool call keep the shorter budget they already
 //! armed. Pack sockets keep theirs too.
+//!
+//! The tracker push wait during `ljos finish` is `push_wait().min(...)`
+//! with the time left from [`mark_finish`] and with `wall_left()` when
+//! that is armed. A push still running after the wait stays in the
+//! background.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Set for the life of an `ljos finish` process.
 static FINISH: AtomicBool = AtomicBool::new(false);
 
+/// When [`mark_finish`] ran. The first call wins.
+static FINISH_AT: OnceLock<Instant> = OnceLock::new();
+
 /// Remember that this process is `ljos finish`.
 ///
-/// The flag is set once and stays set. [`stop`] then prints
+/// The flag is set once and stays set. The start instant is recorded
+/// once, and [`finish_left`] reads it. [`stop`] then prints
 /// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
 pub fn mark_finish() {
+    let _ = FINISH_AT.set(Instant::now());
     FINISH.store(true, Ordering::Release);
+}
+
+/// Time still left in `LJOS_CALL_TIMEOUT` since [`mark_finish`].
+///
+/// `None` when this process is not `ljos finish`. A spent budget is
+/// zero. The tracker push wait is `push_wait().min(...)` with this
+/// leftover when it is `Some`.
+#[must_use]
+pub fn finish_left() -> Option<Duration> {
+    if !finishing() {
+        return None;
+    }
+    let started = FINISH_AT.get()?;
+    Some(timeout().saturating_sub(started.elapsed()))
 }
 
 /// Whether this process is `ljos finish`.

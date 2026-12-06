@@ -6,7 +6,7 @@
 ljos_test_boot::harness!();
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -307,4 +307,525 @@ fn a_quiet_graph_finish_with_outcome_keeps_the_local_claim() {
         !text.contains("the finish did not answer in time"),
         "{text}"
     );
+}
+
+const LOCAL_CLAIM: &str =
+    "claim graph did not answer; the claim is in the tracker and reconciles later";
+
+const BOARD: &str = "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#C] Pick a codec
+:PROPERTIES:
+:ID:         demo-uqy6
+:CLAIMED_BY: ada
+:END:
+";
+
+fn write_board(tracker: &Path) {
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(project.join("issues.org"), BOARD).unwrap();
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A tracker whose `pre-push` hook sleeps, so the background push stays up.
+fn hanging_push_tracker(dir: &Path) -> PathBuf {
+    let tracker = dir.join("tracker");
+    let remote = dir.join("remote.git");
+    write_board(&tracker);
+    git(
+        dir,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--bare",
+            &remote.display().to_string(),
+        ],
+    );
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["add", "."]);
+    git(&tracker, &["commit", "-q", "-m", "seed"]);
+    git(
+        &tracker,
+        &["remote", "add", "origin", &remote.display().to_string()],
+    );
+    git(&tracker, &["push", "-q", "-u", "origin", "HEAD"]);
+    let hooks = dir.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    script(&hooks, "pre-push", "#!/bin/sh\nexec sleep 60\n");
+    git(
+        &tracker,
+        &["config", "core.hooksPath", &hooks.display().to_string()],
+    );
+    tracker
+}
+
+fn kill_tree(pid: u32) {
+    if pid < 2 {
+        return;
+    }
+    let kids =
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+    for word in kids.split_whitespace() {
+        if let Ok(child) = word.parse::<u32>() {
+            kill_tree(child);
+        }
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Stop background pushes this test's runtime directory recorded.
+fn reap_pushes(runtime: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime.join("ljos")) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name
+            .strip_prefix("tracker-push-")
+            .and_then(|stem| stem.strip_suffix(".child"))
+        else {
+            continue;
+        };
+        if let Ok(pid) = rest.parse::<u32>() {
+            kill_tree(pid);
+        }
+        if let Ok(text) = std::fs::read_to_string(ent.path()) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                kill_tree(pid);
+            }
+        }
+    }
+}
+
+struct Reap(std::path::PathBuf);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        reap_pushes(&self.0);
+    }
+}
+
+fn seat_env(dir: &Path, tracker: &Path, home: &Path) -> Vec<(String, String)> {
+    vec![
+        ("PATH".into(), format!("{}:/usr/bin:/bin", dir.display())),
+        ("HOME".into(), home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME".into(),
+            home.join("state").display().to_string(),
+        ),
+        (
+            "XDG_RUNTIME_DIR".into(),
+            home.join("run").display().to_string(),
+        ),
+        ("VISSUE_ROOT".into(), tracker.display().to_string()),
+        ("LJOS_SEAT".into(), "ada".into()),
+        ("PACKSET_URL".into(), "off".into()),
+        ("LJOS_HOOKD".into(), "off".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+    ]
+}
+
+fn apply_env(cmd: &mut Command, env: &[(String, String)]) {
+    cmd.env_clear();
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+}
+
+fn background_wait_secs(text: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|line| line.contains("push still running "))
+        .unwrap_or_else(|| panic!("no background push line\n{text}"));
+    assert!(line.contains("finishing in the background (log "), "{line}");
+    assert!(
+        !line.contains("after 0s"),
+        "a sub-second wait says under 1s: {line}"
+    );
+    if line.contains("push still running under 1s") {
+        return 0;
+    }
+    let rest = line
+        .split("push still running after ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no wait in {line}"));
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("wait seconds in {line}"))
+}
+
+fn assert_budgeted_push(text: &str, took: Duration, budget: Duration, label: &str) {
+    let n = background_wait_secs(text);
+    ljos_cli::say!(
+        "{label} elapsed_ms={} wait_secs={n} budget_ms={}",
+        took.as_millis(),
+        budget.as_millis()
+    );
+    assert!(
+        took < budget + Duration::from_secs(2),
+        "{label} waited {took:?}, budget {budget:?}\n{text}"
+    );
+    assert!(text.contains(LOCAL_CLAIM), "{text}");
+    assert!(
+        n < ljos_cli::DEFAULT_PUSH_WAIT_SECS,
+        "{label} background line says {n}s after {took:?}\n{text}"
+    );
+    assert!(
+        Duration::from_secs(n) <= took,
+        "{label} background line says {n}s, which is longer than the call {took:?}\n{text}"
+    );
+}
+
+struct McpFinish {
+    took: Duration,
+    text: String,
+    is_error: bool,
+}
+
+fn mcp_finish(
+    dir: &Path,
+    mut env: Vec<(String, String)>,
+    arguments: serde_json::Value,
+) -> McpFinish {
+    env.push(("LJOS_MCP_ORPHAN_IDLE".into(), "off".into()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"));
+    apply_env(&mut child, &env);
+    let mut child = child
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        while stdout.read_line(&mut line).unwrap_or(0) > 0 {
+            if tx.send(line.clone()).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+    let send = |stdin: &mut std::process::ChildStdin, value: serde_json::Value| {
+        writeln!(stdin, "{value}").unwrap();
+        stdin.flush().unwrap();
+    };
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "probe", "version": "0"}
+            }
+        }),
+    );
+    send(
+        &mut stdin,
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
+    let started = std::time::Instant::now();
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "ljos_finish", "arguments": arguments}
+        }),
+    );
+    let mut answer = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while answer.is_none() && std::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok(line) = lines.recv_timeout(left.max(Duration::from_millis(1))) else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value["id"] == 2 {
+            answer = Some(value);
+        }
+    }
+    let took = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer = answer.unwrap_or_else(|| panic!("no ljos_finish answer after {took:?}"));
+    let text = answer["result"]["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    McpFinish {
+        took,
+        text,
+        is_error: answer["result"]["isError"] == true,
+    }
+}
+
+/// A quiet-graph `ljos_finish` with `LJOS_TRACKER_GIT` unset must return
+/// in under its call budget plus 2 seconds. That budget is shorter than
+/// `LJOS_TRACKER_PUSH_WAIT`.
+///
+/// `claimdag` sleeps. The tracker's `pre-push` hook sleeps. The background
+/// line's seconds are the push wait's whole seconds. A wait shorter than
+/// one second says `under 1s`.
+#[test]
+fn a_quiet_graph_finish_returns_inside_a_short_mcp_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = hanging_push_tracker(dir.path());
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let _reap = Reap(home.join("run"));
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    let budget = Duration::from_secs(4);
+    env.push(("LJOS_MCP_TIMEOUT_MS".into(), "4000".into()));
+    let answer = mcp_finish(
+        dir.path(),
+        env,
+        serde_json::json!({"seat": "ada", "issue": "demo-uqy6"}),
+    );
+    assert!(!answer.is_error, "{}", answer.text);
+    assert!(
+        !answer.text.contains("the finish did not answer in time"),
+        "{}",
+        answer.text
+    );
+    assert_budgeted_push(&answer.text, answer.took, budget, "quiet-push-mcp");
+}
+
+/// `ljos finish` has `LJOS_CALL_TIMEOUT` as its budget. A quiet-graph finish
+/// whose push hangs must return in under that budget plus 2 seconds. The
+/// budget is shorter than `LJOS_TRACKER_PUSH_WAIT`.
+#[test]
+fn a_quiet_graph_finish_on_the_cli_returns_inside_the_call_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = hanging_push_tracker(dir.path());
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let _reap = Reap(home.join("run"));
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    let budget = Duration::from_secs(4);
+    env.push(("LJOS_CALL_TIMEOUT".into(), "4".into()));
+    let started = std::time::Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+    apply_env(&mut cmd, &env);
+    let out = cmd
+        .args(["finish", "--json", "demo-uqy6"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("finish --json was not an object ({err})\n{stdout}{stderr}"));
+    let mut text = value["text"].as_str().unwrap_or("").to_string();
+    if let Some(lines) = value["tracker_git"].as_array() {
+        for line in lines {
+            text.push('\n');
+            text.push_str(line.as_str().unwrap_or(""));
+        }
+    }
+    text.push_str(&stderr);
+    assert!(out.status.success(), "{text}");
+    assert_budgeted_push(&text, took, budget, "quiet-push-cli");
+}
+
+fn head_of(tracker: &Path) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(tracker)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A quiet-graph `ljos_finish` with `outcome` keeps the local-claim line
+/// when `vissue vote` hangs past the leftover deadline.
+///
+/// The tracker is a real git checkout and `LJOS_TRACKER_GIT` is unset.
+/// The answer adds one line that says the ballots were not read and names
+/// `ljos learn demo-uqy6 --outcome shipped`. The result has no `isError`.
+/// The checkout sentence stays out of the answer. A `tracker git:` line
+/// that says the commit landed has a new `HEAD`. Any other `tracker git:`
+/// line leaves `HEAD` on the seed commit.
+#[test]
+fn a_quiet_graph_finish_keeps_the_claim_when_the_ballot_read_runs_out_of_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = dir.path().join("tracker");
+    write_board(&tracker);
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["config", "core.hooksPath", "/dev/null"]);
+    git(&tracker, &["add", "."]);
+    git(&tracker, &["commit", "-q", "-m", "seed"]);
+    let seed = head_of(&tracker);
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\n  vote) exec sleep 30 ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    env.push(("LJOS_MCP_TIMEOUT_MS".into(), "8000".into()));
+    let answer = mcp_finish(
+        dir.path(),
+        env,
+        serde_json::json!({"seat": "ada", "issue": "demo-uqy6", "outcome": "shipped"}),
+    );
+    ljos_cli::say!(
+        "quiet-outcome elapsed_ms={} is_error={}",
+        answer.took.as_millis(),
+        answer.is_error
+    );
+    assert!(
+        answer.took < Duration::from_secs(12),
+        "ballot read waited {:?}\n{}",
+        answer.took,
+        answer.text
+    );
+    assert!(!answer.is_error, "{}", answer.text);
+    assert!(answer.text.contains(LOCAL_CLAIM), "{}", answer.text);
+    assert!(
+        answer.text.contains("the ballots were not read"),
+        "{}",
+        answer.text
+    );
+    assert!(
+        answer
+            .text
+            .contains("`ljos learn demo-uqy6 --outcome shipped`"),
+        "{}",
+        answer.text
+    );
+    assert!(
+        !answer.text.contains("the finish did not answer in time"),
+        "{}",
+        answer.text
+    );
+    assert!(
+        !answer.text.contains("the tracker is not a git checkout"),
+        "{}",
+        answer.text
+    );
+    let git_lines: Vec<&str> = answer
+        .text
+        .lines()
+        .filter(|line| line.contains("tracker git:"))
+        .collect();
+    assert!(
+        !git_lines.is_empty(),
+        "no tracker git line\n{}",
+        answer.text
+    );
+    let head = head_of(&tracker);
+    ljos_cli::say!(
+        "quiet-outcome head={head} seed={seed} git={}",
+        git_lines.join(" | ")
+    );
+    if git_lines.iter().any(|line| line.contains("committed")) {
+        assert_ne!(
+            head, seed,
+            "the line says the commit landed and HEAD stayed {seed}\n{}",
+            answer.text
+        );
+    } else {
+        assert_eq!(
+            head, seed,
+            "the line names no commit and HEAD moved from {seed} to {head}\n{}",
+            answer.text
+        );
+    }
 }
