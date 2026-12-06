@@ -5437,9 +5437,14 @@ fn explained_bound(line: String) -> String {
 /// A tool result for a call that ran out of time. A protocol error is what
 /// a client renders as an internal error and then drops the tool list for.
 fn bound_call_error(tool: &str, line: String) -> rmcp::model::CallToolResponse {
+    let next = if tool == "ljos_finish" {
+        next_step(tool).to_string()
+    } else {
+        failure_next(tool)
+    };
     CallToolResult::error(vec![
         ContentBlock::text(explained_bound(line)),
-        ContentBlock::text(failure_next(tool)),
+        ContentBlock::text(next),
     ])
     .into()
 }

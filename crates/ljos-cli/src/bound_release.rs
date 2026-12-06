@@ -469,3 +469,36 @@ pub fn cite_roster(cite: &str) -> std::result::Result<std::collections::BTreeSet
     }
 }
 
+#[cfg(test)]
+mod signed_quorum_tests {
+    use super::*;
+
+    #[test]
+    fn bound_quorum_keeps_roster_persona_family_and_hold_rules() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = |names: &[&str], choice: &str| {
+            names
+                .iter()
+                .map(|name| serde_json::json!({"agent":name,"choice":choice}))
+                .collect::<Vec<_>>()
+        };
+        let roster = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let personas = ["adviser".to_string()].into_iter().collect();
+        let family = |agent: &str| Some(if agent == "gamma" { "two" } else { "one" }.to_owned());
+        let decide = |names: &[&str], choice: &str| {
+            protected_push_outcome(
+                "fixture",
+                &roster,
+                &rows(names, choice),
+                &personas,
+                "alpha",
+                2,
+                &family,
+            )
+        };
+        assert!(decide(&["alpha", "gamma"], "approve").is_ok());
+        assert!(decide(&["alpha", "gamma"], "hold").is_err());
+        assert!(decide(&["alpha", "beta"], "approve").is_err());
+        assert!(decide(&["alpha", "adviser", "judge:third", "other"], "approve").is_err());
+    }
+}

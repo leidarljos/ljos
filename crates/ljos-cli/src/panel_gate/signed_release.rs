@@ -1,59 +1,14 @@
 use super::*;
 
-/// A design candidate a session filed, and the other candidates that
-/// session had already read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateTrace {
-    pub id: String,
-    pub harness: String,
-    pub nonce: String,
-    pub saw: Vec<String>,
-}
-
-fn verified_candidate(note: &str) -> Option<CandidateTrace> {
-    let parsed = ballot_sig::parse_candidate(note)?;
-    if !ballot_sig::candidate_verifies(&parsed) {
-        return None;
-    }
-    Some(CandidateTrace {
-        id: parsed.issue,
-        harness: parsed.harness,
-        nonce: parsed.nonce,
-        saw: parsed.saw,
-    })
-}
-
-/// Candidate bindings in `notes`, signatures checked.
-#[must_use]
-pub fn candidates_in(notes: &[String]) -> Vec<CandidateTrace> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for note in notes {
-        if let Some(c) = verified_candidate(note) {
-            if seen.insert(c.id.clone()) {
-                out.push(c);
-            }
-        }
-    }
-    out
-}
-
-/// Notes that carry candidate bindings for `issue`: its own, its parent's,
-/// and each design child's.
-fn candidate_notes(issue: &str) -> Vec<String> {
-    let mut notes = Vec::new();
-    for id in family_issue_ids(issue) {
-        notes.extend(notes_on(&id));
-    }
-    notes
-}
-
-/// Sessions that filed a design candidate tied to `issue`. Their ballots
-/// do not count. A later cast is labelled, and still stored.
+/// Sessions that authored a signed design candidate on the issue or its family.
 fn author_sessions(issue: &str) -> std::collections::BTreeSet<String> {
-    candidates_in(&candidate_notes(issue))
-        .into_iter()
-        .map(|c| session_key(&c.harness, &c.nonce))
+    let mut seen = std::collections::BTreeSet::new();
+    family_issue_ids(issue)
+        .iter()
+        .flat_map(|id| notes_on(id))
+        .filter_map(|line| ballot_sig::parse_candidate(&line))
+        .filter(|note| ballot_sig::candidate_verifies(note) && seen.insert(note.issue.clone()))
+        .map(|note| session_key(&note.harness, &note.nonce))
         .filter(|key| !key.is_empty())
         .collect()
 }
@@ -63,9 +18,6 @@ fn author_sessions(issue: &str) -> std::collections::BTreeSet<String> {
 struct VoiceLink {
     keys: Vec<String>,
     parents: Vec<String>,
-    /// `(why, voice session)` from a tree-bound note. `why` is `shell` or
-    /// `harness`.
-    links: Vec<(String, String)>,
     newest: usize,
 }
 
@@ -82,7 +34,6 @@ fn voice_links(sigs: &[(bool, ballot_sig::SigNote)]) -> BTreeMap<String, VoiceLi
         let link = links.entry(sig.voter.clone()).or_insert_with(|| VoiceLink {
             keys: Vec::new(),
             parents: Vec::new(),
-            links: Vec::new(),
             newest: at,
         });
         if !key.is_empty() && !link.keys.contains(&key) {
@@ -90,17 +41,6 @@ fn voice_links(sigs: &[(bool, ballot_sig::SigNote)]) -> BTreeMap<String, VoiceLi
         }
         if !parent.is_empty() && !link.parents.contains(&parent) {
             link.parents.push(parent);
-        }
-        if let Some(why) = sig
-            .link
-            .clone()
-            .filter(|why| why == "shell" || why == "harness")
-        {
-            let voice = sig.harness.clone().unwrap_or_default();
-            let pair = (why, voice);
-            if !pair.1.is_empty() && !link.links.contains(&pair) {
-                link.links.push(pair);
-            }
         }
     }
     links
@@ -132,60 +72,10 @@ fn remember_link(at: &mut BTreeMap<String, usize>, uf: &mut [usize], i: usize, n
 
 /// Why these ballots are one voice: one shell, one harness root, one
 /// session id, or one parent.
-fn fold_why(members: &[usize], rows: &[Value], links: &BTreeMap<String, VoiceLink>) -> String {
-    let mut keys = std::collections::BTreeSet::new();
-    let mut parents = std::collections::BTreeSet::new();
-    let mut shells = std::collections::BTreeSet::new();
-    let mut harnesses = std::collections::BTreeSet::new();
-    for &i in members {
-        let voter = rows[i]["agent"].as_str().unwrap_or("").trim();
-        if let Some(link) = links.get(voter) {
-            keys.extend(link.keys.iter().cloned());
-            parents.extend(link.parents.iter().cloned());
-            for (why, voice) in &link.links {
-                if why == "shell" {
-                    shells.insert(voice.clone());
-                } else if why == "harness" {
-                    harnesses.insert(voice.clone());
-                }
-            }
-        }
-    }
-    if !shells.is_empty() {
-        return format!(
-            "same shell {}",
-            shells.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    if !harnesses.is_empty() {
-        return format!(
-            "same harness {}",
-            harnesses.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    if keys.len() == 1 {
-        let key = keys.iter().next().map(String::as_str).unwrap_or("");
-        format!("same session {key}")
-    } else if !parents.is_empty() {
-        format!(
-            "same parent {}",
-            parents.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    } else {
-        format!(
-            "same session {}",
-            keys.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    }
-}
-
 /// Keep one row per session. A session is a shared session id or a shared
 /// parent, whichever seat name or key the ballots carry. The kept row is
 /// the latest ballot. The others stay recorded and are named here.
-fn fold_one_voice(
-    rows: Vec<Value>,
-    links: &BTreeMap<String, VoiceLink>,
-) -> (Vec<Value>, Vec<String>) {
+fn fold_one_voice(rows: Vec<Value>, links: &BTreeMap<String, VoiceLink>) -> Vec<Value> {
     let n = rows.len();
     let mut uf: Vec<usize> = (0..n).collect();
     let mut key_at = BTreeMap::new();
@@ -207,7 +97,7 @@ fn fold_one_voice(
         groups.entry(find_voice(&mut uf, i)).or_default().push(i);
     }
     let mut drop = std::collections::BTreeSet::new();
-    let mut lines = Vec::new();
+
     for members in groups.values() {
         if members.len() < 2 {
             continue;
@@ -223,30 +113,13 @@ fn fold_one_voice(
                     .unwrap_or(usize::MAX)
             })
             .unwrap_or(members[0]);
-        let mut names = Vec::new();
-        for &i in members {
-            let voter = rows[i]["agent"].as_str().unwrap_or("").trim().to_string();
-            if i != keeper {
-                drop.insert(i);
-            }
-            names.push(voter);
-        }
-        names.sort();
-        let counted = rows[keeper]["agent"].as_str().unwrap_or("").trim();
-        let why = fold_why(members, &rows, links);
-        lines.push(format!(
-            "folded into one voice ({why}): {}",
-            names.join(", ")
-        ));
-        lines.push(format!("counted {counted}"));
+        drop.extend(members.iter().copied().filter(|&i| i != keeper));
     }
-    let counted = rows
-        .into_iter()
+    rows.into_iter()
         .enumerate()
         .filter(|(i, _)| !drop.contains(i))
         .map(|(_, row)| row)
-        .collect();
-    (counted, lines)
+        .collect()
 }
 
 /// The ballots that count, and the ones an author session pushed out.
@@ -328,8 +201,7 @@ fn tally_voices(
         counted.push(row.clone());
     }
     let links = voice_links(&sigs);
-    let (counted, _) = fold_one_voice(counted, &links);
-    counted
+    fold_one_voice(counted, &links)
 }
 
 /// Counted ballots for the notes and candidate bindings on `issue`.
@@ -340,4 +212,3 @@ pub fn counted_ballots(issue: &str, rows: &[Value]) -> Vec<Value> {
         .unwrap_or_default();
     tally_voices(issue, rows, &notes, &author_sessions(issue))
 }
-
