@@ -1200,19 +1200,26 @@ pub fn stood_in(
 ) -> std::result::Result<bool, String> {
     require_tracker_history(root)?;
     if starts.is_empty() {
-        return pin_line_at_in(root, "HEAD", seat, key);
+        return Ok(file_at_in(root, "HEAD", ballot_sig::PIN_FILE)
+            .is_some_and(|text| text_has_pin_line(&text, seat, key)));
     }
+    let mut parents_to_read = Vec::new();
     for parents in starts {
         if parents.is_empty() {
             return Ok(false);
         }
         for parent in parents {
-            if !pin_line_at_in(root, parent, seat, key)? {
-                return Ok(false);
+            if !parents_to_read.iter().any(|p| p == parent) {
+                parents_to_read.push(parent.as_str());
             }
         }
     }
-    Ok(true)
+    let files = read_path_map_at_commits(root, &parents_to_read, ballot_sig::PIN_FILE);
+    Ok(parents_to_read.iter().all(|parent| {
+        files
+            .get(*parent)
+            .is_some_and(|text| text_has_pin_line(text, seat, key))
+    }))
 }
 
 /// Whether `seat`, pinned to `key`, needs no slot and may sign one: its
@@ -1391,30 +1398,26 @@ fn replace_refs(root: &Path) -> bool {
 
 fn grafts_file(root: &Path) -> bool {
     let mut paths = Vec::new();
-    if let Some(path) = git_abs(
+    if let Some(text) = ballot_sig::git_in(
         root,
         &[
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
             "info/grafts",
+            "--git-common-dir",
         ],
     ) {
-        paths.push(path);
-    }
-    if let Some(dir) = git_abs(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) {
-        paths.push(dir.join("info").join("grafts"));
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(grafts) = lines.next() {
+            paths.push(std::path::PathBuf::from(grafts));
+        }
+        if let Some(common) = lines.next() {
+            paths.push(std::path::PathBuf::from(common).join("info").join("grafts"));
+        }
     }
     paths.push(root.join(".git").join("info").join("grafts"));
     paths.iter().any(|path| path.is_file())
-}
-
-fn git_abs(root: &Path, args: &[&str]) -> Option<std::path::PathBuf> {
-    let text = ballot_sig::git_in(root, args)?;
-    (!text.is_empty()).then(|| std::path::PathBuf::from(text))
 }
 
 /// Whether `root` is shallow; `None` when git did not answer.
@@ -1946,20 +1949,35 @@ fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, 
         ],
     )
     .unwrap_or_default();
-    let mut out = Vec::new();
+    let mut rows = Vec::new();
+    let mut unique_commits = Vec::new();
+    let mut seen_commits = HashSet::new();
     for line in log.lines() {
         let mut parts = line.split_whitespace();
         let Some(commit) = parts.next() else {
             continue;
         };
-        let mut held_by_parent = false;
-        for parent in parts {
-            if pin_line_at(parent, seat, key)? {
-                held_by_parent = true;
-                break;
+        if seen_commits.insert(commit) {
+            unique_commits.push(commit);
+        }
+        let parents: Vec<&str> = parts.collect();
+        for &parent in &parents {
+            if seen_commits.insert(parent) {
+                unique_commits.push(parent);
             }
         }
-        if pin_line_at(commit, seat, key)? && !held_by_parent {
+        rows.push((commit, parents));
+    }
+    let files = read_path_map_at_commits(&root, &unique_commits, ballot_sig::PIN_FILE);
+    let has_pin = |c: &str| {
+        files
+            .get(c)
+            .is_some_and(|text| text_has_pin_line(text, seat, key))
+    };
+    let mut out = Vec::new();
+    for (commit, parents) in rows {
+        let held_by_parent = parents.iter().any(|parent| has_pin(parent));
+        if has_pin(commit) && !held_by_parent {
             out.push(commit.to_string());
         }
     }
@@ -1972,20 +1990,32 @@ fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, 
 /// Empty on a tracker that is not a git repository.
 #[must_use]
 pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
-    let log = ballot_sig::tracker_git(&[
-        "--no-pager",
-        "log",
-        "--full-history",
-        "--format=%H",
-        "--",
-        ballot_sig::PIN_FILE,
-    ])
+    let Some(root) = ballot_sig::env_root() else {
+        return Vec::new();
+    };
+    let log = ballot_sig::git_in(
+        &root,
+        &[
+            "--no-pager",
+            "log",
+            "--full-history",
+            "--format=%H",
+            "--",
+            ballot_sig::PIN_FILE,
+        ],
+    )
     .unwrap_or_default();
+    let commits: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if commits.is_empty() {
+        return Vec::new();
+    }
+    let texts = read_path_at_commits(&root, &commits, ballot_sig::PIN_FILE);
     let mut out = std::collections::BTreeSet::new();
-    for commit in log.lines() {
-        let Some(text) = file_at(commit.trim(), ballot_sig::PIN_FILE) else {
-            continue;
-        };
+    for text in texts {
         for line in text.lines() {
             let mut words = line.split_whitespace();
             let (Some(seat), Some(key)) = (words.next(), words.next()) else {
@@ -2000,31 +2030,114 @@ pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
     out.into_iter().collect()
 }
 
-fn pin_line_at(commit: &str, seat: &str, key: &str) -> std::result::Result<bool, String> {
-    match ballot_sig::env_root() {
-        Some(root) => pin_line_at_in(&root, commit, seat, key),
-        None => Ok(false),
-    }
+/// Read `path` at each commit in `commits` through one `git cat-file --batch`
+/// process rather than spawning `git show` per commit. Falls back to
+/// `file_at_in` only if spawning `cat-file` fails.
+fn read_path_at_commits(root: &Path, commits: &[&str], path: &str) -> Vec<String> {
+    let map = read_path_map_at_commits(root, commits, path);
+    commits
+        .iter()
+        .filter_map(|c| map.get(*c).cloned())
+        .collect()
 }
 
-fn pin_line_at_in(
+fn read_path_map_at_commits(
     root: &Path,
-    commit: &str,
-    seat: &str,
-    key: &str,
-) -> std::result::Result<bool, String> {
-    require_tracker_history(root)?;
-    let Some(text) = file_at_in(root, commit, ballot_sig::PIN_FILE) else {
-        return Ok(false);
+    commits: &[&str],
+    path: &str,
+) -> std::collections::HashMap<String, String> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let mut out = std::collections::HashMap::with_capacity(commits.len());
+    if commits.is_empty() || path.is_empty() {
+        return out;
+    }
+    let Ok(mut child) = ballot_sig::git_history(root)
+        .args(["--no-pager", "cat-file", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        for &c in commits {
+            if let Some(text) = file_at_in(root, c, path) {
+                out.insert(c.to_string(), text);
+            }
+        }
+        return out;
     };
-    Ok(text.lines().any(|line| {
+    let input = {
+        let mut buf = String::with_capacity(commits.len() * (42 + path.len()));
+        for commit in commits {
+            buf.push_str(commit);
+            buf.push(':');
+            buf.push_str(path);
+            buf.push('\n');
+        }
+        buf
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let cleanup = ChildCleanup {
+        child: Some(child),
+        writer: Some(writer),
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+    let mut header = String::new();
+    for &commit in commits {
+        header.clear();
+        let Ok(n) = reader.read_line(&mut header) else {
+            return out;
+        };
+        if n == 0 {
+            return out;
+        };
+        let mut parts = header.split_whitespace();
+        let Some(_spec) = parts.next() else {
+            return out;
+        };
+        let Some(kind) = parts.next() else {
+            return out;
+        };
+        if kind == "missing" {
+            continue;
+        }
+        let Some(size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+            return out;
+        };
+        let mut body = vec![0u8; size];
+        if reader.read_exact(&mut body).is_err() {
+            return out;
+        }
+        let mut lf = [0u8; 1];
+        if reader.read_exact(&mut lf).is_err() {
+            return out;
+        }
+        if kind == "blob" {
+            out.insert(
+                commit.to_string(),
+                String::from_utf8_lossy(&body).into_owned(),
+            );
+        }
+    }
+    drop(reader);
+    let _ = cleanup.finish();
+    out
+}
+
+fn text_has_pin_line(text: &str, seat: &str, key: &str) -> bool {
+    text.lines().any(|line| {
         let mut words = line.split_whitespace();
         words.next() == Some(seat) && words.next() == Some(key) && words.next().is_none()
-    }))
-}
-
-fn file_at(commit: &str, path: &str) -> Option<String> {
-    file_at_in(&ballot_sig::env_root()?, commit, path)
+    })
 }
 
 pub(crate) fn file_at_in(root: &Path, commit: &str, path: &str) -> Option<String> {
@@ -2042,7 +2155,17 @@ pub(crate) fn note_on_issue_at_in(root: &Path, commit: &str, issue: &str, note: 
     let pattern = format!(":ID:[[:space:]]+{}[[:space:]]*$", ere_escape(issue));
     let Some(hits) = ballot_sig::git_in(
         root,
-        &["--no-pager", "grep", "-l", "-E", "-e", &pattern, commit],
+        &[
+            "--no-pager",
+            "grep",
+            "-l",
+            "-E",
+            "-e",
+            &pattern,
+            commit,
+            "--",
+            "*.org",
+        ],
     ) else {
         return false;
     };

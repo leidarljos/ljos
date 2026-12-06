@@ -70,9 +70,19 @@ pub fn check_seat_signatures(
     let tracker_is_git = ballot_sig::tracker_is_git_checkout();
     let can_date_legacy = tracker_is_git == Some(true);
     let v = issue_record(issue).map_err(|e| format!("{issue}: not readable: {e:#}"))?;
+    let legacy_cache: std::cell::RefCell<std::collections::HashMap<(String, String), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     let legacy = |voter: &str, choice: &str| {
-        can_date_legacy
-            && ballot_sig::recorded_before_signing(issue, voter, choice).unwrap_or(false)
+        if !can_date_legacy {
+            return false;
+        }
+        let key = (voter.to_string(), choice.to_string());
+        if let Some(&cached) = legacy_cache.borrow().get(&key) {
+            return cached;
+        }
+        let res = ballot_sig::recorded_before_signing(issue, voter, choice).unwrap_or(false);
+        legacy_cache.borrow_mut().insert(key, res);
+        res
     };
     let notes = ballot_sig::notes_of(&v);
     let (pins, _) = ballot_sig::pins_for_check().map_err(|e| {
@@ -91,8 +101,16 @@ pub fn check_seat_signatures(
         ));
     }
     let starts = slot::starts()?;
+    let stands_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     let stands = |seat: &str| {
-        slot::stands(seat, pins.get(seat).map(String::as_str), starts.as_deref()).unwrap_or(false)
+        if let Some(&cached) = stands_cache.borrow().get(seat) {
+            return cached;
+        }
+        let res = slot::stands(seat, pins.get(seat).map(String::as_str), starts.as_deref())
+            .unwrap_or(false);
+        stands_cache.borrow_mut().insert(seat.to_string(), res);
+        res
     };
     let before_pin = |note: &str, voter: &str| match pins.get(voter) {
         Some(key) => match slot::recorded_before_pin(issue, note, voter, key) {
