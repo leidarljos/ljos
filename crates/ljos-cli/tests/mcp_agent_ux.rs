@@ -837,6 +837,16 @@ esac
 "#,
     )
     .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sets the release ticket in the fixture checkout"
+    )]
+    let binding = Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "--local", "ljos.releaseTicket", "probe-2"])
+        .status()
+        .unwrap();
+    assert!(binding.success());
     let path = format!("{}:/usr/bin:/bin", fixture.path().display());
     let mut session = Session::open(&[
         ("PATH", &path),
@@ -889,6 +899,17 @@ esac
             serde_json::from_str(rows[1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(decision["push_cite"], doc["push_cite"]);
         assert_eq!(decision["protected_push"], doc["protected_push"]);
+        if explicit_directory {
+            assert_eq!(decision["protected_push"]["release_ticket"], "probe-2");
+            assert_eq!(decision["protected_push"]["stands"], false);
+            assert!(decision["protected_push"]["refusal"]
+                .as_str()
+                .unwrap()
+                .contains("probe-2"));
+        } else {
+            assert!(decision["protected_push"].get("release_ticket").is_none());
+        }
+
         let words = rows[0]["text"].as_str().unwrap();
         assert!(
             words.starts_with(&ljos_cli::consensus_verdict(

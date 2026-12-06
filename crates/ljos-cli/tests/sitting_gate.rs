@@ -1210,6 +1210,16 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
     assert!(extra.status.success(), "{}", text_of(&extra));
     let approved = seat.git_hook_push(&refs, &env);
     assert!(approved.status.success(), "{}", text_of(&approved));
+    let signed = ballot_reading(&seat, ISSUE, &env);
+    assert_eq!(signed["stands"], true, "{signed}");
+    assert_eq!(signed["release_ticket"], ISSUE);
+    assert_eq!(signed["sitting_checked"], false);
+    card("STARTED", "other-seat", ISSUE, "approve");
+    assert_eq!(ballot_reading(&seat, ISSUE, &env)["stands"], true);
+    assert!(!seat.git_hook_push(&refs, &env).status.success());
+    card("STARTED", &holder, "proj-other", "approve");
+    let unsigned = ballot_reading(&seat, ISSUE, &env);
+    assert_eq!(unsigned["stands"], false, "{unsigned}");
     for (state, by, sign_for) in [
         ("DONE", holder.as_str(), ISSUE),
         ("STARTED", "other-seat", ISSUE),
@@ -1223,12 +1233,51 @@ fn protected_push_requires_the_configured_release_ticket_and_its_signed_ballot()
     seat.vote(&[("inky", "reject")]);
     card("STARTED", &holder, ISSUE, "reject");
     let rejected = seat.git_hook_push(&refs, &env);
+    let message = text_of(&rejected);
+    assert!(message.contains("signed ticket consensus"), "{message}");
+    assert!(
+        !message.contains("person at their own terminal"),
+        "{message}"
+    );
     assert!(!rejected.status.success(), "{}", text_of(&rejected));
     assert!(
         text_of(&rejected).contains("reject"),
         "{}",
         text_of(&rejected)
     );
+}
+
+fn ballot_reading(seat: &Seat, issue: &str, env: &[(&str, &str)]) -> serde_json::Value {
+    let out = seat.runner(&["consensus", issue, "--no-file", "--json"], env);
+    assert!(out.status.success(), "{}", text_of(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    doc["protected_push"].clone()
+}
+
+#[test]
+fn release_ticket_report_rejects_mismatch_and_unreadable_binding() {
+    let seat = Seat::new();
+    seat.vote(&[("inky", "approve")]);
+    let unbound = ballot_reading(&seat, ISSUE, &[]);
+    assert!(unbound.get("release_ticket").is_none());
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", "proj-other"],
+    );
+    let wrong = ballot_reading(&seat, ISSUE, &[]);
+    assert_eq!(wrong["stands"], false);
+    assert_eq!(wrong["release_ticket"], "proj-other");
+    assert!(wrong["refusal"].as_str().unwrap().contains("proj-other"));
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "--add", "ljos.releaseTicket", ISSUE],
+    );
+    let ambiguous = ballot_reading(&seat, ISSUE, &[]);
+    assert_eq!(ambiguous["stands"], false);
+    assert!(ambiguous["refusal"]
+        .as_str()
+        .unwrap()
+        .contains("must name one release ticket"));
 }
 
 #[test]
