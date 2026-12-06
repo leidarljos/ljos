@@ -83,6 +83,9 @@ pub struct UserRule {
     /// drop a row that was given a review date by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<String>,
+    /// The owner's quoted yes for an allow override carried from chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<super::quoted_yes::Yes>,
 }
 
 fn people_empty(p: &People) -> bool {
@@ -653,6 +656,7 @@ fn fresh(text: &str, reason: &str, from: Option<String>) -> Result<UserRule> {
         basis: None,
         lesson_hash: None,
         due_at: None,
+        grant: None,
     })
 }
 
@@ -688,8 +692,9 @@ pub fn write_argv(rule: &Rule, basis: super::Basis) -> Result<UserRule> {
     super::validate_rule(rule)?;
     if rule.verdict == "allow" && !matches!(basis, super::Basis::Person) {
         bail!(
-            "rule: an allow is the person's word and must be typed at your own terminal, \
-             not under a runner, so run `ljos rule --user {:?} --verdict allow --why ...`.",
+            "rule: an allow is the person's word and must be typed at your own terminal \
+             or carried with `--quote TEXT --at TIME --via SEAT`, so run \
+             `ljos rule --user {:?} --verdict allow --why ...`.",
             rule.pattern
         );
     }
@@ -697,6 +702,37 @@ pub fn write_argv(rule: &Rule, basis: super::Basis) -> Result<UserRule> {
     row.pattern = Some(rule.pattern.trim().to_string());
     row.verdict = Some(rule.verdict.clone());
     row.basis = Some(basis.as_str().to_string());
+    append(row)
+}
+
+/// Write one user `allow` rule carried from an in-chat operator override.
+///
+/// Keeps `basis = "agent"` so audit views never confuse it with a terminal-typed
+/// rule, and attaches the validated quoted yes (`grant`) so [`allows`] honors it
+/// and `ljos rules` displays who carried it, when, and in what words.
+///
+/// # Errors
+///
+/// [`super::validate_rule`] refuses the pattern, the verdict is not `allow`, or
+/// the file cannot be written.
+pub fn write_argv_granted(rule: &Rule, yes: super::quoted_yes::Yes) -> Result<UserRule> {
+    super::validate_rule(rule)?;
+    if rule.verdict != "allow" {
+        bail!("rule: --quote/--at/--via applies only to `--user --verdict allow`");
+    }
+    let caller = super::write_seat("rule")?;
+    let caller_slug = super::canonical_seat_name(&caller.seat);
+    let via_slug = super::canonical_seat_name(&yes.via);
+    if caller_slug != via_slug {
+        bail!(
+            "rule: --via names {via_slug}, and this seat is {caller_slug}. Nothing was written"
+        );
+    }
+    let mut row = fresh(rule.reason.trim(), rule.reason.trim(), None)?;
+    row.pattern = Some(rule.pattern.trim().to_string());
+    row.verdict = Some("allow".to_string());
+    row.basis = Some(super::Basis::Agent.as_str().to_string());
+    row.grant = Some(yes);
     append(row)
 }
 
@@ -897,13 +933,20 @@ pub fn format_list() -> String {
     let Ok(rules) = load() else {
         return String::new();
     };
-    let (mut persons, mut held, mut unverified) = (String::new(), String::new(), String::new());
+    let (mut persons, mut granted, mut held, mut unverified) =
+        (String::new(), String::new(), String::new(), String::new());
     for rule in &rules {
         let law = match (&rule.verdict, &rule.pattern) {
             (Some(verdict), Some(pattern)) => format!("{verdict}\t{pattern}\t"),
             _ => String::new(),
         };
         let line = format!("{law}{}\t{}\t{}", rule.text, rule.author, rule.reason);
+        if rule.verdict.as_deref() == Some("allow") {
+            if let Some(yes) = &rule.grant {
+                granted.push_str(&format!("granted\t{line}\t{}\n", yes.line().trim()));
+                continue;
+            }
+        }
         if is_held(rule) {
             held.push_str(&format!("held\t{line}\n"));
             continue;
@@ -917,6 +960,10 @@ pub fn format_list() -> String {
     if !persons.is_empty() {
         out.push_str("user rules (shared, never reviewed):\n");
         out.push_str(&persons);
+    }
+    if !granted.is_empty() {
+        out.push_str("user allow overrides (carried from chat):\n");
+        out.push_str(&granted);
     }
     if !held.is_empty() {
         out.push_str("user rules held from before a basis was kept:\n");
@@ -1364,7 +1411,7 @@ pub fn allows(line: &str) -> Option<UserRule> {
     rules.into_iter().find(|rule| {
         !rule.deleted
             && rule.verdict.as_deref() == Some("allow")
-            && rule.basis.as_deref() == Some("person")
+            && (rule.basis.as_deref() == Some("person") || rule.grant.is_some())
             && rule
                 .pattern
                 .as_deref()
@@ -2028,6 +2075,7 @@ mod tests {
             basis: None,
             lesson_hash: None,
             due_at: Some("2020-01-02T00:00:00Z".into()),
+            grant: None,
         });
         #[expect(
             clippy::disallowed_methods,

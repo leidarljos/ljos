@@ -5848,6 +5848,10 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
     if let Err(e) = crate::tracker_push::prepare_tracker(&root, false, true) {
         out.push_str(&format!("sync: merge setup: {e}\n"));
     }
+    // Commit any deferred tracker writes (`.ljos-commit.pending` / batch) before
+    // fetching, merging, exporting, or pushing so `ljos sync` always lands writes
+    // that earlier commands deferred while `index.lock` was busy.
+    crate::land_deferred_writes(&root, "chore(tracker): commit deferred writes");
     let Some(scope) = scope_of_repo(&root)? else {
         if !asked {
             return Ok(String::new());

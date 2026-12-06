@@ -18,7 +18,7 @@ use ljos_cli::{
     packset_forget, packset_hubs, packset_island_as, packset_search_as_of, panel, panel_steps,
     parse_every, personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout,
     predictions_of, prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive,
-    release, remember_findings, reopen, rows_about, run, run_as, run_captured, settle_discount,
+    release, remember_findings, rows_about, run, run_as, run_captured, settle_discount,
     sitting_close, sitting_stream_started, stop_hook_stdout, timeline, topic_words,
     tracker_show_json, trust_from_pack, uncite_deed, with_discount, write_outcome,
     write_persona_as, write_prediction, write_rule, write_trust, Persona, PersonaWrite, Reading,
@@ -518,25 +518,28 @@ enum SeatAction {
         /// The seat to add.
         name: String,
     },
-    /// Record the owner's yes that a seat may close tickets it filed or holds, or the tickets named here.
+    /// Record the owner's yes that a seat may close or push tickets it filed or holds, or the tickets named here.
     ///
     /// Example: `ljos seat grant bob close=own --quote yes --at 2026-11-13T12:00:00Z --via alice`
     Grant {
         /// The seat the grant names.
         seat: String,
-        /// The grant, written close=own or close=ID[,ID...].
+        /// The grant, written close=own, close=ID[,ID...], close+=ID[,ID...], push=own, push=ID[,ID...], or push+=ID[,ID...].
         #[arg(required_unless_present = "ids_file")]
         spec: Option<String>,
         /// Tickets this grant covers, one id per line.
         #[arg(long, value_name = "PATH")]
         ids_file: Option<PathBuf>,
+        /// Add the named tickets to any still-open tickets already covered by this seat's honored grant of the same kind.
+        #[arg(long)]
+        add: bool,
         /// The owner's yes, quoted as they said it.
         #[arg(long)]
         quote: String,
         /// When the owner said it, as RFC 3339.
         #[arg(long)]
         at: String,
-        /// The seat writing the grant down. It has to be this process's seat (`LJOS_SEAT`). It may be the seat the grant names for `close=ID[,ID...]`. For `close=own` it is another seat.
+        /// The seat writing the grant down. It has to be this process's seat (`LJOS_SEAT`). It may be the seat the grant names for named lists (`close=ID`, `push=ID`). For `own` it is another seat.
         #[arg(long)]
         via: String,
     },
@@ -2362,8 +2365,9 @@ enum Cmd {
     Rule {
         /// A glob over the whole command line: `rm -rf *`, `*--force*`, `git push --force*`.
         pattern: String,
-        /// Label the warning deny or ask. With `--user`, at your own terminal, allow clears
-        /// the seat's warnings for the matching lines.
+        /// Label the warning deny or ask. With `--user`, at your own terminal or with
+        /// `--quote/--at/--via` for an in-chat override, allow clears warnings and push gates
+        /// for the matching lines.
         #[arg(long, default_value = "ask")]
         verdict: String,
         /// The reason a reader sees when the rule fires.
@@ -2375,6 +2379,15 @@ enum Cmd {
         /// Digest printed by rules --release-request.
         #[arg(long, requires = "release_request")]
         review_sha256: Option<String>,
+        /// The owner's yes, quoted as they said it (for `--user --verdict allow` under a runner).
+        #[arg(long)]
+        quote: Option<String>,
+        /// When the owner said it, as RFC 3339 (paired with `--quote` and `--via`).
+        #[arg(long)]
+        at: Option<String>,
+        /// The seat carrying the owner's yes (paired with `--quote` and `--at`; must match this seat).
+        #[arg(long)]
+        via: Option<String>,
         /// Print the atom JSON. The default is one line: id, kind, due, text.
         #[arg(long)]
         json: bool,
@@ -2959,12 +2972,21 @@ enum Cmd {
     },
     /// Put a finished or cancelled issue back to the state it had before it was closed.
     ///
-    /// A person has to be present. The close stays on the logbook, with the reopen under it. The caller does not take the claim.
+    /// A person at their own terminal reopens directly; under a runner, pass `--quote`, `--at`, and `--via` carrying the owner's in-chat approval. The close stays on the logbook, with the reopen under it. The caller does not take the claim.
     ///
     /// Example: `ljos reopen proj-1a2b`
     Reopen {
         /// The tracker id of the issue.
         issue: String,
+        /// The owner's yes, quoted as they said it (for reopening under a runner).
+        #[arg(long)]
+        quote: Option<String>,
+        /// When the owner said it, as RFC 3339 (paired with `--quote` and `--via`).
+        #[arg(long)]
+        at: Option<String>,
+        /// The seat carrying the owner's yes (paired with `--quote` and `--at`; must match this seat).
+        #[arg(long)]
+        via: Option<String>,
     },
     /// Take back this seat's own ballot or note on an issue. Nothing is deleted: the withdrawal is a dated note beside it.
     ///
@@ -7943,6 +7965,9 @@ fn run_command() -> Result<()> {
             pattern,
             release_request,
             review_sha256,
+            quote,
+            at,
+            via,
             verdict,
             why,
             json,
@@ -7952,6 +7977,16 @@ fn run_command() -> Result<()> {
             public,
         } => {
             let _hold = ljos_cli::policy_hold("rule", project, tag, public)?;
+            let yes = ljos_cli::quoted_yes::read(
+                quote.as_deref(),
+                at.as_deref(),
+                via.as_deref(),
+            )?;
+            if yes.is_some() && (!user || verdict != "allow" || release_request.is_some()) {
+                anyhow::bail!(
+                    "rule: --quote/--at/--via applies only to `ljos rule --user PATTERN --verdict allow --why REASON`"
+                );
+            }
             let review = release_request
                 .as_deref()
                 .map(release_review::Request::read)
@@ -7965,11 +8000,6 @@ fn run_command() -> Result<()> {
                 why
             };
             if user {
-                let basis = if verdict == "allow" {
-                    ljos_cli::allow_basis()?
-                } else {
-                    ljos_cli::Basis::of_rule()
-                };
                 let _review_lock = review
                     .as_ref()
                     .map(|_| release_review::Request::lock_writes())
@@ -7982,14 +8012,32 @@ fn run_command() -> Result<()> {
                 };
                 let rule = match saved {
                     Some(rule) => rule,
-                    None => ljos_cli::user_rules::write_argv(
-                        &Rule {
-                            pattern,
-                            verdict,
-                            reason: why,
-                        },
-                        basis,
-                    )?,
+                    None if verdict == "allow" && yes.is_some() => {
+                        let yes = yes.expect("checked is_some");
+                        ljos_cli::user_rules::write_argv_granted(
+                            &Rule {
+                                pattern,
+                                verdict,
+                                reason: why,
+                            },
+                            yes,
+                        )?
+                    }
+                    None => {
+                        let basis = if verdict == "allow" {
+                            ljos_cli::allow_basis()?
+                        } else {
+                            ljos_cli::Basis::of_rule()
+                        };
+                        ljos_cli::user_rules::write_argv(
+                            &Rule {
+                                pattern,
+                                verdict,
+                                reason: why,
+                            },
+                            basis,
+                        )?
+                    }
                 };
                 if let Some(request) = &review {
                     let receipt = request.report(Some(&rule.id), std::slice::from_ref(&rule))?;
@@ -8117,6 +8165,28 @@ fn run_command() -> Result<()> {
             // other voter, the seat too, under the default one; a ballot
             // of seats alone stays plain DeGroot.
             let ballots = ljos_cli::hook_timed("consensus_ballots", || ljos_cli::ballot_rows(&id));
+            if ballots.is_empty() {
+                let (protected, protected_json) = ljos_cli::hook_timed("consensus_protected", || {
+                    ljos_cli::protected_push_reading(&id, ljos_cli::process_cwd().ok().as_deref())
+                });
+                if protected_json.get("operator_grant").is_some() {
+                    let (_, gate_json) = ljos_cli::push_cite_reading_on_roster(
+                        &id,
+                        &ballots,
+                        &ljos_cli::seat_name(),
+                    );
+                    if json {
+                        let mut doc = ljos_cli::consensus_document(&gate_json, &[]);
+                        doc["protected_push"] = protected_json;
+                        ljos_cli::emit!("{}", serde_json::to_string_pretty(&doc)?);
+                    } else {
+                        let verdict = ljos_cli::consensus_verdict(&gate_json, &protected_json);
+                        ljos_cli::tell_raw!("{verdict}{protected}");
+                    }
+                    drop(reading);
+                    return Ok(());
+                }
+            }
             ljos_cli::require_ballots(&id, &ballots)?;
             let provenance = ljos_cli::panel_gate::panel_provenance(&id);
             if let Some(n) = quorum {
@@ -8391,18 +8461,20 @@ fn run_command() -> Result<()> {
                 seat,
                 spec,
                 ids_file,
+                add,
                 quote,
                 at,
                 via,
             }) => ljos_cli::tell_raw!(
                 "{}",
-                ljos_cli::seat_roster::grant(
+                ljos_cli::seat_roster::grant_with_options(
                     &seat,
                     spec.as_deref().unwrap_or(""),
                     &quote,
                     &at,
                     &via,
                     ids_file.as_deref(),
+                    add,
                 )?
             ),
         },
@@ -8785,8 +8857,18 @@ fn run_command() -> Result<()> {
             let shown = render_write(&said, git_detail(verbose), json, None);
             ljos_cli::tell_raw!("{shown}");
         }
-        Cmd::Reopen { issue } => {
-            ljos_cli::tell_raw!("{}", reopen(&issue)?);
+        Cmd::Reopen {
+            issue,
+            quote,
+            at,
+            via,
+        } => {
+            let yes = ljos_cli::quoted_yes::read(
+                quote.as_deref(),
+                at.as_deref(),
+                via.as_deref(),
+            )?;
+            ljos_cli::tell_raw!("{}", ljos_cli::reopen_with_grant(&issue, yes.as_ref())?);
         }
         Cmd::Withdraw {
             issue,

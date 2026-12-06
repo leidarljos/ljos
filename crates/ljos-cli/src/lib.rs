@@ -50739,7 +50739,8 @@ fn complete_with_grant(
                     .into_iter()
                     .chain(tracker.as_deref())
                     .collect();
-                if adopts_holder(node, assignee, named.iter().copied())
+                if allow_other_tracker_holder
+                    || adopts_holder(node, assignee, named.iter().copied())
                     || named.iter().any(|n| same_claimed_seat(n, assignee, node))
                 {
                     let said = run(holder)?;
@@ -50779,11 +50780,16 @@ fn complete_with_grant(
     };
     drop_hold(&actor);
     drop_playbook(node);
+    let unstamp_holder = if allow_other_tracker_holder {
+        tracker_claimed_by(node).unwrap_or_else(|| assignee.to_string())
+    } else {
+        assignee.to_string()
+    };
     Ok(with_unstamp_for(
         said.stdout,
         node,
         &id,
-        assignee,
+        &unstamp_holder,
         assignee,
         reopen,
         true,
@@ -51151,6 +51157,18 @@ struct StateFlip {
 /// No person is present, the seat file does not agree, `issue` is neither
 /// finished nor cancelled, or the tracker refused the write.
 pub fn reopen(issue: &str) -> Result<String> {
+    reopen_with_grant(issue, None)
+}
+
+/// [`reopen`], accepting an owner's quoted yes (`yes`) when run under an agent
+/// runner instead of directly at the owner's terminal.
+///
+/// # Errors
+///
+/// No person is present and no quoted yes was supplied, `--via` does not match
+/// this seat, the seat file does not agree on the terminal path, `issue` is
+/// neither finished nor cancelled, or the tracker refused the write.
+pub fn reopen_with_grant(issue: &str, yes: Option<&quoted_yes::Yes>) -> Result<String> {
     let issue = issue.trim();
     if issue.is_empty() {
         return Err(policy_label::labelled(
@@ -51158,13 +51176,27 @@ pub fn reopen(issue: &str) -> Result<String> {
             "reopen: an issue id is required; nothing was written",
         ));
     }
-    if !person_present() {
+    let caller = if person_present() {
+        reopen_caller()?
+    } else if let Some(yes) = yes {
+        let seat = write_seat("reopen")?;
+        let caller_slug = canonical_seat_name(&seat.seat);
+        let via_slug = canonical_seat_name(&yes.via);
+        if caller_slug != via_slug {
+            return Err(policy_label::labelled(
+                "reopen-warning",
+                format!(
+                    "reopen: --via names {via_slug}, and this seat is {caller_slug}; nothing was written"
+                ),
+            ));
+        }
+        caller_slug
+    } else {
         return Err(policy_label::labelled(
             "reopen-warning",
             "reopen: a person reopens a ticket; nothing was written",
         ));
-    }
-    let caller = reopen_caller()?;
+    };
     let v = issue_record(issue)?;
     let state = v["state"].as_str().unwrap_or("");
     if !undo::is_closed(state) {
@@ -51189,11 +51221,17 @@ pub fn reopen(issue: &str) -> Result<String> {
             let _ = unstamp_tracker(issue, who, false);
         }
     }
-    let note = undo::reopen_note(&caller, state);
+    let mut note = undo::reopen_note(&caller, state);
+    if let Some(yes) = yes {
+        note.push_str(&format!(" ({})", yes.line().trim()));
+    }
     if let Err(e) = run_captured("vissue", &["note", issue, &note]) {
         say!("ljos reopen: the note on {issue} was not written: {e:#}");
     }
     let mut out = format!("{issue} reopened as {prior}\n");
+    if let Some(yes) = yes {
+        out.push_str(&yes.line());
+    }
     out.push_str("the close stays on the logbook, with the reopen under it\n");
     out.push_str(&persist_tracker(issue, "reopened"));
     Ok(out)
@@ -51615,8 +51653,12 @@ pub fn finish(
         None
     };
     // A decision closes on ballots, not on the say of the seat that sat on
-    // it; refused before anything is written, so nothing half-happens.
-    if close && tracker_show_json(issue).is_ok_and(|v| is_decision(&v)) {
+    // it; refused before anything is written, unless an explicit named operator
+    // close grant names this exact ticket.
+    if close
+        && !seat_roster::has_named_close_grant(&seat_name(), issue)
+        && tracker_show_json(issue).is_ok_and(|v| is_decision(&v))
+    {
         let ballots = ballot_rows(issue).len();
         if ballots < 2 {
             return Err(policy_label::labelled(
@@ -51723,7 +51765,7 @@ pub fn finish(
                 assignee,
                 gen,
                 false,
-                close_note.is_some(),
+                close_note.is_some() || person_present(),
             )
         } else {
             release_refused_before_mint(issue, assignee)?;
@@ -51885,8 +51927,10 @@ pub fn finish(
             out.push_str(note);
             out.push('\n');
         }
+        bookkeep::note_finished(issue);
     } else if handed_back {
         out.push_str(&format!("sitting ended; ticket {issue} is still open\n"));
+        bookkeep::note_finished(issue);
     }
     if supplied.is_none() && !ticket_has_lesson(issue) {
         out.push_str(&missing_lesson_line());
@@ -52855,9 +52899,11 @@ pub fn allow_basis() -> Result<Basis> {
         return Ok(Basis::Person);
     }
     if !person_at_terminal() {
+        let slug = canonical_seat_name(&seat_name());
         bail!(
             "rule: an allow is the person's word, and this process has no terminal to ask at, \
-             so run `ljos rule --user ... --verdict allow`."
+             so run `ljos rule --user ... --verdict allow` at your terminal, or pass \
+             `--quote TEXT --at TIME --via {slug}` when the owner approved it in chat."
         );
     }
     let marks = runner_marks();
@@ -59889,7 +59935,16 @@ pub fn protected_push_reading(issue: &str, cwd: Option<&std::path::Path>) -> (St
             return (format!("protected push: {why}\n"), json);
         }
     }
-    let words = match protected_push_decision(issue, &seat_name(), cfg.quorum, binding.is_some()) {
+    let seat = seat_name();
+    if let Some(grant_note) = seat_roster::push_grant_note(&seat, issue) {
+        json["stands"] = true.into();
+        json["operator_grant"] = grant_note.clone().into();
+        return (
+            format!("protected push: standing operator push grant clears {issue} for {named} ({grant_note})\n"),
+            json,
+        );
+    }
+    let words = match protected_push_decision(issue, &seat, cfg.quorum, binding.is_some()) {
         Ok(()) => {
             json["stands"] = true.into();
             if binding.is_some() {
@@ -59919,6 +59974,13 @@ pub fn protected_push_reading(issue: &str, cwd: Option<&std::path::Path>) -> (St
 pub fn consensus_verdict(gate: &Value, protected: &Value) -> String {
     if protected["binding_error"] == true {
         return "verdict: the checkout's release-ticket binding cannot be read.\n".into();
+    }
+    if let Some(grant) = protected
+        .get("operator_grant")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("verdict: {grant}\n");
     }
     if let Some(ticket) = protected["release_ticket"].as_str() {
         if protected["issue"].as_str() != Some(ticket) {

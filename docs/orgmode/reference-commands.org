@@ -347,15 +347,15 @@ record
 record check --tracker
 release --assignee --days --dry-run --older-than --stale --verbose --yes
 remember --as --json --project --public --standing --transient --valid-from --valid-to --verbose
-reopen
+reopen --at --quote --via
 reply --interrupt
 retire-notes
-rule --json --project --public --tag --user --verdict --why
-rules --json
+rule --at --json --project --public --quote --release-request --review-sha256 --tag --user --verdict --via --why
+rules --json --receipt --release-request
 search --as-of --attempts --explain --import-id --json --limit --long --min-score --porcelain --project --rerank --source-machine --source-seat --valid-at
 seat
 seat add
-seat grant --at --ids-file --quote --via
+seat grant --add --at --ids-file --quote --via
 send --group --interrupt --issue --new-seat
 show --all --json --long --verbose
 sitting --anyway --assignee --cards --dir --json --plan --playbook --project --top --verbose

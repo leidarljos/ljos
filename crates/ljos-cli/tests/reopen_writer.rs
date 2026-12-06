@@ -254,3 +254,96 @@ fn an_open_ticket_is_not_reopened() -> Result<(), String> {
     assert_eq!(b.show(&id)["state"], "STARTED");
     Ok(())
 }
+
+/// Under a runner, an explicit owner quote (`--quote`, `--at`, `--via`) reopens
+/// a closed ticket and records who carried the owner's words in the logbook.
+#[test]
+fn a_reopen_under_a_runner_succeeds_with_quoted_yes() -> Result<(), String> {
+    if tools::halt(tools::Tool::Vissue) {
+        return Ok(());
+    }
+    let b = Board::new();
+    let id = b.issue("reopen with operator override");
+    b.vissue(&["update", &id, "-s", "STARTED"]);
+    b.vissue(&["update", &id, "-s", "DONE"]);
+    b.stamp_close(&id, "saddle");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let bad_via = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args([
+            "reopen",
+            &id,
+            "--quote",
+            "Yes reopen this ticket right now please",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "other",
+        ])
+        .env_clear()
+        .env("PATH", path_env())
+        .env("HOME", &b.home)
+        .env("XDG_CONFIG_HOME", b.home.join(".config"))
+        .env("XDG_DATA_HOME", b.home.join(".local/share"))
+        .env("XDG_STATE_HOME", b.home.join(".state"))
+        .env("XDG_RUNTIME_DIR", b.home.join("run"))
+        .env("VISSUE_ROOT", &b.root)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("VISSUE_AGENT", "saddle@test")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("PACKSET_URL", "off")
+        .env("GIT_CONFIG_GLOBAL", &b.git_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    let bad_text = said(&bad_via);
+    assert!(bad_text.contains("label reopen-warning"), "{bad_text}");
+    assert_eq!(b.show(&id)["state"], "DONE");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let ok = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args([
+            "reopen",
+            &id,
+            "--quote",
+            "Yes reopen this ticket right now please",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "saddle",
+        ])
+        .env_clear()
+        .env("PATH", path_env())
+        .env("HOME", &b.home)
+        .env("XDG_CONFIG_HOME", b.home.join(".config"))
+        .env("XDG_DATA_HOME", b.home.join(".local/share"))
+        .env("XDG_STATE_HOME", b.home.join(".state"))
+        .env("XDG_RUNTIME_DIR", b.home.join("run"))
+        .env("VISSUE_ROOT", &b.root)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("VISSUE_AGENT", "saddle@test")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("PACKSET_URL", "off")
+        .env("GIT_CONFIG_GLOBAL", &b.git_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    let ok_text = said(&ok);
+    assert!(ok.status.success(), "{ok_text}");
+    assert!(ok_text.contains("reopened as"), "{ok_text}");
+    assert!(
+        ok_text.contains("Yes reopen this ticket right now please"),
+        "{ok_text}"
+    );
+    assert_eq!(b.show(&id)["state"], "STARTED");
+    Ok(())
+}
+
