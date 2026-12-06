@@ -3551,7 +3551,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this after the ballots are in. The verdict distinguishes the ballot choice from a protected push in the checkout. The push citation names the counted seats. Its JSON includes push_cite and protected_push. The weighted settle over every ballot is advice. Act on the shares when polarization is about zero and two or more options were named. When polarization is away from zero, the mean is not a position the group reached. When the seats still split, the reading names the open objection children. A round count does not close the issue. Pass compare to add the tracker's own settle.",
+        description = "Call this after the ballots are in. The verdict reports the ballot choice and the checkout's protected push decision. The citation names the counted seats. Its JSON includes push_cite and protected_push. The weighted settle is advice. Act on the shares when polarization is near zero and two or more options were named. Otherwise the mean need not be a position the seats share. Unresolved objections remain listed. Pass compare to add the tracker's own settle.",
         annotations(title = "Consensus", read_only_hint = true, open_world_hint = false)
     )]
     async fn ljos_consensus(
