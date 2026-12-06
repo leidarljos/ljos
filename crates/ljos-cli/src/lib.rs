@@ -345,7 +345,7 @@ Close the sitting when the work is done:
 
     ljos finish ISSUE --lesson \"what held\"
 
-Finish takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket this sitting claimed releases the claim. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, or the push destination is not `origin`'s default branch.
+Finish takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running.
 
 ## The rest
 
@@ -50861,12 +50861,20 @@ pub fn lesson_claims(text: &str) -> Vec<String> {
 /// completed, and a plain finish releases the node and does not complete
 /// it. A refusal is a line that names the pack's reason and the command
 /// that keeps the lesson, never an error, so the finish still goes on to
-/// end the sitting.
-fn finish_lesson(issue: &str, text: &str) -> String {
+/// end the sitting. The pack reason is folded onto one line before it is
+/// spliced in, so a newline in the pack's Display stays on that line.
+pub fn finish_lesson(issue: &str, text: &str) -> String {
     let _call = SearchCall::enter();
     let filed = answer_after_start(std::time::Instant::now(), || {
         finish_lesson_post(issue, text)
     });
+    let not_kept = |err: &anyhow::Error| {
+        let reason = flatten_line(&format!("{err:#}"));
+        format!(
+            "the lesson was not kept: {reason}. Reword the lesson and keep it with: ljos remember {}\n",
+            tools::sh_quote(text)
+        )
+    };
     match filed {
         Ok(line) => line,
         // A pack that is starting or busy has not judged the lesson.
@@ -50877,16 +50885,10 @@ fn finish_lesson(issue: &str, text: &str) -> String {
             // already waiting, and the line still says it will be saved.
             match queue_unjudged_lesson(issue, text) {
                 Ok(_) => format!("{}\n", memory_busy_line(1)),
-                Err(err) => format!(
-                    "the lesson was not kept: {err:#}. Reword the lesson and keep it with: ljos remember {}\n",
-                    tools::sh_quote(text)
-                ),
+                Err(err) => not_kept(&err),
             }
         }
-        Err(e) => format!(
-            "the lesson was not kept: {e:#}. Reword the lesson and keep it with: ljos remember {}\n",
-            tools::sh_quote(text)
-        ),
+        Err(e) => not_kept(&e),
     }
 }
 
@@ -51430,6 +51432,18 @@ fn open_child_close_refusal(issue: &str) -> Option<String> {
         "finish: {issue} has open child {tickets}: {listed}. The parent stays open until each child is closed. Nothing was written"
     ))
 }
+
+/// The `next:` line when `ljos_finish` does not answer in time.
+///
+/// An MCP client checks the ticket with `ljos_show` and calls `ljos_finish` again.
+pub const FINISH_TIMEOUT_NEXT_MCP: &str = "\
+next: the finish did not answer in time; check the ticket with `ljos_show` before you call ljos_finish again";
+
+/// The `next:` line when `ljos finish` does not answer in time.
+///
+/// The CLI checks the ticket with `ljos show ID` and runs `ljos finish` again.
+pub const FINISH_TIMEOUT_NEXT_CLI: &str = "\
+next: the finish did not answer in time; check the ticket with `ljos show ID` before you run `ljos finish` again";
 
 /// The line for a TODO ticket nobody has claimed.
 ///

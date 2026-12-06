@@ -1005,25 +1005,40 @@ enum Cmd {
     /// tracker, so this seat's rows come first on those pages. An empty
     /// tracker, or one that cannot be read, keeps this seat's rows first.
     /// On a meaning search of now at the default floor, another seat's row
-    /// appears in these cases. It covers at least half the distinctive query
-    /// terms, rounded up, and either names the subject or its text shares a
-    /// topic word and it is filed on the current ticket's project or a
-    /// project the query names. It shares a distinctive topic word, or a
-    /// shorter alias the query spells (such as `uv` or `js`; not `go`), at
-    /// cosine 0.66 or more. It is the encoder's first hit at cosine 0.66 or
-    /// more and shares a distinctive query term that is not a topic word or
-    /// query-side alias (such as `0.13.8`, `ox`, `pr`, `go`, `test`, or
-    /// `error`). It shares only a weak topic word (such as `file` or `note`)
-    /// with a query that also names a distinctive term, at cosine 0.80 or
-    /// more. It shares no query word and is the encoder's first hit at
-    /// cosine 0.80 or more, or it shares an alias at that cosine on any
-    /// rank. On a query made only of weak words, it shares a weak topic word
-    /// at cosine 0.66 or more, or under 0.66 when its score clears the floor
+    /// appears in these cases.
+    /// It covers at least half the terms the score rule counts, rounded up, and
+    /// it either names the subject or shares a topic word and is filed on the
+    /// current ticket's project or a project the query names. The score rule
+    /// counts a distinctive topic word, and it also counts `test`, `error`, a
+    /// two-letter word such as `uv`, `pr`, `ox`, or `go`, and a version. A
+    /// later row that shares only `test` and `error`, only `pr` and `ci`, or
+    /// only `0.13.8` is left out before that half is read. Filing that
+    /// row on the project does not put it back. A topic word is a word of 3 or
+    /// more characters that is not a stop word. `the`, `test`, `code`, `error`,
+    /// `keep`, `work`, and `task` are stop words. A version such as `0.13.8`
+    /// splits into shorter pieces, so it is not a topic word. A word shorter
+    /// than 3 characters is not a topic word. It keeps a row that is not the
+    /// encoder's first hit only when the query spells it and it is an alias, as
+    /// `uv` does at cosine 0.66. A version such as `0.13.8` does not. It shares
+    /// a distinctive topic word at cosine 0.66 or more. It shares a shorter
+    /// alias the query spells, such as `uv` or `js`, at cosine 0.66 or more. A
+    /// spelled `go` does not count as that alias. It is the encoder's first
+    /// hit at cosine 0.66 or more and shares a query term such as `0.13.8`,
+    /// `ox`, `pr`, `ci`, `go`, `test`, or `error`. It shares only a weak topic
+    /// word, such as `file` or
+    /// `note`, with a query that also names a distinctive term, at cosine 0.80
+    /// or more. It shares no query word and is the encoder's first hit at
+    /// cosine 0.80 or more, or it shares an alias at that cosine on any rank.
+    /// On a query made only of weak words, this seat's covered topic-word row
+    /// stays when its score clears the floor or its cosine is 0.66 or more.
+    /// Another seat's covered topic-word row stays at cosine 0.66 or more.
+    /// Under cosine 0.66 that covered row stays when its score clears the floor
     /// and it either names the subject or is filed on the current ticket's
-    /// project or a project the query names. An alias the query does not
-    /// spell does not count toward that half, though a shared alias still
-    /// names the subject. A word ranking keeps a half-coverage row without
-    /// naming the subject.
+    /// project or a project the query names. A spelled `uv` counts toward
+    /// that half. An alias the query does not spell does not count toward
+    /// that half. That alias still names the
+    /// subject, so the row stays at cosine 0.80 or more. A word ranking keeps a
+    /// half-coverage row without naming the subject.
     /// The cosine, from 0 to 1, is how close the stored text is. A short list
     /// is not padded with a weaker cross-seat hit. When those were the only
     /// rows, the line is `Nothing relevant was found.` No match-mode line is
@@ -1060,22 +1075,24 @@ enum Cmd {
     /// score is under `--min-score`. A score runs from 0 to 100. On a search
     /// of now, at the default floor, a row that shares only a stopword is
     /// left out. At that floor, when the query also names a distinctive
-    /// term, a row that shares only a common weak word stays off under
-    /// cosine 0.66 for this seat and under 0.80 for another seat. On a query
+    /// term,
+    /// a row that shares only a weak topic word, such as `file` or `note`,
+    /// stays off under cosine 0.66 for this seat and under 0.80 for another
+    /// seat. On a query
     /// made only of weak words, this seat's covered topic-word row stays
     /// when its score clears the floor or its cosine is 0.66 or more.
     /// Another seat's covered topic-word row stays at cosine 0.66 or more,
-    /// or under 0.66 when its score clears the floor and it either names the
-    /// subject or is filed on the current ticket's project or a project the
-    /// query names. At that floor, another seat's row that shares no word
-    /// stays off under cosine 0.80, and must also be the encoder's first hit
-    /// unless it shares an alias. On a search of now, another seat's row
-    /// that does not name the subject stays off under cosine 0.66 even at
+    /// or under 0.66 when its score clears the floor and that covered row
+    /// either names the subject or is filed on the current ticket's project
+    /// or a project the query names. At that floor, another seat's row that
+    /// shares no word stays off under cosine 0.80. It stays at cosine 0.80
+    /// or more when it is the encoder's first hit, or when it shares an
+    /// alias. On a search of
+    /// now, another seat's row that does not name the subject stays off under
+    /// cosine 0.66 even at
     /// `--min-score 0`. It stays when its text shares a topic word and it is
     /// filed on the current ticket's project or a project the query names.
-    /// A topic word is 3 or more characters and not a stop word or a
-    /// standing-rule word, so `the`, `test`, `error`, `keep`, and `0.13.8`
-    /// do not qualify. `drop_weak_cross_seat` still applies. On a
+    /// `drop_weak_cross_seat` still applies. On a
     /// meaning ranking, a dated `--as-of` search does
     /// not read the cosine, so that line does not keep such a row. A word
     /// ranking skips `drop_weak_cross_seat`. When that floor removes every
@@ -2879,7 +2896,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket this conversation claimed hands the claim back. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -4432,6 +4449,13 @@ fn main() {
         ljos_cli::answer_failed_gate(&format!("{e:#}"));
         let line = ljos_cli::user_fault_line(e);
         ljos_cli::say!("{line}");
+        // A stall on `ljos finish` prints `FINISH_TIMEOUT_NEXT_CLI`
+        // on the line after the stall line.
+        if ljos_cli::call_deadline::finishing()
+            && ljos_cli::call_deadline::stalled(&format!("{e:#}"))
+        {
+            ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
+        }
         if ljos_cli::fault_detail() {
             let detail = format!("{e:#}");
             if ljos_cli::fault_detail_worth_showing(&detail, &line) {
@@ -8706,6 +8730,7 @@ fn run_command() -> Result<()> {
             json,
             quiet,
         } => {
+            ljos_cli::call_deadline::mark_finish();
             let (issue, inferred) = match issue {
                 Some(raw) => (raw, false),
                 None => {
@@ -8745,7 +8770,14 @@ fn run_command() -> Result<()> {
                 verbose,
                 page_width(json),
             )
-            .map_err(ticket_error)?;
+            .map_err(|err| {
+                let text = format!("{err:#}");
+                if ljos_cli::call_deadline::stalled(&text) {
+                    err
+                } else {
+                    ticket_error(err)
+                }
+            })?;
             warn_other_sitting(&issue, quiet, inferred, true);
             let shown = render_write(&said, git_detail(verbose), json, None);
             ljos_cli::tell_raw!("{shown}");

@@ -399,7 +399,9 @@ fn claim_file_and_deed_each_describe_their_own_call() {
         "{finish}"
     );
     assert!(
-        finish.contains("a ticket this sitting claimed releases the claim"),
+        finish.contains(
+            "a ticket that is not a checklist heading and that this sitting claimed releases the claim"
+        ),
         "{finish}"
     );
     assert!(
@@ -826,7 +828,9 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
         "{finish}"
     );
     assert!(
-        finish.contains("a ticket this sitting claimed releases the claim"),
+        finish.contains(
+            "a ticket that is not a checklist heading and that this sitting claimed releases the claim"
+        ),
         "{finish}"
     );
     assert!(

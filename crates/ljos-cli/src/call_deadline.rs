@@ -5,12 +5,35 @@
 //! is whole seconds. Unset is 60. A few seconds in, one line names the
 //! part still running. When the time is up the child and its process group
 //! are killed, one line names the part and what was not written, and the
-//! process exits non-zero.
+//! process exits non-zero. After [`mark_finish`], [`stop`] prints
+//! [`crate::FINISH_TIMEOUT_NEXT_CLI`] on the following line. A stall that
+//! `finish` returns prints that same line on its own line after the stall line.
 //!
 //! A hook, a sitting, and a tool call keep the shorter budget they already
 //! armed. Pack sockets keep theirs too.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Set for the life of an `ljos finish` process.
+static FINISH: AtomicBool = AtomicBool::new(false);
+
+/// Remember that this process is `ljos finish`.
+///
+/// The flag is set once and stays set. [`stop`] then prints
+/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
+pub fn mark_finish() {
+    FINISH.store(true, Ordering::Release);
+}
+
+/// Whether this process is `ljos finish`.
+///
+/// [`mark_finish`] sets the flag. A stall that `finish` returns then prints
+/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
+#[must_use]
+pub fn finishing() -> bool {
+    FINISH.load(Ordering::Acquire)
+}
 
 /// The bound when `LJOS_CALL_TIMEOUT` is unset.
 pub const DEFAULT_SECS: u64 = 60;
@@ -155,8 +178,14 @@ pub fn note_waiting(part: &str, started: Instant, noted: &mut bool) {
 }
 
 /// Print `line` and exit 1. The child is already dead.
+///
+/// When [`mark_finish`] has run, [`crate::FINISH_TIMEOUT_NEXT_CLI`] follows
+/// `line` on its own line.
 pub fn stop(line: &str) -> ! {
     say!("{line}");
+    if finishing() {
+        say!("{}", crate::FINISH_TIMEOUT_NEXT_CLI);
+    }
     std::process::exit(1);
 }
 
