@@ -560,6 +560,11 @@ fn two_seats_exchange_mail_and_the_prompt_writes_a_receipt() {
         None,
     );
     assert!(urgent.status.success(), "{}", text(&urgent));
+    assert!(
+        text(&urgent).contains("wake requests started: 0 of 1"),
+        "{}",
+        text(&urgent)
+    );
     let urgent_id = sent_id(&urgent);
     let prompt = run(BOB, &["hook", "--prompt"], Some("what should I do next\n"));
     assert!(prompt.status.success(), "{}", text(&prompt));
