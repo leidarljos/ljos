@@ -34302,10 +34302,20 @@ fn ssh_remote_command(words: &[&str]) -> Option<String> {
         }
     }
     let rest = words.get(i + 1..)?;
-    if rest.is_empty() {
+    let mut remote = Vec::with_capacity(rest.len());
+    let mut j = 0;
+    while j < rest.len() {
+        if rest[j] == ">" {
+            j += 2;
+            continue;
+        }
+        remote.push(rest[j]);
+        j += 1;
+    }
+    if remote.is_empty() {
         return None;
     }
-    let joined = rest.join(" ");
+    let joined = remote.join(" ");
     let t = joined.trim();
     let unquoted = t
         .strip_prefix('\'')
@@ -34432,8 +34442,31 @@ fn shell_words(segment: &str) -> Vec<String> {
                 }
                 word.clear();
                 started = false;
-                while matches!(chars.peek(), Some('>' | '|' | '&')) {
+                if chars.peek() == Some(&'&') {
                     chars.next();
+                    // POSIX fd duplication/close (`2>&1`, `>&2`, `2>&-`) does
+                    // not write to a file named `1` or `-`.
+                    let mut look = chars.clone();
+                    let mut target = String::new();
+                    while let Some(&n) = look.peek() {
+                        if n.is_whitespace() || matches!(n, ';' | '|' | '&' | '>' | '<' | ')') {
+                            break;
+                        }
+                        target.push(n);
+                        look.next();
+                    }
+                    let is_fd_dup = !target.is_empty()
+                        && (target == "-" || target.chars().all(|d| d.is_ascii_digit()));
+                    if is_fd_dup {
+                        for _ in 0..target.len() {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                } else {
+                    while matches!(chars.peek(), Some('>' | '|' | '&')) {
+                        chars.next();
+                    }
                 }
                 words.push(">".to_string());
             }
