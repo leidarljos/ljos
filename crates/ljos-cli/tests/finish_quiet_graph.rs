@@ -8,7 +8,7 @@ ljos_test_boot::harness!();
 #[path = "common/seat_env.rs"]
 mod seat_env;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -506,26 +506,48 @@ fn background_wait_secs(text: &str) -> u64 {
         .unwrap_or_else(|_| panic!("wait seconds in {line}"))
 }
 
-fn assert_budgeted_push(text: &str, took: Duration, budget: Duration, label: &str) {
-    let n = background_wait_secs(text);
-    ljos_cli::say!(
-        "{label} elapsed_ms={} wait_secs={n} budget_ms={}",
-        took.as_millis(),
-        budget.as_millis()
-    );
+fn assert_budgeted_push(
+    text: &str,
+    took: Duration,
+    budget: Duration,
+    label: &str,
+    follow_up_stopped: bool,
+) {
+    if follow_up_stopped {
+        ljos_cli::say!(
+            "{label} elapsed_ms={} budget_ms={} follow_up_stopped=1",
+            took.as_millis(),
+            budget.as_millis()
+        );
+        assert!(
+            text.contains("the follow-up stopped and the checkout was left clean"),
+            "{label} missing the stopped follow-up line\n{text}"
+        );
+        assert!(
+            !text.contains("push still running"),
+            "{label} a stalled follow-up is not still running\n{text}"
+        );
+    } else {
+        let n = background_wait_secs(text);
+        ljos_cli::say!(
+            "{label} elapsed_ms={} wait_secs={n} budget_ms={}",
+            took.as_millis(),
+            budget.as_millis()
+        );
+        assert!(
+            n < ljos_cli::DEFAULT_PUSH_WAIT_SECS,
+            "{label} background line says {n}s after {took:?}\n{text}"
+        );
+        assert!(
+            Duration::from_secs(n) <= took,
+            "{label} background line says {n}s, which is longer than the call {took:?}\n{text}"
+        );
+    }
     assert!(
         took < budget + Duration::from_secs(2),
         "{label} waited {took:?}, budget {budget:?}\n{text}"
     );
     assert!(text.contains(LOCAL_CLAIM), "{text}");
-    assert!(
-        n < ljos_cli::DEFAULT_PUSH_WAIT_SECS,
-        "{label} background line says {n}s after {took:?}\n{text}"
-    );
-    assert!(
-        Duration::from_secs(n) <= took,
-        "{label} background line says {n}s, which is longer than the call {took:?}\n{text}"
-    );
 }
 
 struct McpFinish {
@@ -661,7 +683,7 @@ fn a_quiet_graph_finish_returns_inside_a_short_mcp_budget() {
         "{}",
         answer.text
     );
-    assert_budgeted_push(&answer.text, answer.took, budget, "quiet-push-mcp");
+    assert_budgeted_push(&answer.text, answer.took, budget, "quiet-push-mcp", false);
 }
 
 /// `ljos finish` has `LJOS_CALL_TIMEOUT` as its budget. A quiet-graph finish
@@ -710,7 +732,7 @@ fn a_quiet_graph_finish_on_the_cli_returns_inside_the_call_budget() {
     }
     text.push_str(&stderr);
     assert!(out.status.success(), "{text}");
-    assert_budgeted_push(&text, took, budget, "quiet-push-cli");
+    assert_budgeted_push(&text, took, budget, "quiet-push-cli", false);
 }
 
 fn head_of(tracker: &Path) -> String {
@@ -945,4 +967,188 @@ fn a_close_prints_the_learn_line_when_the_ballot_read_runs_out_of_time() {
         said.contains("closed the ticket demo-uqy6 as DONE"),
         "{said}"
     );
+}
+
+/// A tracker whose push is rejected at once and whose fetch then stalls.
+fn rejected_stalled_tracker(dir: &Path) -> PathBuf {
+    let tracker = dir.join("tracker");
+    let remote = dir.join("remote.git");
+    write_board(&tracker);
+    git(
+        dir,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--bare",
+            &remote.display().to_string(),
+        ],
+    );
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["config", "commit.gpgsign", "false"]);
+    git(&tracker, &["add", "."]);
+    git(&tracker, &["commit", "-q", "-m", "seed"]);
+    git(
+        &tracker,
+        &["remote", "add", "origin", &remote.display().to_string()],
+    );
+    git(&tracker, &["push", "-q", "-u", "origin", "HEAD"]);
+    git(&tracker, &["remote", "set-head", "origin", "main"]);
+    git(
+        &tracker,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@127.0.0.1/repo.git",
+        ],
+    );
+    script(
+        dir,
+        "stall-ssh",
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             *receive-pack*)\n\
+               echo \"error: failed to push some refs to 'origin'\" >&2\n\
+               echo \"! [rejected] main -> main (non-fast-forward)\" >&2\n\
+               exit 1\n\
+               ;;\n\
+             *upload-pack*)\n\
+               exec sleep 30\n\
+               ;;\n\
+           esac\n\
+         done\n\
+         echo \"error: failed to push some refs to 'origin'\" >&2\n\
+         exit 1\n",
+    );
+    tracker
+}
+
+fn assert_tracker_idle(tracker: &Path) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let git_dir = Command::new("git")
+        .arg("-C")
+        .arg(tracker)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .unwrap();
+    assert!(
+        git_dir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git_dir.stderr)
+    );
+    let git_dir = PathBuf::from(String::from_utf8_lossy(&git_dir.stdout).trim());
+    for name in ["rebase-merge", "rebase-apply", "MERGE_HEAD"] {
+        let path = git_dir.join(name);
+        assert!(!path.exists(), "{name} still at {}", path.display());
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(tracker)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        head.status.success(),
+        "{}",
+        String::from_utf8_lossy(&head.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "main");
+}
+
+/// A rejected background push whose remote then stalls on fetch returns
+/// inside the finish budget and leaves the tracker with no rebase and no
+/// merge in progress.
+///
+/// `LJOS_TRACKER_PUSH_WAIT` is longer than `LJOS_CALL_TIMEOUT`, so the
+/// bound is the finish budget. The first push is refused as
+/// non-fast-forward. The follow-up fetch sleeps. The answer says the
+/// follow-up stopped and the checkout was left clean.
+#[test]
+fn a_rejected_push_with_a_stalled_remote_stays_inside_the_finish_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = rejected_stalled_tracker(dir.path());
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let _reap = Reap(home.join("run"));
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    let budget = Duration::from_secs(4);
+    env.push(("LJOS_CALL_TIMEOUT".into(), "4".into()));
+    env.push(("LJOS_TRACKER_PUSH_WAIT".into(), "30".into()));
+    env.push((
+        "GIT_SSH_COMMAND".into(),
+        dir.path().join("stall-ssh").display().to_string(),
+    ));
+    let started = std::time::Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ljos"));
+    apply_env(&mut child, &env);
+    let mut child = child
+        .args(["finish", "--json", "demo-uqy6"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cap = Duration::from_secs(12);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if started.elapsed() > cap => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ljos finish did not return within {cap:?}");
+            }
+            None => std::thread::sleep(Duration::from_millis(30)),
+        }
+    };
+    let took = started.elapsed();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("finish --json was not an object ({err})\n{stdout}{stderr}"));
+    let mut text = value["text"].as_str().unwrap_or("").to_string();
+    if let Some(lines) = value["tracker_git"].as_array() {
+        for line in lines {
+            text.push('\n');
+            text.push_str(line.as_str().unwrap_or(""));
+        }
+    }
+    text.push_str(&stderr);
+    assert!(status.success(), "{text}");
+    assert_budgeted_push(&text, took, budget, "rejected-stalled-push", true);
+    assert_tracker_idle(&tracker);
 }

@@ -423,12 +423,45 @@ pub fn failure() -> Option<String> {
 /// limit at one millisecond. A new timeout can be recorded. The tracker push
 /// wait is at most
 /// `LJOS_TRACKER_PUSH_WAIT`, and it stops sooner at `wall_left()` or
-/// the time left in `LJOS_CALL_TIMEOUT` during `ljos finish`. A spent
-/// budget ends the wait. A push that is still running after the wait
-/// keeps going. `git gc` keeps going after `maybe_gc_tracker` starts it.
+/// the time left in `LJOS_CALL_TIMEOUT` after `mark_finish`. A spent
+/// budget ends the wait. After `mark_finish`, a rejected push in that
+/// wait runs its fetch, rebase, push and commit lock on that deadline.
+/// A stall there says the follow-up stopped and the checkout was left
+/// clean. MCP `ljos_finish` leaves that persist deadline unset.
+/// `finish` arms the deadline for the leftover push on the CLI and on
+/// MCP, and a stall there is an empty string. A push still running
+/// when the wait ends keeps going in the background, in and out of
+/// `ljos finish`. `git gc` keeps going after `maybe_gc_tracker`
+/// starts it.
 pub(crate) fn clear_failure() {
     if let Some(state) = current() {
         *locked(&state.failed) = None;
+    }
+}
+
+/// The recorded failure, cleared until this guard drops.
+///
+/// Dropping puts the saved line back through [`mark_failed`]. A line
+/// recorded while the slot is clear stays.
+#[must_use = "the failure line stays clear until this guard drops"]
+pub(crate) struct SuspendedFailure {
+    saved: Option<String>,
+}
+
+impl SuspendedFailure {
+    /// Clear the recorded failure and hold the line that was there.
+    pub(crate) fn suspend() -> Self {
+        let saved = failure();
+        clear_failure();
+        Self { saved }
+    }
+}
+
+impl Drop for SuspendedFailure {
+    fn drop(&mut self) {
+        if let Some(line) = self.saved.take() {
+            mark_failed(line);
+        }
     }
 }
 

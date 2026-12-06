@@ -12,10 +12,16 @@
 //! A hook, a sitting, and a tool call keep the shorter budget they already
 //! armed. Pack sockets keep theirs too.
 //!
-//! The tracker push wait during `ljos finish` is `push_wait().min(...)`
-//! with the time left from [`mark_finish`] and with `wall_left()` when
-//! that is armed. A push still running after the wait stays in the
-//! background.
+//! The tracker push wait is `push_wait().min(...)` with `wall_left()` when
+//! that is armed, and with the time left from [`mark_finish`] after the
+//! CLI calls it. A push still running when the wait ends stays in the
+//! background, on the CLI and on MCP. After [`mark_finish`], a rejected
+//! push in that wait runs its fetch, rebase, push, and commit lock on
+//! that deadline. A stall there says the follow-up stopped and the
+//! checkout was left clean. MCP `ljos_finish` leaves that persist
+//! deadline unset. The leftover push in `finish` arms the deadline on
+//! the CLI and on MCP, and a stall there is an empty string.
+//! `git rebase --abort` and `git merge --abort` keep a separate allowance.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -27,7 +33,7 @@ static FINISH: AtomicBool = AtomicBool::new(false);
 /// When [`mark_finish`] ran. The first call wins.
 static FINISH_AT: OnceLock<Instant> = OnceLock::new();
 
-/// Remember that this process is `ljos finish`.
+/// Remember that the CLI `ljos finish` is running.
 ///
 /// The flag is set once and stays set. The start instant is recorded
 /// once, and [`finish_left`] reads it. [`stop`] then prints
@@ -39,9 +45,10 @@ pub fn mark_finish() {
 
 /// Time still left in `LJOS_CALL_TIMEOUT` since [`mark_finish`].
 ///
-/// `None` when this process is not `ljos finish`. A spent budget is
-/// zero. The tracker push wait is `push_wait().min(...)` with this
-/// leftover when it is `Some`.
+/// `None` until [`mark_finish`]. The CLI calls that from `ljos finish`.
+/// MCP `ljos_finish` leaves this `None`. A spent budget is zero. The
+/// tracker push wait is `push_wait().min(...)` with this leftover when
+/// it is `Some`.
 #[must_use]
 pub fn finish_left() -> Option<Duration> {
     if !finishing() {
@@ -51,9 +58,10 @@ pub fn finish_left() -> Option<Duration> {
     Some(timeout().saturating_sub(started.elapsed()))
 }
 
-/// Whether this process is `ljos finish`.
+/// Whether the CLI has called [`mark_finish`].
 ///
-/// [`mark_finish`] sets the flag. A stall that `finish` returns then prints
+/// The CLI `ljos finish` sets the flag. MCP `ljos_finish` leaves it unset.
+/// A stall that `finish` returns then prints
 /// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
 #[must_use]
 pub fn finishing() -> bool {

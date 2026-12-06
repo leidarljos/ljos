@@ -59,6 +59,7 @@ pub fn push_leftover() -> String {
             crate::clear_push_refusal();
             format!("tracker git: pushed {waiting}\n")
         }
+        Err(why) if crate::call_deadline::stalled(&why) => String::new(),
         Err(why) => match crate::tracker_push::not_reached(&why) {
             Some(said) => format!(
                 "tracker git: {}\n",

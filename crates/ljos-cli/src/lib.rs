@@ -15932,6 +15932,9 @@ pub fn arm_wall_budget() -> WallGuard {
     )
 }
 
+/// The wall name a tracker push arms around its git commands.
+const TRACKER_PUSH_WALL: &str = "tracker push";
+
 /// Bound this call to `total` from now. `name` is the budget a line names
 /// when this bound cuts a wait short. An earlier bound already armed on
 /// the thread keeps its deadline and its name.
@@ -53835,8 +53838,16 @@ pub fn finish(
     // A cloud seat's deeds leave with the tracker. A box writes nothing.
     let (deeds, deed_paths) = deedbag::on_finish(issue);
     out.push_str(&deeds);
+    // The commit is outside the push deadline. After `mark_finish`, the
+    // persist follow-up runs on `tracker_push_slice`. The leftover push
+    // below runs on that slice on the CLI and on MCP. Abort has its own
+    // allowance.
     out.push_str(&persist_tracker_with(issue, "finished", &deed_paths));
-    out.push_str(&tracker_sync::push_leftover());
+    {
+        let _push_deadline =
+            tracker_push::PushDeadline::arm(std::time::Instant::now() + tracker_push_slice());
+        out.push_str(&tracker_sync::push_leftover());
+    }
     // What this ticket taught leaves the machine with the tracker. The
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
@@ -57529,11 +57540,37 @@ fn batch_message(message: &str, alone: bool, held: &[String], seat: &str) -> Str
 /// committed, or one that never got a held file's line, does not drop a
 /// held note. The caller does not hold the tracker lock.
 pub(crate) fn land_deferred_writes(dir: &Path, fallback: &str) {
-    let lock_wait = tracker_lock_budget();
-    let Some(_held) = tracker_commit_lock_by(dir, std::time::Instant::now() + lock_wait.wait)
-    else {
+    // With `PushDeadline` armed, the lock stops at that instant and the
+    // commit's git runs under the same wall as `git`. With no deadline
+    // the lock waits for `tracker_lock_budget` and a miss leaves the
+    // writes on disk.
+    let until = tracker_push::push_until();
+    if until.is_some_and(|until| std::time::Instant::now() >= until) {
         return;
+    }
+    let _held = match until {
+        Some(until) => {
+            let Some(lock) = tracker_commit_lock_by(dir, until) else {
+                return;
+            };
+            lock
+        }
+        None => {
+            let lock_wait = tracker_lock_budget();
+            let Some(lock) =
+                tracker_commit_lock_by(dir, std::time::Instant::now() + lock_wait.wait)
+            else {
+                return;
+            };
+            lock
+        }
     };
+    let _wall = until.map(|until| {
+        arm_wall_budget_for(
+            until.saturating_duration_since(std::time::Instant::now()),
+            TRACKER_PUSH_WALL,
+        )
+    });
     let Some(root) = worktree_root(dir) else {
         let _ = commit_paths(dir, &[], fallback);
         return;
@@ -58015,7 +58052,14 @@ fn persist_one_tracker_file(
             foreign[0],
         ));
     }
+    // After `mark_finish`, the follow-up fetch, rebase, push, and commit
+    // lock share one instant with the wait when `PushDeadline::arm` runs.
+    // `finish_left` stays `None` until that call, including MCP
+    // `ljos_finish`, and this cell stays empty.
     if mode == "push" {
+        let _push_deadline = call_deadline::finish_left().map(|_| {
+            tracker_push::PushDeadline::arm(std::time::Instant::now() + tracker_push_slice())
+        });
         return say(
             match tracker_push::publish_explicit(dir, &destination.remote, &destination.branch) {
                 Ok(()) => {
@@ -58037,12 +58081,17 @@ fn persist_one_tracker_file(
     }
     // A push can run a repository's `pre-push` hook that publishes data
     // first and takes minutes. The wait after the background push starts
-    // is the `min` of `push_wait()`, `wall_left()` when that is armed, and
-    // `finish_left()` during `ljos finish`. The line reports that wait's
-    // whole seconds, and `under 1s` when the wait was shorter than one
-    // second.
+    // is [`tracker_push_slice`]: `push_wait()`, and sooner at `wall_left()`
+    // or `finish_left()` after `mark_finish`. The wait starts once the
+    // child is up, which is the interval the background line names. The
+    // line reports that wait's whole seconds, and `under 1s` when the
+    // wait was shorter than one second.
     // A push still going after the wait finishes on its own and writes
-    // its log where the line says.
+    // its log where the line says, on the CLI and on MCP. That
+    // still-running sentence is only for a child that has not exited.
+    // After `mark_finish`, a rejected push runs the follow-up on the
+    // same deadline. When that deadline passes, the follow-up has
+    // stopped and the checkout was left clean.
     let log = runtime_dir().join(format!("tracker-push-{}.log", std::process::id()));
     let _ = std::fs::create_dir_all(runtime_dir());
     #[expect(
@@ -58075,14 +58124,23 @@ fn persist_one_tracker_file(
         reason = "writes a file that is not a git hook"
     )]
     let _ = std::fs::write(push_child_record(&log), format!("{}\n", child.id()));
-    let mut wait = push_wait();
-    if let Some(left) = wall_left() {
-        wait = wait.min(left);
-    }
-    if let Some(left) = call_deadline::finish_left() {
-        wait = wait.min(left);
-    }
+    let wait = tracker_push_slice();
+    let push_until = std::time::Instant::now() + wait;
+    let _push_deadline =
+        call_deadline::finish_left().map(|_| tracker_push::PushDeadline::arm(push_until));
     let started = std::time::Instant::now();
+    let background = |elapsed: std::time::Duration| {
+        let waited = elapsed.as_secs();
+        let words = if waited == 0 {
+            "under 1s".to_string()
+        } else {
+            format!("after {waited}s")
+        };
+        format!(
+            "tracker git: committed {message}; push still running {words}, finishing in the background (log {})\n",
+            log.display()
+        )
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
@@ -58109,6 +58167,9 @@ fn persist_one_tracker_file(
                             &destination.branch,
                         ) {
                             Ok(()) => format!("tracker git: committed and pushed {message}\n"),
+                            Err(e) if call_deadline::stalled(&e) => format!(
+                                "tracker git: committed {message}; the follow-up stopped and the checkout was left clean\n"
+                            ),
                             Err(e) => match tracker_push::not_reached(&e) {
                                 Some(why) => format!(
                                     "tracker git: committed {message}; {}\n",
@@ -58128,21 +58189,12 @@ fn persist_one_tracker_file(
                 ));
             }
             Ok(None) => {
-                let left = wait.saturating_sub(started.elapsed());
+                let left = push_until.saturating_duration_since(std::time::Instant::now());
                 if !left.is_zero() {
                     std::thread::sleep(std::time::Duration::from_millis(200).min(left));
                     continue;
                 }
-                let waited = started.elapsed().as_secs();
-                let words = if waited == 0 {
-                    "under 1s".to_string()
-                } else {
-                    format!("after {waited}s")
-                };
-                return say(format!(
-                    "tracker git: committed {message}; push still running {words}, finishing in the background (log {})\n",
-                    log.display()
-                ));
+                return say(background(started.elapsed()));
             }
             Err(e) => {
                 return say(format!(
@@ -58267,6 +58319,23 @@ fn prune_push_logs(keep: Option<&Path>) {
 /// `LJOS_TRACKER_PUSH_WAIT` is unset. A finish is wrapped in a timeout
 /// of about ten seconds, and this wait is half of that.
 pub const DEFAULT_PUSH_WAIT_SECS: u64 = 5;
+
+/// How long a tracker push may run from now.
+///
+/// [`push_wait`], and sooner when [`wall_left`] or the time left in
+/// `LJOS_CALL_TIMEOUT` after `mark_finish` is shorter. The background
+/// wait uses this slice. A rejected follow-up shares it when
+/// [`tracker_push::PushDeadline::arm`] runs.
+pub(crate) fn tracker_push_slice() -> std::time::Duration {
+    let mut wait = push_wait();
+    if let Some(left) = wall_left() {
+        wait = wait.min(left);
+    }
+    if let Some(left) = call_deadline::finish_left() {
+        wait = wait.min(left);
+    }
+    wait
+}
 
 /// How long a sitting waits for the tracker push: `LJOS_TRACKER_PUSH_WAIT`
 /// seconds, else [`DEFAULT_PUSH_WAIT_SECS`].
@@ -64729,12 +64798,30 @@ pub(crate) fn no_git_prompt(cmd: &mut std::process::Command) {
 /// command when it is set.
 const BATCH_SSH: &str = r#"c=$(git config --get core.sshCommand) && [ -n "$c" ] && eval "exec $c \"\$@\""; exec ssh -o BatchMode=yes"#;
 
+/// The `tracker push` wall has run out while `tool_bound::remaining` is
+/// still above zero.
+fn tracker_push_wall_spent_tool_open() -> bool {
+    let Some((deadline, name)) = WALL_DEADLINE.with(std::cell::Cell::get) else {
+        return false;
+    };
+    if name != TRACKER_PUSH_WALL {
+        return false;
+    }
+    // The wait loop can land a few milliseconds before the instant.
+    if std::time::Instant::now() + std::time::Duration::from_millis(50) < deadline {
+        return false;
+    }
+    tool_bound::remaining().is_some_and(|left| !left.is_zero())
+}
+
 /// [`std::process::Command::output`], stopped at the call deadline.
 /// A wall or a tool budget, when one is armed, is the shorter of the two.
 /// The child and its process group are killed. With no shorter budget the
 /// stall line is printed and the process exits. `hook budget spent` is the
 /// line when a thread wall is the shorter clock. The call cap, with tool
-/// time left, returns the stall line.
+/// time left, returns the stall line. An open tracker abort window runs
+/// the child for that allowance instead, including when the tool bound is
+/// already spent.
 pub(crate) fn bounded_output(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
@@ -64742,35 +64829,62 @@ pub(crate) fn bounded_output(
     use std::process::Stdio;
 
     let (program, argv) = command_argv(cmd);
+    // An open abort window clears the failure this push stored for the
+    // child, then puts that line back. The child runs for
+    // `ABORT_ALLOWANCE`, including when `tool_bound::remaining` is zero.
+    // With no window, `attempt_limit` reads `tool_bound` once.
+    let abort_left = tracker_push::abort_allowance_left();
+    let _suspended = abort_left
+        .is_some()
+        .then(tool_bound::SuspendedFailure::suspend);
     if tool_bound::armed() {
         tool_bound::note(&program);
-        if let Some(line) = tool_bound::failure() {
-            return Err(std::io::Error::other(line));
+        if abort_left.is_none() {
+            if let Some(line) = tool_bound::failure() {
+                return Err(std::io::Error::other(line));
+            }
         }
     }
     let cap = call_deadline::timeout();
     let limit = attempt_limit(cap);
     let shared = wall_left().is_none() && !tool_bound::armed();
-    let left = limit.wait;
+    let left = if let Some(abort_left) = abort_left {
+        abort_left.max(std::time::Duration::from_millis(1))
+    } else {
+        limit.wait
+    };
     let clock = limit.clock;
     let tool_spent_at_start = limit.tool_spent;
     let timed_out = || {
         // `tool_spent_at_start` is set when the tool bound was the shorter
         // clock before the child started. `tool_bound_is_spent` reads the
-        // bound after the wait.
-        let tool_spent = tool_spent_at_start || tool_bound_is_spent();
-        let msg = if tool_spent {
-            let line = format!("{program} timed out");
-            tool_bound::mark_failed(line.clone());
-            line
-        } else if clock == FiredClock::Spent {
-            "hook budget spent".to_string()
+        // bound after the wait. An abort window names the tracker-push
+        // wall instead, so a spent tool bound does not eat the allowance.
+        let msg = if abort_left.is_some() {
+            if tool_bound::armed() && !tracker_push_wall_spent_tool_open() {
+                let line = format!("{program} timed out");
+                tool_bound::mark_failed(line.clone());
+                line
+            } else if wall_left().is_some() || tracker_push_wall_spent_tool_open() {
+                "hook budget spent".to_string()
+            } else {
+                call_deadline::stall_line(&program, &argv, cap)
+            }
         } else {
-            call_deadline::stall_line(&program, &argv, cap)
+            let tool_spent = tool_spent_at_start || tool_bound_is_spent();
+            if tool_spent {
+                let line = format!("{program} timed out");
+                tool_bound::mark_failed(line.clone());
+                line
+            } else if clock == FiredClock::Spent {
+                "hook budget spent".to_string()
+            } else {
+                call_deadline::stall_line(&program, &argv, cap)
+            }
         };
         std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
     };
-    if wall_left().is_some_and(|left| left.is_zero()) {
+    if abort_left.is_none() && wall_left().is_some_and(|left| left.is_zero()) {
         return Err(timed_out());
     }
     // A process group ensures a descendant cannot keep either pipe open
