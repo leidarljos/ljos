@@ -1741,6 +1741,7 @@ fn repo_install_leaves_an_external_hook_directory_untouched() {
         ],
     );
     let out = ljos_cli::program(env!("CARGO_BIN_EXE_ljos"))
+        .unwrap()
         .args(["git-hooks", "install-repo-push"])
         .current_dir(&hab.repo)
         .env_clear()
