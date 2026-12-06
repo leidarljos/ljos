@@ -53,6 +53,8 @@ pub fn add(name: &str) -> Result<String> {
     let caller = crate::resolve_seat();
     let caller_slug = crate::canonical_seat_name(&caller.seat);
     let path = config_path().context("seat add: no tracker; set VISSUE_ROOT")?;
+    let root = path.parent().unwrap_or(Path::new("."));
+    let _held = crate::tracker_commit_lock(root);
     let listed = match seat_list() {
         SeatList::Listed { seats, .. } => seats,
         SeatList::Absent => std::collections::BTreeSet::new(),
@@ -71,23 +73,34 @@ pub fn add(name: &str) -> Result<String> {
             ),
         ));
     }
+    let prior = std::fs::read(&path).ok();
     let mut doc = load_doc(&path).context("seat add")?;
     let fresh = insert_seat(&mut doc, &slug);
+    // Bootstrapping a roster from an empty `[seats]` table must not lock out
+    // the calling seat that ran `ljos seat add <other>`.
+    let bootstrapped_caller = if listed.is_empty()
+        && caller_slug != slug
+        && seat_slug_of(&caller_slug).is_ok()
+    {
+        insert_seat(&mut doc, &caller_slug)
+    } else {
+        false
+    };
     write_doc(&path, &doc).context("seat add")?;
     if let Err(why) = commit_if_repo(&path, &commit_subject("add", &slug)) {
+        rollback_vissue_toml(root, &path, prior.as_deref());
         bail!("seat add: {why}");
     }
-    let mut said = if fresh {
+    let said = if fresh && bootstrapped_caller {
+        format!(
+            "added {slug} (and calling seat {caller_slug}) to {}\n",
+            path.display()
+        )
+    } else if fresh {
         format!("added {slug} to {}\n", path.display())
     } else {
         format!("{slug} is already in {}\n", path.display())
     };
-    if fresh && caller_slug != slug && !listed.contains(&caller_slug) {
-        said.push_str(&format!(
-            "only listed seats can write now. This seat is {caller_slug}. \
-             `ljos seat add {caller_slug}` lists it.\n"
-        ));
-    }
     Ok(said)
 }
 

@@ -762,6 +762,7 @@ fn hooks_path_setting(value: &str) -> bool {
 fn git_config_hooks_disarm(git_words: &[String], args: &[String], cwd: Option<&Path>) -> bool {
     let mut i = 0;
     let mut write = false;
+    let mut read_only = false;
     let mut edit = false;
     let mut global = false;
     let mut file: Option<String> = None;
@@ -780,6 +781,14 @@ fn git_config_hooks_disarm(git_words: &[String], args: &[String], cwd: Option<&P
         }
         if matches!(word, "--unset" | "--unset-all" | "--replace-all" | "--add") {
             write = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l"
+        ) {
+            read_only = true;
             i += 1;
             continue;
         }
@@ -822,6 +831,19 @@ fn git_config_hooks_disarm(git_words: &[String], args: &[String], cwd: Option<&P
     }
     if edit || section.as_deref().is_some_and(section_disarms) {
         return true;
+    }
+    if read_only && !write {
+        return false;
+    }
+    // Modern `git config get|list|set|unset` subcommands.
+    match positional.first().copied() {
+        Some("get" | "list") if !write => return false,
+        Some("set" | "unset") => {
+            let key = positional.get(1).copied().unwrap_or("");
+            let key = key.split_once('=').map(|(key, _)| key).unwrap_or(key);
+            return key_disarms(key);
+        }
+        _ => {}
     }
     let key = positional.first().copied().unwrap_or("");
     let key = key.split_once('=').map(|(key, _)| key).unwrap_or(key);
@@ -2170,4 +2192,46 @@ fn stdin_redirected(seg: &str) -> bool {
         word.trim_start_matches(|c: char| c.is_ascii_digit())
             .starts_with('<')
     })
+}
+
+#[cfg(test)]
+mod read_only_config_tests {
+    use super::git_config_hooks_disarm;
+
+    fn words(cmd: &str) -> Vec<String> {
+        cmd.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn read_only_git_config_queries_do_not_trigger_hook_disarm() {
+        for cmd in [
+            "git config --global --get core.hooksPath",
+            "git config --global --get core.hooksPath hooks",
+            "git config --global --get-all core.hooksPath",
+            "git config --global --get-regexp core\\.hooksPath",
+            "git config --global --list",
+            "git config --global get core.hooksPath",
+            "git config --global list",
+        ] {
+            let w = words(cmd);
+            assert!(
+                !git_config_hooks_disarm(&w, &w[2..], None),
+                "read-only query misclassified as hook override: {cmd}"
+            );
+        }
+
+        for cmd in [
+            "git config --global core.hooksPath /tmp/empty",
+            "git config --global --unset core.hooksPath",
+            "git config --global --replace-all core.hooksPath /tmp/empty",
+            "git config --global set core.hooksPath /tmp/empty",
+            "git config --global unset core.hooksPath",
+        ] {
+            let w = words(cmd);
+            assert!(
+                git_config_hooks_disarm(&w, &w[2..], None),
+                "mutating hook override must stay blocked: {cmd}"
+            );
+        }
+    }
 }

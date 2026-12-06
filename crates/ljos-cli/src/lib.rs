@@ -63616,6 +63616,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn apply_patch_cue_reads_only_target_path_not_cpp_brace_body() {
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "patch": "*** Begin Patch\n*** Update File: tests/gpr/quantum/LineIntegralBenchmarkTest.cpp\n@@\n+struct StrictSelectiveModel { double eval(int x) { return {1.0, 2.0}[x]; } };\n*** End Patch"
+            }
+        });
+        let cue = cue_for(&payload, &payload["tool_input"], "PreToolUse");
+        assert!(
+            cue.starts_with("apply_patch"),
+            "apply_patch cue should name tool: {cue}"
+        );
+        assert!(
+            !cue.contains("StrictSelectiveModel") && !cue.contains('{'),
+            "apply_patch cue leaked patch body into shell check: {cue}"
+        );
+    }
+
     /// Recall lists an issue's own memories by their tag, newest first, with
     /// a count past the cap, then related search hits it has not listed.
     #[test]

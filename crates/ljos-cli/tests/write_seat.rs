@@ -864,8 +864,20 @@ fn seat_add_writes_the_roster_row_and_that_seat_can_file_and_note() {
         "the row is in vissue.toml:\n{roster}"
     );
     assert!(
+        roster.contains("clerk"),
+        "bootstrapping a roster keeps the calling seat listed:\n{roster}"
+    );
+    assert!(
         !b.root.join("home/.config/ljos/seats.toml").exists(),
         "seat add does not write a seats file"
+    );
+
+    // Calling seat can keep writing and adding seats without getting locked out.
+    let clerk_note = b.ljos(Some("clerk"), &["note", "proj-aaaa", "still listed"]);
+    assert!(
+        clerk_note.status.success(),
+        "bootstrapping caller was locked out: {}",
+        String::from_utf8_lossy(&clerk_note.stderr)
     );
 
     let again = b.ljos(Some("papers"), &["seat", "add", "papers"]);
