@@ -1740,7 +1740,13 @@ fn repo_install_leaves_an_external_hook_directory_untouched() {
             outside.to_str().unwrap(),
         ],
     );
-    let out = hab.ljos(&["git-hooks", "install-repo-push"]);
+    let out = ljos_cli::program(env!("CARGO_BIN_EXE_ljos"))
+        .args(["git-hooks", "install-repo-push"])
+        .current_dir(&hab.repo)
+        .env_clear()
+        .envs(hab.base_env())
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("outside the checkout"));
     assert_eq!(fs::read(hook).unwrap(), original);
