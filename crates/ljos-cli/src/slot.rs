@@ -71,9 +71,9 @@ const SLOT_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 const SLOT_HISTORY_PARTIAL: &str = "slot history: partial";
 
 /// Commits diffed in one `git diff-tree` batch. Walking changed blobs
-/// avoids scanning unchanged files on every commit while still resuming
-/// cleanly on the saved row index when the budget stops the walk.
-const TREE_DIFF_BATCH: usize = 512;
+/// avoids scanning unchanged files on every commit while keeping each
+/// resume unit small enough to complete well inside [`SLOT_LOOKUP_BUDGET`].
+const TREE_DIFF_BATCH: usize = 256;
 
 /// Commits named in one `git grep`. Used only for verifying a single tip
 /// (`head_holds`) or the parents of a commit whose diff actually touched a
@@ -968,6 +968,36 @@ fn scan_blobs_for_slot(
     true
 }
 
+/// Guard that kills and reaps a child process and joins its stdin writer
+/// thread on any early exit, preventing zombie git processes in long-lived
+/// `ljos-mcp` daemons.
+struct ChildCleanup {
+    child: Option<std::process::Child>,
+    writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl ChildCleanup {
+    fn finish(mut self) -> Option<std::process::ExitStatus> {
+        let status = self.child.take()?.wait().ok();
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+        status
+    }
+}
+
+impl Drop for ChildCleanup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
 fn scan_blob_slice(
     root: &Path,
     oids: &[String],
@@ -994,8 +1024,12 @@ fn scan_blob_slice(
         buf
     };
     let mut stdin = child.stdin.take()?;
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let stdout = child.stdout.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let cleanup = ChildCleanup {
+        child: Some(child),
+        writer: Some(writer),
+    };
     let mut reader = BufReader::with_capacity(256 * 1024, stdout);
     let needle = SLOT_LINE.as_bytes();
     let mut out = Vec::with_capacity(oids.len());
@@ -1003,30 +1037,21 @@ fn scan_blob_slice(
     let mut buf = vec![0u8; 64 * 1024];
     for expected in oids {
         if Instant::now() >= deadline || abort.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
             return None;
         }
         header.clear();
         let n = reader.read_line(&mut header).ok()?;
         if n == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
             return None;
         }
         let mut parts = header.split_whitespace();
         let oid = parts.next()?;
         let kind = parts.next()?;
         if kind == "missing" {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
             return None;
         }
         let size: usize = parts.next()?.parse().ok()?;
-        let found = stream_contains(&mut reader, size, needle, &mut buf)?;
+        let found = stream_contains(&mut reader, size, needle, &mut buf, deadline, abort)?;
         // Consume the single trailing newline emitted by `git cat-file --batch`.
         let mut lf = [0u8; 1];
         reader.read_exact(&mut lf).ok()?;
@@ -1038,8 +1063,7 @@ fn scan_blob_slice(
         out.push((key, found));
     }
     drop(reader);
-    let status = child.wait().ok()?;
-    let _ = writer.join();
+    let status = cleanup.finish()?;
     if !status.success() {
         return None;
     }
@@ -1048,20 +1072,33 @@ fn scan_blob_slice(
 
 /// Stream `size` bytes from `reader` and report whether `needle` appears
 /// anywhere inside them, keeping a bounded overlap across chunks so large
-/// binary blobs do not spike memory.
+/// binary blobs do not spike memory and checking `deadline`/`abort` between
+/// chunks so a single huge blob cannot overrun the lookup budget.
 fn stream_contains<R: std::io::Read>(
     reader: &mut R,
     mut remaining: usize,
     needle: &[u8],
     buf: &mut [u8],
+    deadline: Instant,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> Option<bool> {
     if needle.is_empty() {
         return Some(true);
+    }
+    debug_assert!(
+        buf.len() >= needle.len(),
+        "buffer must hold at least one full needle"
+    );
+    if buf.len() < needle.len() {
+        return None;
     }
     let overlap = needle.len().saturating_sub(1);
     let mut carry = 0usize;
     let mut found = false;
     while remaining > 0 {
+        if Instant::now() >= deadline || abort.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let cap = buf.len().saturating_sub(carry);
         let want = remaining.min(cap);
         reader.read_exact(&mut buf[carry..carry + want]).ok()?;
@@ -3370,5 +3407,50 @@ mod tests {
             at.iter().any(|parents| parents == &vec![main_sha.clone(), side_sha.clone()]),
             "evil merge introduction missing: {at:?}"
         );
+    }
+
+    #[test]
+    fn stream_contains_matches_across_chunk_boundary_and_respects_abort() {
+        let needle = b"Note: \"slot: ";
+        let mut data = vec![b'a'; 20];
+        data.extend_from_slice(needle);
+        data.extend_from_slice(b"tail");
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let future = Instant::now() + Duration::from_secs(60);
+        // Buffer size 16 forces `needle` (13 bytes) to straddle chunk reads.
+        let mut buf = [0u8; 16];
+        let mut cursor = std::io::Cursor::new(&data);
+        assert_eq!(
+            stream_contains(&mut cursor, data.len(), needle, &mut buf, future, &abort),
+            Some(true)
+        );
+        // An already-expired deadline stops streaming before finishing.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut cursor2 = std::io::Cursor::new(&data);
+        assert_eq!(
+            stream_contains(&mut cursor2, data.len(), needle, &mut buf, expired, &abort),
+            None
+        );
+    }
+
+    #[test]
+    fn a_slot_in_the_root_commit_is_detected_and_a_deleted_slot_is_not_reintroduced() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::env::set_var("XDG_STATE_HOME", &state);
+        let repo = root.path().join("repo");
+        init_repo(&repo);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("issues.org"), "- Note: \"slot: genesis\"\n").unwrap();
+        commit_all(&repo, "root with slot");
+        git_ok(&repo, &["rm", "-q", "issues.org"]);
+        commit_all(&repo, "delete slot file");
+        let at = starts_in(&repo).unwrap().expect("a git tracker");
+        assert_eq!(at, vec![Vec::<String>::new()], "root commit has no parents: {at:?}");
     }
 }
