@@ -1380,12 +1380,41 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
         }
     };
     let dest = protected_ref(refs, &cfg.branches);
+    let active_seat = crate::seat_name();
+    let seat_slug = crate::canonical_seat_name(&active_seat);
+    let allowed_by_user_rule = || {
+        let protected_rows: Vec<&str> = refs
+            .lines()
+            .filter(|row| protected_ref(row, &cfg.branches).is_some())
+            .collect();
+        !protected_rows.is_empty()
+            && protected_rows.iter().all(|row| {
+                push_lines(row, &cfg.branches)
+                    .iter()
+                    .any(|line| crate::user_rules::allows(line).is_some())
+            })
+    };
     let issue = if let Some(id) = expected {
-        if dest.is_none() {
+        let Some(ref dest_label) = dest else {
+            return Ok(());
+        };
+        if allowed_by_user_rule() {
+            let note = format!("user allow rule cleared this protected push ({dest_label})");
+            say!("ljos: sitting-gate: {note}");
+            crate::bookkeep::log_line(&note);
+            return Ok(());
+        }
+        if let Some(grant_note) = crate::seat_roster::push_grant_note(&active_seat, id) {
+            say!("ljos: sitting-gate: {grant_note}");
+            crate::bookkeep::log_line(&grant_note);
             return Ok(());
         }
         crate::sitting_gate::live_sitting_for(Some(id))
-            .map_err(|why| anyhow!("sitting-gate: release ticket {id}: {why}"))?
+            .map_err(|why| {
+                anyhow!(
+                    "sitting-gate: release ticket {id}: {why}. If the owner approved this push in chat, run `ljos seat grant {seat_slug} push={id} --quote TEXT --at TIME --via {seat_slug}`."
+                )
+            })?
     } else {
         match crate::sitting_gate::live_sitting() {
             Ok(issue) => issue,
@@ -1405,20 +1434,32 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
     let Some(dest) = dest else {
         return Ok(());
     };
-    // The person's own allow for this push, as a user rule over the line
-    // `git push REMOTE BRANCH` or `git push REMOTE LOCAL:BRANCH`, clears
-    // the sitting check: their yes is what the check exists to get.
-    if expected.is_none()
-        && refs
-            .lines()
-            .filter(|row| protected_ref(row, &cfg.branches).is_some())
-            .all(|row| {
-                push_lines(row, &cfg.branches)
-                    .iter()
-                    .any(|line| crate::user_rules::allows(line).is_some())
-            })
-    {
+    if expected.is_none() && allowed_by_user_rule() {
+        let note = format!("user allow rule cleared this protected push ({dest})");
+        say!("ljos: sitting-gate: {note}");
+        crate::bookkeep::log_line(&note);
         return Ok(());
+    }
+    // An honored standing operator push grant for this sitting's ticket (or
+    // for LJOS_CITE when no sitting is active) clears the push gate.
+    if expected.is_none() {
+        let grant_target = if !issue.is_empty() {
+            Some(issue.clone())
+        } else {
+            std::env::var("LJOS_CITE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(target_issue) = grant_target.as_deref() {
+            if let Some(grant_note) =
+                crate::seat_roster::push_grant_note(&active_seat, target_issue)
+            {
+                say!("ljos: sitting-gate: {grant_note}");
+                crate::bookkeep::log_line(&grant_note);
+                return Ok(());
+            }
+        }
     }
     // The tracker read already missed its bound. Stop before the
     // consensus checks.
@@ -1431,12 +1472,12 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
         return Err(anyhow!("sitting-gate: {wait}"));
     }
     if let Err(reason) =
-        crate::protected_push_decision(&issue, &crate::seat_name(), cfg.quorum, expected.is_some())
+        crate::protected_push_decision(&issue, &active_seat, cfg.quorum, expected.is_some())
     {
         let why = format!("the sitting has no settled consensus: {reason}");
         if expected.is_some() {
             return Err(anyhow!(
-                "sitting-gate: {dest}: {why}. This checkout requires signed ticket consensus on {issue}."
+                "sitting-gate: {dest}: {why}. This checkout requires signed ticket consensus on {issue}, or an operator push grant (`ljos seat grant {seat_slug} push={issue} --quote TEXT --at TIME --via {seat_slug}`)."
             ));
         }
         let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);

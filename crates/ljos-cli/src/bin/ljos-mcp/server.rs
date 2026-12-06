@@ -3823,6 +3823,31 @@ impl LjosServer {
         // As the CLI: a persona on the ballot settles under its anchor and
         // every other voter under the default one.
         let ballots = ljos_cli::ballot_rows(&args.issue);
+        let cwd = args.cwd.or_else(|| ljos_cli::process_cwd().ok());
+        if ballots.is_empty() {
+            let (protected, decision) =
+                ljos_cli::protected_push_reading(&args.issue, cwd.as_deref());
+            if decision.get("operator_grant").is_some() {
+                let (gate, mut reading) = ljos_cli::push_cite_reading_on_roster(
+                    &args.issue,
+                    &ballots,
+                    &ljos_cli::seat_name(),
+                );
+                let verdict = ljos_cli::consensus_verdict(&reading, &decision);
+                reading["protected_push"] = decision;
+                let out = vec![
+                    Said {
+                        text: format!("{verdict}{gate}{protected}"),
+                        aside: None,
+                    },
+                    Said {
+                        text: reading.to_string(),
+                        aside: None,
+                    },
+                ];
+                return Ok(as_rows(out));
+            }
+        }
         ljos_cli::require_ballots(&args.issue, &ballots).map_err(refused)?;
         let anchors = ljos_cli::settle_anchors(&personas, &ljos_cli::voters_of(&ballots));
         // As the CLI: the model crate's settle, and the tracker's only on
@@ -3841,7 +3866,6 @@ impl LjosServer {
         let mut out = Vec::new();
         let (gate, mut reading) =
             ljos_cli::push_cite_reading_on_roster(&args.issue, &ballots, &ljos_cli::seat_name());
-        let cwd = args.cwd.or_else(|| ljos_cli::process_cwd().ok());
         let (protected, decision) = ljos_cli::protected_push_reading(&args.issue, cwd.as_deref());
         let verdict = ljos_cli::consensus_verdict(&reading, &decision);
         reading["protected_push"] = decision;

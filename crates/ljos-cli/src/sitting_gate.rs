@@ -137,11 +137,23 @@ fn protected_branch_ask(calls: &[GitCall], line: &str) -> Option<Rule> {
         let Some(dest) = crate::gates::protected_push(push, line, &cfg.branches) else {
             continue;
         };
+        let seat = crate::seat_name();
         let Some(issue) = crate::hook_timed("push_gate_held", crate::seat_held_issue) else {
+            if let Some(cite) = std::env::var("LJOS_CITE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                if crate::seat_roster::push_grant_note(&seat, &cite).is_some() {
+                    continue;
+                }
+            }
             return Some(asked(&protected_ask(&dest, &cfg.branches)));
         };
-        if let Err(reason) = crate::protected_push_refusal(&issue, &crate::seat_name(), cfg.quorum)
-        {
+        if crate::seat_roster::push_grant_note(&seat, &issue).is_some() {
+            continue;
+        }
+        if let Err(reason) = crate::protected_push_refusal(&issue, &seat, cfg.quorum) {
             let why = format!("the sitting has no settled consensus: {reason}");
             return Some(asked(&seats_wait(&dest, &cfg.branches, &issue, &why)));
         }

@@ -91,30 +91,71 @@ pub fn add(name: &str) -> Result<String> {
     Ok(said)
 }
 
-/// Record a close grant for `seat`.
+/// Which standing operator grant a `vissue.toml` seat row records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantKind {
+    Close,
+    Push,
+}
+
+impl GrantKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Push => "push",
+        }
+    }
+
+    fn value_key(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Push => "push",
+        }
+    }
+
+    fn quote_key(self) -> &'static str {
+        match self {
+            Self::Close => "quote",
+            Self::Push => "push_quote",
+        }
+    }
+
+    fn at_key(self) -> &'static str {
+        match self {
+            Self::Close => "at",
+            Self::Push => "push_at",
+        }
+    }
+
+    fn via_key(self) -> &'static str {
+        match self {
+            Self::Close => "via",
+            Self::Push => "push_via",
+        }
+    }
+
+    fn commit_key(self) -> &'static str {
+        match self {
+            Self::Close => "commit",
+            Self::Push => "push_commit",
+        }
+    }
+}
+
+/// Record a close or push grant for `seat`.
 ///
-/// `spec` is `close=own` or `close=ID[,ID...]`. `ids_file`, when set, lists
-/// more ids, one per line. `quote` is the owner's words, `at` is when they
-/// were said, and `via` is the seat writing them down. `via` is this
-/// process. For `close=ID[,ID...]`, `via` may be `seat`. For `close=own`,
-/// `via` is a different seat. An honored row stays when a new grant would
-/// replace `close=own` with a named list. It stays when a new named list would
-/// omit an open ticket the old list names. It stays when `close=own` would
-/// leave an open ticket the seat neither filed nor claimed.
+/// `spec` is `close=own`, `close=ID[,ID...]`, `close+=ID[,ID...]`, `push=own`,
+/// `push=ID[,ID...]`, or `push+=ID[,ID...]`. `ids_file`, when set, lists more
+/// ids, one per line. `quote` is the owner's words, `at` is when they were
+/// said, and `via` is the seat writing them down. `via` is this process. For a
+/// named list, `via` may be `seat`. For `own` (alone or combined with named
+/// ids), `via` is a different seat.
 ///
 /// # Errors
 ///
-/// The arguments do not name that grant, this seat grants itself
-/// `close=own`, the tracker is not a git checkout, or the file cannot be
-/// written.
-/// `close=own` is refused when an honored named row lists an open ticket
-/// the seat neither filed nor claimed.
-/// A named grant is refused when the honored row is `close=own`: no
-/// `close=` value combines `close=own` with a ticket the seat neither
-/// filed nor claimed.
-/// A grant that would drop a ticket is refused when a directory `list_projects` reads cannot be stated, or a present `issues.org` cannot be opened, and nothing is written.
-/// A named grant is refused when it would drop an open ticket, and the
-/// line names that ticket and the merged `close=` list.
+/// The arguments do not name a valid grant, this seat grants itself `own`, the
+/// tracker is not a git checkout, coverage of open tickets would be dropped
+/// without `--add`/`+=`, or the file cannot be written or committed.
 pub fn grant(
     seat: &str,
     spec: &str,
@@ -123,7 +164,28 @@ pub fn grant(
     via: &str,
     ids_file: Option<&Path>,
 ) -> Result<String> {
-    let close = close_value(spec, ids_file)?;
+    grant_with_options(seat, spec, quote, at, via, ids_file, false)
+}
+
+/// [`grant`], with `add` merging new ticket ids into any still-open ids (and
+/// `own` when `via != seat`) from the seat's current honored grant of the same
+/// kind.
+///
+/// # Errors
+///
+/// Same error conditions as [`grant`].
+pub fn grant_with_options(
+    seat: &str,
+    spec: &str,
+    quote: &str,
+    at: &str,
+    via: &str,
+    ids_file: Option<&Path>,
+    add: bool,
+) -> Result<String> {
+    let parsed = parse_grant_spec(spec, ids_file, add)?;
+    let kind = parsed.kind;
+    let kind_name = kind.label();
     let quote = quote.trim();
     if quote.is_empty() {
         return Err(crate::policy_label::labelled(
@@ -141,17 +203,21 @@ pub fn grant(
     let via = seat_slug_of(via).context("seat grant")?;
     let caller = crate::write_seat("seat grant")?;
     let caller_slug = crate::canonical_seat_name(&caller.seat);
-    if close == "own" && (via == target || caller_slug == target) {
+    let mut value = parsed.value;
+    if parsed.additive {
+        value = merge_additive_grant(kind, &target, &value, &via, &caller_slug)?;
+    }
+    if includes_own(&value) && (via == target || caller_slug == target) {
         let detail = if caller_slug == target {
             format!(
-                "seat grant: a seat cannot grant itself `close=own`, so name the tickets with \
-                 `ljos seat grant {target} close=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
+                "seat grant: a seat cannot grant itself `{kind_name}=own`, so name the tickets with \
+                 `ljos seat grant {target} {kind_name}=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
                  Nothing was written"
             )
         } else {
             format!(
-                "seat grant: `--via` names {target}, and a `close=own` grant is recorded by another seat, so run \
-                 `ljos seat grant {target} close=own --quote TEXT --at TIME --via {caller_slug}`. \
+                "seat grant: `--via` names {target}, and a `{kind_name}=own` grant is recorded by another seat, so run \
+                 `ljos seat grant {target} {kind_name}=own --quote TEXT --at TIME --via {caller_slug}`. \
                  Nothing was written"
             )
         };
@@ -162,6 +228,15 @@ pub fn grant(
     }
     refuse_guessed_tracker()?;
     let path = config_path().context("seat grant: no tracker; set VISSUE_ROOT")?;
+    let root = path.parent().unwrap_or(Path::new("."));
+    if !is_repo(root) {
+        bail!(
+            "seat grant: the tracker is not a git checkout, so the grant has no commit. Nothing was written"
+        );
+    }
+    // Hold one tracker commit lock across both grant commits so no concurrent
+    // writer can interleave between writing the grant and stamping its commit.
+    let _held = crate::tracker_commit_lock(root);
     let mut doc = load_doc(&path).context("seat grant")?;
     if !seat_known(&doc, &target) {
         bail!(
@@ -169,79 +244,148 @@ pub fn grant(
             path.display()
         );
     }
-    let root = path.parent().unwrap_or(Path::new("."));
-    if !is_repo(root) {
+    if !parsed.additive {
+        refuse_dropped_coverage(kind, &target, &value, &via)?;
+    }
+    let verb = match (kind, value == "own") {
+        (GrantKind::Close, true) => "grant close own",
+        (GrantKind::Close, false) => "grant close named",
+        (GrantKind::Push, true) => "grant push own",
+        (GrantKind::Push, false) => "grant push named",
+    };
+    set_grant_of(&mut doc, kind, &target, &value, quote, at.trim(), &via, None);
+    write_doc(&path, &doc).context("seat grant")?;
+    commit_vissue_toml_strict(root, &commit_subject(verb, &target))?;
+    let sha = head_sha(root).context("seat grant")?;
+    // Verify the committed vissie.toml actually carries this grant before
+    // stamping `commit = sha`; a deferred commit must never pin a stale HEAD.
+    let committed = toml_at(root, &sha)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|d| grant_row_of(&d, kind, &target))
+        .is_some_and(|row| {
+            row.value == value && row.quote == quote && row.at == at.trim() && row.via == via
+        });
+    if !committed {
         bail!(
-            "seat grant: the tracker is not a git checkout, so the grant has no commit. Nothing was written"
+            "seat grant: commit {sha} did not record the grant in {}; retry once git is idle",
+            path.display()
         );
     }
-    refuse_dropped_coverage(&target, &close, &via)?;
-    let verb = if close == "own" {
-        "grant close own"
-    } else {
-        "grant close named"
-    };
-    set_grant(&mut doc, &target, &close, quote, at.trim(), &via, None);
-    write_doc(&path, &doc).context("seat grant")?;
-    commit_if_repo(&path, &commit_subject(verb, &target))?;
-    let sha = head_sha(root).context("seat grant")?;
-    set_grant(
+    set_grant_of(
         &mut doc,
+        kind,
         &target,
-        &close,
+        &value,
         quote,
         at.trim(),
         &via,
         Some(&sha),
     );
     write_doc(&path, &doc).context("seat grant")?;
-    commit_if_repo(&path, "seat: record grant commit")?;
-    if close == "own" {
+    commit_vissue_toml_strict(root, "seat: record grant commit")?;
+    if value == "own" {
         Ok(format!(
-            "granted {target} close of its own tickets, commit {sha}, recorded by {via}\n"
+            "granted {target} {kind_name} of its own tickets, commit {sha}, recorded by {via}\n"
         ))
     } else {
         Ok(format!(
-            "granted {target} close of {close}, commit {sha}, recorded by {via}\n"
+            "granted {target} {kind_name} of {value}, commit {sha}, recorded by {via}\n"
         ))
     }
 }
 
-/// An honored grant stays when the new row would replace `close=own` with a named list.
-/// It stays when a new named list would omit an open ticket the old list names.
-/// It stays when `close=own` would leave an open ticket the seat neither
-/// filed nor claimed.
-fn refuse_dropped_coverage(target: &str, close: &str, via: &str) -> Result<()> {
-    let Some(old) = honored_grant(target) else {
-        return Ok(());
+/// Merge new grant coverage into the seat's existing honored grant of `kind`
+/// when `--add` or `+=` is used, retaining any still-open ids (and `own` when
+/// `via != target`).
+fn merge_additive_grant(
+    kind: GrantKind,
+    target: &str,
+    incoming: &str,
+    via: &str,
+    caller_slug: &str,
+) -> Result<String> {
+    let Some(old) = honored_grant_of(target, kind) else {
+        return Ok(incoming.to_string());
     };
-    if old.close == "own" && close != "own" {
+    let kind_name = kind.label();
+    let old_has_own = includes_own(&old.value);
+    let new_has_own = includes_own(incoming);
+    if old_has_own && !new_has_own && (via == target || caller_slug == target) {
         let old_via = old.via;
-        let named = listed_ids(close)
-            .map(|ids| english_ids(&ids))
-            .unwrap_or_else(|| format!("`{close}`"));
+        let named = english_ids(&named_ids(incoming));
         return Err(crate::policy_label::labelled(
             "grant-unverified",
             format!(
-                "seat grant: {target} has `close=own` recorded by {old_via}, and this grant would replace it. No `close=` value combines `close=own` with a ticket the seat neither filed nor claimed. A person at a login terminal closes {named} with `ljos finish ID --close`. Nothing was written"
+                "seat grant: {target} has `{kind_name}=own` recorded by {old_via}, and a seat cannot record `own` for itself; have another seat run `ljos seat grant {target} {kind_name}+={incoming} --quote TEXT --at TIME --via OTHER` to add {named}. Nothing was written"
             ),
         ));
     }
-    if old.close == "own" {
-        return Ok(());
+    let keep_own = old_has_own || new_has_own;
+    let mut ids: Vec<String> = Vec::new();
+    for id in named_ids(&old.value) {
+        if issue_still_open(&id)? && !ids.iter().any(|have| have == &id) {
+            ids.push(id);
+        }
     }
-    let Some(old_ids) = listed_ids(&old.close) else {
+    for id in named_ids(incoming) {
+        if !ids.iter().any(|have| have == &id) {
+            ids.push(id);
+        }
+    }
+    if keep_own {
+        if ids.is_empty() {
+            Ok("own".to_string())
+        } else {
+            let mut all = vec!["own".to_string()];
+            all.extend(ids);
+            Ok(all.join(","))
+        }
+    } else {
+        Ok(ids.join(","))
+    }
+}
+
+/// An honored grant stays when the new row would replace `own` with a named
+/// list. It stays when a new named list would omit an open ticket the old list
+/// names. It stays when `own` would leave an open ticket the seat neither
+/// filed nor claimed.
+fn refuse_dropped_coverage(kind: GrantKind, target: &str, next: &str, via: &str) -> Result<()> {
+    let Some(old) = honored_grant_of(target, kind) else {
         return Ok(());
     };
-    if close == "own" {
-        return refuse_own_over_named(target, old_ids);
+    let kind_name = kind.label();
+    let old_has_own = includes_own(&old.value);
+    let next_has_own = includes_own(next);
+    if old_has_own && !next_has_own {
+        let old_via = old.via;
+        let named = english_ids(&named_ids(next));
+        let named = if named.is_empty() {
+            format!("`{next}`")
+        } else {
+            named
+        };
+        return Err(crate::policy_label::labelled(
+            "grant-unverified",
+            format!(
+                "seat grant: {target} has `{kind_name}=own` recorded by {old_via}, and this grant would replace it. Use `{kind_name}=own,ID[,ID...]` (via another seat) or `{kind_name}+=ID` with `--add`, or a person at a login terminal handles {named}. Nothing was written"
+            ),
+        ));
     }
-    let Some(new_ids) = listed_ids(close) else {
+    let old_ids = named_ids(&old.value);
+    if old_ids.is_empty() {
         return Ok(());
-    };
+    }
+    let new_ids = named_ids(next);
+    if next == "own" {
+        return refuse_own_over_named(kind, target, old_ids);
+    }
     let mut missing = Vec::new();
     for id in old_ids {
         if new_ids.iter().any(|have| have == &id) {
+            continue;
+        }
+        if next_has_own && owns_issue(&id, target).unwrap_or(false) {
             continue;
         }
         if issue_still_open(&id)? {
@@ -257,21 +401,27 @@ fn refuse_dropped_coverage(target: &str, close: &str, via: &str) -> Result<()> {
     } else {
         ("are", "them")
     };
-    let mut merged = missing;
+    let mut merged = Vec::new();
+    if next_has_own {
+        merged.push("own".to_string());
+    }
+    merged.extend(missing);
     merged.extend(new_ids);
     let merged = merged.join(",");
     Err(crate::policy_label::labelled(
         "grant-unverified",
         format!(
             "seat grant: {dropped} {be} open and this grant would drop {it}, so run \
-             `ljos seat grant {target} close={merged} --quote TEXT --at TIME --via {via}`. \
+             `ljos seat grant {target} {kind_name}={merged} --quote TEXT --at TIME --via {via}` \
+             (or pass `--add` / `{kind_name}+=...`). \
              The quote must be the owner's words for every id. Nothing was written"
         ),
     ))
 }
 
-/// Refuse `close=own` when a named row still lists an open id `owns_issue` rejects.
-fn refuse_own_over_named(target: &str, old_ids: Vec<String>) -> Result<()> {
+/// Refuse `own` when a named row still lists an open id `owns_issue` rejects.
+fn refuse_own_over_named(kind: GrantKind, target: &str, old_ids: Vec<String>) -> Result<()> {
+    let kind_name = kind.label();
     let mut lost = Vec::new();
     for id in old_ids {
         if !issue_still_open(&id)? {
@@ -300,7 +450,8 @@ fn refuse_own_over_named(target: &str, old_ids: Vec<String>) -> Result<()> {
     Err(crate::policy_label::labelled(
         "grant-unverified",
         format!(
-            "seat grant: {names} {is} open and would lose coverage, because the new grant covers only tickets the seat filed or claimed. A person closes {them} from their own login terminal with `ljos finish ID --close`, then `close=own` can be recorded. Nothing was written"
+            "seat grant: {names} {is} open and would lose coverage, because the new grant covers only tickets the seat filed or claimed. Pass `--add` (or `{kind_name}=own,{}`) to keep them covered, or finish {them} first. Nothing was written",
+            lost.join(",")
         ),
     ))
 }
@@ -470,7 +621,7 @@ pub fn close_note(issue: &str) -> Result<Option<String>> {
     }
     let seat = crate::seat_name();
     let slug = crate::canonical_seat_name(&seat);
-    let Some(grant) = honored_grant(&seat) else {
+    let Some(grant) = honored_grant_of(&seat, GrantKind::Close) else {
         return Err(crate::policy_label::labelled(
             "close-unverified",
             format!(
@@ -485,12 +636,39 @@ pub fn close_note(issue: &str) -> Result<Option<String>> {
             "close-unverified",
             format!(
                 "finish: {issue} is not {slug}'s to close, so record the owner's yes with \
-                 `ljos seat grant {slug} close={issue} --quote TEXT --at TIME --via {slug}` and run `ljos finish {issue} --close` again. \
+                 `ljos seat grant {slug} close+={issue} --quote TEXT --at TIME --via {slug}` (or `close={issue}`) and run `ljos finish {issue} --close` again. \
                  Nothing was written."
             ),
         ));
     }
-    Ok(Some(grant.note()))
+    Ok(Some(grant.close_note()))
+}
+
+/// The audited note for an honored operator push grant covering `seat` and
+/// `issue`, or `None` when no standing push grant covers that pair.
+#[must_use]
+pub fn push_grant_note(seat: &str, issue: &str) -> Option<String> {
+    let issue = issue.trim();
+    if issue.is_empty() {
+        return None;
+    }
+    let grant = honored_grant_of(seat, GrantKind::Push)?;
+    covers(&grant, issue, seat)
+        .ok()
+        .filter(|covered| *covered)
+        .map(|_| grant.push_note(issue))
+}
+
+/// Whether `seat` holds an honored named close grant that explicitly lists
+/// `issue` (distinct from a blanket `close=own`).
+#[must_use]
+pub fn has_named_close_grant(seat: &str, issue: &str) -> bool {
+    let issue = issue.trim();
+    if issue.is_empty() {
+        return false;
+    }
+    honored_grant_of(seat, GrantKind::Close)
+        .is_some_and(|grant| named_ids(&grant.value).iter().any(|id| id == issue))
 }
 
 struct Grant {
@@ -498,33 +676,45 @@ struct Grant {
     at: String,
     via: String,
     commit: String,
-    close: String,
+    value: String,
 }
 
 impl Grant {
-    fn note(&self) -> String {
+    fn close_note(&self) -> String {
         format!(
             "standing grant allowed this close. quote: {}. at: {}. via: {}. commit: {}.",
             self.quote, self.at, self.via, self.commit
         )
     }
+
+    fn push_note(&self, issue: &str) -> String {
+        format!(
+            "standing grant allowed this push on {issue}. quote: {}. at: {}. via: {}. commit: {}.",
+            self.quote, self.at, self.via, self.commit
+        )
+    }
 }
 
+#[cfg(test)]
 fn honored_grant(seat: &str) -> Option<Grant> {
+    honored_grant_of(seat, GrantKind::Close)
+}
+
+fn honored_grant_of(seat: &str, kind: GrantKind) -> Option<Grant> {
     let path = config_path()?;
     let doc = load_doc(&path).ok()?;
     let slug = crate::canonical_seat_name(seat);
-    let row = grant_row(&doc, &slug)?;
-    if !grant_close_ok(&row.close)
+    let row = grant_row_of(&doc, kind, &slug)?;
+    if !grant_value_ok(&row.value)
         || row.quote.is_empty()
         || row.at.is_empty()
         || row.via.is_empty()
     {
         return None;
     }
-    // A named-ticket row may name this seat in `via`. `close=own` counts
-    // when `via` is a different seat.
-    if row.commit.is_empty() || (row.close == "own" && row.via == slug) {
+    // A named-ticket row may name this seat in `via`. Any row carrying `own`
+    // counts only when `via` is a different seat.
+    if row.commit.is_empty() || (includes_own(&row.value) && row.via == slug) {
         return None;
     }
     let root = path.parent()?;
@@ -533,11 +723,11 @@ fn honored_grant(seat: &str) -> Option<Grant> {
     }
     let then = toml_at(root, &row.commit).ok()?;
     let then_doc = toml::from_str::<toml::Value>(&then).ok()?;
-    let then_row = grant_row(&then_doc, &slug)?;
+    let then_row = grant_row_of(&then_doc, kind, &slug)?;
     if !seat_known(&then_doc, &row.via) {
         return None;
     }
-    if then_row.close != row.close
+    if then_row.value != row.value
         || then_row.quote != row.quote
         || then_row.at != row.at
         || then_row.via != row.via
@@ -549,77 +739,143 @@ fn honored_grant(seat: &str) -> Option<Grant> {
         at: row.at,
         via: row.via,
         commit: row.commit,
-        close: row.close,
+        value: row.value,
     })
 }
 
-/// `own`, or a comma separated list of ticket ids. Anything else was not
-/// written by this command.
-fn grant_close_ok(close: &str) -> bool {
-    close == "own" || listed_ids(close).is_some()
+fn includes_own(value: &str) -> bool {
+    value.split(',').any(|part| part.trim() == "own")
 }
 
-fn listed_ids(close: &str) -> Option<Vec<String>> {
-    if close.is_empty() || close == "own" {
-        return None;
+fn named_ids(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "own")
+        .map(str::to_string)
+        .collect()
+}
+
+/// `own`, a comma-separated list of distinct ticket ids, or `own,ID[,ID...]`.
+/// Anything else was not written by this command.
+fn grant_value_ok(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
     }
+    let mut saw_own = false;
     let mut ids = Vec::new();
-    for part in close.split(',') {
-        let id = part.trim();
-        if !ticket_id(id) || ids.iter().any(|have| have == id) {
-            return None;
+    for part in value.split(',') {
+        let token = part.trim();
+        if token == "own" {
+            if saw_own {
+                return false;
+            }
+            saw_own = true;
+            continue;
         }
-        ids.push(id.to_string());
+        if !ticket_id(token) || ids.iter().any(|have| have == token) {
+            return false;
+        }
+        ids.push(token.to_string());
     }
-    if ids.is_empty() {
-        None
-    } else {
-        Some(ids)
-    }
+    saw_own || !ids.is_empty()
 }
 
 fn covers(grant: &Grant, issue: &str, seat: &str) -> Result<bool> {
-    if grant.close == "own" {
+    let issue = issue.trim();
+    if named_ids(&grant.value).iter().any(|id| id == issue) {
+        return Ok(true);
+    }
+    if includes_own(&grant.value) {
         return owns_issue(issue, seat);
     }
-    let issue = issue.trim();
-    Ok(listed_ids(&grant.close).is_some_and(|ids| ids.iter().any(|id| id == issue)))
+    Ok(false)
 }
 
-/// The `close` value to store: `own`, or the ids joined by commas.
-fn close_value(spec: &str, ids_file: Option<&Path>) -> Result<String> {
+struct ParsedSpec {
+    kind: GrantKind,
+    value: String,
+    additive: bool,
+}
+
+/// Parse `close=own`, `close=ID[,ID...]`, `close+=ID[,ID...]`, `push=own`,
+/// `push=ID[,ID...]`, or `push+=ID[,ID...]`.
+fn parse_grant_spec(spec: &str, ids_file: Option<&Path>, add_flag: bool) -> Result<ParsedSpec> {
     let spec = spec.trim();
-    if spec == "close=own" {
-        if ids_file.is_some() {
-            bail!("seat grant: close=own names no ticket list. Nothing was written");
-        }
-        return Ok("own".to_string());
-    }
-    let mut ids = Vec::new();
-    if spec.is_empty() || spec == "close" {
-        if ids_file.is_none() {
-            bail!("seat grant: the grant is close=own or close=ID[,ID...]. Nothing was written");
-        }
+    let (kind, rest, plus) = if spec.is_empty() || spec == "close" {
+        (GrantKind::Close, None, false)
+    } else if spec == "push" {
+        (GrantKind::Push, None, false)
+    } else if let Some(rest) = spec.strip_prefix("close+=") {
+        (GrantKind::Close, Some(rest), true)
     } else if let Some(rest) = spec.strip_prefix("close=") {
-        add_spec_ids(&mut ids, rest)?;
+        (GrantKind::Close, Some(rest), false)
+    } else if let Some(rest) = spec.strip_prefix("push+=") {
+        (GrantKind::Push, Some(rest), true)
+    } else if let Some(rest) = spec.strip_prefix("push=") {
+        (GrantKind::Push, Some(rest), false)
     } else {
-        bail!("seat grant: the grant is close=own or close=ID[,ID...]. Nothing was written");
+        bail!(
+            "seat grant: the grant is close=own, close=ID[,ID...], close+=ID[,ID...], push=own, push=ID[,ID...], or push+=ID[,ID...]. Nothing was written"
+        );
+    };
+    let additive = add_flag || plus;
+    let kind_name = kind.label();
+    if rest.is_none() && ids_file.is_none() {
+        bail!(
+            "seat grant: the grant is {kind_name}=own, {kind_name}=ID[,ID...], or {kind_name}+=ID[,ID...]. Nothing was written"
+        );
+    }
+    let mut saw_own = false;
+    let mut ids = Vec::new();
+    if let Some(rest) = rest {
+        if rest.trim() == "own" {
+            if ids_file.is_some() {
+                bail!("seat grant: {kind_name}=own names no ticket list. Nothing was written");
+            }
+            saw_own = true;
+        } else {
+            add_spec_tokens(&mut saw_own, &mut ids, rest)?;
+        }
     }
     if let Some(path) = ids_file {
         add_file_ids(&mut ids, path)?;
     }
-    if ids.is_empty() {
+    if !saw_own && ids.is_empty() {
         bail!("seat grant: name at least one ticket. Nothing was written");
     }
-    Ok(ids.join(","))
+    let value = if saw_own {
+        if ids.is_empty() {
+            "own".to_string()
+        } else {
+            let mut all = vec!["own".to_string()];
+            all.extend(ids);
+            all.join(",")
+        }
+    } else {
+        ids.join(",")
+    };
+    Ok(ParsedSpec {
+        kind,
+        value,
+        additive,
+    })
 }
 
-fn add_spec_ids(ids: &mut Vec<String>, rest: &str) -> Result<()> {
+fn add_spec_tokens(saw_own: &mut bool, ids: &mut Vec<String>, rest: &str) -> Result<()> {
     if rest.trim().is_empty() {
         return Ok(());
     }
     for part in rest.split(',') {
-        add_id(ids, part)?;
+        let token = part.trim();
+        if token == "own" {
+            if *saw_own {
+                bail!("seat grant: own is listed twice. Nothing was written");
+            }
+            *saw_own = true;
+            continue;
+        }
+        add_id(ids, token)?;
     }
     Ok(())
 }
@@ -686,14 +942,14 @@ fn ticket_id(id: &str) -> bool {
 }
 
 struct GrantRow {
-    close: String,
+    value: String,
     quote: String,
     at: String,
     via: String,
     commit: String,
 }
 
-fn grant_row(doc: &toml::Value, slug: &str) -> Option<GrantRow> {
+fn grant_row_of(doc: &toml::Value, kind: GrantKind, slug: &str) -> Option<GrantRow> {
     let table = doc.get("seats")?.as_table()?;
     let (_, row) = table
         .iter()
@@ -707,11 +963,11 @@ fn grant_row(doc: &toml::Value, slug: &str) -> Option<GrantRow> {
             .to_string()
     };
     Some(GrantRow {
-        close: field("close"),
-        quote: field("quote"),
-        at: field("at"),
-        via: crate::canonical_seat_name(&field("via")),
-        commit: field("commit"),
+        value: field(kind.value_key()),
+        quote: field(kind.quote_key()),
+        at: field(kind.at_key()),
+        via: crate::canonical_seat_name(&field(kind.via_key())),
+        commit: field(kind.commit_key()),
     })
 }
 
@@ -889,10 +1145,15 @@ fn seat_known(doc: &toml::Value, slug: &str) -> bool {
     names_of(doc).is_some_and(|names| names.contains(slug))
 }
 
-fn set_grant(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grant row carries kind, seat, value, quote, timestamp, carrier, and optional commit"
+)]
+fn set_grant_of(
     doc: &mut toml::Value,
+    kind: GrantKind,
     slug: &str,
-    close: &str,
+    value: &str,
     quote: &str,
     at: &str,
     via: &str,
@@ -908,14 +1169,23 @@ fn set_grant(
     let Some(row) = row.as_table_mut() else {
         return;
     };
-    row.insert("close".into(), toml::Value::String(close.to_string()));
-    row.insert("quote".into(), toml::Value::String(quote.to_string()));
-    row.insert("at".into(), toml::Value::String(at.to_string()));
-    row.insert("via".into(), toml::Value::String(via.to_string()));
+    row.insert(
+        kind.value_key().into(),
+        toml::Value::String(value.to_string()),
+    );
+    row.insert(
+        kind.quote_key().into(),
+        toml::Value::String(quote.to_string()),
+    );
+    row.insert(kind.at_key().into(), toml::Value::String(at.to_string()));
+    row.insert(kind.via_key().into(), toml::Value::String(via.to_string()));
     if let Some(commit) = commit {
-        row.insert("commit".into(), toml::Value::String(commit.to_string()));
+        row.insert(
+            kind.commit_key().into(),
+            toml::Value::String(commit.to_string()),
+        );
     } else {
-        row.remove("commit");
+        row.remove(kind.commit_key());
     }
 }
 
@@ -960,6 +1230,26 @@ fn commit_subject(verb: &str, seat: &str) -> String {
             "seat: update roster".to_string()
         }
     }
+}
+
+/// Commit `vissue.toml` strictly while the caller already holds the tracker
+/// commit lock. Unlike `commit_if_repo` (used by `seat add`), a grant must
+/// never proceed past a deferred commit and pin a stale `HEAD` sha.
+fn commit_vissue_toml_strict(root: &Path, message: &str) -> Result<()> {
+    for pause_ms in [0u64, 150, 300, 600] {
+        if pause_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        }
+        match crate::commit_paths(root, &["vissue.toml"], message) {
+            PathCommit::Made | PathCommit::AlreadyIn => return Ok(()),
+            PathCommit::Deferred(_) if pause_ms < 600 => continue,
+            PathCommit::Deferred(why) => {
+                bail!("seat grant: could not commit vissue.toml ({why}); retry once git is idle")
+            }
+            PathCommit::Refused(why) => bail!("{why}"),
+        }
+    }
+    bail!("seat grant: could not commit vissue.toml")
 }
 
 fn commit_if_repo(path: &Path, message: &str) -> Result<()> {

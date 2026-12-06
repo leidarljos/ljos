@@ -1389,3 +1389,168 @@ fn insufficient_release_ticket_quorum_refuses_without_key_history() {
         "a possible quorum must reach the native verifier"
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a fixture tracker and invokes git/ljos to verify operator push overrides"
+)]
+fn operator_push_grant_and_chat_allow_rule_clear_protected_and_bound_pushes() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let tracker = seat.home.join("tracker");
+    std::fs::create_dir_all(&tracker).unwrap();
+    git_ok(&tracker, &["init", "-q"]);
+    git_ok(&tracker, &["config", "user.name", "Fixture"]);
+    git_ok(&tracker, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&tracker, &["config", "commit.gpgsign", "false"]);
+    git_ok(&tracker, &["config", "core.hooksPath", "/dev/null"]);
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "[seats.inky]\n[seats.flint]\n",
+    )
+    .unwrap();
+    git_ok(&tracker, &["add", "vissue.toml"]);
+    git_ok(
+        &tracker,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initialize fixture roster",
+        ],
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", ISSUE],
+    );
+    let pack = empty_pack();
+    let root = tracker.to_str().unwrap();
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+        ("LJOS_TRACKER_GIT", "commit"),
+        ("GIT_AUTHOR_NAME", "Fixture"),
+        ("GIT_AUTHOR_EMAIL", "test@example.invalid"),
+        ("GIT_COMMITTER_NAME", "Fixture"),
+        ("GIT_COMMITTER_EMAIL", "test@example.invalid"),
+    ];
+
+    // Without ballots or an operator override, both pre-push and consensus refuse.
+    let denied = seat.git_hook_push(&refs, &env);
+    assert!(!denied.status.success(), "{}", text_of(&denied));
+    assert!(
+        text_of(&denied).contains("ljos seat grant inky push="),
+        "refusal should name the operator push grant command:\n{}",
+        text_of(&denied)
+    );
+    let before_out = seat.runner(&["consensus", ISSUE, "--no-file", "--json"], &env);
+    assert!(!before_out.status.success(), "{}", text_of(&before_out));
+
+    // Recording an audited standing push grant for ISSUE clears both consensus
+    // and the bound pre-push hook, even without a sitting on ISSUE.
+    let grant = seat.runner(
+        &[
+            "seat",
+            "grant",
+            "inky",
+            &format!("push={ISSUE}"),
+            "--quote",
+            "Owner approved pushing this release in chat",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "inky",
+        ],
+        &env,
+    );
+    assert!(grant.status.success(), "{}", text_of(&grant));
+    let after = ballot_reading(&seat, ISSUE, &env);
+    assert_eq!(after["stands"], true, "{after}");
+    assert!(
+        after["operator_grant"]
+            .as_str()
+            .is_some_and(|s| s.contains("Owner approved pushing this release in chat")),
+        "{after}"
+    );
+    let cleared = seat.git_hook_push(&refs, &env);
+    assert!(cleared.status.success(), "{}", text_of(&cleared));
+    assert!(
+        text_of(&cleared).contains("standing grant allowed this push"),
+        "{}",
+        text_of(&cleared)
+    );
+
+    // Switching the checkout to an ungranted ticket still refuses, until a
+    // chat-carried allow rule (`ljos rule --user --verdict allow --quote/--at/--via`)
+    // is recorded for that push line.
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.releaseTicket", "proj-ungranted"],
+    );
+    let still_denied = seat.git_hook_push(&refs, &env);
+    assert!(!still_denied.status.success(), "{}", text_of(&still_denied));
+
+    let rule_out = seat.runner(
+        &[
+            "rule",
+            "git push origin develop",
+            "--user",
+            "--verdict",
+            "allow",
+            "--why",
+            "owner approved develop push in chat",
+            "--quote",
+            "Yes go ahead and push develop right now",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "inky",
+        ],
+        &env,
+    );
+    assert!(rule_out.status.success(), "{}", text_of(&rule_out));
+
+    // Stored rule stays basis="agent" with grant metadata (never forges basis="person").
+    let rules_json =
+        std::fs::read_to_string(seat.home.join(".config/ljos/user-rules.json")).unwrap();
+    assert!(rules_json.contains("\"basis\": \"agent\""), "{rules_json}");
+    assert!(
+        rules_json.contains("Yes go ahead and push develop right now"),
+        "{rules_json}"
+    );
+
+    let rules_list = seat.runner(&["rules"], &env);
+    let listed = text_of(&rules_list);
+    assert!(
+        listed.contains("user allow overrides (carried from chat):"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("Yes go ahead and push develop right now"),
+        "{listed}"
+    );
+
+    // The allow override clears the bound pre-push hook cleanly.
+    let rule_cleared = seat.git_hook_push(&refs, &env);
+    assert!(rule_cleared.status.success(), "{}", text_of(&rule_cleared));
+    assert!(
+        text_of(&rule_cleared).contains("user allow rule cleared this protected push"),
+        "{}",
+        text_of(&rule_cleared)
+    );
+}
+

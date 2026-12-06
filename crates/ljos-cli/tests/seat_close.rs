@@ -1216,3 +1216,88 @@ fn a_granted_close_passes_the_hook_and_an_ungranted_close_stays_open() {
     );
     assert_eq!(log_updates(&w, "proj-clerk"), 0, "a raw close wrote");
 }
+
+#[test]
+fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
+    let w = World::new();
+    for name in ["clerk", "papers"] {
+        let out = w.ljos("clerk", &["seat", "add", name], false);
+        assert!(out.status.success(), "add {name}: {}", text(&out));
+    }
+    let at = "2026-12-06T00:00:00Z";
+    let first = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close=proj-else",
+            "--quote",
+            "Yes, close proj-else once verified",
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    assert!(first.status.success(), "first grant: {}", text(&first));
+
+    // `close+=...` automatically keeps still-open `proj-else` while adding `proj-filed`.
+    let added = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "close+=proj-filed",
+            "--quote",
+            "Yes, also close proj-filed now",
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    let added_text = text(&added);
+    assert!(added.status.success(), "additive grant: {added_text}");
+    assert!(
+        added_text.contains("proj-else,proj-filed"),
+        "merged ids missing: {added_text}"
+    );
+
+    // Adding a `push=` grant on the same seat never clobbers the `close=` grant.
+    let pushed = w.ljos(
+        "papers",
+        &[
+            "seat",
+            "grant",
+            "papers",
+            "push=proj-else",
+            "--quote",
+            "Owner approved pushing proj-else in chat",
+            "--at",
+            at,
+            "--via",
+            "papers",
+        ],
+        false,
+    );
+    let pushed_text = text(&pushed);
+    assert!(pushed.status.success(), "push grant: {pushed_text}");
+    assert!(
+        pushed_text.contains("granted papers push of proj-else"),
+        "{pushed_text}"
+    );
+
+    // Both `proj-else` and `proj-filed` close cleanly via the additive close grant.
+    let c1 = finish_close(&w, "papers", "proj-else");
+    assert!(c1.status.success(), "close proj-else: {}", text(&c1));
+    assert_eq!(log_updates(&w, "proj-else"), 1);
+
+    let c2 = finish_close(&w, "papers", "proj-filed");
+    assert!(c2.status.success(), "close proj-filed: {}", text(&c2));
+    assert_eq!(log_updates(&w, "proj-filed"), 1);
+}
+
