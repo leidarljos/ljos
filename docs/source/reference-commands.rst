@@ -267,13 +267,13 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``cloud up [--force] [--repoint]``
    Stores: release, tracker. Install the release binaries, write the tool command a runner starts. That command is the Model Context Protocol (MCP) entry, and clone ``LJOS_TRACKER_REMOTE``. ``--force`` downloads again. ``--repoint`` replaces the repository an earlier run recorded. Example: ``ljos cloud up``.
 ``mesh up [--key-file PATH] [--login-server URL] [--hostname NAME] [--socks-port PORT] [--shields-up]``
-   Stores: machine. Join the private network and print this machine and the others on it. Headscale is the login server. A failure is one line on stderr and a non-zero status. Example: ``ljos mesh up --key-file ~/.config/ljos/mesh.key``.
+   Stores: machine. Join the private network and print this machine and the others on it. Headscale is the login server. ``ljos mesh up`` takes ``ports.socks`` and ``shields_up`` from ``mesh.toml`` only when no flag or environment variable supplies that field. ``docs/mesh.md`` states the file check and the environment variables. A failure is one line on stderr and a non-zero status. Example: ``ljos mesh up --key-file ~/.config/ljos/mesh.key``.
 ``mesh down``
-   Stores: machine. Log out and stop the tailscaled ``mesh up`` started. When this machine is not on the mesh, print ``mesh down: not on the mesh`` and exit 0. A failure is one line on stderr and a non-zero status.
+   Stores: machine. Log out and stop the tailscaled ``mesh up`` started. When this machine is not on the mesh, print ``mesh down: not on the mesh`` and exit 0. It reads nothing in ``mesh.toml``. A failure is one line on stderr and a non-zero status.
 ``mesh status``
    Stores: machine. Print this node and the peers ``tailscale status`` reports, with their tags.
 ``mesh acl [SWARM...]``
-   Stores: machine. Print who on the private network may connect to whom. The rules are the access policy ``mesh.toml`` implies. ``up`` and ``down`` do not read that file.
+   Stores: machine. Print who on the private network may connect to whom. The rules are the access policy ``mesh.toml`` implies. ``ljos mesh acl`` reads the policy fields in that file.
 ``mesh pull --seat SEAT --from DIR``
    Stores: pack, tracker. Read another machine's memory files into a seat and keep a copy of the rows brought in. An unchanged export is not read again. A second pull of unchanged exports does not call the pack or take the writer lock, and a busy pack is not waited out. The second line is ``exports skipped S, imported I``. A lane is one machine's memory file. A missing directory prints ``Error: mesh: PATH does not exist. Create it, or pass a directory of <lane>.jsonl files`` and exits 1. A path that is a file prints ``Error: mesh: PATH is not a directory. Pass a directory of <lane>.jsonl files`` and exits 1. A memory store that stops the pull prints ``Error: mesh: the pull stopped: CAUSE, and lessons already stored stay in the seed with rows still missing, so run `ljos mesh pull --seat SEAT --from DIR`.`` and exits 1.
 ``mesh push --seat SEAT --to DIR [--lane NAME]``

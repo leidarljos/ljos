@@ -12,8 +12,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// `mesh.toml` in the ljos config directory. `ljos mesh acl` reads the
-/// policy fields; `ljos mesh up` reads `ports.socks` and `shields_up` as
-/// config defaults when flags and environment variables omit them.
+/// policy fields. `ljos mesh up` takes `ports.socks` and `shields_up`
+/// from a file `load()` accepts, and only when no flag or environment
+/// variable supplies that field. A file `load()` rejects leaves `up` on
+/// its built-in default for a field that no flag or environment variable
+/// supplies.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -309,7 +312,7 @@ fn load() -> Result<Config> {
         .join("mesh.toml");
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
-            "no mesh config at {}. Copy examples/mesh.toml from the ljos repository to that path. `ljos mesh up` does not read this file",
+            "no mesh config at {}. Copy examples/mesh.toml from the ljos repository to that path. `ljos mesh acl` reads the policy fields in this file. `ljos mesh up` takes `ports.socks` and `shields_up` from this file only when no flag or environment variable supplies that field, and only when the file has every required field, no unknown field, and a swarm id of 1 to 53 lowercase letters, digits and inner dashes. A `mesh.toml` that `ljos mesh acl` cannot read leaves `up` on its built-in default for a field that no flag or environment variable supplies",
             path.display()
         )
     })?;

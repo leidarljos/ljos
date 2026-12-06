@@ -124,7 +124,9 @@ Nothing waits on it, and nothing is refused for it.
 The seat is whatever the writer says, so the label records a claim and nothing more.
 
 `ljos mesh acl` prints the Headscale access control list (ACL) policy as JSON.
-It reads `mesh.toml`. `mesh up` does not.
+`ljos mesh acl` reads the policy fields in `mesh.toml`.
+`ljos mesh up` takes `ports.socks` and `shields_up` from that file only when no flag or environment variable supplies that field. [mesh.md](mesh.md) states the file check and the environment variables.
+`ljos mesh down` reads nothing in that file.
 [mesh.md](mesh.md) describes the policy.
 
 `ljos mesh pull --seat S --from DIR` reads lane JSONL exports from a shared handoff directory into seat `S` and writes a deduplicated seed for that seat.

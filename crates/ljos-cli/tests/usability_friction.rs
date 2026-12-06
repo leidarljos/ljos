@@ -270,6 +270,14 @@ fn mesh_acl_names_the_example_file() {
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("examples/mesh.toml"), "{err}");
     assert!(err.contains("ljos mesh up"), "{err}");
+    assert!(err.contains("ports.socks"), "{err}");
+    assert!(err.contains("shields_up"), "{err}");
+    assert!(
+        err.contains("only when no flag or environment variable supplies"),
+        "{err}"
+    );
+    assert!(!err.contains("does not read this file"), "{err}");
+    assert!(!err.contains("load()"), "{err}");
 }
 
 #[test]
