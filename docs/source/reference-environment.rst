@@ -130,7 +130,7 @@ LJOS variables
 - ``LJOS_HOOK_RELAY`` default unset
 - ``LJOS_HOOK_SLOTS`` default unset
 - ``LJOS_HOOK_TIMING`` default unset
-- ``LJOS_HOOK_TRACE`` default unset
+- ``LJOS_HOOK_TRACE`` default unset; an empty value is ignored, and when ``ljos hook`` runs without ``-h``, ``--help``, ``--git-hook``, ``--text``, ``--drain``, ``--apply-book``, ``--finish-session``, ``--brief-once``, ``--judge-worker`` or ``--git-commit`` (including that flag with ``=``), the process appends stdin, stdout and stderr to the named file when that file is private to this user; a symlink is not written
 - ``LJOS_HUD_BIN`` default unset; sibling of ljos, then PATH
 - ``LJOS_HUD_LOG`` default unset; beside the summon socket
 - ``LJOS_HUD_SOCKET`` default $XDG_RUNTIME_DIR/ljos/hud.sock
@@ -160,9 +160,9 @@ LJOS variables
 - ``LJOS_MEM_PORT`` default 8761
 - ``LJOS_MESH_KEY_FILE`` default unset
 - ``LJOS_MESH_LOGIN_SERVER`` default https://hs.grund.rgoswami.me
-- ``LJOS_MESH_SHIELDS_UP`` default unset; false
-- ``LJOS_MESH_SOCKET`` default unset
-- ``LJOS_MESH_SOCKS_PORT`` default unset; 1055
+- ``LJOS_MESH_SHIELDS_UP`` default unset; trimmed and lowercased 1, true, yes or on are true, any other non-empty value is false, and an unset or blank value reads ``shields_up`` in mesh.toml and is false when that file does not load
+- ``LJOS_MESH_SOCKET`` default unset; an empty value is ignored, then tailscaled.sock under the mesh state directory when that file is present, else leidarljos-mesh/tailscaled.sock under ``XDG_RUNTIME_DIR``, or the per-user runtime directory on Linux when that is unset or empty and the directory exists, when that file is present, else the mesh state socket
+- ``LJOS_MESH_SOCKS_PORT`` default unset; a trimmed port above 0, else ports.socks in mesh.toml when that port is above 0, else 1055
 - ``LJOS_MESH_TUN`` default /dev/net/tun
 - ``LJOS_MESH_WAIT`` default 30 seconds
 - ``LJOS_OFF`` default unset
