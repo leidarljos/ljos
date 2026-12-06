@@ -8165,7 +8165,7 @@ fn run_command() -> Result<()> {
             // other voter, the seat too, under the default one; a ballot
             // of seats alone stays plain DeGroot.
             let ballots = ljos_cli::hook_timed("consensus_ballots", || ljos_cli::ballot_rows(&id));
-            if ballots.is_empty() {
+            if ballots.is_empty() && quorum.is_none() {
                 let (protected, protected_json) = ljos_cli::hook_timed("consensus_protected", || {
                     ljos_cli::protected_push_reading(&id, ljos_cli::process_cwd().ok().as_deref())
                 });

@@ -203,26 +203,26 @@ pub fn grant_with_options(
     let via = seat_slug_of(via).context("seat grant")?;
     let caller = crate::write_seat("seat grant")?;
     let caller_slug = crate::canonical_seat_name(&caller.seat);
-    let mut value = parsed.value;
-    if parsed.additive {
-        value = merge_additive_grant(kind, &target, &value, &via, &caller_slug)?;
-    }
-    if includes_own(&value) && (via == target || caller_slug == target) {
-        let detail = if caller_slug == target {
-            format!(
-                "seat grant: a seat cannot grant itself `{kind_name}=own`, so name the tickets with \
-                 `ljos seat grant {target} {kind_name}=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
-                 Nothing was written"
-            )
-        } else {
-            format!(
-                "seat grant: `--via` names {target}, and a `{kind_name}=own` grant is recorded by another seat, so run \
-                 `ljos seat grant {target} {kind_name}=own --quote TEXT --at TIME --via {caller_slug}`. \
-                 Nothing was written"
-            )
-        };
-        return Err(crate::policy_label::labelled("grant-unverified", detail));
-    }
+    let check_self_own = |val: &str| -> Result<()> {
+        if includes_own(val) && (via == target || caller_slug == target) {
+            let detail = if caller_slug == target {
+                format!(
+                    "seat grant: a seat cannot grant itself `{kind_name}=own`, so name the tickets with \
+                     `ljos seat grant {target} {kind_name}=ID[,ID...] --quote TEXT --at TIME --via {target}`. \
+                     Nothing was written"
+                )
+            } else {
+                format!(
+                    "seat grant: `--via` names {target}, and a `{kind_name}=own` grant is recorded by another seat, so run \
+                     `ljos seat grant {target} {kind_name}=own --quote TEXT --at TIME --via {caller_slug}`. \
+                     Nothing was written"
+                )
+            };
+            return Err(crate::policy_label::labelled("grant-unverified", detail));
+        }
+        Ok(())
+    };
+    check_self_own(&parsed.value)?;
     if caller_slug != via {
         bail!("seat grant: --via names {via}, and this seat is {caller_slug}. Nothing was written");
     }
@@ -234,9 +234,14 @@ pub fn grant_with_options(
             "seat grant: the tracker is not a git checkout, so the grant has no commit. Nothing was written"
         );
     }
-    // Hold one tracker commit lock across both grant commits so no concurrent
-    // writer can interleave between writing the grant and stamping its commit.
+    // Hold one tracker commit lock across additive merge and both grant commits
+    // so concurrent additive grants serialize cleanly without lost updates.
     let _held = crate::tracker_commit_lock(root);
+    let mut value = parsed.value;
+    if parsed.additive {
+        value = merge_additive_grant(kind, &target, &value, &via, &caller_slug)?;
+    }
+    check_self_own(&value)?;
     let mut doc = load_doc(&path).context("seat grant")?;
     if !seat_known(&doc, &target) {
         bail!(
@@ -253,11 +258,21 @@ pub fn grant_with_options(
         (GrantKind::Push, true) => "grant push own",
         (GrantKind::Push, false) => "grant push named",
     };
+    let before_first = std::fs::read(&path).ok();
     set_grant_of(&mut doc, kind, &target, &value, quote, at.trim(), &via, None);
     write_doc(&path, &doc).context("seat grant")?;
-    commit_vissue_toml_strict(root, &commit_subject(verb, &target))?;
-    let sha = head_sha(root).context("seat grant")?;
-    // Verify the committed vissie.toml actually carries this grant before
+    if let Err(err) = commit_vissue_toml_strict(root, &commit_subject(verb, &target)) {
+        rollback_vissue_toml(root, &path, before_first.as_deref());
+        return Err(err);
+    }
+    let sha = match head_sha(root).context("seat grant") {
+        Ok(sha) => sha,
+        Err(err) => {
+            rollback_vissue_toml(root, &path, before_first.as_deref());
+            return Err(err);
+        }
+    };
+    // Verify the committed vissue.toml actually carries this grant before
     // stamping `commit = sha`; a deferred commit must never pin a stale HEAD.
     let committed = toml_at(root, &sha)
         .ok()
@@ -267,11 +282,13 @@ pub fn grant_with_options(
             row.value == value && row.quote == quote && row.at == at.trim() && row.via == via
         });
     if !committed {
+        rollback_vissue_toml(root, &path, before_first.as_deref());
         bail!(
             "seat grant: commit {sha} did not record the grant in {}; retry once git is idle",
             path.display()
         );
     }
+    let before_second = std::fs::read(&path).ok();
     set_grant_of(
         &mut doc,
         kind,
@@ -283,7 +300,10 @@ pub fn grant_with_options(
         Some(&sha),
     );
     write_doc(&path, &doc).context("seat grant")?;
-    commit_vissue_toml_strict(root, "seat: record grant commit")?;
+    if let Err(err) = commit_vissue_toml_strict(root, "seat: record grant commit") {
+        rollback_vissue_toml(root, &path, before_second.as_deref());
+        return Err(err);
+    }
     if value == "own" {
         Ok(format!(
             "granted {target} {kind_name} of its own tickets, commit {sha}, recorded by {via}\n"
@@ -659,16 +679,19 @@ pub fn push_grant_note(seat: &str, issue: &str) -> Option<String> {
         .map(|_| grant.push_note(issue))
 }
 
-/// Whether `seat` holds an honored named close grant that explicitly lists
-/// `issue` (distinct from a blanket `close=own`).
+/// Whether `seat` holds an honored named close grant recorded by a DIFFERENT
+/// seat (`via != seat`) that explicitly lists `issue`. Used so a self-attested
+/// grant never bypasses the two-ballot requirement on decision tickets.
 #[must_use]
-pub fn has_named_close_grant(seat: &str, issue: &str) -> bool {
+pub fn has_cross_seat_close_grant(seat: &str, issue: &str) -> bool {
     let issue = issue.trim();
     if issue.is_empty() {
         return false;
     }
-    honored_grant_of(seat, GrantKind::Close)
-        .is_some_and(|grant| named_ids(&grant.value).iter().any(|id| id == issue))
+    let slug = crate::canonical_seat_name(seat);
+    honored_grant_of(seat, GrantKind::Close).is_some_and(|grant| {
+        grant.via != slug && named_ids(&grant.value).iter().any(|id| id == issue)
+    })
 }
 
 struct Grant {
@@ -1250,6 +1273,34 @@ fn commit_vissue_toml_strict(root: &Path, message: &str) -> Result<()> {
         }
     }
     bail!("seat grant: could not commit vissue.toml")
+}
+
+/// Restore `vissue.toml` and clear it from `.ljos-commit.pending` when a grant
+/// commit fails, so a failed `seat grant` leaves no dirty file that a later
+/// `ljos sync` could accidentally commit.
+fn rollback_vissue_toml(root: &Path, path: &Path, prior: Option<&[u8]>) {
+    crate::unpend_tracker_path(root, "vissue.toml");
+    let _ = crate::git_at(root)
+        .args(["reset", "-q", "HEAD", "--", "vissue.toml"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Some(bytes) = prior else {
+        return;
+    };
+    let tmp = path.with_extension("toml.rollback");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "restores vissue.toml on failed grant commit"
+    )]
+    if std::fs::write(&tmp, bytes).is_ok() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "atomically restores vissue.toml on failed grant commit"
+        )]
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 fn commit_if_repo(path: &Path, message: &str) -> Result<()> {

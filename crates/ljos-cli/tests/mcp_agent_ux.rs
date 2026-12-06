@@ -970,3 +970,113 @@ esac
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a fixture tracker and runs ljos seat grant + ljos_consensus over MCP"
+)]
+fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
+    let fixture = tempfile::tempdir().unwrap();
+    let tracker = fixture.path().join("tracker");
+    let repo = fixture.path().join("checkout");
+    std::fs::create_dir(&tracker).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    for (dir, args) in [
+        (&tracker, &["init", "-q"][..]),
+        (&tracker, &["config", "user.name", "Fixture"][..]),
+        (&tracker, &["config", "user.email", "test@example.invalid"][..]),
+        (&tracker, &["config", "commit.gpgsign", "false"][..]),
+        (&tracker, &["config", "core.hooksPath", "/dev/null"][..]),
+        (&repo, &["init", "-q"][..]),
+        (&repo, &["config", "--local", "ljos.releaseTicket", "probe-1"][..]),
+    ] {
+        assert!(Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(tracker.join("vissue.toml"), "[seats.ada]\n").unwrap();
+    for args in [&["add", "vissue.toml"][..], &["commit", "-qm", "init roster"][..]] {
+        assert!(Command::new("git")
+            .current_dir(&tracker)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    ljos_cli::install_executable(
+        &fixture.path().join("vissue"),
+        r#"#!/bin/sh
+case "$1" in
+    vote) echo '[]' ;;
+    show) echo '{"id":"probe-1","status":"open","state":"TODO"}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let root = tracker.to_str().unwrap().to_string();
+    let path = format!("{}:/usr/bin:/bin", fixture.path().display());
+    let home = fixture.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let grant = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("VISSUE_ROOT", &root)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("PACKSET_URL", "off")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("LJOS_SEAT", "ada")
+        .args([
+            "seat",
+            "grant",
+            "ada",
+            "push=probe-1",
+            "--quote",
+            "Owner approved pushing probe-1 in chat",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "ada",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        grant.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&grant.stdout),
+        String::from_utf8_lossy(&grant.stderr)
+    );
+
+    let mut session = Session::open(&[
+        ("PATH", &path),
+        ("VISSUE_ROOT", &root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", "off"),
+        ("LJOS_SEAT", "ada"),
+        ("LJOS_MCP_TOOLS", "all"),
+    ]);
+    let reply = session.call(
+        "ljos_consensus",
+        serde_json::json!({"issue": "probe-1", "cwd": repo, "seat": "ada"}),
+    );
+    let rows = reply["result"]["structuredContent"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let decision: serde_json::Value =
+        serde_json::from_str(rows[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(decision["protected_push"]["stands"], true, "{decision}");
+    assert!(
+        decision["protected_push"]["operator_grant"]
+            .as_str()
+            .is_some_and(|s| s.contains("Owner approved pushing probe-1 in chat")),
+        "{decision}"
+    );
+}
+

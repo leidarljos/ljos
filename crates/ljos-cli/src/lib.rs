@@ -51653,10 +51653,10 @@ pub fn finish(
         None
     };
     // A decision closes on ballots, not on the say of the seat that sat on
-    // it; refused before anything is written, unless an explicit named operator
-    // close grant names this exact ticket.
+    // it; refused before anything is written unless a person is present or a
+    // cross-seat named close grant explicitly covers this ticket.
     if close
-        && !seat_roster::has_named_close_grant(&seat_name(), issue)
+        && !(person_present() || seat_roster::has_cross_seat_close_grant(&seat_name(), issue))
         && tracker_show_json(issue).is_ok_and(|v| is_decision(&v))
     {
         let ballots = ballot_rows(issue).len();
@@ -54014,6 +54014,14 @@ fn pending_remove(root: &Path, rels: &[String]) {
     let _ = with_pending(root, |have| {
         have.retain(|rel| !rels.iter().any(|gone| gone == rel));
     });
+}
+
+/// Drop `rel` from `.ljos-commit.pending` in `dir`'s worktree (used when a
+/// rolled-back write must not be committed by a later `ljos sync`).
+pub(crate) fn unpend_tracker_path(dir: &Path, rel: &str) {
+    if let Some(root) = worktree_root(dir) {
+        pending_remove(&root, &[rel.to_string()]);
+    }
 }
 
 /// Remember `rels` (relative to `dir`) so the next tracker write or push
@@ -59975,16 +59983,16 @@ pub fn consensus_verdict(gate: &Value, protected: &Value) -> String {
     if protected["binding_error"] == true {
         return "verdict: the checkout's release-ticket binding cannot be read.\n".into();
     }
-    if let Some(grant) = protected
-        .get("operator_grant")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return format!("verdict: {grant}\n");
-    }
     if let Some(ticket) = protected["release_ticket"].as_str() {
         if protected["issue"].as_str() != Some(ticket) {
             return format!("verdict: this checkout requires release ticket {ticket}.\n");
+        }
+        if let Some(grant) = protected
+            .get("operator_grant")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("verdict: {grant}\n");
         }
         let standing = if protected["stands"] == true {
             "satisfy"
@@ -59992,6 +60000,13 @@ pub fn consensus_verdict(gate: &Value, protected: &Value) -> String {
             "do not satisfy"
         };
         return format!("verdict: the signed ballots on {ticket} {standing} this checkout's ticket requirement. A push also checks the active sitting.\n");
+    }
+    if let Some(grant) = protected
+        .get("operator_grant")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("verdict: {grant}\n");
     }
     let cite = gate.get("push_cite").unwrap_or(gate);
     let stands = cite.get("stands").and_then(Value::as_bool).unwrap_or(false);

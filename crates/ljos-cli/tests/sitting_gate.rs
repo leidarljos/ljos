@@ -1552,5 +1552,99 @@ fn operator_push_grant_and_chat_allow_rule_clear_protected_and_bound_pushes() {
         "{}",
         text_of(&rule_cleared)
     );
+
+    // Explicit --quorum still enforces ballot count even when a push grant exists.
+    let quorum_out = seat.runner(
+        &["consensus", ISSUE, "--quorum", "2", "--no-file", "--json"],
+        &env,
+    );
+    assert!(!quorum_out.status.success(), "{}", text_of(&quorum_out));
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a fixture tracker to test unbound push grant, LJOS_CITE, sitting_gate policy, and hand-edit rejection"
+)]
+fn unbound_push_grant_and_ljos_cite_clear_policy_and_pre_push_while_hand_edit_fails() {
+    let seat = Seat::new();
+    let refs = seat.same_commit_refs();
+    let tracker = seat.home.join("tracker");
+    std::fs::create_dir_all(&tracker).unwrap();
+    git_ok(&tracker, &["init", "-q"]);
+    git_ok(&tracker, &["config", "user.name", "Fixture"]);
+    git_ok(&tracker, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&tracker, &["config", "commit.gpgsign", "false"]);
+    git_ok(&tracker, &["config", "core.hooksPath", "/dev/null"]);
+    std::fs::write(tracker.join("vissue.toml"), "[seats.inky]\n").unwrap();
+    git_ok(&tracker, &["add", "vissue.toml"]);
+    git_ok(&tracker, &["commit", "-qm", "Initialize fixture roster"]);
+    git_ok(
+        &seat.repo,
+        &["config", "--local", "ljos.requirePushConsensus", "true"],
+    );
+    let pack = empty_pack();
+    let root = tracker.to_str().unwrap();
+    let env = [
+        ("VISSUE_ROOT", root),
+        ("ISSUE_ROOT", root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("PACKSET_URL", &pack),
+        ("LJOS_TRACKER_GIT", "commit"),
+    ];
+
+    // Without a sitting or push grant, policy warns and pre-push refuses.
+    let warned = seat.policy("git push origin develop", &env);
+    assert!(warned.contains("sitting-gate"), "{warned}");
+    let denied = seat.git_hook_push(&refs, &env);
+    assert!(!denied.status.success(), "{}", text_of(&denied));
+
+    // Hand-editing a push grant directly into vissue.toml without a matching
+    // committed row must NOT clear the push gate.
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        format!(
+            "[seats.inky]\npush = \"{ISSUE}\"\npush_quote = \"forged\"\npush_at = \"2026-12-06T00:00:00Z\"\npush_via = \"inky\"\npush_commit = \"{}\"\n",
+            "0".repeat(40)
+        ),
+    )
+    .unwrap();
+    let mut env_cite = env.to_vec();
+    env_cite.push(("LJOS_CITE", ISSUE));
+    let forged = seat.git_hook_push(&refs, &env_cite);
+    assert!(!forged.status.success(), "hand-edited push grant passed:\n{}", text_of(&forged));
+    git_ok(&tracker, &["checkout", "--", "vissue.toml"]);
+
+    // Recording a real committed push grant clears both `ljos policy` (via
+    // sitting_gate) and `git-hook pre-push` via LJOS_CITE even with no active sitting.
+    let grant = seat.runner(
+        &[
+            "seat",
+            "grant",
+            "inky",
+            &format!("push={ISSUE}"),
+            "--quote",
+            "Owner authorized unbound develop push in chat",
+            "--at",
+            "2026-12-06T00:00:00Z",
+            "--via",
+            "inky",
+        ],
+        &env,
+    );
+    assert!(grant.status.success(), "{}", text_of(&grant));
+
+    let policy_cleared = seat.policy("git push origin develop", &env_cite);
+    assert!(
+        !policy_cleared.contains("sitting-gate"),
+        "sitting_gate policy still warned after push grant:\n{policy_cleared}"
+    );
+    let hook_cleared = seat.git_hook_push(&refs, &env_cite);
+    assert!(hook_cleared.status.success(), "{}", text_of(&hook_cleared));
+    assert!(
+        text_of(&hook_cleared).contains("standing grant allowed this push"),
+        "{}",
+        text_of(&hook_cleared)
+    );
 }
 
