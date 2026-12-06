@@ -918,11 +918,18 @@ fn wake_after(m: &Outgoing) -> String {
             })
             .collect();
     let woken = super::wake::spawn(&events);
-    if woken.is_empty() {
-        String::new()
-    } else {
-        format!("waking {}\n", woken.join(", "))
+    let mut report = String::new();
+    if !woken.is_empty() {
+        report.push_str(&format!("waking {}\n", woken.join(", ")));
     }
+    if (m.interrupt || m.issue.is_some()) && woken.len() < events.len() {
+        report.push_str(&format!(
+            "wake requests started: {} of {} recipients. The message is in their inboxes.\n",
+            woken.len(),
+            events.len()
+        ));
+    }
+    report
 }
 
 /// Unread mail for this seat, then receipts on what it sent that it has not
