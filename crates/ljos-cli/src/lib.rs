@@ -52807,15 +52807,19 @@ pub fn lesson_claims(text: &str) -> Vec<String> {
 /// that keeps the lesson, never an error, so the finish still goes on to
 /// end the sitting. The pack reason is folded onto one line before it is
 /// spliced in, so a newline in the pack's Display stays on that line.
+/// Each copy of `Reword the lesson and keep it with: ljos remember `
+/// in that reason drops its trailing space before the arms append the
+/// suffix and `sh_quote`.
 pub fn finish_lesson(issue: &str, text: &str) -> String {
     let _call = SearchCall::enter();
     let filed = answer_after_start(std::time::Instant::now(), || {
         finish_lesson_post(issue, text)
     });
     let not_kept = |err: &anyhow::Error| {
-        let reason = flatten_line(&format!("{err:#}"));
+        let suffix = "Reword the lesson and keep it with: ljos remember ";
+        let reason = flatten_line(&format!("{err:#}")).replace(suffix, suffix.trim_end());
         format!(
-            "the lesson was not kept: {reason}. Reword the lesson and keep it with: ljos remember {}\n",
+            "the lesson was not kept: {reason}. {suffix}{}\n",
             tools::sh_quote(text)
         )
     };
@@ -53647,6 +53651,11 @@ pub fn finish(
         // A stopped tracker write is not a quiet graph: the line printed
         // for that says the claim is in the tracker.
         Err(e) if graph_timed_out(&e) && !tracker_stalled(&e) => {
+            // A graph timeout that is not a stopped tracker write is the
+            // quiet path. The stored failure is cleared, so the rest of
+            // this finish, including `outcome`, runs. The call deadline
+            // still bounds every later child.
+            tool_bound::clear_failure();
             let mut timed = String::new();
             if let Ok(Some(line)) = unstamp_tracker(issue, assignee, !closing) {
                 if let Some(old) =
@@ -80793,6 +80802,59 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("Memory busy"), "{line}");
+    }
+
+    /// A pack error whose text holds `Reword the lesson and keep it with: ljos remember '`
+    /// stays on one line. That copy drops the trailing space, so it is no
+    /// longer the suffix the arms append before `sh_quote`.
+    #[test]
+    fn finish_lesson_drops_a_suffix_copy_in_the_pack_reason() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".config");
+        let state = home.path().join("state");
+        let runtime = home.path().join("run");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let (url, _) = serve_http(|req| {
+            let post = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("POST /v1/atoms");
+            if post {
+                (
+                    400,
+                    r#"{"error":"Reword the lesson and keep it with: ljos remember 'x"}"#.into(),
+                )
+            } else {
+                (200, "{}".into())
+            }
+        });
+        let home_s = home.path().to_str().unwrap().to_string();
+        let config_s = config.to_str().unwrap().to_string();
+        let state_s = state.to_str().unwrap().to_string();
+        let runtime_s = runtime.to_str().unwrap().to_string();
+        let _env = HoldEnv::set(&[
+            ("HOME", &home_s),
+            ("XDG_CONFIG_HOME", &config_s),
+            ("XDG_STATE_HOME", &state_s),
+            ("XDG_RUNTIME_DIR", &runtime_s),
+            ("LJOS_TRACKER_GIT", "off"),
+        ]);
+        let _url = PackUrl::set(&url);
+        let lesson = "Keep the codec in one file.";
+        let line = finish_lesson("probe-sf59", lesson);
+        let suffix = "Reword the lesson and keep it with: ljos remember ";
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert_eq!(line.matches(suffix).count(), 1, "{line}");
+        assert!(
+            line.contains(&format!("{suffix}{}", tools::sh_quote(lesson))),
+            "{line}"
+        );
+        assert!(line.contains("ljos remember'x"), "{line}");
     }
 
     /// A resolved campaign finding is tool output. It is stored at once

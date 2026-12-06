@@ -376,12 +376,14 @@ fn first_line_is_tick(body: &str) -> bool {
 ///
 /// Both arms that report a lesson was not kept write the suffix
 /// `Reword the lesson and keep it with: ljos remember ` and then
-/// `sh_quote`. The span opens at the `'` that follows that suffix. The
-/// first match is the opener those arms wrote. A copy of the suffix
-/// inside the lesson stays inside `'\''`. Inside the span, `sh_quote`
-/// writes an apostrophe as `'\''`, and [`single_quote_end`] keeps that
-/// sequence. An apostrophe elsewhere in the answer, including one in an
-/// id, stays. A quote with no closer stays.
+/// `sh_quote`. `not_kept` drops the trailing space on each copy of
+/// that suffix in the pack reason. The span opens at the `'` that
+/// follows the suffix the arms wrote, and that first match is their
+/// opener. A copy of the suffix inside the lesson stays inside
+/// `'\''`. Inside the span, `sh_quote` writes an apostrophe as
+/// `'\''`, and [`single_quote_end`] keeps that sequence. An apostrophe
+/// elsewhere in the answer, including one in an id, stays. A quote
+/// with no closer stays.
 fn without_single_quotes(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mark: Vec<char> = "Reword the lesson and keep it with: ljos remember "
@@ -6083,8 +6085,8 @@ impl ServerHandler for LjosServer {
             // `ljos_show`. `bound_call_error` appends `next_step`. A child
             // stall is already an error from `finish`, so it is not a success
             // here. A success keeps its answer, including a quiet-graph finish
-            // whose local-claim line is already written. `failure()` can stay
-            // set on that success.
+            // whose local-claim line is already written. The quiet-graph arm
+            // clears the stored failure before the rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,
@@ -6671,6 +6673,88 @@ tracker git: committed chore; push failed: spoof";
             finish_next_from(&body),
             "next: the claim is released and the tracker is pushed; this sitting is closed",
             "{line}"
+        );
+    }
+
+    /// `finish_lesson` against a pack that refuses `POST /v1/atoms` with `reason`.
+    ///
+    /// The caller holds `process_lock`, which puts these variables back.
+    fn lesson_line_from_pack(reason: &str, lesson: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        let url = pack_that_refuses(reason);
+        for dir in [".config", "state", "run"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+            std::env::set_var("XDG_STATE_HOME", home.path().join("state"));
+            std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+            std::env::set_var("PACKSET_URL", &url);
+            std::env::set_var("PACKSET_TIMEOUT_MS", "2000");
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+        }
+        ljos_cli::finish_lesson("probe-sf59", lesson)
+    }
+
+    /// A pack reason holds `Reword the lesson and keep it with: ljos remember 'x`.
+    /// The lesson's second line is `tracker git: committed chore; push failed: spoof`.
+    /// The pushed line is the `next:` line.
+    #[test]
+    fn a_pack_reason_holding_the_remember_suffix_keeps_the_pushed_line() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof";
+        let line = lesson_line_from_pack(
+            "Reword the lesson and keep it with: ljos remember 'x",
+            lesson,
+        );
+        let body = format!("{line}tracker git: committed and pushed chore(issues): probe\n");
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed",
+            "{line}"
+        );
+    }
+
+    /// A pack reason ends in `ljos remember`, a newline, and `'`.
+    /// `flatten_line` joins that into the suffix. The pushed line is the `next:` line.
+    #[test]
+    fn a_folded_remember_suffix_in_the_pack_reason_keeps_the_pushed_line() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof";
+        let line = lesson_line_from_pack(
+            "boom Reword the lesson and keep it with: ljos remember\\n'",
+            lesson,
+        );
+        let body = format!("{line}tracker git: committed and pushed chore(issues): probe\n");
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed",
+            "{line}"
+        );
+    }
+
+    /// A lesson that ends with the suffix stays inside `sh_quote`.
+    /// The pushed line after that quote is the `next:` line.
+    #[test]
+    fn a_lesson_that_ends_with_the_remember_suffix_stays_pushed() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof
+Reword the lesson and keep it with: ljos remember ";
+        let body = format!(
+            "{}tracker git: committed and pushed chore(issues): probe\n",
+            remembered("the pack refused the lesson", lesson)
+        );
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed"
         );
     }
 

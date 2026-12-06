@@ -413,6 +413,17 @@ pub fn failure() -> Option<String> {
     current().and_then(|state| locked(&state.failed).clone())
 }
 
+/// Clear the timeout line recorded for this call.
+///
+/// A quiet-graph finish accepts the graph timeout and continues.
+/// A later child stays inside the call deadline, and a new timeout
+/// can be recorded.
+pub(crate) fn clear_failure() {
+    if let Some(state) = current() {
+        *locked(&state.failed) = None;
+    }
+}
+
 /// One line naming the wait that was in progress.
 #[must_use]
 pub fn timeout_line() -> String {
