@@ -2097,6 +2097,119 @@ pub fn hook_runner() -> Result<(Proc, &'static str), String> {
     Ok((parent.clone(), runner))
 }
 
+/// One process in a [`PromptOrigin`]'s chain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OriginProc {
+    pub pid: u32,
+    pub comm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+}
+
+/// The last prompt hook's [`hook_runner`] decision under one runner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PromptOrigin {
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The runner that spawned the hook, when the prompt was the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Why the prompt was not stored as the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The hook's ancestors, nearest first.
+    pub chain: Vec<OriginProc>,
+}
+
+fn origin_dir() -> PathBuf {
+    crate::runtime_dir().join("prompt-origin")
+}
+
+/// Keep `decision`, this prompt hook's [`hook_runner`] result, as the
+/// last one under its runner: the one that spawned the hook, else the
+/// nearest runner above it.
+pub fn note_prompt_origin(decision: &Result<(Proc, &'static str), String>, session: Option<&str>) {
+    let chain: Vec<OriginProc> = ancestors()
+        .iter()
+        .map(|p| OriginProc {
+            pid: p.pid,
+            comm: p.comm.clone(),
+            exe: exe(p.pid).map(|e| e.display().to_string()),
+            runner: exe_runner(p.pid).map(String::from),
+        })
+        .collect();
+    let record = PromptOrigin {
+        at: crate::subagent::now_ms(),
+        session: session.map(String::from),
+        runner: decision.as_ref().ok().map(|(_, r)| (*r).to_string()),
+        refused: decision.as_ref().err().cloned(),
+        chain,
+    };
+    let _ = write_prompt_origin(&origin_dir(), &record);
+}
+
+fn write_prompt_origin(dir: &Path, record: &PromptOrigin) -> std::io::Result<()> {
+    let key = record
+        .runner
+        .clone()
+        .or_else(|| record.chain.iter().find_map(|p| p.runner.clone()))
+        .unwrap_or_else(|| "unknown".into());
+    std::fs::create_dir_all(dir)?;
+    let text = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
+    crate::write_file(dir.join(format!("{key}.json")), text)
+}
+
+/// Every runner's last prompt-hook decision, by runner name.
+#[must_use]
+pub fn prompt_origins() -> Vec<(String, PromptOrigin)> {
+    read_prompt_origins(&origin_dir())
+}
+
+fn read_prompt_origins(dir: &Path) -> Vec<(String, PromptOrigin)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PromptOrigin)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".json")?
+                .to_string();
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some((name, serde_json::from_str(&text).ok()?))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// One doctor line for a runner's last prompt-hook decision.
+#[must_use]
+pub fn prompt_origin_line(runner: &str, record: &PromptOrigin, now: u64) -> String {
+    let ago = now.saturating_sub(record.at) / 1000;
+    let chain = record
+        .chain
+        .iter()
+        .take(4)
+        .map(|p| format!("{} {}", p.comm, p.pid))
+        .collect::<Vec<_>>()
+        .join(" < ");
+    match &record.refused {
+        None => {
+            format!("{runner}: the last prompt, {ago}s ago, was stored as the person's ({chain})")
+        }
+        Some(why) => format!(
+            "{runner}: the last prompt, {ago}s ago, was not stored as the person's: {why} ({chain})"
+        ),
+    }
+}
+
 /// Whether `exe` is an agent host a runner unpacked under its own dot
 /// directory ([`APP_HOMES`]), which the runner starts as a program of its own.
 fn hosted_runtime(exe: &Path, home: Option<&Path>) -> bool {
@@ -3083,6 +3196,52 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let why = hook_runner().unwrap_err();
         assert!(why.contains("not a runner's own program"), "{why}");
+    }
+
+    #[test]
+    fn each_runner_keeps_its_last_prompt_decision_for_doctor() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = |pid, comm: &str, runner: Option<&str>| OriginProc {
+            pid,
+            comm: comm.into(),
+            exe: None,
+            runner: runner.map(String::from),
+        };
+        let kept = PromptOrigin {
+            at: 10_000,
+            session: Some("s-1".into()),
+            runner: Some("grok".into()),
+            refused: None,
+            chain: vec![link(5, "grok", Some("grok")), link(4, "sh", None)],
+        };
+        let refused = PromptOrigin {
+            at: 20_000,
+            session: None,
+            runner: None,
+            refused: Some("its parent, bash (pid 9), is not a runner's own program".into()),
+            chain: vec![link(9, "bash", None), link(8, "codex", Some("codex"))],
+        };
+        write_prompt_origin(dir.path(), &kept).unwrap();
+        write_prompt_origin(dir.path(), &refused).unwrap();
+        let read = read_prompt_origins(dir.path());
+        assert_eq!(
+            read.iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["codex", "grok"]
+        );
+        assert_eq!(read[1].1, kept);
+        let line = prompt_origin_line("grok", &kept, 13_000);
+        assert!(
+            line.contains("3s ago, was stored as the person's"),
+            "{line}"
+        );
+        assert!(line.contains("grok 5 < sh 4"), "{line}");
+        let line = prompt_origin_line("codex", &refused, 21_000);
+        assert!(
+            line.contains("not stored as the person's: its parent, bash"),
+            "{line}"
+        );
     }
 
     #[test]

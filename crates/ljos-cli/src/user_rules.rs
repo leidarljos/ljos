@@ -1498,7 +1498,7 @@ fn github_write(tool: &str, server: Option<&str>, command: Option<&str>) -> bool
         return false;
     }
     let tool_l = tool.to_ascii_lowercase();
-    let embedded = crate::subagent::mcp_prefixed_tool(&tool_l).map(|(name, _)| name.to_string());
+    let embedded = crate::subagent::server_prefixed_tool(&tool_l).map(|(name, _)| name.to_string());
     let short = tool_l.rsplit("__").next().unwrap_or(&tool_l);
     let short = short.rsplit('/').next().unwrap_or(short);
     let server_github =

@@ -163,9 +163,11 @@ pub mod gates;
 pub mod git_hooks;
 mod git_identity;
 pub mod graphify;
+mod grok_config;
 pub mod handbook;
 mod handbook_ids;
 mod handover_scope;
+pub mod hook_trace;
 pub mod hookd;
 pub mod hud;
 pub mod idle_drop;
@@ -2521,6 +2523,17 @@ pub fn bind_call_conversation(raw: &str, call: &HookCall) {
         match v["conversation_id"].as_str().and_then(usable_session_id) {
             Some(id) => CallConversation::Named(id.to_string()),
             None => CallConversation::Unusable,
+        }
+    } else if build_harness_hook() {
+        // The build harness's payload names the conversation only by its
+        // session id, which its agent shells carry as the conversation id.
+        // An id it cannot use is not a reason to read the ids it inherited.
+        match call.session.as_deref().and_then(usable_session_id) {
+            Some(id) if subagent_id(id) => CallConversation::Unbound,
+            Some(id) => CallConversation::Named(id.to_string()),
+            None if no_conversation_source(&v) && env().is_none() => CallConversation::Unattributed,
+            None if HOOK_SESSION_KEYS.iter().any(|key| has(key)) => CallConversation::UnusableOther,
+            None => CallConversation::Unbound,
         }
     } else if !cursor && call.session.is_none() && HOOK_SESSION_KEYS.iter().any(|key| has(key)) {
         if no_conversation_source(&v) && env().is_none() {
@@ -5449,16 +5462,15 @@ fn listed_harness_seat(name: &str) -> Option<String> {
     harness_seat(name, &roster)
 }
 
-/// Whether `slug` is the session seat of a conversation whose MCP call the
-/// hook recorded for a server ([`subagent::waiting_mcp_sessions`]). A new
-/// conversation is on no roster yet, and its seat is a hash of a session
-/// the runner gave the hook, so a mistyped name does not match.
+/// Whether `slug` is the seat a hook recorded with a conversation's MCP
+/// call for a server ([`subagent::waiting_mcp_seats`]): the session under
+/// the family of the runner that ran the hook. A new conversation is on no
+/// roster yet, and its seat is a hash of a session the runner gave the
+/// hook, so a mistyped name does not match.
 fn waiting_session_seat(slug: &str) -> bool {
-    subagent::waiting_mcp_sessions().iter().any(|id| {
-        ["cursor", "claude", "codex", "gemini"]
-            .iter()
-            .any(|family| session_seat_name(family, id) == slug)
-    })
+    subagent::waiting_mcp_seats()
+        .iter()
+        .any(|seat| seat == slug)
 }
 
 /// What a call that named an unknown seat is told: the name, the seat
@@ -5560,6 +5572,12 @@ fn own_mark(key: &str) -> bool {
     std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
+/// Whether the build harness spawned this hook: it marks each hook
+/// process with the event that ran it.
+pub(crate) fn build_harness_hook() -> bool {
+    own_mark("GROK_HOOK_EVENT")
+}
+
 fn live_from(family: &'static str, key: &'static str, id: String) -> LiveSession {
     LiveSession {
         name: session_seat_name(family, &id),
@@ -5574,6 +5592,12 @@ fn live_from(family: &'static str, key: &'static str, id: String) -> LiveSession
 /// this process is used when this process names the runner and not the id.
 /// An ancestor's environment is not read.
 fn live_harness_session() -> Option<LiveSession> {
+    // A build-harness hook may inherit another runner's ids from the shell
+    // that started the harness; the payload's own session is the one.
+    if build_harness_hook() {
+        let id = call_cursor_conversation().filter(|id| !subagent_id(id))?;
+        return Some(live_from(marked_family()?, "hook session", id));
+    }
     if let Some(id) = own_session_id("CODEX_THREAD_ID") {
         return Some(live_from("codex", "CODEX_THREAD_ID", id));
     }
@@ -5601,7 +5625,7 @@ fn live_harness_session() -> Option<LiveSession> {
 /// every hook for compatibility, and its agent shells name the session
 /// with `CURSOR_CONVERSATION_ID`, so its hook mark is read first.
 fn marked_family() -> Option<&'static str> {
-    if own_mark("GROK_HOOK_EVENT") {
+    if build_harness_hook() {
         Some("cursor")
     } else if own_mark("CLAUDECODE")
         || env_vars().any(|(key, value)| key.starts_with("CLAUDE_") && !value.is_empty())
@@ -5616,6 +5640,13 @@ fn marked_family() -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The seat a hook's runner names for session `id`, for a server that
+/// sees the call without the session.
+#[must_use]
+pub(crate) fn hook_session_seat(id: &str) -> Option<String> {
+    Some(session_seat_name(marked_family()?, id))
 }
 
 /// The seat this process's own stamped session names.
@@ -5634,23 +5665,30 @@ pub fn stamped_session_seat() -> Option<Seat> {
 }
 
 /// The prompt line that names this conversation's seat, for a runner whose
-/// `ljos-mcp` is started without the session in its environment and so
-/// refuses a write that passes no `seat`. `session` is the id the hook
-/// payload carries, which names the conversation before any id the hook
-/// inherited. `None` when `LJOS_SEAT` names the seat for the server too,
-/// or this hook has no session of its own.
+/// `ljos-mcp` is started without the session in its environment. The
+/// conversation the hook call bound names it before any id the hook
+/// inherited from the shell that started the runner. `None` when
+/// `LJOS_SEAT` names the seat for the server too, or this hook has no
+/// session of its own.
 #[must_use]
-pub fn prompt_seat_line(session: Option<&str>) -> Option<String> {
-    if std::env::var("LJOS_SEAT").is_ok_and(|v| !v.trim().is_empty()) {
+pub fn prompt_seat_line() -> Option<String> {
+    let named = std::env::var("LJOS_SEAT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let harness = build_harness_hook();
+    // The build harness's agent host passes its server no LJOS_SEAT. The
+    // payload's session names the conversation; an LJOS_SEAT the harness
+    // inherited from its shell names it only when the payload binds none.
+    let seat = if harness {
+        call_cursor_conversation()
+            .filter(|id| !subagent_id(id))
+            .map(|id| session_seat_name("cursor", &id))
+            .or(named)?
+    } else if named.is_some() {
         return None;
-    }
-    let from_payload = session
-        .and_then(usable_session_id)
-        .filter(|id| !subagent_id(id))
-        .and_then(|id| Some(session_seat_name(marked_family()?, id)));
-    let seat = match from_payload {
-        Some(seat) => seat,
-        None => stamped_session_seat()?.seat,
+    } else {
+        stamped_session_seat()?.seat
     };
     Some(format!(
         "This conversation's seat is {seat}. Every ljos MCP write takes \
@@ -8685,8 +8723,19 @@ fn onboard_in_at_inner(
             h.skills = Some(dir.display().to_string());
         }
         if let Some(h) = &declared {
-            let server = server_path()?;
-            steps.push(register_step(h, &server, dry));
+            // A first onboard before ljos-mcp is installed still writes the
+            // rest, and names what is missing.
+            match server_path() {
+                Ok(server) => steps.push(register_step(h, &server, dry)),
+                Err(e) => steps.push(Step {
+                    what: "register".into(),
+                    detail: format!("{e:#}"),
+                    ok: false,
+                }),
+            }
+            if let Some(cfg) = &h.config {
+                steps.push(grok_config::onboard_step(&expand(cfg), dry));
+            }
             if let Some(dir) = &h.skills {
                 steps.push(write_skill(&expand(dir), dry));
             }
@@ -18932,10 +18981,26 @@ fn file_correction(call: &HookCall, key: &str) {
 pub const PACK_LINE: &str = "\
 The pack is packset, through use_tool, with no search_tool call first: \
 ljos__ljos_search {\"query\": \"...\"}, ljos__ljos_remember {\"text\": \"...\"}, \
-ljos__ljos_prefer {\"text\": \"...\"}. A runner that lists tool namespaces \
-instead takes CallDynamicTool with namespace ljos and toolName ljos_search, \
-ljos_remember or ljos_prefer. Search it before answering from memory. \
+ljos__ljos_prefer {\"text\": \"...\"}. Search it before answering from memory. \
 A lesson is remember. A standing choice is prefer.";
+
+/// [`PACK_LINE`] for a runner that lists its MCP tools by namespace.
+pub const NAMESPACE_PACK_LINE: &str = "\
+The pack is packset, through CallDynamicTool with namespace ljos: toolName \
+ljos_search {\"query\": \"...\"}, ljos_remember {\"text\": \"...\"}, \
+ljos_prefer {\"text\": \"...\"}. Search it before answering from memory. \
+A lesson is remember. A standing choice is prefer.";
+
+/// The pack line for the runner that spawned this hook: the build
+/// harness marks its hooks and reaches MCP tools by namespace.
+#[must_use]
+pub fn pack_line() -> &'static str {
+    if build_harness_hook() {
+        NAMESPACE_PACK_LINE
+    } else {
+        PACK_LINE
+    }
+}
 
 /// The note for a prompt Jev judged to carry instructions the person did not
 /// write: quoted logs, pages, issues or files that address the agent. Keyed
@@ -19878,6 +19943,14 @@ fn harness_rows() -> Vec<Habitat> {
             ok: true,
         });
     }
+    let now = subagent::now_ms();
+    for (runner, record) in proc_tree::prompt_origins() {
+        rows.push(Habitat {
+            name: "prompt origin",
+            state: proc_tree::prompt_origin_line(&runner, &record, now),
+            ok: true,
+        });
+    }
     for h in &all.harness {
         let skill = h
             .skills
@@ -19921,17 +19994,47 @@ fn harness_rows() -> Vec<Habitat> {
             if registered && h.name == "grok" {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
-                    let passed =
-                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains("XDG_RUNTIME_DIR"));
-                    if !passed {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let wanted = grok_config::wanted_env();
+                    let missing = grok_config::missing_env(&text, &wanted);
+                    if !wanted.is_empty() {
                         rows.push(Habitat {
-                            name: "runner mcp env",
-                            state: format!(
-                                "{}: the ljos server in {} is given no XDG_RUNTIME_DIR, so it cannot read the seat records the hooks write and names another seat, so add `XDG_RUNTIME_DIR = \"${{XDG_RUNTIME_DIR}}\"` under [mcp_servers.ljos.env].",
+                        name: "runner mcp env",
+                        state: if missing.is_empty() {
+                            format!(
+                                "{}: the ljos server in {} is given {}",
                                 h.name,
-                                path.display()
-                            ),
-                            ok: false,
+                                path.display(),
+                                wanted.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+                            )
+                        } else {
+                            format!(
+                                "{}: the ljos server in {} is not given {}, and its agent host passes no other environment, so it reads another seat, tracker or pack; run `ljos onboard --harness {}`.",
+                                h.name,
+                                path.display(),
+                                missing.join(", "),
+                                h.name
+                            )
+                        },
+                        ok: missing.is_empty(),
+                    });
+                    }
+                    if let Some(dir) = grok_config::wanted_skills() {
+                        let listed = grok_config::has_skill_path(&text, &dir);
+                        rows.push(Habitat {
+                            name: "runner skills path",
+                            state: if listed {
+                                format!("{}: reads skills from {}", h.name, dir.display())
+                            } else {
+                                format!(
+                                    "{}: [skills] paths in {} leaves out {}; run `ljos onboard --harness {}`.",
+                                    h.name,
+                                    path.display(),
+                                    dir.display(),
+                                    h.name
+                                )
+                            },
+                            ok: listed,
                         });
                     }
                 }
@@ -77738,30 +77841,72 @@ mod tests {
     }
 
     #[test]
+    fn each_runner_is_told_only_its_own_way_to_the_pack() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        std::env::remove_var("GROK_HOOK_EVENT");
+        assert_eq!(pack_line(), PACK_LINE);
+        std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
+        assert_eq!(pack_line(), NAMESPACE_PACK_LINE);
+        assert!(!pack_line().contains("use_tool"));
+        assert!(pack_line().contains("CallDynamicTool"));
+        std::env::remove_var("GROK_HOOK_EVENT");
+    }
+
+    #[test]
     fn the_prompt_names_the_seat_a_bare_server_needs() {
         let _env_read = crate::test_env_read_lock();
         let _g = env_guard();
+        struct Unbind;
+        impl Drop for Unbind {
+            fn drop(&mut self) {
+                rebind_call_conversation(CallConversation::Unbound);
+            }
+        }
+        rebind_call_conversation(CallConversation::Unbound);
+        let _unbind = Unbind;
         let id = "69ed415d-b080-4c0d-9fd7-aea5e7b332b9";
         std::env::set_var("CURSOR_CONVERSATION_ID", id);
         let seat = session_seat_name("cursor", id);
-        let line = prompt_seat_line(None).expect("a session names a seat");
+        let line = prompt_seat_line().expect("a session names a seat");
         assert!(line.contains(&format!("\"seat\": \"{seat}\"")), "{line}");
-        // The payload's session names the conversation; an id the hook
-        // inherited from the shell that started the runner does not.
-        let payload = "81b93f96-8f0a-4902-a5bd-50d5dcda4fa9";
-        std::env::set_var("CURSOR_AGENT", "1");
-        let line = prompt_seat_line(Some(payload)).expect("the payload names a seat");
-        let own = session_seat_name("cursor", payload);
-        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
-        // The build harness's hook carries a Claude compatibility variable
-        // beside its own mark; its shells name the cursor seat.
-        std::env::remove_var("CURSOR_AGENT");
+        // The build harness's payload names its conversation by session id
+        // and its hook carries a Claude compatibility variable; the bound
+        // conversation, not the id inherited from the shell, names the seat.
         std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/project");
         std::env::set_var("GROK_HOOK_EVENT", "user_prompt_submit");
-        let line = prompt_seat_line(Some(payload)).expect("the hook names a seat");
+        let payload = "81b93f96-8f0a-4902-a5bd-50d5dcda4fa9";
+        let raw = format!(
+            r#"{{"hookEventName":"user_prompt_submit","sessionId":"{payload}","prompt":"x","hook_event_name":"UserPromptSubmit","session_id":"{payload}"}}"#
+        );
+        let call = hook_call_as(&raw, Some("UserPromptSubmit"));
+        bind_call_conversation(&raw, &call);
+        assert_eq!(call_cursor_conversation().as_deref(), Some(payload));
+        let line = prompt_seat_line().expect("the hook names a seat");
+        let own = session_seat_name("cursor", payload);
         assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        // An LJOS_SEAT the harness inherited does not outrank the payload.
         std::env::set_var("LJOS_SEAT", "named");
-        assert_eq!(prompt_seat_line(Some(payload)), None);
+        let line = prompt_seat_line().expect("the payload names a seat");
+        assert!(line.contains(&format!("\"seat\": \"{own}\"")), "{line}");
+        std::env::remove_var("LJOS_SEAT");
+        // An unusable payload session binds nothing, and the id inherited
+        // from the shell does not name the seat in its place.
+        let unusable = raw.replace(payload, "null");
+        let call = hook_call_as(&unusable, Some("UserPromptSubmit"));
+        bind_call_conversation(&unusable, &call);
+        assert_ne!(call_cursor_conversation().as_deref(), Some(id));
+        assert_eq!(prompt_seat_line(), None);
+        // With no payload session, an LJOS_SEAT still reaches the model,
+        // since the harness's server is not given it.
+        std::env::set_var("LJOS_SEAT", "named");
+        let line = prompt_seat_line().expect("the harness's server has no LJOS_SEAT");
+        assert!(line.contains("\"seat\": \"named\""), "{line}");
+        std::env::remove_var("LJOS_SEAT");
+        std::env::remove_var("GROK_HOOK_EVENT");
+        std::env::set_var("LJOS_SEAT", "named");
+        assert_eq!(prompt_seat_line(), None);
+        rebind_call_conversation(CallConversation::Unbound);
         for key in [
             "CLAUDE_PROJECT_DIR",
             "GROK_HOOK_EVENT",
@@ -77780,6 +77925,7 @@ mod tests {
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
         let id = "5ba65bcd-6c2a-4eb0-812b-d9cf49bd175a";
         let seat = session_seat_name("cursor", id);
+        std::env::set_var("GROK_HOOK_EVENT", "pre_tool_use");
         assert!(!waiting_session_seat(&seat), "no call is waiting yet");
         let payload = format!(
             r#"{{"hook_event_name":"PreToolUse","session_id":"{id}","tool_name":"ljos__ljos_note","tool_use_id":"0_tool_1cc4d9fe","tool_input":{{"issue":"proj-aaaa","text":"x","seat":"{seat}"}}}}"#
@@ -77791,6 +77937,7 @@ mod tests {
             "cursor",
             "another-0000-4000-8000-000000000001"
         )));
+        std::env::remove_var("GROK_HOOK_EVENT");
     }
 
     #[test]

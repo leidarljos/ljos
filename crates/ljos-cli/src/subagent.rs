@@ -35,6 +35,13 @@ struct Call {
     /// The hook's ancestors, nearest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tree: Vec<Proc>,
+    /// The seat the hook's runner family and session name, for a
+    /// top-level MCP call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seat: Option<String>,
+    /// The tool an MCP call names, without its server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
 }
 
 fn root() -> PathBuf {
@@ -56,7 +63,7 @@ pub(crate) fn token(raw: &str) -> String {
         .collect()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -195,8 +202,39 @@ pub(crate) fn is_confirmed_seat_call(
     }
 }
 
+/// `SERVER__NAME`, the shape the build harness's hooks give an MCP tool,
+/// with no `mcp__` in front. Only read when `namespaced`: another runner's
+/// built-in tool could have the same shape.
+fn namespaced_tool(tool: &str, namespaced: bool) -> Option<(&str, &str)> {
+    if !namespaced || tool.starts_with("mcp__") {
+        return None;
+    }
+    let (server, name) = tool.rsplit_once("__")?;
+    (!server.is_empty() && !name.is_empty()).then_some((server, name))
+}
+
+/// [`mcp_prefixed_tool`], else [`namespaced_tool`] in a build-harness hook.
+fn server_tool(tool: &str, namespaced: bool) -> Option<(&str, &str)> {
+    mcp_prefixed_tool(tool).or_else(|| namespaced_tool(tool, namespaced))
+}
+
+/// The server and tool an MCP tool name carries in this hook's runner.
+#[must_use]
+pub(crate) fn server_prefixed_tool(tool: &str) -> Option<(&str, &str)> {
+    server_tool(tool, crate::build_harness_hook())
+}
+
 pub(crate) fn seat_call_matches(tool: &str, field: Option<&str>, keys: &BTreeSet<String>) -> bool {
-    if let Some((embedded, short)) = mcp_prefixed_tool(tool) {
+    seat_call_matches_as(tool, field, keys, crate::build_harness_hook())
+}
+
+fn seat_call_matches_as(
+    tool: &str,
+    field: Option<&str>,
+    keys: &BTreeSet<String>,
+    namespaced: bool,
+) -> bool {
+    if let Some((embedded, short)) = server_tool(tool, namespaced) {
         if !short.starts_with("ljos_") {
             return false;
         }
@@ -215,13 +253,14 @@ pub(crate) fn seat_call_matches(tool: &str, field: Option<&str>, keys: &BTreeSet
 /// vote binds to the agent on this call even when `SERVER` is not one
 /// the seat configured.
 fn seat_shaped_mcp_tool(tool: &str) -> bool {
-    mcp_prefixed_tool(tool).is_some_and(|(_, name)| name.starts_with("ljos_"))
+    server_tool(tool, crate::build_harness_hook())
+        .is_some_and(|(_, name)| name.starts_with("ljos_"))
 }
 
 fn is_any_seat_mcp_tool(tool: &str) -> bool {
     let tool = tool.trim();
     seat_shaped_mcp_tool(tool)
-        || tool.starts_with("ljos_")
+        || (tool.starts_with("ljos_") && !tool.contains("__"))
         || tool
             .strip_prefix("MCP:")
             .is_some_and(|rest| rest.starts_with("ljos_"))
@@ -233,8 +272,11 @@ pub fn payload_names_mcp_tool(input: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(input.trim()) else {
         return false;
     };
-    text(&v, &["tool_name", "toolName"])
-        .is_some_and(|name| name.starts_with("mcp__") || name.starts_with("MCP:"))
+    text(&v, &["tool_name", "toolName"]).is_some_and(|name| {
+        name.starts_with("mcp__")
+            || name.starts_with("MCP:")
+            || namespaced_tool(&name, crate::build_harness_hook()).is_some()
+    })
 }
 
 /// Leave what a hook payload says about its tool call. On `PreToolUse`,
@@ -273,12 +315,15 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
             if let Some(id) = crate::usable_session_id(s) {
                 let root = root();
                 let tree = crate::proc_tree::ancestors();
+                let top = agent.is_none() && !crate::subagent_id(id);
                 let found = Call {
                     session: id.to_string(),
                     agent: agent.clone().unwrap_or_default(),
                     argv: Vec::new(),
                     at: now_ms(),
                     tree,
+                    seat: top.then(|| crate::hook_session_seat(id)).flatten(),
+                    tool: Some(short_tool(&tool).to_string()),
                 };
                 if let Some(ref c) = call {
                     put(&mcp_path(&root, c), &found);
@@ -332,6 +377,8 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
                     argv,
                     at,
                     tree: tree.clone(),
+                    seat: None,
+                    tool: None,
                 };
                 put(&dir.join(format!("{call}.{i}.json")), &found);
             }
@@ -535,14 +582,70 @@ pub fn peek_recent_mcp_session() -> Option<String> {
     recent_mcp_session(false)
 }
 
-/// The top-level sessions of every MCP hook call still waiting for a
-/// server, under its call id or not, without taking any.
+/// The tool an MCP tool name names, without the server any shape of it
+/// carries.
+fn short_tool(tool: &str) -> &str {
+    let tool = tool.trim();
+    let tool = tool.strip_prefix("MCP:").unwrap_or(tool);
+    tool.rsplit_once("__").map_or(tool, |(_, name)| name)
+}
+
+/// A seat a hook recorded for a seatless write, and the record that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingSeat {
+    pub seat: String,
+    path: PathBuf,
+}
+
+impl WaitingSeat {
+    /// Use the record up, so one hook call seats at most one write.
+    pub fn take(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The seat for a seatless `tool` write: the one seat every MCP hook call
+/// for `tool` still waiting under this server's own runner names. None
+/// when any such call is a subagent's, names no seat, or names another
+/// seat, or when no hook recorded the call at all. The record stays until
+/// [`WaitingSeat::take`], for the seat check that follows.
 #[must_use]
-pub fn waiting_mcp_sessions() -> Vec<String> {
+pub fn lone_waiting_seat(tool: &str) -> Option<WaitingSeat> {
+    lone_waiting_seat_in(&root(), tool, now_ms(), &crate::proc_tree::ancestors())
+}
+
+fn lone_waiting_seat_in(root: &Path, tool: &str, now: u64, mine: &[Proc]) -> Option<WaitingSeat> {
+    let mut calls: Vec<(PathBuf, Call)> = waiting_mcp(&root.join("mcp"), now)
+        .into_iter()
+        .filter(|(_, c)| {
+            // The runner that ran the hook must be this server's own parent:
+            // a server a proxy or a nested runner started under it did not
+            // receive the call the hook saw.
+            c.tool.as_deref() == Some(tool)
+                && harness_of(c, mine)
+                    .is_some_and(|runner| mine.first().is_some_and(|p| p.same(runner)))
+        })
+        .collect();
+    let top = |c: &Call| c.agent.is_empty() && !crate::subagent_id(&c.session);
+    let seat = calls.first()?.1.seat.clone()?;
+    if !calls
+        .iter()
+        .all(|(_, c)| top(c) && c.seat.as_deref() == Some(seat.as_str()))
+    {
+        return None;
+    }
+    calls.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| b.0.cmp(&a.0)));
+    let (path, _) = calls.into_iter().next()?;
+    Some(WaitingSeat { seat, path })
+}
+
+/// The seats the top-level MCP hook calls still waiting for a server name.
+#[must_use]
+pub fn waiting_mcp_seats() -> Vec<String> {
     let mut found: Vec<String> = waiting_mcp(&root().join("mcp"), now_ms())
         .into_iter()
         .filter(|(_, c)| c.agent.is_empty() && !crate::subagent_id(&c.session))
-        .map(|(_, c)| c.session)
+        .filter_map(|(_, c)| c.seat)
         .collect();
     found.sort();
     found.dedup();
@@ -578,6 +681,28 @@ fn recent_mcp_session(consume: bool) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_build_harness_tool_name_is_read_with_its_server() {
+        let keys: BTreeSet<String> = ["ljos".to_string()].into();
+        assert_eq!(
+            namespaced_tool("ljos__ljos_note", true),
+            Some(("ljos", "ljos_note"))
+        );
+        assert_eq!(namespaced_tool("ljos__ljos_note", false), None);
+        assert_eq!(namespaced_tool("run_terminal_command", true), None);
+        assert_eq!(namespaced_tool("mcp__ljos__ljos_note", true), None);
+        assert!(seat_call_matches_as("ljos__ljos_note", None, &keys, true));
+        assert!(!seat_call_matches_as("other__ljos_note", None, &keys, true));
+        assert!(!seat_call_matches_as("ljos__search", None, &keys, true));
+        assert!(!seat_call_matches_as("ljos__ljos_note", None, &keys, false));
+        assert!(seat_call_matches_as(
+            "mcp__ljos__ljos_note",
+            None,
+            &keys,
+            false
+        ));
+    }
+
     fn claim_command_in(
         root: &Path,
         session: &str,
@@ -611,6 +736,8 @@ mod tests {
             argv: words(argv),
             at,
             tree: crate::proc_tree::ancestors(),
+            seat: None,
+            tool: None,
         }
     }
 
@@ -833,6 +960,79 @@ mod tests {
             claim_any_in(dir.path(), &argv, 2_000, &mine),
             Some(("sess-1".into(), "agent-a".into()))
         );
+    }
+
+    #[test]
+    fn a_seatless_write_takes_the_seat_of_the_one_conversation_calling() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mine = crate::proc_tree::ancestors();
+        let named = |session: &str, agent: &str, seat: Option<&str>, tool: &str| Call {
+            seat: seat.map(String::from),
+            tool: Some(tool.into()),
+            ..call(session, agent, "", 1_000)
+        };
+        let seat_in =
+            |dir: &Path| lone_waiting_seat_in(dir, "ljos_note", 2_000, &mine).map(|w| w.seat);
+        assert_eq!(seat_in(dir.path()), None);
+        put(
+            &mcp_path(dir.path(), "toolu_a"),
+            &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
+        );
+        put(
+            &mcp_path(dir.path(), "toolu_s"),
+            &named("sess-2", "", Some("cursor-bbbb"), "ljos_search"),
+        );
+        assert_eq!(seat_in(dir.path()).as_deref(), Some("cursor-aaaa"));
+        assert_eq!(
+            lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &[]),
+            None,
+            "a call under another runner seats nothing"
+        );
+        let mut deeper = vec![Proc {
+            pid: u32::MAX,
+            start: 0,
+            comm: "mcp-dispatch".into(),
+        }];
+        deeper.extend(mine.iter().cloned());
+        assert_eq!(
+            lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &deeper),
+            None,
+            "a server a proxy started under the runner did not get the call"
+        );
+        let taken = lone_waiting_seat_in(dir.path(), "ljos_note", 2_000, &mine).unwrap();
+        taken.take();
+        assert_eq!(seat_in(dir.path()), None, "a record seats one write");
+        for (i, rival) in [
+            named("sess-2", "", Some("cursor-bbbb"), "ljos_note"),
+            named("sess-1", "agent-a", Some("cursor-aaaa"), "ljos_note"),
+            named("sess-3", "", None, "ljos_note"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            put(
+                &mcp_path(dir.path(), "toolu_a"),
+                &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
+            );
+            put(&mcp_path(dir.path(), &format!("toolu_r{i}")), &rival);
+            assert_eq!(seat_in(dir.path()), None, "rival {i}");
+        }
+        // A record past its time seats nothing, and the scan drops it.
+        let old = tempfile::tempdir().unwrap();
+        put(
+            &mcp_path(old.path(), "toolu_a"),
+            &named("sess-1", "", Some("cursor-aaaa"), "ljos_note"),
+        );
+        assert_eq!(
+            lone_waiting_seat_in(old.path(), "ljos_note", 1_000 + MCP_CALL_TTL_MS + 1, &mine),
+            None
+        );
+        assert_eq!(seat_in(old.path()), None);
+        assert_eq!(short_tool("ljos__ljos_note"), "ljos_note");
+        assert_eq!(short_tool("mcp__ljos__ljos_note"), "ljos_note");
+        assert_eq!(short_tool("MCP:ljos_note"), "ljos_note");
     }
 
     #[test]
