@@ -1214,8 +1214,8 @@ enum Cmd {
     /// spelled `go` does not count as that alias. It is the encoder's first
     /// hit at cosine 0.66 or more and shares a query term such as `0.13.8`,
     /// `ox`, `pr`, `ci`, `go`, `test`, or `error`. It shares only a weak topic
-    /// word, such as `file` or
-    /// `note`, with a query that also names a distinctive term, at cosine 0.80
+    /// word, such as `file`, `note`, or `review`, with a query that also
+    /// names a distinctive term, at cosine 0.80
     /// or more. It shares no query word and is the encoder's first hit at
     /// cosine 0.80 or more, or it shares an alias at that cosine on any rank.
     /// On a query made only of weak words, this seat's covered topic-word row
@@ -1260,12 +1260,14 @@ enum Cmd {
     /// too, and the line names `ljos remember "LESSON"`.
     /// `--json` adds `suggestion`
     /// with the command the line names, and leaves the other fields as they
-    /// are. A row that does not name a subject word is left out when its
-    /// score is under `--min-score`. A score runs from 0 to 100. On a search
+    /// are. On a search of now or a dated `--as-of` search, with `--min-score`
+    /// above 0, one row that stays out is this seat's lesson that shares no
+    /// query term, carries no cosine, and scores under `--min-score`. A score
+    /// runs from 0 to 100. On a search
     /// of now, at the default floor, a row that shares only a stopword is
     /// left out. At that floor, when the query also names a distinctive
     /// term,
-    /// a row that shares only a weak topic word, such as `file` or `note`,
+    /// a row that shares only a weak topic word, such as `file`, `note`, or `review`,
     /// stays off under cosine 0.66 for this seat and under 0.80 for another
     /// seat. On a query
     /// made only of weak words, this seat's covered topic-word row stays
@@ -1281,12 +1283,11 @@ enum Cmd {
     /// cosine 0.66 even at
     /// `--min-score 0`. It stays when its text shares a topic word and it is
     /// filed on the current ticket's project or a project the query names.
-    /// `drop_weak_cross_seat` still applies. On a
-    /// meaning ranking, a dated `--as-of` search does
-    /// not read the cosine, so that line does not keep such a row. A word
-    /// ranking skips `drop_weak_cross_seat`. When that floor removes every
-    /// row, the line is `No relevant matches for "QUERY".` and it names
-    /// `--min-score 0`.
+    /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
+    /// `--as-of` search carries no cosine, so that line does not keep such
+    /// a row. A word ranking skips `drop_weak_cross_seat`. When that floor
+    /// removes every row, the line is `No relevant matches for "QUERY".`
+    /// and it names `--min-score 0`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
     /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
     /// When it answers, the rows are ranked by meaning. When it stays
@@ -1337,7 +1338,7 @@ enum Cmd {
         /// Read the memory store as it stood at this time (YYYY-MM-DD or RFC 3339): what the seat knew then, withdrawn memories included, later ones left out.
         #[arg(long, value_name = "TIME")]
         as_of: Option<String>,
-        /// What held in the world on this day (YYYY-MM-DD): claims whose validity window excludes it are left out. Without it, today; `--valid-at any` keeps every window.
+        /// What was true in the world on this day (YYYY-MM-DD): claims whose validity window excludes it are left out. Without it, today; `--valid-at any` keeps every window.
         #[arg(long, value_name = "DATE")]
         valid_at: Option<String>,
         /// Open with how the rows are ordered and what the checks mean.
@@ -1365,8 +1366,8 @@ enum Cmd {
         /// seat's row that does not name the subject stays off under cosine
         /// 0.66 even at 0. It stays when its text shares a topic word and it is
         /// filed on the current ticket's project or a project the query names.
-        /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
-        /// `--as-of` search does not read the cosine, so that line does not
+        /// `drop_weak_cross_seat` still applies. On a meaning ranking, a
+        /// dated `--as-of` search carries no cosine, so that line does not
         /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
         #[arg(long, value_name = "SCORE", default_value = "34")]
         min_score: f64,
