@@ -341,10 +341,12 @@ pub(crate) fn clock_left() -> Option<Duration> {
     clock_deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
-/// A search or island read in this clock already went quiet, or the clock
-/// is spent. Later reads must not wait it out again.
+/// A memory call timed out or went quiet.
+///
+/// `doctor_seat` spends the sitting pack clock while it probes the seat.
+/// `search_stalled` stays false through that time when every pack call answered.
 pub(crate) fn search_stalled() -> bool {
-    pack_quiet() || clock_deadline().is_some_and(|deadline| Instant::now() >= deadline)
+    pack_quiet() || pack_timed_out()
 }
 
 pub(crate) fn error_is_timeout(err: &Error) -> bool {
@@ -960,6 +962,9 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
         ShedKind::Read
     };
     note_shed(&line, kind);
+    if deadline {
+        note_pack_timeout();
+    }
     Error::Unavailable(line)
 }
 
@@ -978,12 +983,15 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
 thread_local! {
     static PACK_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static QUIET_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACK_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(test))]
 static PACK_QUIET: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static QUIET_HELD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(test))]
+static PACK_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Remember one quiet pack for the reads this guard covers.
 pub struct QuietPack;
@@ -997,12 +1005,14 @@ impl QuietPack {
         QUIET_HELD.with(|held| {
             if held.get() == 0 {
                 PACK_QUIET.with(|quiet| quiet.set(false));
+                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
             }
             held.set(held.get().saturating_add(1));
         });
         #[cfg(not(test))]
         if QUIET_HELD.fetch_add(1, Ordering::AcqRel) == 0 {
             PACK_QUIET.store(false, Ordering::Relaxed);
+            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
         }
         Self
     }
@@ -1016,11 +1026,13 @@ impl Drop for QuietPack {
             held.set(left);
             if left == 0 {
                 PACK_QUIET.with(|quiet| quiet.set(false));
+                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
             }
         });
         #[cfg(not(test))]
         if QUIET_HELD.fetch_sub(1, Ordering::AcqRel) == 1 {
             PACK_QUIET.store(false, Ordering::Relaxed);
+            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -1055,6 +1067,31 @@ fn mark_pack_quiet() {
     PACK_QUIET.with(|quiet| quiet.set(true));
     #[cfg(not(test))]
     PACK_QUIET.store(true, Ordering::Relaxed);
+}
+
+/// A pack call in this process timed out. Cleared with [`QuietPack`].
+fn pack_timed_out() -> bool {
+    #[cfg(test)]
+    {
+        PACK_TIMED_OUT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        PACK_TIMED_OUT.load(Ordering::Relaxed)
+    }
+}
+
+/// Record that a pack call timed out.
+fn note_pack_timeout() {
+    #[cfg(test)]
+    PACK_TIMED_OUT.with(|timed_out| timed_out.set(true));
+    #[cfg(not(test))]
+    PACK_TIMED_OUT.store(true, Ordering::Relaxed);
+}
+
+/// An armed pack clock has passed its deadline.
+fn clock_already_spent() -> bool {
+    clock_deadline().is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// The tool call's own bound is spent. A shorter read, one atom inside
@@ -1131,6 +1168,7 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     if side_budget_spent() {
         return Err(budget_spent());
     }
+    let was_spent = clock_already_spent();
     let started = Instant::now();
     let result = connect_once(addr, timeout);
     // A connect that returns a socket is the pack accepting. Time spent
@@ -1143,6 +1181,9 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
         // socket. Quiet starts once this clock is spent.
         if io_is_quiet(err) && clock_is_spent() {
             mark_pack_quiet();
+        }
+        if io_is_quiet(err) && !was_spent {
+            note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
     }
@@ -2419,6 +2460,7 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> st
     if side_budget_spent() {
         return Err(budget_spent());
     }
+    let was_spent = clock_already_spent();
     let started = Instant::now();
     let result = send_once(live, origin, call, timeout);
     // An answer is not charged. A read that ends without one means the
@@ -2428,6 +2470,9 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> st
     if let Err(err) = &result {
         if io_is_quiet(err) {
             mark_pack_quiet();
+        }
+        if io_is_quiet(err) && !was_spent {
+            note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
     }
