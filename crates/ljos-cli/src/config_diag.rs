@@ -342,6 +342,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_CONSENSUS_WIRE",
+        default: "unset; capnp for native binary",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_DEBUG",
         default: "unset",
         group: "ljos",
@@ -404,6 +409,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_HOOKD",
         default: "on",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_HOOKD_WIRE",
+        default: "capnp",
         group: "ljos",
     },
     Var {
@@ -679,6 +689,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_PANE_TOOL",
         default: "the first tool that answers",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_POLICYD_WIRE",
+        default: "unset; capnp for native binary",
         group: "ljos",
     },
     Var {

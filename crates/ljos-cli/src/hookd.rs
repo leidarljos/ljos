@@ -278,6 +278,37 @@ fn wait_turn() -> Result<(Held, u64), String> {
     flight(&dir, deadline)
 }
 
+fn hookd_capnp_path(sock: &Path) -> PathBuf {
+    sock.with_extension("capnp")
+}
+
+fn write_capnp_marker(sock: &Path, ino: u64) {
+    let path = hookd_capnp_path(sock);
+    if let Some(mut file) = open_lock(&path) {
+        let _ = file.set_len(0);
+        let _ = file.write_all(format!("{ino}\n").as_bytes());
+    }
+}
+
+fn server_supports_capnp(sock: &Path) -> bool {
+    if let Ok(raw) = std::env::var("LJOS_HOOKD_WIRE") {
+        let mode = raw.trim();
+        if mode.eq_ignore_ascii_case("text") || mode.eq_ignore_ascii_case("legacy") {
+            return false;
+        }
+        if mode.eq_ignore_ascii_case("capnp") {
+            return true;
+        }
+    }
+    let Some(sock_ino) = std::fs::metadata(sock).ok().map(|m| m.ino()) else {
+        return false;
+    };
+    std::fs::read_to_string(hookd_capnp_path(sock))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|advertised| advertised == sock_ino)
+}
+
 fn ask(sock: &Path, deadline: Instant) -> Result<(Held, u64), Ask> {
     let mut stream = UnixStream::connect(sock).map_err(|_| Ask::NoServer)?;
     let left = deadline.saturating_duration_since(Instant::now());
@@ -290,14 +321,55 @@ fn ask(sock: &Path, deadline: Instant) -> Result<(Held, u64), Ask> {
     // The server answers `late` at the deadline itself; the margin is for
     // a server that stopped answering.
     let _ = stream.set_read_timeout(Some(left + Duration::from_millis(250)));
-    writeln!(stream, "wait {}", left.as_millis()).map_err(|_| Ask::NoServer)?;
-    let mut line = String::new();
+    let wait_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+    if server_supports_capnp(sock) {
+        let payload = crate::wire::encode_hookd_request(wait_ms).map_err(|_| Ask::NoServer)?;
+        crate::wire::write_frame(&mut stream, &payload).map_err(|_| Ask::NoServer)?;
+    } else {
+        writeln!(stream, "wait {wait_ms}").map_err(|_| Ask::NoServer)?;
+    }
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| Ask::NoServer)?);
-    match reader.read_line(&mut line) {
+    let mut first = [0u8; 1];
+    match reader.read(&mut first) {
         // A server that went away before it answered: the remaining
         // budget goes to the single-flight lock.
         Ok(0) => Err(Ask::NoServer),
         Ok(_) => {
+            if first[0] == crate::wire::FRAME_MAGIC[0] {
+                let mut rest = [0u8; 3];
+                if reader.read_exact(&mut rest).is_err() {
+                    return Err(Ask::NoServer);
+                }
+                let magic = [first[0], rest[0], rest[1], rest[2]];
+                if crate::wire::is_frame_magic(&magic) {
+                    let payload = crate::wire::read_frame_after_magic(&mut reader)
+                        .map_err(|_| Ask::NoServer)?;
+                    let reply = crate::wire::decode_hookd_response(&payload).map_err(|_| {
+                        Ask::Refused(format!(
+                            "no slot came free within {} ms",
+                            admit_budget().as_millis()
+                        ))
+                    })?;
+                    return match reply {
+                        crate::wire::HookdReply::Go(waited) => Ok((Held::Slot(stream), waited)),
+                        crate::wire::HookdReply::Full(waiting) => Err(Ask::Refused(format!(
+                            "{waiting} hook calls are already waiting for a slot"
+                        ))),
+                        crate::wire::HookdReply::Late => Err(Ask::Refused(format!(
+                            "no slot came free within {} ms",
+                            admit_budget().as_millis()
+                        ))),
+                    };
+                }
+            }
+            let mut raw = vec![first[0]];
+            if reader.read_until(b'\n', &mut raw).is_err() {
+                return Err(Ask::Refused(format!(
+                    "the hook server did not answer within {} ms",
+                    admit_budget().as_millis()
+                )));
+            }
+            let line = String::from_utf8_lossy(&raw);
             let mut words = line.split_whitespace();
             match (words.next(), words.next()) {
                 (Some("go"), waited) => Ok((
@@ -341,8 +413,16 @@ fn open_lock(path: &Path) -> Option<std::fs::File> {
 }
 
 fn try_flock(file: &std::fs::File) -> bool {
-    // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    loop {
+        // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return false;
+    }
 }
 
 /// Start `ljos hookd` unless another call is starting one. The returned
@@ -584,17 +664,14 @@ impl Gate {
 
     /// One call: queue it, hand it a slot in order, and take the slot back
     /// when the caller closes the socket, exits or holds it past [`HOLD`].
+    /// Speaks framed Cap'n Proto (`LJCP`) when the client opens with that
+    /// magic prefix, and falls back to legacy line text otherwise.
     fn serve(&self, stream: &UnixStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut line = String::new();
-        if BufReader::new(stream).read_line(&mut line).is_err() {
+        let Some((raw_ms, capnp_wire)) = read_hookd_request(stream) else {
             return;
-        }
-        let ms = line
-            .strip_prefix("wait ")
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(ADMIT_MS)
-            .min(crate::CURSOR_GATE_DEADLINE_MS);
+        };
+        let ms = raw_ms.min(crate::CURSOR_GATE_DEADLINE_MS);
         let asked = Instant::now();
         let deadline = asked + Duration::from_millis(ms);
         let mut turns = self.lock();
@@ -602,7 +679,11 @@ impl Gate {
         if turns.queue.len() >= self.cap {
             let waiting = turns.queue.len();
             drop(turns);
-            let _ = writeln!(&mut &*stream, "full {waiting}");
+            let _ = write_hookd_reply(
+                stream,
+                capnp_wire,
+                crate::wire::HookdReply::Full(u64::try_from(waiting).unwrap_or(u64::MAX)),
+            );
             return;
         }
         let ticket = turns.next;
@@ -619,7 +700,7 @@ impl Gate {
                 turns.queue.retain(|t| *t != ticket);
                 drop(turns);
                 self.moved.notify_all();
-                let _ = writeln!(&mut &*stream, "late");
+                let _ = write_hookd_reply(stream, capnp_wire, crate::wire::HookdReply::Late);
                 return;
             }
             turns = self
@@ -630,8 +711,8 @@ impl Gate {
         }
         drop(turns);
         self.moved.notify_all();
-        let waited = asked.elapsed().as_millis();
-        if writeln!(&mut &*stream, "go {waited}").is_ok() {
+        let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if write_hookd_reply(stream, capnp_wire, crate::wire::HookdReply::Go(waited)).is_ok() {
             // One deadline for every read. Interrupted is tried again
             // against the time left. End of file and a real error,
             // including the hold timeout, still release the slot.
@@ -642,6 +723,62 @@ impl Gate {
         turns.last = Instant::now();
         drop(turns);
         self.moved.notify_all();
+    }
+}
+
+fn read_hookd_request(stream: &UnixStream) -> Option<(u64, bool)> {
+    let mut reader = BufReader::new(stream);
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return None;
+    }
+    if first[0] == crate::wire::FRAME_MAGIC[0] {
+        let mut rest = [0u8; 3];
+        if reader.read_exact(&mut rest).is_err() {
+            return None;
+        }
+        let magic = [first[0], rest[0], rest[1], rest[2]];
+        if crate::wire::is_frame_magic(&magic) {
+            let payload = crate::wire::read_frame_after_magic(&mut reader).ok()?;
+            let ms = crate::wire::decode_hookd_request(&payload).ok()?;
+            return Some((ms, true));
+        }
+        let mut raw = magic.to_vec();
+        let _ = reader.read_until(b'\n', &mut raw);
+        let line = String::from_utf8_lossy(&raw);
+        let ms = line
+            .strip_prefix("wait ")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(ADMIT_MS);
+        return Some((ms, false));
+    }
+    let mut raw = vec![first[0]];
+    if reader.read_until(b'\n', &mut raw).is_err() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&raw);
+    let ms = line
+        .strip_prefix("wait ")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(ADMIT_MS);
+    Some((ms, false))
+}
+
+fn write_hookd_reply(
+    mut stream: &UnixStream,
+    capnp_wire: bool,
+    reply: crate::wire::HookdReply,
+) -> std::io::Result<()> {
+    if capnp_wire {
+        let payload = crate::wire::encode_hookd_response(reply)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        crate::wire::write_frame(&mut stream, &payload)
+    } else {
+        match reply {
+            crate::wire::HookdReply::Go(waited) => writeln!(stream, "go {waited}"),
+            crate::wire::HookdReply::Full(waiting) => writeln!(stream, "full {waiting}"),
+            crate::wire::HookdReply::Late => writeln!(stream, "late"),
+        }
     }
 }
 
@@ -714,6 +851,7 @@ pub fn serve() -> i32 {
     )]
     let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     let ino = std::fs::metadata(&sock).map(|m| m.ino()).unwrap_or(0);
+    write_capnp_marker(&sock, ino);
     // The binary this server runs. An install replaces the file under its
     // path; the server then exits as soon as no call holds or waits for a
     // slot, and the next call starts one from the installed binary.
@@ -743,6 +881,7 @@ pub fn serve() -> i32 {
                 .is_some_and(|path| binary_stamp(path) != exe_stamp);
             if gate.idle() || (replaced && gate.drained()) {
                 let _ = std::fs::remove_file(&sock);
+                let _ = std::fs::remove_file(hookd_capnp_path(&sock));
                 std::process::exit(0);
             }
         });
@@ -1119,5 +1258,124 @@ mod tests {
                 started.elapsed().as_millis()
             ),
         }
+    }
+
+    #[test]
+    fn capnp_framed_gate_serves_go_full_and_late() {
+        let _env_read = crate::test_env_read_lock();
+        let gate = Arc::new(Gate {
+            turns: Mutex::new(Turns {
+                running: 0,
+                queue: std::collections::VecDeque::new(),
+                next: 0,
+                last: Instant::now(),
+            }),
+            moved: Condvar::new(),
+            slots: 1,
+            cap: 1,
+        });
+        let read_capnp_reply = |stream: &UnixStream| -> crate::wire::HookdReply {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut magic = [0u8; 4];
+            reader.read_exact(&mut magic).unwrap();
+            assert!(crate::wire::is_frame_magic(&magic));
+            let payload = crate::wire::read_frame_after_magic(&mut reader).unwrap();
+            crate::wire::decode_hookd_response(&payload).unwrap()
+        };
+        let send_capnp_wait = |stream: &UnixStream, wait_ms: u64| {
+            let mut w = stream;
+            let payload = crate::wire::encode_hookd_request(wait_ms).unwrap();
+            crate::wire::write_frame(&mut w, &payload).unwrap();
+        };
+
+        let (c1, s1) = UnixStream::pair().unwrap();
+        let g1 = Arc::clone(&gate);
+        let t1 = std::thread::spawn(move || g1.serve(&s1));
+        send_capnp_wait(&c1, 500);
+        assert!(matches!(
+            read_capnp_reply(&c1),
+            crate::wire::HookdReply::Go(_)
+        ));
+
+        let (c2, s2) = UnixStream::pair().unwrap();
+        let g2 = Arc::clone(&gate);
+        let t2 = std::thread::spawn(move || g2.serve(&s2));
+        send_capnp_wait(&c2, 10);
+        assert_eq!(read_capnp_reply(&c2), crate::wire::HookdReply::Late);
+        drop(c2);
+        let _ = t2.join();
+
+        let (c3, s3) = UnixStream::pair().unwrap();
+        let (c4, s4) = UnixStream::pair().unwrap();
+        let g3 = Arc::clone(&gate);
+        let g4 = Arc::clone(&gate);
+        let t3 = std::thread::spawn(move || g3.serve(&s3));
+        send_capnp_wait(&c3, 2000);
+        // Wait briefly for c3 to enter the single queue slot before sending c4.
+        std::thread::sleep(Duration::from_millis(20));
+        let t4 = std::thread::spawn(move || g4.serve(&s4));
+        send_capnp_wait(&c4, 2000);
+        assert!(matches!(
+            read_capnp_reply(&c4),
+            crate::wire::HookdReply::Full(_)
+        ));
+        drop(c4);
+        let _ = t4.join();
+        drop(c1);
+        let _ = t1.join();
+        assert!(matches!(
+            read_capnp_reply(&c3),
+            crate::wire::HookdReply::Go(_)
+        ));
+        drop(c3);
+        let _ = t3.join();
+    }
+
+    #[test]
+    fn ask_uses_text_for_legacy_socket_and_capnp_when_advertised() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hookd.sock");
+
+        // Legacy/mock text listener without hookd.capnp marker: client must speak UTF-8 text.
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(!server_supports_capnp(&sock));
+        let legacy_server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(
+                line.starts_with("wait "),
+                "expected text wait, got {line:?}"
+            );
+            writeln!(stream, "full 2").unwrap();
+        });
+        let res = ask(&sock, Instant::now() + Duration::from_secs(2));
+        assert!(
+            matches!(res, Err(Ask::Refused(ref why)) if why.contains("2 hook calls")),
+            "unexpected legacy reply"
+        );
+        let _ = legacy_server.join();
+        let _ = std::fs::remove_file(&sock);
+
+        // Cap'n Proto-advertising listener with matching inode marker: client must speak LJCP.
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ino = std::fs::metadata(&sock).unwrap().ino();
+        write_capnp_marker(&sock, ino);
+        assert!(server_supports_capnp(&sock));
+        let capnp_server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let Some((ms, is_capnp)) = read_hookd_request(&stream) else {
+                panic!("server failed to decode capnp request");
+            };
+            assert!(is_capnp, "client did not send Cap'n Proto frame");
+            assert!(ms > 0);
+            write_hookd_reply(&stream, true, crate::wire::HookdReply::Go(7)).unwrap();
+        });
+        let res = ask(&sock, Instant::now() + Duration::from_secs(2));
+        assert!(matches!(res, Ok((_, 7))), "unexpected capnp reply");
+        let _ = capnp_server.join();
     }
 }

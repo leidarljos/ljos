@@ -210,8 +210,16 @@ fn flock(file: &std::fs::File, wait: bool) -> bool {
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
-    // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
-    unsafe { libc::flock(file.as_raw_fd(), how) == 0 }
+    loop {
+        // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
+        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return false;
+    }
 }
 
 /// Start `ljos hook --drain` unless one runs. A drainer that runs looks

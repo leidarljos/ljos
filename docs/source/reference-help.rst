@@ -59,6 +59,9 @@ They still run.
              
              [alias: --do-cargo-check]
 
+         --capnp
+             Write the report as a binary Cap'n Proto DoctorReport message on stdout
+
      -h, --help
              Print help (see a summary with '-h')
 

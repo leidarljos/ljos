@@ -2429,6 +2429,9 @@ enum Cmd {
         /// Any other rule stays a warning, and without this flag the exit stays 0.
         #[arg(long)]
         fail_on_deny: bool,
+        /// Write the verdict as a binary Cap'n Proto PolicyOutput message on stdout.
+        #[arg(long)]
+        capnp: bool,
         /// The command to judge. Put `--` before it when the command has flags of its own.
         argv: Vec<String>,
     },
@@ -2604,6 +2607,9 @@ enum Cmd {
         /// Query https://index.crates.io/ for published versions of seat crates (cached for 24h under $XDG_CACHE_HOME/ljos). Do not pass this in scripts, loops, CI, or ephemeral hosts.
         #[arg(long = "check-crates", visible_alias = "do-cargo-check")]
         check_crates: bool,
+        /// Write the report as a binary Cap'n Proto DoctorReport message on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Open the due, claims and trust window.
     ///
@@ -8115,7 +8121,11 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell_raw!("{}", ljos_cli::user_rules::format_list());
             }
         }
-        Cmd::Policy { argv, fail_on_deny } => {
+        Cmd::Policy {
+            argv,
+            fail_on_deny,
+            capnp,
+        } => {
             if argv.is_empty() {
                 ljos_cli::say!(
                     "policy: pass the command to check, so run `ljos policy -- git push --force`."
@@ -8123,7 +8133,25 @@ fn run_command() -> Result<()> {
                 std::process::exit(USAGE_STATUS);
             }
             let text = policy_with_memory(&argv)?;
-            ljos_cli::emit_raw!("{text}");
+            if capnp {
+                let denied = ljos_cli::answer_denies(&text);
+                let verdict = if denied {
+                    "deny"
+                } else if text.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed.starts_with("warn:")
+                        || trimmed.starts_with("warn\t")
+                        || trimmed.starts_with("allow\twarn\t")
+                }) {
+                    "warn"
+                } else {
+                    "allow"
+                };
+                let bytes = ljos_cli::wire::encode_policy_output(denied, verdict, &text)?;
+                ljos_cli::output::emit_bytes(&bytes)?;
+            } else {
+                ljos_cli::emit_raw!("{text}");
+            }
             if ljos_cli::shell_exit(fail_on_deny, &text) != 0 {
                 std::process::exit(1);
             }
@@ -8279,7 +8307,7 @@ fn run_command() -> Result<()> {
                 // stays off stdout.
                 let mut said = Vec::new();
                 for step in steps.iter().chain(&panel) {
-                    let captured = run_captured(step.bin, &step.args)?;
+                    let captured = ljos_cli::run_consensus_step(step)?;
                     if !captured.stderr.is_empty() {
                         ljos_cli::say_raw!("{}", captured.stderr);
                     }
@@ -8352,7 +8380,7 @@ fn run_command() -> Result<()> {
                 // The model settle still runs, so a stall is the same wait
                 // the call deadline already names. The page a person reads
                 // is the tracker's weighted settle when that command answers.
-                let said = run_captured(step.bin, &step.args)?;
+                let said = ljos_cli::run_consensus_step(&step)?;
                 if on_path("vissue") && !tracker_in_steps && !printed_tracker {
                     if let Ok(tracker) =
                         ljos_cli::consensus_steps_anchored(&id, false, true, &trust, &personas)
@@ -8400,7 +8428,7 @@ fn run_command() -> Result<()> {
                 }
                 // The rows name every voter on the topic; beside this
                 // settle only the issue's voters are read.
-                let said = run_captured(step.bin, &step.args)?;
+                let said = ljos_cli::run_consensus_step(&step)?;
                 let voters = ljos_cli::voters_of(&ballots);
                 match ljos_cli::standing_in_words(&said.stdout, &voters) {
                     Some(words) => ljos_cli::tell_raw!("{}", words),
@@ -8425,8 +8453,22 @@ fn run_command() -> Result<()> {
             ljos_cli::tell!("{}", ljos_cli::atom_out(&v, false)?);
         }
         Cmd::Doctor {
-            all, check_crates, ..
+            all,
+            check_crates,
+            capnp,
+            ..
         } => {
+            if capnp {
+                let rows = ljos_cli::doctor_stream_with_registry(check_crates, |_| {});
+                let ok = healthy(&rows);
+                let summary = ljos_cli::doctor_summary(&rows);
+                let bytes = ljos_cli::wire::encode_doctor_report(ok, &summary, &rows)?;
+                ljos_cli::output::emit_bytes(&bytes)?;
+                if !ok {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             // Rows go out as each check finishes. `--all` prints every row.
             // `--verbose` is that flag. Plain `ljos doctor` (`--offline` by
             // default) and `ljos_doctor` over MCP never call crates.io; pass

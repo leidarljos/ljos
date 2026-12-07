@@ -540,6 +540,20 @@ pub fn call_read(id: &RequestId) {
     }
 }
 
+/// Remove a cancelled tool call from the in-flight set and wake the stdin
+/// reader if no calls remain.
+pub fn call_cancelled(id: &RequestId) {
+    let mut calls = in_flight();
+    if let Some(pos) = calls.iter().position(|queued| queued == id) {
+        calls.swap_remove(pos);
+    }
+    let settled = calls.is_empty();
+    drop(calls);
+    if settled {
+        wake_reader();
+    }
+}
+
 /// One tool call between the line being read and its answer being built.
 pub struct InFlight(RequestId);
 

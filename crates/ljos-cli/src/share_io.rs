@@ -267,9 +267,16 @@ fn lock_open(path: &Path, create: bool) -> IoResult<std::fs::File> {
     )]
     let file = opts.open(path)?;
     // SAFETY: flock on a descriptor this function owns and returns.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(IoError::last_os_error());
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = IoError::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
     }
     Ok(file)
 }

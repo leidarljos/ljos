@@ -350,7 +350,7 @@ fn ticket_id(word: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
         && project
             .bytes()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-' || b == b'_')
         && project.bytes().any(|b| b.is_ascii_lowercase())
 }
 
@@ -616,5 +616,6 @@ mod tests {
         assert!(!ticket_id("-ab"));
         assert!(ticket_id("demo-2f5j"));
         assert!(ticket_id("my-app-ab12"));
+        assert!(ticket_id("my_app-ab12"));
     }
 }
