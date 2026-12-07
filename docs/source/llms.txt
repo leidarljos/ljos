@@ -1,0 +1,14 @@
+# ljos
+
+> Seat CLI and MCP server coordinating vissue, packset, deedar, claimdag, consensus, and argv policy checks.
+
+## Documentation
+
+- [Getting Started](https://leidarljos.github.io/ljos/getting-started.html): Installation and initial seat setup
+- [How-to Guides](https://leidarljos.github.io/ljos/howto.html): Sittings, notes, deeds, ballots, and finishing work
+- [Reference](https://leidarljos.github.io/ljos/reference.html): CLI commands, MCP tools, and seat configuration
+- [Explanation](https://leidarljos.github.io/ljos/explanation.html): Five-habitat memory architecture and argv policy law
+
+## Full Context
+
+- [llms-full.txt](https://leidarljos.github.io/ljos/llms-full.txt): Extended overview of ljos workflows and stores
