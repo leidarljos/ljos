@@ -1324,7 +1324,7 @@ fn a_new_seat_follows_the_readme_and_getting_started() {
         stood_in_for_install,
         "the docs no longer tell a new seat to run install.sh"
     );
-    registry::assert_only_registry(&seat.bin(), "the README and getting started");
+    registry::assert_no_network(&seat.bin(), "the README and getting started");
 }
 
 /// Two votes typed in one shell count as two names. The settle this prints
@@ -1415,7 +1415,11 @@ fn an_unreachable_crates_io_row_names_the_next_command() {
         assert_eq!(code, 0, "{line}\n{output}");
     }
     let limit = budget("ljos doctor");
-    let (_, output, elapsed) = seat.run("ljos doctor", &cwd, limit);
+    let (_, output, elapsed) = seat.run(
+        "LJOS_REGISTRY_CHECK=on ljos doctor --check-crates",
+        &cwd,
+        limit,
+    );
     assert!(
         elapsed <= limit,
         "doctor took {}s:\n{output}",
@@ -1427,7 +1431,11 @@ fn an_unreachable_crates_io_row_names_the_next_command() {
         .unwrap_or_else(|| panic!("no crates.io row:\n{output}"));
     assert!(row.contains("version check was skipped"), "{row}");
     assert!(names_next(&row), "{row}");
-    assert_plain("crates.io unreachable: doctor", "ljos doctor", &output);
+    assert_plain(
+        "crates.io unreachable: doctor --check-crates",
+        "ljos doctor --check-crates",
+        &output,
+    );
 }
 
 #[test]
@@ -1596,5 +1604,5 @@ fn a_confused_order_stays_plain() {
             limit,
         );
     }
-    registry::assert_only_registry(&seat.bin(), "a confused order");
+    registry::assert_no_network(&seat.bin(), "a confused order");
 }

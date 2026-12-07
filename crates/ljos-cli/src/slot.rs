@@ -3548,6 +3548,7 @@ mod tests {
 
     #[test]
     fn stream_contains_matches_across_chunk_boundary_and_respects_abort() {
+        let _env_read = crate::test_env_read_lock();
         use std::sync::atomic::{AtomicBool, Ordering};
         let needle = b"Note: \"slot: ";
         let mut data = vec![b'a'; 20];

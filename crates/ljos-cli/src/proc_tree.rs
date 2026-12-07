@@ -2323,6 +2323,7 @@ mod tests {
 
     #[test]
     fn a_runner_over_its_own_agent_host_is_not_another_runner() {
+        let _env_read = crate::test_env_read_lock();
         let at = |pid: u32, comm: &str, runner: Option<&'static str>| {
             (
                 Proc {
@@ -3200,6 +3201,7 @@ mod tests {
 
     #[test]
     fn each_runner_keeps_its_last_prompt_decision_for_doctor() {
+        let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let link = |pid, comm: &str, runner: Option<&str>| OriginProc {
             pid,

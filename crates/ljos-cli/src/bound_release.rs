@@ -45,8 +45,7 @@ impl SeatSignatures {
 /// ([`slot::problems`]) is left out and named, and the rest still decide.
 /// `Ok` when every other seat ballot is signed under its pinned key or is
 /// legacy unsigned (in its issue's entry before the tracker's first pin,
-/// by commit order: [`ballot_sig::recorded_before_signing`]), or
-/// when `LJOS_UNSIGNED_BALLOTS=allow`.
+/// by commit order: [`ballot_sig::recorded_before_signing`]).
 ///
 /// # Errors
 ///
@@ -60,9 +59,6 @@ pub fn check_seat_signatures(
 ) -> std::result::Result<SeatSignatures, String> {
     const LEGACY_DATING_UNAVAILABLE: &str =
         "not a git checkout: pre-signing ballots cannot be dated, reported as unsigned";
-    if ballot_sig::unsigned_allowed() {
-        return Ok(SeatSignatures::default());
-    }
     let seats = seat_ballots(ballots, personas);
     if seats.is_empty() {
         return Ok(SeatSignatures::default());
@@ -263,9 +259,6 @@ pub(super) fn decision(
     let roster = hook_timed("cleared_roster", tracker_roster_names);
     let (rows, personas) = hook_timed("cleared_cite", || cite_ballots(issue))?;
     let rows = {
-        if ballot_sig::unsigned_allowed() {
-            return Err(format!("{issue} requires signed ballots"));
-        }
         if roster.len() != 1 {
             // Verification can only remove candidates from this upper bound.
             let possible: std::collections::BTreeSet<_> = seat_ballots(&rows, &personas)

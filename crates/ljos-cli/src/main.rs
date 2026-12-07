@@ -2583,6 +2583,13 @@ enum Cmd {
     /// not, the note queue is damaged, or the tracker directory is not
     /// writable. A tracker that has not been created yet does not fail this
     /// command.
+    ///
+    /// Offline by default (`--offline`): no network calls to crates.io are
+    /// made, and fresh 24-hour day-cache entries under `$XDG_CACHE_HOME/ljos`
+    /// are read locally. Pass `--check-crates` (alias `--do-cargo-check`) only
+    /// interactively when you want to check published versions on
+    /// `https://index.crates.io/`; do not pass it indiscriminately in scripts,
+    /// loops, CI, or ephemeral hosts.
     #[command(after_help = "Example: `ljos doctor`")]
     Doctor {
         /// Print every row, the ones that answer included.
@@ -2591,6 +2598,12 @@ enum Cmd {
         /// Refresh runner skills and runner env files this ljos wrote, and replace a stale cloud guard rule file. Also create a missing ljos home and config file, move a stale lock or pid file aside, start packsetd with `packset ensure`, and record a runner session seat. A skill edited by hand, an env file ljos did not write, a cloud guard file that is missing or not a known older version, git hooks, runner hooks, policy, credentials and keys are left in place. A stale file is moved aside with a `.bak` suffix.
         #[arg(long)]
         fix: bool,
+        /// Skip live crates.io lookups (the default).
+        #[arg(long, conflicts_with = "check_crates")]
+        offline: bool,
+        /// Query https://index.crates.io/ for published versions of seat crates (cached for 24h under $XDG_CACHE_HOME/ljos). Do not pass this in scripts, loops, CI, or ephemeral hosts.
+        #[arg(long = "check-crates", visible_alias = "do-cargo-check")]
+        check_crates: bool,
     },
     /// Open the due, claims and trust window.
     ///
@@ -7982,11 +7995,7 @@ fn run_command() -> Result<()> {
             public,
         } => {
             let _hold = ljos_cli::policy_hold("rule", project, tag, public)?;
-            let yes = ljos_cli::quoted_yes::read(
-                quote.as_deref(),
-                at.as_deref(),
-                via.as_deref(),
-            )?;
+            let yes = ljos_cli::quoted_yes::read(quote.as_deref(), at.as_deref(), via.as_deref())?;
             if yes.is_some() && (!user || verdict != "allow" || release_request.is_some()) {
                 anyhow::bail!(
                     "rule: --quote/--at/--via applies only to `ljos rule --user PATTERN --verdict allow --why REASON`"
@@ -8171,9 +8180,13 @@ fn run_command() -> Result<()> {
             // of seats alone stays plain DeGroot.
             let ballots = ljos_cli::hook_timed("consensus_ballots", || ljos_cli::ballot_rows(&id));
             if ballots.is_empty() && quorum.is_none() {
-                let (protected, protected_json) = ljos_cli::hook_timed("consensus_protected", || {
-                    ljos_cli::protected_push_reading(&id, ljos_cli::process_cwd().ok().as_deref())
-                });
+                let (protected, protected_json) =
+                    ljos_cli::hook_timed("consensus_protected", || {
+                        ljos_cli::protected_push_reading(
+                            &id,
+                            ljos_cli::process_cwd().ok().as_deref(),
+                        )
+                    });
                 if protected_json.get("operator_grant").is_some() {
                     let (_, gate_json) = ljos_cli::push_cite_reading_on_roster(
                         &id,
@@ -8411,15 +8424,16 @@ fn run_command() -> Result<()> {
             let v = write_trust(&row, &why)?;
             ljos_cli::tell!("{}", ljos_cli::atom_out(&v, false)?);
         }
-        Cmd::Doctor { all, .. } => {
+        Cmd::Doctor {
+            all, check_crates, ..
+        } => {
             // Rows go out as each check finishes. `--all` prints every row.
-            // `--verbose` is that flag. The published version is on the row
-            // of each installed seat binary whose crate answered.
-            // The short report prints the rows that need action
-            // as they are known, then the ready line, which needs every row.
-            // `doctor()` builds this same vector, and `ljos_doctor` prints
-            // it in one document. Both read the sparse index.
-            let rows = ljos_cli::doctor_stream(move |row| {
+            // `--verbose` is that flag. Plain `ljos doctor` (`--offline` by
+            // default) and `ljos_doctor` over MCP never call crates.io; pass
+            // `--check-crates` (`--do-cargo-check`) to opt into sparse-index
+            // lookups. The short report prints the rows that need action as
+            // they are known, then the ready line, which needs every row.
+            let rows = ljos_cli::doctor_stream_with_registry(check_crates, move |row| {
                 if all || ljos_cli::doctor_shows_in_short(row) {
                     let row_text = format_doctor(std::slice::from_ref(row));
                     ljos_cli::tell_raw!("{}", row_text);
@@ -8870,11 +8884,7 @@ fn run_command() -> Result<()> {
             at,
             via,
         } => {
-            let yes = ljos_cli::quoted_yes::read(
-                quote.as_deref(),
-                at.as_deref(),
-                via.as_deref(),
-            )?;
+            let yes = ljos_cli::quoted_yes::read(quote.as_deref(), at.as_deref(), via.as_deref())?;
             ljos_cli::tell_raw!("{}", ljos_cli::reopen_with_grant(&issue, yes.as_ref())?);
         }
         Cmd::Withdraw {

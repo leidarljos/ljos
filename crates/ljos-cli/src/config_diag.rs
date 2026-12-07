@@ -437,6 +437,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_HOOK_TRACE",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_HUD_BIN",
         default: "unset; sibling of ljos, then PATH",
         group: "ljos",
@@ -577,6 +582,21 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_MESH_SHIELDS_UP",
+        default: "unset; false",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_MESH_SOCKET",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_MESH_SOCKS_PORT",
+        default: "unset; 1055",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_MESH_TUN",
         default: "/dev/net/tun",
         group: "ljos",
@@ -684,6 +704,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_PROJECT",
         default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_REGISTRY_CHECK",
+        default: "unset; --check-crates skips CI, cloud automation and temporary cache directories unless set to on, and off blocks all registry lookups",
         group: "ljos",
     },
     Var {

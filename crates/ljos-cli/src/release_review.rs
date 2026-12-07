@@ -246,6 +246,7 @@ mod tests {
 
     #[test]
     fn inspection_correlates_one_owner_decision_without_issuing_a_rule() {
+        let _env_read = crate::test_env_read_lock();
         let r = parsed(&fixture());
         let rows = [stored(&r)];
         let preview = r.report(None, &[]).unwrap();
@@ -262,6 +263,7 @@ mod tests {
 
     #[test]
     fn changed_version_or_duplicate_destinations_are_rejected() {
+        let _env_read = crate::test_env_read_lock();
         let mut v = fixture();
         v["version"] = 2.into();
         assert!(Request::parse(&serde_json::to_vec(&v).unwrap()).is_err());
@@ -273,6 +275,7 @@ mod tests {
 
     #[test]
     fn another_ticket_repository_destination_or_revision_cannot_share_the_receipt() {
+        let _env_read = crate::test_env_read_lock();
         let request = parsed(&fixture());
         let rows = [stored(&request)];
         for (path, value) in [
@@ -301,6 +304,7 @@ mod tests {
 
     #[test]
     fn ambiguous_or_non_owner_decisions_do_not_yield_a_receipt() {
+        let _env_read = crate::test_env_read_lock();
         let r = parsed(&fixture());
         let row = stored(&r);
         let duplicate = [row.clone(), row.clone()];

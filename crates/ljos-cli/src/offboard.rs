@@ -950,9 +950,26 @@ fn clean_config_marker(
     let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
     let rest = &text[start..];
     let end = if marker.contains("mcp_servers") {
-        rest[1..]
-            .find("\n[")
-            .map_or(text.len(), |at| start + at + 1)
+        let trimmed = marker.trim();
+        let subtable_prefix = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map(|table| format!("[{table}."));
+        let mut search = 1;
+        loop {
+            let Some(rel) = rest[search..].find("\n[") else {
+                break text.len();
+            };
+            let header_at = search + rel + 1;
+            let is_subtable = subtable_prefix
+                .as_deref()
+                .is_some_and(|prefix| rest[header_at..].starts_with(prefix));
+            if is_subtable {
+                search = header_at + 1;
+                continue;
+            }
+            break start + header_at;
+        }
     } else if marker.contains("  ljos:") {
         rest.lines()
             .skip(1)

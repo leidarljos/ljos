@@ -32456,7 +32456,10 @@ fn exec_commands(segment: &str) -> Vec<String> {
 fn plain_words(segment: &str) -> Vec<String> {
     let words: Vec<String> = raw_words(segment)
         .into_iter()
-        .map(|w| shell_words(w).join(" "))
+        .filter_map(|w| {
+            let parts = shell_words(w);
+            (!parts.is_empty()).then(|| parts.join(" "))
+        })
         .collect();
     let (at, _) = prefix_end(&words);
     let mut words = words[at..].to_vec();
@@ -37123,14 +37126,81 @@ const DOCTOR_USER_AGENT: &str = concat!(
     " (+https://github.com/leidarljos/ljos)"
 );
 
-/// Where `ljos doctor` keeps a crates.io answer between processes, for a day.
-fn crate_version_cache(name: &str) -> Option<PathBuf> {
+/// How `ljos doctor --check-crates` queries the crates.io sparse index.
+/// Plain `ljos doctor` (`--offline` by default) and `ljos_doctor` over MCP
+/// never make live network requests to crates.io.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistryCheckMode {
+    /// Default when `LJOS_REGISTRY_CHECK` is unset: when `--check-crates` is
+    /// passed, fetch from `https://index.crates.io/` only outside CI, cloud
+    /// automation and temporary cache directories.
+    Auto,
+    /// `LJOS_REGISTRY_CHECK=on`: when `--check-crates` is passed, allow live
+    /// sparse-index fetches even under CI, cloud automation or a temporary
+    /// cache directory.
+    On,
+    /// `LJOS_REGISTRY_CHECK=off`: skip all registry reads, even when
+    /// `--check-crates` is passed.
+    Off,
+}
+
+fn registry_check_mode() -> RegistryCheckMode {
+    let Ok(raw) = std::env::var("LJOS_REGISTRY_CHECK") else {
+        return RegistryCheckMode::Auto;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => RegistryCheckMode::Auto,
+        "off" | "0" | "false" | "no" => RegistryCheckMode::Off,
+        "on" | "1" | "true" | "yes" => RegistryCheckMode::On,
+        _ => RegistryCheckMode::Auto,
+    }
+}
+
+/// First CI or ephemeral cloud environment variable active in this process.
+fn automated_registry_env() -> Option<&'static str> {
+    const BOOL_VARS: &[&str] = &[
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "BUILDKITE",
+        "CIRCLECI",
+        "TRAVIS",
+        "TF_BUILD",
+        "CODEBUILD_BUILD_ID",
+    ];
+    for name in BOOL_VARS {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("no")
+            {
+                return Some(name);
+            }
+        }
+    }
+    const PRESENCE_VARS: &[&str] = &[
+        "AWS_EXECUTION_ENV",
+        "AWS_LAMBDA_FUNCTION_NAME",
+        "ECS_CONTAINER_METADATA_URI",
+        "ECS_CONTAINER_METADATA_URI_V4",
+        "KUBERNETES_SERVICE_HOST",
+    ];
+    PRESENCE_VARS
+        .iter()
+        .copied()
+        .find(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
+/// Directory where `ljos doctor` keeps crates.io answers between processes.
+fn crate_version_cache_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .filter(|r| !r.is_empty())
         .map(PathBuf::from)
         .or_else(|| home().ok().map(|h| h.join(".cache")))?
         .join("ljos");
-    Some(dir.join(format!("crate-{name}")))
+    Some(dir)
 }
 
 /// A registry answer and where it came from: the day cache on disk, or
@@ -37141,21 +37211,230 @@ pub struct CrateVersion {
     pub cached: bool,
 }
 
-/// The in-flight mutex for `name`.
-/// The prefetch and the row that needs the same crate share it, so one
-/// download runs.
-fn crate_fetch_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static FLIGHTS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .entry(name.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+#[derive(Debug, Clone)]
+struct CrateFetch {
+    version: Option<CrateVersion>,
+    network_attempted: bool,
+    cache_write_failed: bool,
+}
+
+/// Per-run crates.io sparse-index lookup shared across the doctor probes.
+/// Offline by default (`live_requested == false`): reads only fresh 24-hour
+/// day-cache files under `$XDG_CACHE_HOME/ljos` and never spawns `curl`.
+/// When `--check-crates` (`--do-cargo-check`) is passed, each seat crate is
+/// checked at most once per run, and at most once per day while the cache
+/// persists.
+struct RegistryLookup {
+    live_requested: bool,
+    mode: RegistryCheckMode,
+    automated_by: Option<&'static str>,
+    cache_dir: Option<PathBuf>,
+    cache_is_ephemeral: bool,
+    slots: std::collections::HashMap<&'static str, std::sync::OnceLock<CrateFetch>>,
+}
+
+impl RegistryLookup {
+    fn new(live_requested: bool) -> Self {
+        let mode = registry_check_mode();
+        let automated_by = (live_requested && mode == RegistryCheckMode::Auto)
+            .then(automated_registry_env)
+            .flatten();
+        let cache_dir = crate_version_cache_dir();
+        let cache_is_ephemeral = cache_dir
+            .as_deref()
+            .is_none_or(|dir| bookkeep::path_is_temp(Some(dir)));
+        let mut slots = std::collections::HashMap::new();
+        for (_, crate_name) in SEAT_BINS {
+            slots
+                .entry(*crate_name)
+                .or_insert_with(std::sync::OnceLock::new);
+        }
+        Self {
+            live_requested,
+            mode,
+            automated_by,
+            cache_dir,
+            cache_is_ephemeral,
+            slots,
+        }
+    }
+
+    fn live_allowed(&self) -> bool {
+        if !self.live_requested {
+            return false;
+        }
+        match self.mode {
+            RegistryCheckMode::Off => false,
+            RegistryCheckMode::On => true,
+            RegistryCheckMode::Auto => self.automated_by.is_none() && !self.cache_is_ephemeral,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<CrateVersion> {
+        if self.mode == RegistryCheckMode::Off {
+            return None;
+        }
+        if let Some(slot) = self.slots.get(name) {
+            return slot.get_or_init(|| self.fetch(name)).version.clone();
+        }
+        self.fetch(name).version
+    }
+
+    fn fetch(&self, name: &str) -> CrateFetch {
+        let on_disk = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("crate-{name}")));
+        if let Some(path) = on_disk.as_ref() {
+            let fresh = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < CRATE_VERSION_TTL_S);
+            if fresh {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Some(version) = release_number(text.trim()) {
+                        return CrateFetch {
+                            version: Some(CrateVersion {
+                                version,
+                                cached: true,
+                            }),
+                            network_attempted: false,
+                            cache_write_failed: false,
+                        };
+                    }
+                }
+            }
+        }
+        if !self.live_allowed() {
+            return CrateFetch {
+                version: None,
+                network_attempted: false,
+                cache_write_failed: false,
+            };
+        }
+        let url = format!("https://index.crates.io/{}", sparse_index_path(name));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let mut curl = std::process::Command::new("curl");
+        curl.args([
+            "-q",
+            "-fsS",
+            "-A",
+            DOCTOR_USER_AGENT,
+            "--max-time",
+            "3",
+            &url,
+        ]);
+        let said = output_within(curl, None, std::time::Duration::from_secs(4)).ok();
+        let version = said.and_then(|said| {
+            if !said.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(said.stdout).ok()?;
+            highest_published(&text).map(|version| CrateVersion {
+                version,
+                cached: false,
+            })
+        });
+        let mut cache_write_failed = false;
+        if let (Some(path), Some(v)) = (&on_disk, &version) {
+            let dir_ok = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .is_ok();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            let write_ok = dir_ok && std::fs::write(path, format!("{}\n", v.version)).is_ok();
+            cache_write_failed = !write_ok;
+        }
+        CrateFetch {
+            version,
+            network_attempted: true,
+            cache_write_failed,
+        }
+    }
+
+    fn summary_row(&self) -> Option<Habitat> {
+        if !self.live_requested {
+            return None;
+        }
+        if self.mode == RegistryCheckMode::Off {
+            return Some(Habitat {
+                name: "crates.io",
+                state: "live lookup skipped because `LJOS_REGISTRY_CHECK=off`; unset it or run `ljos doctor` offline.".to_string(),
+                ok: false,
+            });
+        }
+        let mut fresh_hits = 0u32;
+        let mut cached_hits = 0u32;
+        let mut misses = 0u32;
+        let mut cache_write_failed = false;
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, name) in SEAT_BINS {
+            if !seen.insert(*name) {
+                continue;
+            }
+            let got = self
+                .slots
+                .get(*name)
+                .map(|slot| slot.get_or_init(|| self.fetch(name)));
+            let Some(got) = got else {
+                continue;
+            };
+            if got.cache_write_failed {
+                cache_write_failed = true;
+            }
+            match (&got.version, got.network_attempted) {
+                (Some(_), true) => fresh_hits += 1,
+                (Some(_), false) => cached_hits += 1,
+                (None, true) => misses += 1,
+                (None, false) => {}
+            }
+        }
+        if let Some(var) = self.automated_by {
+            return Some(Habitat {
+                name: "crates.io",
+                state: format!(
+                    "live lookup skipped under automation ({var}); do not run `ljos doctor --check-crates` indiscriminately in scripts, CI, or ephemeral hosts. Use the default offline `ljos doctor`, or set `LJOS_REGISTRY_CHECK=on` with a persistent cache."
+                ),
+                ok: false,
+            });
+        }
+        if self.mode == RegistryCheckMode::Auto && self.cache_is_ephemeral {
+            return Some(Habitat {
+                name: "crates.io",
+                state: "live lookup skipped because the cache directory is temporary; do not run `ljos doctor --check-crates` indiscriminately in scripts or ephemeral hosts. Persist $XDG_CACHE_HOME/ljos, or use the default offline `ljos doctor`.".to_string(),
+                ok: false,
+            });
+        }
+        if misses > 0 && fresh_hits + cached_hits == 0 {
+            return Some(Habitat {
+                name: "crates.io",
+                state: "did not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.".to_string(),
+                ok: false,
+            });
+        }
+        if fresh_hits > 0 && (self.cache_is_ephemeral || cache_write_failed) {
+            return Some(Habitat {
+                name: "crates.io",
+                state: "read https://index.crates.io/ with a non-persistent cache; do not run `ljos doctor --check-crates` indiscriminately in scripts or ephemeral hosts. Persist $XDG_CACHE_HOME/ljos or use the default offline `ljos doctor`.".to_string(),
+                ok: false,
+            });
+        }
+        if fresh_hits > 0 {
+            return Some(Habitat {
+                name: "crates.io",
+                state: "read https://index.crates.io/ (cached for 24h); do not run `ljos doctor --check-crates` indiscriminately in scripts or loops, and prefer the default offline `ljos doctor` in automation.".to_string(),
+                ok: true,
+            });
+        }
+        None
+    }
 }
 
 /// Cargo sparse-index path for `name`.
@@ -37217,83 +37496,6 @@ fn highest_published(body: &str) -> Option<String> {
     best
 }
 
-/// The newest release the sparse index lists for `name`.
-/// A fresh day-cache file is kept once [`release_number`] accepts it.
-fn crate_max_version(name: &str) -> Option<CrateVersion> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<CrateVersion>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(name) {
-            return hit.clone();
-        }
-    }
-    let flight = crate_fetch_lock(name);
-    let _flight = flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(name) {
-            return hit.clone();
-        }
-    }
-    let on_disk = crate_version_cache(name);
-    if let Some(path) = on_disk.as_ref() {
-        let fresh = std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < CRATE_VERSION_TTL_S);
-        if fresh {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                if let Some(version) = release_number(text.trim()) {
-                    let got = Some(CrateVersion {
-                        version,
-                        cached: true,
-                    });
-                    if let Ok(mut guard) = cache.lock() {
-                        guard.insert(name.to_string(), got.clone());
-                    }
-                    return got;
-                }
-            }
-        }
-    }
-    let url = format!("https://index.crates.io/{}", sparse_index_path(name));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let mut curl = std::process::Command::new("curl");
-    curl.args(["-fsS", "-A", DOCTOR_USER_AGENT, "--max-time", "3", &url]);
-    let said = output_within(curl, None, std::time::Duration::from_secs(4)).ok();
-    let got = said.and_then(|said| {
-        if !said.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(said.stdout).ok()?;
-        highest_published(&text).map(|version| CrateVersion {
-            version,
-            cached: false,
-        })
-    });
-    if let (Some(path), Some(v)) = (&on_disk, &got) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "writes a file that is not a git hook"
-        )]
-        let _ = std::fs::write(path, format!("{}\n", v.version));
-    }
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(name.to_string(), got.clone());
-    }
-    got
-}
-
 fn cmp_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     // SemVer 2.0.0 section 2: exactly three numeric identifiers. `0` is one,
     // and any longer part starts with `1` through `9`.
@@ -37338,10 +37540,21 @@ impl Drop for ClearDoctorSink {
 /// Run [`doctor`] and call `on_row` as each check finishes, in report order.
 /// A later check does not hold an earlier row. The returned vector is the
 /// same one [`doctor`] builds, which is what a JSON caller prints in one go.
+/// Offline with respect to crates.io; pass `true` to
+/// [`doctor_stream_with_registry`] to opt into sparse-index lookups.
 pub fn doctor_stream(on_row: impl FnMut(&Habitat) + 'static) -> Vec<Habitat> {
+    doctor_stream_with_registry(false, on_row)
+}
+
+/// Like [`doctor_stream`], with explicit opt-in to live crates.io
+/// sparse-index lookups when `check_crates` is `true`.
+pub fn doctor_stream_with_registry(
+    check_crates: bool,
+    on_row: impl FnMut(&Habitat) + 'static,
+) -> Vec<Habitat> {
     DOCTOR_SINK.with(|slot| *slot.borrow_mut() = Some(Box::new(on_row)));
     let _clear = ClearDoctorSink;
-    doctor()
+    doctor_rows(check_crates)
 }
 
 fn doctor_emit(row: &Habitat) {
@@ -37395,24 +37608,24 @@ fn settle_pack_row(row: Habitat) -> Habitat {
 
 /// Which habitats answer: binaries on `PATH`, the pack over `PACKSET_URL`, the
 /// deed store, the tracker, the claim graph.
-/// A day-cache file younger than `CRATE_VERSION_TTL_S` returns with no
-/// request, and each seat crate is read from the sparse index at most once
-/// per day. [`doctor_stream`] returns this same vector. A sitting calls
-/// [`doctor_seat`] and leaves the index unread.
+/// Offline with respect to crates.io: fresh day-cache files younger than
+/// `CRATE_VERSION_TTL_S` are read locally, and no network requests are made.
+/// [`doctor_stream`] returns this same vector. Pass `true` to
+/// [`doctor_stream_with_registry`] for explicit `--check-crates` lookups.
+/// A sitting calls [`doctor_seat`] and leaves the index and cache unread.
 pub fn doctor() -> Vec<Habitat> {
-    doctor_rows()
+    doctor_rows(false)
 }
 
-/// The rows [`doctor`] returns. A day-cache file younger than
-/// `CRATE_VERSION_TTL_S` returns with no request, and each seat crate is
-/// read from the sparse index at most once per day.
-fn doctor_rows() -> Vec<Habitat> {
+/// The rows [`doctor`] returns. When `check_crates` is `false`, only fresh
+/// local day-cache files are read and no crates.io network calls are made.
+fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
     // The runner rows ask the runners' own command lines, which start slowly,
     // so they run beside the seat rows. The seat rows come from
-    // `doctor_seat_at(true)` as each one is ready.
+    // `doctor_seat_at(Some(check_crates))` as each one is ready.
     let (mut out, runners) = std::thread::scope(|s| {
         let runners = s.spawn(harness_rows);
-        let seat = doctor_seat_at(true);
+        let seat = doctor_seat_at(Some(check_crates));
         (seat, runners.join().unwrap_or_default())
     });
     doctor_extend(&mut out, runners);
@@ -38645,28 +38858,6 @@ fn bin_health(path: &str, have: Option<&str>, latest: Option<&CrateVersion>) -> 
     )
 }
 
-/// One warn row when every fresh sparse-index read missed and no read
-/// returned a version. A day-cache hit is an answer.
-fn registry_skipped_row() -> Option<Habitat> {
-    let mut misses = 0u32;
-    let mut hits = 0u32;
-    let mut seen = std::collections::BTreeSet::new();
-    for (_, name) in SEAT_BINS {
-        if !seen.insert(*name) {
-            continue;
-        }
-        match crate_max_version(name) {
-            Some(_) => hits += 1,
-            None => misses += 1,
-        }
-    }
-    (misses > 0 && hits == 0).then(|| Habitat {
-        name: "crates.io",
-        state: "did not answer, so the version check was skipped; run `ljos doctor` again once it answers.".to_string(),
-        ok: false,
-    })
-}
-
 /// Evidence citations and forecast confidence are part of the ballot protocol.
 /// A version line alone does not establish that the tracker accepts them.
 fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
@@ -38698,25 +38889,26 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
 
 /// The seat's own rows: binaries, pack, host key, deed store, tracker,
 /// claim graph. What a sitting checks; the runner rows are onboarding.
-/// The sparse-index read belongs to [`doctor`].
+/// The sparse-index read belongs to `ljos doctor --check-crates`.
 pub fn doctor_seat() -> Vec<Habitat> {
-    doctor_seat_at(false)
+    doctor_seat_at(None)
 }
 
-fn doctor_seat_at(lookup: bool) -> Vec<Habitat> {
+fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
     // `--version` probes start together. Joining them in report order emits
     // each row when that probe is done, so a slow later binary does not
-    // hold the earlier rows. `ljos doctor` calls `crate_max_version` for each
-    // crate beside the probes. A day-cache file younger than
-    // `CRATE_VERSION_TTL_S` returns with no request, and the loop reads the
-    // answer the first call stored.
+    // hold the earlier rows. `ljos doctor` is offline by default (`Some(false)`)
+    // and reads only fresh day-cache files; `ljos doctor --check-crates`
+    // (`Some(true)`) checks each seat crate against the sparse index beside
+    // the probes when allowed.
+    let registry = registry_lookup.map(RegistryLookup::new);
     let mut out = std::thread::scope(|s| {
-        if lookup {
+        if let Some(reg) = registry.as_ref().filter(|reg| reg.live_allowed()) {
             let mut asked = std::collections::BTreeSet::new();
             for (_, crate_name) in SEAT_BINS {
                 if asked.insert(*crate_name) {
                     s.spawn(move || {
-                        let _ = crate_max_version(crate_name);
+                        let _ = reg.get(crate_name);
                     });
                 }
             }
@@ -38777,11 +38969,7 @@ fn doctor_seat_at(lookup: bool) -> Vec<Habitat> {
                 );
                 continue;
             }
-            let latest = if lookup {
-                crate_max_version(crate_name)
-            } else {
-                None
-            };
+            let latest = registry.as_ref().and_then(|reg| reg.get(crate_name));
             let ballot_protocol = found
                 .as_deref()
                 .filter(|_| *bin == "vissue")
@@ -38851,10 +39039,8 @@ fn doctor_seat_at(lookup: bool) -> Vec<Habitat> {
         }
         out
     });
-    if lookup {
-        if let Some(row) = registry_skipped_row() {
-            doctor_push(&mut out, row);
-        }
+    if let Some(row) = registry.as_ref().and_then(RegistryLookup::summary_row) {
+        doctor_push(&mut out, row);
     }
     // The host the seat runs on: a kernel that OOM-kills keeps killing the
     // encoder, the runners and the desktop, and every other row stays green.
@@ -40332,8 +40518,10 @@ pub fn doctor_word(row: &Habitat) -> &'static str {
         return "warn";
     }
     // The registry check is the only thing that needed the network.
+    // A fresh read with a persistent cache is an info note; a skipped,
+    // automated, or uncached read is a warning. Neither fails doctor.
     if row.name == "crates.io" {
-        return "warn";
+        return if row.ok { "info" } else { "warn" };
     }
     // A named tracker that cannot take a ticket fails the doctor. A
     // tracker that has not been created yet stays info.
@@ -40682,6 +40870,7 @@ fn shown_short(word: &str, name: &str) -> bool {
         || name == "seat source"
         || name == "config"
         || name == "atoms"
+        || name == "crates.io"
         || (word == "info" && READY_PARTS.iter().any(|(_, rows)| rows.contains(&name)))
         || (word == "info" && name == "deed store")
 }
@@ -44759,7 +44948,8 @@ fn release_refused_before_mint(node: &str, assignee: &str) -> Result<()> {
         }
         return Ok(());
     }
-    if unclaimed_todo(node) && !graph_holds(node) {
+    let actor = work_id(&occupancy_scope(assignee, node));
+    if unclaimed_todo(node) && !graph_holds(node) && !has_hold_for_actor_on_ticket(&actor, node) {
         bail!("release: {node} is not claimed; `ljos claim {node}` claims it");
     }
     Ok(())
@@ -52205,16 +52395,30 @@ pub fn finish(
             release_refused_before_mint(issue, assignee)?;
             if let Some(expected) = gen {
                 let id = node_for(issue)?;
-                let got = run_captured("claimdag", &["get", &id])?.stdout;
-                let live = gen_of(&got).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "finish: no generation on the claim graph's line for {issue}: {got}"
-                    )
-                })?;
-                if live != expected {
-                    bail!(
-                        "finish: generation {expected} is stale for {issue}; the live generation is {live}"
-                    );
+                let actor = work_id(&occupancy_scope(assignee, issue));
+                match run_captured("claimdag", &["get", &id]) {
+                    Ok(said) => {
+                        let live = gen_of(&said.stdout).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "finish: no generation on the claim graph's line for {issue}: {}",
+                                said.stdout
+                            )
+                        })?;
+                        if live != expected {
+                            bail!(
+                                "finish: generation {expected} is stale for {issue}; the live generation is {live}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let text = e.to_string();
+                        let missing = text.contains("not found")
+                            || text.contains(": unknown id ")
+                            || claim_graph_absent(&text).is_some();
+                        if !(missing && has_hold_for_actor_on_ticket(&actor, issue)) {
+                            return Err(e);
+                        }
+                    }
                 }
             }
             release(issue, assignee)
@@ -63741,6 +63945,7 @@ mod tests {
 
     #[test]
     fn apply_patch_cue_reads_only_target_path_not_cpp_brace_body() {
+        let _env_read = crate::test_env_read_lock();
         let payload = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "apply_patch",
@@ -70051,16 +70256,30 @@ mod tests {
         );
         assert!(super::healthy(std::slice::from_ref(&seat)));
 
+        let registry_info = super::Habitat {
+            name: "crates.io",
+            state: "read https://index.crates.io/ (cached for 24h); do not run `ljos doctor --check-crates` indiscriminately in scripts or loops, and prefer the default offline `ljos doctor` in automation.".into(),
+            ok: true,
+        };
+        assert_eq!(super::doctor_word(&registry_info), "info");
+        assert!(super::healthy(std::slice::from_ref(&registry_info)));
+        let short_info = super::format_doctor_short(&[registry_info]);
+        assert!(
+            short_info.contains("info\tcrates.io\tread https://index.crates.io/ (cached for 24h);"),
+            "{short_info}"
+        );
+        assert!(!short_info.contains("ljos needs action"), "{short_info}");
+
         let registry = super::Habitat {
             name: "crates.io",
-            state: "did not answer, so the version check was skipped; run `ljos doctor` again once it answers.".into(),
+            state: "did not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.".into(),
             ok: false,
         };
         assert_eq!(super::doctor_word(&registry), "warn");
         assert!(super::healthy(std::slice::from_ref(&registry)));
         let short = super::format_doctor_short(&[registry]);
         assert!(
-            short.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor` again once it answers.\n"),
+            short.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.\n"),
             "{short}"
         );
     }
@@ -73171,7 +73390,10 @@ mod tests {
             reason = "creates a tempdir fixture lock file"
         )]
         std::fs::write(&lock, b"").unwrap();
-        assert!(tracker_lock_holders(&lock).is_empty(), "unlocked file has no holders");
+        assert!(
+            tracker_lock_holders(&lock).is_empty(),
+            "unlocked file has no holders"
+        );
 
         // Spawn a separate process holding flock on `lock` until killed.
         #[expect(
@@ -73204,6 +73426,8 @@ mod tests {
             holders.iter().any(|(p, _)| *p == pid),
             "expected child pid {pid} in {holders:?}"
         );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (pid, holders.len());
 
         let cred_msg = format_lock_holders(&[(1347660, "git-credential-".into())]);
         assert!(cred_msg.contains("pid 1347660"), "{cred_msg}");
@@ -95353,9 +95577,9 @@ lesson, due yesterday, seat ada
         // `doctor` starts the default writer when none answers. `packset
         // ensure` detaches that process, so it would keep the real home's
         // port after this test. `PACKSET_URL=off` is how a seat has no pack,
-        // and the rows below do not read one.
-        // Safety: the environment lock is held for the whole test.
-        unsafe { std::env::set_var("PACKSET_URL", "off") };
+        // and the rows below do not read one. `doctor()` is offline by default
+        // and never contacts crates.io.
+        let _hold = HoldEnv::set(&[("PACKSET_URL", "off")]);
         let rows = doctor();
         let names: Vec<&str> = rows.iter().map(|h| h.name).collect();
         for want in [

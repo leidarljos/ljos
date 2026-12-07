@@ -15,7 +15,7 @@ static DURABLE_WRITES: AtomicUsize = AtomicUsize::new(0);
 /// Per-conversation issue `ljos_start` / `ljos_sitting` / `ljos_claim` opened
 /// in this process, keyed by conversation/holder scope so a shared MCP server
 /// never leaks one conversation's sitting into another.
-static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Held for the body of a write that replaces a file.
@@ -147,6 +147,12 @@ pub fn blank_issue(id: &str) -> bool {
     )
 }
 
+fn canonical_holder_key() -> (String, String) {
+    let seat = super::canonical_seat_name(&super::seat_name());
+    let holder = format!("holder:{seat}");
+    (seat, holder)
+}
+
 fn issue_scope_key(session: Option<&str>) -> String {
     if let Some(id) = session.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("session:{id}");
@@ -154,7 +160,7 @@ fn issue_scope_key(session: Option<&str>) -> String {
     if let Some(conv) = super::conversation_id() {
         return format!("session:{conv}");
     }
-    format!("holder:{}", super::holder_name())
+    canonical_holder_key().1
 }
 
 /// The issue `raw` names. A placeholder is not an issue. A blank argument
@@ -174,12 +180,37 @@ pub fn canonical_issue(raw: Option<&str>, session: Option<&str>) -> Option<Strin
 /// The issue this conversation's `ljos_start` / `ljos_sitting` opened.
 #[must_use]
 pub fn session_issue(session: Option<&str>) -> Option<String> {
-    let key = issue_scope_key(session);
-    OPEN_ISSUES
+    let explicit = session.map(str::trim).filter(|s| !s.is_empty());
+    let slots = OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .cloned()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(id) = explicit {
+        return slots
+            .get(&format!("session:{id}"))
+            .map(|(_, issue)| issue.clone());
+    }
+    let (seat, holder_key) = canonical_holder_key();
+    if let Some(conv) = super::conversation_id() {
+        if let Some((_, issue)) = slots.get(&format!("session:{conv}")) {
+            return Some(issue.clone());
+        }
+        return slots.get(&holder_key).map(|(_, issue)| issue.clone());
+    }
+    if let Some((_, issue)) = slots.get(&holder_key) {
+        return Some(issue.clone());
+    }
+    let mut matched: Option<&str> = None;
+    for (k, (entry_seat, issue)) in slots.iter() {
+        if !k.starts_with("session:") || entry_seat != &seat {
+            continue;
+        }
+        match matched {
+            None => matched = Some(issue.as_str()),
+            Some(prev) if prev == issue.as_str() => {}
+            Some(_) => return None,
+        }
+    }
+    matched.map(str::to_string)
 }
 
 /// The issue [`start_work`] filed and claimed for the current conversation,
@@ -196,21 +227,36 @@ pub fn remember_issue(id: &str) {
         return;
     }
     let key = issue_scope_key(None);
-    OPEN_ISSUES
+    let (seat, holder_key) = canonical_holder_key();
+    let mut slots = OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, id.to_string());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if key.starts_with("session:")
+        && slots.get(&holder_key).map(|(_, issue)| issue.as_str()) == Some(id)
+    {
+        slots.remove(&holder_key);
+    }
+    slots.insert(key, (seat, id.to_string()));
 }
 
 /// Drop the issue [`start_work`] opened for the current conversation, once that
 /// issue is finished or released.
 pub fn note_finished(issue: &str) {
     let key = issue_scope_key(None);
+    let (seat, holder_key) = canonical_holder_key();
     let mut slots = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.get(&key).map(String::as_str) == Some(issue) {
+    if slots.get(&key).map(|(_, id)| id.as_str()) == Some(issue) {
         slots.remove(&key);
+    }
+    if slots.get(&holder_key).map(|(_, id)| id.as_str()) == Some(issue) {
+        slots.remove(&holder_key);
+    }
+    if !key.starts_with("session:") {
+        slots.retain(|k, (entry_seat, id)| {
+            !(k.starts_with("session:") && entry_seat == &seat && id == issue)
+        });
     }
 }
 

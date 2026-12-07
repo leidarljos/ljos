@@ -25,23 +25,14 @@ pub fn asked(bin: &Path) -> Vec<String> {
     }
 }
 
-/// Fails when the seat asked curl for anything but a crates.io lookup, or
-/// asked for none: either way the seat read the network or skipped the
-/// lookup this stand-in answers.
+/// Fails when the seat asked curl for any URL: plain `ljos doctor` is
+/// offline by default and the seat must not touch the network.
 #[allow(dead_code)]
-pub fn assert_only_registry(bin: &Path, place: &str) {
+pub fn assert_no_network(bin: &Path, place: &str) {
     let asked = asked(bin);
-    let off: Vec<&String> = asked
-        .iter()
-        .filter(|url| !url.starts_with(CRATES))
-        .collect();
     assert!(
-        off.is_empty(),
-        "{place}: the seat asked curl for a URL this test answers from no stand-in: {off:?}"
-    );
-    assert!(
-        !asked.is_empty(),
-        "{place}: the seat asked crates.io for no version, so doctor's lookup did not run"
+        asked.is_empty(),
+        "{place}: the seat called curl during an offline walkthrough: {asked:?}"
     );
 }
 

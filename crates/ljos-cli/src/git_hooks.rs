@@ -2352,9 +2352,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn installed_pre_push_runs_the_guard_first_and_replays_stdin() {
+        let _env_read = crate::test_env_read_lock();
         use std::io::Write;
         use std::process::Stdio;
-        let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let hooks = dir.path().join("hooks");
         let spool = dir.path().join("spool");
