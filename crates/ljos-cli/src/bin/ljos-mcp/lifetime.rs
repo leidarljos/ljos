@@ -123,7 +123,7 @@ fn client_ancestor() -> Option<Watched> {
 
 /// Child pids of `parent`. Linux reads `/proc`. macOS asks
 /// `proc_listchildpids`. Anywhere else there is no list.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn child_pids(parent: u32) -> Vec<u32> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -149,7 +149,7 @@ fn child_pids(parent: u32) -> Vec<u32> {
     found
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn child_pids(parent: u32) -> Vec<u32> {
     let Ok(ppid) = libc::pid_t::try_from(parent) else {
         return Vec::new();
@@ -178,7 +178,7 @@ fn child_pids(parent: u32) -> Vec<u32> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
 fn child_pids(_parent: u32) -> Vec<u32> {
     Vec::new()
 }
@@ -353,35 +353,65 @@ fn arm_pdeathsig() {
     note_prctl(rc);
 }
 
-/// A kqueue watching one process, or none when this platform has no
-/// kqueue or the queue could not be opened.
-enum Kqueue {
-    #[cfg(target_os = "macos")]
+/// Kernel-driven process exit watch (`kqueue` on macOS, `pidfd_open`+`poll` on Linux),
+/// falling back to timed polling when unavailable.
+enum ProcWatch {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Armed(libc::c_int),
-    /// The process was already gone when the queue was armed.
-    #[cfg(target_os = "macos")]
+    /// The process was already gone when the watch was armed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Exited,
     Idle,
 }
 
-impl Drop for Kqueue {
+impl Drop for ProcWatch {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Self::Armed(fd) = self {
-            // SAFETY: the fd was opened by kqueue and is still open.
+            // SAFETY: the fd was opened by kqueue or pidfd_open and is still open.
             unsafe { libc::close(*fd) };
         }
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_watch(watched: &Watched) -> ProcWatch {
+    let Ok(pid) = libc::pid_t::try_from(watched.pid) else {
+        return ProcWatch::Idle;
+    };
+    // SAFETY: pidfd_open takes a pid_t and flags=0, returning a new fd or -1.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pidfd_open watches the parent process exit without touching files or spawning programs"
+    )]
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd < 0 {
+        let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        return if gone {
+            ProcWatch::Exited
+        } else {
+            ProcWatch::Idle
+        };
+    }
+    let fd = fd as libc::c_int;
+    // Verify start time AFTER opening the pidfd to close any PID-reuse window.
+    if !still_there(watched) {
+        // SAFETY: fd was just returned by pidfd_open.
+        unsafe { libc::close(fd) };
+        return ProcWatch::Exited;
+    }
+    ProcWatch::Armed(fd)
+}
+
 #[cfg(target_os = "macos")]
-fn open_kqueue(pid: u32) -> Kqueue {
+fn open_watch(watched: &Watched) -> ProcWatch {
+    let pid = watched.pid;
     // SAFETY: kqueue takes no arguments. kevent gets one change owned by
     // this frame and no event buffer: nevents 0 registers and returns.
     unsafe {
         let queue = libc::kqueue();
         if queue < 0 {
-            return Kqueue::Idle;
+            return ProcWatch::Idle;
         }
         let mut change: libc::kevent = std::mem::zeroed();
         change.ident = pid as libc::uintptr_t;
@@ -392,22 +422,60 @@ fn open_kqueue(pid: u32) -> Kqueue {
         if n < 0 {
             let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
             libc::close(queue);
-            return if gone { Kqueue::Exited } else { Kqueue::Idle };
+            return if gone {
+                ProcWatch::Exited
+            } else {
+                ProcWatch::Idle
+            };
         }
-        Kqueue::Armed(queue)
+        ProcWatch::Armed(queue)
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn open_kqueue(_pid: u32) -> Kqueue {
-    Kqueue::Idle
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn open_watch(_watched: &Watched) -> ProcWatch {
+    ProcWatch::Idle
+}
+
+/// Block until the watched process exits or the tick window elapses.
+/// On Linux with pidfd_open this sleeps with zero `/proc` polling and wakes
+/// immediately on process exit.
+#[cfg(target_os = "linux")]
+fn tick(watch: &ProcWatch) -> bool {
+    let ProcWatch::Armed(fd) = watch else {
+        if matches!(watch, ProcWatch::Exited) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        return false;
+    };
+    let mut pfd = libc::pollfd {
+        fd: *fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: pfd is a valid single-element pollfd owned by this frame.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+        if rc < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if rc == 0 {
+            return false;
+        }
+        return (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+    }
 }
 
 /// Block up to 200 ms. `true` when the armed queue sees the process exit.
 #[cfg(target_os = "macos")]
-fn tick(queue: &Kqueue) -> bool {
-    let Kqueue::Armed(queue) = queue else {
-        if matches!(queue, Kqueue::Exited) {
+fn tick(watch: &ProcWatch) -> bool {
+    let ProcWatch::Armed(queue) = watch else {
+        if matches!(watch, ProcWatch::Exited) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -441,8 +509,8 @@ fn tick(queue: &Kqueue) -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn tick(_queue: &Kqueue) -> bool {
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn tick(_watch: &ProcWatch) -> bool {
     std::thread::sleep(Duration::from_millis(200));
     false
 }
@@ -478,26 +546,25 @@ fn orphaned(limit: Option<Duration>, looked: &mut std::time::Instant, held: &mut
 
 fn watch(client: Option<Watched>, orphan: Option<Duration>) {
     note_request_if_unset();
-    // Children of the client are not the client. The read is what keeps
-    // the per-host list in this process.
-    if let Some(client) = client.as_ref() {
-        let _ = child_pids(client.pid);
-    }
-    let queue = client
-        .as_ref()
-        .map(|c| open_kqueue(c.pid))
-        .unwrap_or(Kqueue::Idle);
+    let proc_watch = client.as_ref().map(open_watch).unwrap_or(ProcWatch::Idle);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let kernel_watched = matches!(proc_watch, ProcWatch::Armed(_));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let kernel_watched = false;
     let mut looked = std::time::Instant::now()
         .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(std::time::Instant::now);
     let mut held = false;
     loop {
-        let gone = client.as_ref().is_some_and(|c| !still_there(c));
-        // A client that is still there keeps the server, however quiet the
-        // session is. The orphan window is for a stdin a launcher still
-        // holds after that client has gone, or when no client was recorded.
-        let client_here = client.as_ref().is_some_and(still_there);
-        if gone || (!client_here && orphaned(orphan, &mut looked, &mut held)) || tick(&queue) {
+        if !kernel_watched {
+            let client_here = client.as_ref().is_some_and(still_there);
+            let gone = client.is_some() && !client_here;
+            if gone || (!client_here && orphaned(orphan, &mut looked, &mut held)) {
+                close();
+                return;
+            }
+        }
+        if tick(&proc_watch) {
             close();
             return;
         }

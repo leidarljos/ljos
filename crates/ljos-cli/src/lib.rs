@@ -19356,8 +19356,16 @@ fn due_nudge(call: &HookCall) -> (String, Option<String>) {
     };
     let now = now_utc();
     let week = utc_at(epoch_s().saturating_sub(DUE_WINDOW_DAYS * 86_400));
-    let all: Vec<&Row> = atoms.iter().filter(|a| is_due(a, &now)).collect();
-    let due = all.iter().filter(|a| came_due(a, &week)).count();
+    let mut total_due = 0usize;
+    let mut due = 0usize;
+    for atom in atoms.iter() {
+        if is_due(atom, &now) {
+            total_due += 1;
+            if came_due(atom, &week) {
+                due += 1;
+            }
+        }
+    }
     // A backlog only grows, so its size is no task: the nudge counts what
     // came due inside the window, and a seat with nothing new says nothing.
     // A quiet seat has nothing to show, so it is counted once here. A seat
@@ -19371,12 +19379,11 @@ fn due_nudge(call: &HookCall) -> (String, Option<String>) {
     (
         scan::wrap_for(
             &format!(
-                "{due} claim{} came due for review this week ({} due in all). Review is not the task: \
+                "{due} claim{} came due for review this week ({total_due} due in all). Review is not the task: \
                  when the work reaches a pause, `ljos due` shows the soonest {SITTING_DUE}; grade one only \
                  after checking it against what you know (`ljos graded ID`, `--lapsed` when it no longer \
                  holds) and leave the rest due.",
                 if due == 1 { "" } else { "s" },
-                all.len()
             ),
             HOOK_WIDTH,
         ),

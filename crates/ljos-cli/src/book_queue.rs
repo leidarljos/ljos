@@ -301,8 +301,10 @@ pub fn catch_up() {
     kick();
     let wait = crate::wall_left().map_or(CATCH_UP, |left| left.min(CATCH_UP));
     let until = Instant::now() + wait;
+    let mut backoff_ms = 1u64;
     while ahead.iter().any(|job| job.exists()) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(20);
     }
 }
 
@@ -426,14 +428,15 @@ fn drain_held() -> bool {
 }
 
 fn same_env(a: &Job, b: &Job) -> bool {
-    let kept = |job: &Job| {
-        job.env
-            .iter()
-            .filter(|(k, _)| !PER_CALL.contains(&k.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    kept(a) == kept(b)
+    let ia = a
+        .env
+        .iter()
+        .filter(|(k, _)| !PER_CALL.contains(&k.as_str()));
+    let ib = b
+        .env
+        .iter()
+        .filter(|(k, _)| !PER_CALL.contains(&k.as_str()));
+    ia.eq(ib)
 }
 
 /// Set the variables of [`PER_CALL`], the payload's session and the bound
@@ -496,6 +499,7 @@ fn run_batch(head: &Job, batch: &[PathBuf]) -> bool {
         }
     };
     let started = Instant::now();
+    let mut backoff_ms = 1u64;
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return true,
@@ -507,7 +511,10 @@ fn run_batch(head: &Job, batch: &[PathBuf]) -> bool {
                 );
                 return true;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
         }
     }
 }
