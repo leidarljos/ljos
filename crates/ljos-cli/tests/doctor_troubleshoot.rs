@@ -3,6 +3,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/seat_root.rs"]
+mod seat_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -67,12 +70,21 @@ fn doctor(home: &Path, path: &str) -> (i32, String) {
 }
 
 fn doctor_args(home: &Path, path: &str, args: &[&str]) -> (i32, String) {
+    doctor_args_env(home, path, args, &[])
+}
+
+fn doctor_args_env(
+    home: &Path,
+    path: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> (i32, String) {
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ljos"))
-        .args(args)
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ljos"));
+    cmd.args(args)
         .env_clear()
         .env("PATH", path)
         .env("HOME", home)
@@ -85,9 +97,11 @@ fn doctor_args(home: &Path, path: &str, args: &[&str]) -> (i32, String) {
         .env("TMPDIR", home.join("tmp"))
         .env("PACKSET_TIMEOUT_MS", "200")
         .env("LJOS_HOOKD", "off")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .stdin(Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -388,9 +402,14 @@ fn the_troubleshooting_page_names_the_release_install_for_a_missing_sibling() {
 fn the_troubleshooting_registry_section_names_the_release_install() {
     let (home, bin) = layout("registry-packset");
     let _ = std::fs::remove_file(bin.join("packset"));
-    let (_, text) = doctor(&home, &format!("{}:/usr/bin:/bin", bin.display()));
+    let (_, text) = doctor_args_env(
+        &home,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &["doctor", "--check-crates"],
+        &[("LJOS_REGISTRY_CHECK", "on")],
+    );
     assert!(
-        text.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor` again once it answers.\n"),
+        text.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.\n"),
         "{text}"
     );
     let printed = text
@@ -427,7 +446,7 @@ fn the_troubleshooting_registry_section_names_the_release_install() {
     }
 }
 
-/// A fresh `ljos doctor` reads each seat crate from the sparse index once.
+/// A fresh `ljos doctor --check-crates` reads each seat crate from the sparse index once.
 /// `1.10.0+githash` is kept as `1.10.0`, ahead of `1.9.0`.
 /// Yanked `1.11.0` and prerelease `2.0.0-rc.1` are higher and left out.
 /// A second fetch of one crate fails this test.
@@ -454,7 +473,12 @@ printf '%s\n' '{{"vers":"02.0.0","yanked":false}}'
             log = log.display(),
         ),
     );
-    let (_, text) = doctor(&home, &format!("{}:/usr/bin:/bin", bin.display()));
+    let (_, text) = doctor_args_env(
+        &home,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &["doctor", "--check-crates"],
+        &[("LJOS_REGISTRY_CHECK", "on")],
+    );
     let mut urls: Vec<String> = std::fs::read_to_string(&log)
         .unwrap_or_default()
         .lines()
@@ -485,6 +509,12 @@ printf '%s\n' '{{"vers":"02.0.0","yanked":false}}'
         ),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "warn\tcrates.io\tread https://index.crates.io/ with a non-persistent cache; do not run `ljos doctor --check-crates` indiscriminately"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -497,7 +527,7 @@ fn doctor_warns_when_crates_io_does_not_answer() {
         reason = "starts a program outside git hook code"
     )]
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ljos"))
-        .arg("doctor")
+        .args(["doctor", "--check-crates"])
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
@@ -510,6 +540,7 @@ fn doctor_warns_when_crates_io_does_not_answer() {
         .env("TMPDIR", home.join("tmp"))
         .env("PACKSET_TIMEOUT_MS", "200")
         .env("LJOS_HOOKD", "off")
+        .env("LJOS_REGISTRY_CHECK", "on")
         .env("VISSUE_ROOT", &tracker)
         .stdin(Stdio::null())
         .output()
@@ -520,7 +551,7 @@ fn doctor_warns_when_crates_io_does_not_answer() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        text.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor` again once it answers.\n"),
+        text.contains("warn\tcrates.io\tdid not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.\n"),
         "{text}"
     );
     // `landscape` stays uncached, so one fresh read misses beside the day-cache hits.
@@ -545,7 +576,12 @@ fn doctor_warns_when_crates_io_does_not_answer() {
         )]
         std::fs::write(cache.join(format!("crate-{name}")), "1.10.0+githash\n").unwrap();
     }
-    let (_, again) = doctor(&home, &format!("{}:/usr/bin:/bin", bin.display()));
+    let (_, again) = doctor_args_env(
+        &home,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &["doctor", "--check-crates"],
+        &[("LJOS_REGISTRY_CHECK", "on")],
+    );
     assert!(!again.contains("version check was skipped"), "{again}");
     assert!(
         again.contains(
@@ -553,6 +589,275 @@ fn doctor_warns_when_crates_io_does_not_answer() {
         ),
         "{again}"
     );
+}
+
+#[test]
+fn doctor_is_offline_by_default_even_with_persistent_cache() {
+    let base = seat_root::seat_root(ljos_cli::bookkeep::path_is_temp);
+    std::fs::create_dir_all(&base).unwrap();
+    let holder = tempfile::Builder::new()
+        .prefix(".ljos-offline-reg-")
+        .tempdir_in(&base)
+        .unwrap();
+    let home = holder.path();
+    for dir in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache/ljos",
+        "run",
+        "tmp",
+        "bin",
+    ] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let bin = home.join("bin");
+    stubs(&bin);
+    let log = home.join("curl-asked");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(home.join(".cache/ljos/crate-ljos"), "1.9.0\n").unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+
+    for (args, extra) in [
+        (&["doctor"][..], &[][..]),
+        (&["doctor", "--offline"][..], &[][..]),
+        (&["doctor"][..], &[("LJOS_REGISTRY_CHECK", "on")][..]),
+    ] {
+        let (_, text) = doctor_args_env(home, &path, args, extra);
+        assert!(
+            !log.exists(),
+            "{args:?} {extra:?}: default/offline doctor called curl:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        assert!(!text.contains("\tcrates.io\t"), "{args:?}:\n{text}");
+        // Fresh day-cache files are still read locally with zero network calls.
+        assert!(
+            text.contains(
+                "not on PATH, and crates.io lists 1.9.0, so run `cargo install --locked ljos`."
+            ),
+            "{args:?}:\n{text}"
+        );
+    }
+
+    let (code, conflict) = doctor_args(home, &path, &["doctor", "--offline", "--check-crates"]);
+    assert_ne!(
+        code, 0,
+        "--offline and --check-crates must conflict:\n{conflict}"
+    );
+}
+
+#[test]
+fn doctor_skips_live_registry_lookup_in_temp_cache_and_warns() {
+    let (home, bin) = layout("temp-cache");
+    let log = home.join("curl-asked");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let (_, text) = doctor_args(
+        &home,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &["doctor", "--check-crates"],
+    );
+    assert!(
+        !log.exists(),
+        "doctor --check-crates called curl under a temporary cache directory:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(
+        text.contains(
+            "warn\tcrates.io\tlive lookup skipped because the cache directory is temporary; do not run `ljos doctor --check-crates` indiscriminately"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn doctor_skips_registry_when_ljos_registry_check_is_off() {
+    let (home, bin) = layout("registry-off");
+    let log = home.join("curl-asked");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let (_, text) = doctor_args_env(
+        &home,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &["doctor", "--check-crates"],
+        &[("LJOS_REGISTRY_CHECK", "off")],
+    );
+    assert!(
+        !log.exists(),
+        "doctor --check-crates called curl with LJOS_REGISTRY_CHECK=off"
+    );
+    assert!(
+        text.contains("warn\tcrates.io\tlive lookup skipped because `LJOS_REGISTRY_CHECK=off`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn doctor_skips_live_registry_under_ci_and_aws_and_warns() {
+    let base = seat_root::seat_root(ljos_cli::bookkeep::path_is_temp);
+    std::fs::create_dir_all(&base).unwrap();
+    let holder = tempfile::Builder::new()
+        .prefix(".ljos-ci-reg-")
+        .tempdir_in(&base)
+        .unwrap();
+    let home = holder.path();
+    for dir in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache/ljos",
+        "run",
+        "tmp",
+        "bin",
+    ] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let bin = home.join("bin");
+    stubs(&bin);
+    let log = home.join("curl-asked");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(home.join(".cache/ljos/crate-ljos"), "1.9.0\n").unwrap();
+
+    for (var, val) in [("CI", "true"), ("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE")] {
+        let (_, text) = doctor_args_env(
+            home,
+            &format!("{}:/usr/bin:/bin", bin.display()),
+            &["doctor", "--check-crates"],
+            &[(var, val)],
+        );
+        assert!(
+            !log.exists(),
+            "{var}={val}: doctor --check-crates called curl:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        assert!(
+            text.contains(&format!(
+                "warn\tcrates.io\tlive lookup skipped under automation ({var}); do not run `ljos doctor --check-crates` indiscriminately"
+            )),
+            "{var}={val}:\n{text}"
+        );
+        // Existing day-cache entries are still read without touching the network.
+        assert!(
+            text.contains(
+                "not on PATH, and crates.io lists 1.9.0, so run `cargo install --locked ljos`."
+            ),
+            "{var}={val}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn doctor_sends_curl_q_and_user_agent_and_caches_for_a_day() {
+    let base = seat_root::seat_root(ljos_cli::bookkeep::path_is_temp);
+    std::fs::create_dir_all(&base).unwrap();
+    let holder = tempfile::Builder::new()
+        .prefix(".ljos-persist-reg-")
+        .tempdir_in(&base)
+        .unwrap();
+    let home = holder.path();
+    for dir in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache",
+        "run",
+        "tmp",
+        "bin",
+    ] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let bin = home.join("bin");
+    stubs(&bin);
+    let log = home.join("curl-argv");
+    let link = bin.join("curl");
+    std::fs::remove_file(&link).unwrap();
+    write_exe(
+        &link,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+printf '%s\n' '{{"vers":"1.2.3","yanked":false}}'
+"#,
+            log = log.display(),
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    // Also exercise the visible alias `--do-cargo-check`.
+    let (_, first) = doctor_args(home, &path, &["doctor", "--do-cargo-check"]);
+    let argv_log = std::fs::read_to_string(&log).unwrap_or_default();
+    let calls: Vec<&str> = argv_log.lines().collect();
+    assert_eq!(calls.len(), 11, "{argv_log}\n{first}");
+    let want_ua = format!(
+        "ljos-doctor/{} (+https://github.com/leidarljos/ljos)",
+        env!("CARGO_PKG_VERSION")
+    );
+    for line in &calls {
+        assert!(
+            line.starts_with("-q -fsS -A "),
+            "curl must pass -q first and send -A:\n{line}"
+        );
+        assert!(
+            line.contains(&want_ua),
+            "missing User-Agent {want_ua:?}:\n{line}"
+        );
+        assert!(
+            line.contains("https://index.crates.io/"),
+            "must query sparse index:\n{line}"
+        );
+    }
+    assert!(
+        first.contains(
+            "info\tcrates.io\tread https://index.crates.io/ (cached for 24h); do not run `ljos doctor --check-crates` indiscriminately"
+        ),
+        "{first}"
+    );
+    // A second run within 24h uses the persistent cache and makes zero curl calls.
+    std::fs::remove_file(&log).unwrap();
+    let (_, second) = doctor_args(home, &path, &["doctor", "--check-crates"]);
+    assert!(
+        !log.exists(),
+        "second run hit curl despite 24h cache:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(!second.contains("\tcrates.io\t"), "{second}");
 }
 
 #[test]

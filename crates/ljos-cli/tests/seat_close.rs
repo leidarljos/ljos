@@ -1300,4 +1300,3 @@ fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
     assert!(c2.status.success(), "close proj-filed: {}", text(&c2));
     assert_eq!(log_updates(&w, "proj-filed"), 1);
 }
-

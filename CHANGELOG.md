@@ -5,6 +5,295 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 
 <!-- towncrier release notes start -->
 
+## 1.1.0 (2026-12-07)
+
+### Features
+
+- Install the release check in a repository-selected pre-push hook without changing Git configuration.
+- Operators can inspect proposed ref updates and match a local standing rule acknowledgment to the ticket, repository and revisions they reviewed.
+- `ljos-mcp --listen ADDR:PORT` serves the same tools over Streamable HTTP at `/mcp`.
+  Every request carries `Authorization: Bearer`, and the token is the bytes in `--token-file`, a regular file of mode 0600 owned by the user running the process.
+  The file is opened with `O_NOFOLLOW`, and a symlink or a fifo is refused.
+  A trailing CR LF or LF in that file is dropped.
+  A present `Origin` outside the allow list is 403 before the bearer is checked.
+  A repeated or malformed `Authorization` header is 400 with `error="invalid_request"`.
+  A request body larger than 4 MiB is 413, including a chunked body.
+  `--tracker DIR` is the tracker copy the listener serves.
+  `git fetch` of that copy and `git merge` fold its commits into the main tracker.
+  `*.org merge=ljos-org` names the driver `ljos merge-org %O %A %B` when `issues.org` conflicts.
+  `SIGTERM`, `SIGINT` and `SIGHUP` stop the listener accepting and let the call in progress write its result.
+  The process then flushes the batch window's notes and exits 0.
+
+### Fixes
+
+- `ljos doctor` is now offline by default (`--offline`) and `ljos_doctor` over MCP never queries crates.io, so bots, scripts, CI, and ephemeral hosts cannot make accidental registry requests.
+  Fresh 24-hour day-cache entries under `$XDG_CACHE_HOME/ljos` are still read locally.
+  Explicitly opting in with `ljos doctor --check-crates` (alias `--do-cargo-check`) queries `https://index.crates.io/` with `curl -q` first and a descriptive `User-Agent`, still skips live lookups under CI, cloud automation (`CI`, `GITHUB_ACTIONS`, `AWS_EXECUTION_ENV`, `ECS_CONTAINER_METADATA_URI`, `KUBERNETES_SERVICE_HOST`, and similar), and temporary cache directories by default, and prints a `crates.io` notice or warning telling callers not to run it indiscriminately.
+  `LJOS_REGISTRY_CHECK=off` (also set in the container image `Dockerfile`) blocks registry lookups even when `--check-crates` is passed, and `LJOS_REGISTRY_CHECK=on` forces sparse-index lookups alongside `--check-crates`. ([#111](https://github.com/leidarljos/ljos/issues/111))
+- A counted `hold` leaves a protected push unsettled, so `pre-push` prints a warning and the push runs.
+- A finish answer whose first line is exactly `ticked ` plus one issue id says the checklist heading is done and the claim on its parent stays.
+  A structured finish answer reads that first line from the `text` field.
+  A non-checklist ticket this sitting claimed retries a claim the sitting left pending.
+  A parent card or a skeleton run that cannot be read keeps the signoff check in front of the tick.
+  A grant that would drop a ticket is refused when a directory `list_projects` reads cannot be stated, or a present `issues.org` cannot be opened, and nothing is written.
+  That refusal exits non-zero, and the stored label stays `grant-unverified`.
+  When `vissue show` also fails, a missing id keeps `IssueNotFound` on the error.
+  A checklist heading with a `kind: signoff` note and no skeleton run is ticked done.
+  When `ljos_finish` does not answer in time, the next line says to check the ticket with `ljos_show` before calling `ljos_finish` again.
+- A protected push bound to a release ticket reports an insufficient quorum before reading signing-key history when the available ballots cannot supply the required independent seats.
+- A protected push with one active seat is refused when that seat's ballot is `revise`, `reject` or `block`.
+- A seat records a `close=ID[,ID...]` grant naming itself, so `ljos finish ID --close` from a runner closes that ticket and notes the quote.
+  A self-grant of `close=own` is refused.
+- A ticket whose claim node is missing is minted and claimed again when the graph holds other nodes. claimdag 0.9 reports such a node as `VERB: unknown id HEX. claimdag list --all`, and `ljos sitting`, `ljos claim` and `ljos release` read only the older `not found`, so they stopped with `claim: could not read the node`.
+- A tracker write no longer stalls on an `index.lock` left by a killed git. A command stopped at its deadline gets SIGTERM and half a second before SIGKILL, so git removes its own lock files, and an `index.lock` older than a minute with no git working in the checkout is moved to `index.lock.orphan-SECS` and the write retried.
+- An ordered HTTP `tools/call` whose `_meta` is null takes its place in the call queue, and the server writes that place into `_meta`.
+- Checkout-scoped consensus readings use the signed ballots on the configured release ticket. The report distinguishes ballot standing from the live sitting required by a protected push.
+- Release checkouts can require a successful protected-branch decision with `git config --local ljos.requirePushConsensus true`. The Git hook returns a failure when the decision is outstanding. An owner rule for one branch covers only that branch in a multi-ref push.
+- Run the pre-push check before a configured shell hook, then pass that hook the original arguments and input. The installer moves an appended check into place on reinstall.
+- Scan only blobs introduced or modified by each commit when indexing slot start commits, preventing timeouts on large tracker repositories.
+- Sending an interrupt or ticket message reports how many recipient wakes started when any were missed.
+- Set `ljos.releaseTicket` in a repository’s local Git configuration to require its exact live, open ticket and that ticket’s signed consensus for a protected push under a runner. A command allowance for a branch carries no ticket signature. Checkouts using this setting require the ticket’s verified ballots. With Git worktree configuration enabled, the ticket can be scoped to one checkout.
+- The Otherwise release sentence follows the checklist sentence and covers a ticket that is not a checklist heading.
+  A recorded signoff step with missing checks is refused and the claim stays.
+  A decision `--close` with no panel is refused and the claim stays.
+  The short push sentence covers a push that is refused, queued, or still running.
+  When `ljos_finish` does not answer in time, the next line names `ljos_show`.
+  When `ljos finish` does not answer in time, the next line names `ljos show ID` on its own line.
+  `finish_next_from` and `finish_close_line` read the status lines finish writes.
+  A lesson that quotes the unclaimed phrase, the closed phrase, the not-closed phrase, or a push-failed phrase keeps the next line and the close line on those status lines.
+  The span opens after `Reword the lesson and keep it with: ljos remember `.
+  A pack reason is folded onto one line before it is spliced into the lesson line.
+  A quiet-graph `ljos_finish` stays a success and carries the local-claim line.
+  A success answer that matches no status line says the claim is released.
+  `scripts/mcp-size.sh` with `tiktoken` 0.12.0 counts 11,183 core tokens and 25,687 for all 59 tools on `o200k_base`.
+- The consensus tool reports the CLI's protected-branch decision alongside the push citation. Pass `cwd` to read the quorum and branches for a particular checkout.
+- The release job uploads archives with `gh release upload` and fails unless each build-matrix `ljos` archive, each encoder-matrix `packset-embed` and `onnxruntime` archive, `install.sh`, `uninstall.sh`, and each `.sha256` is `uploaded` with the local size and a `digest` of `sha256:` plus the local sha256.
+  A listed name in any other state, or with a different size or digest, is uploaded again with `--clobber`, and a replaced archive is uploaded again with its `.sha256`.
+  `softprops/action-gh-release@v2` continues after an upload `404` whose documentation URL names `update-a-release-asset` and leaves `onnxruntime-aarch64-unknown-linux-gnu.tar.gz` off the release at the end of run `46262871200`, while its `.sha256` is present.
+- When another seat passes `--via` equal to the target on `close=own`, the hint names `ljos seat grant` with `--via` set to the seat that is running.
+  An honored `close=own` stays when a named grant would replace it, and the refusal says no `close=` value combines `close=own` with a ticket the seat neither filed nor claimed.
+  An honored named list stays when `close=own` would drop an open ticket the seat neither filed nor claimed, and nothing is written.
+  An honored named list stays when an open ticket on it is absent from the new list, and the refusal names that ticket and the merged `close=` list under a quote that covers every id.
+  A grant that would drop a ticket is refused when a directory `list_projects` reads cannot be stated, or a present `issues.org` cannot be opened, and nothing is written.
+  When a present nested `issues.org` cannot be opened, a grant that would drop a ticket is refused, and nothing is written.
+  When the first line of the `ljos_finish` answer is exactly `ticked ` plus one issue id, the tool result keeps that text and adds no close line.
+  `ljos_finish` says a `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays.
+  A recorded signoff step stays TODO until its checks pass.
+  A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+- `holder_parts` peels `@xx` as the conversation tag.
+  One `judge:MODEL` with two `@` tags is one quorum name.
+  Two model ids, `120b` and `34k`, stay two quorum names.
+- `ljos finish` now checks live `claimdag` claims and host hold records before taking the unclaimed-TODO early return, so a split-brain sitting whose tracker stamp timed out still releases its claim instead of leaking it. `ljos sitting` only commits a `- Claimed by` logbook entry when `vissue claim` actually stamped the tracker. `seat_resolve` no longer lets sessionless `seat-writes.log` entries for per-conversation seats or harness seats hijack a person at their own login terminal, and `ljos finish ISSUE --close` from a person at their own login terminal (or a standing grant) completes and clears an agent's active claim before closing the ticket.
+- `ljos search` keeps a two-letter word such as `uv` and a version such as `0.13.7`.
+  `go` stays in the query, because it names the Go tool.
+  `up`, `us`, `ok`, `vs` and `id` are left out of a query.
+  A closer row comes ahead of a newer ticket from this seat that only shares common words.
+  `--as-of`, `--source-machine`, `--source-seat` and `--import-id` keep this seat's rows first.
+  An empty tracker, or one that cannot be read, keeps this seat's rows first, and the page says so.
+  `ljos_search` says closer rows come first when `project` is set and the tracker orders the page.
+  On a meaning search, a query that is a version such as `0.13.8` keeps the row that contains that version only when it is the encoder's first hit at cosine 0.66 or above.
+  `ljos search` on a word ranking or a busy pack keeps that row without that pin.
+- `ljos sitting --verbose` prints the version each binary on `PATH` reports, and `ljos_sitting` returns that full string.
+  The short sitting's doctor section leaves an `ok` row out.
+  `ljos doctor` and `ljos_doctor` read `https://index.crates.io/` at most once per seat crate per day and keep the highest release whose line has `"yanked": false`.
+  `ljos doctor --verbose` prints that version on the row of each installed seat binary whose crate answered, and `--all` is that flag.
+  The request sends `ljos-doctor/<version> (+https://github.com/leidarljos/ljos)`.
+  The `crates.io` warn row is printed when every read missed, and a day-cache hit counts as a version.
+  A release core is three numeric parts with no leading zeroes, and `+` build metadata is dropped.
+  `curl` is started with `-f`, so an HTTP error is a miss.
+
+### Documentation
+
+- Help and the slot note name a partial read as `persona:CASTER:NAME`.
+  The cloud page says `pins()` keeps the last pin line.
+  A Jev ballot is described as stored under `judge:MODEL`.
+  `ljos consensus` help says `vissue` is a step when it is on `PATH` and either `--compare` is given or no model crate is on `PATH`.
+  With neither binary the command errors.
+  The learning page states the one-active-seat exception on a protected push.
+- The finish help line says a `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays.
+  On a ticket this sitting claimed that is not a `checklist` heading, the long help says the claim is handed back.
+  `docs/orgmode/reference-mcp.org` and `docs/source/reference-mcp.rst` say `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed.
+  A recorded signoff step stays TODO until its checks pass.
+  A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+  `commands/finish.md` and the land recipe say a `checklist` heading with no recorded signoff step is ticked done, and a ticket that is not a checklist heading stays open until that close.
+  `protocol.md` and `docs/orgmode/explanation.org` say a `checklist` heading with no recorded signoff step is ticked done.
+  `docs/orgmode/getting-started.org`, `docs/orgmode/seat.org`, `docs/orgmode/reference-commands.org` and `docs/orgmode/reference-mcp.org` say a `checklist` heading with no recorded signoff step is ticked done.
+  `docs/orgmode/reference-commands.org` and `docs/orgmode/reference-mcp.org` say a ticket this sitting claimed, other than a checklist heading, releases the claim.
+- Under a runner, `judge_line` labels a hold-record write.
+  It also labels a protected-branch push while the ticket still awaits a settled consensus.
+  The labeled command runs.
+  `git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull`, and a topic `push` stay outside that label.
+  One active seat settles a protected push only on a go.
+  `revise`, `reject` and `block` leave that push unsettled.
+  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+  The default `quorum` is 2.
+  A user or seat layer can set another number.
+  A repository layer can raise it.
+  `pre-push` returns an error when the ref list or a commit cannot be read.
+  `git push` aborts when that hook exits non-zero.
+- `ljos search` and `ljos_search` say when another seat's row appears on a meaning search of now at the default floor.
+  The list is the cases the keep rule uses, including a first hit that shares `pr` or a version at cosine 0.66 and a query made only of weak words.
+  A topic word is a word of 3 or more characters that is not a stop word.
+  `the`, `test`, `code`, `error`, `keep`, `work`, and `task` are stop words.
+  A version such as `0.13.8` splits into shorter pieces, so it is not a topic word.
+  On a search of now, at `--min-score 0`, another seat's row that does not name the subject stays off under cosine 0.66.
+  It stays when its text shares a topic word and it is filed on the current ticket's project or a project the query names.
+  On `ljos_search`, that project is one the query names.
+  The score rule counts a distinctive topic word, and it also counts `test`, `error`, a two-letter word such as `uv`, `pr`, `ox`, or `go`, and a version.
+  The half is half of the score-rule terms, rounded up.
+  A later row that shares only `test` and `error`, only `pr` and `ci`, or only `0.13.8` is left out before that half is read.
+  Filing that row on the project does not put it back.
+  A word shorter than 3 characters is not a topic word.
+  It keeps a row that is not the encoder's first hit only when the query spells it and it is an alias, as `uv` does at cosine 0.66.
+  A version such as `0.13.8` does not.
+  A spelled `go` does not count as that alias.
+  A spelled `uv` counts toward that half.
+  The cosine 0.80 example is a weak topic word such as `file` or `note`.
+  On a query made only of weak words, this seat's covered topic-word row stays when its score clears the floor or its cosine is 0.66 or more.
+  Another seat's covered topic-word row stays at cosine 0.66 or more.
+  Under cosine 0.66 that covered row stays when its score clears the floor and it names the subject.
+  It also stays when the floor clears and it is filed on a project the query names, or, on `ljos search`, the current ticket's project.
+  `ljos_search` says to pass `project` to keep one project's rows.
+- `ljos search` and `ljos_search` state when another seat's row appears on a meaning search of now at the default floor.
+  On `ljos search`, a row that covers at least half the terms the score rule counts, rounded up, stays when it names the subject.
+  It also stays when it shares a topic word and is filed on the current ticket's project or a project the query names.
+  On `ljos_search`, that half stays when it either names the subject or shares a topic word and is filed on a project the query names.
+  The score rule counts a distinctive topic word, and it also counts `test`, `error`, a two-letter word such as `uv`, `pr`, `ox`, or `go`, and a version.
+  A later row that shares only `test` and `error`, only `pr` and `ci`, or only `0.13.8` is left out before that half is read.
+  Filing that row on the project does not put it back.
+  At cosine 0.66 or more, a shared distinctive topic word keeps another seat's row.
+  A shorter alias the query spells, such as `uv` or `js`, keeps that row at cosine 0.66 or more.
+  A spelled `go` does not count as that alias.
+  The encoder's first hit at cosine 0.66 or more stays when it shares a term such as `0.13.8`, `ox`, `pr`, `ci`, `go`, `test`, or `error`.
+  A weak topic word such as `file` or `note` keeps another seat's row at cosine 0.80 when the query also names a distinctive term.
+  A shared alias keeps another seat's row at cosine 0.80 on any rank.
+  A spelled `uv` counts toward that half.
+  An alias the query does not spell does not count toward that half.
+  That alias still names the subject, so the row stays at cosine 0.80 or more.
+  At the default floor, when the query also names a distinctive term, a row that shares only a weak topic word stays off under cosine 0.66 for this seat.
+  Such words include `file` and `note`.
+  For another seat, that row stays off under cosine 0.80.
+  On a query made only of weak words, this seat's covered topic-word row stays when its score clears the floor or its cosine is 0.66 or more.
+  Another seat's covered topic-word row stays at cosine 0.66 or more.
+  Under cosine 0.66 that covered row stays when its score clears the floor and it names the subject.
+  It also stays when the floor clears and it is filed on a project the query names, or, on `ljos search`, the current ticket's project.
+  At the default floor, another seat's row that shares no query word stays off under cosine 0.80.
+  It stays at cosine 0.80 or more when it is the encoder's first hit, or when it shares an alias.
+  On `ljos search`, at `--min-score 0`, another seat's row that does not name the subject stays off under cosine 0.66.
+  It stays when its text shares a topic word and it is filed on the current ticket's project or a project the query names.
+  On `ljos_search`, that row stays when its text shares a topic word and it is filed on a project the query names.
+  A topic word is a word of 3 or more characters that is not a stop word.
+  `the`, `test`, `code`, `error`, `keep`, `work`, and `task` are stop words.
+  A version such as `0.13.8` splits into shorter pieces, so it is not a topic word.
+  A word shorter than 3 characters is not a topic word.
+  It keeps a row that is not the encoder's first hit only when the query spells it and it is an alias, as `uv` does at cosine 0.66.
+  A version such as `0.13.8` does not.
+  On a search of now, a busy or starting pack gives word matches (ranks by words), and the reading says so.
+  `ljos_search` asks to be called at the start of any task, before reading code or files.
+  `measurements/mcp-size.txt` records the tool-list digest after that wording.
+  `scripts/mcp-size.sh` with `tiktoken` 0.12.0 counts 11,183 core tokens and 25,687 for all 59 tools on `o200k_base`.
+- `measurements/mcp-size.txt`, `README.md` and the index and introduction pages now give the counts `scripts/mcp-size.sh` measures.
+  `scripts/mcp-size.sh` with `tiktoken` 0.12.0 counts 11,184 core tokens and 25,688 for all 59 tools on `o200k_base`.
+
+### Removals
+
+- Each named ballot counts once, and that name's newest ballot is the one that counts.
+  A persona ballot and a `judge:` ballot count in `ljos consensus` and toward a protected push.
+  A later `ljos vote` by the same name replaces the earlier ballot.
+  `--used` may be omitted, and the ballot records `none`.
+  Any name can vote.
+  A ballot with no session id is still recorded.
+  Another key is refused with `will not re-sign`.
+  A mismatched pin stops before a signature note (`the signature was not written`).
+  The count reads the drawer row.
+  The protected-push signature gate is gone. `ljos record check` still audits that record.
+  The quorum counts `holder_parts` names, so `inky@a1` and `inky@b2` are one name toward quorum and toward another name beside the pushing seat.
+  The listing shows each ballot row.
+  Family weighing stays on the advice settle. The push check counts every named ballot.
+  Help, docs, and the end-to-end scripts describe this count.
+  A launcher whose pin arrived after the first slot still records the slot.
+  `LJOS_UNSIGNED_BALLOTS` is removed.
+  An unsigned ballot stays on the drawer.
+  A close still needs two counted ballots.
+- `reads_that_spoil`, `ballot_traces` and `candidates_in` are removed.
+  Nothing in production called them.
+  `reads_that_spoil` was called by its own test.
+  `CandidateNote`, `parse_candidate` and `candidate_verifies` were called by `verified_candidate`.
+  `candidates_in` called `verified_candidate`.
+  Nothing in production called `candidates_in`, so that cluster is removed.
+  Tests no longer export `LJOS_UNSIGNED_BALLOTS`.
+
+### Miscellaneous
+
+- Restored binaries are kept when `--version` exits 0 and the first line matches the pin.
+  On a miss or a mismatch the job fetches that row and builds it with `cargo build --locked`.
+  `cargo test` on that job passes `--locked`.
+- The cwd probe uses `HOME/.cache/ljos-cwdleak-guard` when the cargo target directory sits in a temp root, `HOME` is set, and that cache sits outside the temp roots.
+  `cargo_target_dir` takes any non-empty runtime `CARGO_TARGET_DIR` before `option_env!("CARGO_TARGET_DIR")`. An absolute runtime value is that stored path. A relative runtime value is the layout root of this executable when that root is present. The compiled value counts only when the runtime value is empty: an absolute compiled value is that stored path, and a relative compiled value is that layout root when it is present.
+  That layout root is the parent of `<profile>` on this executable (`<target-dir>/[<triple>/]<profile>/deps/<bin>`, or `<target-dir>/[<triple>/]<profile>/<bin>` when cargo linked the binary out of `deps`).
+  A host build yields `<target-dir>`. A `--target` build yields `<target-dir>/<triple>`, the root of that build.
+  A relative `CARGO_TARGET_DIR`, and an empty pair, name that layout root when it is present. Cargo chooses `<target-dir>` with `--target-dir`, then `CARGO_TARGET_DIR` joined to the `cargo` process cwd, then `build.target-dir`, then the default `<workspace root>/target` when all three are unset. `CARGO_BUILD_TARGET_DIR` sets the `build.target-dir` key.
+  `cargo -C` (nightly, `-Z unstable-options`) changes the `cargo` cwd before `--target-dir` is joined.
+  An absolute runtime `CARGO_TARGET_DIR` stays the stored path when `--target-dir` names another directory.
+  When `current_exe` fails or `exe_layout_root` finds no root, the stored path is kept, and an empty pair stays `CARGO_MANIFEST_DIR` joined with `../../target`.
+  The probe keeps the cargo target path when `HOME` is unset or that cache sits in a temp root.
+  The guard assert then panics when the kept path sits in a temp root.
+- The ed25519-dalek dependency is now 3, and the lock uses curve25519-dalek 5.1.0.
+  That release patches RUSTSEC-2026-0620.
+- The ljos crate requires curve25519-dalek 5.1, so a resolve cannot select 5.0.0.
+- The macOS MCP job runs `mcp_stdio_faults` with `mcp_lifetime`.
+  That job builds the pinned vissue and puts the binary on `PATH` for `show_over_mcp_prints_the_ticket`.
+- The stdio fault listener continues after `accept` returns `ECONNABORTED`.
+  Rust reports that errno as `ErrorKind::ConnectionAborted`, and the loop stays open for the next connection.
+- `a_restarted_writer_is_reached_on_the_next_call` leaves the first listener's accept loop when a stop flag is set.
+  The listener is nonblocking.
+  Each iteration reads the flag, then waits in `poll` with a timeout of 20ms, and `accept` runs when `revents` contains `POLLIN`.
+  The check waits up to one second for that thread to leave the loop and then joins.
+  If the wait expires, the check fails.
+  The new listener is offered 16 connections, each with a 200ms connect and a `poll` timeout of 20ms on a nonblocking probe, and `accept` runs when `POLLIN` is set.
+  If all 16 tries fail, the check fails.
+- `buffered_response` rounds time left before its deadline up to a whole millisecond for `poll`.
+  A remainder under 1ms stays a positive timeout, and `unwrap_or(i32::MAX)` caps the value when `i32::try_from` fails.
+  `wait_exec_open` and `wait_rules_read` round a deadline remainder up the same way.
+- `buffered_response` waits up to 2s for the loopback client to become readable and reads until EOF.
+  The reply carries `Connection: close`, and the server stream is dropped after the write.
+- `hashFiles` in the macOS MCP sibling cache key covers `.github/sibling-pin` and `scripts/mcp-sibling-pins.sh`.
+  `runner.os` and `runner.arch` are joined into that key with `sibling-bin-` and the hash.
+  A restored binary is kept when `--version` exits 0 and the first line is the pin.
+  A cache miss saves under the primary key.
+  After an exact hit of the base key that rebuilt a row, the run saves under the base key plus `-rebuilt` when that repaired key was absent.
+  An exact hit of the repaired key never saves.
+- `scripts/changelog-check.py` folds an all-digit issue with `int` in each fragment key.
+  `007.feature.md` and `7.feature.md` share that issue.
+  An issue that starts with `+` is cleared and the counter comes from a per-category count.
+  `+a.feature.md` beside `+a.feature.0.md` stays two fragments.
+  A digit `int` cannot read, such as `²`, is an error that names the file.
+  The draft command is `towncrier build --draft --version <version>`.
+- `scripts/changelog-check.py` reads an empty issue.
+  `.feature` and `.feature.rst` are fragments.
+  `.feature.1.md` and `.removal.txt` are fragments.
+  A newline inside the issue is read.
+  `123.feature.rst` stays a `feature` fragment.
+  `123.feature` is a `feature` fragment.
+  `123.feature.bugfix.md` is a `bugfix` fragment.
+  The type is the rightmost `directory` part with a part before it.
+  A trailing newline stays on the last part.
+  `123.feature.bugfix\n` is a `feature` fragment.
+  `123.misc.feature\n` is a `misc` fragment.
+  `123.feature\n` is unread.
+- `scripts/changelog-check.py` reports each `changelog.d` name that towncrier 26.9.0 strict mode rejects.
+  `ignore = []` in `towncrier.toml` makes `build.py` set `strict=(config.ignore is not None)`.
+  `find_fragments` raises `ClickException` for `123.feature\n`, `notes.txt`, `feature.124` and `default.md`.
+  A directory named `7.feature.md` is an error that names that directory.
+  `.gitkeep` and `README.md` stay in the skip set, matched with `fnmatch` on the lower-cased name.
+  The draft command is `towncrier build --draft --version <version>`.
+- `scripts/suite-e2e.sh` opens a sitting and waits for the session finish to complete.
+  The fact checks after that wait read the notes.
+  A finish under a runner records the refusal `seat_roster` prints.
+- `serve_until_stop` answers on a live loopback listener after `accept` returns `EAGAIN`.
+  `poll` reports `POLLIN`, a second `accept` on a `try_clone` takes the queued socket, and the next client receives the search body.
+
+
 ## 1.0.0 (2026-11-28)
 
 ### Features

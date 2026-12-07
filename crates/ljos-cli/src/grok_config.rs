@@ -402,6 +402,7 @@ mod tests {
 
     #[test]
     fn only_the_values_this_process_resolves_are_wanted() {
+        let _env_read = crate::test_env_read_lock();
         assert_eq!(
             wanted(),
             [
@@ -416,6 +417,7 @@ mod tests {
 
     #[test]
     fn the_shipped_inline_env_becomes_a_table_that_keeps_its_keys() {
+        let _env_read = crate::test_env_read_lock();
         let text = "model = \"x\"\n\n[mcp_servers.ljos]\ncommand = \"ljos-mcp\"\nargs = []\nenabled = true\nenv = { XDG_RUNTIME_DIR = \"${XDG_RUNTIME_DIR}\" }\n\n[mcp_servers.other]\ncommand = \"o\"\n";
         let edited = with_env(text, &wanted()).unwrap();
         let table = parsed(&edited).unwrap();
@@ -433,6 +435,7 @@ mod tests {
 
     #[test]
     fn a_missing_key_joins_an_env_table_and_a_server_without_env_gets_one() {
+        let _env_read = crate::test_env_read_lock();
         let text = "[mcp_servers.ljos]\ncommand = \"c\"\n\n[mcp_servers.ljos.env]\nVISSUE_ROOT = \"/mine\"\n";
         let edited = with_env(text, &wanted()).unwrap();
         let table = parsed(&edited).unwrap();
@@ -447,6 +450,7 @@ mod tests {
 
     #[test]
     fn a_header_toml_allows_is_found_and_a_key_that_needs_quotes_keeps_them() {
+        let _env_read = crate::test_env_read_lock();
         let text =
             "[ mcp_servers.\"ljos\" ] # mine\r\ncommand = \"c\"\r\nenv = { \"A.B\" = \"x\" }\r\n";
         let edited = with_env(text, &wanted()).unwrap();
@@ -464,6 +468,7 @@ mod tests {
 
     #[test]
     fn a_layout_the_edit_cannot_follow_is_refused_not_rewritten() {
+        let _env_read = crate::test_env_read_lock();
         let dotted = "mcp_servers.ljos.command = \"c\"\n";
         assert_eq!(with_env(dotted, &wanted()), None);
         assert!(!missing_env(dotted, &wanted()).is_empty());
@@ -475,6 +480,7 @@ mod tests {
 
     #[test]
     fn the_vault_skills_path_is_added_once() {
+        let _env_read = crate::test_env_read_lock();
         let dir = Path::new("/v/skills");
         let text = "[mcp_servers.ljos]\ncommand = \"c\"\n";
         let edited = with_skill_path(text, dir).unwrap();

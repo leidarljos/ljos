@@ -1405,11 +1405,7 @@ fn operator_push_grant_and_chat_allow_rule_clear_protected_and_bound_pushes() {
     git_ok(&tracker, &["config", "user.email", "test@example.invalid"]);
     git_ok(&tracker, &["config", "commit.gpgsign", "false"]);
     git_ok(&tracker, &["config", "core.hooksPath", "/dev/null"]);
-    std::fs::write(
-        tracker.join("vissue.toml"),
-        "[seats.inky]\n[seats.flint]\n",
-    )
-    .unwrap();
+    std::fs::write(tracker.join("vissue.toml"), "[seats.inky]\n[seats.flint]\n").unwrap();
     git_ok(&tracker, &["add", "vissue.toml"]);
     git_ok(
         &tracker,
@@ -1612,7 +1608,11 @@ fn unbound_push_grant_and_ljos_cite_clear_policy_and_pre_push_while_hand_edit_fa
     let mut env_cite = env.to_vec();
     env_cite.push(("LJOS_CITE", ISSUE));
     let forged = seat.git_hook_push(&refs, &env_cite);
-    assert!(!forged.status.success(), "hand-edited push grant passed:\n{}", text_of(&forged));
+    assert!(
+        !forged.status.success(),
+        "hand-edited push grant passed:\n{}",
+        text_of(&forged)
+    );
     git_ok(&tracker, &["checkout", "--", "vissue.toml"]);
 
     // Recording a real committed push grant clears both `ljos policy` (via
@@ -1647,4 +1647,3 @@ fn unbound_push_grant_and_ljos_cite_clear_policy_and_pre_push_while_hand_edit_fa
         text_of(&hook_cleared)
     );
 }
-

@@ -32,6 +32,7 @@
 | =LJOS_USER_RULES_SYNC_MS= | milliseconds each user-rule sync may take; 4000 after a write, 1500 at session start, 8000 for =--sync= when unset |
 | =LJOS_TRACK_WORK= | =on= makes the hooks ask a conversation with no issue to open one and sit; read from the environment, else =~/.config/ljos/env=; unset, they say nothing until it sits |
 | =LJOS_GRAPHIFY= | path to a graphify =graph.json= for =ljos recall=; unset, =graphify-out/graph.json= from the working directory up to the repository root; =off= leaves the code context section out. A =graphify= key in =ljos.toml= is the same setting when the variable is unset |
+| =LJOS_REGISTRY_CHECK= | =off= disables all crates.io registry and cache reads in =ljos doctor= even when =--check-crates= is passed; =on= allows =ljos doctor --check-crates= to query =https://index.crates.io/= even under CI, cloud automation or a temporary cache directory; unset, =ljos doctor= is offline by default (=--offline=) and =--check-crates= reads =https://index.crates.io/= at most once per seat crate per day only when the cache persists outside CI and cloud automation |
 | =XDG_CONFIG_HOME= | where =ljos/harnesses.toml= is read from; =~/.config= when unset |
 | =LJOS_PANE_TOOL= | the one =[[tool]]= persona panes open in; unset, the first of the file's tools and the built-in herdr and tmux shapes that answers |
 | =LJOS_PANEL_RUNNER= | the runner a decision panel's members run on, through its =headless= argv; unset, the seat's own runner, else the build harness |
@@ -111,6 +112,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_HOOK_RELAY= default unset
 - =LJOS_HOOK_SLOTS= default unset
 - =LJOS_HOOK_TIMING= default unset
+- =LJOS_HOOK_TRACE= default unset
 - =LJOS_HUD_BIN= default unset; sibling of ljos, then PATH
 - =LJOS_HUD_LOG= default unset; beside the summon socket
 - =LJOS_HUD_SOCKET= default $XDG_RUNTIME_DIR/ljos/hud.sock
@@ -139,6 +141,9 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_MEM_PORT= default 8761
 - =LJOS_MESH_KEY_FILE= default unset
 - =LJOS_MESH_LOGIN_SERVER= default https://hs.grund.rgoswami.me
+- =LJOS_MESH_SHIELDS_UP= default unset; false
+- =LJOS_MESH_SOCKET= default unset
+- =LJOS_MESH_SOCKS_PORT= default unset; 1055
 - =LJOS_MESH_TUN= default /dev/net/tun
 - =LJOS_MESH_WAIT= default 30 seconds
 - =LJOS_OFF= default unset
@@ -161,6 +166,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_PROC_TREE_PROBE= default unset
 - =LJOS_PROGRAMS= default unset
 - =LJOS_PROJECT= default unset
+- =LJOS_REGISTRY_CHECK= default unset; --check-crates skips CI, cloud automation and temporary cache directories unless set to on, and off blocks all registry lookups
 - =LJOS_RELEASE_DIR= default unset
 - =LJOS_SEARCH_BUSY_WAIT= default 2 seconds
 - =LJOS_SEARCH_WAIT= default 3 seconds
@@ -171,6 +177,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_SHARE_FAULT= default unset
 - =LJOS_SHARE_WAIT= default 60 seconds
 - =LJOS_SHELL_SESSION= default unset
+- =LJOS_SITTING_CLAIM_RESERVE= default 4 seconds
 - =LJOS_SITTING_CLAIM_WAIT= default 10 seconds
 - =LJOS_STALE_DAYS= default 7
 - =LJOS_SYNC_HOST= default unset

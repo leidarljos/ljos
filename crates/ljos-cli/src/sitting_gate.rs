@@ -717,7 +717,10 @@ mod tests {
         });
 
         crate::bookkeep::remember_issue("stale-cross-project-1");
-        assert_eq!(open_or_name_sitting().as_deref(), Some("stale-cross-project-1"));
+        assert_eq!(
+            open_or_name_sitting().as_deref(),
+            Some("stale-cross-project-1")
+        );
 
         let holder = crate::holder_name();
         crate::write_hold("codex", &holder, "active-claimed-2");

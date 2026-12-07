@@ -7855,6 +7855,7 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
 
     #[test]
     fn timed_out_guard_returns_a_refusal_and_retry_instruction() {
+        let _process = crate::process_lock();
         let CallToolResponse::Complete(result) =
             bound_call_error("ljos_guard_check", "ljos_guard_check timed out".into())
         else {

@@ -268,6 +268,7 @@ mod tests {
 
     #[test]
     fn only_a_hook_on_a_payload_is_traced() {
+        let _env_read = crate::test_env_read_lock();
         assert!(traced(&words("hook")));
         assert!(traced(&words("hook --event PreToolUse --runner grok")));
         assert!(traced(&words("hook --prompt")));
@@ -283,6 +284,7 @@ mod tests {
 
     #[test]
     fn the_copy_reaches_the_runner_and_the_file_under_headers() {
+        let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let trace = dir.path().join("trace");
         let mut out = [0; 2];

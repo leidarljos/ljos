@@ -1876,11 +1876,6 @@ pub fn seat_check(
 }
 
 /// The logbook notes of an issue JSON, newest first.
-#[must_use]
-pub fn unsigned_allowed() -> bool {
-    std::env::var("LJOS_UNSIGNED_BALLOTS").is_ok_and(|v| v == "allow")
-}
-
 pub fn notes_of(v: &Value) -> Vec<String> {
     v["logbook"]
         .as_array()

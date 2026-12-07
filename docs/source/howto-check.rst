@@ -12,17 +12,19 @@ program used by ``ljos conflicts``. Its missing row links to the source.
 
 .. [[[cog import ljos_version as v; v.lines("", "The block is the ``ljos`` row from that command on a scratch seat, taken from ljos {version}.", "")]]]
 
-The block is the ``ljos`` row from that command on a scratch seat, taken from ljos 1.0.1.
+The block is the ``ljos`` row from that command on a scratch seat, taken from ljos 1.1.0.
 
 .. [[[end]]]
 
 .. [[[cog import ljos_version as v; v.lines("", "``ljos --version`` printed ``ljos {version}``.", "")]]]
 
-``ljos --version`` printed ``ljos 1.0.1``.
+``ljos --version`` printed ``ljos 1.1.0``.
 
 .. [[[end]]]
 
 The scratch seat's day cache already holds that version, so the row says ``crates.io (cached)`` and neither ``behind`` nor ``ahead of``.
+``ljos doctor`` is offline by default (``--offline``): it makes no network calls to crates.io and reads any fresh 24-hour day-cache entries locally.
+Pass ``--check-crates`` (alias ``--do-cargo-check``) only interactively when you want to read ``https://index.crates.io/``; it skips live lookups under CI, cloud automation, or temporary cache directories, and prints a ``crates.io`` notice warning not to run it indiscriminately in scripts, loops, or ephemeral hosts.
 The path stands in for the binary.
 The scratch ``PATH`` holds only this ``ljos``, so the sample does not show the other seat binaries.
 A release newer than the crates.io copy says ``ahead of crates.io`` on that program's row.
@@ -39,9 +41,9 @@ runner above the shell it says the person's git is not gated.
 .. code:: text
 
    $ ljos --version
-   ljos 1.0.0
+   ljos 1.1.0
    $ ljos doctor --all
-   ok  ljos    /path/to/ljos  1.0.0  crates.io (cached) 1.0.0
+   ok  ljos    /path/to/ljos  1.1.0  crates.io (cached) 1.1.0
 
 .. END ljos-sample doctor
 

@@ -985,11 +985,17 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
     for (dir, args) in [
         (&tracker, &["init", "-q"][..]),
         (&tracker, &["config", "user.name", "Fixture"][..]),
-        (&tracker, &["config", "user.email", "test@example.invalid"][..]),
+        (
+            &tracker,
+            &["config", "user.email", "test@example.invalid"][..],
+        ),
         (&tracker, &["config", "commit.gpgsign", "false"][..]),
         (&tracker, &["config", "core.hooksPath", "/dev/null"][..]),
         (&repo, &["init", "-q"][..]),
-        (&repo, &["config", "--local", "ljos.releaseTicket", "probe-1"][..]),
+        (
+            &repo,
+            &["config", "--local", "ljos.releaseTicket", "probe-1"][..],
+        ),
     ] {
         assert!(Command::new("git")
             .current_dir(dir)
@@ -999,7 +1005,10 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
             .success());
     }
     std::fs::write(tracker.join("vissue.toml"), "[seats.ada]\n").unwrap();
-    for args in [&["add", "vissue.toml"][..], &["commit", "-qm", "init roster"][..]] {
+    for args in [
+        &["add", "vissue.toml"][..],
+        &["commit", "-qm", "init roster"][..],
+    ] {
         assert!(Command::new("git")
             .current_dir(&tracker)
             .args(args)
@@ -1079,4 +1088,3 @@ esac
         "{decision}"
     );
 }
-

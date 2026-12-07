@@ -78,14 +78,12 @@ pub fn add(name: &str) -> Result<String> {
     let fresh = insert_seat(&mut doc, &slug);
     // Bootstrapping a roster from an empty `[seats]` table must not lock out
     // the calling seat that ran `ljos seat add <other>`.
-    let bootstrapped_caller = if listed.is_empty()
-        && caller_slug != slug
-        && seat_slug_of(&caller_slug).is_ok()
-    {
-        insert_seat(&mut doc, &caller_slug)
-    } else {
-        false
-    };
+    let bootstrapped_caller =
+        if listed.is_empty() && caller_slug != slug && seat_slug_of(&caller_slug).is_ok() {
+            insert_seat(&mut doc, &caller_slug)
+        } else {
+            false
+        };
     write_doc(&path, &doc).context("seat add")?;
     if let Err(why) = commit_if_repo_under_lock(root, &commit_subject("add", &slug)) {
         rollback_vissue_toml(root, &path, prior.as_deref());
@@ -272,7 +270,16 @@ pub fn grant_with_options(
         (GrantKind::Push, false) => "grant push named",
     };
     let before_first = std::fs::read(&path).ok();
-    set_grant_of(&mut doc, kind, &target, &value, quote, at.trim(), &via, None);
+    set_grant_of(
+        &mut doc,
+        kind,
+        &target,
+        &value,
+        quote,
+        at.trim(),
+        &via,
+        None,
+    );
     write_doc(&path, &doc).context("seat grant")?;
     if let Err(err) = commit_vissue_toml_strict(root, &commit_subject(verb, &target)) {
         rollback_vissue_toml(root, &path, before_first.as_deref());
@@ -1510,8 +1517,11 @@ via = \"bea\"
         git(root, &["config", "commit.gpgsign", "false"]);
         let hooks = root.join(".fail-hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        crate::install_executable(&hooks.join("pre-commit"), "#!/bin/sh\necho blocked >&2\nexit 1\n")
-            .unwrap();
+        crate::install_executable(
+            &hooks.join("pre-commit"),
+            "#!/bin/sh\necho blocked >&2\nexit 1\n",
+        )
+        .unwrap();
         git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
         let prior = "prefix = \"Software\"\n";
         #[expect(clippy::disallowed_methods, reason = "writes test fixture vissue.toml")]
@@ -1523,7 +1533,10 @@ via = \"bea\"
         let err = super::add("carol").unwrap_err().to_string();
         assert!(err.contains("seat add:"), "{err}");
         let after = std::fs::read_to_string(root.join("vissue.toml")).unwrap();
-        assert_eq!(after, prior, "vissue.toml was not rolled back after failed commit");
+        assert_eq!(
+            after, prior,
+            "vissue.toml was not rolled back after failed commit"
+        );
     }
 
     /// Adding another name while this seat is off the list is `seat-unlisted`.

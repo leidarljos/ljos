@@ -969,7 +969,12 @@ pub(crate) fn prepare_tracker(root: &Path, init: bool, commit: bool) -> Result<(
         }
         init_repo(root)?;
     }
-    let _held = crate::tracker_commit_lock(root);
+    let lock_wait = crate::tracker_lock_budget();
+    let Some(_held) =
+        crate::tracker_commit_lock_by(root, std::time::Instant::now() + lock_wait.wait)
+    else {
+        return Err(crate::tracker_lock_busy(root, lock_wait));
+    };
     // The lock can time out or fail to open; the live-file and mtime checks
     // below are what protect a rebase another process is still driving.
     clear_finished_rebase(root, FINISHED_REBASE_AGE);

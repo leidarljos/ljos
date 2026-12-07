@@ -1,1 +1,0 @@
-Release checkouts can require a successful protected-branch decision with `git config --local ljos.requirePushConsensus true`. The Git hook returns a failure when the decision is outstanding. An owner rule for one branch covers only that branch in a multi-ref push.

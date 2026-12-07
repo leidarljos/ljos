@@ -2204,6 +2204,7 @@ mod read_only_config_tests {
 
     #[test]
     fn read_only_git_config_queries_do_not_trigger_hook_disarm() {
+        let _env_read = crate::test_env_read_lock();
         for cmd in [
             "git config --global --get core.hooksPath",
             "git config --global --get core.hooksPath hooks",

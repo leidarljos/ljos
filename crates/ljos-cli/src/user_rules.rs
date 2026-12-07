@@ -724,9 +724,7 @@ pub fn write_argv_granted(rule: &Rule, yes: super::quoted_yes::Yes) -> Result<Us
     let caller_slug = super::canonical_seat_name(&caller.seat);
     let via_slug = super::canonical_seat_name(&yes.via);
     if caller_slug != via_slug {
-        bail!(
-            "rule: --via names {via_slug}, and this seat is {caller_slug}. Nothing was written"
-        );
+        bail!("rule: --via names {via_slug}, and this seat is {caller_slug}. Nothing was written");
     }
     let mut row = fresh(rule.reason.trim(), rule.reason.trim(), None)?;
     row.pattern = Some(rule.pattern.trim().to_string());

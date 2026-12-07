@@ -159,8 +159,7 @@ pub(crate) fn is_tracker_managed_path(path: &str) -> bool {
     {
         return true;
     }
-    if trimmed.ends_with(".org")
-        && (trimmed.starts_with("issues/") || trimmed.contains("/issues/"))
+    if trimmed.ends_with(".org") && (trimmed.starts_with("issues/") || trimmed.contains("/issues/"))
     {
         return true;
     }
@@ -745,8 +744,18 @@ warn\ttickets\tvissue 0.22.0 root=x prefix=Software; 1 unpushed; uncommitted iss
             reason = "writes a file that is not a git hook"
         )]
         std::fs::write(root.join(".ljos/atoms/host.digest"), "abc\n").unwrap();
-        git(&root, &["add", "Software/probe/issues/probe-b.org", ".ljos/atoms/host.digest"]);
-        git(&root, &["commit", "-q", "-m", "chore(issues): tracker update"]);
+        git(
+            &root,
+            &[
+                "add",
+                "Software/probe/issues/probe-b.org",
+                ".ljos/atoms/host.digest",
+            ],
+        );
+        git(
+            &root,
+            &["commit", "-q", "-m", "chore(issues): tracker update"],
+        );
 
         let said = super::push_leftover();
         assert!(said.contains("pushed 1"), "{said}");

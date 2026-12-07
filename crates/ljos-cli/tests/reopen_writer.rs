@@ -346,4 +346,3 @@ fn a_reopen_under_a_runner_succeeds_with_quoted_yes() -> Result<(), String> {
     assert_eq!(b.show(&id)["state"], "STARTED");
     Ok(())
 }
-

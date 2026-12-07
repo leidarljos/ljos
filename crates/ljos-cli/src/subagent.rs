@@ -683,6 +683,7 @@ mod tests {
 
     #[test]
     fn a_build_harness_tool_name_is_read_with_its_server() {
+        let _env_read = crate::test_env_read_lock();
         let keys: BTreeSet<String> = ["ljos".to_string()].into();
         assert_eq!(
             namespaced_tool("ljos__ljos_note", true),
