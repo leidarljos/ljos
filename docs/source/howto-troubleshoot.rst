@@ -256,14 +256,15 @@ The config rows show ``set`` for ``LJOS_TRACKER_TOKEN``, ``LJOS_WAKE_LAUNCHER_KE
 The registry
 ============
 
-With ``curl`` unable to reach crates.io, doctor printed:
+``ljos doctor`` is offline by default (``--offline``), and ``ljos_doctor`` over MCP never queries crates.io.
+With ``--check-crates`` (alias ``--do-cargo-check``) and ``curl`` unable to reach crates.io, doctor printed:
 
 ..
    # proseguard:off
 
 .. code:: text
 
-   warn    crates.io   did not answer, so the version check was skipped; run `ljos doctor` again once it answers.
+   warn    crates.io   did not answer, so the version check was skipped; run `ljos doctor --check-crates` again once it answers.
 
 ..
    # proseguard:on
@@ -271,6 +272,8 @@ With ``curl`` unable to reach crates.io, doctor printed:
 A missing binary then has no version in parentheses: not on PATH, so run ``curl -fsSLO https://github.com/leidarljos/ljos/releases/latest/download/install.sh && sh install.sh``.
 The warning does not by itself exit 1.
 A copy already in the day cache is still used, and the row says ``crates.io (cached)``.
+Under CI, cloud automation, or a temporary cache directory, even ``ljos doctor --check-crates`` skips live sparse-index lookups by default and prints a ``crates.io`` warning not to run it indiscriminately in scripts or ephemeral hosts.
+Set ``LJOS_REGISTRY_CHECK=off`` to block registry lookups even when ``--check-crates`` is passed, or ``LJOS_REGISTRY_CHECK=on`` with a persistent ``$XDG_CACHE_HOME/ljos`` cache to force a sparse-index check once a day.
 
 Mistyped ticket id
 ==================

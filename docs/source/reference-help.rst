@@ -19,7 +19,7 @@ They still run.
 .. code:: text
 
    $ ljos --version
-   ljos 1.0.0
+   ljos 1.1.0
    $ ljos --help
    Memory, a work tracker and a command guard for coding runners
 
@@ -38,6 +38,8 @@ They still run.
 
    Exit 1 when a required program, the memory store or its token does not answer, the tool server a runner starts or the cloud signing key does not, the note queue is damaged, or the tracker directory is not writable. A tracker that has not been created yet does not fail this command.
 
+   Offline by default (`--offline`): no network calls to crates.io are made, and fresh 24-hour day-cache entries under `$XDG_CACHE_HOME/ljos` are read locally. Pass `--check-crates` (alias `--do-cargo-check`) only interactively when you want to check published versions on `https://index.crates.io/`; do not pass it indiscriminately in scripts, loops, CI, or ephemeral hosts.
+
    Usage: ljos doctor [OPTIONS]
 
    Options:
@@ -48,6 +50,14 @@ They still run.
 
          --fix
              Refresh runner skills and runner env files this ljos wrote, and replace a stale cloud guard rule file. Also create a missing ljos home and config file, move a stale lock or pid file aside, start packsetd with `packset ensure`, and record a runner session seat. A skill edited by hand, an env file ljos did not write, a cloud guard file that is missing or not a known older version, git hooks, runner hooks, policy, credentials and keys are left in place. A stale file is moved aside with a `.bak` suffix
+
+         --offline
+             Skip live crates.io lookups (the default)
+
+         --check-crates
+             Query https://index.crates.io/ for published versions of seat crates (cached for 24h under $XDG_CACHE_HOME/ljos). Do not pass this in scripts, loops, CI, or ephemeral hosts
+             
+             [alias: --do-cargo-check]
 
      -h, --help
              Print help (see a summary with '-h')

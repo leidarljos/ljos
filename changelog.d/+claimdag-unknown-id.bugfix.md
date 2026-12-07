@@ -1,1 +1,0 @@
-A ticket whose claim node is missing is minted and claimed again when the graph holds other nodes. claimdag 0.9 reports such a node as `VERB: unknown id HEX. claimdag list --all`, and `ljos sitting`, `ljos claim` and `ljos release` read only the older `not found`, so they stopped with `claim: could not read the node`.
