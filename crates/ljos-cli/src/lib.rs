@@ -56236,7 +56236,11 @@ fn batch_message(message: &str, alone: bool, held: &[String], seat: &str) -> Str
 /// committed, or one that never got a held file's line, does not drop a
 /// held note. The caller does not hold the tracker lock.
 pub(crate) fn land_deferred_writes(dir: &Path, fallback: &str) {
-    let _held = tracker_commit_lock(dir);
+    let lock_wait = tracker_lock_budget();
+    let Some(_held) = tracker_commit_lock_by(dir, std::time::Instant::now() + lock_wait.wait)
+    else {
+        return;
+    };
     let Some(root) = worktree_root(dir) else {
         let _ = commit_paths(dir, &[], fallback);
         return;
