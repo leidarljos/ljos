@@ -56502,6 +56502,15 @@ fn persist_one_tracker_file(
             "tracker git: committed {message}; push destination is not origin's default, kept local\n"
         ));
     };
+    let foreign = tracker_sync::non_tracker_unpushed_paths(dir, &destination);
+    if !foreign.is_empty() {
+        return say(format!(
+            "tracker git: committed {message}; unpushed non-tracker commits ahead of {}/{} ({}), kept local\n",
+            destination.remote,
+            destination.branch,
+            foreign[0],
+        ));
+    }
     if mode == "push" {
         return say(
             match tracker_push::publish_explicit(dir, &destination.remote, &destination.branch) {
@@ -56654,6 +56663,9 @@ pub fn drain_tracker_pushes() -> String {
     let Some(destination) = tracker_sync::safe_push_destination(&root) else {
         return String::new();
     };
+    if !tracker_sync::non_tracker_unpushed_paths(&root, &destination).is_empty() {
+        return String::new();
+    }
     match tracker_push::publish_explicit(&root, &destination.remote, &destination.branch) {
         Ok(()) => {
             clear_push_refusal();

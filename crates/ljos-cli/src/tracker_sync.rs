@@ -45,10 +45,15 @@ pub fn push_leftover() -> String {
         return String::new();
     };
     // Resolve what an implicit push would update before doing any network
-    // write. Only the primary remote's default branch is published.
+    // write. Only the primary remote's default branch is published, and only
+    // when every unpushed commit touches tracker-managed paths (never piggyback
+    // unpushed private notes onto an implicit tracker write).
     let Some(destination) = safe_push_destination(&root) else {
         return String::new();
     };
+    if !non_tracker_unpushed_paths(&root, &destination).is_empty() {
+        return String::new();
+    }
     match crate::tracker_push::publish_explicit(&root, &destination.remote, &destination.branch) {
         Ok(()) => {
             crate::clear_push_refusal();
@@ -114,6 +119,87 @@ pub(crate) fn safe_push_destination(root: &Path) -> Option<PushDestination> {
         remote: "origin".to_string(),
         branch: default,
     })
+}
+
+/// Whether `path` (repository-relative, slash-separated) belongs to the
+/// issue/seat/memory tracker rather than user notes or project source.
+pub(crate) fn is_tracker_managed_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_start_matches("./");
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "vissue.toml"
+            | ".ljos-seat-keys"
+            | ".ljos-seats.toml"
+            | ".gitattributes"
+            | ".gitignore"
+            | ".vault-events"
+            | ".vault-events.jsonl"
+            | ".vault-events.lock"
+            | "issues.org"
+            | "issues-archive.org"
+    ) {
+        return true;
+    }
+    if trimmed.starts_with(".ljos/")
+        || trimmed.starts_with(".deedar/")
+        || trimmed.starts_with(".vissue/")
+        || trimmed.starts_with("Issues/")
+        || trimmed.starts_with("deeds/")
+    {
+        return true;
+    }
+    if trimmed.ends_with("/vissue.toml")
+        || trimmed.ends_with("/issues.org")
+        || trimmed.ends_with("/issues-archive.org")
+        || trimmed.ends_with("/.vault-events")
+        || trimmed.ends_with("/.vault-events.jsonl")
+    {
+        return true;
+    }
+    if trimmed.ends_with(".org")
+        && (trimmed.starts_with("issues/") || trimmed.contains("/issues/"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Repository-relative paths touched by unpushed commits ahead of `destination`
+/// that are outside tracker-managed files. Empty when every unpushed commit
+/// touches only tracker files (or is empty).
+pub(crate) fn non_tracker_unpushed_paths(
+    root: &Path,
+    destination: &PushDestination,
+) -> Vec<String> {
+    let remote_ref = format!("refs/remotes/{}/{}", destination.remote, destination.branch);
+    let range = format!("{remote_ref}..HEAD");
+    let Some(out) = crate::git_ok_stdout(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--format=",
+            "--name-only",
+            &range,
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut foreign = Vec::new();
+    for line in out.lines() {
+        let p = line.trim();
+        if p.is_empty() || is_tracker_managed_path(p) {
+            continue;
+        }
+        if !foreign.iter().any(|existing| existing == p) {
+            foreign.push(p.to_string());
+        }
+    }
+    foreign
 }
 
 fn remote_default_branch(root: &Path, remote: &str) -> Option<String> {
@@ -605,5 +691,72 @@ warn\ttickets\tvissue 0.22.0 root=x prefix=Software; 1 unpushed; uncommitted iss
             ran.status.code()
         );
         assert!(!tree.contains("scratch.env"), "{tree}");
+    }
+
+    #[test]
+    fn auto_push_keeps_local_when_non_tracker_commit_is_ahead() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, origin) = checkout(dir.path());
+        isolate(&root);
+
+        std::fs::create_dir_all(root.join("Software/notes")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(root.join("Software/notes/private.org"), "* Private draft\n").unwrap();
+        git(&root, &["add", "Software/notes/private.org"]);
+        git(&root, &["commit", "-q", "-m", "notes: local draft"]);
+
+        let before = review_heads(&origin);
+        let said = super::push_leftover();
+        let after = review_heads(&origin);
+        assert!(said.is_empty(), "expected local-only hold, got: {said:?}");
+        assert_eq!(before, after, "non-tracker commit must not be auto-pushed");
+
+        let dest = super::safe_push_destination(&root).unwrap();
+        let foreign = super::non_tracker_unpushed_paths(&root, &dest);
+        assert_eq!(foreign, vec!["Software/notes/private.org".to_string()]);
+    }
+
+    #[test]
+    fn auto_push_still_pushes_tracker_only_commits() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, origin) = checkout(dir.path());
+        isolate(&root);
+
+        std::fs::create_dir_all(root.join("Software/probe/issues")).unwrap();
+        std::fs::create_dir_all(root.join(".ljos/atoms")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            root.join("Software/probe/issues/probe-b.org"),
+            "* TODO [#B] b\n",
+        )
+        .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(root.join(".ljos/atoms/host.digest"), "abc\n").unwrap();
+        git(&root, &["add", "Software/probe/issues/probe-b.org", ".ljos/atoms/host.digest"]);
+        git(&root, &["commit", "-q", "-m", "chore(issues): tracker update"]);
+
+        let said = super::push_leftover();
+        assert!(said.contains("pushed 1"), "{said}");
+        let tree = crate::git_cmd()
+            .arg("--git-dir")
+            .arg(&origin)
+            .args(["ls-tree", "-r", "--name-only", "main"])
+            .output()
+            .unwrap();
+        let tree = String::from_utf8_lossy(&tree.stdout);
+        assert!(tree.contains("Software/probe/issues/probe-b.org"), "{tree}");
     }
 }
