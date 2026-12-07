@@ -1,0 +1,34 @@
+# ljos
+
+> Seat CLI, MCP server, and HUD over standing memory, issue graphs, frozen evidence, claim DAGs, and command policy.
+
+- Website: https://leidarljos.github.io/ljos/
+- Repository: https://github.com/leidarljos/ljos
+- Crates: `ljos`, `ljos-hud`
+
+## Overview
+
+`ljos` coordinates five distinct habitats under one accession model without merging stores or extracting on write:
+
+- **cards**: Frozen human cards (`USER.md` / `MEMORY.md`, read-only).
+- **packset**: Standing seat memory (`ljos remember`, `ljos prefer`, `ljos search`).
+- **deedar**: Content-addressed frozen evidence (`ljos evidence`, `ljos current`).
+- **vissue**: Org-mode issue dependency graph, deeds, ballots, and DeGroot/Seldon consensus (`ljos deed`, `ljos recall`, `ljos vote`, `ljos consensus`).
+- **claimdag**: Session work claims (`ljos claim`, `ljos release`, `ljos finish`).
+
+Command argv admission is checked by `policyd` (`ljos policy`, `ljos guard-check`).
+
+## Core Workflow
+
+1. Open work with `ljos sitting <ISSUE>` (doctor, cards, due/graded, island, recall, timeline, claim).
+2. Record working notes (`ljos note`), evidence (`ljos deed`), and decisions (`ljos vote` -> `ljos consensus`).
+3. Close with `ljos finish <ISSUE> --lesson "..."` (or return unfinished work with `ljos release <ISSUE>`).
+
+## Documentation
+
+- [Get Started](https://leidarljos.github.io/ljos/getting-started.html)
+- [Architecture](https://leidarljos.github.io/ljos/architecture.html)
+- [How-To Guides](https://leidarljos.github.io/ljos/howto.html)
+- [Command Reference](https://leidarljos.github.io/ljos/reference-commands.html)
+- [MCP Reference](https://leidarljos.github.io/ljos/reference-mcp.html)
+- [Explanation](https://leidarljos.github.io/ljos/explanation.html)

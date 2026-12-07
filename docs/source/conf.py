@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import importlib.util
 import json
 import re
 from pathlib import Path
@@ -25,12 +26,16 @@ extensions = [
     "sphinx.ext.mathjax",
     "sphinx_copybutton",
 ]
+if importlib.util.find_spec("sphinx_sitemap"):
+    extensions.append("sphinx_sitemap")
+    sitemap_url_scheme = "{link}"
 
 templates_path = ["_templates"]
 exclude_patterns: list[str] = []
 
 html_theme = "shibuya"
 html_static_path = ["_static"]
+html_extra_path = ["robots.txt", "llms.txt"]
 html_favicon = "_static/favicon.svg"
 html_logo = "_static/mark.svg"
 html_title = "ljos"
