@@ -2317,16 +2317,38 @@ fn rv9_a_script_that_execs_git_with_anothers_id_does_not_commit_on_its_sitting()
     assert!(said.contains("EXIT 0"), "Z's script was refused:\n{said}");
 }
 
+fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// RV12. An id-less `node` runner that starts each tool call as
 /// `zsh -f -c LINE` (zsh is the login shell on macOS). X's `ljos seat`
 /// names X, and X's own one-shot commit goes through.
 #[test]
 fn rv12_a_one_shot_zsh_c_call_from_an_unstamped_runner_is_the_conversations() {
-    if !ljos_cli::tool_installed("zsh") {
+    let Some(zsh_path) = find_in_path("zsh") else {
         eprintln!("skipped: zsh is not installed");
         return;
-    }
+    };
+    let link_zsh = |home: &Box_| {
+        let target = home.bin.join("zsh");
+        if !target.exists() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "links a path that is not a git hook"
+            )]
+            std::os::unix::fs::symlink(&zsh_path, &target).unwrap();
+        }
+    };
     let home = Box_::new();
+    link_zsh(&home);
     let x = vec![("CURSOR_AGENT", "1"), ("CURSOR_CONVERSATION_ID", CONV_X)];
     let said = home.rv_runner(
         "node",
@@ -2340,6 +2362,7 @@ fn rv12_a_one_shot_zsh_c_call_from_an_unstamped_runner_is_the_conversations() {
         "X's `zsh -c 'ljos seat'` did not name X:\n{said}"
     );
     let (home, commit) = rv_sat_x();
+    link_zsh(&home);
     let said = home.rv_runner(
         "node",
         "zsh -f -c",
