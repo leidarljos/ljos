@@ -292,7 +292,7 @@ fn assert_ok(message: &serde_json::Value, stderr: &str) {
     );
 }
 
-/// BUSY_IN_REPLY.
+/// `BUSY_IN_REPLY`.
 #[test]
 fn busy_in_reply_a_silent_pack_puts_the_busy_line_in_the_sitting_reply() {
     let seat = Seat::open(false);
@@ -305,8 +305,9 @@ fn busy_in_reply_a_silent_pack_puts_the_busy_line_in_the_sitting_reply() {
     let said = page(&answer);
     let aside = said["aside"].as_str().unwrap_or("");
     let text = said["text"].as_str().unwrap_or("");
-    assert!(
-        aside.contains(BUSY_LINE),
+    assert_eq!(
+        aside,
+        ljos_cli::degraded::State::Busy.line(),
         "the reply left the busy line off aside:\n{said}\n{stderr}\n{}",
         seat.calls()
     );
@@ -316,7 +317,7 @@ fn busy_in_reply_a_silent_pack_puts_the_busy_line_in_the_sitting_reply() {
     );
 }
 
-/// SAID_PER_CALL.
+/// `SAID_PER_CALL`.
 #[test]
 fn said_per_call_two_sequential_silent_sittings_each_carry_the_busy_line() {
     let seat = Seat::open(false);
@@ -330,8 +331,9 @@ fn said_per_call_two_sequential_silent_sittings_each_carry_the_busy_line() {
         assert_ok(&answer, &stderr);
         let said = page(&answer);
         let aside = said["aside"].as_str().unwrap_or("").to_string();
-        assert!(
-            aside.contains(BUSY_LINE),
+        assert_eq!(
+            aside,
+            ljos_cli::degraded::State::Busy.line(),
             "sitting {id} left the busy line off aside:\n{said}\n{stderr}"
         );
         lines.push(aside);
@@ -339,7 +341,7 @@ fn said_per_call_two_sequential_silent_sittings_each_carry_the_busy_line() {
     assert!(lines.iter().all(|line| line.contains(BUSY_LINE)));
 }
 
-/// OVERLAP_FLAGS.
+/// `OVERLAP_FLAGS`.
 ///
 /// Call A is `ljos_sitting` against a search that never answers. Its
 /// `vissue recall` sleeps inside the sitting's `QuietPack`. Call B is

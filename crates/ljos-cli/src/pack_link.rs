@@ -986,8 +986,19 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
 // `PACK_QUIET`, `QUIET_HELD` and `PACK_TIMED_OUT` live on the `tool_bound`
 // scope while a call is bound, so one MCP tool call sees its own pack.
 // A command binds no scope, and those flags stay on the process for that
-// command. A task that resumes on another worker still sees the call's
-// flags, because `Ticket::bind` puts the same scope on the worker.
+// command. A task that resumes after `.await` still sees the call's flags
+// through the `CALL` task-local. `Ticket::bind` and `tool_bound::blocking`
+// copy that same scope onto a `spawn_blocking` worker.
+//
+// An unbound helper thread inside an MCP call uses `PROCESS_FLAGS` in the
+// `ljos-mcp` binary. `ljos_policy` starts one with `std::thread::spawn` in
+// `policy_reading_known`, and `ljos_guard_check` starts that spawn when
+// `static_guard_in` returns `None`. On the rerank path that thread starts
+// another in `search_within`. On that value `held` is zero and
+// `note_timeout` stores `timed_out`. `search_stalled` is the reader of
+// `timed_out`, called from `sitting_stream_started` and from `note_stalled`.
+// A sitting inside an MCP call reads its own call's flags there, through
+// `with_flags`.
 //
 // Unit tests share one process and run on many threads, and a test that
 // binds no scope still needs a flag per thread. A process-wide flag would
@@ -2560,7 +2571,7 @@ mod tests {
         assert!(!super::pack_quiet());
     }
 
-    /// OVERLAP_GUARD: call C starts while call A's `QuietPack` is still alive.
+    /// `OVERLAP_GUARD`: call C starts while call A's `QuietPack` is still alive.
     ///
     /// Both calls bind a `tool_bound` scope on one thread. A's quiet mark
     /// and timeout stay on A's scope. C's first guard starts clean.

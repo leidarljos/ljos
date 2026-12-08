@@ -119,8 +119,8 @@ thread_local! {
 /// one. The first state wins. Returns whether it printed.
 ///
 /// A bound call records the line on that call before printing. A second
-/// `say` in the same call returns false. The thread-local below is the
-/// path for a command, which binds no call.
+/// `say` in the same call returns false. The thread-local `SAID` above is
+/// the path for a command, which binds no call.
 pub fn say(state: State) -> bool {
     let line = state.line();
     if crate::tool_bound::armed() {
