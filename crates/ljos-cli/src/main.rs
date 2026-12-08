@@ -6123,6 +6123,12 @@ fn run_command() -> Result<()> {
     if queued_lesson_may_go(&cmd) {
         ljos_cli::flush_queued_lessons();
     }
+    // The claim wall nests inside this one. After the claim, a cold listing
+    // reads the time `LJOS_MCP_TIMEOUT_MS` or `LJOS_MCP_TIMEOUT` still has.
+    let _sitting_outer = match &cmd {
+        Cmd::Sitting { .. } => ljos_cli::sitting_outer_wall(),
+        _ => None,
+    };
     let mut sitting_budget = match &cmd {
         Cmd::Sitting {
             issue,

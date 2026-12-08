@@ -53,3 +53,18 @@ fn protocol_is_short_and_full_is_the_whole_text() {
     assert!(full.contains("== blockers"));
     assert!(full.lines().count() > lines);
 }
+
+/// PROTOCOL_RECALL: `ljos protocol --full` names the 2 s recall wait and the stall line.
+#[test]
+fn protocol_names_the_recall_wait() {
+    let home = tempfile::tempdir().expect("home");
+    let full = protocol(home.path(), true);
+    assert!(
+        full.contains("The section waits 2 s"),
+        "recall wait missing:\n{full}"
+    );
+    assert!(
+        full.contains("tracker did not answer in 2s"),
+        "recall stall line missing:\n{full}"
+    );
+}

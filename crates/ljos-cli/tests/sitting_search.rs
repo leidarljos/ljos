@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -878,4 +878,247 @@ fn a_fast_pack_with_a_recall_past_two_seconds_prints_the_stall_line() {
         !recall.contains("late recall line"),
         "stall still printed tracker text:\n{recall}"
     );
+}
+
+/// Cold status at once. `/v1/search` accepts the request and answers only after 20 s.
+///
+/// Drop sets the stop flag, connects once so `accept` returns, and joins
+/// that thread. A search sleep ends on the same flag.
+struct ColdSearch {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ColdSearch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn cold_slow_search() -> ColdSearch {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut sock) = stream else { break };
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match sock.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("/v1/search") || line.contains("/v1/activate") {
+                    let mut left = Duration::from_secs(20);
+                    while left > Duration::ZERO {
+                        if flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let step = Duration::from_millis(50).min(left);
+                        thread::sleep(step);
+                        left = left.saturating_sub(step);
+                    }
+                }
+                let body = if line.contains("/v1/search") {
+                    r#"{"hits":[]}"#
+                } else if line.contains("/v1/atoms") {
+                    r#"{"atoms":[]}"#
+                } else {
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","available":true,"answering":null}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            });
+        }
+    });
+    ColdSearch {
+        port,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+/// COLD_SITTING_BALLOT: a cold sitting with `LJOS_MCP_TIMEOUT_MS=30000`
+/// arms the CLI wall and finishes inside that bound. `== recall` carries
+/// `noted` after `vissue vote --help`.
+#[test]
+fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::create_dir_all(root.path().join("run")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"ljos":{"command":"/no/such/ljos-mcp"}}}"#,
+    )
+    .unwrap();
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software")).unwrap();
+    script(
+        root.path(),
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
+            log.display(),
+            tracker.display()
+        ),
+    );
+    script(
+        root.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
+            log.display()
+        ),
+    );
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
+            log.display()
+        ),
+    );
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    vissue_core::ops::create(&layout, "probe", "probe work", Default::default()).unwrap();
+    let doc =
+        vissue_core::IssueDoc::parse_file("probe", &layout.project_issues_path("probe")).unwrap();
+    let issue = doc.headings[0].id.clone();
+    let search = cold_slow_search();
+    let path = format!("{}:/usr/bin:/bin", root.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["sitting", &issue, "--verbose"])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "ada")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("PACKSET_AUTH", "off")
+        .env("PACKSET_URL", format!("http://127.0.0.1:{}", search.port))
+        .env("PACKSET_WORKSPACE", "seat")
+        .env("LJOS_MCP_TIMEOUT_MS", "30000")
+        .env("USER", "ada")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let read_out = Arc::clone(&seen);
+    let out_thread = thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read_out
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+            }
+        }
+    });
+    let read_err = Arc::clone(&seen);
+    let err_thread = thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read_err
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+            }
+        }
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(50) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            panic!(
+                "sitting still running after {:?}\n{}\ncalls:\n{calls}",
+                started.elapsed(),
+                seen.lock().unwrap()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let took = started.elapsed();
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    let said = seen.lock().unwrap().clone();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        took < Duration::from_secs(30),
+        "cold sitting took {took:?}; `== recall` has to land inside the 30 s bound\n{said}\ncalls:\n{calls}"
+    );
+    assert!(
+        status.success(),
+        "sitting refused after {took:?}:\n{said}\ncalls:\n{calls}"
+    );
+    let recall = said
+        .split("== recall\n")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n== ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        recall.contains("noted"),
+        "`== recall` carries `noted` after {took:?}:\n{recall}\n{said}\ncalls:\n{calls}"
+    );
+    assert!(
+        !said.contains("recall: tracker did not answer in 2s"),
+        "recall stall after {took:?}:\n{said}\ncalls:\n{calls}"
+    );
+    drop(search);
 }

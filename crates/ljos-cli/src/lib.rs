@@ -16001,11 +16001,18 @@ fn wall_deadline() -> Option<std::time::Instant> {
 
 /// The whole wait from a sitting's first line through its durable claim.
 ///
-/// The documented caller wraps a sitting in `timeout -k 5 30`, so the work
-/// through its durable claim gets the first third of that 30-second window.
-/// The remaining 20 seconds cover the streamed sections. The pack read is
+/// The documented caller wraps a sitting in `timeout -k 5 30`. This wait is
+/// the first 10 s when `LJOS_SITTING_CLAIM_WAIT` is unset. The pack read is
 /// `SITTING_PACK_READ`, one second, or `sitting_memory_budget` when the
-/// encoder is cold. `== recall` waits `SITTING_TRACKER_RECALL`, two seconds.
+/// encoder is cold. A cold listing is the `min` of `COLD_SEARCH_BUDGET`
+/// (15 s) and the wall time left minus `SITTING_AFTER_LISTING`, and it stays
+/// at least `SITTING_PACK_READ` (1 s). The reserve is `SEAT_ANSWER_BUDGET`
+/// (400 ms) for the `--version` probes, `BALLOT_PROBE` (2 s) for
+/// `vissue vote --help`, three `HABITAT_PROBE` waits (2 s each), and
+/// `SITTING_TRACKER_RECALL` (2 s), 10.4 s. With 30 s left the listing keeps
+/// 15 s. With 20 s left the listing is 9.6 s. A wall already inside the
+/// reserve gives 1 s and keeps none of the reserve. A CLI sitting with the
+/// wall unset keeps the 15 s.
 fn sitting_claim_wait() -> std::time::Duration {
     let secs = std::env::var("LJOS_SITTING_CLAIM_WAIT")
         .ok()
@@ -16092,6 +16099,39 @@ impl Drop for SittingPreclaimBudget {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Arm the CLI sitting's outer wall when `LJOS_MCP_TIMEOUT_MS` or
+/// `LJOS_MCP_TIMEOUT` is a positive integer.
+///
+/// [`arm_wall_budget_for`] keeps the sooner instant. The claim ends at
+/// [`sitting_claim_wait`] when that wait is the sooner deadline. A shorter
+/// `LJOS_MCP_TIMEOUT_MS` or `LJOS_MCP_TIMEOUT` ends the claim on this outer
+/// wall. Dropping the claim wall restores this deadline, and
+/// [`sitting_memory_budget`] leaves [`SITTING_AFTER_LISTING`] inside it.
+/// With both variables unset, the CLI listing keeps [`COLD_SEARCH_BUDGET`].
+/// An MCP call carries `tool_bound`, and `sitting_outer_wall` returns
+/// `None` there.
+#[must_use]
+pub fn sitting_outer_wall() -> Option<WallGuard> {
+    if tool_bound::armed() || !mcp_timeout_configured() {
+        return None;
+    }
+    Some(arm_wall_budget_for(
+        tool_bound::budget(),
+        "sitting wall budget",
+    ))
+}
+
+fn mcp_timeout_configured() -> bool {
+    env_positive("LJOS_MCP_TIMEOUT_MS") || env_positive("LJOS_MCP_TIMEOUT")
+}
+
+fn env_positive(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
 }
 
 /// Start the bounded part of a sitting immediately after its first line.
@@ -39406,8 +39446,8 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     )]
     let mut cmd = Command::new(path);
     cmd.args(["vote", "--help"]);
-    let said = output_within(cmd, None, std::time::Duration::from_secs(2))
-        .context("could not check vissue vote --help")?;
+    let said =
+        output_within(cmd, None, BALLOT_PROBE).context("could not check vissue vote --help")?;
     if !said.status.success() {
         bail!("vissue vote --help failed ({})", said.status);
     }
@@ -39907,7 +39947,7 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
         // identity, a log head, or an empty graph, and then the row says so.
         doctor_push(
             &mut out,
-            match run_captured_within(bin, args, None, std::time::Duration::from_secs(2)) {
+            match run_captured_within(bin, args, None, HABITAT_PROBE) {
                 Ok(said) if name == "tracker" => {
                     let (state, ok) = tracker_state(&said.stdout, &root_source());
                     Habitat { name, state, ok }
@@ -40832,6 +40872,14 @@ const SITTING_SOFT: &[&str] = &["ljos-mcp", "ljos-policyd"];
 
 /// How long a sitting waits for `ljos-mcp` or `ljos-policyd` to answer.
 const SEAT_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// How long one habitat probe may take: `deedar log head`, `vissue identity`,
+/// or `claimdag list`. The pre-claim check and `doctor_seat` use this wait.
+const HABITAT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long `vissue vote --help` may take. `doctor_seat` runs this probe
+/// on the main thread after the `vissue` `--version` probe is joined.
+const BALLOT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Rows a sitting cannot open without. A claim writes the tracker, takes a
 /// node in the claim graph, and cites the deed store. Every other doctor
@@ -48889,7 +48937,8 @@ Consensus counts each named ballot once, and that name's newest ballot wins.",
         name: "recall",
         optional: false,
         step: "`== recall`. `ljos recall ISSUE`. The plan, the inputs' deeds, and what the issue has\n   \
-cited so far.",
+cited so far. The section waits 2 s, and a stall prints\n   \
+`recall: tracker did not answer in 2s; nothing was written`.",
     },
     SittingSection {
         name: "timeline",
@@ -50626,6 +50675,33 @@ fn format_sitting_recall(rows: &[Value]) -> String {
 /// This is a tracker read. It is separate from [`SITTING_PACK_READ`].
 const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Time a cold listing leaves for the sections that follow it.
+///
+/// The sum is [`SEAT_ANSWER_BUDGET`] for the parallel `--version` probes
+/// (400 ms), [`BALLOT_PROBE`] for `vissue vote --help` (2 s), three
+/// [`HABITAT_PROBE`] waits (2 s each: `deedar log head`, `vissue identity`,
+/// `claimdag list`), and [`SITTING_TRACKER_RECALL`] (2 s). That is 10.4 s.
+/// [`BALLOT_PROBE`] runs serially on the main thread after the `vissue`
+/// `--version` probe is joined, so its 2 s follows the 400 ms.
+///
+/// `deedar host` goes through `run_captured` and stays on
+/// `call_deadline::timeout`. It runs when a signing key is present.
+/// `== timeline` reads the tracker in this process. A cited deed's
+/// `deedar evidence` goes through `run_captured` and stays on
+/// `call_deadline::timeout`, after `== recall`.
+/// `PackSection::enter(SITTING_PACK_READ)` after `doctor_seat` arms a
+/// fresh 1 s pack clock. Before `== recall`, `== due`, the island, and
+/// `== playbook` read the listing `SittingListingGuard` already stored
+/// (`sitting_due_and_atoms`, `recall_memories_with`, `playbooks_from_pack`).
+/// That 1 s stays outside this sum: those sections read the stored listing,
+/// and the clock is the cap a pack socket takes when one runs.
+/// `sync_repo_in_passing` and a decision's panel keep the budgets those
+/// paths already arm.
+const SITTING_AFTER_LISTING: std::time::Duration = SEAT_ANSWER_BUDGET
+    .saturating_add(BALLOT_PROBE)
+    .saturating_add(HABITAT_PROBE.saturating_mul(3))
+    .saturating_add(SITTING_TRACKER_RECALL);
+
 /// One pack read at the start of the memory half of a sitting. A busy
 /// writer is shed inside this, and the sitting does not ask again.
 /// The read is a search, so this is that search's own deadline.
@@ -50634,13 +50710,21 @@ const SITTING_PACK_READ: std::time::Duration = std::time::Duration::from_secs(1)
 /// How long the sitting's one search may take in total. A cold encoder
 /// may use [`COLD_SEARCH_BUDGET`]. Nothing, including a 503 wait and a
 /// fallback listing, runs longer than that.
+///
+/// A cold encoder with a wall or a tool bound armed keeps
+/// [`SITTING_AFTER_LISTING`] for the sections after the listing, and the
+/// search stays at least [`SITTING_PACK_READ`]. With no wall armed the
+/// search keeps [`COLD_SEARCH_BUDGET`].
 fn sitting_memory_budget() -> std::time::Duration {
-    let want = if read_encoder_status().as_ref().is_some_and(encoder_cold) {
-        COLD_SEARCH_BUDGET
-    } else {
-        SITTING_PACK_READ
+    let cold = read_encoder_status().as_ref().is_some_and(encoder_cold);
+    if !cold {
+        return SITTING_PACK_READ;
+    }
+    let Some(left) = wall_left() else {
+        return COLD_SEARCH_BUDGET;
     };
-    want.min(COLD_SEARCH_BUDGET)
+    let room = left.saturating_sub(SITTING_AFTER_LISTING);
+    COLD_SEARCH_BUDGET.min(room).max(SITTING_PACK_READ)
 }
 
 /// How many memories the sitting's one search asks for. The island shows
@@ -51670,37 +51754,35 @@ fn sitting_hard_down() -> (Vec<String>, bool, &'static str, Vec<String>) {
             "tracker" => "tracker",
             _ => "claim-graph",
         });
-        rows.push(
-            match run_captured_within(bin, args, None, std::time::Duration::from_secs(2)) {
-                Ok(said) if name == "tracker" => {
-                    let (state, ok) = tracker_state(&said.stdout, &root_source());
-                    Habitat { name, state, ok }
-                }
-                Ok(said) => Habitat {
-                    name,
-                    state: said.stdout.lines().next().unwrap_or("").to_string(),
-                    ok: true,
-                },
-                Err(e) if name == "tracker" => Habitat {
-                    name,
-                    state: habitat_down_state(name, &e),
-                    ok: false,
-                },
-                Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
-                    let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
-                    Habitat {
-                        name,
-                        state: format!("none yet; the first claim creates it at {dir}"),
-                        ok: true,
-                    }
-                }
-                Err(e) => Habitat {
-                    name,
-                    state: habitat_down_state(name, &e),
-                    ok: false,
-                },
+        rows.push(match run_captured_within(bin, args, None, HABITAT_PROBE) {
+            Ok(said) if name == "tracker" => {
+                let (state, ok) = tracker_state(&said.stdout, &root_source());
+                Habitat { name, state, ok }
+            }
+            Ok(said) => Habitat {
+                name,
+                state: said.stdout.lines().next().unwrap_or("").to_string(),
+                ok: true,
             },
-        );
+            Err(e) if name == "tracker" => Habitat {
+                name,
+                state: habitat_down_state(name, &e),
+                ok: false,
+            },
+            Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
+                let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
+                Habitat {
+                    name,
+                    state: format!("none yet; the first claim creates it at {dir}"),
+                    ok: true,
+                }
+            }
+            Err(e) => Habitat {
+                name,
+                state: habitat_down_state(name, &e),
+                ok: false,
+            },
+        });
     }
     let claim_missed = rows.iter().any(|row| row.name == "claim graph" && !row.ok);
     if claim_missed {
@@ -67342,6 +67424,177 @@ mod tests {
         std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
     }
 
+    /// Loopback status whose encoder has not answered yet.
+    ///
+    /// Drop sets the stop flag, connects once so `accept` returns, and joins
+    /// the thread before the env lock drops. The next test on this process
+    /// opens its own socket.
+    struct ColdEncoder {
+        home: tempfile::TempDir,
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ColdEncoder {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn answer_cold_status(mut sock: std::net::TcpStream) {
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            match std::io::Read::read(&mut sock, &mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let body = r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","available":true,"answering":null}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+    }
+
+    /// Point the pack at a cold encoder and clear any bound this thread carried in.
+    fn cold_encoder_home() -> ColdEncoder {
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(sock) = stream else { break };
+                answer_cold_status(sock);
+            }
+        });
+        // The guard exists before the status read, so a panic on that read
+        // joins the accept thread on the way out.
+        let encoder = ColdEncoder {
+            home,
+            port,
+            stop,
+            thread: Some(thread),
+        };
+        std::env::set_var("HOME", encoder.home.path());
+        std::env::set_var("XDG_CONFIG_HOME", encoder.home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", encoder.home.path().join("run"));
+        std::env::set_var("PACKSET_URL", format!("http://127.0.0.1:{}", encoder.port));
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+        ] {
+            std::env::remove_var(key);
+        }
+        let status = read_encoder_status().expect("cold status");
+        assert!(encoder_cold(&status), "{status}");
+        encoder
+    }
+
+    /// RESERVE_SUM: `SITTING_AFTER_LISTING` is the five post-listing waits, 10.4 s.
+    #[test]
+    fn sitting_after_listing_is_the_five_named_waits() {
+        assert_eq!(
+            SITTING_AFTER_LISTING,
+            SEAT_ANSWER_BUDGET + BALLOT_PROBE + HABITAT_PROBE * 3 + SITTING_TRACKER_RECALL
+        );
+        assert_eq!(
+            SITTING_AFTER_LISTING,
+            std::time::Duration::from_millis(10400)
+        );
+    }
+
+    /// COLD_BUDGET_CAPPED: a cold listing inside a 20 s wall is 9.6 s.
+    /// A 30 s wall keeps `COLD_SEARCH_BUDGET`, 15 s.
+    #[test]
+    fn a_cold_listing_leaves_the_reserve_inside_a_twenty_second_wall() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let _home = cold_encoder_home();
+        {
+            let _bound = tool_bound::arm(std::time::Duration::from_secs(20));
+            let status = read_encoder_status().expect("status inside the wall");
+            assert!(encoder_cold(&status), "{status}");
+            let budget = sitting_memory_budget();
+            let left = wall_left().expect("20 s wall");
+            let expect = COLD_SEARCH_BUDGET.min(left.saturating_sub(SITTING_AFTER_LISTING));
+            // The wall moves between the budget's `wall_left` and this read.
+            let slack = std::time::Duration::from_millis(20);
+            let gap = budget.abs_diff(expect);
+            assert!(
+                gap <= slack,
+                "cold budget {budget:?} is outside {slack:?} of {expect:?} \
+                 (`COLD_SEARCH_BUDGET.min(left - SITTING_AFTER_LISTING)`, 9.6 s on a 20 s wall)"
+            );
+            assert!(
+                budget > std::time::Duration::from_millis(9400)
+                    && budget < std::time::Duration::from_millis(9800),
+                "20 s wall gives 9.6 s, got {budget:?}"
+            );
+        }
+        {
+            let _bound = tool_bound::arm(std::time::Duration::from_secs(30));
+            let budget = sitting_memory_budget();
+            assert_eq!(
+                budget, COLD_SEARCH_BUDGET,
+                "30 s left keeps 15 s, got {budget:?}"
+            );
+        }
+    }
+
+    /// COLD_BUDGET_FLOOR: a wall already inside the reserve keeps one pack read.
+    #[test]
+    fn a_cold_listing_on_a_spent_wall_keeps_the_pack_read() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let _home = cold_encoder_home();
+        let _bound = tool_bound::arm(std::time::Duration::from_secs(1));
+        let status = read_encoder_status().expect("status inside the spent wall");
+        assert!(encoder_cold(&status), "{status}");
+        let budget = sitting_memory_budget();
+        assert_eq!(
+            budget, SITTING_PACK_READ,
+            "a spent wall keeps the pack read, got {budget:?}"
+        );
+    }
+
+    /// COLD_BUDGET_CLI: no wall and no tool bound keeps the cold search budget.
+    #[test]
+    fn a_cold_listing_with_no_wall_keeps_the_cold_search_budget() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let _home = cold_encoder_home();
+        assert!(wall_left().is_none(), "a wall was armed");
+        let budget = sitting_memory_budget();
+        assert_eq!(budget, COLD_SEARCH_BUDGET, "cold budget {budget:?}");
+    }
+
     /// A read that sleeps past its share of the claim budget still leaves
     /// the claim the reserved slice. The read sees only its share, and
     /// opening the claim puts the reserve back when the read ran long.
@@ -77392,6 +77645,21 @@ mod tests {
         let reclaim = names.iter().position(|n| *n == "reclaim").unwrap();
         let claim = names.iter().position(|n| *n == "claim").unwrap();
         assert_eq!(reclaim + 1, claim);
+    }
+
+    /// PROTOCOL_RECALL: `== recall` names the 2 s wait and the stall line.
+    #[test]
+    fn the_protocol_names_the_recall_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let full = protocol_text();
+        assert!(
+            full.contains("The section waits 2 s"),
+            "recall wait missing:\n{full}"
+        );
+        assert!(
+            full.contains("tracker did not answer in 2s"),
+            "recall stall line missing:\n{full}"
+        );
     }
 
     /// Numbered steps between the sitting heading and the next heading.
