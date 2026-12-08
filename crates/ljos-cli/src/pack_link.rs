@@ -1179,10 +1179,10 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
         // A short connect cap used to mark the pack quiet while the call
         // still had time, so the write behind a listing never opened a
         // socket. Quiet starts once this clock is spent.
-        if io_is_quiet(err) && clock_is_spent() {
-            mark_pack_quiet();
-        }
         if io_is_quiet(err) && !was_spent {
+            if clock_is_spent() {
+                mark_pack_quiet();
+            }
             note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
@@ -2468,10 +2468,8 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> st
     // and search. The first silent read spends its request timeout, and
     // the later ones return at once instead of waiting that timeout again.
     if let Err(err) = &result {
-        if io_is_quiet(err) {
-            mark_pack_quiet();
-        }
         if io_is_quiet(err) && !was_spent {
+            mark_pack_quiet();
             note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
@@ -3128,6 +3126,59 @@ mod tests {
         );
         assert_eq!(super::command_remaining(), Some(std::time::Duration::ZERO));
         assert!(client.health().is_err(), "a spent clock still read");
+    }
+
+    #[test]
+    fn a_read_on_a_spent_clock_does_not_mark_the_pack_quiet_or_stalled() {
+        let _g = crate::tests::env_guard();
+        let _home = quiet_pack();
+        let _quiet = super::QuietPack::enter();
+        let (client, seen) = serve(|_, _| (200, "ok".into(), None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let origin = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let mut slot = super::Slot {
+            stream: Some(stream),
+            proven: false,
+            token_tag: 0,
+        };
+        let call = super::Wire {
+            method: "GET",
+            path: "/health",
+            query: &[],
+            body: None,
+            token: None,
+        };
+        {
+            let _clock = super::PackClock::enter(std::time::Duration::from_millis(1));
+            let _deadline = super::CommandDeadline::enter(std::time::Duration::from_millis(1));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(
+                super::send(&mut slot, &origin, &call, std::time::Duration::from_secs(1)).is_err(),
+                "a spent clock still sent"
+            );
+            assert!(
+                !super::pack_quiet(),
+                "send rejected by a spent clock marked the pack quiet"
+            );
+            assert!(
+                !super::search_stalled(),
+                "send rejected by a spent clock marked search_stalled"
+            );
+            assert!(client.health().is_err(), "a spent clock still connected");
+            assert!(
+                !super::pack_quiet(),
+                "connect rejected by a spent clock marked the pack quiet"
+            );
+            assert!(
+                !super::search_stalled(),
+                "connect rejected by a spent clock marked search_stalled"
+            );
+            let _section = super::PackSection::enter(std::time::Duration::from_secs(1));
+            assert_eq!(client.health().unwrap(), "ok");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]
