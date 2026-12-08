@@ -16107,9 +16107,12 @@ impl Drop for SittingPreclaimBudget {
 /// [`arm_wall_budget_for`] keeps the sooner instant. The claim ends at
 /// [`sitting_claim_wait`] when that wait is the sooner deadline. A shorter
 /// `LJOS_MCP_TIMEOUT_MS` or `LJOS_MCP_TIMEOUT` ends the claim on this outer
-/// wall. Dropping the claim wall restores this deadline, and
-/// [`sitting_memory_budget`] leaves [`SITTING_AFTER_LISTING`] inside it.
-/// With both variables unset, the CLI listing keeps [`COLD_SEARCH_BUDGET`].
+/// wall. Dropping the claim wall restores this deadline.
+/// [`sitting_memory_budget`] leaves [`SITTING_AFTER_LISTING`] when the wall
+/// has more than that plus [`SITTING_PACK_READ`] left, and the 1 s floor
+/// wins otherwise. A wall already inside the reserve gives 1 s and keeps
+/// none of the reserve. With both variables unset, the CLI listing keeps
+/// [`COLD_SEARCH_BUDGET`].
 /// An MCP call carries `tool_bound`, and `sitting_outer_wall` returns
 /// `None` there.
 #[must_use]
@@ -50711,10 +50714,11 @@ const SITTING_PACK_READ: std::time::Duration = std::time::Duration::from_secs(1)
 /// may use [`COLD_SEARCH_BUDGET`]. Nothing, including a 503 wait and a
 /// fallback listing, runs longer than that.
 ///
-/// A cold encoder with a wall or a tool bound armed keeps
-/// [`SITTING_AFTER_LISTING`] for the sections after the listing, and the
-/// search stays at least [`SITTING_PACK_READ`]. With no wall armed the
-/// search keeps [`COLD_SEARCH_BUDGET`].
+/// A cold encoder with a wall or a tool bound armed leaves
+/// [`SITTING_AFTER_LISTING`] when the wall has more than that plus
+/// [`SITTING_PACK_READ`] left, and the 1 s floor wins otherwise. A wall
+/// already inside the reserve gives 1 s and keeps none of the reserve.
+/// With no wall armed the search keeps [`COLD_SEARCH_BUDGET`].
 fn sitting_memory_budget() -> std::time::Duration {
     let cold = read_encoder_status().as_ref().is_some_and(encoder_cold);
     if !cold {

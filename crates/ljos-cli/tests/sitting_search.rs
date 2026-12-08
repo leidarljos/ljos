@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
@@ -962,10 +962,73 @@ fn cold_slow_search() -> ColdSearch {
     }
 }
 
-/// COLD_SITTING_BALLOT: a cold sitting with `LJOS_MCP_TIMEOUT_MS=30000`
-/// arms the CLI wall and finishes inside that bound. `== recall` carries
-/// `noted` after `vissue vote --help`.
+/// Seconds from the wall deadline back to the first post-listing `--version`.
+/// `SITTING_AFTER_LISTING` is 10.4 s, and the assert allows 0.5 s under it.
+const RESERVE_LEFT_MIN_SECS: f64 = 10.4 - 0.5;
+
+/// `LJOS_MCP_TIMEOUT_MS=27000`, in seconds. `sitting_outer_wall` arms this.
+const CLI_WALL_SECS: f64 = 27.0;
+
+struct PostListingVersion {
+    at: f64,
+    args: String,
+}
+
+/// The verbose line is the next write after `sitting_outer_wall` arms.
+fn note_wall_arm(text: &str, slot: &Mutex<Option<f64>>) {
+    if !text.contains("checking blockers") {
+        return;
+    }
+    let mut guard = slot.lock().expect("wall-arm slot");
+    if guard.is_none() {
+        *guard = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is past the unix epoch")
+                .as_secs_f64(),
+        );
+    }
+}
+
+/// Earliest `--version` after the last `vissue note`: `vissue`, `deedar`, `claimdag`.
+fn first_post_listing_version(calls: &str) -> Option<PostListingVersion> {
+    let mut stamped = Vec::new();
+    for line in calls.lines() {
+        let Some((stamp, args)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(at) = stamp.parse::<f64>() else {
+            continue;
+        };
+        stamped.push((at, args));
+    }
+    let note_at = stamped
+        .iter()
+        .rev()
+        .find(|(_, args)| args.starts_with("vissue note "))
+        .map(|(at, _)| *at)?;
+    stamped
+        .into_iter()
+        .filter(|(at, args)| *at > note_at && args.split_whitespace().nth(1) == Some("--version"))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(at, args)| PostListingVersion {
+            at,
+            args: args.to_string(),
+        })
+}
+
+/// COLD_SITTING_BALLOT: `LJOS_MCP_TIMEOUT_MS=27000` arms the CLI wall
+/// under the 30 s harness bound. The child finishes inside that bound,
+/// `== recall` carries `noted` after `vissue vote --help`, and the time
+/// from that wall's deadline back to the first post-listing `--version`
+/// is at least `SITTING_AFTER_LISTING` minus 0.5 s. The anchor is the
+/// earliest `vissue --version`, `deedar --version` or `claimdag --version`
+/// after `vissue note`.
 #[test]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "the harness log records the child time and the reserve"
+)]
 fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
@@ -987,7 +1050,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "vissue",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
             log.display(),
             tracker.display()
         ),
@@ -996,7 +1059,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "claimdag",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
             log.display()
         ),
     );
@@ -1004,7 +1067,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "deedar",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
             log.display()
         ),
     );
@@ -1035,7 +1098,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         .env("PACKSET_AUTH", "off")
         .env("PACKSET_URL", format!("http://127.0.0.1:{}", search.port))
         .env("PACKSET_WORKSPACE", "seat")
-        .env("LJOS_MCP_TIMEOUT_MS", "30000")
+        .env("LJOS_MCP_TIMEOUT_MS", "27000")
         .env("USER", "ada")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1045,17 +1108,20 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let seen = Arc::new(Mutex::new(String::new()));
+    let wall_arm = Arc::new(Mutex::new(None::<f64>));
     let read_out = Arc::clone(&seen);
+    let wall_out = Arc::clone(&wall_arm);
     let out_thread = thread::spawn(move || {
         let mut stdout = stdout;
         let mut buf = [0u8; 1024];
         loop {
             match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => read_out
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(n) => {
+                    let mut guard = read_out.lock().unwrap();
+                    guard.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    note_wall_arm(&guard, &wall_out);
+                }
             }
         }
     });
@@ -1097,6 +1163,19 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     let _ = err_thread.join();
     let said = seen.lock().unwrap().clone();
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let armed = *wall_arm.lock().unwrap();
+    let version = first_post_listing_version(&calls);
+    match (armed, version.as_ref()) {
+        (Some(armed_at), Some(found)) => {
+            let left = armed_at + CLI_WALL_SECS - found.at;
+            eprintln!(
+                "RESERVE_LEFT_SECS {left:.6} ANCHOR `{}` after `vissue note`",
+                found.args
+            );
+        }
+        _ => eprintln!("RESERVE_LEFT_SECS unset"),
+    }
+    eprintln!("CHILD_TOOK_SECS {:.6}", took.as_secs_f64());
     assert!(
         took < Duration::from_secs(30),
         "cold sitting took {took:?}; `== recall` has to land inside the 30 s bound\n{said}\ncalls:\n{calls}"
@@ -1119,6 +1198,18 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     assert!(
         !said.contains("recall: tracker did not answer in 2s"),
         "recall stall after {took:?}:\n{said}\ncalls:\n{calls}"
+    );
+    // `sitting_outer_wall` arms `LJOS_MCP_TIMEOUT_MS` and the next write is
+    // `checking blockers`. The deadline is that stamp plus 27 s.
+    // The first post-listing `--version` is the earliest of `vissue --version`,
+    // `deedar --version` and `claimdag --version` after `vissue note`.
+    let armed_at = armed.expect("`checking blockers` stamps the wall arm");
+    let found = version.expect("calls.log names a `--version` after `vissue note`");
+    let left = armed_at + CLI_WALL_SECS - found.at;
+    assert!(
+        left >= RESERVE_LEFT_MIN_SECS,
+        "wall deadline minus `{}` is {left:.3} s; `SITTING_AFTER_LISTING` minus 0.5 s is 9.9 s\n{calls}",
+        found.args
     );
     drop(search);
 }
