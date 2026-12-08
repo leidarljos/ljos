@@ -107,6 +107,7 @@ LJOS variables
 - ``LJOS_CLAIM_NOW`` default unset, the clock
 - ``LJOS_CLOUD_AGE_SECRET`` default unset
 - ``LJOS_CONFIG`` default unset
+- ``LJOS_CONSENSUS_WIRE`` default unset; capnp for native binary
 - ``LJOS_DEBUG`` default unset
 - ``LJOS_EXTRACT`` default unset
 - ``LJOS_EXTRACT_DEBUG`` default unset
@@ -120,6 +121,7 @@ LJOS variables
 - ``LJOS_HARNESS_SESSION`` default unset
 - ``LJOS_HOLD`` default unset
 - ``LJOS_HOOKD`` default on
+- ``LJOS_HOOKD_WIRE`` default capnp
 - ``LJOS_HOOK_ADMIT_MS`` default unset
 - ``LJOS_HOOK_PACK_TIMEOUT_MS`` default 1500, at most 2000
 - ``LJOS_HOOK_QUEUE`` default unset
@@ -176,6 +178,7 @@ LJOS variables
 - ``LJOS_PANEL_RUNNER`` default unset
 - ``LJOS_PANEL_TEMPLATE`` default unset
 - ``LJOS_PANE_TOOL`` default the first tool that answers
+- ``LJOS_POLICYD_WIRE`` default unset; capnp for native binary
 - ``LJOS_POLICY_RECALL_WAIT`` default 3 seconds
 - ``LJOS_PROCESS_NONCE`` default unset
 - ``LJOS_PROC_TREE_PROBE`` default unset
