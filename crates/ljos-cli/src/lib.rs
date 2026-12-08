@@ -60613,6 +60613,30 @@ fn wire_env_override(var: &str, extra_env: &[(&str, &str)]) -> Option<bool> {
     }
 }
 
+fn probe_policyd_capnp_stdin(bin: &Path) -> bool {
+    if !binary_magic_is_native(bin) {
+        return false;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probing ljos-policyd --help for capnp --stdin support"
+    )]
+    let Ok(out) = std::process::Command::new(bin)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.contains("capnp") && text.contains("--stdin")
+}
+
 fn policyd_wants_capnp(
     bin: &Path,
     extra_env: &[(&str, &str)],
@@ -60627,7 +60651,11 @@ fn policyd_wants_capnp(
             return (supported, false, stamp);
         }
     }
-    (binary_magic_is_native(bin), false, stamp)
+    let supported = probe_policyd_capnp_stdin(bin);
+    if let Some(key) = stamp.clone() {
+        record_policyd_capnp(key, supported);
+    }
+    (supported, false, stamp)
 }
 
 fn record_policyd_capnp(stamp: BinaryStamp, supported: bool) {
