@@ -15674,8 +15674,9 @@ fn wall_deadline() -> Option<std::time::Instant> {
 ///
 /// The documented caller wraps a sitting in `timeout -k 5 30`, so the work
 /// through its durable claim gets the first third of that 30-second window.
-/// The remaining 20 seconds cover the streamed sections: their one-second
-/// recall and island budget, plus the rest.
+/// The remaining 20 seconds cover the streamed sections. The pack read is
+/// `SITTING_PACK_READ`, one second, or `sitting_memory_budget` when the
+/// encoder is cold. `== recall` waits `SITTING_TRACKER_RECALL`, two seconds.
 fn sitting_claim_wait() -> std::time::Duration {
     let secs = std::env::var("LJOS_SITTING_CLAIM_WAIT")
         .ok()
@@ -50158,10 +50159,9 @@ fn format_sitting_recall(rows: &[Value]) -> String {
     out
 }
 
-/// How long the recall and the island search may take together. Past this
-/// the sitting ranks by words and says so, and it does not wait out a
-/// writer that is reloading its encoder. About a second.
-const SITTING_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long `vissue recall` may take in the `== recall` section.
+/// This is a tracker read. It is separate from [`SITTING_PACK_READ`].
+const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One pack read at the start of the memory half of a sitting. A busy
 /// writer is shed inside this, and the sitting does not ask again.
@@ -50754,6 +50754,10 @@ pub fn sitting_stream_started(
         let _step = preclaim_step("doctor");
         doctor_seat()
     };
+    // `doctor_seat` ran on the listing clock. A fresh `SITTING_PACK_READ`
+    // starts here, the way the decision panel starts `pack_call_budget`
+    // for its own reads.
+    let _after_doctor = pack_link::PackSection::enter(SITTING_PACK_READ);
     sections.heading(&mut piece, "doctor");
     if let Some(line) = version_skew::summary_line() {
         piece.push_str(&line);
@@ -50859,9 +50863,9 @@ pub fn sitting_stream_started(
     }
     let decision = tracker_show_json(issue).is_ok_and(|v| is_decision(&v));
     if decision {
-        // The memory clock started with the listing, and doctor, sync and
-        // the tracker reads since then spend it as wall time. The panel is
-        // what a decision's sitting is for, so its reads get a call's budget.
+        // A fresh `SITTING_PACK_READ` starts after `doctor_seat`. `sync` and
+        // the later reads spend that clock. The panel is what a decision's
+        // sitting is for, so its reads take `pack_call_budget()`.
         let _panel_clock = pack_link::PackSection::enter(pack_call_budget());
         let mut piece = String::new();
         sections.heading(&mut piece, "panel");
@@ -50888,21 +50892,21 @@ pub fn sitting_stream_started(
 
     let mut piece = String::new();
     sections.heading(&mut piece, "recall");
-    let left = pack_link::clock_left().unwrap_or(SITTING_SEARCH_BUDGET);
     {
         let _step = preclaim_step("recall");
-        match run_captured_within(
-            "vissue",
-            &["recall", issue],
-            None,
-            left.max(std::time::Duration::from_millis(50)),
-        ) {
+        match run_captured_within("vissue", &["recall", issue], None, SITTING_TRACKER_RECALL) {
             Ok(said) => piece.push_str(&fence_unverified(
                 &format!("tracker text for {issue}"),
                 &said.stdout,
                 SITTING_WIDTH,
             )),
-            Err(e) if call_deadline::stalled(&e.to_string()) => note_stalled(),
+            Err(e) if call_deadline::stalled(&e.to_string()) => {
+                if pack_link::search_stalled() {
+                    note_stalled();
+                } else {
+                    piece.push_str(&format!("recall: {e:#}\n"));
+                }
+            }
             Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
         }
     }
@@ -50935,7 +50939,7 @@ pub fn sitting_stream_started(
     Ok(out)
 }
 
-/// Say that recall fell back to words when the search budget ran out.
+/// Say that memory is busy when a memory call timed out or went quiet.
 fn note_stalled() {
     if pack_link::search_stalled() {
         degraded::say(degraded::State::Busy);

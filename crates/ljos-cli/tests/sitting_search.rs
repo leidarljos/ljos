@@ -652,3 +652,230 @@ fn an_empty_pack_read_prints_only_the_no_matching_memories_line() {
         assert!(!said.contains("ranked by words"), "search {search}: {said}");
     }
 }
+
+/// `doctor_seat` takes about 1.5s and the pack stub answers at once.
+/// `vissue recall` waits 1.1s, past `SITTING_PACK_READ`.
+/// The sitting prints `kept recall line`.
+#[test]
+fn a_slow_doctor_on_a_fast_pack_prints_recall_without_a_busy_line() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::create_dir_all(root.path().join("run")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"ljos":{"command":"/no/such/ljos-mcp"}}}"#,
+    )
+    .unwrap();
+    let key = root.path().join("host.key");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&key, [0u8; 32]).unwrap();
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software")).unwrap();
+    script(
+        root.path(),
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.1; printf '%s\\n' 'kept recall line' ;;\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\nesac\nexit 0\n",
+            log.display(),
+            tracker.display()
+        ),
+    );
+    script(
+        root.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\nesac\necho '[]'\nexit 0\n",
+            log.display()
+        ),
+    );
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"deedar $*\" >> '{}'\nif [ \"$1\" = host ] && [ -z \"$2\" ]; then\n  sleep 1.5\nfi\necho head\nexit 0\n",
+            log.display()
+        ),
+    );
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    vissue_core::ops::create(&layout, "probe", "probe work", Default::default()).unwrap();
+    let doc =
+        vissue_core::IssueDoc::parse_file("probe", &layout.project_issues_path("probe")).unwrap();
+    let issue = doc.headings[0].id.clone();
+    let port = empty_pack(true);
+    let path = format!("{}:/usr/bin:/bin", root.path().display());
+    let started = Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["sitting", &issue, "--verbose"])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "ada")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("PACKSET_AUTH", "off")
+        .env("PACKSET_URL", format!("http://127.0.0.1:{port}"))
+        .env("PACKSET_WORKSPACE", "seat")
+        .env("DEEDAR_HOST_SIGNING_KEY", &key)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("{stdout}{stderr}");
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(out.status.success(), "{said}\n{calls}");
+    assert!(
+        calls.contains("deedar host"),
+        "call log lacks `deedar host`:\n{calls}"
+    );
+    assert!(
+        took >= Duration::from_millis(2400),
+        "`deedar host` and `vissue recall` both waited; elapsed {took:?}:\n{said}\n{calls}"
+    );
+    assert!(
+        took < Duration::from_secs(12),
+        "sitting held for {took:?}:\n{said}\n{calls}"
+    );
+    assert!(!said.contains(BUSY_LINE), "{said}\n{calls}");
+    assert!(!said.contains("ranked by words"), "{said}\n{calls}");
+    assert!(
+        said.contains("kept recall line"),
+        "recall text missing:\n{said}\n{calls}"
+    );
+}
+
+/// The pack stub answers at once.
+/// `vissue recall` sleeps past `SITTING_TRACKER_RECALL`.
+/// `== recall` prints the tracker stall line.
+#[test]
+fn a_fast_pack_with_a_recall_past_two_seconds_prints_the_stall_line() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::create_dir_all(root.path().join("run")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"ljos":{"command":"/no/such/ljos-mcp"}}}"#,
+    )
+    .unwrap();
+    let key = root.path().join("host.key");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&key, [0u8; 32]).unwrap();
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software")).unwrap();
+    script(
+        root.path(),
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 3; printf '%s\\n' 'late recall line' ;;\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\nesac\nexit 0\n",
+            log.display(),
+            tracker.display()
+        ),
+    );
+    script(
+        root.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\nesac\necho '[]'\nexit 0\n",
+            log.display()
+        ),
+    );
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"deedar $*\" >> '{}'\necho head\nexit 0\n",
+            log.display()
+        ),
+    );
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    vissue_core::ops::create(&layout, "probe", "probe work", Default::default()).unwrap();
+    let doc =
+        vissue_core::IssueDoc::parse_file("probe", &layout.project_issues_path("probe")).unwrap();
+    let issue = doc.headings[0].id.clone();
+    let port = empty_pack(true);
+    let path = format!("{}:/usr/bin:/bin", root.path().display());
+    let started = Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["sitting", &issue, "--verbose"])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "ada")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("PACKSET_AUTH", "off")
+        .env("PACKSET_URL", format!("http://127.0.0.1:{port}"))
+        .env("PACKSET_WORKSPACE", "seat")
+        .env("DEEDAR_HOST_SIGNING_KEY", &key)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("{stdout}{stderr}");
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let recall = said
+        .split("== recall\n")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n== ")
+        .next()
+        .unwrap_or("");
+    assert!(out.status.success(), "{said}\n{calls}");
+    assert!(
+        took >= Duration::from_secs(2),
+        "`vissue recall` waited out `SITTING_TRACKER_RECALL`; elapsed {took:?}:\n{said}\n{calls}"
+    );
+    assert!(
+        took < Duration::from_secs(12),
+        "sitting held for {took:?}:\n{said}\n{calls}"
+    );
+    assert!(
+        recall.contains("recall: tracker did not answer in 2s; nothing was written"),
+        "recall stall missing:\n{recall}\n{said}\n{calls}"
+    );
+    assert!(!said.contains(BUSY_LINE), "{said}\n{calls}");
+    assert!(!said.contains("ranked by words"), "{said}\n{calls}");
+    assert!(
+        !recall.contains("late recall line"),
+        "stall still printed tracker text:\n{recall}"
+    );
+}
