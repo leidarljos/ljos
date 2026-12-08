@@ -2273,6 +2273,18 @@ impl PacksetClient {
         fire: bool,
         lens: Option<&str>,
     ) -> Result<Value, Error> {
+        self.activate_as_mode(workspace, q, limit, fire, lens, None)
+    }
+
+    pub fn activate_as_mode(
+        &self,
+        workspace: &str,
+        q: &str,
+        limit: u32,
+        fire: bool,
+        lens: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Value, Error> {
         let limit = limit.to_string();
         let fire = if fire { "1" } else { "0" };
         let mut query = vec![
@@ -2283,6 +2295,9 @@ impl PacksetClient {
         ];
         if let Some(name) = lens.filter(|n| !n.trim().is_empty()) {
             query.push(("as", name));
+        }
+        if let Some(m) = mode.filter(|m| !m.trim().is_empty()) {
+            query.push(("mode", m));
         }
         let answer = self.tried(
             "GET",

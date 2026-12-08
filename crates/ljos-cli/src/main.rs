@@ -15,14 +15,14 @@ use ljos_cli::{
     format_readings, format_remembered, format_seat_command, format_steps, graded, habit, habits,
     handover_scoped, healthy, hook_note, island_entities, join, learn_anchors, learn_and_write,
     learn_reading, learn_shared, mark_seen, now_utc, on_path, onboard_to, packset_consolidate,
-    packset_forget, packset_hubs, packset_island_as, packset_search_as_of, panel, panel_steps,
-    parse_every, personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout,
-    predictions_of, prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive,
-    release, remember_findings, rows_about, run, run_as, run_captured, settle_discount,
-    sitting_close, sitting_stream_started, stop_hook_stdout, timeline, topic_words,
-    tracker_show_json, trust_from_pack, uncite_deed, with_discount, write_outcome,
-    write_persona_as, write_prediction, write_rule, write_trust, Persona, PersonaWrite, Reading,
-    Rule, Trust, HARNESSES_EXAMPLE, LEARN_BETA,
+    packset_forget, packset_hubs, packset_search_as_of, panel, panel_steps, parse_every,
+    personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout, predictions_of,
+    prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive, release,
+    remember_findings, rows_about, run, run_as, run_captured, settle_discount, sitting_close,
+    sitting_stream_started, stop_hook_stdout, timeline, topic_words, tracker_show_json,
+    trust_from_pack, uncite_deed, with_discount, write_outcome, write_persona_as, write_prediction,
+    write_rule, write_trust, Persona, PersonaWrite, Reading, Rule, Trust, HARNESSES_EXAMPLE,
+    LEARN_BETA,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -566,6 +566,9 @@ struct HookArgs {
     /// Most memories to inject per call; each is injected once between compactions.
     #[arg(long, default_value_t = 5)]
     limit: usize,
+    /// Maximum estimated tokens to keep when selecting recalled context.
+    #[arg(long, value_name = "TOKENS")]
+    budget_tokens: Option<usize>,
     /// The event, for a runner whose payload does not name it
     /// (`PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop`).
     #[arg(long)]
@@ -1314,6 +1317,9 @@ enum Cmd {
         /// Strengthen the links among the strongest eight memories.
         #[arg(long)]
         fire: bool,
+        /// Walk links with Personalized PageRank instead of fixed-depth spreading.
+        #[arg(long)]
+        ppr: bool,
         /// Use this persona's link weights. A strengthened link is saved for the persona, not the seat.
         #[arg(long = "as")]
         as_persona: Option<String>,
@@ -2430,8 +2436,17 @@ enum Cmd {
         #[arg(long)]
         fail_on_deny: bool,
         /// Write the verdict as a binary Cap'n Proto PolicyOutput message on stdout.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "explain")]
         capnp: bool,
+        /// Print an explainable rule trace from ljos-policyd instead of the short line.
+        #[arg(long, conflicts_with = "capnp")]
+        explain: bool,
+        /// With --explain, print the rule trace as JSON.
+        #[arg(long, requires = "explain", conflicts_with = "sarif")]
+        json: bool,
+        /// With --explain, print the rule trace as SARIF 2.1.0 JSON.
+        #[arg(long, requires = "explain", conflicts_with = "json")]
+        sarif: bool,
         /// The command to judge. Put `--` before it when the command has flags of its own.
         argv: Vec<String>,
     },
@@ -2608,8 +2623,11 @@ enum Cmd {
         #[arg(long = "check-crates", visible_alias = "do-cargo-check")]
         check_crates: bool,
         /// Write the report as a binary Cap'n Proto DoctorReport message on stdout.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         capnp: bool,
+        /// Print the health report and habitat rows as JSON.
+        #[arg(long, conflicts_with = "capnp")]
+        json: bool,
     },
     /// Open the due, claims and trust window.
     ///
@@ -3022,16 +3040,52 @@ enum Cmd {
     },
     /// Estimate how often each voter has been right, from the project's past votes.
     ///
-    /// The estimate is Dawid-Skene: it uses the ballots and no separate answer key.
+    /// The default estimate is Dawid-Skene: it uses the ballots and no separate answer key.
+    /// Pass `--method dmi` for Determinant Mutual Information peer prediction.
     ///
     /// Example: `ljos calibrate --project demo`
     Calibrate {
         /// The tracker project whose settled issues to read.
         #[arg(short, long)]
         project: String,
-        /// Expectation-maximisation rounds.
+        /// Expectation-maximisation rounds for Dawid-Skene.
         #[arg(long, default_value_t = 20)]
         rounds: usize,
+        /// Calibration algorithm to run: ds for Dawid-Skene or dmi for Determinant Mutual Information.
+        #[arg(long, default_value = "ds")]
+        method: String,
+        /// Disjoint half-splits averaged per voter pair when using dmi.
+        #[arg(long, default_value_t = 32)]
+        splits: usize,
+    },
+    /// Verify cited files, transitive provenance lineage, ballots and consensus for one ticket.
+    ///
+    /// Checks each cited file's integrity and transitive lineage, counts signed ballots, and verifies consensus.
+    /// Exits 1 when a cited file fails integrity or lineage verification, or consensus fails.
+    ///
+    /// Example: `ljos audit proj-1a2b`
+    Audit {
+        /// The ticket id to audit.
+        id: String,
+        /// Print the audit report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health.
+    ///
+    /// Combines Kanban cycle and lead time quantiles, Little's Law pressure, critical paths, articulation points and active work leases.
+    ///
+    /// Example: `ljos flow`
+    Flow {
+        /// Limit the report to tickets in one project.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Lookback window in days for throughput and completion quantiles.
+        #[arg(long, default_value_t = 30)]
+        window: u32,
+        /// Print the flow dashboard as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Record that one due review was graded.
     ///
@@ -4775,6 +4829,8 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Mcp { .. }
             | Cmd::Completions { .. }
             | Cmd::Doctor { .. }
+            | Cmd::Audit { .. }
+            | Cmd::Flow { .. }
             | Cmd::Record { .. }
             | Cmd::Onboard { .. }
             | Cmd::Offboard { .. }
@@ -4883,6 +4939,8 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         Cmd::Search { .. }
         | Cmd::Recall { .. }
         | Cmd::Doctor { .. }
+        | Cmd::Audit { .. }
+        | Cmd::Flow { .. }
         | Cmd::Statusline
         | Cmd::Seat { action: None }
         | Cmd::Mesh {
@@ -4909,6 +4967,7 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
 fn run_hook(hook: HookArgs) -> Result<()> {
     let HookArgs {
         limit,
+        budget_tokens,
         event,
         prompt,
         text,
@@ -4923,6 +4982,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         finish_session,
         judge_worker,
     } = hook;
+    let effective_budget = budget_tokens.or_else(|| {
+        std::env::var("LJOS_HOOK_BUDGET")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
     if judge_worker {
         return ljos_cli::run_jev_judge_worker();
     }
@@ -4930,7 +4995,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         ljos_cli::config_diag::emit();
     }
     if text {
-        return prompt_as_text(limit);
+        return prompt_as_text(limit, effective_budget);
     }
     if drain {
         std::process::exit(ljos_cli::book_queue::drain(!no_wait));
@@ -5529,6 +5594,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     // A receipt line or a tab separated dump from a search merge stays
     // out of the note. The formatted sentences stay.
     context = ljos_cli::without_raw_rows(&context);
+    if let Some(budget) = effective_budget {
+        context = ljos_cli::sota::trim_hook_context_to_budget(&context, budget);
+    }
     // The book is kept here, after the answer is decided, so a
     // tracker that does not answer cannot hold the call. A call a
     // rule warned on runs, so it is booked too; a blocked call does
@@ -5625,6 +5693,7 @@ fn hook_parsed_alone(args: &[std::ffi::OsString]) -> Option<HookArgs> {
             apply_book: Vec::new(),
             finish_session: None,
             judge_worker: false,
+            budget_tokens: None,
         });
     }
     match HookFast::try_parse_from(args) {
@@ -5780,6 +5849,8 @@ fn run_command() -> Result<()> {
             ljos_cli::doctor_apply_fixes();
         }
         Cmd::Doctor { .. }
+        | Cmd::Audit { .. }
+        | Cmd::Flow { .. }
         | Cmd::Record { .. }
         | Cmd::Onboard { .. }
         | Cmd::Offboard { .. }
@@ -6355,10 +6426,13 @@ fn run_command() -> Result<()> {
         Cmd::Island {
             cue,
             fire,
+            ppr,
             as_persona,
             json,
         } => {
-            let body = packset_island_as(&join(&cue), fire, as_persona.as_deref())?;
+            let mode = ppr.then_some("ppr");
+            let body =
+                ljos_cli::packset_island_as_mode(&join(&cue), fire, as_persona.as_deref(), mode)?;
             if json {
                 ljos_cli::emit_raw!("{}", ljos_cli::island_json(&body));
             } else {
@@ -8125,12 +8199,20 @@ fn run_command() -> Result<()> {
             argv,
             fail_on_deny,
             capnp,
+            explain,
+            json,
+            sarif,
         } => {
             if argv.is_empty() {
                 ljos_cli::say!(
                     "policy: pass the command to check, so run `ljos policy -- git push --force`."
                 );
                 std::process::exit(USAGE_STATUS);
+            }
+            if explain {
+                let out = ljos_cli::sota::policy_explain(&argv, json, sarif)?;
+                ljos_cli::emit_raw!("{out}");
+                return Ok(());
             }
             let text = policy_with_memory(&argv)?;
             if capnp {
@@ -8456,6 +8538,7 @@ fn run_command() -> Result<()> {
             all,
             check_crates,
             capnp,
+            json,
             ..
         } => {
             if capnp {
@@ -8464,6 +8547,17 @@ fn run_command() -> Result<()> {
                 let summary = ljos_cli::doctor_summary(&rows);
                 let bytes = ljos_cli::wire::encode_doctor_report(ok, &summary, &rows)?;
                 ljos_cli::output::emit_bytes(&bytes)?;
+                if !ok {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if json {
+                let rows = ljos_cli::doctor_stream_with_registry(check_crates, |_| {});
+                let ok = healthy(&rows);
+                let summary = ljos_cli::doctor_summary(&rows);
+                let out = ljos_cli::sota::doctor_json(ok, &summary, &rows)?;
+                ljos_cli::emit_raw!("{out}");
                 if !ok {
                     std::process::exit(1);
                 }
@@ -8946,10 +9040,46 @@ fn run_command() -> Result<()> {
                 }
             }
         }
-        Cmd::Calibrate { project, rounds } => {
-            let rows = calibrate(&project, rounds)?;
+        Cmd::Calibrate {
+            project,
+            rounds,
+            method,
+            splits,
+        } => {
+            let rows = match method.trim().to_ascii_lowercase().as_str() {
+                "ds" | "dawid-skene" => calibrate(&project, rounds)?,
+                "dmi" => ljos_cli::sota::calibrate_dmi(&project, splits)?,
+                other => {
+                    ljos_cli::say!("calibrate: --method takes ds or dmi, not {other}.");
+                    std::process::exit(USAGE_STATUS);
+                }
+            };
             for row in &rows {
                 ljos_cli::tell!("{} weighs {} at {:.3}", row.from, row.to, row.weight);
+            }
+        }
+        Cmd::Audit { id, json } => {
+            stop_ticket(&id);
+            let report = ljos_cli::sota::audit_issue(&id)?;
+            if json {
+                ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                ljos_cli::emit_raw!("{}", ljos_cli::sota::format_audit(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Flow {
+            project,
+            window,
+            json,
+        } => {
+            let report = ljos_cli::sota::collect_flow(project.as_deref(), window);
+            if json {
+                ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                ljos_cli::emit_raw!("{}", ljos_cli::sota::format_flow(&report));
             }
         }
 
@@ -9307,16 +9437,26 @@ fn quorum_or_exit(id: &str, n: usize, deadline: Option<&str>, json: bool) -> Res
 /// `ljos hook --prompt --text`: the same prompt hook, run as its own
 /// process so it books and marks mail exactly as a runner's call does,
 /// then its answer as the plain text the agent would read.
-fn prompt_as_text(limit: usize) -> Result<()> {
+fn prompt_as_text(limit: usize, budget_tokens: Option<usize>) -> Result<()> {
     use std::io::{Read, Write};
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+    let mut args = vec![
+        "hook".to_string(),
+        "--prompt".to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+    ];
+    if let Some(budget) = budget_tokens {
+        args.push("--budget-tokens".to_string());
+        args.push(budget.to_string());
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["hook", "--prompt", "--limit", &limit.to_string()])
+        .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()?;

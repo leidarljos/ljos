@@ -374,10 +374,11 @@ A test fails when this list and the binary differ.
 accept --at --quote --via
 agents --dry-run --harness
 ask
+audit --json
 block --off --on
 brief
 bump-plan --dry-run --generation --parent --project
-calibrate --project --rounds
+calibrate --method --project --rounds --splits
 cards --cards --dir
 claim --assignee --next --role --slack --takeover
 claims --agent --by --days --json --mine --project --stale
@@ -391,13 +392,14 @@ consolidate --apply
 current
 deed --add --out --porcelain --remove --show --ticket
 digest --json --mark --since
-doctor --all --capnp --check-crates --do-cargo-check --fix --offline --verbose
+doctor --all --capnp --check-crates --do-cargo-check --fix --json --offline --verbose
 due --all --json --judge
 evidence
 export --json --machine --out
 file --body --deadline --from --json --options --parent --porcelain --priority --project --quorum --tags --top --type --verbose
 findings --all --issue --remember
 finish --assignee --beta --close --gen --json --lesson --new-option --outcome --quiet --status --verbose
+flow --json --project --window
 forget --json --why
 git-hook
 git-hooks
@@ -407,11 +409,11 @@ habit --every --source --unit
 handbook --check --date --ids --include-unreviewed --out --project --query --tag --title --tree --workflows
 handover --issue --out --project --scope --since-size --to
 help --all
-hook --brief-once --drain --event --fail-on-deny --git-commit --git-hook --limit --prompt --runner --text
+hook --brief-once --budget-tokens --drain --event --fail-on-deny --git-commit --git-hook --limit --prompt --runner --text
 hubs --json --limit
 hud --foreground --hide --install-desktop --show --toggle
 inbox --all --sync
-island --as --fire --json
+island --as --fire --json --ppr
 judge-score
 learn --beta --new-option --outcome --rule --share
 list --all --json --limit --mine --project
@@ -450,7 +452,7 @@ persona --about --anchor --check --replace --retire --runner --view
 personas
 playbook
 playbooks
-policy --capnp --fail-on-deny
+policy --capnp --explain --fail-on-deny --json --sarif
 predict --as --expect
 prefer --as --ask --deny --deny-mention --deny-name --deny-reply-name --deny-reply-to --forget --keep --project --promote --public --review --sync --tag --user --why
 proposals --seat --settle --status

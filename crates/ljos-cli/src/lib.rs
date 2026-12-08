@@ -232,6 +232,7 @@ mod share_io;
 pub mod show_memory;
 pub mod sitting_gate;
 pub mod slot;
+pub mod sota;
 pub mod subagent;
 pub mod swap_log;
 pub mod sync;
@@ -43455,6 +43456,17 @@ pub fn packset_island(cue: &str, fire: bool) -> Result<Value> {
 /// weights that persona fired, and a fire writes its weights and not the
 /// seat's. The seat's own island is the one with no lens.
 pub fn packset_island_as(cue: &str, fire: bool, lens: Option<&str>) -> Result<Value> {
+    packset_island_as_mode(cue, fire, lens, None)
+}
+
+/// [`packset_island_as`] with an explicit activation mode (e.g. `Some("ppr")`
+/// for Personalized PageRank).
+pub fn packset_island_as_mode(
+    cue: &str,
+    fire: bool,
+    lens: Option<&str>,
+    mode: Option<&str>,
+) -> Result<Value> {
     let cue = cue.trim();
     if cue.is_empty() {
         bail!("island: pass the task or question at hand");
@@ -43466,7 +43478,7 @@ pub fn packset_island_as(cue: &str, fire: bool, lens: Option<&str>) -> Result<Va
         .filter(|l| !l.is_empty())
         .map(str::to_lowercase);
     let mut body = client
-        .activate_as(&workspace, cue, 24, fire, lens.as_deref())
+        .activate_as_mode(&workspace, cue, 24, fire, lens.as_deref(), mode)
         .context("island: GET /v1/activate failed")?;
     if body["fired"].as_u64().unwrap_or(0) > 0 {
         match record_fire(cue, lens.as_deref(), &body) {

@@ -50,6 +50,8 @@ Tracker:
   usage        Count the tracker commits each seat made since a day
   reopen       Put a finished or cancelled issue back to the state it had before it was closed
   withdraw     Take back this seat's own ballot or note on an issue. Nothing is deleted: the withdrawal is a dated note beside it
+  audit        Verify cited files, transitive provenance lineage, ballots and consensus for one ticket
+  flow         Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health
 
 Memory:
   memory       Copy memories to a file, or bring a file from another machine into this seat
