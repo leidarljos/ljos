@@ -191,6 +191,159 @@ enum MemCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Generate an age identity keypair for encrypting tickets and attached secrets.
+    ///
+    /// Writes the secret key with mode `0600` and optionally enrolls the public
+    /// recipient into the tracker's recipients file.
+    ///
+    /// Example: `ljos secret keygen --enroll`
+    Keygen {
+        /// Output path for the age identity file.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Overwrite an existing identity file.
+        #[arg(long)]
+        force: bool,
+        /// Enroll the new public recipient into the tracker's recipients file.
+        #[arg(long)]
+        enroll: bool,
+        /// Recipient scope to enroll into when `--enroll` is set.
+        #[arg(long, default_value = "default", value_name = "NAME")]
+        scope: String,
+        /// Print key metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append an encrypted secret chunk onto an existing ticket without rewriting earlier chunks.
+    ///
+    /// Pass `--value`, `--file`, or `--stdin`. Works with public keys alone so
+    /// automation can attach secrets without holding decryption keys.
+    ///
+    /// Example: `ljos secret add proj-1a2b api-token --value s3cr3t`
+    Add {
+        /// The ticket id.
+        id: String,
+        /// Logical secret label (for example `api-token` or `env-prod`).
+        label: String,
+        /// Secret UTF-8 string value.
+        #[arg(long, conflicts_with_all = ["file", "stdin"])]
+        value: Option<String>,
+        /// Read secret bytes from a file (`-` reads stdin).
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["value", "stdin"])]
+        file: Option<String>,
+        /// Read secret bytes from stdin.
+        #[arg(long, conflicts_with_all = ["value", "file"])]
+        stdin: bool,
+        /// Override recipient scope configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+        /// Content type metadata (default `text/plain` for UTF-8, `application/octet-stream` for binary).
+        #[arg(long, value_name = "MIME")]
+        content_type: Option<String>,
+        /// Print chunk metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List secret metadata (labels, sizes, timestamps, and revocation status) for a ticket without printing secret values.
+    ///
+    /// Example: `ljos secret list proj-1a2b`
+    List {
+        /// The ticket id.
+        id: String,
+        /// Include superseded and revoked secret entries.
+        #[arg(long)]
+        all: bool,
+        /// Print secret metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decrypt and output the latest active value for one secret label on a ticket.
+    ///
+    /// Example: `ljos secret get proj-1a2b api-token`
+    Get {
+        /// The ticket id.
+        id: String,
+        /// Secret label to retrieve.
+        label: String,
+        /// Write decrypted bytes to a file with mode `0600` instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Emit raw decrypted bytes without appending a trailing newline for UTF-8 text.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Append a revocation tombstone for a secret label or record id on a ticket.
+    ///
+    /// Example: `ljos secret revoke proj-1a2b api-token --reason "rotated"`
+    Revoke {
+        /// The ticket id.
+        id: String,
+        /// Secret label or record id to revoke.
+        target: String,
+        /// Optional reason recorded inside the encrypted tombstone.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Print tombstone metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-encrypt sealed chunks to the current recipient set for one ticket or the whole tracker.
+    ///
+    /// Example: `ljos secret rekey --all --dry-run`
+    Rekey {
+        /// One ticket id to rekey (omit when using `--all`).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Rekey every sealed ticket across the tracker.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+        /// Restrict rekeying to one recipient scope.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+        /// Report how many chunks would be re-encrypted without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print rekey summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewrite a ticket's sealed chunks into a minimal snapshot while keeping active secrets.
+    ///
+    /// Example: `ljos secret compact proj-1a2b --drop-revoked`
+    Compact {
+        /// The ticket id.
+        id: String,
+        /// Omit revoked secrets and tombstones from the compacted store.
+        #[arg(long)]
+        drop_revoked: bool,
+        /// Print compaction summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify sealed chunk envelopes, SHA-256 digests, chunk sizes, and rekey freshness.
+    ///
+    /// Example: `ljos secret verify --all`
+    Verify {
+        /// One ticket id to verify (omit when using `--project` or `--all`).
+        #[arg(
+            required_unless_present_any = ["project", "all"],
+            conflicts_with_all = ["project", "all"]
+        )]
+        id: Option<String>,
+        /// Verify every sealed ticket in one project.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["id", "all"])]
+        project: Option<String>,
+        /// Verify every sealed ticket across the tracker.
+        #[arg(long, conflicts_with_all = ["id", "project"])]
+        all: bool,
+        /// Print verification report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(clap::Args, Clone)]
 struct MemFilter {
     /// Show only memories from this seat.
@@ -1513,6 +1666,12 @@ enum Cmd {
         /// what a person sees. The other fields keep the commit and sync lines.
         #[arg(long)]
         json: bool,
+        /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+        #[arg(long, conflicts_with = "from")]
+        encrypt: bool,
+        /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME", conflicts_with = "from")]
+        scope: Option<String>,
     },
     /// Append `Options: A, B` to an issue. Two or more, separated by commas.
     ///
@@ -1868,6 +2027,9 @@ enum Cmd {
         /// Print a long note: the newest, or the one NOTE names.
         #[arg(long, value_name = "NOTE", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["json", "all"])]
         long: Option<String>,
+        /// Decrypt and print attached secrets for a sealed ticket.
+        #[arg(long, conflicts_with_all = ["all", "long"])]
+        secrets: bool,
     },
     /// List tickets that are open and not waiting on another open ticket.
     ///
@@ -3060,8 +3222,8 @@ enum Cmd {
     },
     /// Verify cited files, transitive provenance lineage, ballots and consensus for one ticket.
     ///
-    /// Checks each cited file's integrity and transitive lineage, counts signed ballots, and verifies consensus.
-    /// Exits 1 when a cited file fails integrity or lineage verification, or consensus fails.
+    /// Checks each cited file's integrity and transitive lineage, counts signed ballots, verifies consensus, and checks sealed chunks when present.
+    /// Exits 1 when a cited file fails integrity or lineage verification, sealed chunk verification fails, or consensus fails.
     ///
     /// Example: `ljos audit proj-1a2b`
     Audit {
@@ -3070,6 +3232,70 @@ enum Cmd {
         /// Print the audit report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Initialize a project-local ticket store inside the current git repository.
+    ///
+    /// Creates `.ljos/tickets/vissue.toml` (or `--dir DIR`), sets a default
+    /// project, generates an age keypair at `$XDG_CONFIG_HOME/vissue/age.key`
+    /// unless `--no-keygen` or `--recipient` is given, and writes `.gitattributes`
+    /// rules for append-only `.srec` chunks.
+    ///
+    /// Example: `ljos init --project demo`
+    Init {
+        /// Tracker directory relative to the repository top (default `.ljos/tickets`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Default project name for tickets filed inside this repository.
+        #[arg(long = "project", value_name = "NAME")]
+        project: Option<String>,
+        /// Age public recipient key (`age1...`) to enroll. Repeatable.
+        #[arg(long = "recipient", value_name = "AGE_PUBKEY")]
+        recipients: Vec<String>,
+        /// Recipient scope name to initialize (default `default`).
+        #[arg(long, default_value = "default", value_name = "NAME")]
+        scope: String,
+        /// Register this repository tracker as a named route in the user config.
+        #[arg(long)]
+        register: bool,
+        /// Skip automatic age keypair generation when no `--recipient` is given.
+        #[arg(long)]
+        no_keygen: bool,
+        /// Overwrite existing `vissue.toml` or recipients files if present.
+        #[arg(long)]
+        force: bool,
+        /// Print initialization details as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Encrypt an existing plaintext ticket into append-only chunks and remove its plaintext org file.
+    ///
+    /// Example: `ljos seal proj-1a2b`
+    Seal {
+        /// The ticket id to encrypt.
+        id: String,
+        /// Recipient scope configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+    },
+    /// Decrypt a sealed ticket back into plaintext org.
+    ///
+    /// Keeps attached encrypted secrets in a sidecar directory unless
+    /// `--drop-secrets` is set.
+    ///
+    /// Example: `ljos unseal proj-1a2b`
+    Unseal {
+        /// The ticket id to decrypt.
+        id: String,
+        /// Also remove attached secrets and the `.sealed` directory.
+        #[arg(long)]
+        drop_secrets: bool,
+    },
+    /// Manage encryption keys and append-only encrypted secrets attached to tickets.
+    ///
+    /// Example: `ljos secret list proj-1a2b`
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
     },
     /// Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health.
     ///
@@ -4831,6 +5057,10 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Doctor { .. }
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
+            | Cmd::Init { .. }
+            | Cmd::Seal { .. }
+            | Cmd::Unseal { .. }
+            | Cmd::Secret { .. }
             | Cmd::Record { .. }
             | Cmd::Onboard { .. }
             | Cmd::Offboard { .. }
@@ -4930,6 +5160,34 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
     (seat, kept)
 }
 
+/// Pull `--in-repo` off the command line so any tracker verb can explicitly
+/// select the enclosing git repository's `.ljos/tickets` or `.vissue` store.
+fn take_in_repo_flag(args: &[std::ffi::OsString]) -> (bool, Vec<std::ffi::OsString>) {
+    let mut found = false;
+    let mut after_double_dash = false;
+    let mut kept = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        kept.push(first.clone());
+    }
+    for arg in args.iter().skip(1) {
+        if after_double_dash {
+            kept.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            kept.push(arg.clone());
+            continue;
+        }
+        if arg == "--in-repo" {
+            found = true;
+            continue;
+        }
+        kept.push(arg.clone());
+    }
+    (found, kept)
+}
+
 /// Reads look at every seat when none of the rules match. The writes
 /// that used to stop, and remember, note and file, use the login name,
 /// or a short stable name when that login is missing.
@@ -4941,6 +5199,9 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Secret {
+            cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
+        }
         | Cmd::Statusline
         | Cmd::Seat { action: None }
         | Cmd::Mesh {
@@ -4948,6 +5209,15 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         } => Kind::Read,
         Cmd::Note { .. }
         | Cmd::File { .. }
+        | Cmd::Seal { .. }
+        | Cmd::Unseal { .. }
+        | Cmd::Secret {
+            cmd:
+                SecretCmd::Add { .. }
+                | SecretCmd::Revoke { .. }
+                | SecretCmd::Rekey { .. }
+                | SecretCmd::Compact { .. },
+        }
         | Cmd::Parent { .. }
         | Cmd::Sitting { .. }
         | Cmd::Claim { .. }
@@ -5742,6 +6012,11 @@ fn run_command() -> Result<()> {
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (seat_flag, args) = take_seat_flag(&raw);
+    let (in_repo_flag, args) = take_in_repo_flag(&args);
+    if in_repo_flag {
+        std::env::set_var("LJOS_IN_REPO", "1");
+        std::env::set_var("VISSUE_IN_REPO", "1");
+    }
     ljos_cli::load_seat_env();
     ljos_cli::normalize_tracker_env();
     // A closed pipe ends the run quietly: `ljos learn | head` is not a panic.
@@ -5784,6 +6059,23 @@ fn run_command() -> Result<()> {
             std::process::exit(err.exit_code());
         }
     };
+    if in_repo_flag
+        && !matches!(
+            cmd,
+            Cmd::Init { .. } | Cmd::Help { .. } | Cmd::Completions { .. }
+        )
+    {
+        let cwd = ljos_cli::process_cwd().unwrap_or_default();
+        if ljos_cli::tracker_place::discover_in_repo(&cwd).is_none() {
+            ljos_cli::say!(
+                "no in-repo tracker found walking up from {} (expected {}/vissue.toml or {}/vissue.toml); run `ljos init`",
+                cwd.display(),
+                ljos_cli::tracker_place::IN_REPO_DIR,
+                ljos_cli::tracker_place::ALT_IN_REPO_DIR
+            );
+            std::process::exit(1);
+        }
+    }
     // A blank id is a failed `ljos file` capture. Refuse before the seat
     // check, the note queue and the tracker.
     if let Some(line) = blank_ticket_line(&cmd) {
@@ -5851,6 +6143,10 @@ fn run_command() -> Result<()> {
         Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Init { .. }
+        | Cmd::Seal { .. }
+        | Cmd::Unseal { .. }
+        | Cmd::Secret { .. }
         | Cmd::Record { .. }
         | Cmd::Onboard { .. }
         | Cmd::Offboard { .. }
@@ -6985,6 +7281,8 @@ fn run_command() -> Result<()> {
             porcelain: _,
             verbose,
             json,
+            encrypt,
+            scope,
         } => {
             // The same seat line `ljos remember` prints. A seat taken from
             // the most recent write that is still the fallback, and the
@@ -7100,7 +7398,7 @@ fn run_command() -> Result<()> {
                 (Some(n), Some(d)) => Some((n, d)),
                 _ => None,
             };
-            let (id, text, persisted, candidate) = match ljos_cli::file_issue(
+            let (id, text, persisted, candidate) = match ljos_cli::file_issue_with_encryption(
                 &project,
                 parent.as_deref(),
                 kind.as_deref(),
@@ -7111,6 +7409,8 @@ fn run_command() -> Result<()> {
                 &ljos_cli::seat_name(),
                 false,
                 qd,
+                encrypt,
+                scope.as_deref(),
             ) {
                 Ok(filed) => filed,
                 Err(err) => {
@@ -7451,8 +7751,18 @@ fn run_command() -> Result<()> {
             ljos_cli::tell_raw!("{}", ljos_cli::long_note::list(&issue, json)?);
         }
         Cmd::Show {
-            issue, json, all, ..
+            issue,
+            json,
+            all,
+            secrets,
+            ..
         } => {
+            if secrets {
+                stop_ticket(&issue);
+                let said = ljos_cli::show_with_secrets(&issue, json).map_err(show_error)?;
+                ljos_cli::tell_raw!("{said}");
+                return Ok(());
+            }
             let said = ljos_cli::show_memory::show_any(&issue, json, all, Width::stdout())
                 .map_err(show_error)?;
             if json {
@@ -9070,6 +9380,81 @@ fn run_command() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::Init {
+            dir,
+            project,
+            recipients,
+            scope,
+            register,
+            no_keygen,
+            force,
+            json,
+        } => {
+            let mut argv = vec!["init".to_string(), "--in-repo".to_string()];
+            if let Some(d) = dir {
+                argv.push("--dir".into());
+                argv.push(d.display().to_string());
+            }
+            if let Some(p) = project {
+                argv.push("--project".into());
+                argv.push(p);
+            }
+            for r in recipients {
+                argv.push("--recipient".into());
+                argv.push(r);
+            }
+            argv.push("--scope".into());
+            argv.push(scope);
+            if register {
+                argv.push("--register".into());
+            }
+            if no_keygen {
+                argv.push("--no-keygen".into());
+            }
+            if force {
+                argv.push("--force".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        Cmd::Seal { id, scope } => {
+            stop_ticket(&id);
+            let old_path = ljos_cli::tracker_issue_path_for(&id);
+            let mut argv = vec!["seal".to_string(), id.clone()];
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            forward_vissue(&argv, None, false)?;
+            let extra: Vec<PathBuf> = old_path.into_iter().filter(|p| !p.is_dir()).collect();
+            let persisted = ljos_cli::persist_sealed_issue(&id, "sealed", &extra);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        Cmd::Unseal { id, drop_secrets } => {
+            stop_ticket(&id);
+            let old_sealed = ljos_cli::sealed_dir_for(&id);
+            let mut argv = vec!["unseal".to_string(), id.clone()];
+            if drop_secrets {
+                argv.push("--drop-secrets".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let extra: Vec<PathBuf> = if drop_secrets {
+                old_sealed.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let persisted = ljos_cli::persist_sealed_issue(&id, "unsealed", &extra);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        Cmd::Secret { cmd } => run_secret_cmd(cmd)?,
         Cmd::Flow {
             project,
             window,
@@ -9395,8 +9780,269 @@ fn tracker_write(cmd: &Cmd) -> Option<&'static str> {
         Cmd::BumpPlan { dry_run: false, .. } => "bump-plan",
         Cmd::Block { .. } => "block",
         Cmd::Parent { .. } => "parent",
+        Cmd::Seal { .. } => "seal",
+        Cmd::Unseal { .. } => "unseal",
+        Cmd::Secret {
+            cmd: SecretCmd::Add { .. },
+        } => "secret add",
+        Cmd::Secret {
+            cmd: SecretCmd::Revoke { .. },
+        } => "secret revoke",
+        Cmd::Secret {
+            cmd: SecretCmd::Rekey { dry_run: false, .. },
+        } => "secret rekey",
+        Cmd::Secret {
+            cmd: SecretCmd::Compact { .. },
+        } => "secret compact",
         _ => return None,
     })
+}
+
+fn forward_vissue(argv: &[String], stdin: Option<&[u8]>, binary_stdout: bool) -> Result<()> {
+    let out = ljos_cli::run_vissue_raw(argv, stdin)?;
+    if !out.stderr.is_empty() {
+        ljos_cli::say_raw!("{}", String::from_utf8_lossy(&out.stderr));
+    }
+    if binary_stdout {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "binary secret payload must be written verbatim to stdout"
+        )]
+        {
+            use std::io::Write as _;
+            let mut handle = std::io::stdout().lock();
+            handle.write_all(&out.stdout)?;
+            handle.flush()?;
+        }
+    } else if !out.stdout.is_empty() {
+        ljos_cli::emit_raw!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+    if !out.status.success() {
+        std::process::exit(out.status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn run_secret_cmd(cmd: SecretCmd) -> Result<()> {
+    match cmd {
+        SecretCmd::Keygen {
+            out,
+            force,
+            enroll,
+            scope,
+            json,
+        } => {
+            let mut argv = vec!["secret".to_string(), "keygen".to_string()];
+            if let Some(p) = out {
+                argv.push("--out".into());
+                argv.push(p.display().to_string());
+            }
+            if force {
+                argv.push("--force".into());
+            }
+            if enroll {
+                argv.push("--enroll".into());
+            }
+            argv.push("--scope".into());
+            argv.push(scope);
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        SecretCmd::Add {
+            id,
+            label,
+            value,
+            file,
+            stdin,
+            scope,
+            content_type,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "add".to_string(), id.clone(), label];
+            let mut stdin_bytes = None;
+            if let Some(v) = value {
+                argv.push("--value".into());
+                argv.push(v);
+            }
+            if let Some(f) = file {
+                if f == "-" {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                        .context("read secret bytes from stdin")?;
+                    stdin_bytes = Some(buf);
+                }
+                argv.push("--file".into());
+                argv.push(f);
+            }
+            if stdin {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                    .context("read secret bytes from stdin")?;
+                stdin_bytes = Some(buf);
+                argv.push("--stdin".into());
+            }
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            if let Some(ct) = content_type {
+                argv.push("--content-type".into());
+                argv.push(ct);
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, stdin_bytes.as_deref(), false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-add", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::List { id, all, json } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "list".to_string(), id];
+            if all {
+                argv.push("--all".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        SecretCmd::Get {
+            id,
+            label,
+            out,
+            raw,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "get".to_string(), id, label];
+            let binary_stdout = out.is_none();
+            if let Some(p) = out {
+                argv.push("--out".into());
+                argv.push(p.display().to_string());
+            }
+            if raw {
+                argv.push("--raw".into());
+            }
+            forward_vissue(&argv, None, binary_stdout)?;
+        }
+        SecretCmd::Revoke {
+            id,
+            target,
+            reason,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec![
+                "secret".to_string(),
+                "revoke".to_string(),
+                id.clone(),
+                target,
+            ];
+            if let Some(r) = reason {
+                argv.push("--reason".into());
+                argv.push(r);
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-revoke", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::Rekey {
+            id,
+            all,
+            scope,
+            dry_run,
+            json,
+        } => {
+            if let Some(ref ticket) = id {
+                stop_ticket(ticket);
+            }
+            let mut argv = vec!["secret".to_string(), "rekey".to_string()];
+            if let Some(ref ticket) = id {
+                argv.push(ticket.clone());
+            }
+            if all {
+                argv.push("--all".into());
+            }
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            if dry_run {
+                argv.push("--dry-run".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            if !dry_run {
+                if let Some(ref ticket) = id {
+                    let persisted = ljos_cli::persist_sealed_issue(ticket, "secret-rekey", &[]);
+                    let notice = ljos_cli::without_routine_git(&persisted);
+                    if !notice.is_empty() {
+                        ljos_cli::say_raw!("{notice}");
+                    }
+                }
+            }
+        }
+        SecretCmd::Compact {
+            id,
+            drop_revoked,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "compact".to_string(), id.clone()];
+            if drop_revoked {
+                argv.push("--drop-revoked".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-compact", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::Verify {
+            id,
+            project,
+            all,
+            json,
+        } => {
+            if let Some(ref ticket) = id {
+                stop_ticket(ticket);
+            }
+            let mut argv = vec!["secret".to_string(), "verify".to_string()];
+            if let Some(ticket) = id {
+                argv.push(ticket);
+            }
+            if let Some(p) = project {
+                argv.push("--project".into());
+                argv.push(p);
+            }
+            if all {
+                argv.push("--all".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// The quorum gate on `id`. Met, the reading goes on. Short, it says so

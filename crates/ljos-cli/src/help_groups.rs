@@ -37,6 +37,10 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Tracker",
         &[
+            "init",
+            "seal",
+            "unseal",
+            "secret",
             "claim",
             "release",
             "complete",

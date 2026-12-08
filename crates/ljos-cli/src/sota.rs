@@ -39,7 +39,21 @@ pub struct DeedAuditRow {
     pub detail: String,
 }
 
-/// End-to-end integrity, lineage, ballot, and consensus audit for one ticket.
+/// Cryptographic verification summary for a ticket's sealed `.srec` record store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedAuditSummary {
+    pub scope: String,
+    pub ok: bool,
+    pub encrypted_ticket: bool,
+    pub locked: bool,
+    pub records_checked: usize,
+    pub active_secrets: usize,
+    pub revoked_secrets: usize,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// End-to-end integrity, lineage, ballot, consensus, and sealed-record audit for one ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
     pub issue: String,
@@ -52,9 +66,41 @@ pub struct AuditReport {
     pub consensus_winner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<SealedAuditSummary>,
     pub verdict: String,
     pub ok: bool,
     pub notes: Vec<String>,
+}
+
+/// Attach sealed `.srec` verification results onto an assembled [`AuditReport`],
+/// updating the verdict and diagnostic notes.
+pub fn attach_sealed_audit(report: &mut AuditReport, sealed: SealedAuditSummary) {
+    for warn in &sealed.warnings {
+        report.notes.push(format!("sealed: {warn}"));
+    }
+    for err in &sealed.errors {
+        report.notes.push(format!("sealed: {err}"));
+    }
+    let failed = !sealed.ok || !sealed.errors.is_empty();
+    if failed {
+        report.verdict = "fail".to_string();
+        report.ok = false;
+    } else if sealed.locked || !sealed.warnings.is_empty() {
+        if report.verdict == "pass" {
+            report.verdict = "warn".to_string();
+        }
+    } else if sealed.records_checked > 0
+        && report.verdict == "warn"
+        && report.deeds.is_empty()
+        && report.ballots == 0
+    {
+        report
+            .notes
+            .retain(|n| n != "No cited stored files or ballots recorded on this ticket.");
+        report.verdict = "pass".to_string();
+    }
+    report.sealed = Some(sealed);
 }
 
 /// Assemble an [`AuditReport`] from already-collected habitat evidence.
@@ -111,10 +157,104 @@ pub fn assemble_audit_report(
         signed_ballots,
         consensus_winner,
         consensus_ok,
+        sealed: None,
         verdict: verdict.to_string(),
         ok: verdict != "fail",
         notes,
     }
+}
+
+fn verify_sealed_audit(
+    issue: &str,
+    sealed_meta: Option<&Value>,
+    read_error: Option<String>,
+) -> SealedAuditSummary {
+    let scope = sealed_meta
+        .and_then(|s| s["scope"].as_str())
+        .unwrap_or("default")
+        .to_string();
+    let encrypted_ticket = sealed_meta
+        .and_then(|s| s["encrypted_ticket"].as_bool())
+        .unwrap_or(read_error.is_some());
+    let locked = sealed_meta
+        .and_then(|s| s["locked"].as_bool())
+        .unwrap_or(false);
+    let active_secrets = sealed_meta
+        .and_then(|s| s["active_secrets"].as_u64())
+        .unwrap_or(0) as usize;
+    let revoked_secrets = sealed_meta
+        .and_then(|s| s["revoked_secrets"].as_u64())
+        .unwrap_or(0) as usize;
+
+    let mut summary = match crate::run_vissue_raw(&["secret", "verify", issue, "--json"], None) {
+        Ok(out) => match serde_json::from_slice::<Value>(&out.stdout) {
+            Ok(v) => {
+                let errors: Vec<String> = v["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect();
+                let warnings: Vec<String> = v["warnings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect();
+                let records_checked = v["records_checked"].as_u64().unwrap_or(0) as usize;
+                let locked_records = v["locked_records"].as_u64().unwrap_or(0) as usize;
+                let ok = out.status.success() && errors.is_empty();
+                SealedAuditSummary {
+                    scope,
+                    ok,
+                    encrypted_ticket,
+                    locked: locked || locked_records > 0,
+                    records_checked,
+                    active_secrets,
+                    revoked_secrets,
+                    errors,
+                    warnings,
+                }
+            }
+            Err(err) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("secret verify output not JSON: {err}")
+                } else {
+                    format!("secret verify failed: {stderr}")
+                };
+                SealedAuditSummary {
+                    scope,
+                    ok: false,
+                    encrypted_ticket,
+                    locked,
+                    records_checked: 0,
+                    active_secrets,
+                    revoked_secrets,
+                    errors: vec![detail],
+                    warnings: Vec::new(),
+                }
+            }
+        },
+        Err(err) => SealedAuditSummary {
+            scope,
+            ok: false,
+            encrypted_ticket,
+            locked,
+            records_checked: 0,
+            active_secrets,
+            revoked_secrets,
+            errors: vec![format!("secret verify could not run: {err:#}")],
+            warnings: Vec::new(),
+        },
+    };
+    if let Some(err) = read_error {
+        summary.ok = false;
+        if summary.errors.is_empty() {
+            summary.errors.push(err);
+        }
+    }
+    summary
 }
 
 /// Audit one issue across tracker metadata, `deedar` evidence & transitive
@@ -124,7 +264,28 @@ pub fn assemble_audit_report(
 ///
 /// The tracker cannot load `issue`.
 pub fn audit_issue(issue: &str) -> Result<AuditReport> {
-    let card = tracker_show_json(issue).with_context(|| format!("audit: cannot read {issue}"))?;
+    let card = match tracker_show_json(issue) {
+        Ok(card) => card,
+        Err(err) => {
+            if crate::sealed_dir_for(issue).is_some() {
+                let mut report = assemble_audit_report(
+                    issue,
+                    "(unreadable sealed ticket)",
+                    "SEALED",
+                    Vec::new(),
+                    0,
+                    0,
+                    None,
+                    None,
+                    vec![format!("sealed ticket failed to load: {err:#}")],
+                );
+                let summary = verify_sealed_audit(issue, None, Some(format!("{err:#}")));
+                attach_sealed_audit(&mut report, summary);
+                return Ok(report);
+            }
+            return Err(err).with_context(|| format!("audit: cannot read {issue}"));
+        }
+    };
     let title = card["title"].as_str().unwrap_or("").to_string();
     let state = card["state"].as_str().unwrap_or("UNKNOWN").to_string();
     let accessions: Vec<String> = card["deeds"]
@@ -227,7 +388,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
         (None, None)
     };
 
-    Ok(assemble_audit_report(
+    let mut report = assemble_audit_report(
         issue,
         &title,
         &state,
@@ -237,7 +398,14 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
         consensus_winner,
         consensus_ok,
         notes,
-    ))
+    );
+
+    if card.get("sealed").is_some_and(Value::is_object) || crate::sealed_dir_for(issue).is_some() {
+        let summary = verify_sealed_audit(issue, card.get("sealed"), None);
+        attach_sealed_audit(&mut report, summary);
+    }
+
+    Ok(report)
 }
 
 /// Render an [`AuditReport`] as concise human-readable text.
@@ -282,6 +450,23 @@ pub fn format_audit(report: &AuditReport) -> String {
         let status = if ok { "ok" } else { "FAIL" };
         let winner = report.consensus_winner.as_deref().unwrap_or("none");
         let _ = writeln!(out, "Consensus: {status} (winner: {winner})");
+    }
+    if let Some(ref sealed) = report.sealed {
+        let status = if sealed.ok { "ok" } else { "FAIL" };
+        let mode = if sealed.encrypted_ticket {
+            "encrypted"
+        } else {
+            "sidecar"
+        };
+        let lock_note = if sealed.locked { ", locked" } else { "" };
+        let _ = writeln!(
+            out,
+            "Sealed: {status} (scope={}, mode={mode}, records={}, secrets={} active / {} revoked{lock_note})",
+            sealed.scope,
+            sealed.records_checked,
+            sealed.active_secrets,
+            sealed.revoked_secrets
+        );
     }
     for note in &report.notes {
         let _ = writeln!(out, "Note: {note}");
@@ -1014,5 +1199,71 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["habitats"][0]["name"], "pack");
+    }
+
+    #[test]
+    fn sealed_audit_attaches_pass_warn_and_fail_verdicts() {
+        let _guard = crate::test_env_read_lock();
+        let mut clean = assemble_audit_report(
+            "demo-sec1",
+            "Classified work",
+            "TODO",
+            Vec::new(),
+            0,
+            0,
+            None,
+            None,
+            Vec::new(),
+        );
+        attach_sealed_audit(
+            &mut clean,
+            SealedAuditSummary {
+                scope: "default".into(),
+                ok: true,
+                encrypted_ticket: true,
+                locked: false,
+                records_checked: 3,
+                active_secrets: 2,
+                revoked_secrets: 0,
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            },
+        );
+        assert_eq!(clean.verdict, "pass");
+        assert!(clean.ok);
+        let rendered = format_audit(&clean);
+        assert!(rendered.contains("Sealed: ok (scope=default, mode=encrypted, records=3, secrets=2 active / 0 revoked)"), "{rendered}");
+
+        let mut tampered = assemble_audit_report(
+            "demo-sec2",
+            "Tampered",
+            "TODO",
+            Vec::new(),
+            0,
+            0,
+            None,
+            None,
+            Vec::new(),
+        );
+        attach_sealed_audit(
+            &mut tampered,
+            SealedAuditSummary {
+                scope: "default".into(),
+                ok: false,
+                encrypted_ticket: true,
+                locked: false,
+                records_checked: 2,
+                active_secrets: 1,
+                revoked_secrets: 0,
+                errors: vec!["chunk sha256 mismatch".into()],
+                warnings: Vec::new(),
+            },
+        );
+        assert_eq!(tampered.verdict, "fail");
+        assert!(!tampered.ok);
+        assert!(tampered
+            .notes
+            .iter()
+            .any(|n| n.contains("chunk sha256 mismatch")));
     }
 }

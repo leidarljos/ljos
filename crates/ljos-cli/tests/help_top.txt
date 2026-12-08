@@ -31,6 +31,10 @@ Daily:
   cards        Print USER.md and MEMORY.md from this directory
 
 Tracker:
+  init         Initialize a project-local ticket store inside the current git repository
+  seal         Encrypt an existing plaintext ticket into append-only chunks and remove its plaintext org file
+  unseal       Decrypt a sealed ticket back into plaintext org
+  secret       Manage encryption keys and append-only encrypted secrets attached to tickets
   claim        Take a ticket so this seat is the one working on it
   release      Give a ticket back. It is open again, and the claim generation moves
   complete     Mark the claim finished. The ticket stays open

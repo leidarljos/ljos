@@ -1260,6 +1260,12 @@ pub struct FileArgs {
     /// Two or more options. Written as the first body line `Options: A, B`.
     #[serde(default)]
     pub options: Vec<String>,
+    /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+    #[serde(default)]
+    pub encrypt: bool,
+    /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// A dated progress note on an issue.
@@ -2990,7 +2996,9 @@ impl LjosServer {
             && args.tags.is_none()
             && args.priority.is_none()
             && args.body.is_none()
-            && args.options.is_empty();
+            && args.options.is_empty()
+            && !args.encrypt
+            && args.scope.is_none();
         if bare {
             if let Some(id) = ljos_cli::bookkeep::open_issue() {
                 let text = ljos_cli::attach_to_issue(&id, &args.title)
@@ -3002,6 +3010,9 @@ impl LjosServer {
         if args.top {
             argv.push("--top".into());
         }
+        if args.encrypt {
+            argv.push("--encrypt".into());
+        }
         for (flag, value) in [
             ("--parent", args.parent),
             ("-p", args.project),
@@ -3009,6 +3020,7 @@ impl LjosServer {
             ("--tags", args.tags),
             ("--priority", args.priority),
             ("--body", args.body),
+            ("--scope", args.scope),
         ] {
             if let Some(v) = value {
                 argv.push(flag.into());

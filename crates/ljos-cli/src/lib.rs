@@ -15258,8 +15258,23 @@ pub fn file_placement(
     (parent, project, passed_over)
 }
 
+fn identity_default_project(stdout: &str) -> Option<String> {
+    if let Some(root) = stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("root=")?.trim();
+        (!value.is_empty()).then_some(value)
+    }) {
+        if let Some(proj) = tracker_place::in_repo_default_project(Path::new(root)) {
+            return Some(proj);
+        }
+    }
+    stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("prefix=")?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
 /// The project this seat names without an explicit `-p`: `LJOS_PROJECT`,
-/// this checkout, then the `prefix=` line of `vissue identity`.
+/// this checkout, then `default_project` or `prefix=` from `vissue identity`.
 #[must_use]
 pub fn seat_tracker_project() -> Option<String> {
     if let Ok(name) = std::env::var("LJOS_PROJECT") {
@@ -15282,18 +15297,13 @@ pub fn seat_tracker_project() -> Option<String> {
         std::time::Duration::from_secs(1),
     )
     .ok()
-    .and_then(|said| {
-        said.stdout.lines().find_map(|line| {
-            let value = line.trim().strip_prefix("prefix=")?.trim();
-            (!value.is_empty()).then(|| value.to_string())
-        })
-    })
+    .and_then(|said| identity_default_project(&said.stdout))
     .and_then(|name| project_name(&name).ok())
 }
 
 /// The project this seat names without an explicit `-p`, while skipping
-/// checkout probing: `LJOS_PROJECT`, then the `prefix=` line of
-/// `vissue identity`.
+/// checkout probing: `LJOS_PROJECT`, then `default_project` or `prefix=`
+/// from `vissue identity`.
 #[must_use]
 pub fn seat_tracker_project_no_cwd() -> Option<String> {
     if let Ok(name) = std::env::var("LJOS_PROJECT") {
@@ -15315,12 +15325,7 @@ pub fn seat_tracker_project_no_cwd() -> Option<String> {
     }
     run_captured("vissue", &["identity"])
         .ok()
-        .and_then(|said| {
-            said.stdout.lines().find_map(|line| {
-                let value = line.trim().strip_prefix("prefix=")?.trim();
-                (!value.is_empty()).then(|| value.to_string())
-            })
-        })
+        .and_then(|said| identity_default_project(&said.stdout))
         .and_then(|name| project_name(&name).ok())
 }
 
@@ -15344,6 +15349,17 @@ fn cwd_project() -> Option<(String, String)> {
             name,
             format!("project in {}", top.join("ljos.toml").display()),
         ));
+    }
+    if let Some(in_repo) = tracker_place::discover_in_repo(&cwd) {
+        if let Some(name) = tracker_place::in_repo_default_project(&in_repo) {
+            return Some((
+                name,
+                format!(
+                    "default_project in {}",
+                    in_repo.join("vissue.toml").display()
+                ),
+            ));
+        }
     }
     None
 }
@@ -44162,6 +44178,124 @@ pub fn attach_to_issue(issue: &str, text: &str) -> Result<String> {
     Ok(format!("noted on {issue}\n{said}{persisted}"))
 }
 
+/// Locate an issue's `.sealed` directory inside one named project, if it exists.
+#[must_use]
+pub fn sealed_dir_in_project(
+    layout: &vissue_core::Layout,
+    project: &str,
+    id: &str,
+) -> Option<PathBuf> {
+    let id = id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return None;
+    }
+    let board = layout.project_issues_path(project);
+    let candidate = board.parent()?.join("issues").join(format!("{id}.sealed"));
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Locate an issue's `.sealed` directory across the resolved tracker layouts.
+///
+/// Used to bridge encrypted tickets and sidecar-secret tickets across the
+/// in-process tracker crate and the `vissue` binary without subprocess overhead
+/// for ordinary plaintext tickets.
+#[must_use]
+pub fn sealed_dir_for(id: &str) -> Option<PathBuf> {
+    let id = id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return None;
+    }
+    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let layouts = vissue_core::Router::load(layout.clone())
+        .map(|router| {
+            router
+                .unique_layouts()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|_| vec![layout]);
+    let sealed_name = format!("{id}.sealed");
+    let prefix_hint = id
+        .rsplit_once('-')
+        .map(|(p, _)| p)
+        .filter(|p| !p.is_empty());
+    for layout in &layouts {
+        let base = if layout.prefix().is_empty() {
+            layout.root().to_path_buf()
+        } else {
+            layout.root().join(layout.prefix())
+        };
+        if let Some(proj) = prefix_hint {
+            let direct = base.join(proj).join("issues").join(&sealed_name);
+            if direct.is_dir() {
+                return Some(direct);
+            }
+        }
+        let root_direct = layout.root().join("issues").join(&sealed_name);
+        if root_direct.is_dir() {
+            return Some(root_direct);
+        }
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let cand = path.join("issues").join(&sealed_name);
+            if cand.is_dir() {
+                return Some(cand);
+            }
+            // One extra nesting level for `<org>/<project>` boards.
+            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    if sub_path.is_dir() {
+                        let sub_cand = sub_path.join("issues").join(&sealed_name);
+                        if sub_cand.is_dir() {
+                            return Some(sub_cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Commit a tracker mutation involving a sealed ticket (such as `seal`,
+/// `unseal`, or `secret add/revoke/rekey/compact`), optionally staging extra
+/// paths (for example a removed `.org` or `.sealed` path) in the same commit.
+#[must_use]
+pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> String {
+    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    if matches!(mode.as_str(), "off" | "0" | "false") {
+        return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
+    }
+    let primary = sealed_dir_for(id).or_else(|| tracker_issue_path(id).ok());
+    let Some(primary) = primary else {
+        return format!("tracker git: could not find {id}\n");
+    };
+    if extra_paths.is_empty() {
+        return persist_tracker_file(&primary, id, verb);
+    }
+    let Some(parent) = primary.parent() else {
+        return format!("tracker git: {} has no directory\n", primary.display());
+    };
+    let top = tracker_push::repo_root(parent);
+    let mut also = Vec::new();
+    for extra in extra_paths {
+        if let Some(rel) = rel_to_top(&top, extra) {
+            if !also.contains(&rel) {
+                also.push(rel);
+            }
+        }
+    }
+    persist_tracker_paths(&primary, id, verb, &also)
+}
+
 /// Commit the one project file `project` names. A missing file is said
 /// here. The other projects under the prefix are not listed: an umbrella
 /// name such as `Software` is the parent of every project, and listing
@@ -44181,7 +44315,18 @@ fn persist_filed_project(project: &str, id: &str) -> String {
     let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
         return format!("tracker git: could not find {id}\n");
     };
+    if let Some(sealed_dir) = sealed_dir_in_project(&layout, project, id) {
+        return persist_tracker_file(&sealed_dir, id, "filed");
+    }
     let path = layout.project_issues_path(project);
+    if let Some(issue_file) = path
+        .parent()
+        .map(|p| p.join("issues").join(format!("{id}.org")))
+    {
+        if issue_file.is_file() {
+            return persist_tracker_file(&issue_file, id, "filed");
+        }
+    }
     if path.is_file() {
         return persist_tracker_file(&path, id, "filed");
     }
@@ -44205,8 +44350,48 @@ pub fn file_issue(
     quiet: bool,
     quorum_deadline: Option<(usize, &str)>,
 ) -> Result<(String, String, String, Result<String>)> {
+    file_issue_with_encryption(
+        project,
+        parent,
+        kind,
+        tags,
+        priority,
+        body,
+        title,
+        agent,
+        quiet,
+        quorum_deadline,
+        false,
+        None,
+    )
+}
+
+/// [`file_issue`] with optional per-ticket encryption (`--encrypt`) and
+/// recipient scope (`--scope`).
+#[allow(clippy::too_many_arguments)]
+pub fn file_issue_with_encryption(
+    project: &str,
+    parent: Option<&str>,
+    kind: Option<&str>,
+    tags: Option<&str>,
+    priority: Option<&str>,
+    body: Option<&str>,
+    title: &str,
+    agent: &str,
+    quiet: bool,
+    quorum_deadline: Option<(usize, &str)>,
+    encrypt: bool,
+    scope: Option<&str>,
+) -> Result<(String, String, String, Result<String>)> {
     let project = project_name(project).map_err(anyhow::Error::msg)?;
     let mut argv: Vec<String> = vec!["create".into(), "-p".into(), project.clone()];
+    if encrypt {
+        argv.push("--encrypt".into());
+    }
+    if let Some(s) = scope {
+        argv.push("--scope".into());
+        argv.push(s.to_string());
+    }
     for (flag, value) in [
         ("--parent", parent),
         ("-t", kind),
@@ -46312,6 +46497,12 @@ pub(crate) fn revision_note(body: &Value) -> String {
 ///
 /// The tracker root cannot be resolved, or `id` is not in it.
 pub fn tracker_show_json(id: &str) -> Result<Value> {
+    // Sealed tickets and sidecar-secret tickets carry `.srec` chunks decoded
+    // by the `vissue` binary, which also populates the `"sealed"` summary.
+    if sealed_dir_for(id).is_some() {
+        let said = run_captured("vissue", &["show", id, "--json"])?;
+        return serde_json::from_str(&said.stdout).context("vissue show --json");
+    }
     // The issue's own project first: one parse of one file, kept while
     // the file stands. The reading's card walks every routed layout, so
     // it answers only an id the spot does not reach.
@@ -47375,6 +47566,9 @@ pub fn ticket_refusal(id: &str) -> Option<String> {
     let id = id.trim();
     if id.is_empty() {
         return Some("The issue id is empty. `ljos ready` lists the open tickets.".to_string());
+    }
+    if sealed_dir_for(id).is_some() {
+        return None;
     }
     let layout = vissue_core::Layout::resolve(None, None).ok()?;
     let layouts = vissue_core::Router::load(layout.clone())
@@ -48584,7 +48778,7 @@ pub fn show_json(issue: &str) -> Result<String> {
             })
         })
         .collect();
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "id": id,
         "project": card["project"].as_str().unwrap_or(""),
         "state": card["state"].as_str().unwrap_or(""),
@@ -48597,7 +48791,27 @@ pub fn show_json(issue: &str) -> Result<String> {
         "body": show_body(&card),
         "notes": notes,
     });
+    if let Some(sealed) = card.get("sealed").filter(|v| !v.is_null()) {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("sealed".to_string(), sealed.clone());
+        }
+    }
     Ok(format!("{doc}\n"))
+}
+
+/// Show a ticket together with its decrypted attached secrets via `vissue`.
+///
+/// # Errors
+///
+/// The tracker cannot read `issue`, or no matching age identity is available
+/// to decrypt the sealed records.
+pub fn show_with_secrets(issue: &str, json: bool) -> Result<String> {
+    let mut argv = vec!["show", issue, "--secrets"];
+    if json {
+        argv.push("--json");
+    }
+    let said = run_captured("vissue", &argv)?;
+    Ok(said.stdout)
 }
 
 fn show_card(issue: &str) -> Result<Value> {
@@ -48718,6 +48932,39 @@ fn format_show(card: &Value, all: bool, width: Width) -> String {
             out.push_str(&scan::wrap_hang_for(&line, width, "  ", "  "));
             out.push('\n');
         }
+    }
+    if let Some(sealed) = card.get("sealed").filter(|v| v.is_object()) {
+        let mode = if sealed["encrypted_ticket"].as_bool().unwrap_or(false) {
+            "ticket encrypted"
+        } else {
+            "sidecar secrets"
+        };
+        let locked = if sealed["locked"].as_bool().unwrap_or(false) {
+            ", locked"
+        } else {
+            ""
+        };
+        let scope = sealed["scope"].as_str().unwrap_or("default");
+        let records = sealed["record_count"].as_u64().unwrap_or(0);
+        let active = sealed["active_secrets"].as_u64().unwrap_or(0);
+        let revoked = sealed["revoked_secrets"].as_u64().unwrap_or(0);
+        let labels: Vec<&str> = sealed["secret_labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut line = format!(
+            "{mode}{locked}, scope={scope}, {records} record(s), {active} active secret(s)"
+        );
+        if revoked > 0 {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" ({revoked} revoked)"));
+        }
+        if !labels.is_empty() {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" [{}]", labels.join(", ")));
+        }
+        out.push_str(&scan::wrap_hang_for(&line, width, "sealed: ", "  "));
+        out.push('\n');
     }
     append_show_prose(&mut out, card, all, width);
     out
@@ -54129,6 +54376,9 @@ pub fn stamp_note_seat(issue: &str) {
     let Ok(path) = tracker_issue_path(issue) else {
         return;
     };
+    if path.is_dir() {
+        return;
+    }
     let seat = tracker_seat();
     if logbook_opens_with_seat(&path, issue, "noted", &seat) {
         return;
@@ -55452,6 +55702,12 @@ fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
     persist_tracker_paths(&path, issue, verb, also)
 }
 
+/// Best-effort lookup of the file or `.sealed` directory holding `issue`.
+#[must_use]
+pub fn tracker_issue_path_for(issue: &str) -> Option<PathBuf> {
+    tracker_issue_path(issue).ok()
+}
+
 /// The file that holds `issue`. A ledger fold names `issues/<id>.org`.
 /// A single board names `issues.org`. `show_json` prints `path:start-end`.
 fn tracker_issue_path(issue: &str) -> Result<PathBuf, String> {
@@ -55469,22 +55725,26 @@ fn tracker_issue_path_or_board(issue: &str) -> Result<PathBuf, String> {
         }
     }
     let layout = vissue_core::Layout::resolve(None, None).map_err(|e| e.to_string())?;
-    let hit = vissue_core::Router::load(layout)
-        .map_err(|e| e.to_string())?
-        .find_by_id(issue)
-        .map_err(|e| e.to_string())?;
-    if let Ok(card) = vissue_core::agent::show_json(&hit.layout, issue) {
-        if let Some(path) = card
-            .get("file")
-            .and_then(|value| value.as_str())
-            .and_then(path_before_line_range)
-        {
-            if path.is_file() {
-                return Ok(path);
+    if let Ok(router) = vissue_core::Router::load(layout) {
+        if let Ok(hit) = router.find_by_id(issue) {
+            if let Ok(card) = vissue_core::agent::show_json(&hit.layout, issue) {
+                if let Some(path) = card
+                    .get("file")
+                    .and_then(|value| value.as_str())
+                    .and_then(path_before_line_range)
+                {
+                    if path.is_file() {
+                        return Ok(path);
+                    }
+                }
             }
+            return Ok(hit.path);
         }
     }
-    Ok(hit.path)
+    if let Some(sealed) = sealed_dir_for(issue) {
+        return Ok(sealed);
+    }
+    Err(format!("issue {issue} not found"))
 }
 
 /// The tracker writes [`persist_tracker`] holds while a batch of queued
@@ -55670,6 +55930,9 @@ fn split_landed(board: &Path) -> bool {
 /// already at the top of that issue's logbook is the same write retried
 /// and is not stamped twice.
 fn stamp_write_seats(path: &Path, writes: &[(String, String)]) {
+    if path.is_dir() {
+        return;
+    }
     let seat = tracker_seat();
     for (issue, verb) in writes {
         if !logbook_opens_with_seat(path, issue, verb, &seat) {
@@ -56562,8 +56825,10 @@ fn persist_one_tracker_file(
         tracker_push::repo_root(parent)
     };
     let dir: &Path = &git_dir;
-    if let Some(repo) = tracker_place::product_checkout(dir) {
-        return format!("{}\n", tracker_place::product_write_refusal(&repo));
+    if !tracker_place::inside_in_repo_tracker(path) {
+        if let Some(repo) = tracker_place::product_checkout(dir) {
+            return format!("{}\n", tracker_place::product_write_refusal(&repo));
+        }
     }
     let git = |args: &[&str]| {
         let mut cmd = tracker_git_at(dir);
@@ -61578,6 +61843,44 @@ pub fn run_as(bin: &str, args: &[impl AsRef<str>], identity: Option<&str>) -> Re
         bail!("{bin} exited {st}");
     }
     Ok(())
+}
+
+/// Run `vissue` directly and return its raw [`std::process::Output`] without
+/// treating a non-zero exit code as an error or forcing UTF-8 on stdout.
+///
+/// Used for binary secret payloads (`secret add --stdin`, `secret get`) and
+/// verification commands (`secret verify --json`) that emit structured JSON
+/// on stdout even when exiting non-zero.
+///
+/// # Errors
+///
+/// `vissue` is not on `PATH` or could not be spawned within the call deadline.
+pub fn run_vissue_raw(
+    args: &[impl AsRef<str>],
+    stdin: Option<&[u8]>,
+) -> Result<std::process::Output> {
+    which::which("vissue").context("vissue not on PATH")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = std::process::Command::new("vissue");
+    if let Some(seat) = checked_seat() {
+        cmd.env("LJOS_SEAT", &seat);
+    }
+    if let Some(who) = identity_or_seat(None) {
+        cmd.env("VISSUE_AGENT", who);
+    }
+    let is_init = args.first().is_some_and(|a| a.as_ref() == "init");
+    if !is_init {
+        bind_connection_env(&mut cmd);
+        route_vissue(&mut cmd, "vissue", args);
+    }
+    for a in args {
+        cmd.arg(a.as_ref());
+    }
+    git_hooks::hook_child_env(&mut cmd);
+    output_within(cmd, stdin, CAPTURE_DEADLINE).context("vissue failed to run")
 }
 
 /// What a habitat printed, kept for a caller that has to hand it on. A

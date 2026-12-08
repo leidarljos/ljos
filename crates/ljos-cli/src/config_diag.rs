@@ -492,6 +492,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_IN_REPO",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_JUDGE",
         default: "unset",
         group: "ljos",
@@ -1024,6 +1029,11 @@ const VARS: &[Var] = &[
     Var {
         name: "VISSUE_CONFIG",
         default: "$XDG_CONFIG_HOME/vissue/config.toml",
+        group: "vissue",
+    },
+    Var {
+        name: "VISSUE_IN_REPO",
+        default: "unset",
         group: "vissue",
     },
     Var {

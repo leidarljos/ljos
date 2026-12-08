@@ -212,7 +212,7 @@ fn kind_and_issue_kind_together_are_refused_on_ljos_file() {
     let blocks = text_blocks(&answer);
     assert_eq!(
         blocks[0],
-        "ljos_file has no argument kind; it takes title, parent, top, project, issue_kind, tags, priority, body, options, seat"
+        "ljos_file has no argument kind; it takes title, parent, top, project, issue_kind, tags, priority, body, options, encrypt, scope, seat"
     );
     assert_eq!(
         blocks.last().unwrap(),

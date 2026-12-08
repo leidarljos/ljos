@@ -99,8 +99,8 @@ A word that is not a command names the verb it was reaching for as a line that r
    Stores: deed store. Intact; ``record -- COMMAND`` runs the repository's test command and stores a passing record for the current tip; ``current`` checks whether a stored file is still the tip.
 ``record check DIR`` / ``record check --tracker ROOT``
    Stores: none / tracker. ``DIR`` holds schema-v1 question and ballot entries; ``--tracker`` holds every ballot under ``ROOT``, a persona's and a judge's included, to one test: the voter's newest ``ballot-sig:`` note names the choice, verifies, and is under the key ``.ljos-seat-keys`` pins for that voter and no other seat. One ``FILE:LINE: ISSUE: REASON`` line per ballot that does not stand, and exits 1. An unsigned ballot committed before signing began is legacy. It only reads, so CI can run it.
-``file TITLE [--parent ID|--top] [-p PROJECT] [-t TYPE] [--tags T] [--priority P] [--body TEXT] [--options A,B] [--quorum N --deadline RFC3339] [-q] [--verbose] [--json]``
-   Stores: tracker. File work found while sitting: a child of the held issue unless ``--parent`` names another or ``--top`` none, in the parent's project; a projected board takes it into its inbox under the printed id; the tracker file is committed. ``--options`` writes ``Options: A, B`` as the first body line. ``--quorum`` and ``--deadline`` together say how many ballots are due, and when. ``-q`` (``--porcelain``) is accepted and changes nothing: the id is already the only line on stdout. A commit that landed is not printed, and neither is a push that landed. A refused commit, a refused push, or a push that was skipped is one sentence that names the command to run. ``--verbose`` prints the tracker and sync lines. ``--json`` prints ``id``, ``text``, ``tracker_git`` and ``sync``. A day's checklist is ``ljos sitting --plan``, which files the parent and its items in one commit. ``-p`` is one name: a leading segment that repeats the tracker directory or its org prefix is dropped, and any other slash is refused, as are ``.`` and ``..`` and any name that reads as one after Unicode NFKC folding, such as U+2024, so an id never contains ``/`` and no file lands outside a project directory. A held issue the tracker does not have is dropped, and the ticket is filed at the top of the project. With no held issue, no ``--parent``, no ``-p``, and no project in checkout config or ``LJOS_PROJECT``, ``ljos file`` exits 1 and names ``-p NAME``. Example: ``LJOS_SEAT=alice ljos file "Pick a codec" -p demo``.
+``file TITLE [--parent ID|--top] [-p PROJECT] [-t TYPE] [--tags T] [--priority P] [--body TEXT] [--options A,B] [--quorum N --deadline RFC3339] [--encrypt] [--scope NAME] [-q] [--verbose] [--json]``
+   Stores: tracker. File work found while sitting: a child of the held issue unless ``--parent`` names another or ``--top`` none, in the parent's project; a projected board takes it into its inbox under the printed id; the tracker file is committed. ``--encrypt`` stores the ticket as append-only encrypted ``.srec`` chunks instead of plaintext org, using recipient scope ``--scope`` (default ``default``). ``--options`` writes ``Options: A, B`` as the first body line. ``--quorum`` and ``--deadline`` together say how many ballots are due, and when. ``-q`` (``--porcelain``) is accepted and changes nothing: the id is already the only line on stdout. A commit that landed is not printed, and neither is a push that landed. A refused commit, a refused push, or a push that was skipped is one sentence that names the command to run. ``--verbose`` prints the tracker and sync lines. ``--json`` prints ``id``, ``text``, ``tracker_git`` and ``sync``. A day's checklist is ``ljos sitting --plan``, which files the parent and its items in one commit. ``-p`` is one name: a leading segment that repeats the tracker directory or its org prefix is dropped, and any other slash is refused, as are ``.`` and ``..`` and any name that reads as one after Unicode NFKC folding, such as U+2024, so an id never contains ``/`` and no file lands outside a project directory. A held issue the tracker does not have is dropped, and the ticket is filed at the top of the project. With no held issue, no ``--parent``, no ``-p``, and no project in checkout config or ``LJOS_PROJECT``, ``ljos file`` exits 1 and names ``-p NAME``. Example: ``LJOS_SEAT=alice ljos file "Pick a codec" -p demo``.
 ``file --from FILE [-p PROJECT] [--parent ID|--top] [-t TYPE] [--tags T] [--priority P] [--verbose]``
    Stores: tracker. File one ticket per row of a JSONL or CSV file (``-`` reads stdin) with the columns title, body, tags, parent, priority and type (a CSV header that names one twice, even with spaces around one, is refused), in one tracker commit, and print the new ids one per line. The flags fill a column a row leaves empty. Each row goes where ``ljos file`` would put it: a row with a parent in that parent's project, whatever ``-p`` names, so one batch can file in several projects; a row without one under the held issue, unless ``-p`` or the checkout names another project, else in ``-p``, the checkout's project or ``LJOS_PROJECT``; ``--top`` files it at the top instead. A row that cannot be filed files none of them: the error names the row and the tickets written before it are taken back. If another writer changes the project file during the batch, the batch stops and leaves the tickets it filed uncommitted rather than writing over that change.
 ``ready [-p PROJECT] [-n N | --limit N | --all] [--json] [--mine]``
@@ -121,8 +121,8 @@ A word that is not a command names the verb it was reaching for as a line that r
    ``-p`` limits the list to tickets in one project.
 ``list [-p PROJECT] [-n N | --limit N | --all] [--json] [--mine]``
    Stores: tracker. The same command as ``ready``, with the same flags, the same order and the same page, headed ``ready  shown X of Y``. ``ls`` is the short spelling. ``-n N`` prints N tickets, ``--limit N`` is the same flag, and ``--all`` prints every ticket. ``-p PROJECT`` limits the list to tickets in one project. ``--json`` prints ``shown``, ``total`` and ``rows``. ``--mine`` names the next unfinished item of each of this seat's plans. When the open sitting's ticket is not a plan, the line names that ticket and says it has no plan items. The command exists so a new seat that types ``ljos list`` gets the open tickets. ``ljos issues``, ``ljos tickets`` and ``ljos todo`` are not commands, and each names ``ljos ready``.
-``show ID [--json] [--all | --verbose] [--long [NOTE]]``
-   Stores: tracker, pack. One ticket, or one memory. A ticket id prints the full ticket page: its id, status, priority and full title wrapped to 80 columns, the claim seat and age when claimed, its parent and children, the tickets it waits on, the full body, and the notes. An open blocker is ``open`` and a finished one is ``closed``. None prints ``parent: none``, ``children: none`` and ``blockers: none``. The page prints the eight most recent notes, newest last. Each note has its time, age and the seat that wrote it. A longer log prints how many notes are earlier and names ``ljos show ISSUE --all``. ``--all`` prints every note. ``--verbose`` is the same flag. A memory id prints that memory. The id may be the full atom id, the eight hex characters ``ljos search`` and ``ljos remember`` print, or the ``local:`` form. The text wraps to 80 columns. The page names the kind, the level, the origin, the seat and the session that wrote it, when it was written, whether it is accepted, retired or superseded and by what, the tickets it cites, and the memories it links to. ``--json`` prints the ticket, including ``claim``, ``parent``, ``children``, ``blocked_by``, ``body`` and ``notes``, or the memory. An unknown id exits 1 and says it is neither a ticket nor a memory, and it names ``ljos search`` and ``ljos ready``. An id that matches more than one memory lists those ids. An id that matches more than one ticket exits 1 and names one ``ljos show`` command. A ticket filed under a doubled project path is found by the id in the file (``Software/hle-mm-yled``) and by that id with the leading segment removed (``hle-mm-yled``). ``--long`` prints one long note of the ticket as it is on disk, the newest when NOTE is left off. NOTE is the page's file name, its name without ``.org``, its path, or at least six hex digits of its source sha256. A NOTE that names no page exits 1 and names ``ljos notes ID``.
+``show ID [--json] [--all | --verbose] [--long [NOTE]] [--secrets]``
+   Stores: tracker, pack. One ticket, or one memory. A ticket id prints the full ticket page: its id, status, priority and full title wrapped to 80 columns, the claim seat and age when claimed, its parent and children, the tickets it waits on, the full body, and the notes. An open blocker is ``open`` and a finished one is ``closed``. None prints ``parent: none``, ``children: none`` and ``blockers: none``. The page prints the eight most recent notes, newest last. Each note has its time, age and the seat that wrote it. A longer log prints how many notes are earlier and names ``ljos show ISSUE --all``. ``--all`` prints every note. ``--verbose`` is the same flag. ``--secrets`` decrypts and prints attached secrets on a sealed ticket. A memory id prints that memory. The id may be the full atom id, the eight hex characters ``ljos search`` and ``ljos remember`` print, or the ``local:`` form. The text wraps to 80 columns. The page names the kind, the level, the origin, the seat and the session that wrote it, when it was written, whether it is accepted, retired or superseded and by what, the tickets it cites, and the memories it links to. ``--json`` prints the ticket, including ``claim``, ``parent``, ``children``, ``blocked_by``, ``body`` and ``notes``, or the memory. An unknown id exits 1 and says it is neither a ticket nor a memory, and it names ``ljos search`` and ``ljos ready``. An id that matches more than one memory lists those ids. An id that matches more than one ticket exits 1 and names one ``ljos show`` command. A ticket filed under a doubled project path is found by the id in the file (``Software/hle-mm-yled``) and by that id with the leading segment removed (``hle-mm-yled``). ``--long`` prints one long note of the ticket as it is on disk, the newest when NOTE is left off. NOTE is the page's file name, its name without ``.org``, its path, or at least six hex digits of its source sha256. A NOTE that names no page exits 1 and names ``ljos notes ID``.
 ``note [ID] TEXT... [--quiet] [--verbose] [--json]``
    Stores: tracker. A dated progress note on the issue, committed. With no id, ``ljos note "TEXT"`` writes on the issue this conversation is working on. With none open, it exits 1 and names ``ljos sitting ISSUE``. An empty id exits 1 and writes nothing. A text past 4,096 bytes, or with a line past 2,048 bytes, is never refused or dropped: it is kept whole as a long note, as ``ljos note ID --file -`` would keep it, with the stub on the logbook, and one line on stderr says so. Text with a run past 2,048 bytes and no space reads as encoded bytes; it exits 1, writes nothing, and names ``deedar create file``. ``ljos note ID TEXT`` notes on ID. When ID is not that issue, the note is still written and stderr names both; ``--quiet`` leaves that line off. On an issue another seat claimed (including across separate home directories sharing one tracker) it says so: the note is an assist, and ``ljos send`` reaches the holder; the note stays on the ticket and is never written into memory. A commit that landed is not printed, and neither is a push that landed. A refused commit, a refused push, or a push that was skipped is one sentence that names the command to run. ``--verbose`` prints the tracker and sync lines. ``--json`` prints ``text``, ``tracker_git`` and ``sync``. Example: ``ljos note "the door seats when it is cold"``.
 ``note ID --file PATH [--title TITLE] [--kind land|report|gate|log] [--refuse-trim]``
@@ -131,6 +131,14 @@ A word that is not a command names the verb it was reaching for as a line that r
    Stores: tracker, deed store. ``ljos notes ID`` lists the ticket's long notes, oldest first: the title, then the kind, size, line count, seat and creation time, then the page's path. With no id it lists the issue this conversation is working on. ``--json`` prints the same rows with ``path``, ``title``, ``kind``, ``seat``, ``created``, ``bytes``, ``lines`` and ``source_sha256``. ``ljos notes import DIR --ticket ID`` notes every ``.md``, ``.txt`` and ``.log`` file directly in DIR as ``ljos note ID --file`` would, in one tracker commit. A ``LAND``, ``REPORT`` or ``GATE`` file name gives that kind, and a ``.log`` file the kind ``log``. Each file gets one line: ``noted``, ``already noted`` with the page that holds those bytes, ``skipped`` for a file of another type, or ``refused`` with the reason; the last line counts each. Running it again notes nothing new. ``--dry-run`` prints the same lines with ``would note`` and writes nothing. A refused file exits 1 after the others are noted. Example: ``ljos notes import handoff/kit --ticket proj-1a2b --dry-run``.
 ``withdraw ID [--note TEXT] [--as NAME]``
    Stores: tracker. Take back this seat's own ballot, or with ``--note`` a note it wrote; nothing is deleted, and the withdrawal is a dated note beside it; ``--as`` names the persona a ballot was cast under.
+``init [--dir DIR] [--project NAME] [--recipient AGE_PUBKEY]... [--scope NAME] [--register] [--no-keygen] [--force] [--json]``
+   Stores: tracker. Initialize a project-local ticket store inside the current git repository (default ``.ljos/tickets/vissue.toml``), configure a default project, enroll or generate an age keypair, and write ``.gitattributes`` rules for append-only ``.srec`` chunks. Example: ``ljos init --project demo``.
+``seal ID [--scope NAME]``
+   Stores: tracker. Encrypt an existing plaintext ticket into append-only ``.srec`` chunks and remove its plaintext org file. Example: ``ljos seal proj-1a2b``.
+``unseal ID [--drop-secrets]``
+   Stores: tracker. Decrypt a sealed ticket back into plaintext org, keeping attached secrets in a sidecar directory unless ``--drop-secrets`` is set. Example: ``ljos unseal proj-1a2b``.
+``secret keygen [--out PATH] [--force] [--enroll] [--scope NAME] [--json]`` / ``secret add ID LABEL [--value TEXT|--file PATH|--stdin] [--scope NAME] [--content-type MIME] [--json]`` / ``secret list ID [--all] [--json]`` / ``secret get ID LABEL [--out PATH] [--raw]`` / ``secret revoke ID TARGET [--reason TEXT] [--json]`` / ``secret rekey [ID|--all] [--scope NAME] [--dry-run] [--json]`` / ``secret compact ID [--drop-revoked] [--json]`` / ``secret verify [ID|--project NAME|--all] [--json]``
+   Stores: tracker. Manage age identities and append-only encrypted secrets attached to tickets without rewriting earlier git blobs. Example: ``ljos secret list proj-1a2b``.
 ``reopen ID``
    Stores: tracker. Put a finished or cancelled issue back to the state the close took it from, whoever closed it; a person has to be present; the close stays on the logbook with the reopen under it, and the caller does not take the claim.
 ``log --seat SEAT``
@@ -370,7 +378,6 @@ A test fails when this list and the binary differ.
    # proseguard:off
 
 .. BEGIN ljos-help-flags
-
 accept --at --quote --via
 agents --dry-run --harness
 ask
@@ -396,7 +403,7 @@ doctor --all --capnp --check-crates --do-cargo-check --fix --json --offline --ve
 due --all --json --judge
 evidence
 export --json --machine --out
-file --body --deadline --from --json --options --parent --porcelain --priority --project --quorum --tags --top --type --verbose
+file --body --deadline --encrypt --from --json --options --parent --porcelain --priority --project --quorum --scope --tags --top --type --verbose
 findings --all --issue --remember
 finish --assignee --beta --close --gen --json --lesson --new-option --outcome --quiet --status --verbose
 flow --json --project --window
@@ -413,6 +420,7 @@ hook --brief-once --budget-tokens --drain --event --fail-on-deny --git-commit --
 hubs --json --limit
 hud --foreground --hide --install-desktop --show --toggle
 inbox --all --sync
+init --dir --force --json --no-keygen --project --recipient --register --scope
 island --as --fire --json --ppr
 judge-score
 learn --beta --new-option --outcome --rule --share
@@ -472,12 +480,22 @@ reply --interrupt
 retire-notes
 rule --at --json --project --public --quote --release-request --review-sha256 --tag --user --verdict --via --why
 rules --json --receipt --release-request
+seal --scope
 search --as-of --attempts --explain --import-id --json --limit --long --min-score --porcelain --project --rerank --source-machine --source-seat --valid-at
 seat
 seat add
 seat grant --add --at --ids-file --quote --via
+secret
+secret add --content-type --file --json --scope --stdin --value
+secret compact --drop-revoked --json
+secret get --out --raw
+secret keygen --enroll --force --json --out --scope
+secret list --all --json
+secret rekey --all --dry-run --json --scope
+secret revoke --json --reason
+secret verify --all --json --project
 send --group --interrupt --issue --new-seat
-show --all --json --long --verbose
+show --all --json --long --secrets --verbose
 sitting --anyway --assignee --cards --dir --json --plan --playbook --project --top --verbose
 slot --key --model --run
 statusline
@@ -487,6 +505,7 @@ table --add --csv --json --name --show --verbose
 timeline --json --limit
 trust --about --why
 uninstall --all --bin-dir --dry-run --keep-programs --no-stub --purge
+unseal --drop-secrets
 upgrade --dir --only
 usage --since
 vote --against --as --child --confidence --expect --for --jev --used --withdraw
