@@ -183,7 +183,7 @@ The log is a `log` entry in the tracker's `.vault/`: a snapshot and the segments
 
 One append writes one new file and one line of `head`. No existing ciphertext is opened or rewritten, so git stores each appended byte once.
 
-Measured on this tracker's own text (340 issue files as the base, 720 kB; 60 appends of at most 1500 bytes each, 88 kB in all; `age` 1.3.2, `zstd` 1.5.7 at level 19, a 64 kB dictionary trained on 200 of the base files):
+Measured on this tracker's own text (340 issue files as the base, 720 kB; 60 appends of at most 1500 bytes each, 76 303 bytes in all; `age` 1.3.2, `zstd` 1.5.7 at level 19, a 64 kB dictionary trained on 200 of the base files):
 
 | Layout | Bytes added to the repository by the 60 appends |
 |---|---|
