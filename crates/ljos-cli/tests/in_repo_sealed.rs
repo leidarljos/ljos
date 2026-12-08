@@ -447,9 +447,20 @@ fn in_repo_flag_overrides_external_vissue_root_and_errors_without_opt_in() {
     let err = String::from_utf8_lossy(&missing.stderr);
     assert!(err.contains("ljos init"), "expected hint in stderr: {err}");
 
-    // Initialize in-repo store, then `--in-repo file` must land in `.ljos/tickets`, not `ext_root`.
-    let init = env.ljos(&["init", "--project", "local"]);
+    // Initialize in-repo store EVEN WITH external VISSUE_ROOT set (`init --project` must not park cwd),
+    // then `--in-repo file` and `--in-repo show` must land in `.ljos/tickets`, not `ext_root`.
+    let init = env.ljos_in(
+        &env.repo,
+        &["init", "--project", "local"],
+        &[("VISSUE_ROOT", ext_root.to_str().unwrap())],
+        None,
+    );
     assert!(init.status.success(), "init failed:\n{}", dump(&init));
+    assert!(
+        env.repo.join(".ljos/tickets/vissue.toml").is_file(),
+        "init with VISSUE_ROOT set must initialize repo checkout, not parked cwd:\n{}",
+        dump(&init)
+    );
 
     let filed = env.ljos_in(
         &env.repo,
@@ -471,4 +482,22 @@ fn in_repo_flag_overrides_external_vissue_root_and_errors_without_opt_in() {
     assert!(!ext_root
         .join(format!("Software/local/issues/{id}.org"))
         .exists());
+
+    // `--in-repo show <id>` with external VISSUE_ROOT set must also stay in repo cwd and read the in-repo ticket.
+    let shown = env.ljos_in(
+        &env.repo,
+        &["--in-repo", "show", &id],
+        &[("VISSUE_ROOT", ext_root.to_str().unwrap())],
+        None,
+    );
+    assert!(
+        shown.status.success(),
+        "in-repo show failed:\n{}",
+        dump(&shown)
+    );
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("Local repo ticket"),
+        "{}",
+        dump(&shown)
+    );
 }

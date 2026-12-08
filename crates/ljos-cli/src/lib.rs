@@ -152,6 +152,13 @@ pub fn parked_replacement_dir() -> Option<std::path::PathBuf> {
 pub fn process_cwd() -> std::io::Result<std::path::PathBuf> {
     cwd_probe::process_cwd()
 }
+
+/// Resolve a user-supplied path against the directory this process started in,
+/// even if `cwd_probe` later parked the process working directory.
+#[must_use]
+pub fn from_start(path: &std::path::Path) -> std::path::PathBuf {
+    cwd_probe::from_start(path)
+}
 pub mod deed_bytes;
 mod deedbag;
 pub mod degraded;

@@ -9393,7 +9393,7 @@ fn run_command() -> Result<()> {
             let mut argv = vec!["init".to_string(), "--in-repo".to_string()];
             if let Some(d) = dir {
                 argv.push("--dir".into());
-                argv.push(d.display().to_string());
+                argv.push(ljos_cli::from_start(&d).display().to_string());
             }
             if let Some(p) = project {
                 argv.push("--project".into());
@@ -9835,7 +9835,7 @@ fn run_secret_cmd(cmd: SecretCmd) -> Result<()> {
             let mut argv = vec!["secret".to_string(), "keygen".to_string()];
             if let Some(p) = out {
                 argv.push("--out".into());
-                argv.push(p.display().to_string());
+                argv.push(ljos_cli::from_start(&p).display().to_string());
             }
             if force {
                 argv.push("--force".into());
@@ -9873,9 +9873,16 @@ fn run_secret_cmd(cmd: SecretCmd) -> Result<()> {
                     std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
                         .context("read secret bytes from stdin")?;
                     stdin_bytes = Some(buf);
+                    argv.push("--file".into());
+                    argv.push(f);
+                } else {
+                    argv.push("--file".into());
+                    argv.push(
+                        ljos_cli::from_start(std::path::Path::new(&f))
+                            .display()
+                            .to_string(),
+                    );
                 }
-                argv.push("--file".into());
-                argv.push(f);
             }
             if stdin {
                 let mut buf = Vec::new();
@@ -9924,7 +9931,7 @@ fn run_secret_cmd(cmd: SecretCmd) -> Result<()> {
             let binary_stdout = out.is_none();
             if let Some(p) = out {
                 argv.push("--out".into());
-                argv.push(p.display().to_string());
+                argv.push(ljos_cli::from_start(&p).display().to_string());
             }
             if raw {
                 argv.push("--raw".into());
