@@ -1,0 +1,687 @@
+//! Child deadlines under an armed tool bound.
+//!
+//! A stall names the child clock. `failure()` stays empty while the bound
+//! still has time. `call_deadline::stop` is the CLI exit, so these tests
+//! keep running and read the error.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::bookkeep;
+use super::call_deadline;
+use super::digest;
+use super::output_wrap::Width;
+use super::tool_bound;
+
+fn script(dir: &Path, name: &str, body: &str) {
+    crate::install_executable(&dir.join(name), body).unwrap();
+}
+
+fn sleeping_vissue(dir: &Path, log: &Path) {
+    script(
+        dir,
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\nsleep 8\nexit 0\n",
+            log.display()
+        ),
+    );
+}
+
+fn arm_and_path(dir: &Path) -> (tool_bound::ThreadGuard, super::EnvLock) {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("PATH", &path);
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::remove_var("LJOS_PROJECT");
+        std::env::remove_var("VISSUE_ROOT");
+        std::env::remove_var("ISSUE_ROOT");
+    }
+    let bound = tool_bound::arm(Duration::from_secs(30));
+    (bound, guard)
+}
+
+fn stall_text(err: &anyhow::Error) -> String {
+    err.to_string()
+}
+
+/// `vissue create`, `append`, and `edit` at 400 ms, and `note` past the
+/// retry budget, return the stall line. The process stays up and
+/// `failure()` stays empty.
+#[test]
+fn exit_on_create_returns_the_stall_line() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    sleeping_vissue(root.path(), &log);
+    let (_bound, _guard) = arm_and_path(root.path());
+    for (verb, args, needle) in [
+        (
+            "create",
+            vec!["create", "probe-title"],
+            "the tracker was not written",
+        ),
+        (
+            "append",
+            vec!["append", "probe-b", "line"],
+            "the tracker was not written",
+        ),
+        (
+            "edit",
+            vec!["edit", "probe-b", "line"],
+            "the tracker was not written",
+        ),
+    ] {
+        tool_bound::disarm();
+        let _bound = tool_bound::arm(Duration::from_secs(30));
+        let started = Instant::now();
+        let err = super::run_captured_within("vissue", &args, None, Duration::from_millis(400))
+            .expect_err(verb);
+        let text = stall_text(&err);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{verb} waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            call_deadline::stalled(&text) && text.contains(needle),
+            "{verb}: {text}"
+        );
+        assert!(
+            tool_bound::failure().is_none(),
+            "{verb}: {:?}",
+            tool_bound::failure()
+        );
+    }
+    tool_bound::disarm();
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let err = super::run_captured_within(
+        "vissue",
+        &["note", "probe-b", "a note"],
+        None,
+        Duration::from_millis(4200),
+    )
+    .expect_err("note");
+    let text = stall_text(&err);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "note waited {:?}",
+        started.elapsed()
+    );
+    assert!(
+        call_deadline::stalled(&text) && text.contains("the note was not written"),
+        "{text}"
+    );
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+    let _ = log;
+}
+
+/// A 2 s `vissue claim` under a 3 s tool bound returns inside that bound.
+/// `failure()` is set only when the bound itself is spent.
+#[test]
+fn claim_overrun_stays_inside_the_tool_bound() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    sleeping_vissue(root.path(), &log);
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let path = format!("{}:/usr/bin:/bin", root.path().display());
+    unsafe {
+        std::env::set_var("PATH", path);
+    }
+    let _bound = tool_bound::arm(Duration::from_secs(3));
+    let started = Instant::now();
+    let err = super::run_captured_within(
+        "vissue",
+        &["claim", "probe-b"],
+        None,
+        Duration::from_secs(2),
+    )
+    .expect_err("claim");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(3300),
+        "overran the 3 s tool bound: {elapsed:?}: {err}"
+    );
+    let text = stall_text(&err);
+    assert!(
+        call_deadline::stalled(&text) || text.contains("timed out"),
+        "{text}"
+    );
+    if let Some(line) = tool_bound::failure() {
+        let left = tool_bound::remaining().unwrap_or_default();
+        assert!(
+            left <= Duration::from_millis(400),
+            "marked the tool spent with {left:?} left ({line})"
+        );
+    }
+}
+
+fn plain_success(ok_without_stall: bool, failure: &Option<String>, text: &str) -> bool {
+    ok_without_stall
+        && failure.is_none()
+        && !call_deadline::stalled(text)
+        && !text.contains("timed out")
+}
+
+/// `ljos_note` with no id, after a `vissue claims` stall, is not a plain success.
+#[test]
+fn swallow_note_surfaces_the_stall() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    sleeping_vissue(root.path(), &log);
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let path = format!("{}:/usr/bin:/bin", root.path().display());
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::remove_var("LJOS_SEAT");
+        std::env::remove_var("LJOS_HOLD");
+        std::env::set_var("LJOS_TRACKER_LOCK_WAIT", "2");
+    }
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let result = bookkeep::note_issue(None);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "note held for {elapsed:?}: {result:?}"
+    );
+    let failure = tool_bound::failure();
+    let err_text = match &result {
+        Err(text) => text.clone(),
+        Ok(text) => text.clone(),
+    };
+    let unattached = matches!(result, Err(ref text) if text == "ljos_note: pass an issue id");
+    assert!(
+        !plain_success(unattached, &failure, &err_text),
+        "plain success: {result:?} failure={failure:?}"
+    );
+    let shown = if unattached {
+        failure.clone().unwrap_or_default()
+    } else {
+        err_text
+    };
+    assert!(
+        call_deadline::stalled(&shown) || shown.contains("timed out"),
+        "stall missing: {shown} result={result:?} failure={failure:?}"
+    );
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = crate::git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `ljos_digest` after a `deedar evidence` stall is not a plain success.
+#[test]
+fn swallow_digest_surfaces_the_stall() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.path().join("calls.log");
+    script(
+        &bin,
+        "deedar",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"deedar $*\" >> '{}'\nsleep 8\nexit 0\n",
+            log.display()
+        ),
+    );
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software/probe")).unwrap();
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["config", "commit.gpgsign", "false"]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        tracker.join("Software/probe/issues.org"),
+        "* TODO [#C] One\n:PROPERTIES:\n:ID:         probe-b\n:DEEDS:      deed-1\n:END:\n",
+    )
+    .unwrap();
+    git(&tracker, &["add", "."]);
+    git(
+        &tracker,
+        &["commit", "-q", "-m", "chore(issues): probe-b filed"],
+    );
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join("state")).unwrap();
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        std::env::set_var("XDG_DATA_HOME", home.join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::remove_var("ISSUE_ROOT");
+        std::env::set_var("PACKSET_URL", "off");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+    }
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let result = digest::digest_for_tool(None, false);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "digest held for {elapsed:?}: {result:?}"
+    );
+    let failure = tool_bound::failure();
+    let text = result.as_deref().unwrap_or("").to_string();
+    let ok_plain = result.is_ok();
+    assert!(
+        !plain_success(ok_plain, &failure, &text),
+        "plain success: {text} failure={failure:?}"
+    );
+    let shown = failure.clone().unwrap_or(text.clone());
+    assert!(
+        call_deadline::stalled(&shown) || shown.contains("timed out"),
+        "stall missing: shown={shown} text={text} failure={failure:?}"
+    );
+}
+
+/// `ljos finish` with a lesson, after `claimdag get` stalls, is not a
+/// success that says the ticket is not claimed.
+#[test]
+fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    script(
+        &bin,
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) sleep 8; echo 'not found' >&2; exit 1 ;;\nesac\necho '[]'\nexit 0\n",
+    );
+    script(
+        &bin,
+        "vissue",
+        "#!/bin/sh\nprintf '%s\\n' '{\"id\":\"demo-open\",\"title\":\"Pick a codec\",\"state\":\"TODO\"}'\nexit 0\n",
+    );
+    let tracker = root.path().join("tracker");
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        project.join("issues.org"),
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#C] Pick a codec
+:PROPERTIES:
+:ID:         demo-open
+:END:
+",
+    )
+    .unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join("state")).unwrap();
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+        std::env::set_var("XDG_DATA_HOME", home.join("data"));
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        std::env::set_var("PACKSET_URL", "off");
+        std::env::set_var("LJOS_SEAT", "ada");
+        std::env::remove_var("LJOS_IN_HOOK");
+    }
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let result = super::finish(
+        "demo-open",
+        "done",
+        Some("The codec is one file."),
+        None,
+        false,
+        0.5,
+        "ada",
+        None,
+        false,
+        false,
+        Width::FIXED,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "finish held for {elapsed:?}: {result:?}"
+    );
+    match result {
+        Ok(text) => panic!("success says the ticket is not claimed:\n{text}"),
+        Err(err) => {
+            let text = format!("{err:#}");
+            assert!(!text.contains("is not claimed"), "{text}");
+            assert!(
+                call_deadline::stalled(&text) || text.contains("timed out"),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// `capture_child` reads `remaining` once before `attempt_limit` and twice inside it.
+/// The next read is the post-wait check.
+const CREATE_POST_WAIT_READ: usize = 4;
+
+/// `output_within` skips the shared-cap read when the request is under the call cap.
+/// `attempt_limit` then reads `remaining` twice.
+/// The next read is the post-wait check.
+const OUTPUT_POST_WAIT_READ: usize = 3;
+
+fn marked_sleeper(dir: &Path, name: &str, marker: &Path) {
+    script(
+        dir,
+        name,
+        &format!("#!/bin/sh\ntouch '{}'\nsleep 8\nexit 0\n", marker.display()),
+    );
+}
+
+fn put_dir_on_path(dir: &Path) {
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    // SAFETY: the caller holds `env_guard`.
+    unsafe {
+        std::env::set_var("PATH", &path);
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+    }
+}
+
+fn expire_on_marker(marker: &Path, ticket: tool_bound::Ticket) -> std::thread::JoinHandle<()> {
+    let marker = marker.to_path_buf();
+    std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !marker.is_file() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if marker.is_file() {
+            ticket.expire();
+        }
+    })
+}
+
+fn pause_cmd() -> std::process::Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let cmd = std::process::Command::new("pause");
+    cmd
+}
+
+/// A 400 ms `vissue create` under a 30 s tool bound.
+/// The test expires that bound after the child starts, and `failure()` records the stall line.
+/// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
+#[test]
+fn a_bound_spent_during_a_child_wait_is_marked() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    marked_sleeper(root.path(), "vissue", &marker);
+    put_dir_on_path(root.path());
+
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let ticket = tool_bound::ticket().expect("armed");
+    // The marker is written after spawn, which is after `attempt_limit`.
+    // `hold_after` waits on the post-wait read until `expire` runs.
+    // `remaining` then reads zero from that flag.
+    ticket.hold_after(CREATE_POST_WAIT_READ);
+    let watcher = expire_on_marker(&marker, ticket);
+    let started = Instant::now();
+    let err = super::run_captured_within(
+        "vissue",
+        &["create", "probe-title"],
+        None,
+        Duration::from_millis(400),
+    )
+    .expect_err("create");
+    watcher.join().expect("expire thread");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        "create waited {elapsed:?}: {err}"
+    );
+    assert!(marker.is_file(), "child marker missing");
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left.is_zero(), "expired bound still had {left:?}");
+    let text = stall_text(&err);
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert_eq!(
+        tool_bound::failure().as_deref(),
+        Some(text.as_str()),
+        "failure {:?} err {text}",
+        tool_bound::failure()
+    );
+
+    tool_bound::disarm();
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let err = super::run_captured_within(
+        "vissue",
+        &["create", "probe-title"],
+        None,
+        Duration::from_millis(400),
+    )
+    .expect_err("create");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        "open bound waited {elapsed:?}: {err}"
+    );
+    let text = stall_text(&err);
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left > Duration::from_secs(20), "open bound left {left:?}");
+}
+
+fn sleep_cmd(secs: &str) -> std::process::Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg(secs);
+    cmd
+}
+
+/// `output_within` at 400 ms under a 30 s bound.
+/// The test expires that bound after the child starts, and `failure()` records the stall line this function returns.
+/// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
+#[test]
+fn output_within_marks_a_bound_spent_during_the_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    marked_sleeper(root.path(), "pause", &marker);
+    put_dir_on_path(root.path());
+
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let ticket = tool_bound::ticket().expect("armed");
+    ticket.hold_after(OUTPUT_POST_WAIT_READ);
+    let watcher = expire_on_marker(&marker, ticket);
+    let started = Instant::now();
+    let err =
+        super::output_within(pause_cmd(), None, Duration::from_millis(400)).expect_err("pause");
+    watcher.join().expect("expire thread");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        "waited {elapsed:?}: {err}"
+    );
+    assert!(marker.is_file(), "child marker missing");
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left.is_zero(), "expired bound still had {left:?}");
+    let text = err.to_string();
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert_eq!(tool_bound::failure().as_deref(), Some(text.as_str()));
+
+    let marker = root.path().join("started-open");
+    marked_sleeper(root.path(), "pause", &marker);
+    tool_bound::disarm();
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let err =
+        super::output_within(pause_cmd(), None, Duration::from_millis(400)).expect_err("pause");
+    let text = err.to_string();
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left > Duration::from_secs(20), "open bound left {left:?}");
+}
+
+/// When the tool bound is the shorter clock from the start, `output_within`
+/// records the stall line it returns.
+#[test]
+fn output_within_records_the_line_it_returns() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+    }
+    let _bound = tool_bound::arm(Duration::from_millis(250));
+    let err =
+        super::output_within(sleep_cmd("30"), None, Duration::from_secs(2)).expect_err("sleep");
+    let text = err.to_string();
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert_eq!(tool_bound::failure().as_deref(), Some(text.as_str()));
+    assert!(
+        tool_bound::remaining().unwrap_or_default() <= Duration::from_millis(50),
+        "{:?}",
+        tool_bound::remaining()
+    );
+}
+
+/// The call cap under a longer tool bound returns the stall line.
+/// `hook budget spent` is the thread-wall line.
+#[test]
+fn a_call_cap_under_a_longer_tool_bound_returns_the_stall_line() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+    }
+    let _bound = tool_bound::arm(Duration::from_secs(5));
+    let started = Instant::now();
+    let err = super::bounded_output(&mut sleep_cmd("30")).expect_err("sleep");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(4),
+        "waited {elapsed:?}: {err}"
+    );
+    let text = err.to_string();
+    let want = call_deadline::stall_line("sleep", &["30"], Duration::from_secs(1));
+    assert_eq!(text, want);
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(
+        left > Duration::from_millis(500),
+        "call cap left {left:?} on the tool bound"
+    );
+}
+
+/// A thread wall shorter than the tool bound is `hook budget spent`.
+#[test]
+fn a_thread_wall_reports_hook_budget_spent() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+    }
+    let _wall = super::arm_wall_budget_for(Duration::from_millis(200), "hook wall budget");
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let err = super::bounded_output(&mut sleep_cmd("30")).expect_err("sleep");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+        "wall waited {elapsed:?}: {err}"
+    );
+    assert_eq!(err.to_string(), "hook budget spent");
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(
+        left > Duration::from_secs(20),
+        "thread wall marked the tool bound, left {left:?}"
+    );
+}

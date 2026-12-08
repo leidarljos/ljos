@@ -7,6 +7,9 @@
 #[cfg(test)]
 ljos_test_boot::harness!();
 
+#[cfg(test)]
+mod capture_bound_tests;
+
 use std::path::{Path, PathBuf};
 
 use crate::output_wrap::Width;
@@ -15626,15 +15629,18 @@ pub fn seat_tracker_project() -> Option<String> {
             return Some(name);
         }
     }
-    run_captured_within(
+    // A `vissue identity` stall is an empty project. The checkout already
+    // named one when it could, and `identity_default_project` is the last place to look.
+    let said = match capture_child(
         "vissue",
         &["identity"],
         None,
         std::time::Duration::from_secs(1),
-    )
-    .ok()
-    .and_then(|said| identity_default_project(&said.stdout))
-    .and_then(|name| project_name(&name).ok())
+    ) {
+        Capture::Ready(said) => said,
+        Capture::Stall(_) | Capture::Failed(_) => return None,
+    };
+    identity_default_project(&said.stdout).and_then(|name| project_name(&name).ok())
 }
 
 /// The project this seat names without an explicit `-p`, while skipping
@@ -15762,31 +15768,55 @@ fn conversation_holders() -> Vec<String> {
 /// The issue this conversation's holder claimed last and still works: a
 /// subagent's hook runs under its parent's holder, so this is the work
 /// the subagent is a slice of.
+///
+/// A stall from `vissue claims` is `None` here. Callers that only name the
+/// ticket treat that read as empty. [`bookkeep::note_issue`] reports the stall.
+/// [`seat_stop_reason`] reads this empty answer and can report that the
+/// conversation holds no issue.
 #[must_use]
 pub fn held_issue() -> Option<String> {
+    held_issue_read().unwrap_or_default()
+}
+
+/// [`held_issue`], with a `vissue claims` stall returned as the error.
+fn held_issue_read() -> Result<Option<String>> {
     // The hold records answer in milliseconds; the tracker walk below takes
     // seconds on a large tracker, past what a runner lets a hook run.
     if let Some(node) = recorded_sitting() {
-        return Some(node);
+        return Ok(Some(node));
     }
     if std::env::var_os("LJOS_IN_HOOK").is_some() {
-        return None;
+        return Ok(None);
     }
-    conversation_holders().iter().find_map(|holder| {
-        let out = run_captured_within(
+    for holder in conversation_holders() {
+        match capture_child(
             "vissue",
-            &["claims", "--by", holder, "--json"],
+            &["claims", "--by", holder.as_str(), "--json"],
             None,
             tracker_verb_wait(),
-        )
-        .ok()?;
-        let rows: Value = serde_json::from_str(&out.stdout).ok()?;
-        rows.as_array()?
-            .iter()
-            .rfind(|c| c["state"].as_str() == Some("STARTED"))?["id"]
-            .as_str()
-            .map(str::to_string)
-    })
+        ) {
+            Capture::Ready(out) => {
+                let Ok(rows) = serde_json::from_str::<Value>(&out.stdout) else {
+                    continue;
+                };
+                let Some(id) = rows
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter()
+                            .rfind(|c| c["state"].as_str() == Some("STARTED"))
+                    })
+                    .and_then(|row| row["id"].as_str())
+                else {
+                    continue;
+                };
+                return Ok(Some(id.to_string()));
+            }
+            Capture::Stall(stall) => return Err(anyhow::Error::msg(stall.line)),
+            // A `vissue claims` that exits names no hold. The next holder is asked.
+            Capture::Failed(_) => continue,
+        }
+    }
+    Ok(None)
 }
 
 /// What a subagent is told on its first tool result: the issue its parent
@@ -39359,15 +39389,19 @@ fn seat_binary_row() -> Habitat {
                     ))
                 } else {
                     let want = format!("ljos {}", env!("CARGO_PKG_VERSION"));
-                    let got = run_captured_within(
+                    // A `--version` stall is an empty answer, which the row
+                    // reports as not responding. The doctor line is that report.
+                    let got = match capture_child(
                         &hooked.to_string_lossy(),
                         &["--version"],
                         None,
                         guard_timeout(),
-                    )
-                    .ok()
-                    .map(|s| s.stdout.lines().next().unwrap_or("").trim().to_string())
-                    .unwrap_or_default();
+                    ) {
+                        Capture::Ready(said) => {
+                            said.stdout.lines().next().unwrap_or("").trim().to_string()
+                        }
+                        Capture::Stall(_) | Capture::Failed(_) => String::new(),
+                    };
                     if got == want {
                         Ok(format!("{} is this ljos", hooked.display()))
                     } else {
@@ -45090,9 +45124,10 @@ pub fn held_by_another_message(node: &str, assignee: &str, hold: &Hold, alive: b
 #[must_use]
 pub fn assist_note_line(issue: &str) -> Option<String> {
     let seat = seat_name();
-    // claimdag is a read of the hold. A copy that never exits is skipped:
-    // the note is already in the logbook, and the assist line is optional.
-    if let Ok(got) = run_captured_within(
+    // `claimdag get` reads the hold. On a stall the function reads the tracker
+    // holder next. The note is already in the logbook, and the assist line
+    // stays optional.
+    if let Capture::Ready(got) = capture_child(
         "claimdag",
         &["get", &work_id(issue)],
         None,
@@ -46249,18 +46284,21 @@ fn drop_holds_for_ticket(node: &str) {
 
 /// True when the claim graph currently holds a live claim (`assignee` set)
 /// for `issue`. A `ready` or terminal node, a missing node, or a quiet graph
-/// is `false`.
-fn graph_claimed(issue: &str) -> bool {
+/// is `Ok(false)`. A `claimdag get` stall is the error: that read is not
+/// "not claimed".
+fn graph_claimed(issue: &str) -> Result<bool> {
     let id = work_id(issue);
-    run_captured_within(
+    match capture_child(
         "claimdag",
         &["get", &id],
         None,
         std::time::Duration::from_secs(2),
-    )
-    .ok()
-    .and_then(|said| holder_of(&said.stdout))
-    .is_some()
+    ) {
+        Capture::Ready(said) => Ok(holder_of(&said.stdout).is_some()),
+        Capture::Stall(stall) => Err(anyhow::Error::msg(stall.line)),
+        // A `claimdag get` that exits is not a live claim.
+        Capture::Failed(_) => Ok(false),
+    }
 }
 
 /// The holder `ljos claim` would take over: this seat's record, and either
@@ -51445,20 +51483,21 @@ pub fn sitting_stream_started(
     sections.heading(&mut piece, "recall");
     {
         let _step = preclaim_step("recall");
-        match run_captured_within("vissue", &["recall", issue], None, SITTING_TRACKER_RECALL) {
-            Ok(said) => piece.push_str(&fence_unverified(
+        match capture_child("vissue", &["recall", issue], None, SITTING_TRACKER_RECALL) {
+            Capture::Ready(said) => piece.push_str(&fence_unverified(
                 &format!("tracker text for {issue}"),
                 &said.stdout,
                 SITTING_WIDTH,
             )),
-            Err(e) if call_deadline::stalled(&e.to_string()) => {
+            Capture::Stall(stall) if call_deadline::stalled(&stall.line) => {
                 if pack_link::search_stalled() {
                     note_stalled();
                 } else {
-                    piece.push_str(&format!("recall: {e:#}\n"));
+                    piece.push_str(&format!("recall: {}\n", stall.line));
                 }
             }
-            Err(e) => piece.push_str(&format!("recall: {e:#}\n")),
+            Capture::Stall(stall) => piece.push_str(&format!("recall: {}\n", stall.line)),
+            Capture::Failed(e) => piece.push_str(&format!("recall: {e:#}\n")),
         }
     }
     note_stalled();
@@ -53084,22 +53123,25 @@ next: the finish did not answer in time; check the ticket with `ljos show ID` be
 /// holds it on the tracker, or the claim graph / local hold record still
 /// holds a live claim for it (split-brain after a tracker stamp timeout):
 /// those stay on the ordinary finish path so the claim is released.
-fn unclaimed_open_line(issue: &str) -> Option<String> {
-    let card = tracker_show_json(issue).ok()?;
+/// A `claimdag get` stall is the error.
+fn unclaimed_open_line(issue: &str) -> Result<Option<String>> {
+    let Ok(card) = tracker_show_json(issue) else {
+        return Ok(None);
+    };
     let state = card["state"].as_str().unwrap_or("").trim();
     if state != "TODO" {
-        return None;
+        return Ok(None);
     }
     let claimed = card["claimed_by"]
         .as_str()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    if claimed.is_some() || any_live_hold_on_ticket(issue) || graph_claimed(issue) {
-        return None;
+    if claimed.is_some() || any_live_hold_on_ticket(issue) || graph_claimed(issue)? {
+        return Ok(None);
     }
-    Some(format!(
+    Ok(Some(format!(
         "{issue} is not claimed and stays TODO, so run `ljos sitting {issue}`."
-    ))
+    )))
 }
 
 #[expect(
@@ -53209,7 +53251,7 @@ pub fn finish(
     // nothing. A lesson is still stored: that write is the point of
     // passing one, and the ticket stays open either way.
     if !close {
-        if let Some(line) = unclaimed_open_line(issue) {
+        if let Some(line) = unclaimed_open_line(issue)? {
             if let Some(text) = lesson.map(str::trim).filter(|text| !text.is_empty()) {
                 let mut out = String::new();
                 for claim in lesson_claims(text) {
@@ -62672,7 +62714,8 @@ fn capture_timed_out(err: &anyhow::Error) -> bool {
 ///
 /// The child leads its own process group. A grandchild left on a pipe,
 /// or one that `setsid` was not used for, is stopped with the child, so
-/// the wait ends when the deadline does.
+/// the wait ends when the deadline does. A spent tool bound records the
+/// stall line this function returns.
 fn output_within(
     mut cmd: std::process::Command,
     stdin: Option<&[u8]>,
@@ -62682,13 +62725,12 @@ fn output_within(
     use std::process::Stdio;
     let (program, argv) = command_argv(&cmd);
     let cap = call_deadline::timeout();
-    let shared = deadline >= cap
+    let requested = deadline;
+    let shared = requested >= cap
         && wall_left().map(|left| left >= cap).unwrap_or(true)
         && !tool_bound::armed();
-    if let Some(left) = wall_left() {
-        deadline = deadline.min(left);
-    }
-    deadline = deadline.min(cap).max(std::time::Duration::from_millis(1));
+    let limit = attempt_limit(requested);
+    deadline = limit.wait;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -62756,13 +62798,17 @@ fn output_within(
                 if let Some(task) = stdin_task {
                     let _ = join_soon(task);
                 }
-                if shared {
-                    call_deadline::stop(&call_deadline::stall_line(&program, &argv, deadline));
+                let line = call_deadline::stall_line(&program, &argv, deadline);
+                // `attempt_limit` reads the bound before the wait.
+                // A bound that reaches zero during the wait is spent too.
+                // `failure()` stores this same line.
+                if limit.tool_spent || tool_bound_is_spent() {
+                    tool_bound::mark_failed(line.clone());
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    call_deadline::stall_line(&program, &argv, deadline),
-                ));
+                if shared {
+                    call_deadline::stop(&line);
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, line));
             }
             Ok(None) => {
                 call_deadline::note_waiting(&waited, started, &mut noted);
@@ -62898,6 +62944,128 @@ fn tool_children_shielded() -> bool {
     TOOL_CHILD_SHIELD.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Which clock ended a child that did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FiredClock {
+    /// The caller deadline or the call cap ended the wait.
+    /// The bound is unarmed, or tool time is left.
+    Child,
+    /// `wall_left` was the shorter wait, or the backoff plus the caller
+    /// deadline exceeded `wall_left`.
+    /// The final stall also sets `Spent` when the bound reached zero during
+    /// the wait.
+    /// `tool_bound::remaining` can stay above zero.
+    /// `tool_bound::mark_failed` runs when that remaining time is zero.
+    Spent,
+}
+
+/// A child that did not finish, and the clock that ended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildStall {
+    pub line: String,
+    pub clock: FiredClock,
+}
+
+/// What [`capture_child`] ended as.
+///
+/// A stall is its own variant, so a caller matches it.
+#[derive(Debug)]
+#[must_use = "a stall has to be matched; Result::ok drops an Err"]
+pub(crate) enum Capture {
+    Ready(Said),
+    Stall(ChildStall),
+    Failed(anyhow::Error),
+}
+
+impl Capture {
+    fn into_result(self) -> Result<Said> {
+        match self {
+            Capture::Ready(said) => Ok(said),
+            Capture::Stall(stall) => Err(anyhow::Error::msg(stall.line)),
+            Capture::Failed(err) => Err(err),
+        }
+    }
+}
+
+/// How long this attempt waits, and which clock sets that wait.
+struct AttemptLimit {
+    wait: std::time::Duration,
+    clock: FiredClock,
+    /// The tool bound is the clock. A shorter child deadline leaves this false.
+    tool_spent: bool,
+}
+
+/// `requested` is the caller's deadline. `wall_left` already includes
+/// `tool_bound::remaining`. The child clock wins when that deadline is
+/// the shorter one.
+fn attempt_limit(requested: std::time::Duration) -> AttemptLimit {
+    let cap = call_deadline::timeout();
+    let tool = tool_bound::remaining();
+    let wall = wall_left();
+    let mut wait = requested.min(cap);
+    let mut clock = FiredClock::Child;
+    let mut tool_spent = false;
+    if let Some(left) = wall {
+        if left < wait {
+            wait = left;
+            let tool_is_min = tool.is_some_and(|left_tool| {
+                left_tool <= left.saturating_add(std::time::Duration::from_millis(2))
+            });
+            clock = FiredClock::Spent;
+            tool_spent = tool_bound::armed() && tool_is_min;
+        }
+    }
+    AttemptLimit {
+        wait: wait.max(std::time::Duration::from_millis(1)),
+        clock,
+        tool_spent,
+    }
+}
+
+/// `wall_left` can fund `backoff` plus another try of `requested`.
+fn retry_has_room(requested: std::time::Duration, backoff: std::time::Duration) -> bool {
+    let left = wall_left().unwrap_or(std::time::Duration::MAX);
+    left >= backoff.saturating_add(requested)
+}
+
+/// An armed tool bound whose `tool_bound::remaining` is zero.
+fn tool_bound_is_spent() -> bool {
+    tool_bound::armed() && tool_bound::remaining().is_some_and(|left| left.is_zero())
+}
+
+/// Record a spent tool bound, and exit on `stall` only for the CLI.
+///
+/// `call_deadline::stop` runs when `exit_cli` is set and no tool bound is armed.
+/// `tool_bound::mark_failed` runs when `tool_spent` is set.
+fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture {
+    if tool_spent {
+        tool_bound::mark_failed(stall.line.clone());
+    }
+    if exit_cli && !tool_bound::armed() {
+        call_deadline::stop(&stall.line);
+    }
+    Capture::Stall(stall)
+}
+
+/// The CLI exits on a tracker write that did not land, and on a wait that
+/// was the shared call cap.
+/// An armed tool bound returns the stall.
+/// A thread wall skips the retry when `wall_left` is shorter than the wait,
+/// the minimum of the caller deadline and the call cap.
+/// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s), so that
+/// wait is the call cap.
+/// Unarmed, this exit then sees the first attempt's line.
+fn cli_exits_on_stall(line: &str, requested: std::time::Duration) -> bool {
+    if tool_bound::armed() {
+        return false;
+    }
+    if line.contains("the tracker was not written") || line.contains("the note was not written") {
+        return true;
+    }
+    let cap = call_deadline::timeout();
+    requested >= cap && wall_left().map(|left| left >= cap).unwrap_or(true)
+}
+
 /// [`run_captured_as`] that stops the child at `deadline`. Stdout and
 /// stderr are drained while it runs, so a full pipe cannot stall it
 /// past the wait.
@@ -62905,24 +63073,47 @@ fn run_captured_within(
     bin: &str,
     args: &[impl AsRef<str>],
     identity: Option<&str>,
-    mut deadline: std::time::Duration,
+    deadline: std::time::Duration,
 ) -> Result<Said> {
+    capture_child(bin, args, identity, deadline).into_result()
+}
+
+/// [`run_captured_within`] as a [`Capture`]. Callers match [`Capture::Stall`]
+/// instead of dropping it with `Result::ok`.
+fn capture_child(
+    bin: &str,
+    args: &[impl AsRef<str>],
+    identity: Option<&str>,
+    requested: std::time::Duration,
+) -> Capture {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    check_vissue_note(bin, args)?;
+    if let Err(err) = check_vissue_note(bin, args) {
+        return Capture::Failed(err);
+    }
     if tool_bound::armed() {
         tool_bound::note(bin);
         if let Some(line) = tool_bound::failure() {
-            bail!(line);
+            return Capture::Failed(anyhow::anyhow!(line));
+        }
+        if tool_bound_is_spent() {
+            let line = format!("{bin} timed out");
+            return settle_stall(
+                ChildStall {
+                    line,
+                    clock: FiredClock::Spent,
+                },
+                true,
+                false,
+            );
         }
     }
-    let cap = call_deadline::timeout();
-    let caller = deadline;
-    if let Some(left) = wall_left() {
-        deadline = deadline.min(left).max(std::time::Duration::from_millis(1));
-    }
-    deadline = deadline.min(cap).max(std::time::Duration::from_millis(1));
-    let path = which::which(bin).with_context(|| format!("{bin} not on PATH"))?;
+    let path = match which::which(bin) {
+        Ok(path) => path,
+        Err(err) => {
+            return Capture::Failed(anyhow::Error::from(err).context(format!("{bin} not on PATH")));
+        }
+    };
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -62974,18 +63165,27 @@ fn run_captured_within(
     let mut retries = 0usize;
     let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     'attempt: loop {
-        let mut child = cmd
+        let limit = attempt_limit(requested);
+        let deadline = limit.wait;
+        let mut child = match cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("{bin}: could not start"))?;
+        {
+            Ok(child) => child,
+            Err(err) => {
+                return Capture::Failed(
+                    anyhow::Error::from(err).context(format!("{bin}: could not start")),
+                );
+            }
+        };
         let mut out_pipe = match child.stdout.take() {
             Some(pipe) => pipe,
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("{bin}: no stdout");
+                return Capture::Failed(anyhow::anyhow!("{bin}: no stdout"));
             }
         };
         let mut err_pipe = match child.stderr.take() {
@@ -62993,7 +63193,7 @@ fn run_captured_within(
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("{bin}: no stderr");
+                return Capture::Failed(anyhow::anyhow!("{bin}: no stderr"));
             }
         };
         let out_task = std::thread::spawn(move || {
@@ -63016,23 +63216,55 @@ fn run_captured_within(
                     stop_captured(&mut child, true);
                     let _ = join_soon(out_task);
                     let _ = join_soon(err_task);
-                    if tool_bound::armed() {
+                    // The tool bound was the clock. Record it and return.
+                    // A retry would start after the bound is already spent.
+                    if limit.tool_spent {
                         let line = format!("{bin} timed out");
-                        tool_bound::mark_failed(line.clone());
-                        bail!(line);
+                        return settle_stall(
+                            ChildStall {
+                                line,
+                                clock: FiredClock::Spent,
+                            },
+                            true,
+                            false,
+                        );
                     }
-                    if retryable && retries < 2 {
+                    // `FiredClock::Child` is the retry arm.
+                    // A thread wall skips this retry when `wall_left` is
+                    // shorter than the wait.
+                    // That wait is the minimum of the caller deadline and
+                    // the call cap.
+                    // For `run_captured` the request is `CAPTURE_DEADLINE`
+                    // (180 s), so the wait is the call cap.
+                    if limit.clock == FiredClock::Child && retryable && retries < 2 {
                         if tracker_note_already_written(args) {
-                            return Ok(Said {
+                            return Capture::Ready(Said {
                                 stdout: String::new(),
                                 stderr: String::new(),
                             });
                         }
                         let backoff = std::time::Duration::from_millis(120 * (1u64 << retries));
+                        // The next attempt reads `wall_left` again.
+                        // This attempt is the last one when the backoff plus
+                        // the caller deadline exceeds `wall_left`.
+                        // `tool_bound::mark_failed` runs when
+                        // `tool_bound::remaining` is zero.
+                        if !retry_has_room(requested, backoff) {
+                            let line = format!("{bin} timed out");
+                            return settle_stall(
+                                ChildStall {
+                                    line,
+                                    clock: FiredClock::Spent,
+                                },
+                                tool_bound_is_spent(),
+                                false,
+                            );
+                        }
+                        let next = attempt_limit(requested);
                         if retry_start
                             .elapsed()
                             .saturating_add(backoff)
-                            .saturating_add(deadline)
+                            .saturating_add(next.wait)
                             <= retry_budget
                         {
                             retries += 1;
@@ -63045,20 +63277,24 @@ fn run_captured_within(
                     } else {
                         call_deadline::stall_line(bin, &words, deadline)
                     };
-                    // The tracker write did not happen. Exit here, before any
-                    // id is printed, so stdout stays empty and the status is
-                    // a failure. A later `?` used to be able to print and return.
-                    if line.contains("the tracker was not written")
-                        || line.contains("the note was not written")
-                    {
-                        call_deadline::stop(&line);
-                    }
-                    let capped =
-                        caller >= cap && wall_left().map(|left| left >= cap).unwrap_or(true);
-                    if capped {
-                        call_deadline::stop(&line);
-                    }
-                    bail!(line);
+                    // A tracker write that did not land exits on the CLI, before
+                    // any id is printed. An armed tool bound returns the stall.
+                    // The bound is read again here: a wait that started with
+                    // time left can reach zero before the child is reaped.
+                    let tool_spent = tool_bound_is_spent();
+                    let clock = if tool_spent {
+                        FiredClock::Spent
+                    } else {
+                        limit.clock
+                    };
+                    return settle_stall(
+                        ChildStall {
+                            line: line.clone(),
+                            clock,
+                        },
+                        tool_spent,
+                        cli_exits_on_stall(&line, requested),
+                    );
                 }
                 Ok(None) => {
                     call_deadline::note_waiting(&waited, started, &mut noted);
@@ -63068,7 +63304,7 @@ fn run_captured_within(
                     stop_captured(&mut child, true);
                     let _ = join_soon(out_task);
                     let _ = join_soon(err_task);
-                    bail!("{bin}: {e}");
+                    return Capture::Failed(anyhow::anyhow!("{bin}: {e}"));
                 }
             }
         };
@@ -63076,15 +63312,21 @@ fn run_captured_within(
         let stderr = String::from_utf8_lossy(&take_output(err_task, &mut child)).into_owned();
         if !status.success() {
             let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-            bail!("{}", tool_failure(bin, &status, &stdout, &stderr));
+            return Capture::Failed(anyhow::anyhow!(tool_failure(
+                bin, &status, &stdout, &stderr
+            )));
         }
         let stdout = if bin == "ljos-consensus" && args.iter().any(|a| a.as_ref() == "--capnp") {
-            decode_consensus_capnp_step(args, &stdout_bytes)
-                .with_context(|| format!("{bin}: invalid Cap'n Proto output"))?
+            match decode_consensus_capnp_step(args, &stdout_bytes)
+                .with_context(|| format!("{bin}: invalid Cap'n Proto output"))
+            {
+                Ok(text) => text,
+                Err(err) => return Capture::Failed(err),
+            }
         } else {
             String::from_utf8_lossy(&stdout_bytes).into_owned()
         };
-        return Ok(Said { stdout, stderr });
+        return Capture::Ready(Said { stdout, stderr });
     }
 }
 
@@ -63997,7 +64239,9 @@ const BATCH_SSH: &str = r#"c=$(git config --get core.sshCommand) && [ -n "$c" ] 
 /// [`std::process::Command::output`], stopped at the call deadline.
 /// A wall or a tool budget, when one is armed, is the shorter of the two.
 /// The child and its process group are killed. With no shorter budget the
-/// stall line is printed and the process exits.
+/// stall line is printed and the process exits. `hook budget spent` is the
+/// line when a thread wall is the shorter clock. The call cap, with tool
+/// time left, returns the stall line.
 pub(crate) fn bounded_output(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
@@ -64005,18 +64249,6 @@ pub(crate) fn bounded_output(
     use std::process::Stdio;
 
     let (program, argv) = command_argv(cmd);
-    let timed_out = || {
-        let msg = if tool_bound::armed() {
-            let line = format!("{program} timed out");
-            tool_bound::mark_failed(line.clone());
-            line
-        } else if wall_left().is_some() {
-            "hook budget spent".to_string()
-        } else {
-            call_deadline::stall_line(&program, &argv, call_deadline::timeout())
-        };
-        std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
-    };
     if tool_bound::armed() {
         tool_bound::note(&program);
         if let Some(line) = tool_bound::failure() {
@@ -64024,11 +64256,27 @@ pub(crate) fn bounded_output(
         }
     }
     let cap = call_deadline::timeout();
+    let limit = attempt_limit(cap);
     let shared = wall_left().is_none() && !tool_bound::armed();
-    let left = wall_left()
-        .unwrap_or(cap)
-        .min(cap)
-        .max(std::time::Duration::from_millis(1));
+    let left = limit.wait;
+    let clock = limit.clock;
+    let tool_spent_at_start = limit.tool_spent;
+    let timed_out = || {
+        // `tool_spent_at_start` is set when the tool bound was the shorter
+        // clock before the child started. `tool_bound_is_spent` reads the
+        // bound after the wait.
+        let tool_spent = tool_spent_at_start || tool_bound_is_spent();
+        let msg = if tool_spent {
+            let line = format!("{program} timed out");
+            tool_bound::mark_failed(line.clone());
+            line
+        } else if clock == FiredClock::Spent {
+            "hook budget spent".to_string()
+        } else {
+            call_deadline::stall_line(&program, &argv, cap)
+        };
+        std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
+    };
     if wall_left().is_some_and(|left| left.is_zero()) {
         return Err(timed_out());
     }

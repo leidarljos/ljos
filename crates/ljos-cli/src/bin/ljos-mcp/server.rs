@@ -6080,10 +6080,11 @@ impl ServerHandler for LjosServer {
         let response = plain_arguments(&name, response);
         if let Some(line) = ljos_cli::tool_bound::failure() {
             // A `ljos_finish` error carries the `next:` line that names
-            // `ljos_show`. `bound_call_error` appends `next_step`. A success
-            // keeps its answer, including a quiet-graph finish whose
-            // local-claim line is already written. `failure()` can stay set
-            // on that success.
+            // `ljos_show`. `bound_call_error` appends `next_step`. A child
+            // stall is already an error from `finish`, so it is not a success
+            // here. A success keeps its answer, including a quiet-graph finish
+            // whose local-claim line is already written. `failure()` can stay
+            // set on that success.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,

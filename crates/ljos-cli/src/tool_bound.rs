@@ -75,6 +75,17 @@ struct State {
     pack: Arc<PackFlags>,
     degraded_said: AtomicBool,
     degraded_line: Mutex<Option<String>>,
+    /// Set by [`Ticket::expire`].
+    /// `remaining` reads zero once this is set.
+    #[cfg(test)]
+    expired: AtomicBool,
+    /// How many `remaining` reads have used the clock since `arm`.
+    #[cfg(test)]
+    reads: AtomicUsize,
+    /// `0` keeps the clock.
+    /// A later read at this count waits for `expire`.
+    #[cfg(test)]
+    hold_after: AtomicUsize,
 }
 
 fn fresh(deadline: Instant, stage: String) -> Arc<State> {
@@ -85,6 +96,12 @@ fn fresh(deadline: Instant, stage: String) -> Arc<State> {
         pack: Arc::new(PackFlags::new()),
         degraded_said: AtomicBool::new(false),
         degraded_line: Mutex::new(None),
+        #[cfg(test)]
+        expired: AtomicBool::new(false),
+        #[cfg(test)]
+        reads: AtomicUsize::new(0),
+        #[cfg(test)]
+        hold_after: AtomicUsize::new(0),
     })
 }
 
@@ -117,6 +134,20 @@ impl Ticket {
     #[must_use]
     pub fn bind(self) -> ThreadGuard {
         bind_thread(self.0)
+    }
+}
+
+#[cfg(test)]
+impl Ticket {
+    /// `remaining` reads zero after this.
+    pub(crate) fn expire(&self) {
+        self.0.expired.store(true, Ordering::Release);
+    }
+
+    /// The `nth` `remaining` read waits until `expire`, then reads zero.
+    /// Earlier reads keep the clock.
+    pub(crate) fn hold_after(&self, nth: usize) {
+        self.0.hold_after.store(nth, Ordering::Release);
     }
 }
 
@@ -172,7 +203,32 @@ pub fn deadline_instant() -> Option<Instant> {
 /// Time left in the call. `None` outside a tool call.
 #[must_use]
 pub fn remaining() -> Option<Duration> {
+    #[cfg(test)]
+    if let Some(zero) = forced_remaining() {
+        return Some(zero);
+    }
     deadline_instant().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
+/// `Some` when a test has expired this bound. `None` keeps the clock.
+#[cfg(test)]
+fn forced_remaining() -> Option<Duration> {
+    let state = current()?;
+    if state.expired.load(Ordering::Acquire) {
+        return Some(Duration::ZERO);
+    }
+    let read = state.reads.fetch_add(1, Ordering::Relaxed) + 1;
+    let hold_after = state.hold_after.load(Ordering::Acquire);
+    if hold_after > 0 && read >= hold_after {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !state.expired.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if state.expired.load(Ordering::Acquire) {
+            return Some(Duration::ZERO);
+        }
+    }
+    None
 }
 
 /// The bound on this task, so a blocking thread can take it with it.

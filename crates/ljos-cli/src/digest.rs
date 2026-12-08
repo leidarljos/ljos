@@ -838,13 +838,17 @@ fn collect_deeds(accessions: &[String], window: &Window, rows: &mut Vec<Row>) ->
         if !seen.insert(accession.clone()) {
             continue;
         }
-        let Ok(said) = crate::run_captured_within(
+        let said = match crate::capture_child(
             "deedar",
             &["evidence", accession.as_str()],
             None,
             DEED_READ,
-        ) else {
-            continue;
+        ) {
+            crate::Capture::Ready(said) => said,
+            crate::Capture::Stall(stall) => return format!("{}\n", stall.line),
+            // The digest moves on to the next deed when `deedar evidence` refuses.
+            // The other rows stay.
+            crate::Capture::Failed(_) => continue,
         };
         let Some(ev) = crate::deed_event(accession, &said.stdout, crate::local_offset) else {
             continue;

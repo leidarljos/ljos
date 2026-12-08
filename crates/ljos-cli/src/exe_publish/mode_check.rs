@@ -205,7 +205,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/ljos-cli/src/lib.rs",
-        "run_captured_within",
+        "capture_child",
         1,
         "runs a resolved testable program",
     ),
