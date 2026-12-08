@@ -5391,16 +5391,21 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if ljos_cli::hook_twin(&call, &input) {
         return Ok(());
     }
-    if matches!(call.event.as_str(), "UserPromptSubmit" | "PostToolUse") {
-        if ljos_cli::hook_already_running(&call, &input) {
-            if ljos_cli::replays_its_copy(&call) {
-                let wait = std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS);
-                if let Some(answer) = ljos_cli::replay_hook_answer(&call, &input, wait) {
-                    ljos_cli::emit_raw!("{answer}");
-                }
+    if matches!(call.event.as_str(), "UserPromptSubmit" | "PostToolUse")
+        && ljos_cli::hook_already_running(&call, &input)
+    {
+        if ljos_cli::replays_its_copy(&call) {
+            let wait = std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS);
+            if let Some(answer) = ljos_cli::replay_hook_answer(&call, &input, wait) {
+                ljos_cli::emit_raw!("{answer}");
             }
-            return Ok(());
         }
+        return Ok(());
+    }
+    if matches!(
+        call.event.as_str(),
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure"
+    ) {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS));
             // Taking the lock waits out an answer being written.

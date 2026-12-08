@@ -4009,20 +4009,27 @@ pub(crate) fn ancestry() -> Vec<(u32, String)> {
     {
         return chain;
     }
+    if std::env::var_os("LJOS_IN_HOOK").is_some() {
+        static HOOK_ANCESTRY: std::sync::OnceLock<Vec<(u32, String)>> = std::sync::OnceLock::new();
+        return HOOK_ANCESTRY.get_or_init(walk_ancestry).clone();
+    }
+    walk_ancestry()
+}
+
+fn walk_ancestry() -> Vec<(u32, String)> {
     let mut out = Vec::new();
-    let mut pid = std::process::id();
+    let Some((mut ppid, _)) = parent_and_comm(std::process::id()) else {
+        return out;
+    };
     for _ in 0..32 {
-        let Some((ppid, _)) = parent_and_comm(pid) else {
-            break;
-        };
         if ppid <= 1 {
             break;
         }
-        let Some((_, comm)) = parent_and_comm(ppid) else {
+        let Some((next_ppid, comm)) = parent_and_comm(ppid) else {
             break;
         };
         out.push((ppid, comm));
-        pid = ppid;
+        ppid = next_ppid;
     }
     out
 }
@@ -10940,8 +10947,7 @@ pub fn failure_note(call: &HookCall, error: &str, limit: usize) -> (String, Vec<
     let pool = u32::try_from(limit.max(1) * POOL_PER_SHOWN).unwrap_or(u32::MAX);
     let Ok(hits) = with_pack_timeout(HOOK_RERANK_BUDGET_MS, || {
         packset_search_relevant(&cue, pool)
-    })
-    .or_else(|_| packset_search_relevant(&cue, pool)) else {
+    }) else {
         return (String::new(), Vec::new());
     };
     let subject = without_failure_words(&cue);
@@ -58096,7 +58102,10 @@ fn record_held_at(id: &str, atom: &impl Claim, now: &str) {
         record_origin(id, None);
         return;
     }
-    record_origin(id, Some(stored_by(atom)));
+    stored_origins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.to_string(), Some(stored_by(atom)));
     note_own_seat(id, atom);
     let field = |name: &str| {
         atom.field(name)
@@ -58146,18 +58155,24 @@ fn substituted(h: &Hit) -> bool {
 /// token, and clear the person otherwise. One proof for the whole list.
 fn record_listed_origins(atoms: &[impl Claim]) {
     let proven = pack().ok().is_some_and(|client| pack_proven(&client));
+    let now = now_utc();
     for atom in atoms {
-        record_listed(atom, proven);
+        record_listed_at(atom, proven, &now);
     }
 }
 
 /// Record `atom`'s origin when `proven`, or clear the person for its id.
 fn record_listed(atom: &impl Claim, proven: bool) {
+    record_listed_at(atom, proven, &now_utc());
+}
+
+/// Record `atom`'s origin at `now` when `proven`, or clear the person for its id.
+fn record_listed_at(atom: &impl Claim, proven: bool, now: &str) {
     let Some(id) = atom.field("id").and_then(Value::as_str) else {
         return;
     };
     if proven {
-        keep_origin(atom);
+        record_held_at(id, atom, now);
     } else {
         unrecord_person(id);
     }
@@ -58167,12 +58182,13 @@ fn record_listed(atom: &impl Claim, proven: bool) {
 /// its id. A row with no origin, a null one or an empty one is an
 /// agent's, as [`stored_by`] reads it, and overwrites a person recorded
 /// before: an older packsetd lists a stored row without its origin.
+#[cfg(test)]
 pub(crate) fn keep_origin(atom: &impl Claim) {
     keep_origin_at(atom, &now_utc());
 }
 
-/// [`keep_origin`] at `now`, for a pass over a listing that reads the
-/// clock once.
+/// Record the stored origin of `atom` at `now`, for a pass over a
+/// listing that reads the clock once.
 fn keep_origin_at(atom: &impl Claim, now: &str) {
     if let Some(id) = atom.field("id").and_then(Value::as_str) {
         record_held_at(id, atom, now);
@@ -58487,37 +58503,45 @@ fn unverified_note_hit(h: &Hit) -> bool {
     kind != "lesson" && !person_origin(h)
 }
 
-/// Seats recorded for atom ids this process listed. `true` when
-/// `source.seat` is the seat now reading.
-fn own_seats() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, bool>> {
-    static OWN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, bool>>> =
+/// Writer seats (`source.seat`) recorded for atom ids this process listed.
+fn own_seats() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, String>> {
+    static OWN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
         std::sync::OnceLock::new();
     OWN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 fn recorded_own(id: &str) -> bool {
-    own_seats()
+    let writer = own_seats()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(id)
-        .copied()
-        .unwrap_or(false)
+        .cloned();
+    writer.is_some_and(|seat| !seat.is_empty() && seat == seat_name())
 }
 
-/// Record whether `atom` was written by the seat now reading. `source.seat`
-/// is the pack's record of the writer. The seat entity is the writer's too,
-/// and is not read.
+/// Record the seat that wrote `atom` (`source.seat`). Comparing against
+/// [`seat_name`] happens only when an agent-derived preference hit is
+/// checked, never once per atom across the workspace listing. The seat
+/// entity is the writer's too, and is not read.
 fn note_own_seat(id: &str, atom: &impl Claim) {
-    let own = atom
+    let seat = atom
         .field("source")
         .and_then(|source| source.get("seat"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|seat| !seat.is_empty() && seat == seat_name());
-    own_seats()
+        .filter(|seat| !seat.is_empty())
+        .map(str::to_string);
+    let mut map = own_seats()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(id.to_string(), own);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match seat {
+        Some(seat) => {
+            map.insert(id.to_string(), seat);
+        }
+        None => {
+            map.remove(id);
+        }
+    }
 }
 
 /// A preference this seat stored under its own name. The origin stays
@@ -65164,6 +65188,56 @@ mod tests {
             own_weight > other_weight,
             "own {own_weight} did not outrank the other seat {other_weight}"
         );
+    }
+
+    /// Listing origins records each atom's `source.seat` without baking in the
+    /// calling seat at list time, so checking a preference compares against the
+    /// current seat instead of resolving `seat_name()` for every listed atom.
+    #[test]
+    fn note_own_seat_compares_against_current_seat_on_preference_check() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let state = tempfile::tempdir().unwrap();
+        let pref_alpha = serde_json::json!({
+            "id": "a1phapref00000000000000000000001",
+            "kind": "preference",
+            "text": "Run fmt before pushing a release branch.",
+            "origin": "agent-derived",
+            "source": {"seat": "seat-alpha", "basis": "agent"},
+            "entities": ["horizon:standing"],
+        });
+        let pref_beta = serde_json::json!({
+            "id": "be7apref000000000000000000000001",
+            "kind": "preference",
+            "text": "Run clippy with warnings denied before tagging.",
+            "origin": "agent-derived",
+            "source": {"seat": "seat-beta", "basis": "agent"},
+            "entities": ["horizon:standing"],
+        });
+        {
+            let _env = HoldEnv::set(&[
+                ("XDG_STATE_HOME", state.path().to_str().unwrap()),
+                ("LJOS_SEAT", "seat-alpha"),
+            ]);
+            keep_origin(&pref_alpha);
+            keep_origin(&pref_beta);
+        }
+        let hit_alpha = atom_as_hit(&pref_alpha).unwrap();
+        let hit_beta = atom_as_hit(&pref_beta).unwrap();
+        {
+            let _env = HoldEnv::set(&[
+                ("XDG_STATE_HOME", state.path().to_str().unwrap()),
+                ("LJOS_SEAT", "seat-beta"),
+            ]);
+            assert!(
+                !shown_on_prompt(&hit_alpha),
+                "listing-time seat should not be baked into own_seats"
+            );
+            assert!(
+                shown_on_prompt(&hit_beta),
+                "current seat's preference should be admitted after listing"
+            );
+        }
     }
 
     /// A note's bracket label reads its true origin, not the forgeable
@@ -91527,6 +91601,43 @@ lesson, due yesterday, seat ada
         assert!(note.contains("edition2024 manifest"), "{note}");
         assert!(note.contains("shown 1 of 1"), "{note}");
         assert!(!note.contains("Always run the test build"), "{note}");
+    }
+
+    /// When the bounded failure search fails, `failure_note` returns empty
+    /// instead of firing a second unbounded search past the hook deadline.
+    #[test]
+    fn a_failed_tool_does_not_retry_search_after_failure() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let runtime = tempfile::tempdir().unwrap();
+        let _hold = HoldEnv::set(&[("XDG_RUNTIME_DIR", runtime.path().to_str().unwrap())]);
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            if !stub_showed_token(req) {
+                return (401, r#"{"error":"token"}"#.into());
+            }
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("/v1/search") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return (500, r#"{"error":"busy"}"#.into());
+            }
+            (404, r#"{"error":"missing"}"#.into())
+        });
+        let _pack = PackUrl::set(&url);
+        let call = HookCall {
+            event: "PostToolUseFailure".into(),
+            cue: "cargo test".into(),
+            session: Some("no-retry-fail".into()),
+            shape: HookShape::default(),
+        };
+        let (note, ids) = failure_note(&call, "E500: backend busy on search", 3);
+        assert!(note.is_empty() && ids.is_empty(), "{note}");
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "failure_note retried the search after the bounded call failed"
+        );
     }
 
     /// A compaction forgets which memories the conversation was handed, so
