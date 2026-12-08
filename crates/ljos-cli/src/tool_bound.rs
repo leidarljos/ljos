@@ -5,16 +5,87 @@
 //! 30 seconds. `LJOS_MCP_TIMEOUT_MS` is milliseconds. `LJOS_MCP_TIMEOUT` is
 //! whole seconds and is used when the millisecond form is unset.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The bound when neither environment variable is set.
 pub const DEFAULT: Duration = Duration::from_secs(30);
 
+/// `PACK_QUIET`, `QUIET_HELD` and `PACK_TIMED_OUT` for one call.
+///
+/// `enter` is the first guard of a pile: it clears a quiet read and a
+/// timeout already seen. `leave` clears them when the last guard drops.
+pub(crate) struct PackFlags {
+    quiet: AtomicBool,
+    held: AtomicUsize,
+    timed_out: AtomicBool,
+}
+
+impl PackFlags {
+    pub(crate) const fn new() -> Self {
+        Self {
+            quiet: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn enter(&self) {
+        if self.held.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.quiet.store(false, Ordering::Relaxed);
+            self.timed_out.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn leave(&self) {
+        if self.held.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.quiet.store(false, Ordering::Relaxed);
+            self.timed_out.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn holding(&self) -> bool {
+        self.held.load(Ordering::Relaxed) > 0
+    }
+
+    pub(crate) fn quiet(&self) -> bool {
+        self.holding() && self.quiet.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_quiet(&self) {
+        if self.holding() {
+            self.quiet.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_timeout(&self) {
+        self.timed_out.store(true, Ordering::Relaxed);
+    }
+}
+
 struct State {
     deadline: Instant,
     stage: Mutex<String>,
     failed: Mutex<Option<String>>,
+    pack: Arc<PackFlags>,
+    degraded_said: AtomicBool,
+    degraded_line: Mutex<Option<String>>,
+}
+
+fn fresh(deadline: Instant, stage: String) -> Arc<State> {
+    Arc::new(State {
+        deadline,
+        stage: Mutex::new(stage),
+        failed: Mutex::new(None),
+        pack: Arc::new(PackFlags::new()),
+        degraded_said: AtomicBool::new(false),
+        degraded_line: Mutex::new(None),
+    })
 }
 
 tokio::task_local! {
@@ -167,13 +238,38 @@ pub fn timeout_line() -> String {
     format!("{what} timed out")
 }
 
+/// The pack flags for this call. `None` outside a tool call.
+pub(crate) fn pack_flags() -> Option<Arc<PackFlags>> {
+    current().map(|state| Arc::clone(&state.pack))
+}
+
+/// Record `line` for this call. False when no call is bound, or this call
+/// already recorded one.
+pub(crate) fn note_degraded(line: &str) -> bool {
+    let Some(state) = current() else {
+        return false;
+    };
+    if state.degraded_said.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    *locked(&state.degraded_line) = Some(line.to_string());
+    true
+}
+
+/// Whether this call already recorded a degraded line.
+pub(crate) fn degraded_said() -> bool {
+    current().is_some_and(|state| state.degraded_said.load(Ordering::Relaxed))
+}
+
+/// The degraded line this call recorded.
+#[must_use]
+pub fn degraded_line() -> Option<String> {
+    current().and_then(|state| locked(&state.degraded_line).clone())
+}
+
 /// Run `fut` inside a fresh bound named `tool`.
 pub async fn scope<F: std::future::Future>(tool: &str, fut: F) -> F::Output {
-    let state = Arc::new(State {
-        deadline: Instant::now() + budget(),
-        stage: Mutex::new(tool.to_string()),
-        failed: Mutex::new(None),
-    });
+    let state = fresh(Instant::now() + budget(), tool.to_string());
     CALL.scope(state, fut).await
 }
 
@@ -205,11 +301,7 @@ pub(crate) fn disarm() {
 #[cfg(test)]
 #[must_use]
 pub(crate) fn arm(total: Duration) -> ThreadGuard {
-    bind_thread(Arc::new(State {
-        deadline: Instant::now() + total,
-        stage: Mutex::new(String::new()),
-        failed: Mutex::new(None),
-    }))
+    bind_thread(fresh(Instant::now() + total, String::new()))
 }
 
 #[cfg(test)]

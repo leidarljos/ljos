@@ -3636,7 +3636,7 @@ impl LjosServer {
         ljos_cli::bookkeep::remember_issue(&issue);
         Ok(Json(Said {
             text: format!("{preface}{sat}"),
-            aside: None,
+            aside: ljos_cli::tool_bound::degraded_line(),
         }))
     }
 

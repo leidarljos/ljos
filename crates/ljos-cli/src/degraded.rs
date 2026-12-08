@@ -5,6 +5,10 @@
 //! this machine, and the command prints one line on stderr, whichever call
 //! site met the failure first and however many times it retried. The line
 //! is the same in every command and names `ljos doctor`.
+//!
+//! A bound MCP call records that same line on the call's `tool_bound`
+//! scope and prints it once for the call. `ljos_sitting` returns the
+//! recorded line in `aside`. The next call starts with a clear scope.
 
 use std::cell::Cell;
 
@@ -113,17 +117,32 @@ thread_local! {
 
 /// Print the line for `state` on stderr, unless this command already said
 /// one. The first state wins. Returns whether it printed.
+///
+/// A bound call records the line on that call before printing. A second
+/// `say` in the same call returns false. The thread-local below is the
+/// path for a command, which binds no call.
 pub fn say(state: State) -> bool {
+    let line = state.line();
+    if crate::tool_bound::armed() {
+        if !crate::tool_bound::note_degraded(line) {
+            return false;
+        }
+        say!("{}", line);
+        return true;
+    }
     if SAID.with(|said| said.replace(true)) {
         return false;
     }
-    say!("{}", state.line());
+    say!("{}", line);
     true
 }
 
 /// Whether this command has already said a degraded line.
 #[must_use]
 pub fn said() -> bool {
+    if crate::tool_bound::armed() {
+        return crate::tool_bound::degraded_said();
+    }
     SAID.with(Cell::get)
 }
 

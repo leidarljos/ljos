@@ -11,8 +11,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -985,23 +983,38 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
 // the stop, each ask waited the whole budget and the command sat for the
 // sum. Dropping the guard clears it, so a later call can try the pack again.
 //
-// Unit tests share one process and run on many threads. A silent pack on
-// one thread is not the next thread's pack, so the flag stays on the
-// thread that saw it. A command or an MCP call keeps the flag for the
-// process, so a task that resumes on another worker still skips the second wait.
+// `PACK_QUIET`, `QUIET_HELD` and `PACK_TIMED_OUT` live on the `tool_bound`
+// scope while a call is bound, so one MCP tool call sees its own pack.
+// A command binds no scope, and those flags stay on the process for that
+// command. A task that resumes on another worker still sees the call's
+// flags, because `Ticket::bind` puts the same scope on the worker.
+//
+// Unit tests share one process and run on many threads, and a test that
+// binds no scope still needs a flag per thread. A process-wide flag would
+// let one test's silent pack silence another test. That unbound test path
+// keeps the flag on the thread that saw it. A test that binds a call scope
+// uses the same `PackFlags` the server uses.
 #[cfg(test)]
 thread_local! {
-    static PACK_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static QUIET_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PACK_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static THREAD_FLAGS: crate::tool_bound::PackFlags = const { crate::tool_bound::PackFlags::new() };
 }
 
 #[cfg(not(test))]
-static PACK_QUIET: AtomicBool = AtomicBool::new(false);
-#[cfg(not(test))]
-static QUIET_HELD: AtomicUsize = AtomicUsize::new(0);
-#[cfg(not(test))]
-static PACK_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+static PROCESS_FLAGS: crate::tool_bound::PackFlags = crate::tool_bound::PackFlags::new();
+
+fn with_flags<R>(f: impl FnOnce(&crate::tool_bound::PackFlags) -> R) -> R {
+    if let Some(flags) = crate::tool_bound::pack_flags() {
+        return f(&flags);
+    }
+    #[cfg(test)]
+    {
+        THREAD_FLAGS.with(|flags| f(flags))
+    }
+    #[cfg(not(test))]
+    {
+        f(&PROCESS_FLAGS)
+    }
+}
 
 /// Remember one quiet pack for the reads this guard covers.
 pub struct QuietPack;
@@ -1011,92 +1024,33 @@ impl QuietPack {
     /// quiet read already seen, so the pile starts with a fresh try.
     #[must_use]
     pub fn enter() -> Self {
-        #[cfg(test)]
-        QUIET_HELD.with(|held| {
-            if held.get() == 0 {
-                PACK_QUIET.with(|quiet| quiet.set(false));
-                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
-            }
-            held.set(held.get().saturating_add(1));
-        });
-        #[cfg(not(test))]
-        if QUIET_HELD.fetch_add(1, Ordering::AcqRel) == 0 {
-            PACK_QUIET.store(false, Ordering::Relaxed);
-            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
-        }
+        with_flags(crate::tool_bound::PackFlags::enter);
         Self
     }
 }
 
 impl Drop for QuietPack {
     fn drop(&mut self) {
-        #[cfg(test)]
-        QUIET_HELD.with(|held| {
-            let left = held.get().saturating_sub(1);
-            held.set(left);
-            if left == 0 {
-                PACK_QUIET.with(|quiet| quiet.set(false));
-                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
-            }
-        });
-        #[cfg(not(test))]
-        if QUIET_HELD.fetch_sub(1, Ordering::AcqRel) == 1 {
-            PACK_QUIET.store(false, Ordering::Relaxed);
-            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
-        }
-    }
-}
-
-fn holding_quiet() -> bool {
-    #[cfg(test)]
-    {
-        QUIET_HELD.with(|held| held.get() > 0)
-    }
-    #[cfg(not(test))]
-    {
-        QUIET_HELD.load(Ordering::Relaxed) > 0
+        with_flags(crate::tool_bound::PackFlags::leave);
     }
 }
 
 fn pack_quiet() -> bool {
-    #[cfg(test)]
-    {
-        holding_quiet() && PACK_QUIET.with(|quiet| quiet.get())
-    }
-    #[cfg(not(test))]
-    {
-        holding_quiet() && PACK_QUIET.load(Ordering::Relaxed)
-    }
+    with_flags(crate::tool_bound::PackFlags::quiet)
 }
 
 fn mark_pack_quiet() {
-    if !holding_quiet() {
-        return;
-    }
-    #[cfg(test)]
-    PACK_QUIET.with(|quiet| quiet.set(true));
-    #[cfg(not(test))]
-    PACK_QUIET.store(true, Ordering::Relaxed);
+    with_flags(crate::tool_bound::PackFlags::mark_quiet);
 }
 
-/// A pack call in this process timed out. Cleared with [`QuietPack`].
+/// A pack call on this scope timed out. Cleared with [`QuietPack`].
 fn pack_timed_out() -> bool {
-    #[cfg(test)]
-    {
-        PACK_TIMED_OUT.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        PACK_TIMED_OUT.load(Ordering::Relaxed)
-    }
+    with_flags(crate::tool_bound::PackFlags::timed_out)
 }
 
 /// Record that a pack call timed out.
 fn note_pack_timeout() {
-    #[cfg(test)]
-    PACK_TIMED_OUT.with(|timed_out| timed_out.set(true));
-    #[cfg(not(test))]
-    PACK_TIMED_OUT.store(true, Ordering::Relaxed);
+    with_flags(crate::tool_bound::PackFlags::note_timeout);
 }
 
 /// An armed pack clock has passed its deadline.
@@ -2604,6 +2558,49 @@ mod tests {
         assert!(!other, "another thread's pack was treated as already quiet");
         drop(gate);
         assert!(!super::pack_quiet());
+    }
+
+    /// OVERLAP_GUARD: call C starts while call A's `QuietPack` is still alive.
+    ///
+    /// Both calls bind a `tool_bound` scope on one thread. A's quiet mark
+    /// and timeout stay on A's scope. C's first guard starts clean.
+    #[test]
+    fn overlap_guard_a_new_call_starts_clean_while_an_older_quiet_guard_is_alive() {
+        let _env_read = crate::test_env_read_lock();
+        crate::tool_bound::disarm();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let older = tokio::spawn(crate::tool_bound::scope("older", async move {
+                let gate = super::QuietPack::enter();
+                super::mark_pack_quiet();
+                super::note_pack_timeout();
+                assert!(super::pack_quiet());
+                assert!(super::search_stalled());
+                let _ = ready_tx.send(());
+                let _ = release_rx.await;
+                drop(gate);
+            }));
+            ready_rx.await.expect("older call");
+            crate::tool_bound::scope("later", async move {
+                let _gate = super::QuietPack::enter();
+                assert!(
+                    !super::pack_quiet(),
+                    "call C still sees call A's quiet mark"
+                );
+                assert!(
+                    !super::search_stalled(),
+                    "call C still sees call A's pack timeout"
+                );
+            })
+            .await;
+            let _ = release_tx.send(());
+            older.await.expect("older call finished");
+        });
     }
 
     #[test]
