@@ -115,6 +115,22 @@ pub fn emit_text(text: &str) {
     print!("{text}");
 }
 
+/// Writes binary wire bytes (such as Cap'n Proto messages) directly to stdout
+/// and flushes the stream.
+///
+/// # Errors
+///
+/// The write or flush to stdout failing.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "writes raw binary wire bytes to stdout"
+)]
+pub fn emit_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()
+}
+
 /// Flushes stdout, for a prompt that waits on stdin or a frame drawn in
 /// place.
 ///

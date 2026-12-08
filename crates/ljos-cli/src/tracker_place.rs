@@ -19,12 +19,106 @@
 
 use std::path::{Path, PathBuf};
 
+/// Default project-local tracker directory inside a git repository.
+pub const IN_REPO_DIR: &str = ".ljos/tickets";
+
+/// Alternate project-local tracker directory inside a git repository.
+pub const ALT_IN_REPO_DIR: &str = ".vissue";
+
+/// Whether `dir` is an opted-in in-repo tracker directory (`.ljos/tickets` or
+/// `.vissue` containing a `vissue.toml`).
+#[must_use]
+pub fn is_in_repo_tracker(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.join("vissue.toml").is_file()
+        && (dir.ends_with(IN_REPO_DIR) || dir.ends_with(ALT_IN_REPO_DIR))
+}
+
+/// Whether `path` is an opted-in in-repo tracker or sits inside one (bounded by
+/// the enclosing git work tree).
+#[must_use]
+pub fn inside_in_repo_tracker(path: &Path) -> bool {
+    let mut at = Some(path);
+    while let Some(here) = at {
+        if crate::cwd_probe::skip_walk(here) {
+            return false;
+        }
+        if is_in_repo_tracker(here) {
+            return true;
+        }
+        if here.join(".git").exists() {
+            return false;
+        }
+        at = here.parent();
+    }
+    false
+}
+
+/// Walk ancestors of `start` (stopping at the git work-tree top) looking for an
+/// opted-in in-repo tracker (`.ljos/tickets/vissue.toml` or `.vissue/vissue.toml`).
+#[must_use]
+pub fn discover_in_repo(start: &Path) -> Option<PathBuf> {
+    let mut at = Some(start);
+    while let Some(here) = at {
+        if crate::cwd_probe::skip_walk(here) {
+            return None;
+        }
+        let primary = here.join(IN_REPO_DIR);
+        if primary.join("vissue.toml").is_file() {
+            return Some(primary);
+        }
+        let alt = here.join(ALT_IN_REPO_DIR);
+        if alt.join("vissue.toml").is_file() {
+            return Some(alt);
+        }
+        if here.join(".git").exists() {
+            return None;
+        }
+        at = here.parent();
+    }
+    None
+}
+
+/// Whether `LJOS_IN_REPO` or `VISSUE_IN_REPO` explicitly selects the enclosing
+/// repository's in-repo tracker over `VISSUE_ROOT` / `ISSUE_ROOT`.
+#[must_use]
+pub fn in_repo_requested() -> bool {
+    for key in ["VISSUE_IN_REPO", "LJOS_IN_REPO"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The `default_project` named in an in-repo tracker's `vissue.toml`, if set.
+#[must_use]
+pub fn in_repo_default_project(root: &Path) -> Option<String> {
+    if !is_in_repo_tracker(root) {
+        return None;
+    }
+    let text = crate::read_plain_file(&root.join("vissue.toml")).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let project = value.get("default_project")?.as_str()?.trim();
+    (!project.is_empty()).then(|| project.to_string())
+}
+
 /// Whether `dir` is the tracker. Every check that asks goes through here,
 /// and it reads only facts a product checkout does not have by accident:
 ///
 /// - `dir` is a root the seat named: `ISSUE_ROOT`, `VISSUE_ROOT`, the
 ///   `root` of its vissue configuration, or a layout that configuration
 ///   routes projects to;
+/// - `dir` is an opted-in in-repo tracker (`.ljos/tickets` or `.vissue`
+///   carrying a `vissue.toml`);
 /// - `dir` is a checkout whose origin is the remote `LJOS_TRACKER_REMOTE`
 ///   names;
 /// - `dir` holds a `vissue.toml` vissue reads, beside the prefix directory
@@ -43,12 +137,13 @@ pub fn is_tracker(dir: &Path) -> bool {
     named_roots()
         .iter()
         .any(|root| canon(root).as_ref() == Some(&here))
+        || is_in_repo_tracker(dir)
         || committed_layout(dir)
         || serves_named_remote(dir)
 }
 
-/// The tracker roots the seat named, in the environment and in its vissue
-/// configuration.
+/// The tracker roots the seat named, in the environment and in its
+/// vissue configuration.
 fn named_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = ["ISSUE_ROOT", "VISSUE_ROOT"]
         .iter()
@@ -162,6 +257,9 @@ pub fn work_tree(dir: &Path) -> Option<PathBuf> {
 /// product's.
 #[must_use]
 pub fn product_repo(root: &Path) -> Option<PathBuf> {
+    if is_in_repo_tracker(root) || inside_in_repo_tracker(root) {
+        return None;
+    }
     let top = work_tree(root)?;
     (top != root && !is_tracker(&top)).then_some(top)
 }
@@ -254,11 +352,24 @@ pub fn named_in_env() -> bool {
 /// and this keeps vissue's own rule. Nothing is set either when the seat
 /// configured no root, where there is nothing to name.
 pub fn bind_root(cmd: &mut std::process::Command) {
+    if in_repo_requested() {
+        if let Ok(here) = crate::process_cwd() {
+            if let Some(found) = discover_in_repo(&here) {
+                cmd.env("VISSUE_ROOT", found);
+                cmd.env_remove("ISSUE_ROOT");
+                return;
+            }
+        }
+    }
     if named_in_env() {
         return;
     }
     let here = crate::process_cwd().unwrap_or_default();
     if here.join("vissue.toml").is_file() && is_tracker(&here) {
+        return;
+    }
+    if let Some(found) = discover_in_repo(&here) {
+        cmd.env("VISSUE_ROOT", found);
         return;
     }
     if let Some(root) = configured() {
@@ -273,7 +384,8 @@ static PINNED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 /// Name the tracker on this process when vissue's own order would land on
 /// a directory [`is_tracker`] rejects, so every read, write and child after
 /// this means the same tracker. vissue takes the working directory when it
-/// holds a `vissue.toml`, then the seat's configured root, then the working
+/// holds a `vissue.toml`, then an opted-in in-repo tracker (`.ljos/tickets`
+/// or `.vissue`), then the seat's configured root, then the working
 /// directory as a guess that a `vissue.toml` or a prefix directory there
 /// lets through. A product checkout with either was taken for the tracker,
 /// and tickets were written and committed into it.
@@ -285,6 +397,18 @@ static PINNED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 /// is the tracker. `ljos-mcp` pins before it loads that file, and a root
 /// named there is the one it means.
 pub fn pin_root() {
+    if in_repo_requested() {
+        if let Ok(here) = crate::process_cwd() {
+            if let Some(found) = discover_in_repo(&here) {
+                std::env::set_var("VISSUE_ROOT", &found);
+                std::env::remove_var("ISSUE_ROOT");
+                *PINNED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+            }
+        }
+        return;
+    }
     if ["ISSUE_ROOT", "VISSUE_ROOT"]
         .iter()
         .any(|key| crate::seat_setting(key).is_some_and(|raw| !raw.is_empty()))
@@ -295,6 +419,15 @@ pub fn pin_root() {
         return;
     };
     let standing = here.join("vissue.toml").is_file();
+    if !standing {
+        if let Some(found) = discover_in_repo(&here) {
+            std::env::set_var("VISSUE_ROOT", &found);
+            *PINNED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+            return;
+        }
+    }
     let configured = configured();
     // vissue reads a configured root only when it is a directory.
     let takes_configured = !standing && configured.as_deref().is_some_and(Path::is_dir);
@@ -318,8 +451,8 @@ pub fn pin_root() {
 }
 
 /// The checkout a commit of `dir` would land in, when that checkout is not
-/// a tracker. A directory in no checkout, a tracker checkout, and a path
-/// the checkout ignores are `None`.
+/// a tracker. A directory in no checkout, a tracker checkout, an opted-in
+/// in-repo tracker, and a path the checkout ignores are `None`.
 ///
 /// A checkout counts as the tracker when `VISSUE_ROOT` or `ISSUE_ROOT`
 /// names it, when it is the seat's tracker, when [`is_tracker`] holds, or
@@ -327,6 +460,9 @@ pub fn pin_root() {
 /// none of those. A board file with no issue id is not a tracker issue.
 #[must_use]
 pub fn product_checkout(dir: &Path) -> Option<PathBuf> {
+    if is_in_repo_tracker(dir) || inside_in_repo_tracker(dir) {
+        return None;
+    }
     let top = work_tree(dir)?;
     if intrinsic_tracker(&top) {
         return None;
@@ -451,9 +587,15 @@ fn drop_pin_inside_product() {
 }
 
 /// The root vissue would use from `here`, and whether that root is only a
-/// guess. The order is vissue's: the environment, a `vissue.toml` in
-/// `here`, the seat's configured root, then `here`.
+/// guess. The order is vissue's: explicit `--in-repo`, the environment, a
+/// `vissue.toml` in `here`, an opted-in in-repo tracker, the seat's
+/// configured root, then `here`.
 fn root_vissue_would_use(here: &Path) -> (PathBuf, bool) {
+    if in_repo_requested() {
+        if let Some(found) = discover_in_repo(here) {
+            return (found, false);
+        }
+    }
     for key in ["ISSUE_ROOT", "VISSUE_ROOT"] {
         if let Ok(raw) = std::env::var(key) {
             if !raw.is_empty() {
@@ -463,6 +605,9 @@ fn root_vissue_would_use(here: &Path) -> (PathBuf, bool) {
     }
     if here.join("vissue.toml").is_file() {
         return (here.to_path_buf(), false);
+    }
+    if let Some(found) = discover_in_repo(here) {
+        return (found, false);
     }
     if let Some(root) = configured().filter(|path| path.is_dir()) {
         return (root, false);
@@ -540,8 +685,8 @@ pub fn product_write_refusal(repo: &Path) -> String {
 ///
 /// A root the person named is kept. A pin inside that checkout is dropped.
 /// The seat's configured tracker, then the onboard directory, is used when
-/// it sits outside the checkout. With neither, the verb stops before vissue
-/// runs. A directory vissue would not write is left alone, so a command
+/// it sits outside the checkout. With neither, the verb stops before
+/// vissue runs. A directory vissue would not write is left alone, so a command
 /// standing in an ordinary checkout still runs.
 ///
 /// # Errors
@@ -649,9 +794,9 @@ pub fn missing_tracker_line() -> Option<&'static str> {
     if named_in_env() || configured().is_some() {
         return None;
     }
-    let standing = crate::process_cwd()
-        .ok()
-        .is_some_and(|here| here.join("vissue.toml").is_file());
+    let standing = crate::process_cwd().ok().is_some_and(|here| {
+        here.join("vissue.toml").is_file() || discover_in_repo(&here).is_some()
+    });
     if standing {
         return None;
     }
@@ -952,7 +1097,7 @@ mod tests {
         assert_eq!(set.as_deref(), Some(tracker.to_str().unwrap()));
     }
 
-    fn saved_tracker_env() -> [(&'static str, Option<std::ffi::OsString>); 5] {
+    fn saved_tracker_env() -> [(&'static str, Option<std::ffi::OsString>); 7] {
         [
             ("VISSUE_ROOT", std::env::var_os("VISSUE_ROOT")),
             ("ISSUE_ROOT", std::env::var_os("ISSUE_ROOT")),
@@ -962,10 +1107,12 @@ mod tests {
                 "LJOS_TRACKER_REMOTE",
                 std::env::var_os("LJOS_TRACKER_REMOTE"),
             ),
+            ("LJOS_IN_REPO", std::env::var_os("LJOS_IN_REPO")),
+            ("VISSUE_IN_REPO", std::env::var_os("VISSUE_IN_REPO")),
         ]
     }
 
-    fn restore_tracker_env(saved: [(&'static str, Option<std::ffi::OsString>); 5]) {
+    fn restore_tracker_env(saved: [(&'static str, Option<std::ffi::OsString>); 7]) {
         for (key, value) in saved {
             match value {
                 Some(value) => std::env::set_var(key, value),
@@ -981,6 +1128,8 @@ mod tests {
             "VISSUE_CONFIG",
             "VISSUE_PREFIX",
             "LJOS_TRACKER_REMOTE",
+            "LJOS_IN_REPO",
+            "VISSUE_IN_REPO",
         ] {
             std::env::remove_var(key);
         }
@@ -1144,5 +1293,58 @@ mod tests {
         );
         assert_eq!(root_line("[routes]\nroot = \"/srv/elsewhere\"\n"), None);
         assert_eq!(root_line("prefix = \"Work\"\n"), None);
+    }
+
+    #[test]
+    fn in_repo_tracker_is_discovered_and_accepted_for_writes() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let saved = saved_tracker_env();
+        clear_tracker_env();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo_root = dir.path().join("project");
+        git(&repo_root, &["init", "-q"]);
+        let tracker = repo_root.join(".ljos/tickets");
+        std::fs::create_dir_all(tracker.join("projects/demo/issues")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            tracker.join("vissue.toml"),
+            "prefix = \"projects\"\ndefault_project = \"demo\"\n",
+        )
+        .unwrap();
+        let nested = repo_root.join("src/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        assert!(is_in_repo_tracker(&tracker));
+        assert!(is_tracker(&tracker));
+        assert!(inside_in_repo_tracker(
+            &tracker.join("projects/demo/issues")
+        ));
+        assert_eq!(
+            discover_in_repo(&nested).as_deref(),
+            Some(tracker.as_path())
+        );
+        assert_eq!(in_repo_default_project(&tracker).as_deref(), Some("demo"));
+        assert_eq!(product_repo(&tracker), None);
+        assert_eq!(product_checkout(&tracker), None);
+        assert_eq!(
+            product_checkout(&tracker.join("projects/demo/issues")),
+            None
+        );
+        assert!(aim_tracker_from(&nested).is_ok());
+
+        // Explicit VISSUE_IN_REPO overrides an external VISSUE_ROOT.
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::env::set_var("VISSUE_ROOT", &external);
+        assert_eq!(root_vissue_would_use(&nested).0, external);
+        std::env::set_var("LJOS_IN_REPO", "1");
+        assert_eq!(root_vissue_would_use(&nested).0, tracker);
+
+        restore_tracker_env(saved);
     }
 }

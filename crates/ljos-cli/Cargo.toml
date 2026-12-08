@@ -54,6 +54,7 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # Wake posts disable redirects, so this parser checks the host it reaches.
 url = "2"
 anyhow.workspace = true
+capnp.workspace = true
 clap.workspace = true
 # Completion scripts. Seat and ticket names are filled by this binary when
 # the tracker is small; the unstable dynamic feature is left off.

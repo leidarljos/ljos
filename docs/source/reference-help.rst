@@ -59,6 +59,12 @@ They still run.
              
              [alias: --do-cargo-check]
 
+         --capnp
+             Write the report as a binary Cap'n Proto DoctorReport message on stdout
+
+         --json
+             Print the health report and habitat rows as JSON
+
      -h, --help
              Print help (see a summary with '-h')
 

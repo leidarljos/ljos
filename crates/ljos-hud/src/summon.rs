@@ -4,7 +4,7 @@
 //! xdg-activation token. `--hide` with no listener exits 0.
 
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
@@ -273,7 +273,7 @@ pub fn send_command_to(path: &Path, action: SummonAction) -> Result<(), SummonEr
     send_request_to(path, &SummonRequest::new(action))
 }
 
-/// Write one wire line to `path`.
+/// Write one framed Cap'n Proto summon request to `path`.
 pub fn send_request_to(path: &Path, req: &SummonRequest) -> Result<(), SummonError> {
     #[cfg(unix)]
     {
@@ -281,9 +281,8 @@ pub fn send_request_to(path: &Path, req: &SummonRequest) -> Result<(), SummonErr
         let mut stream = UnixStream::connect(path)
             .map_err(|err| SummonError::NotRunning(format!("{}: {err}", path.display())))?;
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let line = encode_request(req);
-        stream.write_all(line.as_bytes())?;
-        stream.flush()?;
+        let payload = encode_request_capnp(req)?;
+        ljos_cli::wire::write_frame(&mut stream, &payload)?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -291,6 +290,36 @@ pub fn send_request_to(path: &Path, req: &SummonRequest) -> Result<(), SummonErr
         let _ = (path, req);
         Err(SummonError::Unsupported)
     }
+}
+
+/// Encode `req` as a Cap'n Proto `HudSummonRequest` payload.
+pub fn encode_request_capnp(req: &SummonRequest) -> Result<Vec<u8>, SummonError> {
+    let kind = match req.action {
+        SummonAction::Show => ljos_cli::wire::HudSummonKind::Show,
+        SummonAction::Hide => ljos_cli::wire::HudSummonKind::Hide,
+        SummonAction::Toggle => ljos_cli::wire::HudSummonKind::Toggle,
+    };
+    let tok = match req.action {
+        SummonAction::Hide => None,
+        _ => req.token.as_deref().and_then(sanitize_token),
+    };
+    ljos_cli::wire::encode_hud_summon(kind, tok.as_deref())
+        .map_err(|err| SummonError::Other(format!("encode capnp summon: {err}")))
+}
+
+/// Decode a Cap'n Proto `HudSummonRequest` payload into a [`SummonRequest`].
+pub fn decode_request_capnp(bytes: &[u8]) -> Option<SummonRequest> {
+    let (kind, token) = ljos_cli::wire::decode_hud_summon(bytes).ok()?;
+    let action = match kind {
+        ljos_cli::wire::HudSummonKind::Show => SummonAction::Show,
+        ljos_cli::wire::HudSummonKind::Hide => SummonAction::Hide,
+        ljos_cli::wire::HudSummonKind::Toggle => SummonAction::Toggle,
+    };
+    let token = match action {
+        SummonAction::Hide => None,
+        _ => token.as_deref().and_then(sanitize_token),
+    };
+    Some(SummonRequest { action, token })
 }
 
 /// Canonical wire: `verb` or `verb token`, always one LF.
@@ -415,8 +444,24 @@ fn accept_loop(listener: std::os::unix::net::UnixListener) {
 fn read_action(stream: std::os::unix::net::UnixStream) -> Option<SummonRequest> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).ok()?;
+    if first[0] == ljos_cli::wire::FRAME_MAGIC[0] {
+        let mut rest = [0u8; 3];
+        reader.read_exact(&mut rest).ok()?;
+        let magic = [first[0], rest[0], rest[1], rest[2]];
+        if ljos_cli::wire::is_frame_magic(&magic) {
+            let payload = ljos_cli::wire::read_frame_after_magic(&mut reader).ok()?;
+            return decode_request_capnp(&payload);
+        }
+        let mut raw = magic.to_vec();
+        let _ = reader.read_until(b'\n', &mut raw);
+        let line = String::from_utf8_lossy(&raw);
+        return parse_request(&line);
+    }
+    let mut raw = vec![first[0]];
+    reader.read_until(b'\n', &mut raw).ok()?;
+    let line = String::from_utf8_lossy(&raw);
     parse_request(&line)
 }
 
@@ -638,6 +683,36 @@ mod tests {
         assert_eq!(
             default_socket_path(),
             Path::new("/home/ada/.ljos/run/hud.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_action_accepts_capnp_frames_and_legacy_text() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+
+        let req = SummonRequest {
+            action: SummonAction::Show,
+            token: Some("tok-capnp".into()),
+        };
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let payload = encode_request_capnp(&req).unwrap();
+        ljos_cli::wire::write_frame(&mut writer, &payload).unwrap();
+        drop(writer);
+        assert_eq!(read_action(reader), Some(req));
+
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer.write_all(b"toggle tok-legacy\n").unwrap();
+        drop(writer);
+        assert_eq!(
+            read_action(reader),
+            Some(SummonRequest {
+                action: SummonAction::Toggle,
+                token: Some("tok-legacy".into()),
+            })
         );
     }
 }

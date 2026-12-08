@@ -1260,6 +1260,12 @@ pub struct FileArgs {
     /// Two or more options. Written as the first body line `Options: A, B`.
     #[serde(default)]
     pub options: Vec<String>,
+    /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+    #[serde(default)]
+    pub encrypt: bool,
+    /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// A dated progress note on an issue.
@@ -2990,7 +2996,9 @@ impl LjosServer {
             && args.tags.is_none()
             && args.priority.is_none()
             && args.body.is_none()
-            && args.options.is_empty();
+            && args.options.is_empty()
+            && !args.encrypt
+            && args.scope.is_none();
         if bare {
             if let Some(id) = ljos_cli::bookkeep::open_issue() {
                 let text = ljos_cli::attach_to_issue(&id, &args.title)
@@ -3002,6 +3010,9 @@ impl LjosServer {
         if args.top {
             argv.push("--top".into());
         }
+        if args.encrypt {
+            argv.push("--encrypt".into());
+        }
         for (flag, value) in [
             ("--parent", args.parent),
             ("-p", args.project),
@@ -3009,6 +3020,7 @@ impl LjosServer {
             ("--tags", args.tags),
             ("--priority", args.priority),
             ("--body", args.body),
+            ("--scope", args.scope),
         ] {
             if let Some(v) = value {
                 argv.push(flag.into());
@@ -5166,6 +5178,12 @@ fn register_inbound_line(line: &[u8]) {
     if method.is_some() {
         crate::lifetime::note_request();
     }
+    if method == Some("notifications/cancelled") {
+        if let Some(id) = value.pointer("/params/requestId").and_then(json_rpc_id) {
+            cancel_ordered_call(&id);
+        }
+        return;
+    }
     if method != Some("tools/call") {
         return;
     }
@@ -5198,6 +5216,42 @@ fn note_ordered_response(id: &RequestId) {
     let mut order = response_order();
     if !order.iter().any(|queued| queued == id) {
         order.push_back(id.clone());
+    }
+}
+
+/// Release a cancelled stdio call from the execution queue, stdout response
+/// order, and in-flight set so later calls never wedge behind a request that
+/// will never emit a response.
+fn cancel_ordered_call(id: &RequestId) {
+    release_call(id);
+    {
+        let mut order = response_order();
+        if let Some(pos) = order.iter().position(|queued| queued == id) {
+            order.remove(pos);
+        }
+    }
+    crate::lifetime::call_cancelled(id);
+}
+
+struct OrderedCancelGuard {
+    id: Option<RequestId>,
+}
+
+impl OrderedCancelGuard {
+    fn new(id: Option<RequestId>) -> Self {
+        Self { id }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for OrderedCancelGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            cancel_ordered_call(&id);
+        }
     }
 }
 
@@ -5373,6 +5427,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for OutboundOrder<W
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        this.state.release_ready();
         if !this.state.outgoing.is_empty() {
             match drive_out(std::pin::Pin::new(&mut this.inner), &mut this.state, cx) {
                 std::task::Poll::Ready(Ok(())) => {}
@@ -5398,6 +5453,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for OutboundOrder<W
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        this.state.release_ready();
         match drive_out(std::pin::Pin::new(&mut this.inner), &mut this.state, cx) {
             std::task::Poll::Ready(Ok(())) => {}
             other => return other,
@@ -5689,10 +5745,12 @@ impl ServerHandler for LjosService {
             Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
             _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),
         };
-        ljos_cli::tool_bound::scope(&name, async move {
+        let order = call_order(&tool);
+        let mut cancel_guard =
+            OrderedCancelGuard::new((order != Order::Free).then(|| note_id.clone()).flatten());
+        let outcome = ljos_cli::tool_bound::scope(&name, async move {
             let budget =
                 ljos_cli::tool_bound::remaining().unwrap_or_else(ljos_cli::tool_bound::budget);
-            let order = call_order(&tool);
             let run = async move {
                 let _in_flight = crate::lifetime::call_in_flight(&id);
                 let _order = acquire_keyed(order, key, note_id).await;
@@ -5710,7 +5768,9 @@ impl ServerHandler for LjosService {
                 )),
             }
         })
-        .await
+        .await;
+        cancel_guard.disarm();
+        outcome
     }
 
     async fn list_tools(
@@ -8219,5 +8279,58 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(dated.starts_with("This seat's rows come first"), "{dated}");
         let empty = mcp_search_reading(2, mcp_seat_ahead(true, false, false));
         assert!(empty.starts_with("This seat's rows come first"), "{empty}");
+    }
+
+    /// Cancelling an earlier ordered stdio call clears its queue entry,
+    /// response-order slot, and in-flight record so later held responses
+    /// flush without wedging.
+    #[test]
+    fn cancelling_a_head_ordered_call_unblocks_queue_and_flushes_held_answers() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+        crate::lifetime::forget_calls();
+
+        let call1 = br#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"ljos_note","arguments":{"text":"first"}}}"#;
+        let call2 = br#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"ljos_recall","arguments":{}}}"#;
+        register_inbound_line(call1);
+        register_inbound_line(call2);
+        assert_eq!(
+            queued_ids(),
+            vec![RequestId::Number(21), RequestId::Number(22)]
+        );
+        assert!(!crate::lifetime::settled());
+
+        let mut out = OutboundOrder::new(MemWrite(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let resp2 = r#"{"jsonrpc":"2.0","id":22,"result":{"isError":false}}"#.to_string() + "\n";
+            out.write_all(resp2.as_bytes()).await.unwrap();
+            out.flush().await.unwrap();
+            assert!(out.inner.0.is_empty(), "id 22 must wait while id 21 is ahead");
+
+            let cancel1 = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":21}}"#;
+            register_inbound_line(cancel1);
+            out.flush().await.unwrap();
+        });
+
+        let got = String::from_utf8(out.inner.0.clone()).unwrap();
+        assert_eq!(response_ids_of(&got), vec![22], "{got}");
+        assert!(
+            queued_ids().is_empty(),
+            "queue should be drained after cancel + response"
+        );
+        assert!(
+            response_order().is_empty(),
+            "response order should be empty"
+        );
+        crate::lifetime::forget_calls();
+        clear_call_queue();
     }
 }

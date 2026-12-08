@@ -959,7 +959,8 @@ fn add_id(ids: &mut Vec<String>, raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// A tracker id: a letter, then letters or digits, with at least one hyphen.
+/// A tracker id: a letter, then letters or digits with single `-` or `_`
+/// separators, containing at least one hyphen.
 fn ticket_id(id: &str) -> bool {
     if id.len() > 80 || !id.contains('-') {
         return false;
@@ -968,20 +969,20 @@ fn ticket_id(id: &str) -> bool {
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    let mut prev_hyphen = false;
+    let mut prev_sep = false;
     for c in chars {
-        if c == '-' {
-            if prev_hyphen {
+        if c == '-' || c == '_' {
+            if prev_sep {
                 return false;
             }
-            prev_hyphen = true;
+            prev_sep = true;
         } else if c.is_ascii_alphanumeric() {
-            prev_hyphen = false;
+            prev_sep = false;
         } else {
             return false;
         }
     }
-    !prev_hyphen
+    !prev_sep
 }
 
 struct GrantRow {
@@ -1607,5 +1608,16 @@ via = \"bea\"
                 || err.chain().any(typed),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn ticket_id_accepts_underscored_project_prefixes() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(super::ticket_id("my_proj-ab12"));
+        assert!(super::ticket_id("a_b-c1"));
+        assert!(!super::ticket_id("my__proj-ab12"));
+        assert!(!super::ticket_id("my_-ab12"));
+        assert!(!super::ticket_id("_proj-ab12"));
+        assert!(!super::ticket_id("proj-ab_"));
     }
 }

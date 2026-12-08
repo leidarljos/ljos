@@ -31,6 +31,10 @@ Daily:
   cards        Print USER.md and MEMORY.md from this directory
 
 Tracker:
+  init         Initialize a project-local ticket store inside the current git repository
+  seal         Encrypt an existing plaintext ticket into append-only chunks and remove its plaintext org file
+  unseal       Decrypt a sealed ticket back into plaintext org
+  secret       Manage encryption keys and append-only encrypted secrets attached to tickets
   claim        Take a ticket so this seat is the one working on it
   release      Give a ticket back. It is open again, and the claim generation moves
   complete     Mark the claim finished. The ticket stays open
@@ -50,6 +54,8 @@ Tracker:
   usage        Count the tracker commits each seat made since a day
   reopen       Put a finished or cancelled issue back to the state it had before it was closed
   withdraw     Take back this seat's own ballot or note on an issue. Nothing is deleted: the withdrawal is a dated note beside it
+  audit        Verify cited files, transitive provenance lineage, ballots and consensus for one ticket
+  flow         Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health
 
 Memory:
   memory       Copy memories to a file, or bring a file from another machine into this seat

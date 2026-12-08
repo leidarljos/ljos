@@ -57,7 +57,7 @@ pub(crate) fn settle() {
     // budget here, or leaving the directory because the stat thread has
     // not been scheduled yet, holds that commit. `file` and `sitting` are
     // the commands this probe is for.
-    if command_is_git_hook(&args) {
+    if command_is_git_hook(&args) || command_needs_cwd(&args) {
         return;
     }
     let Ok(here) = process_cwd() else {
@@ -713,6 +713,44 @@ fn command_is_git_hook(args: &[String]) -> bool {
     false
 }
 
+/// Whether `args` or the environment requires the process to stay in its
+/// starting working directory instead of parking in a temp directory.
+///
+/// `ljos init` creates an in-repo tracker under the current repository
+/// checkout, and `--in-repo` / `LJOS_IN_REPO=1` / `VISSUE_IN_REPO=1`
+/// explicitly walk upward from the working directory to find `.ljos/tickets`
+/// or `.vissue` even when an external `VISSUE_ROOT` is set.
+#[must_use]
+fn command_needs_cwd(args: &[String]) -> bool {
+    if crate::tracker_place::in_repo_requested() {
+        return true;
+    }
+    let mut cmd = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--in-repo" {
+            return true;
+        }
+        if matches!(arg, "--seat" | "--assignee" | "--parent" | "--event") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if cmd.is_none() {
+            cmd = Some(arg);
+        }
+        index += 1;
+    }
+    cmd == Some("init")
+}
+
 /// Whether `args`, after the program name, already name a project.
 ///
 /// `-p` and `--project` name it. So does a ticket id on `sitting`, `note`,
@@ -1129,6 +1167,29 @@ mod tests {
         assert!(!command_is_git_hook(&args(&["file", "-p", "demo"])));
         assert!(!command_is_git_hook(&args(&["hook"])));
         assert!(!command_is_git_hook(&args(&["--", "git-hook"])));
+    }
+
+    #[test]
+    fn init_and_in_repo_commands_keep_the_working_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let args = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(command_needs_cwd(&args(&["init", "--project", "demo"])));
+        assert!(command_needs_cwd(&args(&["--in-repo", "show", "demo-1"])));
+        assert!(command_needs_cwd(&args(&[
+            "secret",
+            "add",
+            "--in-repo",
+            "demo-1",
+            "tok"
+        ])));
+        assert!(!command_needs_cwd(&args(&["show", "demo-1"])));
+        assert!(!command_needs_cwd(&args(&["file", "-p", "demo", "init"])));
+        assert!(!command_needs_cwd(&args(&["show", "--", "--in-repo"])));
     }
 
     #[test]

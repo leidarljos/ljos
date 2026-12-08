@@ -370,12 +370,20 @@ fn run() -> anyhow::Result<()> {
         Invocation::Listen { seat, tracker, .. } => (seat.as_deref(), tracker.as_deref(), true),
     };
     apply_place(seat, tracker);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .thread_keep_alive(std::time::Duration::from_secs(2))
-        .enable_all()
-        .build()?;
+    let runtime = match invocation {
+        Invocation::Stdio { .. } => tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(4)
+            .thread_stack_size(1024 * 1024)
+            .thread_keep_alive(std::time::Duration::from_secs(2))
+            .enable_all()
+            .build()?,
+        Invocation::Listen { .. } => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(2))
+            .enable_all()
+            .build()?,
+    };
     let ended = match invocation {
         Invocation::Stdio { .. } => runtime.block_on(serve()),
         Invocation::Listen {

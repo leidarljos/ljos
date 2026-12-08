@@ -2833,6 +2833,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "bytes",
+ "capnp",
  "chrono",
  "clap",
  "clap_complete",
@@ -2881,6 +2882,7 @@ name = "ljos-hud"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "capnp",
  "claimdag",
  "clap",
  "iced",

@@ -342,6 +342,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_CONSENSUS_WIRE",
+        default: "unset; capnp for native binary",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_DEBUG",
         default: "unset",
         group: "ljos",
@@ -404,6 +409,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_HOOKD",
         default: "on",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_HOOKD_WIRE",
+        default: "capnp",
         group: "ljos",
     },
     Var {
@@ -478,6 +488,11 @@ const VARS: &[Var] = &[
     },
     Var {
         name: "LJOS_IN_HOOK",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_IN_REPO",
         default: "unset",
         group: "ljos",
     },
@@ -679,6 +694,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_PANE_TOOL",
         default: "the first tool that answers",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_POLICYD_WIRE",
+        default: "unset; capnp for native binary",
         group: "ljos",
     },
     Var {
@@ -1009,6 +1029,11 @@ const VARS: &[Var] = &[
     Var {
         name: "VISSUE_CONFIG",
         default: "$XDG_CONFIG_HOME/vissue/config.toml",
+        group: "vissue",
+    },
+    Var {
+        name: "VISSUE_IN_REPO",
+        default: "unset",
         group: "vissue",
     },
     Var {
