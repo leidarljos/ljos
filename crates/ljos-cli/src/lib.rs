@@ -58186,9 +58186,14 @@ fn persist_one_tracker_file(
                             &destination.branch,
                         ) {
                             Ok(()) => format!("tracker git: committed and pushed {message}\n"),
-                            Err(e) if call_deadline::stalled(&e) => format!(
-                                "tracker git: committed {message}; the follow-up stopped and the checkout was left clean\n"
-                            ),
+                            Err(e) if call_deadline::stalled(&e) => {
+                                let _ = std::fs::remove_file(&log);
+                                let _ = std::fs::remove_file(push_child_record(&log));
+                                record_push_refusal(&e);
+                                format!(
+                                    "tracker git: committed {message}; the follow-up stopped and the checkout was left clean\n"
+                                )
+                            }
                             Err(e) => match tracker_push::not_reached(&e) {
                                 Some(why) => format!(
                                     "tracker git: committed {message}; {}\n",
@@ -58279,10 +58284,14 @@ pub fn drain_tracker_pushes() -> String {
             clear_push_refusal();
             format!("tracker git: pushed {count} queued\n")
         }
-        // A stall leaves the commits queued for the next drain.
-        Err(e) if call_deadline::stalled(&e) => format!(
-            "tracker git: {count} queued; the follow-up stopped and the checkout was left clean\n"
-        ),
+        // A stall leaves the commits queued for the next drain, and its
+        // log lets `ljos doctor` name the stall for those commits.
+        Err(e) if call_deadline::stalled(&e) => {
+            record_push_refusal(&e);
+            format!(
+                "tracker git: {count} queued; the follow-up stopped and the checkout was left clean\n"
+            )
+        }
         Err(e) => match tracker_push::not_reached(&e) {
             Some(why) => format!("tracker git: {}\n", tracker_push::not_reached_clause(why)),
             None => {
@@ -67467,7 +67476,8 @@ mod tests {
     }
 
     /// A stalled queued push says the follow-up stopped.
-    /// `drain_tracker_pushes` writes no `tracker-push-*.log` for that stall.
+    /// `drain_tracker_pushes` writes the stall to a `tracker-push-*.log`,
+    /// so the tracker row names it for the queued commit.
     /// The next drain pushes that queued commit.
     #[test]
     fn a_stalled_queued_push_says_the_follow_up_stopped() {
@@ -67556,7 +67566,19 @@ mod tests {
                 }
             }
         }
-        assert!(logs.is_empty(), "a stall wrote a refusal log: {logs:?}");
+        assert_eq!(logs.len(), 1, "a stall wrote no refusal log: {logs:?}");
+        let logged = std::fs::read_to_string(&logs[0]).unwrap();
+        assert!(
+            crate::call_deadline::stalled(&logged),
+            "the refusal log is not the stall: {logged}"
+        );
+        let (state, ok) = super::tracker_git_drift(&root).unwrap();
+        assert!(!ok, "{state}");
+        assert!(
+            state.contains("1 unpushed; last push refused: ")
+                && crate::call_deadline::stalled(&state),
+            "the tracker row does not name the stall: {state}"
+        );
         let drained = super::drain_tracker_pushes();
         assert_eq!(drained, "tracker git: pushed 1 queued\n");
         let shown = git_cmd()
@@ -67592,8 +67614,10 @@ mod tests {
     }
 
     /// A live git stall during `drain_tracker_pushes` stops on the call
-    /// timeout without exiting the process, writes no refusal log, and leaves
-    /// the queued commit ready for the next drain.
+    /// timeout without exiting the process and leaves the queued commit
+    /// ready for the next drain.
+    /// The `ls-remote` stall returns before the push and writes no refusal
+    /// log; the `fetch` stall writes one.
     #[test]
     fn a_live_git_stall_during_drain_stops_cleanly_without_exiting() {
         let _env_read = crate::test_env_read_lock();
@@ -67695,6 +67719,7 @@ mod tests {
             stalled,
             "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
         );
+        let mut logs = Vec::new();
         for base in [run.clone(), run.join("ljos")] {
             let Ok(entries) = std::fs::read_dir(&base) else {
                 continue;
@@ -67702,13 +67727,17 @@ mod tests {
             for ent in entries.flatten() {
                 let name = ent.file_name();
                 let name = name.to_string_lossy();
-                assert!(
-                    !(name.starts_with("tracker-push-") && name.ends_with(".log")),
-                    "a stall wrote a refusal log: {}",
-                    ent.path().display()
-                );
+                if name.starts_with("tracker-push-") && name.ends_with(".log") {
+                    logs.push(ent.path());
+                }
             }
         }
+        assert_eq!(logs.len(), 1, "a stall wrote no refusal log: {logs:?}");
+        let logged = std::fs::read_to_string(&logs[0]).unwrap();
+        assert!(
+            crate::call_deadline::stalled(&logged),
+            "the refusal log is not the stall: {logged}"
+        );
         git(&root, &["config", "--unset", "remote.origin.uploadpack"]);
         unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
         let drained = super::drain_tracker_pushes();
@@ -67734,8 +67763,8 @@ mod tests {
 
     /// A concurrent session holding the tracker commit lock bounds
     /// `drain_tracker_pushes` to the call timeout instead of blocking forever
-    /// on flock, writes no refusal log, and leaves the commit for the next
-    /// drain once the lock is released.
+    /// on flock, writes the stall to a refusal log, and leaves the commit for
+    /// the next drain once the lock is released.
     #[test]
     fn a_held_commit_lock_stalls_drain_without_blocking() {
         let _env_read = crate::test_env_read_lock();
@@ -67816,6 +67845,7 @@ mod tests {
             stalled,
             "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
         );
+        let mut logs = Vec::new();
         for base in [run.clone(), run.join("ljos")] {
             let Ok(entries) = std::fs::read_dir(&base) else {
                 continue;
@@ -67823,16 +67853,260 @@ mod tests {
             for ent in entries.flatten() {
                 let name = ent.file_name();
                 let name = name.to_string_lossy();
-                assert!(
-                    !(name.starts_with("tracker-push-") && name.ends_with(".log")),
-                    "a stall wrote a refusal log: {}",
-                    ent.path().display()
-                );
+                if name.starts_with("tracker-push-") && name.ends_with(".log") {
+                    logs.push(ent.path());
+                }
             }
         }
+        assert_eq!(logs.len(), 1, "a stall wrote no refusal log: {logs:?}");
+        let logged = std::fs::read_to_string(&logs[0]).unwrap();
+        assert!(
+            crate::call_deadline::stalled(&logged),
+            "the refusal log is not the stall: {logged}"
+        );
         unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
         let drained = super::drain_tracker_pushes();
         assert_eq!(drained, "tracker git: pushed 1 queued\n");
+    }
+
+    /// A drain whose push a remote hook rejects with `did not answer`
+    /// (and no `in `) reports `push queued`, not the stall line.
+    /// The drain guard is `call_deadline::stalled`, which needs `in `.
+    /// A guard of `contains("did not answer")` fails this test.
+    #[test]
+    fn a_rejected_queued_push_that_says_did_not_answer_stays_queued() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-reject\n:END:\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        let seed_head = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(seed_head.status.success());
+        let seed_head = String::from_utf8_lossy(&seed_head.stdout).trim().to_owned();
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        let noted = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-reject\n:END:\n- Note: \"queued reject probe\"\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, noted).unwrap();
+        git(&root, &["add", "Software/probe/issues.org"]);
+        git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // The remote hook rejects the push with a line that says
+        // `did not answer` and has no `in `, so the line stays a rejection.
+        let hook = remote.join("hooks/pre-receive");
+        crate::install_executable(
+            &hook,
+            "#!/bin/sh\necho \"the peer did not answer\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let said = super::drain_tracker_pushes();
+        assert!(
+            said.starts_with("tracker git: push queued: "),
+            "the drain did not report a queued push: {said}"
+        );
+        assert!(said.contains("did not answer"), "{said}");
+        assert!(!crate::call_deadline::stalled(&said), "{said}");
+        assert!(!said.contains("the follow-up stopped"), "{said}");
+        // Remote `main` stayed on the seed commit.
+        let remote_head = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(
+            remote_head.status.success(),
+            "git rev-parse refs/heads/main: {}",
+            String::from_utf8_lossy(&remote_head.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&remote_head.stdout).trim(),
+            seed_head,
+            "the rejected commit reached main"
+        );
+    }
+
+    /// A persist follow-up that stops on a stall clears the launcher log
+    /// and writes the stall log so `tracker_git_drift` names the stall even
+    /// while the launcher process is still alive.
+    #[test]
+    fn a_stalled_persist_follow_up_names_the_stall_for_doctor() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let peer = dir.path().join("peer");
+        let remote = dir.path().join("remote.git");
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-pstall\n:END:\n";
+        crate::write_file(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        // Advance `origin/main` from a second clone so the first push fails
+        // as non-fast-forward and enters the `publish_explicit` follow-up.
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                peer.to_str().unwrap(),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "peer@example.invalid"),
+            ("user.name", "peer"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&peer, &["config", key, value]);
+        }
+        crate::write_file(peer.join("Software/probe/peer.org"), "* TODO [#C] Peer\n").unwrap();
+        git(&peer, &["add", "."]);
+        git(&peer, &["commit", "-q", "-m", "peer advance"]);
+        git(&peer, &["push", "-q", "origin", "main"]);
+        let noted = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-pstall\n:END:\n- Note: \"persist stall probe\"\n";
+        crate::write_file(&issues, noted).unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("LJOS_TRACKER_GIT");
+            std::env::set_var("LJOS_TRACKER_PUSH_WAIT", "5");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let said = {
+            let _deadline = super::tracker_push::PushDeadline::arm(std::time::Instant::now());
+            super::persist_tracker_file(&issues, "probe-pstall", "noted")
+        };
+        assert!(
+            said.contains("the follow-up stopped and the checkout was left clean"),
+            "persist did not report a stopped follow-up: {said}"
+        );
+        let mut logs = Vec::new();
+        let mut children = Vec::new();
+        for base in [run.clone(), run.join("ljos")] {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("tracker-push-") && name.ends_with(".log") {
+                    logs.push(ent.path());
+                } else if name.starts_with("tracker-push-") && name.ends_with(".child") {
+                    children.push(ent.path());
+                }
+            }
+        }
+        assert_eq!(logs.len(), 1, "expected one stall log, got: {logs:?}");
+        assert!(
+            children.is_empty(),
+            "stale child pid file remained: {children:?}"
+        );
+        let logged = std::fs::read_to_string(&logs[0]).unwrap();
+        assert!(
+            crate::call_deadline::stalled(&logged),
+            "the refusal log is not the stall: {logged}"
+        );
+        let (state, ok) = super::tracker_git_drift(&root).unwrap();
+        assert!(!ok, "{state}");
+        assert!(
+            state.contains("1 unpushed; last push refused: ")
+                && crate::call_deadline::stalled(&state),
+            "the tracker row does not name the stall: {state}"
+        );
     }
 
     /// A tracker write reaches git: the ticket's file alone is committed, a
