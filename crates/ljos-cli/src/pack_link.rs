@@ -341,10 +341,12 @@ pub(crate) fn clock_left() -> Option<Duration> {
     clock_deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
-/// A search or island read in this clock already went quiet, or the clock
-/// is spent. Later reads must not wait it out again.
+/// A memory call timed out or went quiet.
+///
+/// `doctor_seat` spends the sitting pack clock while it probes the seat.
+/// `search_stalled` stays false through that time when every pack call answered.
 pub(crate) fn search_stalled() -> bool {
-    pack_quiet() || clock_deadline().is_some_and(|deadline| Instant::now() >= deadline)
+    pack_quiet() || pack_timed_out()
 }
 
 pub(crate) fn error_is_timeout(err: &Error) -> bool {
@@ -456,12 +458,24 @@ fn foreign_read(url: &str) -> bool {
         let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
             return false;
         };
-        let owners: Vec<u32> = ["/proc/net/tcp", "/proc/net/tcp6"]
-            .iter()
-            .filter_map(|table| std::fs::read_to_string(table).ok())
-            .flat_map(|text| listen_uids(&text, port))
-            .collect();
-        !owners.is_empty() && owners.iter().all(|uid| *uid != me)
+        let tables = if url.contains("[::1]") {
+            ["/proc/net/tcp6", "/proc/net/tcp"]
+        } else {
+            ["/proc/net/tcp", "/proc/net/tcp6"]
+        };
+        let mut saw_other = false;
+        for table in tables {
+            let Ok(text) = std::fs::read_to_string(table) else {
+                continue;
+            };
+            for uid in listen_uids_iter(&text, port) {
+                if uid == me {
+                    return false;
+                }
+                saw_other = true;
+            }
+        }
+        saw_other
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -484,22 +498,20 @@ fn loopback_port(url: &str) -> Option<u16> {
 }
 
 #[cfg(target_os = "linux")]
-fn listen_uids(table: &str, port: u16) -> Vec<u32> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.get(3) != Some(&"0A") {
-                return None;
-            }
-            let hex = fields.get(1)?.rsplit(':').next()?;
-            if u16::from_str_radix(hex, 16).ok()? != port {
-                return None;
-            }
-            fields.get(7)?.parse().ok()
-        })
-        .collect()
+fn listen_uids_iter(table: &str, port: u16) -> impl Iterator<Item = u32> + '_ {
+    table.lines().skip(1).filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        let local = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        if state != "0A" {
+            return None;
+        }
+        let hex = local.rsplit(':').next()?;
+        if u16::from_str_radix(hex, 16).ok()? != port {
+            return None;
+        }
+        fields.nth(3)?.parse().ok()
+    })
 }
 
 /// A memory write. Searches stay out of this lock: a seat still reads
@@ -960,6 +972,9 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
         ShedKind::Read
     };
     note_shed(&line, kind);
+    if deadline {
+        note_pack_timeout();
+    }
     Error::Unavailable(line)
 }
 
@@ -978,12 +993,15 @@ fn degrade(body: &str, method: &str, deadline: bool) -> Error {
 thread_local! {
     static PACK_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static QUIET_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACK_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(test))]
 static PACK_QUIET: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static QUIET_HELD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(test))]
+static PACK_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Remember one quiet pack for the reads this guard covers.
 pub struct QuietPack;
@@ -997,12 +1015,14 @@ impl QuietPack {
         QUIET_HELD.with(|held| {
             if held.get() == 0 {
                 PACK_QUIET.with(|quiet| quiet.set(false));
+                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
             }
             held.set(held.get().saturating_add(1));
         });
         #[cfg(not(test))]
         if QUIET_HELD.fetch_add(1, Ordering::AcqRel) == 0 {
             PACK_QUIET.store(false, Ordering::Relaxed);
+            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
         }
         Self
     }
@@ -1016,11 +1036,13 @@ impl Drop for QuietPack {
             held.set(left);
             if left == 0 {
                 PACK_QUIET.with(|quiet| quiet.set(false));
+                PACK_TIMED_OUT.with(|timed_out| timed_out.set(false));
             }
         });
         #[cfg(not(test))]
         if QUIET_HELD.fetch_sub(1, Ordering::AcqRel) == 1 {
             PACK_QUIET.store(false, Ordering::Relaxed);
+            PACK_TIMED_OUT.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -1055,6 +1077,31 @@ fn mark_pack_quiet() {
     PACK_QUIET.with(|quiet| quiet.set(true));
     #[cfg(not(test))]
     PACK_QUIET.store(true, Ordering::Relaxed);
+}
+
+/// A pack call in this process timed out. Cleared with [`QuietPack`].
+fn pack_timed_out() -> bool {
+    #[cfg(test)]
+    {
+        PACK_TIMED_OUT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        PACK_TIMED_OUT.load(Ordering::Relaxed)
+    }
+}
+
+/// Record that a pack call timed out.
+fn note_pack_timeout() {
+    #[cfg(test)]
+    PACK_TIMED_OUT.with(|timed_out| timed_out.set(true));
+    #[cfg(not(test))]
+    PACK_TIMED_OUT.store(true, Ordering::Relaxed);
+}
+
+/// An armed pack clock has passed its deadline.
+fn clock_already_spent() -> bool {
+    clock_deadline().is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// The tool call's own bound is spent. A shorter read, one atom inside
@@ -1131,6 +1178,7 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     if side_budget_spent() {
         return Err(budget_spent());
     }
+    let was_spent = clock_already_spent();
     let started = Instant::now();
     let result = connect_once(addr, timeout);
     // A connect that returns a socket is the pack accepting. Time spent
@@ -1141,8 +1189,11 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
         // A short connect cap used to mark the pack quiet while the call
         // still had time, so the write behind a listing never opened a
         // socket. Quiet starts once this clock is spent.
-        if io_is_quiet(err) && clock_is_spent() {
-            mark_pack_quiet();
+        if io_is_quiet(err) && !was_spent {
+            if clock_is_spent() {
+                mark_pack_quiet();
+            }
+            note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
     }
@@ -2273,6 +2324,18 @@ impl PacksetClient {
         fire: bool,
         lens: Option<&str>,
     ) -> Result<Value, Error> {
+        self.activate_as_mode(workspace, q, limit, fire, lens, None)
+    }
+
+    pub fn activate_as_mode(
+        &self,
+        workspace: &str,
+        q: &str,
+        limit: u32,
+        fire: bool,
+        lens: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Value, Error> {
         let limit = limit.to_string();
         let fire = if fire { "1" } else { "0" };
         let mut query = vec![
@@ -2283,6 +2346,9 @@ impl PacksetClient {
         ];
         if let Some(name) = lens.filter(|n| !n.trim().is_empty()) {
             query.push(("as", name));
+        }
+        if let Some(m) = mode.filter(|m| !m.trim().is_empty()) {
+            query.push(("mode", m));
         }
         let answer = self.tried(
             "GET",
@@ -2419,6 +2485,7 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> st
     if side_budget_spent() {
         return Err(budget_spent());
     }
+    let was_spent = clock_already_spent();
     let started = Instant::now();
     let result = send_once(live, origin, call, timeout);
     // An answer is not charged. A read that ends without one means the
@@ -2426,8 +2493,9 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> st
     // and search. The first silent read spends its request timeout, and
     // the later ones return at once instead of waiting that timeout again.
     if let Err(err) = &result {
-        if io_is_quiet(err) {
+        if io_is_quiet(err) && !was_spent {
             mark_pack_quiet();
+            note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
     }
@@ -3083,6 +3151,59 @@ mod tests {
         );
         assert_eq!(super::command_remaining(), Some(std::time::Duration::ZERO));
         assert!(client.health().is_err(), "a spent clock still read");
+    }
+
+    #[test]
+    fn a_read_on_a_spent_clock_does_not_mark_the_pack_quiet_or_stalled() {
+        let _g = crate::tests::env_guard();
+        let _home = quiet_pack();
+        let _quiet = super::QuietPack::enter();
+        let (client, seen) = serve(|_, _| (200, "ok".into(), None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let origin = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let mut slot = super::Slot {
+            stream: Some(stream),
+            proven: false,
+            token_tag: 0,
+        };
+        let call = super::Wire {
+            method: "GET",
+            path: "/health",
+            query: &[],
+            body: None,
+            token: None,
+        };
+        {
+            let _clock = super::PackClock::enter(std::time::Duration::from_millis(1));
+            let _deadline = super::CommandDeadline::enter(std::time::Duration::from_millis(1));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(
+                super::send(&mut slot, &origin, &call, std::time::Duration::from_secs(1)).is_err(),
+                "a spent clock still sent"
+            );
+            assert!(
+                !super::pack_quiet(),
+                "send rejected by a spent clock marked the pack quiet"
+            );
+            assert!(
+                !super::search_stalled(),
+                "send rejected by a spent clock marked search_stalled"
+            );
+            assert!(client.health().is_err(), "a spent clock still connected");
+            assert!(
+                !super::pack_quiet(),
+                "connect rejected by a spent clock marked the pack quiet"
+            );
+            assert!(
+                !super::search_stalled(),
+                "connect rejected by a spent clock marked search_stalled"
+            );
+            let _section = super::PackSection::enter(std::time::Duration::from_secs(1));
+            assert_eq!(client.health().unwrap(), "ok");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]

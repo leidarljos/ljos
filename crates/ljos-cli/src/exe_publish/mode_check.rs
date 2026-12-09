@@ -187,6 +187,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/ljos-cli/src/lib.rs",
+        "probe_policyd_capnp_stdin",
+        1,
+        "probes the resolved policyd binary for capnp --stdin support",
+    ),
+    (
+        "crates/ljos-cli/src/lib.rs",
         "tcb_answer_in_with_env",
         1,
         "runs the configured TCB binary",

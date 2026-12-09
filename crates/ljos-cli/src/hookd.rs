@@ -256,8 +256,10 @@ fn wait_turn() -> Result<(Held, u64), String> {
         let _starting = start_server(&dir);
         let retry_until = (Instant::now() + Duration::from_millis(200)).min(deadline);
         let mut outcome = None;
+        let mut backoff_ms = 1u64;
         while Instant::now() < retry_until {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(5);
             match ask(&sock, deadline) {
                 Ok(turn) => {
                     outcome = Some(Ok(turn));
@@ -278,6 +280,66 @@ fn wait_turn() -> Result<(Held, u64), String> {
     flight(&dir, deadline)
 }
 
+fn hookd_capnp_path(sock: &Path) -> PathBuf {
+    sock.with_extension("capnp")
+}
+
+fn write_capnp_marker(sock: &Path, ino: u64) {
+    let path = hookd_capnp_path(sock);
+    if let Some(mut file) = open_lock(&path) {
+        let _ = file.set_len(0);
+        let _ = file.write_all(format!("{ino}\n").as_bytes());
+    }
+}
+
+fn server_supports_capnp(sock: &Path) -> bool {
+    if let Ok(raw) = std::env::var("LJOS_HOOKD_WIRE") {
+        let mode = raw.trim();
+        if mode.eq_ignore_ascii_case("text") || mode.eq_ignore_ascii_case("legacy") {
+            return false;
+        }
+        if mode.eq_ignore_ascii_case("capnp") {
+            return true;
+        }
+    }
+    let Some(sock_ino) = std::fs::metadata(sock).ok().map(|m| m.ino()) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(mut f) = std::fs::File::open(hookd_capnp_path(sock)) else {
+        return false;
+    };
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    std::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|advertised| advertised == sock_ino)
+}
+
+enum ParsedReply {
+    Go(u64),
+    Refused(String),
+    NoServer,
+}
+
+fn parse_text_reply(raw: &[u8]) -> ParsedReply {
+    let line = String::from_utf8_lossy(raw);
+    let mut words = line.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("go"), waited) => ParsedReply::Go(waited.and_then(|w| w.parse().ok()).unwrap_or(0)),
+        (Some("full"), waiting) => ParsedReply::Refused(format!(
+            "{} hook calls are already waiting for a slot",
+            waiting.unwrap_or("too many")
+        )),
+        _ => ParsedReply::Refused(format!(
+            "no slot came free within {} ms",
+            admit_budget().as_millis()
+        )),
+    }
+}
+
 fn ask(sock: &Path, deadline: Instant) -> Result<(Held, u64), Ask> {
     let mut stream = UnixStream::connect(sock).map_err(|_| Ask::NoServer)?;
     let left = deadline.saturating_duration_since(Instant::now());
@@ -290,34 +352,81 @@ fn ask(sock: &Path, deadline: Instant) -> Result<(Held, u64), Ask> {
     // The server answers `late` at the deadline itself; the margin is for
     // a server that stopped answering.
     let _ = stream.set_read_timeout(Some(left + Duration::from_millis(250)));
-    writeln!(stream, "wait {}", left.as_millis()).map_err(|_| Ask::NoServer)?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream.try_clone().map_err(|_| Ask::NoServer)?);
-    match reader.read_line(&mut line) {
-        // A server that went away before it answered: the remaining
-        // budget goes to the single-flight lock.
-        Ok(0) => Err(Ask::NoServer),
-        Ok(_) => {
-            let mut words = line.split_whitespace();
-            match (words.next(), words.next()) {
-                (Some("go"), waited) => Ok((
-                    Held::Slot(stream),
-                    waited.and_then(|w| w.parse().ok()).unwrap_or(0),
-                )),
-                (Some("full"), waiting) => Err(Ask::Refused(format!(
-                    "{} hook calls are already waiting for a slot",
-                    waiting.unwrap_or("too many")
-                ))),
-                _ => Err(Ask::Refused(format!(
-                    "no slot came free within {} ms",
-                    admit_budget().as_millis()
-                ))),
+    let wait_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+    if server_supports_capnp(sock) {
+        let payload = crate::wire::encode_hookd_request(wait_ms).map_err(|_| Ask::NoServer)?;
+        crate::wire::write_frame(&mut stream, &payload).map_err(|_| Ask::NoServer)?;
+    } else {
+        writeln!(stream, "wait {wait_ms}").map_err(|_| Ask::NoServer)?;
+    }
+    let parsed = {
+        let mut reader = BufReader::with_capacity(256, &mut stream);
+        let mut first = [0u8; 1];
+        match reader.read(&mut first) {
+            // A server that went away before it answered: the remaining
+            // budget goes to the single-flight lock.
+            Ok(0) => ParsedReply::NoServer,
+            Ok(_) => {
+                if first[0] == crate::wire::FRAME_MAGIC[0] {
+                    let mut rest = [0u8; 3];
+                    if reader.read_exact(&mut rest).is_err() {
+                        ParsedReply::NoServer
+                    } else {
+                        let magic = [first[0], rest[0], rest[1], rest[2]];
+                        if crate::wire::is_frame_magic(&magic) {
+                            match crate::wire::read_frame_after_magic(&mut reader) {
+                                Err(_) => ParsedReply::NoServer,
+                                Ok(payload) => match crate::wire::decode_hookd_response(&payload) {
+                                    Ok(crate::wire::HookdReply::Go(waited)) => {
+                                        ParsedReply::Go(waited)
+                                    }
+                                    Ok(crate::wire::HookdReply::Full(waiting)) => {
+                                        ParsedReply::Refused(format!(
+                                            "{waiting} hook calls are already waiting for a slot"
+                                        ))
+                                    }
+                                    Ok(crate::wire::HookdReply::Late) | Err(_) => {
+                                        ParsedReply::Refused(format!(
+                                            "no slot came free within {} ms",
+                                            admit_budget().as_millis()
+                                        ))
+                                    }
+                                },
+                            }
+                        } else {
+                            let mut raw = magic.to_vec();
+                            if reader.read_until(b'\n', &mut raw).is_err() {
+                                ParsedReply::Refused(format!(
+                                    "the hook server did not answer within {} ms",
+                                    admit_budget().as_millis()
+                                ))
+                            } else {
+                                parse_text_reply(&raw)
+                            }
+                        }
+                    }
+                } else {
+                    let mut raw = vec![first[0]];
+                    if reader.read_until(b'\n', &mut raw).is_err() {
+                        ParsedReply::Refused(format!(
+                            "the hook server did not answer within {} ms",
+                            admit_budget().as_millis()
+                        ))
+                    } else {
+                        parse_text_reply(&raw)
+                    }
+                }
             }
+            Err(_) => ParsedReply::Refused(format!(
+                "the hook server did not answer within {} ms",
+                admit_budget().as_millis()
+            )),
         }
-        Err(_) => Err(Ask::Refused(format!(
-            "the hook server did not answer within {} ms",
-            admit_budget().as_millis()
-        ))),
+    };
+    match parsed {
+        ParsedReply::Go(waited) => Ok((Held::Slot(stream), waited)),
+        ParsedReply::Refused(why) => Err(Ask::Refused(why)),
+        ParsedReply::NoServer => Err(Ask::NoServer),
     }
 }
 
@@ -341,8 +450,16 @@ fn open_lock(path: &Path) -> Option<std::fs::File> {
 }
 
 fn try_flock(file: &std::fs::File) -> bool {
-    // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    loop {
+        // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return false;
+    }
 }
 
 /// Start `ljos hookd` unless another call is starting one. The returned
@@ -485,6 +602,7 @@ fn take_flight(path: &Path) -> Option<std::fs::File> {
 fn flight(dir: &Path, deadline: Instant) -> Result<(Held, u64), String> {
     let asked = Instant::now();
     let path = flight_path(dir);
+    let mut backoff_ms = 1u64;
     loop {
         if let Some(file) = take_flight(&path) {
             let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -506,7 +624,8 @@ fn flight(dir: &Path, deadline: Instant) -> Result<(Held, u64), String> {
                 admit_budget().as_millis(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(5);
     }
 }
 
@@ -529,16 +648,30 @@ fn queue_cap() -> usize {
         .unwrap_or(QUEUE_CAP)
 }
 
+/// Per-waiter wakeup slot for O(1) targeted FIFO handoff (no thundering herd).
+/// Lock order: always `Turns` before `Waiter::granted`.
+struct Waiter {
+    granted: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl Waiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            granted: Mutex::new(false),
+            ready: Condvar::new(),
+        })
+    }
+}
+
 struct Turns {
     running: usize,
-    queue: std::collections::VecDeque<u64>,
-    next: u64,
+    queue: std::collections::VecDeque<Arc<Waiter>>,
     last: Instant,
 }
 
 struct Gate {
     turns: Mutex<Turns>,
-    moved: Condvar,
     slots: usize,
     cap: usize,
 }
@@ -548,7 +681,7 @@ struct Gate {
 /// is tried again against that same deadline and does not start the hold
 /// over.
 fn drain_held(stream: &UnixStream, deadline: Instant) {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 256];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -565,6 +698,18 @@ fn drain_held(stream: &UnixStream, deadline: Instant) {
 }
 
 impl Gate {
+    fn new(slots: usize, cap: usize) -> Self {
+        Self {
+            turns: Mutex::new(Turns {
+                running: 0,
+                queue: std::collections::VecDeque::new(),
+                last: Instant::now(),
+            }),
+            slots,
+            cap,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
         self.turns
             .lock()
@@ -582,56 +727,106 @@ impl Gate {
         turns.running == 0 && turns.queue.is_empty()
     }
 
+    /// Hand one freed slot directly to the head waiter in FIFO order.
+    fn grant_next(&self, turns: &mut Turns) {
+        while turns.running < self.slots {
+            let Some(next) = turns.queue.pop_front() else {
+                break;
+            };
+            turns.running += 1;
+            let mut g = next
+                .granted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = true;
+            drop(g);
+            next.ready.notify_one();
+        }
+    }
+
     /// One call: queue it, hand it a slot in order, and take the slot back
     /// when the caller closes the socket, exits or holds it past [`HOLD`].
+    /// Speaks framed Cap'n Proto (`LJCP`) when the client opens with that
+    /// magic prefix, and falls back to legacy line text otherwise.
     fn serve(&self, stream: &UnixStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut line = String::new();
-        if BufReader::new(stream).read_line(&mut line).is_err() {
+        let Some((raw_ms, capnp_wire)) = read_hookd_request(stream) else {
             return;
-        }
-        let ms = line
-            .strip_prefix("wait ")
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(ADMIT_MS)
-            .min(crate::CURSOR_GATE_DEADLINE_MS);
+        };
+        let ms = raw_ms.min(crate::CURSOR_GATE_DEADLINE_MS);
         let asked = Instant::now();
         let deadline = asked + Duration::from_millis(ms);
-        let mut turns = self.lock();
-        turns.last = asked;
-        if turns.queue.len() >= self.cap {
-            let waiting = turns.queue.len();
-            drop(turns);
-            let _ = writeln!(&mut &*stream, "full {waiting}");
-            return;
-        }
-        let ticket = turns.next;
-        turns.next += 1;
-        turns.queue.push_back(ticket);
-        loop {
-            if turns.queue.front() == Some(&ticket) && turns.running < self.slots {
-                turns.queue.pop_front();
+
+        let waiter = {
+            let mut turns = self.lock();
+            turns.last = asked;
+            if turns.running < self.slots && turns.queue.is_empty() {
                 turns.running += 1;
-                break;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                turns.queue.retain(|t| *t != ticket);
+                None
+            } else if turns.queue.len() >= self.cap {
+                let waiting = turns.queue.len();
                 drop(turns);
-                self.moved.notify_all();
-                let _ = writeln!(&mut &*stream, "late");
+                let _ = write_hookd_reply(
+                    stream,
+                    capnp_wire,
+                    crate::wire::HookdReply::Full(u64::try_from(waiting).unwrap_or(u64::MAX)),
+                );
                 return;
+            } else {
+                let w = Waiter::new();
+                turns.queue.push_back(Arc::clone(&w));
+                Some(w)
             }
-            turns = self
-                .moved
-                .wait_timeout(turns, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+        };
+
+        if let Some(waiter) = waiter {
+            let mut granted = {
+                let mut g = waiter
+                    .granted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*g {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    g = waiter
+                        .ready
+                        .wait_timeout(g, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                }
+                *g
+            };
+            if !granted {
+                // Re-acquire in global lock order (`turns` then `waiter.granted`)
+                // so a concurrent grant is never leaked.
+                let mut turns = self.lock();
+                granted = *waiter
+                    .granted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !granted {
+                    turns.queue.retain(|w| !Arc::ptr_eq(w, &waiter));
+                    drop(turns);
+                    let _ = write_hookd_reply(stream, capnp_wire, crate::wire::HookdReply::Late);
+                    return;
+                }
+                // Granted just as the deadline expired: release it cleanly to
+                // the next waiter if already past the deadline.
+                if Instant::now() >= deadline {
+                    turns.running -= 1;
+                    turns.last = Instant::now();
+                    self.grant_next(&mut turns);
+                    drop(turns);
+                    let _ = write_hookd_reply(stream, capnp_wire, crate::wire::HookdReply::Late);
+                    return;
+                }
+            }
         }
-        drop(turns);
-        self.moved.notify_all();
-        let waited = asked.elapsed().as_millis();
-        if writeln!(&mut &*stream, "go {waited}").is_ok() {
+
+        let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if write_hookd_reply(stream, capnp_wire, crate::wire::HookdReply::Go(waited)).is_ok() {
             // One deadline for every read. Interrupted is tried again
             // against the time left. End of file and a real error,
             // including the hold timeout, still release the slot.
@@ -640,8 +835,63 @@ impl Gate {
         let mut turns = self.lock();
         turns.running -= 1;
         turns.last = Instant::now();
-        drop(turns);
-        self.moved.notify_all();
+        self.grant_next(&mut turns);
+    }
+}
+
+fn read_hookd_request(stream: &UnixStream) -> Option<(u64, bool)> {
+    let mut reader = BufReader::new(stream);
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return None;
+    }
+    if first[0] == crate::wire::FRAME_MAGIC[0] {
+        let mut rest = [0u8; 3];
+        if reader.read_exact(&mut rest).is_err() {
+            return None;
+        }
+        let magic = [first[0], rest[0], rest[1], rest[2]];
+        if crate::wire::is_frame_magic(&magic) {
+            let payload = crate::wire::read_frame_after_magic(&mut reader).ok()?;
+            let ms = crate::wire::decode_hookd_request(&payload).ok()?;
+            return Some((ms, true));
+        }
+        let mut raw = magic.to_vec();
+        let _ = reader.read_until(b'\n', &mut raw);
+        let line = String::from_utf8_lossy(&raw);
+        let ms = line
+            .strip_prefix("wait ")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(ADMIT_MS);
+        return Some((ms, false));
+    }
+    let mut raw = vec![first[0]];
+    if reader.read_until(b'\n', &mut raw).is_err() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&raw);
+    let ms = line
+        .strip_prefix("wait ")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(ADMIT_MS);
+    Some((ms, false))
+}
+
+fn write_hookd_reply(
+    mut stream: &UnixStream,
+    capnp_wire: bool,
+    reply: crate::wire::HookdReply,
+) -> std::io::Result<()> {
+    if capnp_wire {
+        let payload = crate::wire::encode_hookd_response(reply)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        crate::wire::write_frame(&mut stream, &payload)
+    } else {
+        match reply {
+            crate::wire::HookdReply::Go(waited) => writeln!(stream, "go {waited}"),
+            crate::wire::HookdReply::Full(waiting) => writeln!(stream, "full {waiting}"),
+            crate::wire::HookdReply::Late => writeln!(stream, "late"),
+        }
     }
 }
 
@@ -714,22 +964,13 @@ pub fn serve() -> i32 {
     )]
     let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     let ino = std::fs::metadata(&sock).map(|m| m.ino()).unwrap_or(0);
+    write_capnp_marker(&sock, ino);
     // The binary this server runs. An install replaces the file under its
     // path; the server then exits as soon as no call holds or waits for a
     // slot, and the next call starts one from the installed binary.
     let exe = std::env::current_exe().ok();
     let exe_stamp = exe.as_deref().and_then(binary_stamp);
-    let gate = Arc::new(Gate {
-        turns: Mutex::new(Turns {
-            running: 0,
-            queue: std::collections::VecDeque::new(),
-            next: 0,
-            last: Instant::now(),
-        }),
-        moved: Condvar::new(),
-        slots: slots(),
-        cap: queue_cap(),
-    });
+    let gate = Arc::new(Gate::new(slots(), queue_cap()));
     {
         let gate = Arc::clone(&gate);
         let sock = sock.clone();
@@ -743,20 +984,90 @@ pub fn serve() -> i32 {
                 .is_some_and(|path| binary_stamp(path) != exe_stamp);
             if gate.idle() || (replaced && gate.drained()) {
                 let _ = std::fs::remove_file(&sock);
+                let _ = std::fs::remove_file(hookd_capnp_path(&sock));
                 std::process::exit(0);
             }
         });
     }
+    // Reusable bounded worker pool: avoids per-connection OS thread creation
+    // under hook bursts while keeping idle workers capped and short-lived.
+    struct PoolState {
+        pending: std::collections::VecDeque<UnixStream>,
+        workers: usize,
+        idle: usize,
+    }
+    let max_workers = gate.slots.saturating_add(gate.cap).saturating_add(8);
+    let pool = Arc::new((
+        Mutex::new(PoolState {
+            pending: std::collections::VecDeque::new(),
+            workers: 0,
+            idle: 0,
+        }),
+        Condvar::new(),
+    ));
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
         if !same_user(&stream) {
             continue;
         }
-        let gate = Arc::clone(&gate);
-        let _ = std::thread::Builder::new()
-            .name("hookd-call".into())
-            .stack_size(128 * 1024)
-            .spawn(move || gate.serve(&stream));
+        let (lock, cv) = &*pool;
+        let spawn = {
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.pending.push_back(stream);
+            if st.idle > 0 {
+                cv.notify_one();
+                false
+            } else if st.workers < max_workers {
+                st.workers += 1;
+                true
+            } else {
+                cv.notify_one();
+                false
+            }
+        };
+        if spawn {
+            let gate = Arc::clone(&gate);
+            let pool = Arc::clone(&pool);
+            if std::thread::Builder::new()
+                .name("hookd-call".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let (lock, cv) = &*pool;
+                    loop {
+                        let stream = {
+                            let mut st = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut task = st.pending.pop_front();
+                            if task.is_none() {
+                                st.idle += 1;
+                                let (mut st2, _) = cv
+                                    .wait_timeout(st, Duration::from_secs(30))
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st2.idle = st2.idle.saturating_sub(1);
+                                task = st2.pending.pop_front();
+                                if task.is_none() {
+                                    st2.workers = st2.workers.saturating_sub(1);
+                                    return;
+                                }
+                            }
+                            task
+                        };
+                        if let Some(stream) = stream {
+                            gate.serve(&stream);
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let mut st = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.workers = st.workers.saturating_sub(1);
+            }
+        }
     }
     drop(lock);
     0
@@ -796,9 +1107,9 @@ fn p95(values: &mut [u64]) -> Option<u64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_unstable();
     let rank = (values.len() * 95).div_ceil(100).max(1) - 1;
-    Some(values[rank])
+    let (_, nth, _) = values.select_nth_unstable(rank);
+    Some(*nth)
 }
 
 /// Hook latency and lock waits from the timing log, for `ljos doctor`.
@@ -931,17 +1242,7 @@ mod tests {
     #[test]
     fn a_full_queue_and_a_late_turn_are_refused_in_order() {
         let _env_read = crate::test_env_read_lock();
-        let gate = Arc::new(Gate {
-            turns: Mutex::new(Turns {
-                running: 0,
-                queue: std::collections::VecDeque::new(),
-                next: 0,
-                last: Instant::now(),
-            }),
-            moved: Condvar::new(),
-            slots: 1,
-            cap: 1,
-        });
+        let gate = Arc::new(Gate::new(1, 1));
         let pair = || UnixStream::pair().unwrap();
         let call = |gate: &Arc<Gate>, ms: u64| {
             let (mine, theirs) = pair();
@@ -1052,17 +1353,7 @@ mod tests {
             );
             SavedUsr1(old)
         };
-        let gate = Arc::new(Gate {
-            turns: Mutex::new(Turns {
-                running: 0,
-                queue: std::collections::VecDeque::new(),
-                next: 0,
-                last: Instant::now(),
-            }),
-            moved: Condvar::new(),
-            slots: 1,
-            cap: 1,
-        });
+        let gate = Arc::new(Gate::new(1, 1));
         let (mine, theirs) = UnixStream::pair().unwrap();
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let gate_call = Arc::clone(&gate);
@@ -1119,5 +1410,114 @@ mod tests {
                 started.elapsed().as_millis()
             ),
         }
+    }
+
+    #[test]
+    fn capnp_framed_gate_serves_go_full_and_late() {
+        let _env_read = crate::test_env_read_lock();
+        let gate = Arc::new(Gate::new(1, 1));
+        let read_capnp_reply = |stream: &UnixStream| -> crate::wire::HookdReply {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut magic = [0u8; 4];
+            reader.read_exact(&mut magic).unwrap();
+            assert!(crate::wire::is_frame_magic(&magic));
+            let payload = crate::wire::read_frame_after_magic(&mut reader).unwrap();
+            crate::wire::decode_hookd_response(&payload).unwrap()
+        };
+        let send_capnp_wait = |stream: &UnixStream, wait_ms: u64| {
+            let mut w = stream;
+            let payload = crate::wire::encode_hookd_request(wait_ms).unwrap();
+            crate::wire::write_frame(&mut w, &payload).unwrap();
+        };
+
+        let (c1, s1) = UnixStream::pair().unwrap();
+        let g1 = Arc::clone(&gate);
+        let t1 = std::thread::spawn(move || g1.serve(&s1));
+        send_capnp_wait(&c1, 500);
+        assert!(matches!(
+            read_capnp_reply(&c1),
+            crate::wire::HookdReply::Go(_)
+        ));
+
+        let (c2, s2) = UnixStream::pair().unwrap();
+        let g2 = Arc::clone(&gate);
+        let t2 = std::thread::spawn(move || g2.serve(&s2));
+        send_capnp_wait(&c2, 10);
+        assert_eq!(read_capnp_reply(&c2), crate::wire::HookdReply::Late);
+        drop(c2);
+        let _ = t2.join();
+
+        let (c3, s3) = UnixStream::pair().unwrap();
+        let (c4, s4) = UnixStream::pair().unwrap();
+        let g3 = Arc::clone(&gate);
+        let g4 = Arc::clone(&gate);
+        let t3 = std::thread::spawn(move || g3.serve(&s3));
+        send_capnp_wait(&c3, 2000);
+        // Wait briefly for c3 to enter the single queue slot before sending c4.
+        std::thread::sleep(Duration::from_millis(20));
+        let t4 = std::thread::spawn(move || g4.serve(&s4));
+        send_capnp_wait(&c4, 2000);
+        assert!(matches!(
+            read_capnp_reply(&c4),
+            crate::wire::HookdReply::Full(_)
+        ));
+        drop(c4);
+        let _ = t4.join();
+        drop(c1);
+        let _ = t1.join();
+        assert!(matches!(
+            read_capnp_reply(&c3),
+            crate::wire::HookdReply::Go(_)
+        ));
+        drop(c3);
+        let _ = t3.join();
+    }
+
+    #[test]
+    fn ask_uses_text_for_legacy_socket_and_capnp_when_advertised() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hookd.sock");
+
+        // Legacy/mock text listener without hookd.capnp marker: client must speak UTF-8 text.
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(!server_supports_capnp(&sock));
+        let legacy_server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(
+                line.starts_with("wait "),
+                "expected text wait, got {line:?}"
+            );
+            writeln!(stream, "full 2").unwrap();
+        });
+        let res = ask(&sock, Instant::now() + Duration::from_secs(2));
+        assert!(
+            matches!(res, Err(Ask::Refused(ref why)) if why.contains("2 hook calls")),
+            "unexpected legacy reply"
+        );
+        let _ = legacy_server.join();
+        let _ = std::fs::remove_file(&sock);
+
+        // Cap'n Proto-advertising listener with matching inode marker: client must speak LJCP.
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ino = std::fs::metadata(&sock).unwrap().ino();
+        write_capnp_marker(&sock, ino);
+        assert!(server_supports_capnp(&sock));
+        let capnp_server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let Some((ms, is_capnp)) = read_hookd_request(&stream) else {
+                panic!("server failed to decode capnp request");
+            };
+            assert!(is_capnp, "client did not send Cap'n Proto frame");
+            assert!(ms > 0);
+            write_hookd_reply(&stream, true, crate::wire::HookdReply::Go(7)).unwrap();
+        });
+        let res = ask(&sock, Instant::now() + Duration::from_secs(2));
+        assert!(matches!(res, Ok((_, 7))), "unexpected capnp reply");
+        let _ = capnp_server.join();
     }
 }

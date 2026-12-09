@@ -37,6 +37,10 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Tracker",
         &[
+            "init",
+            "seal",
+            "unseal",
+            "secret",
             "claim",
             "release",
             "complete",
@@ -56,6 +60,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "usage",
             "reopen",
             "withdraw",
+            "audit",
+            "flow",
             "merge-atoms",
             "merge-org",
             "bump-plan",

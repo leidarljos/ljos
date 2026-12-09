@@ -159,7 +159,8 @@ pub(crate) fn is_tracker_managed_path(path: &str) -> bool {
     {
         return true;
     }
-    if trimmed.ends_with(".org") && (trimmed.starts_with("issues/") || trimmed.contains("/issues/"))
+    if (trimmed.ends_with(".org") || trimmed.ends_with(".srec"))
+        && (trimmed.starts_with("issues/") || trimmed.contains("/issues/"))
     {
         return true;
     }
@@ -255,7 +256,7 @@ fn org_edits(root: &Path) -> OrgEdits {
             continue;
         };
         let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-        if !path.ends_with(".org") {
+        if !path.ends_with(".org") && !path.ends_with(".srec") {
             continue;
         }
         edits.count += 1;
@@ -767,5 +768,32 @@ warn\ttickets\tvissue 0.22.0 root=x prefix=Software; 1 unpushed; uncommitted iss
             .unwrap();
         let tree = String::from_utf8_lossy(&tree.stdout);
         assert!(tree.contains("Software/probe/issues/probe-b.org"), "{tree}");
+    }
+
+    #[test]
+    fn sealed_srec_chunks_are_tracker_managed_and_counted_as_edits() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        assert!(super::is_tracker_managed_path(
+            "Software/probe/issues/probe-a.sealed/1700000000000-abcdef123456.srec"
+        ));
+        assert!(super::is_tracker_managed_path(
+            ".ljos/tickets/projects/demo/issues/demo-1.sealed/1700000000000-abcdef123456.srec"
+        ));
+        assert!(super::is_tracker_managed_path(
+            ".vissue/projects/demo/issues/demo-1.sealed/1700000000000-abcdef123456.srec"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = checkout(dir.path());
+        isolate(&root);
+        let sealed = root.join("Software/probe/issues/probe-a.sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(sealed.join("1700000000000-abcdef123456.srec"), "{}\n").unwrap();
+        let line = super::tracker_sync_line().unwrap();
+        assert!(line.contains("1 uncommitted edit"), "{line}");
     }
 }

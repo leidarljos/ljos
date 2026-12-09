@@ -16,6 +16,7 @@ Variable                                                    Read by
 ``PACKSET_WORKSPACE``                                       the pack workspace; unset, ``seat``
 ``LJOS_SEAT``                                               override for who is sitting. Unset, the seat is a ``seat=`` line, ``~/.config/ljos/seats.toml``, a parent seat record, or the most recent write on this machine. A harness default, such as ``claude`` or ``codex``, becomes that runner plus a short id of the session when this process has one from Claude Code, Codex or Cursor, so two sessions do not share a seat. An id that exists only on a parent does not name the seat. Search and recall still read the runner's family. The connecting client's name does not name the seat, and neither does the process tree. A read with none of those looks at every seat. A write uses the login name, or a short stable name when that login is missing, and the first write says to set it. The holder is that seat tagged with the conversation's session. When ``vissue.toml`` lists seats, a tracker write from a seat it does not list is refused. A session seat of a listed runner is that runner's seat
 ``VISSUE_ROOT``, ``VISSUE_AGENT``                           the tracker
+``LJOS_IN_REPO``, ``VISSUE_IN_REPO``                        ``1`` selects an enclosing in-repo tracker (``.ljos/tickets/vissue.toml`` or ``.vissue/vissue.toml``), overriding ``VISSUE_ROOT``
 ``DEEDAR_URL``, ``DEEDAR_HOST_SIGNING_KEY``                 the deed store; the key signs handovers, and ``~/.config/deedar/host.key`` is used when the variable is unset
 ``CLAIMDAG_DIR``                                            the claim graph
 ``LJOS_CARDS_DIR``                                          the server's cards directory
@@ -106,6 +107,7 @@ LJOS variables
 - ``LJOS_CLAIM_NOW`` default unset, the clock
 - ``LJOS_CLOUD_AGE_SECRET`` default unset
 - ``LJOS_CONFIG`` default unset
+- ``LJOS_CONSENSUS_WIRE`` default unset; capnp for native binary
 - ``LJOS_DEBUG`` default unset
 - ``LJOS_EXTRACT`` default unset
 - ``LJOS_EXTRACT_DEBUG`` default unset
@@ -119,6 +121,7 @@ LJOS variables
 - ``LJOS_HARNESS_SESSION`` default unset
 - ``LJOS_HOLD`` default unset
 - ``LJOS_HOOKD`` default on
+- ``LJOS_HOOKD_WIRE`` default capnp
 - ``LJOS_HOOK_ADMIT_MS`` default unset
 - ``LJOS_HOOK_PACK_TIMEOUT_MS`` default 1500, at most 2000
 - ``LJOS_HOOK_QUEUE`` default unset
@@ -134,6 +137,7 @@ LJOS variables
 - ``LJOS_INSTALL_SH`` default unset
 - ``LJOS_INSTALL_URL`` default the published install script
 - ``LJOS_IN_HOOK`` default unset
+- ``LJOS_IN_REPO`` default unset
 - ``LJOS_JUDGE`` default unset
 - ``LJOS_LEASE_SECS`` default 900
 - ``LJOS_MAX_PARALLEL`` default the machine's parallelism, clamped to 4
@@ -174,6 +178,7 @@ LJOS variables
 - ``LJOS_PANEL_RUNNER`` default unset
 - ``LJOS_PANEL_TEMPLATE`` default unset
 - ``LJOS_PANE_TOOL`` default the first tool that answers
+- ``LJOS_POLICYD_WIRE`` default unset; capnp for native binary
 - ``LJOS_POLICY_RECALL_WAIT`` default 3 seconds
 - ``LJOS_PROCESS_NONCE`` default unset
 - ``LJOS_PROC_TREE_PROBE`` default unset
@@ -252,6 +257,7 @@ Vissue settings ljos passes through
 - ``ISSUE_ROOT`` default unset
 - ``VISSUE_AGENT`` default unset
 - ``VISSUE_CONFIG`` default $XDG_CONFIG_HOME/vissue/config.toml
+- ``VISSUE_IN_REPO`` default unset
 - ``VISSUE_NO_ROUTE`` default unset
 - ``VISSUE_PREFIX`` default Software, when ljos creates the tracker
 - ``VISSUE_ROOT`` default unset; then root in the vissue config, else $XDG_DATA_HOME/vissue/tracker

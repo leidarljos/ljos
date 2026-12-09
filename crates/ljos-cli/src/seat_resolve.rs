@@ -115,43 +115,41 @@ fn hint_path() -> Option<PathBuf> {
 }
 
 /// The seat and the rule phrase, when one of the six rules matches.
+/// Each rule is evaluated only when earlier rules miss, so an explicit
+/// seat, env file, map or parent record never reads the write log, and
+/// `--seat`, `LJOS_SEAT`, env file or map hits never walk the process tree.
 pub(crate) fn named_from_env() -> Option<(String, &'static str)> {
-    let flag = FLAG.with(|slot| slot.borrow().clone());
-    let ljos_seat = std::env::var("LJOS_SEAT")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let env_file = read_files("env");
-    let map = resolved_map();
-    // `--seat` and `LJOS_SEAT` win before the parent record, so the
-    // process walk would not change the result. On macOS that walk is
-    // one `ps` per ancestor, and it runs inside the pack ceilings that
-    // record a preference. Spending them leaves the next session's note
-    // empty. The parent is read only when an earlier rule missed.
-    let parent = if flag.as_deref().and_then(usable).is_some()
-        || ljos_seat.as_deref().and_then(usable).is_some()
+    if let Some(name) = FLAG
+        .with(|slot| slot.borrow().clone())
+        .as_deref()
+        .and_then(usable)
     {
-        None
-    } else {
-        parent_record()
-    };
+        return Some((name, "--seat"));
+    }
+    if let Some(name) = std::env::var("LJOS_SEAT").ok().as_deref().and_then(usable) {
+        return Some((name, "LJOS_SEAT"));
+    }
+    if let Some(name) = seat_line(&read_files("env")) {
+        return Some((name, "seat= line in the env file"));
+    }
+    if let Some((name, rule)) = resolved_map() {
+        if let Some(name) = usable(&name) {
+            return Some((name, rule));
+        }
+    }
+    if let Some(name) = parent_record().as_deref().and_then(usable) {
+        return Some((name, "parent process seat record"));
+    }
     let write_log = writes_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
+    if write_log.is_empty() {
+        return None;
+    }
     let session_ids = lookup_ids();
     let host = crate::sync::host();
-    let inputs = Inputs {
-        flag: flag.as_deref(),
-        ljos_seat: ljos_seat.as_deref(),
-        env_file: &env_file,
-        map_seat: map.as_ref().map(|(name, rule)| (name.as_str(), *rule)),
-        parent_seat: parent.as_deref(),
-        write_log: &write_log,
-        session_ids: &session_ids,
-        host: &host,
-        user: None,
-    };
-    pick(&inputs)
+    recent_line(&write_log, &host, &session_ids)
+        .map(|name| (name, "most recent write from this machine"))
 }
 
 /// The seat a read or a write uses when [`named_from_env`] missed.
@@ -225,6 +223,7 @@ pub fn note_seat_write(seat: &str) {
 }
 
 /// Inputs the six rules read. Tests build this directly.
+#[cfg(test)]
 pub(crate) struct Inputs<'a> {
     pub flag: Option<&'a str>,
     pub ljos_seat: Option<&'a str>,
@@ -244,6 +243,7 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// The first matching rule: the seat and the phrase doctor prints.
+#[cfg(test)]
 pub(crate) fn pick(inputs: &Inputs<'_>) -> Option<(String, &'static str)> {
     if let Some(name) = inputs.flag.and_then(usable) {
         return Some((name, "--seat"));

@@ -5,6 +5,28 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 
 <!-- towncrier release notes start -->
 
+## 1.2.0 (2026-12-08)
+
+### Features
+
+- Adopt Cap'n Proto wire protocols for the hook daemon, packset client, and policy daemon, with automatic fallback when a sibling binary speaks JSON.
+  Add `ljos audit`, `ljos flow`, `ljos island --ppr`, `ljos policy explain`, `ljos policy --sarif`, `ljos calibrate --dmi`, `ljos doctor --json`, and token-budgeted hook context injection.
+  Integrate in-repo tracker discovery (`--in-repo`), selective per-ticket encryption, and append-only encrypted secrets across CLI and MCP verbs. ([#119](https://github.com/leidarljos/ljos/pull/119))
+
+### Fixes
+
+- Memoize hook seat resolution, read `/proc` ancestry and loopback listener tables once, defer token-sidecar indexing and score directly over the raw sidecar, cache a compact versioned `-rows.json` listing sidecar, remove the unbounded retry in `failure_note`, and arm the context-event deadline watchdog for `PostToolUseFailure` so large packs no longer time out the hook.
+- Preserve the working directory when probing `init` and `--in-repo` commands, and probe `ljos-policyd --help` before sending Cap'n Proto input over stdin. ([#119](https://github.com/leidarljos/ljos/pull/119))
+- `ljos sitting` prints the busy line when a pack call timed out or went quiet.
+  Time `doctor_seat` spends on the listing clock stays out of that line.
+  `vissue recall` in `== recall` waits on `SITTING_TRACKER_RECALL`.
+  A `vissue recall` past `SITTING_TRACKER_RECALL` prints its stall line under `== recall` when the pack answered.
+
+### Miscellaneous
+
+- Reduce `hookd` latency, `ljos-mcp` resident memory, and book-queue lock contention, and refresh MCP token-size measurements and reference documentation. ([#119](https://github.com/leidarljos/ljos/pull/119))
+
+
 ## 1.1.0 (2026-12-07)
 
 ### Features

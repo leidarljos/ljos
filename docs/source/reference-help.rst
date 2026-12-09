@@ -19,7 +19,7 @@ They still run.
 .. code:: text
 
    $ ljos --version
-   ljos 1.1.0
+   ljos 1.2.0
    $ ljos --help
    Memory, a work tracker and a command guard for coding runners
 
@@ -58,6 +58,12 @@ They still run.
              Query https://index.crates.io/ for published versions of seat crates (cached for 24h under $XDG_CACHE_HOME/ljos). Do not pass this in scripts, loops, CI, or ephemeral hosts
              
              [alias: --do-cargo-check]
+
+         --capnp
+             Write the report as a binary Cap'n Proto DoctorReport message on stdout
+
+         --json
+             Print the health report and habitat rows as JSON
 
      -h, --help
              Print help (see a summary with '-h')

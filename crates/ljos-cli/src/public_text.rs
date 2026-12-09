@@ -2289,7 +2289,7 @@ fn credential_hit(chars: &[char], digest: bool, glued: bool) -> bool {
         let label = lowered.ends_with('s')
             && words.len() > 1
             && trimmed.chars().all(|c| c.is_ascii_lowercase());
-        if label && matches!(mode, Mode::Sep) {
+        if label && matches!(mode, Mode::Sep | Mode::Flag) {
             continue;
         }
         let ok = match mode {

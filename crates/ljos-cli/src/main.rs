@@ -15,14 +15,14 @@ use ljos_cli::{
     format_readings, format_remembered, format_seat_command, format_steps, graded, habit, habits,
     handover_scoped, healthy, hook_note, island_entities, join, learn_anchors, learn_and_write,
     learn_reading, learn_shared, mark_seen, now_utc, on_path, onboard_to, packset_consolidate,
-    packset_forget, packset_hubs, packset_island_as, packset_search_as_of, panel, panel_steps,
-    parse_every, personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout,
-    predictions_of, prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive,
-    release, remember_findings, rows_about, run, run_as, run_captured, settle_discount,
-    sitting_close, sitting_stream_started, stop_hook_stdout, timeline, topic_words,
-    tracker_show_json, trust_from_pack, uncite_deed, with_discount, write_outcome,
-    write_persona_as, write_prediction, write_rule, write_trust, Persona, PersonaWrite, Reading,
-    Rule, Trust, HARNESSES_EXAMPLE, LEARN_BETA,
+    packset_forget, packset_hubs, packset_search_as_of, panel, panel_steps, parse_every,
+    personas_from_pack, playbooks_from_pack, policy_with_memory, post_hook_stdout, predictions_of,
+    prompt_hook_stdout, protocol_brief, protocol_text, read_campaign, receive, release,
+    remember_findings, rows_about, run, run_as, run_captured, settle_discount, sitting_close,
+    sitting_stream_started, stop_hook_stdout, timeline, topic_words, tracker_show_json,
+    trust_from_pack, uncite_deed, with_discount, write_outcome, write_persona_as, write_prediction,
+    write_rule, write_trust, Persona, PersonaWrite, Reading, Rule, Trust, HARNESSES_EXAMPLE,
+    LEARN_BETA,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -186,6 +186,159 @@ enum MemCmd {
         #[arg(long)]
         apply: bool,
         /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Generate an age identity keypair for encrypting tickets and attached secrets.
+    ///
+    /// Writes the secret key with mode `0600` and optionally enrolls the public
+    /// recipient into the tracker's recipients file.
+    ///
+    /// Example: `ljos secret keygen --enroll`
+    Keygen {
+        /// Output path for the age identity file.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Overwrite an existing identity file.
+        #[arg(long)]
+        force: bool,
+        /// Enroll the new public recipient into the tracker's recipients file.
+        #[arg(long)]
+        enroll: bool,
+        /// Recipient scope to enroll into when `--enroll` is set.
+        #[arg(long, default_value = "default", value_name = "NAME")]
+        scope: String,
+        /// Print key metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append an encrypted secret chunk onto an existing ticket without rewriting earlier chunks.
+    ///
+    /// Pass `--value`, `--file`, or `--stdin`. Works with public keys alone so
+    /// automation can attach secrets without holding decryption keys.
+    ///
+    /// Example: `ljos secret add proj-1a2b api-token --value s3cr3t`
+    Add {
+        /// The ticket id.
+        id: String,
+        /// Logical secret label (for example `api-token` or `env-prod`).
+        label: String,
+        /// Secret UTF-8 string value.
+        #[arg(long, conflicts_with_all = ["file", "stdin"])]
+        value: Option<String>,
+        /// Read secret bytes from a file (`-` reads stdin).
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["value", "stdin"])]
+        file: Option<String>,
+        /// Read secret bytes from stdin.
+        #[arg(long, conflicts_with_all = ["value", "file"])]
+        stdin: bool,
+        /// Override recipient scope configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+        /// Content type metadata (default `text/plain` for UTF-8, `application/octet-stream` for binary).
+        #[arg(long, value_name = "MIME")]
+        content_type: Option<String>,
+        /// Print chunk metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List secret metadata (labels, sizes, timestamps, and revocation status) for a ticket without printing secret values.
+    ///
+    /// Example: `ljos secret list proj-1a2b`
+    List {
+        /// The ticket id.
+        id: String,
+        /// Include superseded and revoked secret entries.
+        #[arg(long)]
+        all: bool,
+        /// Print secret metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decrypt and output the latest active value for one secret label on a ticket.
+    ///
+    /// Example: `ljos secret get proj-1a2b api-token`
+    Get {
+        /// The ticket id.
+        id: String,
+        /// Secret label to retrieve.
+        label: String,
+        /// Write decrypted bytes to a file with mode `0600` instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Emit raw decrypted bytes without appending a trailing newline for UTF-8 text.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Append a revocation tombstone for a secret label or record id on a ticket.
+    ///
+    /// Example: `ljos secret revoke proj-1a2b api-token --reason "rotated"`
+    Revoke {
+        /// The ticket id.
+        id: String,
+        /// Secret label or record id to revoke.
+        target: String,
+        /// Optional reason recorded inside the encrypted tombstone.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Print tombstone metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-encrypt sealed chunks to the current recipient set for one ticket or the whole tracker.
+    ///
+    /// Example: `ljos secret rekey --all --dry-run`
+    Rekey {
+        /// One ticket id to rekey (omit when using `--all`).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Rekey every sealed ticket across the tracker.
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+        /// Restrict rekeying to one recipient scope.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+        /// Report how many chunks would be re-encrypted without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print rekey summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewrite a ticket's sealed chunks into a minimal snapshot while keeping active secrets.
+    ///
+    /// Example: `ljos secret compact proj-1a2b --drop-revoked`
+    Compact {
+        /// The ticket id.
+        id: String,
+        /// Omit revoked secrets and tombstones from the compacted store.
+        #[arg(long)]
+        drop_revoked: bool,
+        /// Print compaction summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify sealed chunk envelopes, SHA-256 digests, chunk sizes, and rekey freshness.
+    ///
+    /// Example: `ljos secret verify --all`
+    Verify {
+        /// One ticket id to verify (omit when using `--project` or `--all`).
+        #[arg(
+            required_unless_present_any = ["project", "all"],
+            conflicts_with_all = ["project", "all"]
+        )]
+        id: Option<String>,
+        /// Verify every sealed ticket in one project.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["id", "all"])]
+        project: Option<String>,
+        /// Verify every sealed ticket across the tracker.
+        #[arg(long, conflicts_with_all = ["id", "project"])]
+        all: bool,
+        /// Print verification report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -566,6 +719,9 @@ struct HookArgs {
     /// Most memories to inject per call; each is injected once between compactions.
     #[arg(long, default_value_t = 5)]
     limit: usize,
+    /// Maximum estimated tokens to keep when selecting recalled context.
+    #[arg(long, value_name = "TOKENS")]
+    budget_tokens: Option<usize>,
     /// The event, for a runner whose payload does not name it
     /// (`PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop`).
     #[arg(long)]
@@ -1314,6 +1470,9 @@ enum Cmd {
         /// Strengthen the links among the strongest eight memories.
         #[arg(long)]
         fire: bool,
+        /// Walk links with Personalized PageRank instead of fixed-depth spreading.
+        #[arg(long)]
+        ppr: bool,
         /// Use this persona's link weights. A strengthened link is saved for the persona, not the seat.
         #[arg(long = "as")]
         as_persona: Option<String>,
@@ -1507,6 +1666,12 @@ enum Cmd {
         /// what a person sees. The other fields keep the commit and sync lines.
         #[arg(long)]
         json: bool,
+        /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+        #[arg(long, conflicts_with = "from")]
+        encrypt: bool,
+        /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME", conflicts_with = "from")]
+        scope: Option<String>,
     },
     /// Append `Options: A, B` to an issue. Two or more, separated by commas.
     ///
@@ -1862,6 +2027,9 @@ enum Cmd {
         /// Print a long note: the newest, or the one NOTE names.
         #[arg(long, value_name = "NOTE", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["json", "all"])]
         long: Option<String>,
+        /// Decrypt and print attached secrets for a sealed ticket.
+        #[arg(long, conflicts_with_all = ["all", "long"])]
+        secrets: bool,
     },
     /// List tickets that are open and not waiting on another open ticket.
     ///
@@ -2429,6 +2597,18 @@ enum Cmd {
         /// Any other rule stays a warning, and without this flag the exit stays 0.
         #[arg(long)]
         fail_on_deny: bool,
+        /// Write the verdict as a binary Cap'n Proto PolicyOutput message on stdout.
+        #[arg(long, conflicts_with = "explain")]
+        capnp: bool,
+        /// Print an explainable rule trace from ljos-policyd instead of the short line.
+        #[arg(long, conflicts_with = "capnp")]
+        explain: bool,
+        /// With --explain, print the rule trace as JSON.
+        #[arg(long, requires = "explain", conflicts_with = "sarif")]
+        json: bool,
+        /// With --explain, print the rule trace as SARIF 2.1.0 JSON.
+        #[arg(long, requires = "explain", conflicts_with = "json")]
+        sarif: bool,
         /// The command to judge. Put `--` before it when the command has flags of its own.
         argv: Vec<String>,
     },
@@ -2604,6 +2784,12 @@ enum Cmd {
         /// Query https://index.crates.io/ for published versions of seat crates (cached for 24h under $XDG_CACHE_HOME/ljos). Do not pass this in scripts, loops, CI, or ephemeral hosts.
         #[arg(long = "check-crates", visible_alias = "do-cargo-check")]
         check_crates: bool,
+        /// Write the report as a binary Cap'n Proto DoctorReport message on stdout.
+        #[arg(long, conflicts_with = "json")]
+        capnp: bool,
+        /// Print the health report and habitat rows as JSON.
+        #[arg(long, conflicts_with = "capnp")]
+        json: bool,
     },
     /// Open the due, claims and trust window.
     ///
@@ -3016,16 +3202,116 @@ enum Cmd {
     },
     /// Estimate how often each voter has been right, from the project's past votes.
     ///
-    /// The estimate is Dawid-Skene: it uses the ballots and no separate answer key.
+    /// The default estimate is Dawid-Skene: it uses the ballots and no separate answer key.
+    /// Pass `--method dmi` for Determinant Mutual Information peer prediction.
     ///
     /// Example: `ljos calibrate --project demo`
     Calibrate {
         /// The tracker project whose settled issues to read.
         #[arg(short, long)]
         project: String,
-        /// Expectation-maximisation rounds.
+        /// Expectation-maximisation rounds for Dawid-Skene.
         #[arg(long, default_value_t = 20)]
         rounds: usize,
+        /// Calibration algorithm to run: ds for Dawid-Skene or dmi for Determinant Mutual Information.
+        #[arg(long, default_value = "ds")]
+        method: String,
+        /// Disjoint half-splits averaged per voter pair when using dmi.
+        #[arg(long, default_value_t = 32)]
+        splits: usize,
+    },
+    /// Verify cited files, transitive provenance lineage, ballots and consensus for one ticket.
+    ///
+    /// Checks each cited file's integrity and transitive lineage, counts signed ballots, verifies consensus, and checks sealed chunks when present.
+    /// Exits 1 when a cited file fails integrity or lineage verification, sealed chunk verification fails, or consensus fails.
+    ///
+    /// Example: `ljos audit proj-1a2b`
+    Audit {
+        /// The ticket id to audit.
+        id: String,
+        /// Print the audit report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize a project-local ticket store inside the current git repository.
+    ///
+    /// Creates `.ljos/tickets/vissue.toml` (or `--dir DIR`), sets a default
+    /// project, generates an age keypair at `$XDG_CONFIG_HOME/vissue/age.key`
+    /// unless `--no-keygen` or `--recipient` is given, and writes `.gitattributes`
+    /// rules for append-only `.srec` chunks.
+    ///
+    /// Example: `ljos init --project demo`
+    Init {
+        /// Tracker directory relative to the repository top (default `.ljos/tickets`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Default project name for tickets filed inside this repository.
+        #[arg(long = "project", value_name = "NAME")]
+        project: Option<String>,
+        /// Age public recipient key (`age1...`) to enroll. Repeatable.
+        #[arg(long = "recipient", value_name = "AGE_PUBKEY")]
+        recipients: Vec<String>,
+        /// Recipient scope name to initialize (default `default`).
+        #[arg(long, default_value = "default", value_name = "NAME")]
+        scope: String,
+        /// Register this repository tracker as a named route in the user config.
+        #[arg(long)]
+        register: bool,
+        /// Skip automatic age keypair generation when no `--recipient` is given.
+        #[arg(long)]
+        no_keygen: bool,
+        /// Overwrite existing `vissue.toml` or recipients files if present.
+        #[arg(long)]
+        force: bool,
+        /// Print initialization details as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Encrypt an existing plaintext ticket into append-only chunks and remove its plaintext org file.
+    ///
+    /// Example: `ljos seal proj-1a2b`
+    Seal {
+        /// The ticket id to encrypt.
+        id: String,
+        /// Recipient scope configured in `vissue.toml`.
+        #[arg(long, value_name = "NAME")]
+        scope: Option<String>,
+    },
+    /// Decrypt a sealed ticket back into plaintext org.
+    ///
+    /// Keeps attached encrypted secrets in a sidecar directory unless
+    /// `--drop-secrets` is set.
+    ///
+    /// Example: `ljos unseal proj-1a2b`
+    Unseal {
+        /// The ticket id to decrypt.
+        id: String,
+        /// Also remove attached secrets and the `.sealed` directory.
+        #[arg(long)]
+        drop_secrets: bool,
+    },
+    /// Manage encryption keys and append-only encrypted secrets attached to tickets.
+    ///
+    /// Example: `ljos secret list proj-1a2b`
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
+    /// Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health.
+    ///
+    /// Combines Kanban cycle and lead time quantiles, Little's Law pressure, critical paths, articulation points and active work leases.
+    ///
+    /// Example: `ljos flow`
+    Flow {
+        /// Limit the report to tickets in one project.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Lookback window in days for throughput and completion quantiles.
+        #[arg(long, default_value_t = 30)]
+        window: u32,
+        /// Print the flow dashboard as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Record that one due review was graded.
     ///
@@ -4769,6 +5055,12 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Mcp { .. }
             | Cmd::Completions { .. }
             | Cmd::Doctor { .. }
+            | Cmd::Audit { .. }
+            | Cmd::Flow { .. }
+            | Cmd::Init { .. }
+            | Cmd::Seal { .. }
+            | Cmd::Unseal { .. }
+            | Cmd::Secret { .. }
             | Cmd::Record { .. }
             | Cmd::Onboard { .. }
             | Cmd::Offboard { .. }
@@ -4868,6 +5160,34 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
     (seat, kept)
 }
 
+/// Pull `--in-repo` off the command line so any tracker verb can explicitly
+/// select the enclosing git repository's `.ljos/tickets` or `.vissue` store.
+fn take_in_repo_flag(args: &[std::ffi::OsString]) -> (bool, Vec<std::ffi::OsString>) {
+    let mut found = false;
+    let mut after_double_dash = false;
+    let mut kept = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        kept.push(first.clone());
+    }
+    for arg in args.iter().skip(1) {
+        if after_double_dash {
+            kept.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            kept.push(arg.clone());
+            continue;
+        }
+        if arg == "--in-repo" {
+            found = true;
+            continue;
+        }
+        kept.push(arg.clone());
+    }
+    (found, kept)
+}
+
 /// Reads look at every seat when none of the rules match. The writes
 /// that used to stop, and remember, note and file, use the login name,
 /// or a short stable name when that login is missing.
@@ -4877,6 +5197,11 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         Cmd::Search { .. }
         | Cmd::Recall { .. }
         | Cmd::Doctor { .. }
+        | Cmd::Audit { .. }
+        | Cmd::Flow { .. }
+        | Cmd::Secret {
+            cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
+        }
         | Cmd::Statusline
         | Cmd::Seat { action: None }
         | Cmd::Mesh {
@@ -4884,6 +5209,15 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         } => Kind::Read,
         Cmd::Note { .. }
         | Cmd::File { .. }
+        | Cmd::Seal { .. }
+        | Cmd::Unseal { .. }
+        | Cmd::Secret {
+            cmd:
+                SecretCmd::Add { .. }
+                | SecretCmd::Revoke { .. }
+                | SecretCmd::Rekey { .. }
+                | SecretCmd::Compact { .. },
+        }
         | Cmd::Parent { .. }
         | Cmd::Sitting { .. }
         | Cmd::Claim { .. }
@@ -4903,6 +5237,7 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
 fn run_hook(hook: HookArgs) -> Result<()> {
     let HookArgs {
         limit,
+        budget_tokens,
         event,
         prompt,
         text,
@@ -4917,6 +5252,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         finish_session,
         judge_worker,
     } = hook;
+    let effective_budget = budget_tokens.or_else(|| {
+        std::env::var("LJOS_HOOK_BUDGET")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
     if judge_worker {
         return ljos_cli::run_jev_judge_worker();
     }
@@ -4924,7 +5265,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         ljos_cli::config_diag::emit();
     }
     if text {
-        return prompt_as_text(limit);
+        return prompt_as_text(limit, effective_budget);
     }
     if drain {
         std::process::exit(ljos_cli::book_queue::drain(!no_wait));
@@ -4982,8 +5323,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         }
     };
     let _wall = ljos_cli::arm_hook_wall_budget();
-    ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
+    let _seat_memo = ljos_cli::HookSeatMemo::enter();
     if let Some(runner) = runner.as_deref() {
+        ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
         if !ljos_cli::runner_hooks::is_runner(runner) {
             anyhow::bail!(
                 "hook: no runner {runner:?}; --runner takes {}",
@@ -5008,8 +5350,22 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if !prompt {
         ljos_cli::hook_timed("arm_gate", || ljos_cli::arm_gate(&input, event.as_deref()));
     }
+    let before_bind = (
+        ljos_cli::call_cursor_conversation(),
+        std::env::var_os("LJOS_HARNESS_SESSION"),
+        std::env::var_os("LJOS_SESSION_ID"),
+    );
     ljos_cli::bind_hook_call(&input, &mut call);
     ljos_cli::ballot_sig::export_hook_session(call.session.as_deref());
+    let after_bind = (
+        ljos_cli::call_cursor_conversation(),
+        std::env::var_os("LJOS_HARNESS_SESSION"),
+        std::env::var_os("LJOS_SESSION_ID"),
+    );
+    if after_bind != before_bind {
+        ljos_cli::HookSeatMemo::invalidate();
+    }
+    ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
     if ljos_cli::subagent::note_hook_call(&input, &call.event) {
         // the editor harness blocks a permission hook that prints nothing.
         // A seat tool named mcp__SERVER__ljos_NAME is that hook
@@ -5050,16 +5406,25 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if ljos_cli::hook_twin(&call, &input) {
         return Ok(());
     }
-    if matches!(call.event.as_str(), "UserPromptSubmit" | "PostToolUse") {
-        if ljos_cli::hook_already_running(&call, &input) {
-            if ljos_cli::replays_its_copy(&call) {
-                let wait = std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS);
-                if let Some(answer) = ljos_cli::replay_hook_answer(&call, &input, wait) {
-                    ljos_cli::emit_raw!("{answer}");
-                }
+    if matches!(call.event.as_str(), "UserPromptSubmit" | "PostToolUse")
+        && ljos_cli::hook_already_running(&call, &input)
+    {
+        if ljos_cli::replays_its_copy(&call) {
+            let wait = std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS);
+            if let Some(answer) = ljos_cli::replay_hook_answer(&call, &input, wait) {
+                ljos_cli::emit_raw!("{answer}");
             }
-            return Ok(());
         }
+        return Ok(());
+    }
+    // A hook answers within the runner's timeout: lookups that walk
+    // the whole tracker are skipped from here on.
+    // SAFETY: single-threaded here, before spawning the deadline thread.
+    unsafe { std::env::set_var("LJOS_IN_HOOK", "1") };
+    if matches!(
+        call.event.as_str(),
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure"
+    ) {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(ljos_cli::HOOK_DEADLINE_MS));
             // Taking the lock waits out an answer being written.
@@ -5071,10 +5436,6 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             std::process::exit(0);
         });
     }
-    // A hook answers within the runner's timeout: lookups that walk
-    // the whole tracker are skipped from here on.
-    // SAFETY: single-threaded here, before anything reads the environment.
-    unsafe { std::env::set_var("LJOS_IN_HOOK", "1") };
     let _pack_clock = ljos_cli::arm_hook_pack();
     let _side_bound = ljos_cli::arm_side_bound(&call);
     let (subagent, stop_active, agent) = ljos_cli::hook_subagent(&input);
@@ -5523,6 +5884,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     // A receipt line or a tab separated dump from a search merge stays
     // out of the note. The formatted sentences stay.
     context = ljos_cli::without_raw_rows(&context);
+    if let Some(budget) = effective_budget {
+        context = ljos_cli::sota::trim_hook_context_to_budget(&context, budget);
+    }
     // The book is kept here, after the answer is decided, so a
     // tracker that does not answer cannot hold the call. A call a
     // rule warned on runs, so it is booked too; a blocked call does
@@ -5619,6 +5983,7 @@ fn hook_parsed_alone(args: &[std::ffi::OsString]) -> Option<HookArgs> {
             apply_book: Vec::new(),
             finish_session: None,
             judge_worker: false,
+            budget_tokens: None,
         });
     }
     match HookFast::try_parse_from(args) {
@@ -5667,6 +6032,11 @@ fn run_command() -> Result<()> {
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (seat_flag, args) = take_seat_flag(&raw);
+    let (in_repo_flag, args) = take_in_repo_flag(&args);
+    if in_repo_flag {
+        std::env::set_var("LJOS_IN_REPO", "1");
+        std::env::set_var("VISSUE_IN_REPO", "1");
+    }
     ljos_cli::load_seat_env();
     ljos_cli::normalize_tracker_env();
     // A closed pipe ends the run quietly: `ljos learn | head` is not a panic.
@@ -5709,6 +6079,23 @@ fn run_command() -> Result<()> {
             std::process::exit(err.exit_code());
         }
     };
+    if in_repo_flag
+        && !matches!(
+            cmd,
+            Cmd::Init { .. } | Cmd::Help { .. } | Cmd::Completions { .. }
+        )
+    {
+        let cwd = ljos_cli::process_cwd().unwrap_or_default();
+        if ljos_cli::tracker_place::discover_in_repo(&cwd).is_none() {
+            ljos_cli::say!(
+                "no in-repo tracker found walking up from {} (expected {}/vissue.toml or {}/vissue.toml); run `ljos init`",
+                cwd.display(),
+                ljos_cli::tracker_place::IN_REPO_DIR,
+                ljos_cli::tracker_place::ALT_IN_REPO_DIR
+            );
+            std::process::exit(1);
+        }
+    }
     // A blank id is a failed `ljos file` capture. Refuse before the seat
     // check, the note queue and the tracker.
     if let Some(line) = blank_ticket_line(&cmd) {
@@ -5774,6 +6161,12 @@ fn run_command() -> Result<()> {
             ljos_cli::doctor_apply_fixes();
         }
         Cmd::Doctor { .. }
+        | Cmd::Audit { .. }
+        | Cmd::Flow { .. }
+        | Cmd::Init { .. }
+        | Cmd::Seal { .. }
+        | Cmd::Unseal { .. }
+        | Cmd::Secret { .. }
         | Cmd::Record { .. }
         | Cmd::Onboard { .. }
         | Cmd::Offboard { .. }
@@ -6349,10 +6742,13 @@ fn run_command() -> Result<()> {
         Cmd::Island {
             cue,
             fire,
+            ppr,
             as_persona,
             json,
         } => {
-            let body = packset_island_as(&join(&cue), fire, as_persona.as_deref())?;
+            let mode = ppr.then_some("ppr");
+            let body =
+                ljos_cli::packset_island_as_mode(&join(&cue), fire, as_persona.as_deref(), mode)?;
             if json {
                 ljos_cli::emit_raw!("{}", ljos_cli::island_json(&body));
             } else {
@@ -6905,6 +7301,8 @@ fn run_command() -> Result<()> {
             porcelain: _,
             verbose,
             json,
+            encrypt,
+            scope,
         } => {
             // The same seat line `ljos remember` prints. A seat taken from
             // the most recent write that is still the fallback, and the
@@ -7020,7 +7418,7 @@ fn run_command() -> Result<()> {
                 (Some(n), Some(d)) => Some((n, d)),
                 _ => None,
             };
-            let (id, text, persisted, candidate) = match ljos_cli::file_issue(
+            let (id, text, persisted, candidate) = match ljos_cli::file_issue_with_encryption(
                 &project,
                 parent.as_deref(),
                 kind.as_deref(),
@@ -7031,6 +7429,8 @@ fn run_command() -> Result<()> {
                 &ljos_cli::seat_name(),
                 false,
                 qd,
+                encrypt,
+                scope.as_deref(),
             ) {
                 Ok(filed) => filed,
                 Err(err) => {
@@ -7371,8 +7771,18 @@ fn run_command() -> Result<()> {
             ljos_cli::tell_raw!("{}", ljos_cli::long_note::list(&issue, json)?);
         }
         Cmd::Show {
-            issue, json, all, ..
+            issue,
+            json,
+            all,
+            secrets,
+            ..
         } => {
+            if secrets {
+                stop_ticket(&issue);
+                let said = ljos_cli::show_with_secrets(&issue, json).map_err(show_error)?;
+                ljos_cli::tell_raw!("{said}");
+                return Ok(());
+            }
             let said = ljos_cli::show_memory::show_any(&issue, json, all, Width::stdout())
                 .map_err(show_error)?;
             if json {
@@ -8115,15 +8525,45 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell_raw!("{}", ljos_cli::user_rules::format_list());
             }
         }
-        Cmd::Policy { argv, fail_on_deny } => {
+        Cmd::Policy {
+            argv,
+            fail_on_deny,
+            capnp,
+            explain,
+            json,
+            sarif,
+        } => {
             if argv.is_empty() {
                 ljos_cli::say!(
                     "policy: pass the command to check, so run `ljos policy -- git push --force`."
                 );
                 std::process::exit(USAGE_STATUS);
             }
+            if explain {
+                let out = ljos_cli::sota::policy_explain(&argv, json, sarif)?;
+                ljos_cli::emit_raw!("{out}");
+                return Ok(());
+            }
             let text = policy_with_memory(&argv)?;
-            ljos_cli::emit_raw!("{text}");
+            if capnp {
+                let denied = ljos_cli::answer_denies(&text);
+                let verdict = if denied {
+                    "deny"
+                } else if text.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed.starts_with("warn:")
+                        || trimmed.starts_with("warn\t")
+                        || trimmed.starts_with("allow\twarn\t")
+                }) {
+                    "warn"
+                } else {
+                    "allow"
+                };
+                let bytes = ljos_cli::wire::encode_policy_output(denied, verdict, &text)?;
+                ljos_cli::output::emit_bytes(&bytes)?;
+            } else {
+                ljos_cli::emit_raw!("{text}");
+            }
             if ljos_cli::shell_exit(fail_on_deny, &text) != 0 {
                 std::process::exit(1);
             }
@@ -8279,7 +8719,7 @@ fn run_command() -> Result<()> {
                 // stays off stdout.
                 let mut said = Vec::new();
                 for step in steps.iter().chain(&panel) {
-                    let captured = run_captured(step.bin, &step.args)?;
+                    let captured = ljos_cli::run_consensus_step(step)?;
                     if !captured.stderr.is_empty() {
                         ljos_cli::say_raw!("{}", captured.stderr);
                     }
@@ -8352,7 +8792,7 @@ fn run_command() -> Result<()> {
                 // The model settle still runs, so a stall is the same wait
                 // the call deadline already names. The page a person reads
                 // is the tracker's weighted settle when that command answers.
-                let said = run_captured(step.bin, &step.args)?;
+                let said = ljos_cli::run_consensus_step(&step)?;
                 if on_path("vissue") && !tracker_in_steps && !printed_tracker {
                     if let Ok(tracker) =
                         ljos_cli::consensus_steps_anchored(&id, false, true, &trust, &personas)
@@ -8400,7 +8840,7 @@ fn run_command() -> Result<()> {
                 }
                 // The rows name every voter on the topic; beside this
                 // settle only the issue's voters are read.
-                let said = run_captured(step.bin, &step.args)?;
+                let said = ljos_cli::run_consensus_step(&step)?;
                 let voters = ljos_cli::voters_of(&ballots);
                 match ljos_cli::standing_in_words(&said.stdout, &voters) {
                     Some(words) => ljos_cli::tell_raw!("{}", words),
@@ -8425,8 +8865,34 @@ fn run_command() -> Result<()> {
             ljos_cli::tell!("{}", ljos_cli::atom_out(&v, false)?);
         }
         Cmd::Doctor {
-            all, check_crates, ..
+            all,
+            check_crates,
+            capnp,
+            json,
+            ..
         } => {
+            if capnp {
+                let rows = ljos_cli::doctor_stream_with_registry(check_crates, |_| {});
+                let ok = healthy(&rows);
+                let summary = ljos_cli::doctor_summary(&rows);
+                let bytes = ljos_cli::wire::encode_doctor_report(ok, &summary, &rows)?;
+                ljos_cli::output::emit_bytes(&bytes)?;
+                if !ok {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if json {
+                let rows = ljos_cli::doctor_stream_with_registry(check_crates, |_| {});
+                let ok = healthy(&rows);
+                let summary = ljos_cli::doctor_summary(&rows);
+                let out = ljos_cli::sota::doctor_json(ok, &summary, &rows)?;
+                ljos_cli::emit_raw!("{out}");
+                if !ok {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             // Rows go out as each check finishes. `--all` prints every row.
             // `--verbose` is that flag. Plain `ljos doctor` (`--offline` by
             // default) and `ljos_doctor` over MCP never call crates.io; pass
@@ -8904,10 +9370,121 @@ fn run_command() -> Result<()> {
                 }
             }
         }
-        Cmd::Calibrate { project, rounds } => {
-            let rows = calibrate(&project, rounds)?;
+        Cmd::Calibrate {
+            project,
+            rounds,
+            method,
+            splits,
+        } => {
+            let rows = match method.trim().to_ascii_lowercase().as_str() {
+                "ds" | "dawid-skene" => calibrate(&project, rounds)?,
+                "dmi" => ljos_cli::sota::calibrate_dmi(&project, splits)?,
+                other => {
+                    ljos_cli::say!("calibrate: --method takes ds or dmi, not {other}.");
+                    std::process::exit(USAGE_STATUS);
+                }
+            };
             for row in &rows {
                 ljos_cli::tell!("{} weighs {} at {:.3}", row.from, row.to, row.weight);
+            }
+        }
+        Cmd::Audit { id, json } => {
+            stop_ticket(&id);
+            let report = ljos_cli::sota::audit_issue(&id)?;
+            if json {
+                ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                ljos_cli::emit_raw!("{}", ljos_cli::sota::format_audit(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Init {
+            dir,
+            project,
+            recipients,
+            scope,
+            register,
+            no_keygen,
+            force,
+            json,
+        } => {
+            let mut argv = vec!["init".to_string(), "--in-repo".to_string()];
+            if let Some(d) = dir {
+                argv.push("--dir".into());
+                argv.push(ljos_cli::from_start(&d).display().to_string());
+            }
+            if let Some(p) = project {
+                argv.push("--project".into());
+                argv.push(p);
+            }
+            for r in recipients {
+                argv.push("--recipient".into());
+                argv.push(r);
+            }
+            argv.push("--scope".into());
+            argv.push(scope);
+            if register {
+                argv.push("--register".into());
+            }
+            if no_keygen {
+                argv.push("--no-keygen".into());
+            }
+            if force {
+                argv.push("--force".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        Cmd::Seal { id, scope } => {
+            stop_ticket(&id);
+            let old_path = ljos_cli::tracker_issue_path_for(&id);
+            let mut argv = vec!["seal".to_string(), id.clone()];
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            forward_vissue(&argv, None, false)?;
+            let extra: Vec<PathBuf> = old_path.into_iter().filter(|p| !p.is_dir()).collect();
+            let persisted = ljos_cli::persist_sealed_issue(&id, "sealed", &extra);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        Cmd::Unseal { id, drop_secrets } => {
+            stop_ticket(&id);
+            let old_sealed = ljos_cli::sealed_dir_for(&id);
+            let mut argv = vec!["unseal".to_string(), id.clone()];
+            if drop_secrets {
+                argv.push("--drop-secrets".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let extra: Vec<PathBuf> = if drop_secrets {
+                old_sealed.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let persisted = ljos_cli::persist_sealed_issue(&id, "unsealed", &extra);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        Cmd::Secret { cmd } => run_secret_cmd(cmd)?,
+        Cmd::Flow {
+            project,
+            window,
+            json,
+        } => {
+            let report = ljos_cli::sota::collect_flow(project.as_deref(), window);
+            if json {
+                ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                ljos_cli::emit_raw!("{}", ljos_cli::sota::format_flow(&report));
             }
         }
 
@@ -9223,8 +9800,276 @@ fn tracker_write(cmd: &Cmd) -> Option<&'static str> {
         Cmd::BumpPlan { dry_run: false, .. } => "bump-plan",
         Cmd::Block { .. } => "block",
         Cmd::Parent { .. } => "parent",
+        Cmd::Seal { .. } => "seal",
+        Cmd::Unseal { .. } => "unseal",
+        Cmd::Secret {
+            cmd: SecretCmd::Add { .. },
+        } => "secret add",
+        Cmd::Secret {
+            cmd: SecretCmd::Revoke { .. },
+        } => "secret revoke",
+        Cmd::Secret {
+            cmd: SecretCmd::Rekey { dry_run: false, .. },
+        } => "secret rekey",
+        Cmd::Secret {
+            cmd: SecretCmd::Compact { .. },
+        } => "secret compact",
         _ => return None,
     })
+}
+
+fn forward_vissue(argv: &[String], stdin: Option<&[u8]>, binary_stdout: bool) -> Result<()> {
+    let out = ljos_cli::run_vissue_raw(argv, stdin)?;
+    if !out.stderr.is_empty() {
+        ljos_cli::say_raw!("{}", String::from_utf8_lossy(&out.stderr));
+    }
+    if binary_stdout {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "binary secret payload must be written verbatim to stdout"
+        )]
+        {
+            use std::io::Write as _;
+            let mut handle = std::io::stdout().lock();
+            handle.write_all(&out.stdout)?;
+            handle.flush()?;
+        }
+    } else if !out.stdout.is_empty() {
+        ljos_cli::emit_raw!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+    if !out.status.success() {
+        std::process::exit(out.status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn run_secret_cmd(cmd: SecretCmd) -> Result<()> {
+    match cmd {
+        SecretCmd::Keygen {
+            out,
+            force,
+            enroll,
+            scope,
+            json,
+        } => {
+            let mut argv = vec!["secret".to_string(), "keygen".to_string()];
+            if let Some(p) = out {
+                argv.push("--out".into());
+                argv.push(ljos_cli::from_start(&p).display().to_string());
+            }
+            if force {
+                argv.push("--force".into());
+            }
+            if enroll {
+                argv.push("--enroll".into());
+            }
+            argv.push("--scope".into());
+            argv.push(scope);
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        SecretCmd::Add {
+            id,
+            label,
+            value,
+            file,
+            stdin,
+            scope,
+            content_type,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "add".to_string(), id.clone(), label];
+            let mut stdin_bytes = None;
+            if let Some(v) = value {
+                argv.push("--value".into());
+                argv.push(v);
+            }
+            if let Some(f) = file {
+                if f == "-" {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                        .context("read secret bytes from stdin")?;
+                    stdin_bytes = Some(buf);
+                    argv.push("--file".into());
+                    argv.push(f);
+                } else {
+                    argv.push("--file".into());
+                    argv.push(
+                        ljos_cli::from_start(std::path::Path::new(&f))
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+            if stdin {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                    .context("read secret bytes from stdin")?;
+                stdin_bytes = Some(buf);
+                argv.push("--stdin".into());
+            }
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            if let Some(ct) = content_type {
+                argv.push("--content-type".into());
+                argv.push(ct);
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, stdin_bytes.as_deref(), false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-add", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::List { id, all, json } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "list".to_string(), id];
+            if all {
+                argv.push("--all".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+        SecretCmd::Get {
+            id,
+            label,
+            out,
+            raw,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "get".to_string(), id, label];
+            let binary_stdout = out.is_none();
+            if let Some(p) = out {
+                argv.push("--out".into());
+                argv.push(ljos_cli::from_start(&p).display().to_string());
+            }
+            if raw {
+                argv.push("--raw".into());
+            }
+            forward_vissue(&argv, None, binary_stdout)?;
+        }
+        SecretCmd::Revoke {
+            id,
+            target,
+            reason,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec![
+                "secret".to_string(),
+                "revoke".to_string(),
+                id.clone(),
+                target,
+            ];
+            if let Some(r) = reason {
+                argv.push("--reason".into());
+                argv.push(r);
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-revoke", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::Rekey {
+            id,
+            all,
+            scope,
+            dry_run,
+            json,
+        } => {
+            if let Some(ref ticket) = id {
+                stop_ticket(ticket);
+            }
+            let mut argv = vec!["secret".to_string(), "rekey".to_string()];
+            if let Some(ref ticket) = id {
+                argv.push(ticket.clone());
+            }
+            if all {
+                argv.push("--all".into());
+            }
+            if let Some(s) = scope {
+                argv.push("--scope".into());
+                argv.push(s);
+            }
+            if dry_run {
+                argv.push("--dry-run".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            if !dry_run {
+                if let Some(ref ticket) = id {
+                    let persisted = ljos_cli::persist_sealed_issue(ticket, "secret-rekey", &[]);
+                    let notice = ljos_cli::without_routine_git(&persisted);
+                    if !notice.is_empty() {
+                        ljos_cli::say_raw!("{notice}");
+                    }
+                }
+            }
+        }
+        SecretCmd::Compact {
+            id,
+            drop_revoked,
+            json,
+        } => {
+            stop_ticket(&id);
+            let mut argv = vec!["secret".to_string(), "compact".to_string(), id.clone()];
+            if drop_revoked {
+                argv.push("--drop-revoked".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+            let persisted = ljos_cli::persist_sealed_issue(&id, "secret-compact", &[]);
+            let notice = ljos_cli::without_routine_git(&persisted);
+            if !notice.is_empty() {
+                ljos_cli::say_raw!("{notice}");
+            }
+        }
+        SecretCmd::Verify {
+            id,
+            project,
+            all,
+            json,
+        } => {
+            if let Some(ref ticket) = id {
+                stop_ticket(ticket);
+            }
+            let mut argv = vec!["secret".to_string(), "verify".to_string()];
+            if let Some(ticket) = id {
+                argv.push(ticket);
+            }
+            if let Some(p) = project {
+                argv.push("--project".into());
+                argv.push(p);
+            }
+            if all {
+                argv.push("--all".into());
+            }
+            if json {
+                argv.push("--json".into());
+            }
+            forward_vissue(&argv, None, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// The quorum gate on `id`. Met, the reading goes on. Short, it says so
@@ -9265,16 +10110,26 @@ fn quorum_or_exit(id: &str, n: usize, deadline: Option<&str>, json: bool) -> Res
 /// `ljos hook --prompt --text`: the same prompt hook, run as its own
 /// process so it books and marks mail exactly as a runner's call does,
 /// then its answer as the plain text the agent would read.
-fn prompt_as_text(limit: usize) -> Result<()> {
+fn prompt_as_text(limit: usize, budget_tokens: Option<usize>) -> Result<()> {
     use std::io::{Read, Write};
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+    let mut args = vec![
+        "hook".to_string(),
+        "--prompt".to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+    ];
+    if let Some(budget) = budget_tokens {
+        args.push("--budget-tokens".to_string());
+        args.push(budget.to_string());
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["hook", "--prompt", "--limit", &limit.to_string()])
+        .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()?;
