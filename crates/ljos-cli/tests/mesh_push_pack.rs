@@ -344,6 +344,59 @@ mod mesh_push {
         assert!(!fresh.exists(), "{}", text(&out));
     }
 
+    /// The stop line quotes a directory and a lane that have a space.
+    /// `sh` splits the command in that line back into the words the push was given.
+    #[test]
+    fn a_stopped_push_names_a_command_sh_reads_back() {
+        let seat = Seat::new();
+        plant(&seat);
+        let port = dead_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let dest = seat.root.path().join("hand off");
+        let to = dest.display().to_string();
+        let args = [
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--to",
+            to.as_str(),
+            "--lane",
+            "kiln yard",
+        ];
+        let out = seat.run(&url, "0", &args);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(!dest.exists(), "{said}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let command = stderr
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once("`."))
+            .map(|(command, _)| command.to_string())
+            .unwrap_or_else(|| panic!("no command in the line: {said}"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let split = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "for word in {command}; do printf '%s\\n' \"$word\"; done"
+            ))
+            .env_clear()
+            .output()
+            .expect("sh");
+        let got: Vec<String> = String::from_utf8_lossy(&split.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let want: Vec<String> = std::iter::once("ljos")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(got, want, "{command}\n{said}");
+    }
+
     #[test]
     fn a_busy_pack_fails_a_push_inside_the_wait() {
         let seat = Seat::new();

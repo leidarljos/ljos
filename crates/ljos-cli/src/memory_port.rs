@@ -942,9 +942,10 @@ pub fn export_host() -> String {
 /// Lessons this seat would put in an export, one row per text.
 ///
 /// The pack is included when it answers.
-/// `PACKSET_URL=off` and a sandbox home with memory off contribute the tracker rows.
-/// A pack port another user's writer holds is a missed read, and the error names that port.
-/// A seat with no pack contributes the rows already stored under the tracker.
+/// `PACKSET_URL=off` and a sandbox home with memory off leave the pack out.
+/// A pack port refused because another user listens on it is a missed read.
+/// The error then names that port.
+/// Every result carries the rows already stored under the tracker.
 /// Each row is the object [`export_row`] writes, without a clock, so a later file can be hashed
 /// and compared.
 ///
@@ -1007,6 +1008,8 @@ enum PackStamp {
     /// `last_write_ts`, or empty when the status names none.
     At(String),
     /// A pack error other than `PACKSET_URL=off` or a sandbox with memory off.
+    /// Outside tests, `crate::pack` returns such an error only when `pick_pack_port` refuses the port.
+    /// That error names the port.
     /// The text is that error, for the line the command prints.
     Refused(String),
 }
@@ -1320,7 +1323,7 @@ fn read_pack(
 /// Read the pack until it answers or [`export_wait`] runs out.
 /// A held export keeps the rows it already has.
 /// `PACKSET_URL=off` writes the tracker rows, the same as a seat with no pack.
-/// A pack port another user's writer holds is read again the same way as a missed probe.
+/// A pack port refused because another user listens on it is read again the same way as a missed probe.
 /// With no held export, that wait ends on the export line, and the line names the port.
 fn take_pack(
     place: &Place,

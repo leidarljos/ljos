@@ -25314,7 +25314,7 @@ pub fn pack() -> Result<PacksetClient> {
 }
 
 /// The line in `LJOS_TEST_PACK_REFUSAL`, when a unit test sets it.
-/// `pack_stamp` reads that error the way it reads a port another user's writer holds.
+/// `pack_stamp` reads that error the way it reads a `pick_pack_port` refusal.
 #[cfg(test)]
 fn test_refused_pack() -> Option<anyhow::Error> {
     let Ok(text) = std::env::var("LJOS_TEST_PACK_REFUSAL") else {

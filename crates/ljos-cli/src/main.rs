@@ -63,7 +63,7 @@ enum MemoryCmd {
     /// `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
     /// When `--out` already holds an export, a missed probe or a failed listing
     /// keeps that file's rows and the command exits 0.
-    /// A pack port another user's writer holds counts as a missed probe.
+    /// A pack port refused because another user listens on it counts as a missed probe.
     /// `--tracker-only` writes the tracker rows and skips the pack.
     /// That file leaves out lessons stored only in the pack.
     ///

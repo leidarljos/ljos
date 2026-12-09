@@ -123,6 +123,8 @@ The line is ``Error: mesh: the push stopped: STATE, and DIR/LANE.jsonl stays as 
 STATE is ``the pack gave no answer in N s``, ``the pack listing failed in N s``, or ``the pack port was refused in N s: TEXT``.
 TEXT is the error that names the port.
 The line names ``PACKSET_URL=off`` as the way to push the tracker rows alone.
+When lessons wait in the note queue, the line ends with ``N lessons queued.``, or ``1 lesson queued.`` for one.
+The command in the line puts a seat, directory or lane in single quotes when it is empty, starts with ``-``, or has a character other than an ASCII letter, a digit, an equals sign, or one of ``_ @ % + : , . / -``.
 
 A folder that has gone away
 ===========================

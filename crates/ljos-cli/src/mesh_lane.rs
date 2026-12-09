@@ -1206,6 +1206,8 @@ pub fn push(store: &SeatStore, to: &Path, lane: &str) -> Result<String> {
 
 /// One line when the pack read stops the push.
 /// The line carries the pack state and the queued lesson count.
+/// The seat, `to` and `lane` in the command go through [`crate::tools::sh_word`].
+/// `sh` reads that command back as the words the push was given.
 fn push_stopped(
     seat: &str,
     to: &Path,
@@ -1219,9 +1221,11 @@ fn push_stopped(
         .filter(|note| note.kind == "lesson")
         .count();
     let mut line = format!(
-        "mesh: the push stopped: {state}, and {} stays as it was, so run `ljos mesh push --seat {seat} --to {} --lane {lane}`. `PACKSET_URL=off` pushes the tracker rows alone.",
+        "mesh: the push stopped: {state}, and {} stays as it was, so run `ljos mesh push --seat {} --to {} --lane {}`. `PACKSET_URL=off` pushes the tracker rows alone.",
         dest.display(),
-        to.display()
+        crate::tools::sh_word(seat),
+        crate::tools::sh_word(&to.display().to_string()),
+        crate::tools::sh_word(lane)
     );
     if queued > 0 {
         let word = if queued == 1 { "lesson" } else { "lessons" };
