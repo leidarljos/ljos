@@ -831,7 +831,6 @@ struct ReadyArgs {
     #[arg(long, conflicts_with = "mine")]
     json: bool,
     /// The next unfinished item of each plan this seat holds.
-    /// The sitting is the ticket this seat has open.
     /// That ticket is named when it is not a plan.
     #[arg(long, conflicts_with = "json")]
     mine: bool,
@@ -908,6 +907,7 @@ enum Cmd {
     ///
     /// `-p PROJECT` records that project on the lesson. An unknown name exits 1 and names the projects.
     ///
+    /// The pack is this seat's memory store.
     /// One or two sentences are one lesson. The sentence break is the pack's,
     /// so an abbreviation is not a second lesson. A longer text is stored as
     /// one claim per pair of sentences. The command says it was split and
@@ -928,7 +928,6 @@ enum Cmd {
     /// The pack is starting when `/health` is `not-ready` or `not ready`, or the JSON says `ready` is false or `code` is `starting`.
     /// Words in the lesson are not that signal.
     /// When that budget runs out the line is `` Memory is starting, so try again in a few seconds. If this persists, run `ljos doctor`. `` and the command exits non-zero.
-    /// The pack is this seat's memory store.
     /// Turned off on purpose, the command exits 1.
     #[command(after_help = "Example: `ljos remember \"The lexical default is BM25+.\"`")]
     Remember {
@@ -1304,7 +1303,8 @@ enum Cmd {
     /// and `ljos sitting` say the same line, once. While the encoder is
     /// still loading, a remaining time that fits in `LJOS_SEARCH_WARMUP_WAIT`
     /// seconds (5 when unset, `0` does not wait) is waited out, inside
-    /// `LJOS_CALL_TIMEOUT`, and the search then ranks by meaning. The pack
+    /// `LJOS_CALL_TIMEOUT`, and the search then ranks by meaning.
+    /// The pack is this seat's memory store. The pack
     /// is starting when `/health` is `not-ready` or `not ready`, or the JSON
     /// says `ready` is false or `code` is `starting`. Words in the query are
     /// not that signal. That same budget is waited out once, however many
@@ -1327,7 +1327,6 @@ enum Cmd {
     /// prints the `not running` line, and exits 0. A pack that stays busy
     /// ranks by words and prints the `busy` line. When no words match on a
     /// busy pack, the command exits 1.
-    /// The pack is this seat's memory store.
     #[command(after_help = "Example: `ljos search \"lexical default\"`")]
     Search {
         /// Words to look for.
@@ -1888,8 +1887,8 @@ enum Cmd {
     /// `ljos inbox --all` shows mail already read. `ljos reply` still
     /// answers it. `ljos hook --prompt` writes a receipt for each message
     /// it shows. A memory store that does not answer is an error and the exit is
-    /// non-zero. A memory store that runs out of time prints `pack busy, try again`
-    /// and exits 75. The pack is this seat's memory store.
+    /// non-zero. The pack is this seat's memory store. A memory store that runs
+    /// out of time prints `pack busy, try again` and exits 75.
     ///
     /// Example: `ljos inbox`
     Inbox {
@@ -2079,6 +2078,7 @@ enum Cmd {
     /// A page that shows every ticket prints no such line.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
+    /// The sitting is the ticket this seat has open.
     /// When the open sitting's ticket is not a plan, the line names that ticket and says it has no plan items.
     /// `ljos list` and `ljos ls` are the same command.
     ///
@@ -2093,6 +2093,7 @@ enum Cmd {
     /// `-p PROJECT` keeps one project.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
+    /// The sitting is the ticket this seat has open.
     /// When the open sitting's ticket is not a plan, the line names that ticket and says it has no plan items.
     /// `ls` is the short spelling.
     ///
@@ -2144,8 +2145,8 @@ enum Cmd {
     /// Several unquoted words exit 2 and print `ljos search "WORDS"`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
     /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
-    /// When it stays busy, the rows are ranked by words and one line says the memory pack was busy.
     /// The pack is this seat's memory store.
+    /// When it stays busy, the rows are ranked by words and one line says the memory pack was busy.
     /// When nothing is storing memories, the command exits 75 when the line names `packset ensure`, and exits 1 when packset is not on PATH.
     Recall {
         /// The ticket id.
