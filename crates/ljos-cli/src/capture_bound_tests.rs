@@ -410,6 +410,73 @@ fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
     }
 }
 
+/// A timed-out `vissue note` on a sealed ticket reads the ticket back with
+/// `vissue show`. That show is stopped before the call returns. A show
+/// left running would wait the call cap with no tool bound and then exit
+/// the whole process, an MCP server included.
+#[cfg(unix)]
+#[test]
+fn a_sealed_read_back_does_not_outlive_the_call() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let show_pid = root.path().join("show.pid");
+    script(
+        &bin,
+        "vissue",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = show ]; then echo $$ > '{}'; fi\nexec sleep 30\n",
+            show_pid.display()
+        ),
+    );
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software/probe/issues/probe-b.sealed")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    put_dir_on_path(&bin);
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::remove_var("ISSUE_ROOT");
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+    }
+    assert!(super::sealed_dir_for("probe-b").is_some(), "not sealed");
+
+    let _bound = tool_bound::arm(Duration::from_millis(1500));
+    let started = Instant::now();
+    let err = super::run_captured_within(
+        "vissue",
+        &["note", "probe-b", "a note"],
+        None,
+        Duration::from_millis(400),
+    )
+    .expect_err("note");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "note waited {elapsed:?}: {err}"
+    );
+    let pid: i32 = std::fs::read_to_string(&show_pid)
+        .expect("the read-back did not run `vissue show`")
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only asks whether `pid` exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(
+        !alive,
+        "`vissue show` {pid} still runs after the call returned"
+    );
+}
+
 /// `capture_child` reads `remaining` once before `attempt_limit` and once inside it.
 /// The next read is the post-wait check.
 const CREATE_POST_WAIT_READ: usize = 3;

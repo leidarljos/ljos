@@ -344,6 +344,55 @@ fn a_sitting_reaches_its_local_claim_when_update_passes_the_wall() {
     );
 }
 
+/// The S2 sitting with a `vissue note` that sleeps. The playbook note runs
+/// under the sitting wall and stops there. The sitting says the playbook
+/// was not bound instead of printing it as bound.
+#[test]
+fn a_sitting_whose_playbook_note_stalls_does_not_report_it_bound() {
+    let board = Board::new("exit 0");
+    let root = board.root.display();
+    board.set_vissue(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n  identity)\n    printf '%s\\n' 'vissue test' 'root={root}' 'prefix=Software' ;;\n  claim)\n    echo 'already DONE' >&2\n    exit 1 ;;\n  update) exec sleep 30 ;;\n  note)\n    printf '%s\\n' note >> \"$CLAIM_LOG\"\n    exec sleep 30 ;;\n  *) exit 0 ;;\nesac\n",
+    ));
+    let (sitting, took) = board.ljos_env(
+        &["sitting", &board.issue],
+        &[("LJOS_SITTING_CLAIM_WAIT", "4")],
+    );
+    let said = text_of(&sitting);
+    assert!(took < Duration::from_secs(20), "waited {took:?}\n{said}");
+    assert!(
+        said.contains("claim-pending:"),
+        "the sitting wall was not kept\n{said}"
+    );
+    assert!(board.log_lines("note") >= 1, "no playbook note\n{said}");
+    assert!(
+        said.contains("playbook: ") && said.contains("tracker did not answer"),
+        "a stalled playbook note was reported as bound\n{said}"
+    );
+}
+
+/// `ljos claim` with no id under the claim wall: the claim graph answers,
+/// `vissue claim` says `already DONE`, and the `vissue update` that reopens
+/// the ticket sleeps. That is the tracker not answering, not a slow graph.
+#[test]
+fn a_bare_claim_whose_tracker_update_stalls_does_not_blame_the_graph() {
+    let board = Board::new("exit 0");
+    let root = board.root.display();
+    board.set_vissue(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n  identity)\n    printf '%s\\n' 'vissue test' 'root={root}' 'prefix=Software' ;;\n  claim)\n    echo 'already DONE' >&2\n    exit 1 ;;\n  update)\n    printf '%s\\n' update >> \"$CLAIM_LOG\"\n    exec sleep 30 ;;\n  *) exit 0 ;;\nesac\n",
+    ));
+    let (claim, took) = board.ljos_env(&["claim"], &[("LJOS_SITTING_CLAIM_WAIT", "3")]);
+    let said = text_of(&claim);
+    assert!(took < Duration::from_secs(20), "waited {took:?}\n{said}");
+    assert!(board.log_lines("update") >= 1, "update was not run\n{said}");
+    assert!(!claim.status.success(), "a stalled update claimed\n{said}");
+    assert!(
+        !said.contains("claim graph is slow"),
+        "a tracker stall was reported as a slow claim graph\n{said}"
+    );
+    assert!(said.contains("the tracker would not reopen"), "{said}");
+}
+
 #[test]
 fn finish_drops_a_pending_claim_the_tracker_already_shows() {
     let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");

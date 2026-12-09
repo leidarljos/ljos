@@ -29588,6 +29588,9 @@ pub fn bind_playbook(issue: &str, name: &str) -> Result<()> {
             let _ = write_playbook_cache(issue, name);
             Ok(())
         }
+        // A stopped note may not be on the ticket. Caching the name would
+        // report a bind the tracker never got.
+        Err(err) if tracker_stalled(&err) => Err(err),
         Err(_) => write_playbook_cache(issue, name),
     }
 }
@@ -45643,6 +45646,7 @@ pub fn claim_next(assignee: &str, role: Option<&str>, slack: Option<usize>) -> R
         match claim(node, assignee) {
             Ok(said) => return Ok(format!("{node}  {said}")),
             Err(e) if taken_first(&e) => continue,
+            Err(e) if tracker_stalled(&e) => return Err(e),
             Err(e) if claim_budget_spent(&e) => {
                 return Err(claim_graph_slow(
                     "a claimdag call did not answer within the claim budget",
@@ -45717,6 +45721,15 @@ fn claim_budget_spent(err: &anyhow::Error) -> bool {
     call_deadline::stalled(&text) || text.contains("past the claim budget")
 }
 
+/// A `vissue` call stopped by a clock: its stall line, its retry line, or
+/// `vissue timed out`. Whatever it was writing may not be on the ticket,
+/// so this is a failure, and it is the tracker that stopped, not the
+/// claim graph.
+fn tracker_stalled(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("tracker did not answer") || text.contains("vissue timed out")
+}
+
 /// One line when the claim budget runs out. `which` names the call that
 /// stopped. There is no second try: the seat claims a named id, or raises
 /// `LJOS_SITTING_CLAIM_WAIT`.
@@ -45766,6 +45779,7 @@ pub fn claim_first_ready(assignee: &str) -> Result<String> {
         match claim(&row.id, assignee) {
             Ok(said) => return Ok(format!("{}  {said}", row.id)),
             Err(e) if taken_first(&e) => continue,
+            Err(e) if tracker_stalled(&e) => return Err(e),
             Err(e) if claim_budget_spent(&e) => {
                 return Err(claim_graph_slow(
                     "a claimdag call did not answer within the claim budget",
@@ -47332,6 +47346,12 @@ pub fn tracker_show_json(id: &str) -> Result<Value> {
         let said = run_captured("vissue", &["show", id, "--json"])?;
         return serde_json::from_str(&said.stdout).context("vissue show --json");
     }
+    tracker_show_in_process(id)
+}
+
+/// [`tracker_show_json`] without the sealed branch: the tracker library
+/// only, with no child process.
+fn tracker_show_in_process(id: &str) -> Result<Value> {
     // The issue's own project first: one parse of one file, kept while
     // the file stands. The reading's card walks every routed layout, so
     // it answers only an id the spot does not reach.
@@ -53624,7 +53644,9 @@ pub fn finish(
     };
     let (ended, graph_quiet) = match ended {
         Ok(done) => (done, false),
-        Err(e) if graph_timed_out(&e) => {
+        // A stopped tracker write is not a quiet graph: the line printed
+        // for that says the claim is in the tracker.
+        Err(e) if graph_timed_out(&e) && !tracker_stalled(&e) => {
             let mut timed = String::new();
             if let Ok(Some(line)) = unstamp_tracker(issue, assignee, !closing) {
                 if let Some(old) =
@@ -62873,7 +62895,7 @@ fn tracker_write_landed(
 ) -> bool {
     let verb = args.first().map(AsRef::as_ref).unwrap_or("");
     let issue = args.get(1).map(AsRef::as_ref).unwrap_or("").trim();
-    if issue.is_empty() {
+    if issue.is_empty() || !matches!(verb, "note" | "claim") {
         return false;
     }
     let Some(card) = tracker_show_within(issue, left) else {
@@ -62921,16 +62943,40 @@ fn claim_on_card(card: &Value, identity: &str) -> bool {
 /// [`tracker_show_json`] for `issue`, given up when `left` runs out.
 /// A ticket that does not parse in that time counts as unread, so the
 /// caller retries or fails instead of waiting out the rest of the budget.
+///
+/// A sealed ticket is read by `vissue show` on this thread, under a wall
+/// of `left`, so the child is killed at `left` and its stall returns here.
+/// Only the in-process read runs on a helper thread. That thread has no
+/// wall and no tool bound, so it must never start a child: a stalled child
+/// there would wait the call cap and could exit the process.
 fn tracker_show_within(issue: &str, left: std::time::Duration) -> Option<Value> {
     if left < std::time::Duration::from_millis(1) {
         return None;
     }
+    if sealed_dir_for(issue).is_some() {
+        return sealed_show_within(issue, left);
+    }
     let issue = issue.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(tracker_show_json(&issue).ok());
+        let _ = tx.send(tracker_show_in_process(&issue).ok());
     });
     rx.recv_timeout(left).ok().flatten()
+}
+
+/// `vissue show ID --json` for a sealed ticket, stopped at `left`.
+///
+/// The wait stays below the call cap, so [`cli_exits_on_stall`] returns
+/// the `show` stall instead of exiting, with or without a tool bound.
+fn sealed_show_within(issue: &str, left: std::time::Duration) -> Option<Value> {
+    let below_cap = call_deadline::timeout().saturating_sub(std::time::Duration::from_millis(1));
+    let wait = left.min(below_cap);
+    if wait < std::time::Duration::from_millis(1) {
+        return None;
+    }
+    let _wall = arm_wall_budget_for(wait, "tracker read-back wall budget");
+    let said = run_captured_within("vissue", &["show", issue, "--json"], None, wait).ok()?;
+    serde_json::from_str(&said.stdout).ok()
 }
 
 /// How long one holder read may take. An armed wall or tool bound supplies
