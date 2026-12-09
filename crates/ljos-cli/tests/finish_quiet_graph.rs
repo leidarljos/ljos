@@ -1152,3 +1152,151 @@ fn a_rejected_push_with_a_stalled_remote_stays_inside_the_finish_budget() {
     assert_budgeted_push(&text, took, budget, "rejected-stalled-push", true);
     assert_tracker_idle(&tracker);
 }
+
+fn write_text(path: &Path, text: &str) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(path, text).unwrap();
+}
+
+/// A tracker stall from the claim graph keeps the finish error.
+///
+/// `claimdag` prints the stall on stderr and exits 1.
+/// `LJOS_TRACKER_GIT` is `off`.
+/// One run prints `vissue timed out`.
+/// The next prints `tracker did not answer in 3s; nothing was written`.
+/// Each answer is an error, names that stall, and has no local-claim line.
+#[test]
+fn a_tracker_stall_from_the_claim_graph_keeps_the_finish_error() {
+    for stall in [
+        "vissue timed out",
+        "tracker did not answer in 3s; nothing was written",
+    ] {
+        let answer = tracker_stall_finish(stall);
+        assert!(answer.is_error, "{stall}\n{}", answer.text);
+        assert!(
+            !answer.text.contains(LOCAL_CLAIM),
+            "{stall}\n{}",
+            answer.text
+        );
+        assert!(answer.text.contains(stall), "{stall}\n{}", answer.text);
+    }
+}
+
+fn tracker_stall_finish(stall: &str) -> McpFinish {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = dir.path().join("tracker");
+    write_board(&tracker);
+    script(
+        dir.path(),
+        "claimdag",
+        &format!("#!/bin/sh\necho '{stall}' >&2\nexit 1\n"),
+    );
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    env.push(("LJOS_TRACKER_GIT".into(), "off".into()));
+    mcp_finish(
+        dir.path(),
+        env,
+        serde_json::json!({"seat": "ada", "issue": "demo-uqy6"}),
+    )
+}
+
+/// A stored `git timed out` keeps the finish error.
+///
+/// The heading is `STARTED` with no `CLAIMED_BY`, so the pending claim runs.
+/// The pending file names `ada` and a reason.
+/// `claimdag` answers the claim.
+/// `git` sleeps for 30 s, and `LJOS_MCP_TIMEOUT_MS` is `2000`.
+/// The release returns the stored `git timed out` without running `claimdag`.
+/// The answer is an error, has no local-claim line and names `git timed out`.
+#[test]
+fn a_stored_git_stall_keeps_the_finish_error() {
+    let answer = stored_git_stall();
+    assert!(answer.is_error, "{}", answer.text);
+    assert!(!answer.text.contains(LOCAL_CLAIM), "{}", answer.text);
+    assert!(answer.text.contains("git timed out"), "{}", answer.text);
+}
+
+fn stored_git_stall() -> McpFinish {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = hanging_push_tracker(dir.path());
+    let org = tracker.join("Software/demo/issues.org");
+    let text = std::fs::read_to_string(&org)
+        .unwrap()
+        .replace(":CLAIMED_BY: ada\n", "");
+    write_text(&org, &text);
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n",
+    );
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    script(dir.path(), "git", "#!/bin/sh\nexec sleep 30\n");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let pending = home.join("run/ljos/claim-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    write_text(
+        &pending.join("demo-uqy6"),
+        "ada\nthe claim graph did not answer\n",
+    );
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    env.push(("LJOS_MCP_TIMEOUT_MS".into(), "2000".into()));
+    let _reap = Reap(home.join("run"));
+    mcp_finish(
+        dir.path(),
+        env,
+        serde_json::json!({"seat": "ada", "issue": "demo-uqy6"}),
+    )
+}
+
+/// A quiet-graph finish clears the stored claim-graph line.
+///
+/// `claimdag` sleeps for 30 s.
+/// `LJOS_MCP_TIMEOUT_MS` is `1500`, shorter than the 3 s finish wall.
+/// The tool bound stores `claimdag timed out`.
+/// The answer has the local-claim line and no `claimdag timed out`.
+#[test]
+fn a_quiet_graph_finish_clears_the_stored_claim_graph_line() {
+    let answer = quiet_clear_finish();
+    assert!(answer.text.contains(LOCAL_CLAIM), "{}", answer.text);
+    assert!(
+        !answer.text.contains("claimdag timed out"),
+        "{}",
+        answer.text
+    );
+}
+
+fn quiet_clear_finish() -> McpFinish {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = hanging_push_tracker(dir.path());
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let _reap = Reap(home.join("run"));
+    let mut env = seat_env(dir.path(), &tracker, &home);
+    env.push(("LJOS_MCP_TIMEOUT_MS".into(), "1500".into()));
+    mcp_finish(
+        dir.path(),
+        env,
+        serde_json::json!({"seat": "ada", "issue": "demo-uqy6"}),
+    )
+}

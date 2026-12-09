@@ -52040,6 +52040,21 @@ fn graph_timed_out(err: &anyhow::Error) -> bool {
     call_deadline::stalled(&text) || text.contains("timed out") || text.contains("claim budget")
 }
 
+/// Whether a finish takes the quiet-graph arm for `err`.
+///
+/// A stopped tracker write is not a quiet graph: the line printed for
+/// a quiet graph says the claim is in the tracker.
+/// A git stall is not one either.
+/// A pending-claim persist stores `git timed out`, and the next
+/// claim-graph call returns that line without running `claimdag`.
+fn finish_graph_quiet(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    graph_timed_out(err)
+        && !tracker_stalled(err)
+        && !text.contains("git timed out")
+        && !text.contains("git did not answer")
+}
+
 /// Whether `err` is a ballot read that ran out of time.
 ///
 /// This runs for every non-empty outcome. A missing binary stays a real
@@ -53663,14 +53678,13 @@ pub fn finish(
     };
     let (ended, graph_quiet) = match ended {
         Ok(done) => (done, false),
-        // A stopped tracker write is not a quiet graph: the line printed
-        // for that says the claim is in the tracker.
-        Err(e) if graph_timed_out(&e) && !tracker_stalled(&e) => {
-            // A graph timeout that is not a stopped tracker write is the
-            // quiet path. Clearing the stored failure lets the rest of
-            // this finish, including `outcome`, run. The push wait is the
-            // `min` of `push_wait()`, `wall_left()`, and `finish_left()`
-            // after the background push starts.
+        Err(e) if finish_graph_quiet(&e) => {
+            // Clearing the stored failure lets the rest of this finish,
+            // including `outcome`, run.
+            // The call deadline still bounds every later child.
+            // The push wait is the `min` of `push_wait()` and each of
+            // `wall_left()` and `finish_left()` that is `Some`, after the
+            // background push starts.
             tool_bound::clear_failure();
             let mut timed = String::new();
             if let Ok(Some(line)) = unstamp_tracker(issue, assignee, !closing) {
@@ -53766,8 +53780,13 @@ pub fn finish(
                     "finish: the sitting on {issue} ended; the ballots were not read, `ljos learn {issue} --outcome {option}` retries\n"
                 ));
                 // A stored `vissue timed out` would make the next
-                // `bounded_output` return without running git. A spent
-                // `wall_left()` still returns `git timed out`.
+                // `bounded_output` return without running git.
+                // A spent `wall_left()` returns `git timed out` when the
+                // tool bound is the shorter clock, and `hook budget spent`
+                // when a thread wall is.
+                // A call cap with tool time left returns the
+                // `call_deadline::stall_line` text, which starts with
+                // `git did not answer in`.
                 tool_bound::clear_failure();
                 None
             }
@@ -81019,6 +81038,34 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("ljos remember'x"), "{line}");
+    }
+
+    /// A `claimdag` stall takes the quiet finish arm.
+    /// A tracker stall and a git stall keep the error arm.
+    /// A missing `claimdag` keeps the error arm too, even under a
+    /// `timed out` context.
+    #[test]
+    fn a_claimdag_stall_takes_the_quiet_finish_arm() {
+        let _env_read = crate::test_env_read_lock();
+        let quiet = |err: anyhow::Error| finish_graph_quiet(&err);
+        let wait = std::time::Duration::from_secs(3);
+        let graph = call_deadline::stall_line("claimdag", &["release", "n", "--actor", "a"], wait);
+        let git = call_deadline::stall_line("git", &["rev-parse", "--is-inside-work-tree"], wait);
+        assert!(quiet(anyhow::anyhow!("claimdag timed out")));
+        assert!(quiet(anyhow::anyhow!("{graph}")));
+        assert!(!quiet(anyhow::anyhow!(
+            "claimdag failed (exit 1): vissue timed out"
+        )));
+        assert!(!quiet(anyhow::anyhow!(
+            "claimdag failed (exit 1): tracker did not answer in 3s; nothing was written"
+        )));
+        assert!(!quiet(anyhow::anyhow!("git timed out").context("release")));
+        assert!(!quiet(anyhow::anyhow!("{git}")));
+        assert!(!quiet(anyhow::anyhow!("claimdag is not on PATH")));
+        assert!(!quiet(anyhow::anyhow!(
+            "claimdag timed out: claimdag is not on PATH"
+        )));
+        assert!(!quiet(anyhow::anyhow!("claimdag timed out: not on path")));
     }
 
     /// A resolved campaign finding is tool output. It is stored at once
