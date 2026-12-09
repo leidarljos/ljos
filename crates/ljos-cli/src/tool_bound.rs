@@ -332,16 +332,18 @@ pub(crate) fn note_degraded(line: &str) -> bool {
     let Some(state) = current() else {
         return false;
     };
-    if state.degraded_said.swap(true, Ordering::AcqRel) {
+    let mut slot = locked(&state.degraded_line);
+    if slot.is_some() {
         return false;
     }
-    *locked(&state.degraded_line) = Some(line.to_string());
+    *slot = Some(line.to_string());
+    state.degraded_said.store(true, Ordering::Release);
     true
 }
 
 /// Whether this call already recorded a degraded line.
 pub(crate) fn degraded_said() -> bool {
-    current().is_some_and(|state| state.degraded_said.load(Ordering::Relaxed))
+    current().is_some_and(|state| state.degraded_said.load(Ordering::Acquire))
 }
 
 /// The degraded line this call recorded.
