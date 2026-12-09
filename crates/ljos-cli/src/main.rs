@@ -8391,7 +8391,7 @@ fn run_command() -> Result<()> {
                 stop_ticket_node(&node);
                 let said = release(&node, &assignee)?;
                 ljos_cli::tell_raw!("{said}");
-                if !said.is_empty() {
+                if ljos_cli::release_persists_tracker(&said) {
                     ljos_cli::tell_raw!("{}", ljos_cli::persist_tracker(&node, "released"));
                 }
             } else {

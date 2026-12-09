@@ -45211,10 +45211,20 @@ fn holder_of(get_output: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// The tracker refusing the name. The claim graph already holds the node
-/// by then, so the message names the verb that frees it.
+/// The tracker refused the name, or the tracker timed out. The claim
+/// graph already holds the node, so the message names the verb that frees it.
 fn tracker_claim_needs_force(text: &str) -> bool {
     text.contains("pass --force") || text.contains("claimed by")
+}
+
+/// Whether a tracker stamp ran out of time.
+///
+/// `vissue claim` that exits naming `refused`, `pass --force`, or
+/// `claimed by` stays a refusal. A quiet tracker says it did not answer,
+/// or that the call timed out.
+fn tracker_stamp_timed_out(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    call_deadline::stalled(&text) || text.contains("did not answer") || text.contains("timed out")
 }
 
 fn stamp_tracker_claim(node: &str, assignee: &str, force: bool) -> Result<Said> {
@@ -45261,12 +45271,19 @@ fn stamp_tracker(node: &str, assignee: &str) -> Result<Option<String>> {
             }
         }
     };
+    let timed_out = claimed.as_ref().err().is_some_and(tracker_stamp_timed_out);
     claimed
         .map(|_| Some(format!("tracker: {node} STARTED under {assignee}")))
         .with_context(|| {
-            format!(
-                "claim: the claim graph took {node} but the tracker refused to stamp it under {assignee}; `ljos release {node} --assignee {assignee}` frees the graph, or the person's `vissue claim {node} --force` takes the tracker over"
-            )
+            if timed_out {
+                format!(
+                    "claim: the claim graph took {node} but the tracker timed out before stamping it under {assignee}; `ljos release {node}` frees the graph"
+                )
+            } else {
+                format!(
+                    "claim: the claim graph took {node} but the tracker refused to stamp it under {assignee}; `ljos release {node} --assignee {assignee}` frees the graph, or the person's `vissue claim {node} --force` takes the tracker over"
+                )
+            }
         })
 }
 
@@ -45777,7 +45794,11 @@ fn release_refused_before_mint(node: &str, assignee: &str) -> Result<()> {
         return Ok(());
     }
     let actor = work_id(&occupancy_scope(assignee, node));
-    if unclaimed_todo(node) && !graph_holds(node) && !has_hold_for_actor_on_ticket(&actor, node) {
+    if unclaimed_todo(node)
+        && !graph_holds(node)
+        && !has_hold_for_actor_on_ticket(&actor, node)
+        && gone_same_seat_holds(node, assignee).is_empty()
+    {
         bail!("release: {node} is not claimed; `ljos claim {node}` claims it");
     }
     Ok(())
@@ -45811,26 +45832,188 @@ fn graph_holds(issue: &str) -> bool {
     }
 }
 
+/// Holds on `node` whose seat is `assignee`'s seat, under any `SEAT@TAG`.
+///
+/// The claim graph keeps one actor per conversation tag, so two live
+/// conversations of one seat hold two tickets. The files here are how a
+/// later tag of that seat finds the actor an older tag left.
+fn same_seat_holds_on_ticket(node: &str, assignee: &str) -> Vec<(String, Hold)> {
+    let node = node.trim();
+    let want = canonical_seat_name(assignee);
+    if node.is_empty() || want.is_empty() {
+        return Vec::new();
+    }
+    let graph = claim_graph_scope();
+    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(actor) = name.strip_prefix("hold-") else {
+            continue;
+        };
+        if !hold_matches_ticket(&entry.path(), node, &graph) {
+            continue;
+        }
+        let Some(hold) = read_hold(actor) else {
+            continue;
+        };
+        if canonical_seat_name(&hold.seat) == want || canonical_seat_name(&hold.assignee) == want {
+            found.push((actor.to_string(), hold));
+        }
+    }
+    found
+}
+
+/// Same-seat holds whose conversation is gone, or is this process under
+/// the same holder name (the bare seat and `SEAT@TAG`).
+fn gone_same_seat_holds(node: &str, assignee: &str) -> Vec<(String, Hold)> {
+    same_seat_holds_on_ticket(node, assignee)
+        .into_iter()
+        .filter(|(_, hold)| !live_hold_blocks_takeover(hold, assignee))
+        .collect()
+}
+
+/// Drop gone same-seat holds and return the lines that name them.
+fn drop_gone_suffix_holds(node: &str, assignee: &str) -> String {
+    let mut note = String::new();
+    for (actor, hold) in gone_same_seat_holds(node, assignee) {
+        drop_hold(&actor);
+        note.push_str(&same_seat_note(node, "released", &hold));
+    }
+    note
+}
+
+/// Lines naming this seat's gone older-tag holds on a successful `release`.
+/// A tracker that names nobody, or that names this seat as the bare seat or
+/// as `SEAT@TAG`, drops those records.
+/// A ticket the tracker gives to another seat keeps them, so the returned
+/// string is empty.
+fn release_gone_suffix_note(node: &str, assignee: &str) -> String {
+    if tracker_claimed_by(node).is_some_and(|who| !same_claimed_seat(&who, assignee, node)) {
+        return String::new();
+    }
+    drop_gone_suffix_holds(node, assignee)
+}
+
+/// Free a claim-graph node this seat holds under an older `SEAT@TAG`.
+///
+/// `None` when the current actor holds the node, when a live conversation
+/// of this seat still holds it, or when this seat has no hold record for
+/// it.
+/// When the tracker names nobody, a node the graph has already handed
+/// back drops the older record and hands that heading back, so
+/// `ljos release ISSUE` under the bare seat finishes that claim.
+fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> {
+    let gone = gone_same_seat_holds(node, assignee);
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let current = work_id(&occupancy_scope(assignee, node));
+    let id = work_id(node);
+    let got = run_captured("claimdag", &["get", &id]);
+    let holder = got.as_ref().ok().and_then(|said| holder_of(&said.stdout));
+    if let Some(holder) = holder {
+        if holder == current {
+            return Ok(None);
+        }
+        let Some((actor, hold)) = gone.into_iter().find(|(actor, hold)| {
+            actor == &holder || work_id(&occupancy_scope(&hold.assignee, node)) == holder
+        }) else {
+            return Ok(None);
+        };
+        let said = run_captured("claimdag", &["release", &id, "--actor", &actor])?;
+        drop_hold(&actor);
+        // The actor above is the one the graph names.
+        // A further gone `SEAT@TAG` of this seat is released in the same
+        // call when the tracker names nobody or this seat. Its lines follow
+        // the matched hold, and the claim-graph line stays after them.
+        let extra = release_gone_suffix_note(node, assignee);
+        drop_playbook(node);
+        return Ok(Some(with_unstamp_for(
+            format!(
+                "{}{}{}",
+                same_seat_note(node, "released", &hold),
+                extra,
+                said.stdout
+            ),
+            node,
+            &id,
+            &hold.assignee,
+            assignee,
+            true,
+            false,
+        )));
+    }
+    let missing = got.as_ref().err().is_some_and(|err| {
+        let text = format!("{err:#}");
+        text.contains("not found")
+            || text.contains(": unknown id ")
+            || text.contains("no work graph")
+    });
+    // `get` succeeded and named no live assignee.
+    // A `claimed` or `running`
+    // line whose assignee did not parse stays with the caller.
+    let unheld = got.as_ref().ok().is_some_and(|said| {
+        let status = said
+            .stdout
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("");
+        !matches!(status, "claimed" | "running")
+    });
+    if !missing && !unheld {
+        return Ok(None);
+    }
+    if tracker_claimed_by(node).is_some() {
+        return Ok(None);
+    }
+    let note = drop_gone_suffix_holds(node, assignee);
+    if note.is_empty() {
+        return Ok(None);
+    }
+    drop_playbook(node);
+    Ok(Some(with_unstamp_for(
+        note, node, &id, assignee, assignee, true, false,
+    )))
+}
+
 /// Hand a session node back before it is terminal: ready again, assignee
 /// cleared, generation moved. A node the claim graph no longer holds (a
 /// lease reclaim freed it, the graph never had it) still hands back a
 /// tracker heading left STARTED under this holder or under nobody. A node
 /// a completion already ended is left as it is, and the release prints
-/// nothing.
+/// nothing for it beyond the line naming a gone older-tag hold it drops.
+/// That line is printed, and `ljos release` leaves the tracker file as
+/// it stands.
+/// A hold this seat left under an older `SEAT@TAG` is released with the
+/// node on a successful `ljos release ISSUE` under this seat, the bare seat
+/// included, and a ticket the tracker gives to another seat keeps that
+/// record.
 ///
 /// # Errors
 ///
 /// The claim graph's refusal: held by somebody else, or not held and the
 /// tracker has nothing of this holder's to hand back. A blank id is refused
 /// before the claim graph is asked. Another seat's tracker claim, and a TODO
-/// ticket nobody has claimed when this seat's graph has no node for it, are
-/// refused before a node is minted.
+/// ticket nobody has claimed when this seat's graph has no node for it, the
+/// releasing actor has no hold file on that ticket, and this seat has no
+/// gone same-seat hold, are refused before a node is minted.
 pub fn release(node: &str, assignee: &str) -> Result<String> {
     // A blank id hashes to one node nobody named. Asking the claim graph
     // about it waits as long as the graph takes, and a release of it
     // reports success.
     if node.trim().is_empty() {
         bail!("release: the id is empty; pass a tracker id, or a 32-hex claim-graph id");
+    }
+    if let Some(said) = reconcile_older_suffix(node, assignee)? {
+        clear_claim_pending(node);
+        return Ok(said);
     }
     release_refused_before_mint(node, assignee)?;
     let id = node_for(node)?;
@@ -45841,9 +46024,19 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
             if let Some((holder, hold)) = same_seat_hold(&id, &actor, assignee) {
                 let said = run_captured("claimdag", &["release", &id, "--actor", &holder])?;
                 drop_hold(&holder);
+                // The matched note names the actor the graph held.
+                // A further gone `SEAT@TAG` of this seat follows that note.
+                // The claim-graph line stays after both.
+                let extra = release_gone_suffix_note(node, assignee);
                 drop_playbook(node);
+                clear_claim_pending(node);
                 return Ok(with_unstamp_for(
-                    format!("{}{}", same_seat_note(node, "released", &hold), said.stdout),
+                    format!(
+                        "{}{}{}",
+                        same_seat_note(node, "released", &hold),
+                        extra,
+                        said.stdout
+                    ),
                     node,
                     &id,
                     &hold.assignee,
@@ -45884,7 +46077,11 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
             }
             let said = run_captured("claimdag", &["release", &id, "--actor", &holder])?;
             drop_hold(&holder);
+            // `took over from` stays ahead of the gone older-tag note.
+            // The claim-graph line stays after that note.
+            let extra = release_gone_suffix_note(node, assignee);
             drop_playbook(node);
+            clear_claim_pending(node);
             let old = hold
                 .as_ref()
                 .map(|h| unscoped_holder(&h.assignee, node).to_string())
@@ -45900,7 +46097,7 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                 .unwrap_or_default();
             let stamped = tracker.as_deref().unwrap_or(assignee);
             return Ok(with_unstamp_for(
-                format!("{prefix}{}", said.stdout),
+                format!("{prefix}{extra}{}", said.stdout),
                 node,
                 &id,
                 stamped,
@@ -45913,8 +46110,11 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
             let text = e.to_string();
             if finished_release_refusal(&text) {
                 drop_hold(&actor);
+                // A finished node prints the line naming a gone older-tag hold it drops.
+                let note = release_gone_suffix_note(node, assignee);
                 drop_playbook(node);
-                return Ok(String::new());
+                clear_claim_pending(node);
+                return Ok(note);
             }
             let why = match unheld_refusal(&text) {
                 Some(why) => why,
@@ -45927,13 +46127,15 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
             return match unstamp_tracker(node, assignee, true) {
                 Ok(Some(line)) if !line.contains(" stays claimed by ") => {
                     drop_hold(&actor);
+                    let gone = drop_gone_suffix_holds(node, assignee);
                     drop_playbook(node);
+                    clear_claim_pending(node);
                     let prefix = unstamped_old_holder(&line)
                         .and_then(|who| took_over_from(who, assignee, node))
                         .map(|old| format!("took over from {old}\n"))
                         .unwrap_or_default();
                     Ok(format!(
-                        "{prefix}claim graph: {node} held by nobody ({why})\n{line}\n"
+                        "{prefix}{gone}claim graph: {node} held by nobody ({why})\n{line}\n"
                     ))
                 }
                 Ok(Some(_)) => {
@@ -45945,8 +46147,26 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                 Ok(None) => {
                     if has_hold_for_actor_on_ticket(&actor, node) {
                         drop_hold(&actor);
+                        // The current actor's hold file is removed.
+                        // A further gone older tag of this seat is dropped here.
+                        // The returned text stays empty. The graph line named
+                        // no assignee (`status claimed`), so this is the quiet
+                        // return. A completion-ended node is the finished
+                        // return, and that return prints the naming line.
+                        // This one stays empty, and the tracker file stays
+                        // as it stands.
+                        let _ = release_gone_suffix_note(node, assignee);
                         drop_playbook(node);
+                        clear_claim_pending(node);
                         return Ok(String::new());
+                    }
+                    if tracker_claimed_by(node).is_none()
+                        && !gone_same_seat_holds(node, assignee).is_empty()
+                    {
+                        let note = drop_gone_suffix_holds(node, assignee);
+                        drop_playbook(node);
+                        clear_claim_pending(node);
+                        return Ok(note);
                     }
                     if unheld_refusal(&text).is_some() {
                         bail!("release: {node} is not claimed; `ljos claim {node}` claims it");
@@ -45958,15 +46178,14 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
         }
     };
     drop_hold(&actor);
+    // A gone older-tag hold is named here when the tracker names nobody or this seat.
+    let gone = release_gone_suffix_note(node, assignee);
     drop_playbook(node);
+    clear_claim_pending(node);
+    let mut said_out = gone;
+    said_out.push_str(&said.stdout);
     Ok(with_unstamp_for(
-        said.stdout,
-        node,
-        &id,
-        assignee,
-        assignee,
-        true,
-        true,
+        said_out, node, &id, assignee, assignee, true, true,
     ))
 }
 
@@ -46052,6 +46271,25 @@ pub fn unstamp_tracker(issue: &str, holder: &str, reopen: bool) -> Result<Option
         }
     })?;
     Ok(said)
+}
+
+/// Whether `ljos release` writes a tracker release after printing `said`.
+///
+/// A completion-ended node prints only the lines that name a gone
+/// older-tag hold it drops. Those lines stay off the tracker logbook.
+/// Any other non-empty release text is a tracker release.
+#[must_use]
+pub fn release_persists_tracker(said: &str) -> bool {
+    said.lines()
+        .any(|line| !line.is_empty() && !gone_suffix_name_line(line))
+}
+
+/// A line that names a gone older-tag hold a release dropped.
+fn gone_suffix_name_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("released ") else {
+        return false;
+    };
+    rest.contains(", another conversation of seat ") && rest.contains(", held since ")
 }
 
 /// The state a released issue goes back to: `None` unless it is STARTED.
@@ -51561,11 +51799,13 @@ fn note_stalled() {
 }
 
 /// Whether `err` is a claim that should leave the sitting open and be
-/// stamped later: the budget ran out, `vissue` did not answer, or the
+/// stamped later: the budget ran out, the tracker did not answer, or the
 /// tracker refused the stamp.
 fn claim_waits(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     text.contains("refused to stamp")
+        || text.contains("timed out")
+        || text.contains("did not answer")
         || call_deadline::stalled(&text)
         || text.contains("claim budget")
         || text.contains("nothing was claimed")
@@ -101041,6 +101281,1448 @@ lesson, due yesterday, seat ada
         assert!(text.contains("refused"), "{text}");
     }
 
+    /// A rotating `SEAT@TAG` keeps the tag on the holder. The claim graph
+    /// stores that tag's actor. `ljos release ISSUE` under the bare seat,
+    /// and a later tag of the same seat, frees a node an older tag keeps
+    /// once that conversation is gone. A tracker stamp that runs out of time
+    /// says the tracker timed out.
+    #[test]
+    fn a_rotating_suffix_times_out_and_plain_release_frees_the_graph() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let slow = dir.path().join("slow");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --assignee|--actor) actor=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"; else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n  upsert)\n    [ -f \"$state\" ] || : > \"$state\"\n    echo ok ;;\n  claim)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -n \"$h\" ] && [ \"$h\" != \"$actor\" ]; then echo 'claim: status claimed' >&2; exit 1; fi\n    printf '%s' \"$actor\" > \"$state\"\n    echo claimed ;;\n  release)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n    if [ \"$h\" != \"$actor\" ]; then echo 'release: not assignee' >&2; exit 1; fi\n    : > \"$state\"\n    echo released ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = format!(
+            "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"{issue}\",\"state\":\"TODO\",\"claimed_by\":\"\"}}' ;;\n  claim) [ -f '{slow}' ] && sleep 30; echo claimed ;;\n  *) exit 0 ;;\nesac\nexit 0\n",
+            slow = slow.display(),
+        );
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        std::fs::create_dir_all(dir.path().join("tracker")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&slow, b"1").unwrap();
+        let old = "disk-saver@qi054obior";
+        let mid = "disk-saver@419u503gbt";
+        let newest = "disk-saver@ibs0dvopw1";
+        let err = with_fake_on_path(&bin, || {
+            let _wall =
+                arm_wall_budget_for(std::time::Duration::from_millis(400), "claim wall budget");
+            claim(issue, old)
+        })
+        .unwrap_err();
+        disarm_wall();
+        let text = format!("{err:#}");
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("did not answer"), "{text}");
+        assert!(!text.contains("refused"), "{text}");
+        let actor = work_id(&occupancy_scope(old, issue));
+        assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), actor);
+        std::fs::remove_file(&slow).unwrap();
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(!said.contains("is not claimed"), "{said}");
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "{said}"
+        );
+        let mid_actor = work_id(&occupancy_scope(mid, issue));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, &mid_actor).unwrap();
+        let hold = hold_record_path(&mid_actor);
+        std::fs::create_dir_all(hold.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &hold,
+            format!("{mid}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        let said = with_fake_on_path(&bin, || release(issue, newest)).unwrap();
+        assert!(!said.contains("is not claimed"), "{said}");
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "{said}"
+        );
+        assert!(!hold.exists(), "{said}");
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(!said.contains("is not claimed"), "{said}");
+        assert!(!stale.exists(), "{said}");
+    }
+
+    /// A ready claim-graph node carries a gone older `SEAT@TAG` hold and a
+    /// bound playbook. The tracker heading is `STARTED`, `CLAIMED_BY` is
+    /// empty, and the logbook flips into STARTED from `BLOCKED`.
+    /// `ljos release ISSUE` under the bare seat returns the hand-back, the
+    /// heading reads `BLOCKED` again, `bound_playbook` is `None`, and the
+    /// seeded `claim-pending` file is removed with the hold file.
+    #[test]
+    fn a_ready_node_hands_a_started_heading_back() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        let board = dir.path().join("tracker/Software/Software");
+        std::fs::create_dir_all(&board).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        )
+        .unwrap();
+        let issues = board.join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &issues,
+            "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:END:
+:LOGBOOK:
+- State \"STARTED\" from \"BLOCKED\" [2026-12-08 Mon 00:00]
+:END:
+",
+        )
+        .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, b"").unwrap();
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(pending.is_file(), "the pending file is seeded");
+        with_fake_on_path(&bin, || bind_playbook(issue, "sit")).unwrap();
+        assert_eq!(bound_playbook(issue).as_deref(), Some("sit"));
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            said.contains("tracker: Software-ai7h back to BLOCKED; nobody held it"),
+            "{said}"
+        );
+        let board_text = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board_text.contains("* BLOCKED [#C] Hand a heading back"),
+            "{board_text}"
+        );
+        assert!(!stale.exists(), "{said}");
+        assert!(bound_playbook(issue).is_none(), "{said}");
+        assert!(!pending.exists(), "{said}");
+    }
+
+    /// A ready claim-graph node carries a gone older `SEAT@TAG` hold, a bound
+    /// playbook, and a `claim-pending` file. The tracker heading is `STARTED`,
+    /// `:CLAIMED_BY:` is this bare seat, and the logbook flips into `STARTED`
+    /// from `BLOCKED`. `ljos release ISSUE` under the bare seat returns `Ok`,
+    /// drops that hold, removes `claim-pending`, hands the heading back to
+    /// `BLOCKED`, and clears the playbook.
+    #[test]
+    fn gone_hold_drops_when_this_seat_owns_the_heading() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"disk-saver\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        let board = dir.path().join("tracker/Software/Software");
+        std::fs::create_dir_all(&board).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        )
+        .unwrap();
+        let issues = board.join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &issues,
+            "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:CLAIMED_BY: disk-saver
+:END:
+:LOGBOOK:
+- State \"STARTED\" from \"BLOCKED\" [2026-12-08 Mon 00:00]
+:END:
+",
+        )
+        .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, b"").unwrap();
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(pending.is_file(), "probe 1 pending file is seeded");
+        with_fake_on_path(&bin, || bind_playbook(issue, "sit")).unwrap();
+        assert_eq!(bound_playbook(issue).as_deref(), Some("sit"));
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            said.contains("claim graph: Software-ai7h held by nobody (status ready)"),
+            "{said}"
+        );
+        assert!(
+            said.contains("released Software-ai7h under disk-saver@qi054obior"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "tracker: Software-ai7h no longer claimed by disk-saver; back to BLOCKED"
+            ),
+            "{said}"
+        );
+        let board_text = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board_text.contains("* BLOCKED [#C] Hand a heading back"),
+            "{board_text}"
+        );
+        assert!(!stale.exists(), "{said}");
+        assert!(bound_playbook(issue).is_none(), "{said}");
+        assert!(!pending.exists(), "{said}");
+    }
+
+    /// The claim graph's assignee is the bare-seat actor. The tracker heading
+    /// is `TODO` and `:CLAIMED_BY:` is blank. A gone older `SEAT@TAG` hold and
+    /// a `claim-pending` file are on disk. `ljos release ISSUE` under the bare
+    /// seat returns `Ok`, the graph file is blank, the output names that
+    /// release, and both files are removed.
+    #[test]
+    fn gone_hold_drops_when_the_bare_seat_holds_the_node() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --assignee|--actor) actor=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"; else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n  release)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n    if [ \"$h\" != \"$actor\" ]; then echo 'release: not assignee' >&2; exit 1; fi\n    : > \"$state\"\n    echo released ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        let board = dir.path().join("tracker/Software/Software");
+        std::fs::create_dir_all(&board).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        )
+        .unwrap();
+        let issues = board.join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &issues,
+            "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* TODO [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:END:
+",
+        )
+        .unwrap();
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, &bare).unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), bare);
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        assert_ne!(stale_actor, bare);
+        let stale = hold_record_path(&stale_actor);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(pending.is_file(), "probe 2 pending file is seeded");
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "{said}"
+        );
+        assert!(!stale.exists(), "{said}");
+        assert!(
+            said.contains("released Software-ai7h under disk-saver@qi054obior"),
+            "{said}"
+        );
+        assert!(said.lines().any(|line| line == "released"), "{said}");
+        assert!(!pending.exists(), "{said}");
+    }
+
+    /// The ticket is sealed at `issues/Software-ai7h.sealed` and `vissue show`
+    /// reports `claimed_by` `other-seat`. The claim graph answers `ready`, and
+    /// a gone `disk-saver@qi054obior` hold is on disk. `release` returns the
+    /// unclaimed bail, and the hold file is still on disk.
+    #[test]
+    fn gone_hold_stays_for_a_sealed_other_seat() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        let sealed = dir
+            .path()
+            .join("tracker/Software/Software/issues/Software-ai7h.sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        )
+        .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, b"").unwrap();
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        let err = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("is not claimed"), "sealed claimant: {text}");
+        assert!(stale.exists(), "sealed claimant hold: {text}");
+    }
+
+    /// The tracker heading is `STARTED` with `:CLAIMED_BY: other-seat`. The
+    /// claim graph answers `ready`, and a gone `disk-saver@qi054obior` hold
+    /// is on disk. `release` returns the `held by another (other-seat)` error,
+    /// the hold file is still on disk, and the heading stays `STARTED`.
+    #[test]
+    fn gone_hold_stays_for_a_tracker_other_seat() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("VISSUE_ROOT", dir.path().join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        let board = dir.path().join("tracker/Software/Software");
+        std::fs::create_dir_all(&board).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        )
+        .unwrap();
+        let issues = board.join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &issues,
+            "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:CLAIMED_BY: other-seat
+:END:
+",
+        )
+        .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&state, b"").unwrap();
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &stale,
+            format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+        let err = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("held by another (other-seat)"),
+            "tracker claimant: {text}"
+        );
+        assert!(stale.exists(), "tracker claimant hold: {text}");
+        let board_text = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board_text.contains("* STARTED [#C] Hand a heading back"),
+            "tracker claimant heading: {board_text}"
+        );
+        assert!(
+            board_text.contains(":CLAIMED_BY: other-seat"),
+            "tracker claimant heading: {board_text}"
+        );
+    }
+
+    /// A child `sleep` whose pid is written into a live hold.
+    /// `Drop` ends that process when the test returns.
+    #[cfg(target_os = "linux")]
+    struct StopChild(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for StopChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The command name between `(` and `)` in `/proc/<pid>/stat`.
+    #[cfg(target_os = "linux")]
+    fn hold_stat_comm(pid: u32) -> String {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|_| panic!("proc stat for {pid}"));
+        let open = stat.find('(').unwrap_or_else(|| panic!("comm for {pid}"));
+        let close = stat.rfind(')').unwrap_or_else(|| panic!("comm for {pid}"));
+        stat[open + 1..close].to_string()
+    }
+
+    fn seat_env(dir: &Path, seat: &str) {
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir);
+            std::env::set_var("LJOS_SEAT", seat);
+            std::env::set_var("VISSUE_ROOT", dir.join("tracker"));
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+    }
+
+    fn write_tagged_hold(
+        path: &Path,
+        assignee: &str,
+        seat: &str,
+        pid: u32,
+        comm: &str,
+        issue: &str,
+    ) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            path,
+            format!("{assignee}\n{seat}\n{pid}\n{comm}\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_text(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn write_software_issues(dir: &Path, body: &str) -> PathBuf {
+        let board = dir.join("tracker/Software/Software");
+        std::fs::create_dir_all(&board).unwrap();
+        write_text(&dir.join("tracker/vissue.toml"), "prefix = \"Software\"\n");
+        let issues = board.join("issues.org");
+        write_text(&issues, body);
+        issues
+    }
+
+    const STARTED_BY_DISK_SAVER: &str = r#"#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:CLAIMED_BY: disk-saver
+:END:
+:LOGBOOK:
+- State "STARTED" from "BLOCKED" [2026-12-08 Mon 00:00]
+:END:
+"#;
+
+    const STARTED_BY_OTHER_SEAT: &str = r#"#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:CLAIMED_BY: other-seat
+:END:
+:LOGBOOK:
+- State "STARTED" from "BLOCKED" [2026-12-08 Mon 00:00]
+:END:
+"#;
+
+    const TODO_NOBODY: &str = r#"#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* TODO [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:END:
+"#;
+
+    fn show_vissue(issue: &str, state: &str, claimed: &str) -> String {
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"{issue}\",\"state\":\"{state}\",\"claimed_by\":\"{claimed}\"}}' ;;\n  *) exit 0 ;;\nesac\n"
+        )
+    }
+
+    fn install_pair(bin: &Path, claimdag: &str, vissue: &str) {
+        std::fs::create_dir_all(bin).unwrap();
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        crate::install_executable(&bin.join("vissue"), vissue).unwrap();
+    }
+
+    fn worker_script(worker: &str) -> String {
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  get) echo \"$2  claimed  task  gen=3  assignee={worker}\" ;;\n  release) [ \"$4\" = '{worker}' ] || {{ echo \"$1: not assignee\" >&2; exit 1; }}; echo ok ;;\nesac\n",
+            worker = worker,
+        )
+    }
+
+    fn graph_release_script(state: &Path, log: &Path) -> String {
+        format!(
+            "#!/bin/sh\nstate='{state}'\nlog='{log}'\necho \"$*\" >> \"$log\"\ncmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --assignee|--actor) actor=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"; else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n  release)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n    if [ \"$h\" != \"$actor\" ]; then echo 'release: not assignee' >&2; exit 1; fi\n    : > \"$state\"\n    echo released ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+            log = log.display(),
+        )
+    }
+
+    fn done_script(state: &Path) -> String {
+        format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    echo \"$id done task gen=2 assignee=$h\" ;;\n  release)\n    echo 'release: status done' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        )
+    }
+
+    fn quiet_status_script(get_line: &str, release_line: &str) -> String {
+        format!(
+            "#!/bin/sh\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get) echo \"$id {get_line}\" ;;\n  release) echo 'release: {release_line}' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            get_line = get_line,
+            release_line = release_line,
+        )
+    }
+
+    fn ready_script(state: &Path) -> String {
+        format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        )
+    }
+
+    /// `LJOS_SEAT` is `alice` and `release` runs as `parent-1` on `proj-cccc`.
+    /// The graph assignee is the dead `worker-1` hold.
+    /// A dead `parent-1@qi054obior` hold is on that ticket.
+    /// Both of those files are removed, the matched note comes first, and
+    /// the seeded `claim-pending` file is removed.
+    #[test]
+    fn gone_hold_drops_on_same_seat_worker_release() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let issue = "proj-cccc";
+        let worker = work_id("worker-1:proj-cccc");
+        install_pair(
+            &bin,
+            &worker_script(&worker),
+            &show_vissue(issue, "TODO", ""),
+        );
+        seat_env(dir.path(), "alice");
+        let worker_hold = hold_record_path(&worker);
+        write_tagged_hold(
+            &worker_hold,
+            "worker-1:proj-cccc",
+            "alice",
+            999999999,
+            "gone",
+            issue,
+        );
+        let old = "parent-1@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        write_tagged_hold(&stale, old, "parent-1", 999999999, "gone", issue);
+        note_claim_pending(issue, "parent-1", "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(
+            pending.is_file(),
+            "sameseat-worker-plus-parent-gone pending is seeded"
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "parent-1")).unwrap();
+        let worker_at = said
+            .find("under worker-1")
+            .unwrap_or_else(|| panic!("sameseat-worker-plus-parent-gone worker note: {said}"));
+        let parent_at = said
+            .find("under parent-1@qi054obior")
+            .unwrap_or_else(|| panic!("sameseat-worker-plus-parent-gone parent note: {said}"));
+        assert!(
+            worker_at < parent_at,
+            "sameseat-worker-plus-parent-gone order: {said}"
+        );
+        assert!(
+            said.contains("another conversation of seat alice"),
+            "sameseat-worker-plus-parent-gone matched note: {said}"
+        );
+        assert!(
+            said.contains("another conversation of seat parent-1"),
+            "sameseat-worker-plus-parent-gone older note: {said}"
+        );
+        assert!(
+            !worker_hold.exists(),
+            "sameseat-worker-plus-parent-gone worker file: {said}"
+        );
+        assert!(
+            !stale.exists(),
+            "sameseat-worker-plus-parent-gone older file: {said}"
+        );
+        assert!(
+            !pending.exists(),
+            "sameseat-worker-plus-parent-gone pending: {said}"
+        );
+    }
+
+    /// The graph names `disk-saver@midtag01`.
+    /// The heading is `STARTED` with `:CLAIMED_BY: disk-saver` and a `BLOCKED` logbook flip.
+    /// A dead `disk-saver@qi054obior` hold is on disk.
+    /// `release` under the bare seat returns `Ok`, removes that hold, and
+    /// prints the older-tag line, then `released`, then the hand-back.
+    #[test]
+    fn gone_hold_drops_on_not_assignee_fallback() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let log = dir.path().join("calls.log");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &graph_release_script(&state, &log),
+            &show_vissue(issue, "STARTED", "disk-saver"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), STARTED_BY_DISK_SAVER);
+        let mid = "disk-saver@midtag01";
+        let mid_actor = work_id(&occupancy_scope(mid, issue));
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        assert_ne!(mid_actor, bare);
+        write_text(&state, &mid_actor);
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        assert_ne!(stale_actor, mid_actor);
+        let stale = hold_record_path(&stale_actor);
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(
+            pending.is_file(),
+            "fallback-bare-further-gone pending is seeded"
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        let lines: Vec<&str> = said.lines().collect();
+        let note = lines
+            .iter()
+            .position(|line| line.contains("disk-saver@qi054obior"))
+            .unwrap_or_else(|| panic!("fallback-bare-further-gone note: {said}"));
+        let released = lines
+            .iter()
+            .position(|line| *line == "released")
+            .unwrap_or_else(|| panic!("fallback-bare-further-gone released: {said}"));
+        let hand = lines
+            .iter()
+            .position(|line| line.contains("no longer claimed by disk-saver; back to BLOCKED"))
+            .unwrap_or_else(|| panic!("fallback-bare-further-gone hand-back: {said}"));
+        assert!(
+            note < released && released < hand,
+            "fallback-bare-further-gone order: {said}"
+        );
+        assert!(!stale.exists(), "fallback-bare-further-gone hold: {said}");
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* BLOCKED [#C] Hand a heading back"),
+            "fallback-bare-further-gone heading: {board}"
+        );
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "fallback-bare-further-gone graph: {said}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains(&format!("--actor {mid_actor}")),
+            "fallback-bare-further-gone graph actor: {calls}"
+        );
+        assert!(
+            !calls.contains(&stale_actor),
+            "fallback-bare-further-gone stale actor: {calls}"
+        );
+        assert!(
+            !pending.exists(),
+            "fallback-bare-further-gone pending: {said}"
+        );
+    }
+
+    /// A finished node prints the line naming the gone older tag it drops.
+    /// `finished-current-tracker-nobody` is `done` under the bare actor with a `TODO` heading.
+    /// `finished-zero-tracker-self` is `done` with a zero assignee and `:CLAIMED_BY: disk-saver`.
+    #[test]
+    fn gone_hold_drops_on_a_finished_release() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), TODO_NOBODY);
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        write_text(&state, &bare);
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        let stale = hold_record_path(&stale_actor);
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(
+            pending.is_file(),
+            "finished-current-tracker-nobody pending is seeded"
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            !stale.exists(),
+            "finished-current-tracker-nobody hold: {said}"
+        );
+        assert!(
+            said.contains("under disk-saver@qi054obior"),
+            "finished-current-tracker-nobody: {said}"
+        );
+        assert_eq!(
+            said.lines().count(),
+            1,
+            "finished-current-tracker-nobody: {said}"
+        );
+        assert!(
+            !pending.exists(),
+            "finished-current-tracker-nobody pending: {said}"
+        );
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* TODO [#C] Hand a heading back"),
+            "finished-current-tracker-nobody heading: {board}"
+        );
+        write_software_issues(dir.path(), STARTED_BY_DISK_SAVER);
+        write_text(&state, "00000000000000000000000000000000");
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        note_claim_pending(issue, old, "the tracker timed out");
+        assert!(
+            pending.is_file(),
+            "finished-zero-tracker-self pending is seeded"
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(!stale.exists(), "finished-zero-tracker-self hold: {said}");
+        assert!(
+            said.contains("under disk-saver@qi054obior"),
+            "finished-zero-tracker-self: {said}"
+        );
+        assert_eq!(
+            said.lines().count(),
+            1,
+            "finished-zero-tracker-self: {said}"
+        );
+        assert!(
+            !pending.exists(),
+            "finished-zero-tracker-self pending: {said}"
+        );
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* STARTED [#C] Hand a heading back"),
+            "finished-zero-tracker-self heading: {board}"
+        );
+        assert!(
+            board.contains(":CLAIMED_BY: disk-saver"),
+            "finished-zero-tracker-self claimed: {board}"
+        );
+    }
+
+    /// A finished node's gone-hold line is printed, and the tracker file stays as it stands.
+    /// The heading stays `TODO`, the logbook stays free of `Released by`, and the seed commit stays `HEAD`.
+    /// The committed gone-hold fixture records pid `999999999`.
+    #[test]
+    fn finished_gone_hold_leaves_the_tracker_file() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), TODO_NOBODY);
+        let root = dir.path().join("tracker");
+        let run = |args: &[&str]| {
+            let o = git_cmd().arg("-C").arg(&root).args(args).output().unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "seat@example.invalid"]);
+        run(&["config", "user.name", "seat"]);
+        run(&["config", "core.hooksPath", "/dev/null"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "seed"]);
+        let seed = run(&["rev-parse", "HEAD"]);
+        unsafe {
+            std::env::set_var("LJOS_TRACKER_GIT", "commit");
+        }
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        write_text(&state, &bare);
+        let old = "disk-saver@qi054obior";
+        let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            said.contains("under disk-saver@qi054obior"),
+            "finished-gone-hold line: {said}"
+        );
+        assert_eq!(said.lines().count(), 1, "finished-gone-hold line: {said}");
+        let logged = if release_persists_tracker(&said) {
+            persist_tracker(issue, "released")
+        } else {
+            String::new()
+        };
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* TODO [#C] Hand a heading back"),
+            "finished-gone-hold heading: {board}"
+        );
+        assert!(
+            !board.contains("Released by"),
+            "finished-gone-hold logbook: {logged}\n{board}"
+        );
+        assert_eq!(
+            run(&["rev-parse", "HEAD"]),
+            seed,
+            "finished-gone-hold commit: {logged}"
+        );
+    }
+
+    /// `get` prints `claimed` with no assignee field and `release` prints `status claimed`.
+    /// The caller has a dead hold file, the heading is `TODO` with nobody on it, and
+    /// a dead `disk-saver@qi054obior` hold is on disk.
+    /// `release` returns an empty `Ok` and both of those files are removed.
+    #[test]
+    fn gone_hold_drops_on_the_current_actor_quiet_return() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &quiet_status_script("claimed task gen=2", "status claimed"),
+            &show_vissue(issue, "TODO", ""),
+        );
+        seat_env(dir.path(), "disk-saver");
+        write_software_issues(dir.path(), TODO_NOBODY);
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        let caller = hold_record_path(&bare);
+        write_tagged_hold(
+            &caller,
+            "disk-saver",
+            "disk-saver",
+            999999999,
+            "gone",
+            issue,
+        );
+        let old = "disk-saver@qi054obior";
+        let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        note_claim_pending(issue, old, "the tracker timed out");
+        let pending = claim_pending_path(issue).unwrap();
+        assert!(
+            pending.is_file(),
+            "oknone-unparsed-status-claimed pending is seeded"
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert_eq!(said, "", "oknone-unparsed-status-claimed: {said}");
+        assert!(
+            !caller.exists(),
+            "oknone-unparsed-status-claimed caller: {said}"
+        );
+        assert!(
+            !stale.exists(),
+            "oknone-unparsed-status-claimed older: {said}"
+        );
+        assert!(
+            !pending.exists(),
+            "oknone-unparsed-status-claimed pending: {said}"
+        );
+    }
+
+    /// A sealed ticket whose `vissue show` names `other-seat` has a bare-actor
+    /// hold file and a gone `disk-saver@qi054obior` hold.
+    /// `release` returns an empty `Ok`, the bare file is removed, and the
+    /// older-tag file stays.
+    #[test]
+    fn gone_hold_stays_for_a_sealed_current_hold() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &ready_script(&state),
+            &show_vissue(issue, "TODO", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let sealed = dir
+            .path()
+            .join("tracker/Software/Software/issues/Software-ai7h.sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        write_text(
+            &dir.path().join("tracker/vissue.toml"),
+            "prefix = \"Software\"\n",
+        );
+        write_text(&state, "");
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        let caller = hold_record_path(&bare);
+        write_tagged_hold(
+            &caller,
+            "disk-saver",
+            "disk-saver",
+            999999999,
+            "gone",
+            issue,
+        );
+        let old = "disk-saver@qi054obior";
+        let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert_eq!(said, "", "sealed-current-hold: {said}");
+        assert!(!caller.exists(), "sealed-current-hold bare: {said}");
+        assert!(stale.exists(), "sealed-current-hold older: {said}");
+    }
+
+    /// The tracker heading is `STARTED` with `:CLAIMED_BY: other-seat`.
+    /// A dead `disk-saver@qi054obior` hold sits on the ticket.
+    /// `ordinary-other-seat` has the bare actor as the graph assignee.
+    /// `holder-other-seat` has `disk-saver@midtag01` as the graph assignee, with that hold on disk.
+    /// Both returns leave the `disk-saver@qi054obior` file in place and print `stays claimed by other-seat`.
+    #[test]
+    fn gone_hold_stays_when_the_tracker_names_another_seat() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let log = dir.path().join("calls");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &graph_release_script(&state, &log),
+            &show_vissue(issue, "STARTED", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), STARTED_BY_OTHER_SEAT);
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        let old = "disk-saver@qi054obior";
+        let stale_actor = work_id(&occupancy_scope(old, issue));
+        assert_ne!(stale_actor, bare);
+        let stale = hold_record_path(&stale_actor);
+        write_text(&state, &bare);
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "ordinary-other-seat graph: {said}"
+        );
+        assert!(stale.exists(), "ordinary-other-seat further hold: {said}");
+        assert!(
+            !said.contains("disk-saver@qi054obior"),
+            "ordinary-other-seat line: {said}"
+        );
+        assert!(
+            said.contains("stays claimed by other-seat"),
+            "ordinary-other-seat tracker: {said}"
+        );
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* STARTED [#C] Hand a heading back"),
+            "ordinary-other-seat heading: {board}"
+        );
+        assert!(
+            board.contains(":CLAIMED_BY: other-seat"),
+            "ordinary-other-seat claimed: {board}"
+        );
+        let mid = "disk-saver@midtag01";
+        let mid_actor = work_id(&occupancy_scope(mid, issue));
+        assert_ne!(mid_actor, stale_actor);
+        let mid_hold = hold_record_path(&mid_actor);
+        write_text(&state, &mid_actor);
+        write_tagged_hold(&mid_hold, mid, "disk-saver", 999999999, "gone", issue);
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "holder-other-seat graph: {said}"
+        );
+        assert!(!mid_hold.exists(), "holder-other-seat matched hold: {said}");
+        assert!(stale.exists(), "holder-other-seat further hold: {said}");
+        assert!(
+            said.contains("under disk-saver@midtag01"),
+            "holder-other-seat matched line: {said}"
+        );
+        assert!(
+            !said.contains("disk-saver@qi054obior"),
+            "holder-other-seat further line: {said}"
+        );
+        assert!(
+            said.contains("stays claimed by other-seat"),
+            "holder-other-seat tracker: {said}"
+        );
+        let board = std::fs::read_to_string(&issues).unwrap();
+        assert!(
+            board.contains("* STARTED [#C] Hand a heading back"),
+            "holder-other-seat heading: {board}"
+        );
+        assert!(
+            board.contains(":CLAIMED_BY: other-seat"),
+            "holder-other-seat claimed: {board}"
+        );
+    }
+
+    /// A live `SEAT@OTHERTAG` hold sits beside a gone older tag.
+    /// Linux reads that pid's comm from `/proc/<pid>/stat`.
+    /// The `same_seat_hold` return leaves that live file in place.
+    /// The not-assignee fallback leaves that live file in place.
+    /// The finished return leaves that live file in place.
+    /// The current-actor quiet return leaves that live file in place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_other_tag_stays_on_the_four_release_returns() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts sleep so a hold pid stays live"
+        )]
+        let child = std::process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .unwrap();
+        let live_pid = child.id();
+        let live_comm = hold_stat_comm(live_pid);
+        let _live_proc = StopChild(child);
+
+        // R1. `same_seat_hold` releases the dead worker and a further gone tag.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let issue = "proj-cccc";
+            let worker = work_id("worker-1:proj-cccc");
+            install_pair(
+                &bin,
+                &worker_script(&worker),
+                &show_vissue(issue, "TODO", ""),
+            );
+            seat_env(dir.path(), "alice");
+            let worker_hold = hold_record_path(&worker);
+            write_tagged_hold(
+                &worker_hold,
+                "worker-1:proj-cccc",
+                "alice",
+                999999999,
+                "gone",
+                issue,
+            );
+            let old = "parent-1@qi054obior";
+            let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+            write_tagged_hold(&stale, old, "parent-1", 999999999, "gone", issue);
+            let live_name = "parent-1@othertag";
+            let live_actor = work_id(&occupancy_scope(live_name, issue));
+            let live = hold_record_path(&live_actor);
+            write_tagged_hold(&live, live_name, "parent-1", live_pid, &live_comm, issue);
+            let recorded = read_hold(&live_actor).unwrap();
+            assert!(
+                live_hold_blocks_takeover(&recorded, "parent-1"),
+                "R1 sameseat live hold blocks takeover"
+            );
+            let said = with_fake_on_path(&bin, || release(issue, "parent-1")).unwrap();
+            assert!(!worker_hold.exists(), "R1 sameseat worker file: {said}");
+            assert!(!stale.exists(), "R1 sameseat gone hold: {said}");
+            assert!(live.exists(), "R1 sameseat live hold: {said}");
+        }
+
+        // R2. The not-assignee fallback, with a live other tag on the ticket.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let state = dir.path().join("holder");
+            let log = dir.path().join("calls.log");
+            let issue = "Software-ai7h";
+            install_pair(
+                &bin,
+                &graph_release_script(&state, &log),
+                &show_vissue(issue, "STARTED", "disk-saver"),
+            );
+            seat_env(dir.path(), "disk-saver");
+            write_software_issues(dir.path(), STARTED_BY_DISK_SAVER);
+            let mid_actor = work_id(&occupancy_scope("disk-saver@midtag01", issue));
+            write_text(&state, &mid_actor);
+            let old = "disk-saver@qi054obior";
+            let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+            write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+            let live_name = "disk-saver@othertag";
+            let live_actor = work_id(&occupancy_scope(live_name, issue));
+            let live = hold_record_path(&live_actor);
+            write_tagged_hold(&live, live_name, "disk-saver", live_pid, &live_comm, issue);
+            let recorded = read_hold(&live_actor).unwrap();
+            assert!(
+                live_hold_blocks_takeover(&recorded, "disk-saver"),
+                "R2 fallback live hold blocks takeover"
+            );
+            let err = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("still running"),
+                "R2 fallback live bail: {text}"
+            );
+            assert!(live.exists(), "R2 fallback live hold: {text}");
+            assert!(stale.exists(), "R2 fallback gone hold: {text}");
+        }
+
+        // R3. A finished node whose assignee is the bare actor.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let state = dir.path().join("holder");
+            let issue = "Software-ai7h";
+            install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
+            seat_env(dir.path(), "disk-saver");
+            write_software_issues(dir.path(), TODO_NOBODY);
+            let bare = work_id(&occupancy_scope("disk-saver", issue));
+            write_text(&state, &bare);
+            let old = "disk-saver@qi054obior";
+            let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+            write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+            let live_name = "disk-saver@othertag";
+            let live_actor = work_id(&occupancy_scope(live_name, issue));
+            let live = hold_record_path(&live_actor);
+            write_tagged_hold(&live, live_name, "disk-saver", live_pid, &live_comm, issue);
+            let recorded = read_hold(&live_actor).unwrap();
+            assert!(
+                live_hold_blocks_takeover(&recorded, "disk-saver"),
+                "R3 finished live hold blocks takeover"
+            );
+            let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+            assert!(!stale.exists(), "R3 finished gone hold: {said}");
+            assert!(live.exists(), "R3 finished live hold: {said}");
+            assert!(
+                said.contains("under disk-saver@qi054obior"),
+                "R3 finished: {said}"
+            );
+            assert!(!said.contains("othertag"), "R3 finished live line: {said}");
+            assert_eq!(said.lines().count(), 1, "R3 finished: {said}");
+        }
+
+        // R4. The current actor's quiet return, with a live other tag on the ticket.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let issue = "Software-ai7h";
+            install_pair(
+                &bin,
+                &quiet_status_script("claimed task gen=2", "status claimed"),
+                &show_vissue(issue, "TODO", ""),
+            );
+            seat_env(dir.path(), "disk-saver");
+            write_software_issues(dir.path(), TODO_NOBODY);
+            let bare = work_id(&occupancy_scope("disk-saver", issue));
+            let caller = hold_record_path(&bare);
+            write_tagged_hold(
+                &caller,
+                "disk-saver",
+                "disk-saver",
+                999999999,
+                "gone",
+                issue,
+            );
+            let old = "disk-saver@qi054obior";
+            let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+            write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+            let live_name = "disk-saver@othertag";
+            let live_actor = work_id(&occupancy_scope(live_name, issue));
+            let live = hold_record_path(&live_actor);
+            write_tagged_hold(&live, live_name, "disk-saver", live_pid, &live_comm, issue);
+            let recorded = read_hold(&live_actor).unwrap();
+            assert!(
+                live_hold_blocks_takeover(&recorded, "disk-saver"),
+                "R4 oknone live hold blocks takeover"
+            );
+            let err = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("still running"),
+                "R4 oknone live bail: {text}"
+            );
+            assert!(live.exists(), "R4 oknone live hold: {text}");
+            assert!(caller.exists(), "R4 oknone caller: {text}");
+            assert!(stale.exists(), "R4 oknone gone hold: {text}");
+        }
+    }
+
     /// A fake `claimdag` that logs every call and answers `ready` with the
     /// nodes for `proj-aaaa` and `proj-bbbb`, in that order. Claims on the
     /// first are refused.
@@ -101094,7 +102776,12 @@ lesson, due yesterday, seat ada
             let done = complete("proj-cccc", Some("done"), "parent-1", Some(3));
             let dropped = !hold.exists();
             write_hold_of("alice");
+            note_claim_pending("proj-cccc", "parent-1", "the tracker timed out");
             let released = release("proj-cccc", "parent-1");
+            assert!(
+                !claim_pending_path("proj-cccc").unwrap().exists(),
+                "{released:?}"
+            );
             write_hold_of("bob");
             let refused = complete("proj-cccc", Some("done"), "parent-1", Some(3));
             (done.map(|d| (d, dropped)), released, refused)
