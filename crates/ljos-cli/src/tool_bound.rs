@@ -79,11 +79,12 @@ struct State {
     /// `remaining` reads zero once this is set.
     #[cfg(test)]
     expired: AtomicBool,
-    /// How many `remaining` reads have used the clock since `arm`.
+    /// Counts `remaining` calls made before `expire` since `arm`.
     #[cfg(test)]
     reads: AtomicUsize,
     /// `0` keeps the clock.
-    /// A later read at this count waits for `expire`.
+    /// The `nth` `remaining` read waits up to 2 s (`HOLD_LIMIT`) for `expire`, then reads zero.
+    /// When the 2 s ends first, the read falls through to the clock.
     #[cfg(test)]
     hold_after: AtomicUsize,
 }
@@ -144,7 +145,8 @@ impl Ticket {
         self.0.expired.store(true, Ordering::Release);
     }
 
-    /// The `nth` `remaining` read waits until `expire`, then reads zero.
+    /// The `nth` `remaining` read waits up to 2 s (`HOLD_LIMIT`) for `expire`, then reads zero.
+    /// When the 2 s ends first, the read falls through to the clock.
     /// Earlier reads keep the clock.
     pub(crate) fn hold_after(&self, nth: usize) {
         self.0.hold_after.store(nth, Ordering::Release);
@@ -210,7 +212,12 @@ pub fn remaining() -> Option<Duration> {
     deadline_instant().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
-/// `Some` when a test has expired this bound. `None` keeps the clock.
+/// `hold_after` waits 2 s for `expire` before the read falls through to the clock.
+#[cfg(test)]
+pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+/// `Some` when a test has expired this bound.
+/// `None` keeps the clock.
 #[cfg(test)]
 fn forced_remaining() -> Option<Duration> {
     let state = current()?;
@@ -220,7 +227,7 @@ fn forced_remaining() -> Option<Duration> {
     let read = state.reads.fetch_add(1, Ordering::Relaxed) + 1;
     let hold_after = state.hold_after.load(Ordering::Acquire);
     if hold_after > 0 && read >= hold_after {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + HOLD_LIMIT;
         while !state.expired.load(Ordering::Acquire) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }

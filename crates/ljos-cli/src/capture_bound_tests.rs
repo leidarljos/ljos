@@ -420,6 +420,10 @@ const CREATE_POST_WAIT_READ: usize = 4;
 /// The next read is the post-wait check.
 const OUTPUT_POST_WAIT_READ: usize = 3;
 
+/// Added to `tool_bound::HOLD_LIMIT` for the elapsed cap.
+/// The measured time includes the 400 ms child wait, and this 1 s margin sits above the hold.
+const ELAPSED_CAP_MARGIN: Duration = Duration::from_secs(1);
+
 fn marked_sleeper(dir: &Path, name: &str, marker: &Path) {
     script(
         dir,
@@ -491,7 +495,8 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
     watcher.join().expect("expire thread");
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(350)
+            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
         "create waited {elapsed:?}: {err}"
     );
     assert!(marker.is_file(), "child marker missing");
@@ -518,7 +523,8 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
     .expect_err("create");
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(350)
+            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
         "open bound waited {elapsed:?}: {err}"
     );
     let text = stall_text(&err);
@@ -566,7 +572,8 @@ fn output_within_marks_a_bound_spent_during_the_wait() {
     watcher.join().expect("expire thread");
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(350)
+            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
         "waited {elapsed:?}: {err}"
     );
     assert!(marker.is_file(), "child marker missing");
@@ -580,8 +587,15 @@ fn output_within_marks_a_bound_spent_during_the_wait() {
     marked_sleeper(root.path(), "pause", &marker);
     tool_bound::disarm();
     let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
     let err =
         super::output_within(pause_cmd(), None, Duration::from_millis(400)).expect_err("pause");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(350)
+            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
+        "open bound waited {elapsed:?}: {err}"
+    );
     let text = err.to_string();
     assert!(call_deadline::stalled(&text), "{text}");
     assert!(

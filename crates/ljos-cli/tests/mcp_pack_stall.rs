@@ -346,8 +346,11 @@ fn said_per_call_two_sequential_silent_sittings_each_carry_the_busy_line() {
 /// Call A is `ljos_sitting` against a search that never answers. Its
 /// `vissue recall` sleeps inside the sitting's `QuietPack`. Call B is
 /// `ljos_digest`, started once that recall is in the log, against the
-/// atom path that answers. A recall past `SITTING_TRACKER_RECALL` records
-/// a tool failure, so A's reply is that failure. B is the overlap check.
+/// atom path that answers.
+/// With tool time left the sitting stays a success after a recall past `SITTING_TRACKER_RECALL`.
+/// `search_stalled` leaves the tracker sentence out.
+/// The busy line is the `aside`.
+/// B is the overlap check.
 #[test]
 fn overlap_flags_a_second_call_keeps_its_memory_while_the_first_guard_is_alive() {
     let seat = Seat::open(true);

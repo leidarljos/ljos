@@ -63052,8 +63052,8 @@ fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture 
 /// An armed tool bound returns the stall.
 /// A thread wall skips the retry when `wall_left` is shorter than the wait,
 /// the minimum of the caller deadline and the call cap.
-/// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s), so that
-/// wait is the call cap.
+/// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
+/// The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
 /// Unarmed, this exit then sees the first attempt's line.
 fn cli_exits_on_stall(line: &str, requested: std::time::Duration) -> bool {
     if tool_bound::armed() {
@@ -63234,8 +63234,8 @@ fn capture_child(
                     // shorter than the wait.
                     // That wait is the minimum of the caller deadline and
                     // the call cap.
-                    // For `run_captured` the request is `CAPTURE_DEADLINE`
-                    // (180 s), so the wait is the call cap.
+                    // For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
+                    // The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
                     if limit.clock == FiredClock::Child && retryable && retries < 2 {
                         if tracker_note_already_written(args) {
                             return Capture::Ready(Said {
