@@ -472,3 +472,80 @@ fn help_and_the_reference_list_the_same_flags() {
         );
     }
 }
+
+fn reference_texts() -> (String, String) {
+    let root_dir = repo_root();
+    let org =
+        std::fs::read_to_string(root_dir.join("docs/orgmode/reference-commands.org")).unwrap();
+    let rst = std::fs::read_to_string(root_dir.join("docs/source/reference-commands.rst")).unwrap();
+    (org, rst)
+}
+
+/// The Org entry line and the RST definition line for one synopsis.
+fn reference_entry<'a>(org: &'a str, rst: &'a str, synopsis: &str) -> (&'a str, &'a str) {
+    let org_entry = org
+        .lines()
+        .find(|line| line.starts_with(&format!("- ={synopsis}")))
+        .unwrap_or_else(|| panic!("no Org entry for {synopsis}"));
+    let mut lines = rst.lines();
+    let rst_entry = lines
+        .by_ref()
+        .find(|line| line.starts_with(&format!("``{synopsis}")))
+        .and_then(|_| lines.next())
+        .unwrap_or_else(|| panic!("no RST entry for {synopsis}"));
+    (org_entry, rst_entry)
+}
+
+/// The Org and RST `memory export` entries keep the port, `LJOS_EXPORT_WAIT=0` and limit sentences.
+/// The port and `LJOS_EXPORT_WAIT=0` sentences are also in `ljos memory export --help`.
+#[test]
+fn the_memory_export_entry_keeps_its_merged_sentences() {
+    let port = "A pack port refused because another user listens on it counts as a missed probe.";
+    let one_pass = "is one pass, a 200 ms status probe, and a listing on the pack's own budget";
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "memory export --out ");
+    for needle in [
+        port,
+        one_pass,
+        "When an earlier command deadline ends sooner than ",
+        ", the line names that limit. A whole number of seconds prints as ",
+        "for a deadline that has already passed, and any other limit prints as ",
+    ] {
+        assert!(
+            org_entry.contains(needle),
+            "Org `memory export` lacks {needle:?}"
+        );
+        assert!(
+            rst_entry.contains(needle),
+            "RST `memory export` lacks {needle:?}"
+        );
+    }
+    let help = ljos(&["memory", "export", "--help"]);
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [port, one_pass] {
+        assert!(
+            help.contains(needle),
+            "`ljos memory export --help` lacks {needle:?}\n{help}"
+        );
+    }
+}
+
+/// Both `mesh push` entries say that an earlier command deadline names the limit.
+#[test]
+fn the_mesh_push_entry_names_the_millisecond_limit() {
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "mesh push --seat ");
+    for needle in [
+        ", STATE names that limit.",
+        "for a deadline that has already passed, and any other limit prints as ",
+    ] {
+        assert!(
+            org_entry.contains(needle),
+            "Org `mesh push` lacks {needle:?}"
+        );
+        assert!(
+            rst_entry.contains(needle),
+            "RST `mesh push` lacks {needle:?}"
+        );
+    }
+}

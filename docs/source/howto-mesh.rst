@@ -123,6 +123,8 @@ When that wait ends, the command exits 1 and the lane file stays as it was.
 The line is ``Error: mesh: the push stopped: STATE, and DIR/LANE.jsonl stays as it was, so run `ljos mesh push --seat SEAT --to DIR --lane LANE`.``
 STATE is ``the pack gave no answer in N s``, ``the pack listing failed in N s``, or ``the pack port was refused in N s: TEXT``.
 TEXT is the error that names the port.
+When an earlier command deadline ends sooner than ``LJOS_EXPORT_WAIT``, STATE names that limit.
+A whole number of seconds prints as ``in N s``, including ``in 0 s`` for a deadline that has already passed, and any other limit prints as ``in N ms``, rounded up.
 The line names ``PACKSET_URL=off`` as the way to push the tracker rows alone.
 When lessons wait in the note queue, the line ends with ``N lessons queued.``, or ``1 lesson queued.`` for one.
 The command in the line puts a seat, directory or lane in single quotes when it is empty, starts with ``-``, or has a character other than an ASCII letter, a digit, an equals sign, or one of ``_ @ % + : , . / -``.
