@@ -772,3 +772,130 @@ esac\nexit 0\n"
         );
     }
 }
+
+/// `ljos release` on a finished node with a gone older-tag hold prints
+/// the dropped-hold line and leaves the git-tracked tracker untouched.
+#[test]
+fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let issue = "Software-ai7h";
+    let old = "disk-saver@qi054obior";
+    let stale_actor = ljos_cli::work_id(&format!("{old}:{issue}"));
+    script(
+        dir.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  get) echo \"$2 done task gen=2 assignee={stale_actor}\" ;;\n  release) echo 'release: status done' >&2; exit 1 ;;\n  *) echo \"unexpected $1\" >&2; exit 1 ;;\nesac\n"
+        ),
+    );
+    script(
+        dir.path(),
+        "vissue",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"{issue}\",\"state\":\"TODO\",\"claimed_by\":\"\"}}' ;;\n  *) exit 0 ;;\nesac\n"
+        ),
+    );
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/Software");
+    std::fs::create_dir_all(&board).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let issues = board.join("issues.org");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        &issues,
+        "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* TODO [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:END:
+",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts git in a test fixture outside git hook code"
+        )]
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&tracker)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let seed = git(&["rev-parse", "HEAD"]);
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    let ljos_run = runtime.join("ljos");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ljos_run).unwrap();
+    let stale = ljos_run.join(format!("hold-{stale_actor}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        &stale,
+        format!("{old}\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\n{issue}\n-\n"),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["release", issue])
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "disk-saver")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("under disk-saver@qi054obior"),
+        "stdout={stdout}"
+    );
+    assert!(!stale.exists(), "stale hold stayed: {stdout}");
+    let board_text = std::fs::read_to_string(&issues).unwrap();
+    assert!(
+        board_text.contains("* TODO [#C] Hand a heading back"),
+        "{board_text}"
+    );
+    assert!(!board_text.contains("Released by"), "{board_text}");
+    assert_eq!(git(&["rev-parse", "HEAD"]), seed);
+}
