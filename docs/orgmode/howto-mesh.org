@@ -93,6 +93,7 @@ that reason names =cargo install --locked packset= or =packset ensure=.
 Exports already stored stay in the seed.
 The export in progress is left out, and the next pull reads it again.
 A row the writer did not take is one of the rows in that export.
+The command in the line puts a seat or directory in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.
 
 * Push a seat to the handoff
 

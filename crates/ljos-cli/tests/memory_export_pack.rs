@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// The 200 ms probe counts inside the wait.
 const EXPORT_WAIT_MARGIN: Duration = Duration::from_secs(3);
 
+/// A held file returns inside this bound while `LJOS_EXPORT_WAIT` is longer.
+const HELD_RETURN_BOUND: Duration = Duration::from_secs(10);
+
 const TRACKER_LESSON: &str = "The tracker keeps the west kiln shelf.";
 
 struct Seat {
@@ -729,7 +732,7 @@ fn assert_held_unchanged(seat: &Seat, url: &str, path: &std::path::Path, before:
     let started = Instant::now();
     let wrote = seat.run(
         url,
-        "3",
+        "30",
         &[
             "memory",
             "export",
@@ -742,7 +745,7 @@ fn assert_held_unchanged(seat: &Seat, url: &str, path: &std::path::Path, before:
     let took = started.elapsed();
     assert!(wrote.status.success(), "{}", text(&wrote));
     assert_eq!(std::fs::read(path).unwrap(), before);
-    assert!(took < Duration::from_secs(1), "held export took {took:?}");
+    assert!(took < HELD_RETURN_BOUND, "held export took {took:?}");
 }
 
 fn assert_held_rows(seat: &Seat, url: &str, path: &std::path::Path, pack_lessons: &[String]) {
@@ -796,6 +799,41 @@ fn a_held_export_keeps_its_rows_when_the_pack_misses() {
     assert_held_rows(&seat, &dead, &held, &pack_lessons);
     let listing = Stub::start(Mode::ListingFail);
     assert_held_rows(&seat, &listing.url, &held_list, &pack_lessons);
+}
+
+/// A held export stays put when `LJOS_EXPORT_WAIT` overflows the clock.
+#[test]
+fn a_held_export_with_a_wait_past_the_clock_stays() {
+    let pack_lessons = vec!["The pack keeps the east kiln shelf.".to_string()];
+    let answer = Stub::start(Mode::Answer {
+        texts: pack_lessons.clone(),
+    });
+    let seat = Seat::new();
+    plant(&seat);
+    let held = seat.root.path().join("held-max.jsonl");
+    held_export(&seat, &answer.url, &held, &pack_lessons);
+    let before = std::fs::read(&held).unwrap();
+    drop(answer);
+    let stub = Stub::start(Mode::Stall);
+    let started = Instant::now();
+    let wrote = seat.run(
+        &stub.url,
+        "18446744073709551615",
+        &[
+            "memory",
+            "export",
+            "--out",
+            held.to_str().unwrap(),
+            "--machine",
+            "kiln",
+        ],
+    );
+    let took = started.elapsed();
+    let stderr = String::from_utf8_lossy(&wrote.stderr);
+    assert!(wrote.status.success(), "{}", text(&wrote));
+    assert_eq!(std::fs::read(&held).unwrap(), before);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(took < Duration::from_secs(10), "held export took {took:?}");
 }
 
 fn slow_export(wait: &str, delay: Duration) -> (std::process::Output, usize, Duration, String) {

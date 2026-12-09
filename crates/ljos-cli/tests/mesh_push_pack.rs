@@ -369,6 +369,14 @@ mod mesh_push {
         assert_eq!(out.status.code(), Some(1), "{said}");
         assert!(!dest.exists(), "{said}");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(" stays as it was, so run `ljos mesh push "),
+            "{said}"
+        );
+        assert!(
+            stderr.contains("`. `PACKSET_URL=off` pushes the tracker rows alone."),
+            "{said}"
+        );
         let command = stderr
             .split_once("so run `")
             .and_then(|(_, rest)| rest.split_once("`."))
@@ -394,6 +402,144 @@ mod mesh_push {
             .chain(args.iter().copied())
             .map(str::to_string)
             .collect();
+        assert!(
+            split.status.success(),
+            "{command}\n{said}\n{}",
+            String::from_utf8_lossy(&split.stderr)
+        );
+        assert_eq!(got, want, "{command}\n{said}");
+    }
+
+    /// A lane with a slash is refused before the pack wait.
+    #[test]
+    fn a_lane_with_a_slash_fails_before_the_pack_wait() {
+        let seat = Seat::new();
+        plant(&seat);
+        let stub = Stub::start(Mode::Stall);
+        let dest = seat.root.path().join("slash");
+        let to = dest.display().to_string();
+        let args = [
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--to",
+            to.as_str(),
+            "--lane",
+            "a/b",
+        ];
+        let started = Instant::now();
+        let out = seat.run(&stub.url, "30", &args);
+        let took = started.elapsed();
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("is not a single name"), "{said}");
+        assert!(!stderr.contains("the push stopped"), "{said}");
+        assert!(!dest.exists(), "{said}");
+        assert!(took < Duration::from_secs(10), "{took:?} {said}");
+    }
+
+    /// A lane with surrounding spaces is the trimmed name in the stop line.
+    #[test]
+    fn a_stopped_push_names_the_trimmed_lane() {
+        let seat = Seat::new();
+        plant(&seat);
+        let port = dead_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let dest = seat.root.path().join("trim");
+        let to = dest.display().to_string();
+        let args = [
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--to",
+            to.as_str(),
+            "--lane",
+            " kiln ",
+        ];
+        let out = seat.run(&url, "0", &args);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lane_file = dest.join("kiln.jsonl");
+        assert!(stderr.contains(&lane_file.display().to_string()), "{said}");
+        let command = stderr
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once("`."))
+            .map(|(command, _)| command.to_string())
+            .unwrap_or_else(|| panic!("no command in the line: {said}"));
+        assert!(command.ends_with("--lane kiln"), "{command}\n{said}");
+        assert!(!dest.exists(), "{said}");
+    }
+
+    /// The stop line quotes a lane and a directory that carry shell specials.
+    /// `sh` splits that command back into the words the push was given.
+    #[test]
+    fn a_stopped_push_quotes_shell_specials_sh_reads_back() {
+        let seat = Seat::new();
+        plant(&seat);
+        let port = dead_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let dest = seat.root.path().join("to'name\\dir");
+        let to = dest.display().to_string();
+        let lane = "-y'x\"z$q`w;s*a&b";
+        // Clap reads a separate argument that starts with `-` as a flag.
+        // `--lane=<name>` passes that name through.
+        let lane_arg = format!("--lane={lane}");
+        let args = [
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--to",
+            to.as_str(),
+            lane_arg.as_str(),
+        ];
+        let out = seat.run(&url, "0", &args);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(!dest.exists(), "{said}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let command = stderr
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once("`."))
+            .map(|(command, _)| command.to_string())
+            .unwrap_or_else(|| panic!("no command in the line: {said}"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let split = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "for word in {command}; do printf '%s\\n' \"$word\"; done"
+            ))
+            .env_clear()
+            .output()
+            .expect("sh");
+        assert!(
+            split.status.success(),
+            "{command}\n{said}\n{}",
+            String::from_utf8_lossy(&split.stderr)
+        );
+        let got: Vec<String> = String::from_utf8_lossy(&split.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let want = [
+            "ljos",
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--to",
+            to.as_str(),
+            "--lane",
+            lane,
+        ]
+        .map(str::to_string);
         assert_eq!(got, want, "{command}\n{said}");
     }
 

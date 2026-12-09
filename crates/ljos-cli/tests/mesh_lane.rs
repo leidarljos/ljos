@@ -513,6 +513,69 @@ fn a_down_writer_names_the_next_pull_and_a_later_pull_imports() {
     assert_eq!(counts(&String::from_utf8(again.stdout).unwrap()), (1, 0, 0));
 }
 
+/// A down writer quotes a directory whose name `sh` has to quote.
+/// `sh` splits that command back into the words the pull was given.
+#[test]
+fn a_down_writer_quotes_the_pull_command_sh_reads_back() {
+    let (home, root) = world();
+    let from = root.join("hand off'$';");
+    std::fs::create_dir(&from).unwrap();
+    write_lane(&from, "lane-a", &["alpha kiln"]);
+    let held = ljos_test_boot::ClosedPort::bind().unwrap();
+    let url = held.url();
+    let seat = "box'kiln";
+    let args = [
+        "mesh",
+        "pull",
+        "--seat",
+        seat,
+        "--from",
+        from.to_str().unwrap(),
+    ];
+    let stopped = run(&root, home.path(), &url, &args);
+    let said = text(&stopped);
+    assert_eq!(stopped.status.code(), Some(1), "{said}");
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stderr.contains("mesh: the pull stopped:"), "{said}");
+    assert!(
+        stderr.contains("in the seed with rows still missing, so run `"),
+        "{said}"
+    );
+    // The pack-down cause names an earlier `so run` command.
+    // The pull command is the last `so run` pair on the line.
+    let command = stderr
+        .rsplit_once("so run `")
+        .and_then(|(_, rest)| rest.split_once("`."))
+        .map(|(command, _)| command.to_string())
+        .unwrap_or_else(|| panic!("no command in the line: {said}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let split = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "for word in {command}; do printf '%s\\n' \"$word\"; done"
+        ))
+        .env_clear()
+        .output()
+        .expect("sh");
+    assert!(
+        split.status.success(),
+        "{command}\n{said}\n{}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let got: Vec<String> = String::from_utf8_lossy(&split.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let want: Vec<String> = std::iter::once("ljos")
+        .chain(args.iter().copied())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(got, want, "{command}\n{said}");
+}
+
 #[test]
 fn pull_of_a_file_names_a_directory_of_lane_files() {
     let (home, root) = world();

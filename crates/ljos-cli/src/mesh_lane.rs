@@ -1113,6 +1113,7 @@ pub fn pull(store: &SeatStore, from: &Path) -> Result<Summary> {
 /// One line when a post stops the pull. The source error is dropped so the
 /// line is not replaced by a bare connection failure, and so it does not
 /// grow a cause chain.
+/// The `seat` and `from` in the command go through [`crate::tools::sh_word`].
 fn pull_stopped(seat: &str, from: &Path, err: anyhow::Error) -> anyhow::Error {
     if !stop_for_admission(&err) {
         return err;
@@ -1125,8 +1126,10 @@ fn pull_stopped(seat: &str, from: &Path, err: anyhow::Error) -> anyhow::Error {
         crate::pack_down_line()
     };
     anyhow::anyhow!(
-        "mesh: the pull stopped: {cause}, and lessons already stored stay in the seed with rows still missing, so run `ljos mesh pull --seat {seat} --from {}`.",
-        from.display()
+        "mesh: the pull stopped: {cause}, and lessons already stored stay in the seed \
+         with rows still missing, so run `ljos mesh pull --seat {} --from {}`.",
+        crate::tools::sh_word(seat),
+        crate::tools::sh_word(&from.display().to_string())
     )
 }
 
@@ -1183,6 +1186,7 @@ fn push_summary(rows: usize, dest: &Path, queued: usize) -> String {
 
 /// Write this seat's seed and its stored lessons to `to` as `<lane>.jsonl`.
 ///
+/// The seat and `lane` are checked as single names before the pack read.
 /// The pack is read until `LJOS_EXPORT_WAIT` seconds pass.
 /// When that wait ends, this returns the stop line and `<lane>.jsonl` stays as it was.
 /// `PACKSET_URL=off` pushes the tracker rows.
@@ -1191,22 +1195,25 @@ fn push_summary(rows: usize, dest: &Path, queued: usize) -> String {
 ///
 /// `lane` is not a file name, the directory did not take the file, or the pack missed its read.
 pub fn push(store: &SeatStore, to: &Path, lane: &str) -> Result<String> {
+    require_name(&store.seat, "seat")?;
+    let lane = require_name(lane, "lane")?;
     let place = crate::memory_port::Place::for_seat(&store.seat);
     let extra = match crate::memory_port::portable_rows(&place) {
         Ok(rows) => rows,
         Err(err) => {
             if let Some(miss) = err.downcast_ref::<crate::memory_port::PackWaitMiss>() {
-                return Err(push_stopped(&store.seat, to, lane, miss));
+                return Err(push_stopped(&store.seat, to, &lane, miss));
             }
             return Err(err);
         }
     };
-    push_with(store, to, lane, &extra)
+    push_with(store, to, &lane, &extra)
 }
 
 /// One line when the pack read stops the push.
 /// The line carries the pack state and the queued lesson count.
-/// The seat, `to` and `lane` in the command go through [`crate::tools::sh_word`].
+/// The `seat`, `to` and `lane` in the command go through
+/// [`crate::tools::sh_word`].
 /// `sh` reads that command back as the words the push was given.
 fn push_stopped(
     seat: &str,
@@ -1221,7 +1228,9 @@ fn push_stopped(
         .filter(|note| note.kind == "lesson")
         .count();
     let mut line = format!(
-        "mesh: the push stopped: {state}, and {} stays as it was, so run `ljos mesh push --seat {} --to {} --lane {}`. `PACKSET_URL=off` pushes the tracker rows alone.",
+        "mesh: the push stopped: {state}, and {} stays as it was, so run `\
+         ljos mesh push --seat {} --to {} --lane {}`. \
+         `PACKSET_URL=off` pushes the tracker rows alone.",
         dest.display(),
         crate::tools::sh_word(seat),
         crate::tools::sh_word(&to.display().to_string()),

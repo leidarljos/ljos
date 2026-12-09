@@ -742,12 +742,15 @@ impl CommandDeadline {
     #[must_use]
     pub fn enter(budget: Duration) -> Self {
         let prev = COMMAND_DEADLINE.with(|cell| *cell.borrow());
-        let proposed = SystemTime::now() + budget;
-        let next = match prev {
-            Some(existing) if existing <= proposed => existing,
-            _ => proposed,
+        // An overflowing `budget` keeps the deadline already in force.
+        let next = match SystemTime::now().checked_add(budget) {
+            Some(proposed) => match prev {
+                Some(existing) if existing <= proposed => Some(existing),
+                _ => Some(proposed),
+            },
+            None => prev,
         };
-        COMMAND_DEADLINE.with(|cell| *cell.borrow_mut() = Some(next));
+        COMMAND_DEADLINE.with(|cell| *cell.borrow_mut() = next);
         Self { prev }
     }
 
@@ -3139,6 +3142,37 @@ mod tests {
             client.carried(),
             "a refused read on another thread made this thread's answer unproven"
         );
+    }
+
+    /// `CommandDeadline::enter` with `Duration::MAX` returns.
+    /// With no earlier deadline, `remaining` is `None`.
+    /// An earlier tighter deadline stays the one `remaining` reports.
+    #[test]
+    fn a_wait_past_the_clock_keeps_an_earlier_deadline() {
+        let _env_read = crate::test_env_read_lock();
+        std::thread::spawn(|| {
+            assert!(super::CommandDeadline::remaining().is_none());
+            let open = super::CommandDeadline::enter(std::time::Duration::MAX);
+            let left = super::CommandDeadline::remaining();
+            assert!(left.is_none(), "{left:?}");
+            drop(open);
+            assert!(super::CommandDeadline::remaining().is_none());
+            let tight = super::CommandDeadline::enter(std::time::Duration::from_secs(30));
+            let before = super::CommandDeadline::remaining().expect("tight deadline");
+            assert!(before <= std::time::Duration::from_secs(30));
+            let huge = super::CommandDeadline::enter(std::time::Duration::MAX);
+            let after = super::CommandDeadline::remaining().expect("kept deadline");
+            assert!(after <= before, "{after:?} {before:?}");
+            let kept = before - after;
+            assert!(
+                kept < std::time::Duration::from_millis(300),
+                "{kept:?} {before:?}"
+            );
+            drop(huge);
+            drop(tight);
+        })
+        .join()
+        .expect("deadline thread");
     }
 
     #[test]

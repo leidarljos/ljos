@@ -5795,7 +5795,6 @@ mod tests {
     /// `LJOS_TEST_PACK_REFUSAL` is the `pick_pack_port` line.
     #[test]
     fn a_refused_open_on_the_export_path() {
-        let _env_read = crate::test_env_read_lock();
         let _guard = crate::tests::env_guard();
         let (dir, place) = place("refused-open");
         unsafe {
