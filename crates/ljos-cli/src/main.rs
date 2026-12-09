@@ -56,6 +56,7 @@ enum MemoryCmd {
     /// When the lessons already in the file are the same, the file is left
     /// in place. The seed is the file this command writes.
     /// The line is `seed unchanged: N memories`.
+    /// The pack is this seat's memory store.
     /// When `--out` holds no earlier export, a pack that misses its status
     /// read is read again until `LJOS_EXPORT_WAIT` seconds pass.
     /// When that wait ends and `--out` holds no earlier export, the command
@@ -1035,6 +1036,8 @@ enum Cmd {
         public: bool,
     },
     /// Write this seat's memories to a file. The same as `ljos memory export`.
+    ///
+    /// The pack is this seat's memory store.
     ///
     /// Example: `ljos export --out memories.json`
     Export {
