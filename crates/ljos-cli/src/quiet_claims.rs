@@ -148,7 +148,9 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
-                out.push_str(&crate::persist_tracker(&row.id, "released"));
+                if crate::release_persists_tracker(&said) {
+                    out.push_str(&crate::persist_tracker(&row.id, "released"));
+                }
                 released += 1;
             }
             Err(err) => {

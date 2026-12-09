@@ -455,8 +455,10 @@ fn release_hands_the_tracker_back_when_the_claim_graph_holds_nothing() {
     );
 }
 
-/// `ljos release` on a finished node with a gone older-tag hold prints the naming line.
-/// The hold file goes, and the tracker file and the tracker `HEAD` stay unchanged.
+/// `ljos release` on a finished node with a gone older-tag hold prints
+/// the naming line.
+/// The hold file goes, and the tracker file and the tracker `HEAD` stay
+/// unchanged.
 #[test]
 fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     const TODO_NOBODY: &str = r#"#+TITLE: Software issues
@@ -530,7 +532,7 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     script(
         dir.path(),
         "vissue",
-        "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}}' ;;\n  *) exit 0 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n",
     );
     let home = dir.path().join("home");
     let runtime = dir.path().join("run");

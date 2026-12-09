@@ -45898,7 +45898,7 @@ fn drop_gone_suffix_holds(node: &str, assignee: &str) -> String {
     let mut note = String::new();
     for (actor, hold) in gone_same_seat_holds(node, assignee) {
         drop_hold(&actor);
-        note.push_str(&same_seat_note(node, "released", &hold));
+        note.push_str(&release_hold_note(node, &hold, assignee));
     }
     note
 }
@@ -45938,7 +45938,7 @@ fn graph_named_gone_note(node: &str, assignee: &str, id: &str, actor: &str) -> S
         if named != holder {
             drop_hold(&holder);
         }
-        return same_seat_note(node, "released", &hold);
+        return release_hold_note(node, &hold, assignee);
     }
     if holder == actor {
         drop_hold(actor);
@@ -46040,9 +46040,10 @@ fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> 
 }
 
 /// Hand a session node back before it is terminal: ready again, assignee
-/// cleared, generation moved. A node the claim graph no longer holds (a
-/// lease reclaim freed it, the graph never had it) still hands back a
-/// tracker heading left `STARTED` under this holder or under nobody.
+/// cleared, generation moved.
+/// A node the claim graph no longer holds (a lease reclaim freed it, the
+/// graph never had it) still hands back a tracker heading left `STARTED`
+/// under this holder or under nobody.
 /// A node a completion already ended is left as it is, and the release
 /// prints nothing for it beyond the lines naming the gone older-tag records
 /// it drops.
@@ -46168,16 +46169,19 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
         Err(e) => {
             let text = e.to_string();
             if finished_release_refusal(&text) {
-                // A finished node prints the lines naming the gone older-tag records it drops.
+                // A finished node prints the lines naming the gone
+                // older-tag records it drops.
                 let note = if tracker_claimed_by(node)
                     .is_some_and(|who| !same_claimed_seat(&who, assignee, node))
                 {
                     // The tracker names another seat.
-                    // A gone older-tag record stays unless the claim graph names it.
+                    // A gone older-tag record stays unless the claim
+                    // graph names it.
                     graph_named_gone_note(node, assignee, &id, &actor)
                 } else {
                     // The tracker names nobody or this seat.
-                    // Every gone older-tag record is named, then the caller's hold goes.
+                    // Every gone older-tag record is named, then the
+                    // caller's hold goes.
                     let note = release_gone_suffix_note(node, assignee);
                     drop_hold(&actor);
                     note
@@ -46218,11 +46222,12 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                     if has_hold_for_actor_on_ticket(&actor, node) {
                         drop_hold(&actor);
                         // The current actor's hold file is removed.
-                        // A further gone older tag of this seat is dropped here
-                        // when the tracker names nobody or this seat.
+                        // A further gone older tag of this seat is
+                        // dropped here when the tracker names nobody
+                        // or this seat.
                         // The returned text stays empty.
-                        // The graph line named no assignee (`status claimed`),
-                        // so this is the quiet return.
+                        // The graph line named no assignee
+                        // (`status claimed`), so this is the quiet return.
                         // A completion-ended node is the finished return, and
                         // that return prints the naming lines.
                         // This one stays empty, and the tracker file stays
@@ -46365,12 +46370,17 @@ pub fn release_persists_tracker(said: &str) -> bool {
         .any(|line| !line.is_empty() && !gone_suffix_name_line(line))
 }
 
-/// A line that names a gone older-tag hold a release dropped.
+/// A `released ` line that names an older-tag hold a release dropped.
 fn gone_suffix_name_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("released ") else {
-        return false;
-    };
-    rest.contains(", another conversation of seat ") && rest.contains(", held since ")
+    line.strip_prefix("released ").is_some_and(same_seat_phrase)
+}
+
+/// `true` when `rest` is a `same_seat_note` or `release_hold_note` tail.
+/// `rest` is the text after `released ` or `completed `.
+fn same_seat_phrase(rest: &str) -> bool {
+    let own = rest.contains(", the caller's own hold (");
+    let other = rest.contains(", another conversation of seat ");
+    (own || other) && rest.contains(", held since ")
 }
 
 /// The state a released issue goes back to: `None` unless it is STARTED.
@@ -46693,6 +46703,30 @@ fn hold_line(actor: &str, n: usize) -> Option<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
+}
+
+/// The naming line for a hold a `release` path drops.
+/// The caller's own actor is named as the caller's own hold.
+/// Every other hold keeps [`same_seat_note`].
+fn release_hold_note(node: &str, hold: &Hold, assignee: &str) -> String {
+    if work_id(&occupancy_scope(&hold.assignee, node)) == work_id(&occupancy_scope(assignee, node))
+    {
+        let name = hold
+            .assignee
+            .strip_suffix(&format!(":{}", node.trim()))
+            .unwrap_or(&hold.assignee);
+        let state = if hold_alive(hold) {
+            "still running"
+        } else {
+            "gone"
+        };
+        format!(
+            "released {node} under {name}, the caller's own hold ({state}, held since {})\n",
+            hold.since_when()
+        )
+    } else {
+        same_seat_note(node, "released", hold)
+    }
 }
 
 /// The line that says the seat acted on a node another of its
@@ -53775,10 +53809,11 @@ pub fn finish(
     // the ticket stays open for a person to review.
     let mut handed_back = true;
     for line in ended.lines() {
-        if line.starts_with("took over from ")
-            || ((line.starts_with("completed ") || line.starts_with("released "))
-                && line.contains(" another conversation of seat "))
-        {
+        let names_gone_hold = line
+            .strip_prefix("completed ")
+            .or_else(|| line.strip_prefix("released "))
+            .is_some_and(same_seat_phrase);
+        if line.starts_with("took over from ") || names_gone_hold {
             out.push_str(line);
             out.push('\n');
             continue;
@@ -103090,6 +103125,23 @@ lesson, due yesterday, seat ada
         .unwrap();
     }
 
+    /// A hold file whose seventh line is `graph`.
+    /// `write_tagged_hold` always writes `-` there.
+    fn write_hold_graph(
+        path: &Path,
+        assignee: &str,
+        seat: &str,
+        pid: u32,
+        comm: &str,
+        issue: &str,
+        graph: &str,
+    ) {
+        write_text(
+            path,
+            &format!("{assignee}\n{seat}\n{pid}\n{comm}\n2026-12-08T00:00:00Z\n{issue}\n{graph}\n"),
+        );
+    }
+
     fn write_text(path: &Path, body: &str) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -104006,13 +104058,14 @@ lesson, due yesterday, seat ada
     }
 
     /// A finished `ljos release` as `disk-saver@qi054obior` keeps that tag
-    /// when `claimdag get` names the bare actor and the tracker names `other-seat`.
+    /// when `claimdag get` names the bare actor and the tracker names
+    /// `other-seat`.
     /// A second gone tag stays, and the returned text is empty.
     /// When `get` names that tag, the hold goes, the naming line prints, and
     /// the other tag stays.
     /// When `get` names the other tag and the release runs as the bare seat,
     /// that hold goes, its naming line prints, and the first tag stays.
-    /// The tracker file stays as it stands on each of those returns.
+    /// The tracker file is byte-equal after each of those returns.
     #[test]
     fn finished_other_seat_drops_only_the_graph_named_tag() {
         let _env_read = crate::test_env_read_lock();
@@ -104070,8 +104123,12 @@ lesson, due yesterday, seat ada
             "named-tag line: {said}"
         );
         assert!(
-            said.contains("another conversation of seat disk-saver"),
-            "named-tag seat: {said}"
+            said.contains("the caller's own hold"),
+            "named-tag own: {said}"
+        );
+        assert!(
+            !said.contains("another conversation"),
+            "named-tag other: {said}"
         );
         assert!(!said.contains("othertag"), "named-tag further: {said}");
         assert_eq!(said.lines().count(), 1, "named-tag lines: {said}");
@@ -104103,6 +104160,139 @@ lesson, due yesterday, seat ada
             seeded,
             "bare-caller tracker"
         );
+    }
+
+    /// `get` names the caller and the tracker's claim is `other-seat`.
+    /// The caller's hold file names another claim graph, so it stays out
+    /// of the gone list.
+    /// `release` drops that file and the text is empty.
+    /// The tracker file is byte-equal.
+    #[test]
+    fn finished_release_drops_the_callers_hold_on_another_graph() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &done_script(&state),
+            &show_vissue(issue, "STARTED", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), STARTED_BY_OTHER_SEAT);
+        let seeded = std::fs::read(&issues).unwrap();
+        let tag = "disk-saver@qi054obior";
+        let actor = work_id(&occupancy_scope(tag, issue));
+        write_text(&state, &actor);
+        let hold = hold_record_path(&actor);
+        // The seventh line names another claim graph.
+        write_hold_graph(
+            &hold,
+            tag,
+            "disk-saver",
+            999999999,
+            "gone",
+            issue,
+            "/elsewhere/graph",
+        );
+        let said = with_fake_on_path(&bin, || release(issue, tag)).unwrap();
+        assert_eq!(said, "", "m32 text: {said}");
+        assert!(!hold.exists(), "m32 hold: {said}");
+        assert_eq!(std::fs::read(&issues).unwrap(), seeded, "m32 tracker");
+    }
+
+    /// A gone hold is stored under the bare key.
+    /// Its assignee is `disk-saver@qi054obior`, and `get` names that tag.
+    /// A second file at the tag's actor names another claim graph.
+    /// `release` drops both files and the naming line prints once.
+    /// The tracker file is byte-equal.
+    #[test]
+    fn finished_release_drops_a_hold_stored_under_another_key() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &done_script(&state),
+            &show_vissue(issue, "STARTED", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), STARTED_BY_OTHER_SEAT);
+        let seeded = std::fs::read(&issues).unwrap();
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        let tag = "disk-saver@qi054obior";
+        let tag_actor = work_id(&occupancy_scope(tag, issue));
+        assert_ne!(bare, tag_actor);
+        write_text(&state, &tag_actor);
+        let bare_hold = hold_record_path(&bare);
+        let tag_hold = hold_record_path(&tag_actor);
+        // The record key is the bare actor, the assignee is the tag.
+        write_tagged_hold(&bare_hold, tag, "disk-saver", 999999999, "gone", issue);
+        // The tag file stays out of the gone list.
+        write_hold_graph(
+            &tag_hold,
+            tag,
+            "disk-saver",
+            999999999,
+            "gone",
+            issue,
+            "/elsewhere/graph",
+        );
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(!bare_hold.exists(), "m33 bare: {said}");
+        assert!(!tag_hold.exists(), "m33 tag: {said}");
+        assert!(
+            said.contains("under disk-saver@qi054obior"),
+            "m34 naming: {said}"
+        );
+        assert_eq!(said.lines().count(), 1, "m33 once: {said}");
+        assert!(!release_persists_tracker(&said), "m33 persist: {said}");
+        assert_eq!(std::fs::read(&issues).unwrap(), seeded, "m33 tracker");
+    }
+
+    /// The tracker names this seat and the caller is the tag.
+    /// The caller's own gone hold is on the ticket.
+    /// The text names that hold, and the file is gone.
+    /// The tracker file is byte-equal.
+    #[test]
+    fn finished_release_names_the_callers_hold_before_dropping_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let issue = "Software-ai7h";
+        install_pair(
+            &bin,
+            &done_script(&state),
+            &show_vissue(issue, "STARTED", "disk-saver"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let issues = write_software_issues(dir.path(), STARTED_BY_DISK_SAVER);
+        let seeded = std::fs::read(&issues).unwrap();
+        let tag = "disk-saver@qi054obior";
+        let actor = work_id(&occupancy_scope(tag, issue));
+        write_text(&state, &actor);
+        let hold = hold_record_path(&actor);
+        // The caller's own gone hold is named, then the file goes.
+        write_tagged_hold(&hold, tag, "disk-saver", 999999999, "gone", issue);
+        let said = with_fake_on_path(&bin, || release(issue, tag)).unwrap();
+        assert!(said.contains("the caller's own hold"), "m35 own: {said}");
+        assert!(
+            said.contains("under disk-saver@qi054obior"),
+            "m35 name: {said}"
+        );
+        assert!(!hold.exists(), "m35 hold: {said}");
+        assert!(!release_persists_tracker(&said), "m35 persist: {said}");
+        assert_eq!(std::fs::read(&issues).unwrap(), seeded, "m35 tracker");
     }
 
     /// A fake `claimdag` that logs every call and answers `ready` with the

@@ -142,7 +142,9 @@ pub fn reap(idle: Duration, apply: bool) -> Result<String> {
         match crate::release(&h.id, &h.holder) {
             Ok(s) => {
                 out.push_str(&s);
-                out.push_str(&crate::persist_tracker(&h.id, "released"));
+                if crate::release_persists_tracker(&s) {
+                    out.push_str(&crate::persist_tracker(&h.id, "released"));
+                }
             }
             Err(e) => {
                 out.push_str(&format!(
@@ -369,6 +371,122 @@ mod tests {
             .map(|h| h.id)
             .collect();
         assert_eq!(ids, ["a-1", "a-3"]);
+    }
+
+    fn write_text(path: &std::path::Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// `reap --apply` on a finished node with a gone older-tag hold.
+    /// The tracker names `other-seat`.
+    /// The release text is only the naming line for that hold.
+    /// `reap` adds the mail line and the idle summary after it.
+    /// The tracker file is byte-equal and `HEAD` stays the seed commit.
+    #[test]
+    fn release_naming_only_reap_leaves_the_tracker_file() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let tracker = dir.path().join("tracker");
+        let issues = tracker.join("Software/Software/issues.org");
+        write_text(
+            &issues,
+            "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* STARTED [#C] Hand a heading back
+:PROPERTIES:
+:ID:         Software-ai7h
+:CLAIMED_BY: other-seat
+:END:
+",
+        );
+        write_text(&tracker.join("vissue.toml"), "prefix = \"Software\"\n");
+        let git = |args: &[&str]| {
+            let out = crate::git_cmd()
+                .arg("-C")
+                .arg(&tracker)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "seat@example.invalid"]);
+        git(&["config", "user.name", "seat"]);
+        git(&["config", "core.hooksPath", "/dev/null"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "seed"]);
+        let seed = git(&["rev-parse", "HEAD"]);
+        let seeded = std::fs::read(&issues).unwrap();
+        let state = dir.path().join("holder");
+        let actor = crate::work_id("disk-saver@qi054obior:Software-ai7h");
+        write_text(&state, &actor);
+        let claimdag = format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    echo \"$id done task gen=2 assignee=$h\" ;;\n  release)\n    echo 'release: status done' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        );
+        crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
+        let claims = concat!(
+            "#!/bin/sh\ncase \"$1\" in\n  claims) printf '%s\\n' '",
+            r#"[{"id":"Software-ai7h","holder":"disk-saver","title":"Hand a heading back","claimed_at":"[2020-01-01 Wed 00:00]"}]"#,
+            "' ;;\n  *) exit 0 ;;\nesac\n",
+        );
+        crate::install_executable(&bin.join("vissue"), claims).unwrap();
+        let run = dir.path().join("run");
+        let hold = run.join("ljos").join(format!("hold-{actor}"));
+        write_text(
+            &hold,
+            "disk-saver@qi054obior\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\nSoftware-ai7h\n-\n",
+        );
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::set_var("VISSUE_ROOT", &tracker);
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_SEAT", "disk-saver");
+            std::env::set_var("LJOS_TRACKER_GIT", "commit");
+            std::env::set_var("LJOS_HOOKD", "off");
+            std::env::set_var("PACKSET_URL", "off");
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+        }
+        let _path = crate::prepend_path(&bin);
+        let said = reap(std::time::Duration::from_secs(1), true).unwrap();
+        assert!(
+            said.contains(concat!(
+                "released Software-ai7h under disk-saver@qi054obior, ",
+                "another conversation of seat disk-saver (gone, held since ",
+            )),
+            "m8b named: {said}"
+        );
+        assert!(!hold.exists(), "m8b hold: {said}");
+        let board = std::fs::read(&issues).unwrap();
+        assert_eq!(board, seeded, "m8b tracker:\n{said}");
+        let text = String::from_utf8_lossy(&board);
+        assert!(
+            !text.contains("Released by"),
+            "m8b logbook:\n{said}\n{text}"
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"]), seed, "m8b head:\n{said}");
     }
 }
 

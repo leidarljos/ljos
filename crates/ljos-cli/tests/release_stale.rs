@@ -804,3 +804,158 @@ fn release_stale_keeps_a_ticket_when_a_live_hold_sits_beside_a_dead_one() {
     assert_eq!(st, "STARTED", "{said}");
     assert_eq!(who.as_deref(), Some("dseams-paper@dorx1f91mq"), "{said}");
 }
+
+/// `ljos release --stale --yes` on a finished node.
+/// The releasing seat's gone older-tag hold is named, and the tracker
+/// file is byte-equal, with no `Released by` and `HEAD` still the seed.
+#[test]
+fn release_stale_naming_only_leaves_the_tracker_file() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = root.path().join("tracker");
+    let home = root.path().join("home");
+    let bin = root.path().join("bin");
+    let run = root.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    std::fs::create_dir_all(layout.projects_dir()).unwrap();
+    let made = vissue_core::ops::create(
+        &layout,
+        "work",
+        "quiet old",
+        vissue_core::CreateOpts {
+            quiet: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = made.trim().to_string();
+    vissue_core::ops::claim_as(&layout, &id, false, "ada").unwrap();
+    let org = layout.project_issues_path("work");
+    let mut doc = vissue_core::IssueDoc::parse_file("work", &org).unwrap();
+    let today = chrono::Local::now().date_naive();
+    let when = (today - chrono::Duration::days(10))
+        .format("[%Y-%m-%d %a 09:00]")
+        .to_string();
+    let heading = doc
+        .headings
+        .iter_mut()
+        .find(|heading| heading.id == id)
+        .unwrap();
+    heading.state = "STARTED".to_string();
+    heading.properties.insert("CLAIMED_BY".into(), "ada".into());
+    heading.properties.insert("CLAIMED_AT".into(), when);
+    heading.logbook.clear();
+    doc.write().unwrap();
+    let git = |args: &[&str]| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&tracker)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let seed = git(&["rev-parse", "HEAD"]);
+    let seeded = std::fs::read(&org).unwrap();
+    let state = root.path().join("holder");
+    let actor = ljos_cli::work_id(&format!("ada@qi054obior:{id}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&state, &actor).unwrap();
+    script(
+        &bin,
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    echo \"$id done task gen=2 assignee=$h\" ;;\n  release)\n    echo 'release: status done' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
+            state = state.display(),
+        ),
+    );
+    script(&bin, "vissue", "#!/bin/sh\nexit 0\n");
+    let hold = run.join("ljos").join(format!("hold-{actor}"));
+    std::fs::create_dir_all(hold.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        &hold,
+        format!("ada@qi054obior\nada\n999999999\ngone\n2026-12-08T00:00:00Z\n{id}\n-\n"),
+    )
+    .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["release", "--stale", "--days", "0", "--yes"])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &home)
+        .env("TMPDIR", root.path())
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", &run)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "ada")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("LJOS_TRACKER_BATCH_SECS", "0")
+        .env("LJOS_HOOKD", "off")
+        .env("LJOS_ASK_PACK", "off")
+        .env("PACKSET_URL", "off")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains(&format!(
+            concat!(
+                "released {id} under ada@qi054obior, ",
+                "another conversation of seat ada (gone, held since ",
+            ),
+            id = id,
+        )),
+        "m8a named: {said}"
+    );
+    assert!(!hold.exists(), "m8a hold: {said}");
+    let after = std::fs::read(&org).unwrap();
+    let board = String::from_utf8_lossy(&after);
+    assert_eq!(after, seeded, "m8a tracker:\n{said}\n{board}");
+    assert!(
+        !board.contains("Released by"),
+        "m8a logbook:\n{said}\n{board}"
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), seed, "m8a head:\n{said}");
+}

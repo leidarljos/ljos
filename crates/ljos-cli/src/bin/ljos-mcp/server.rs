@@ -3739,7 +3739,9 @@ impl LjosServer {
         }
         let mut text = release(&args.node, &assignee).map_err(refused)?;
         ljos_cli::bookkeep::note_finished(&args.node);
-        text.push_str(&ljos_cli::persist_tracker(&args.node, "released"));
+        if ljos_cli::release_persists_tracker(&text) {
+            text.push_str(&ljos_cli::persist_tracker(&args.node, "released"));
+        }
         Ok(Json(Said { text, aside: None }))
     }
 
