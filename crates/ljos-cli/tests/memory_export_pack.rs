@@ -871,5 +871,7 @@ fn a_listing_slower_than_the_wait_is_cut() {
         took < Duration::from_secs(1) + EXPORT_WAIT_MARGIN,
         "cut listing took {took:?}"
     );
+    assert!(took >= Duration::from_secs(1), "cut listing took {took:?}");
+    assert_eq!(stub.listings.load(Ordering::Relaxed), 1);
     drop(stub);
 }

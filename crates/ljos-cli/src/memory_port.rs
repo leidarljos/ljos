@@ -1260,7 +1260,7 @@ fn read_pack(
     on_list_miss: &mut dyn FnMut() -> Result<Option<PackTake>>,
 ) -> std::result::Result<PackGather, PackReadErr> {
     let wait = export_wait();
-    // `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    // `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
     // A positive wait caps the pack reads at `LJOS_EXPORT_WAIT`, and an
     // earlier command deadline that ends sooner stays in force.
     // The status probe keeps the 200 ms budget and the listing uses the pack's own listing budget.
@@ -1444,12 +1444,14 @@ fn export_miss_line(
     )
 }
 
-/// Whole seconds when `limit` is a whole number of seconds, otherwise milliseconds.
+/// Whole seconds when `limit` is a whole number of seconds.
+/// Any other limit is milliseconds rounded up, so a positive limit under 1 ms prints `1 ms`.
 fn limit_span(limit: Duration) -> String {
     if limit.subsec_nanos() == 0 {
         format!("{} s", limit.as_secs())
     } else {
-        format!("{} ms", limit.as_millis())
+        let nanos = u128::from(limit.as_secs()) * 1_000_000_000 + u128::from(limit.subsec_nanos());
+        format!("{} ms", nanos.div_ceil(1_000_000))
     }
 }
 
@@ -5904,5 +5906,18 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn limit_span_names_whole_seconds_and_rounds_milliseconds_up() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(limit_span(Duration::ZERO), "0 s");
+        assert_eq!(limit_span(Duration::from_secs(1)), "1 s");
+        assert_eq!(limit_span(Duration::from_millis(1500)), "1500 ms");
+        assert_eq!(limit_span(Duration::from_micros(400)), "1 ms");
+        assert_eq!(
+            limit_span(Duration::from_millis(1500) + Duration::from_micros(200)),
+            "1501 ms"
+        );
     }
 }

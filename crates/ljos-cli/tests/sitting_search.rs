@@ -1017,6 +1017,9 @@ fn first_post_listing_version(calls: &str) -> Option<PostListingVersion> {
         })
 }
 
+/// Fractional seconds from `perl` and `Time::HiRes`, on macOS and Ubuntu.
+const CALL_STAMP: &str = "$(perl -MTime::HiRes=time -e 'printf \"%.6f\", time')";
+
 /// COLD_SITTING_BALLOT: `LJOS_MCP_TIMEOUT_MS=27000` arms the CLI wall
 /// under the 30 s harness bound. The child finishes inside that bound,
 /// `== recall` carries `noted` after `vissue vote --help`, and the time
@@ -1050,25 +1053,28 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "vissue",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
             log.display(),
-            tracker.display()
+            tracker.display(),
+            stamp = CALL_STAMP
         ),
     );
     script(
         root.path(),
         "claimdag",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
-            log.display()
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
+            log.display(),
+            stamp = CALL_STAMP
         ),
     );
     script(
         root.path(),
         "deedar",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"$(date +%s.%N)\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
-            log.display()
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
+            log.display(),
+            stamp = CALL_STAMP
         ),
     );
     let layout = vissue_core::Layout::new(&tracker, "Software");

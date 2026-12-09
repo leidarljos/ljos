@@ -219,8 +219,28 @@ pub fn remaining() -> Option<Duration> {
 #[cfg(test)]
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
-/// `hold_poll` sleeps until `expired` returns true or `now` reaches `until`.
-/// Each step is the smaller of 1 ms and the time left before `until`.
+/// The fake clock panics after this many reads or recorded steps.
+#[cfg(test)]
+const HOLD_STEP_CAP: usize = 16;
+
+/// Clock and steps a test records in place of `Instant::now` and `std::thread::sleep`.
+#[cfg(test)]
+struct HoldClock {
+    start: Instant,
+    offset: Duration,
+    reads: usize,
+    steps: Vec<Duration>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOLD_CLOCK: std::cell::RefCell<Option<HoldClock>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `hold_poll` reads the clock once per step.
+/// It returns when `expired` returns true, or when that read is at or after `until`.
+/// The step is the smaller of 1 ms and the time left before `until`.
 #[cfg(test)]
 fn hold_poll(
     until: Instant,
@@ -228,8 +248,95 @@ fn hold_poll(
     now: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) {
-    while !expired() && now() < until {
-        sleep(Duration::from_millis(1).min(until.saturating_duration_since(now())));
+    loop {
+        if expired() {
+            return;
+        }
+        let at = now();
+        if at >= until {
+            return;
+        }
+        sleep(Duration::from_millis(1).min(until.saturating_duration_since(at)));
+    }
+}
+
+/// Clock read for `hold_until`. A set `HOLD_CLOCK` supplies the instant.
+#[cfg(test)]
+fn poll_now() -> Instant {
+    HOLD_CLOCK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(clock) = guard.as_mut() {
+            clock.reads += 1;
+            if clock.reads > HOLD_STEP_CAP {
+                panic!("clock cap {}", clock.reads);
+            }
+            clock.start + clock.offset
+        } else {
+            Instant::now()
+        }
+    })
+}
+
+/// Sleeper for `hold_until`. A set `HOLD_CLOCK` records the step and moves its offset.
+#[cfg(test)]
+fn poll_sleep(step: Duration) {
+    let recorded = HOLD_CLOCK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(clock) = guard.as_mut() else {
+            return false;
+        };
+        assert!(step > Duration::ZERO, "zero step {step:?}");
+        clock.steps.push(step);
+        if clock.steps.len() > HOLD_STEP_CAP {
+            panic!("step cap {}", clock.steps.len());
+        }
+        clock.offset += step;
+        true
+    });
+    if !recorded {
+        std::thread::sleep(step);
+    }
+}
+
+/// The real clock and sleeper for a held `remaining` read.
+/// `hold_poll` receives `poll_now` and `poll_sleep`.
+#[cfg(test)]
+fn hold_until(until: Instant, expired: impl Fn() -> bool) {
+    hold_poll(until, expired, poll_now, poll_sleep);
+}
+
+/// Clears `HOLD_CLOCK` when the test drive drops.
+#[cfg(test)]
+#[must_use]
+struct HoldDrive;
+
+#[cfg(test)]
+impl HoldDrive {
+    fn arm(start: Instant) -> Self {
+        HOLD_CLOCK.with(|slot| {
+            *slot.borrow_mut() = Some(HoldClock {
+                start,
+                offset: Duration::ZERO,
+                reads: 0,
+                steps: Vec::new(),
+            });
+        });
+        Self
+    }
+
+    fn seen(&self) -> (usize, Vec<Duration>) {
+        HOLD_CLOCK.with(|slot| {
+            let guard = slot.borrow();
+            let clock = guard.as_ref().expect("hold clock");
+            (clock.reads, clock.steps.clone())
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldDrive {
+    fn drop(&mut self) {
+        HOLD_CLOCK.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -245,12 +352,7 @@ fn forced_remaining() -> Option<Duration> {
     let hold_after = state.hold_after.load(Ordering::Acquire);
     if hold_after > 0 && read >= hold_after {
         let until = Instant::now() + HOLD_LIMIT;
-        hold_poll(
-            until,
-            || state.expired.load(Ordering::Acquire),
-            Instant::now,
-            std::thread::sleep,
-        );
+        hold_until(until, || state.expired.load(Ordering::Acquire));
         if state.expired.load(Ordering::Acquire) {
             return Some(Duration::ZERO);
         }
@@ -531,7 +633,9 @@ mod tests {
     }
 
     /// A fake clock reaches `until` after steps of 1 ms, 1 ms and 500 microseconds.
-    /// When `expired` returns true the same helper returns with the offset still before `until`.
+    /// When `expired` returns true the helper returns while the fake clock `start + offset` stays before `until`.
+    /// An `expired` that is already true sleeps zero times and reads the clock zero times.
+    /// An `until` equal to `start` sleeps zero times and reads the clock once.
     #[test]
     fn the_hold_poll_steps_a_fake_clock_to_the_deadline() {
         let _env_read = crate::test_env_read_lock();
@@ -539,13 +643,29 @@ mod tests {
         let until = start + Duration::from_micros(2500);
         let offset = std::cell::Cell::new(Duration::ZERO);
         let recorded = std::cell::RefCell::new(Vec::new());
+        let reads = std::cell::Cell::new(0usize);
         let mut sleep = |step: Duration| {
-            recorded.borrow_mut().push(step);
+            assert!(step > Duration::ZERO, "zero step {step:?}");
+            let mut steps = recorded.borrow_mut();
+            steps.push(step);
+            if steps.len() > HOLD_STEP_CAP {
+                panic!("step cap {}", steps.len());
+            }
+            drop(steps);
             offset.set(offset.get() + step);
         };
+        let now = || {
+            let n = reads.get() + 1;
+            reads.set(n);
+            if n > HOLD_STEP_CAP {
+                panic!("clock cap {n}");
+            }
+            start + offset.get()
+        };
 
-        hold_poll(until, || false, || start + offset.get(), &mut sleep);
+        hold_poll(until, || false, now, &mut sleep);
         let steps = recorded.borrow().clone();
+        assert_eq!(reads.get(), 4, "clock reads {}", reads.get());
         assert_eq!(start + offset.get(), until);
         assert!(
             steps.iter().all(|step| *step <= Duration::from_millis(1)),
@@ -562,18 +682,55 @@ mod tests {
 
         offset.set(Duration::ZERO);
         recorded.borrow_mut().clear();
+        reads.set(0);
         let expire_after = 2;
         hold_poll(
             until,
             || recorded.borrow().len() >= expire_after,
-            || start + offset.get(),
+            now,
             &mut sleep,
         );
-        let left = start + offset.get();
-        assert!(left < until, "offset {left:?}");
+        let clock = start + offset.get();
+        assert!(clock < until, "clock {clock:?}");
+        assert_eq!(reads.get(), 2, "expire reads {}", reads.get());
         assert_eq!(
             recorded.borrow().as_slice(),
             &[Duration::from_millis(1), Duration::from_millis(1)]
+        );
+
+        offset.set(Duration::ZERO);
+        recorded.borrow_mut().clear();
+        reads.set(0);
+        hold_poll(until, || true, now, &mut sleep);
+        let slept = recorded.borrow().clone();
+        assert!(slept.is_empty(), "expired on entry slept {slept:?}");
+        assert_eq!(reads.get(), 0, "expired on entry reads {}", reads.get());
+
+        offset.set(Duration::ZERO);
+        recorded.borrow_mut().clear();
+        reads.set(0);
+        hold_poll(start, || false, now, &mut sleep);
+        let slept = recorded.borrow().clone();
+        assert!(slept.is_empty(), "until at the clock slept {slept:?}");
+        assert_eq!(reads.get(), 1, "until at the clock reads {}", reads.get());
+    }
+
+    /// `hold_until` records each step the sleeper receives, including the short last step.
+    #[test]
+    fn the_hold_until_drive_records_each_step() {
+        let _env_read = crate::test_env_read_lock();
+        let start = Instant::now();
+        let drive = HoldDrive::arm(start);
+        hold_until(start + Duration::from_micros(2500), || false);
+        let (reads, steps) = drive.seen();
+        assert_eq!(reads, 4, "clock reads {reads}");
+        assert_eq!(
+            steps.as_slice(),
+            &[
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_micros(500),
+            ]
         );
     }
 }

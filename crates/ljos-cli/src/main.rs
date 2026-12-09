@@ -60,7 +60,7 @@ enum MemoryCmd {
     /// read is read again until `LJOS_EXPORT_WAIT` seconds pass.
     /// When that wait ends and `--out` holds no earlier export, the command
     /// exits 1 and `--out` stays as it was.
-    /// `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    /// `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
     /// When `--out` already holds an export, a missed probe or a failed listing
     /// keeps that file's rows and the command exits 0.
     /// A pack port another user's writer holds counts as a missed probe.
