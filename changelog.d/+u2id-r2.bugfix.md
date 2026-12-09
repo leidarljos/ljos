@@ -1,0 +1,1 @@
+A finished `ljos release` as `SEAT@TAG` keeps that tag when the tracker names another seat and the claim graph names someone else, and it prints the naming line for the gone record the graph does name.
