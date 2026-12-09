@@ -219,6 +219,20 @@ pub fn remaining() -> Option<Duration> {
 #[cfg(test)]
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
+/// `hold_poll` sleeps until `expired` returns true or `now` reaches `until`.
+/// Each step is the smaller of 1 ms and the time left before `until`.
+#[cfg(test)]
+fn hold_poll(
+    until: Instant,
+    expired: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) {
+    while !expired() && now() < until {
+        sleep(Duration::from_millis(1).min(until.saturating_duration_since(now())));
+    }
+}
+
 /// `Some` when a test has expired this bound.
 /// `None` keeps the clock.
 #[cfg(test)]
@@ -231,11 +245,12 @@ fn forced_remaining() -> Option<Duration> {
     let hold_after = state.hold_after.load(Ordering::Acquire);
     if hold_after > 0 && read >= hold_after {
         let until = Instant::now() + HOLD_LIMIT;
-        while !state.expired.load(Ordering::Acquire) && Instant::now() < until {
-            std::thread::sleep(
-                Duration::from_millis(1).min(until.saturating_duration_since(Instant::now())),
-            );
-        }
+        hold_poll(
+            until,
+            || state.expired.load(Ordering::Acquire),
+            Instant::now,
+            std::thread::sleep,
+        );
         if state.expired.load(Ordering::Acquire) {
             return Some(Duration::ZERO);
         }
@@ -494,6 +509,7 @@ mod tests {
     }
 
     /// A kernel wake can land after the duration passed to `sleep`, and 100 ms covers that wake.
+    /// `the_hold_poll_steps_a_fake_clock_to_the_deadline` is the clamp check for `hold_poll`.
     const HOLD_WAKE_MARGIN: Duration = Duration::from_millis(100);
 
     #[test]
@@ -504,10 +520,56 @@ mod tests {
         let started = Instant::now();
         let left = remaining().expect("clock");
         let elapsed = started.elapsed();
-        assert!(left > Duration::ZERO, "clock {left:?}");
+        assert!(left > Duration::from_secs(20), "clock {left:?}");
         assert!(
             elapsed >= HOLD_LIMIT && elapsed < HOLD_LIMIT + HOLD_WAKE_MARGIN,
             "elapsed {elapsed:?}"
+        );
+    }
+
+    /// A fake clock reaches `until` after steps of 1 ms, 1 ms and 500 microseconds.
+    /// When `expired` returns true the same helper returns with the offset still before `until`.
+    #[test]
+    fn the_hold_poll_steps_a_fake_clock_to_the_deadline() {
+        let start = Instant::now();
+        let until = start + Duration::from_micros(2500);
+        let offset = std::cell::Cell::new(Duration::ZERO);
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let mut sleep = |step: Duration| {
+            recorded.borrow_mut().push(step);
+            offset.set(offset.get() + step);
+        };
+
+        hold_poll(until, || false, || start + offset.get(), &mut sleep);
+        let steps = recorded.borrow().clone();
+        assert_eq!(start + offset.get(), until);
+        assert!(
+            steps.iter().all(|step| *step <= Duration::from_millis(1)),
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps.as_slice(),
+            &[
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_micros(500),
+            ]
+        );
+
+        offset.set(Duration::ZERO);
+        recorded.borrow_mut().clear();
+        let expire_after = 2;
+        hold_poll(
+            until,
+            || recorded.borrow().len() >= expire_after,
+            || start + offset.get(),
+            &mut sleep,
+        );
+        let left = start + offset.get();
+        assert!(left < until, "offset {left:?}");
+        assert_eq!(
+            recorded.borrow().as_slice(),
+            &[Duration::from_millis(1), Duration::from_millis(1)]
         );
     }
 }
