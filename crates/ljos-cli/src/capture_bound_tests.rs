@@ -28,13 +28,11 @@ fn sleeping_vissue(dir: &Path, log: &Path) {
     );
 }
 
-fn arm_and_path(dir: &Path) -> (tool_bound::ThreadGuard, super::EnvLock) {
-    let _env_read = crate::test_env_read_lock();
-    let guard = crate::tests::env_guard();
+fn arm_and_path(dir: &Path) -> tool_bound::ThreadGuard {
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", dir.display());
-    // SAFETY: `env_guard` holds the environment lock.
+    // SAFETY: the caller holds `env_guard`.
     unsafe {
         std::env::set_var("PATH", &path);
         std::env::remove_var("LJOS_IN_HOOK");
@@ -42,8 +40,7 @@ fn arm_and_path(dir: &Path) -> (tool_bound::ThreadGuard, super::EnvLock) {
         std::env::remove_var("VISSUE_ROOT");
         std::env::remove_var("ISSUE_ROOT");
     }
-    let bound = tool_bound::arm(Duration::from_secs(30));
-    (bound, guard)
+    tool_bound::arm(Duration::from_secs(30))
 }
 
 fn stall_text(err: &anyhow::Error) -> String {
@@ -55,10 +52,12 @@ fn stall_text(err: &anyhow::Error) -> String {
 /// `failure()` stays empty.
 #[test]
 fn exit_on_create_returns_the_stall_line() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
     sleeping_vissue(root.path(), &log);
-    let (_bound, _guard) = arm_and_path(root.path());
+    let _bound = arm_and_path(root.path());
     for (verb, args, needle) in [
         (
             "create",
@@ -129,11 +128,11 @@ fn exit_on_create_returns_the_stall_line() {
 /// `failure()` is set only when the bound itself is spent.
 #[test]
 fn claim_overrun_stays_inside_the_tool_bound() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
     sleeping_vissue(root.path(), &log);
-    let _env_read = crate::test_env_read_lock();
-    let _guard = crate::tests::env_guard();
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", root.path().display());
@@ -178,11 +177,11 @@ fn plain_success(ok_without_stall: bool, failure: &Option<String>, text: &str) -
 /// `ljos_note` with no id, after a `vissue claims` stall, is not a plain success.
 #[test]
 fn swallow_note_surfaces_the_stall() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
     sleeping_vissue(root.path(), &log);
-    let _env_read = crate::test_env_read_lock();
-    let _guard = crate::tests::env_guard();
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", root.path().display());
@@ -243,6 +242,8 @@ fn git(dir: &Path, args: &[&str]) {
 /// `ljos_digest` after a `deedar evidence` stall is not a plain success.
 #[test]
 fn swallow_digest_surfaces_the_stall() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
     let root = tempfile::tempdir().unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -277,8 +278,6 @@ fn swallow_digest_surfaces_the_stall() {
     );
     let home = root.path().join("home");
     std::fs::create_dir_all(home.join("state")).unwrap();
-    let _env_read = crate::test_env_read_lock();
-    let _guard = crate::tests::env_guard();
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -319,6 +318,8 @@ fn swallow_digest_surfaces_the_stall() {
 /// success that says the ticket is not claimed.
 #[test]
 fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
     let root = tempfile::tempdir().unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -361,8 +362,6 @@ fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
     .unwrap();
     let home = root.path().join("home");
     std::fs::create_dir_all(home.join("state")).unwrap();
-    let _env_read = crate::test_env_read_lock();
-    let _guard = crate::tests::env_guard();
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -468,10 +467,10 @@ fn pause_cmd() -> std::process::Command {
 /// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
 #[test]
 fn a_bound_spent_during_a_child_wait_is_marked() {
-    let root = tempfile::tempdir().unwrap();
-    let marker = root.path().join("started");
     let _env_read = crate::test_env_read_lock();
     let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
     crate::disarm_wall();
     tool_bound::disarm();
     marked_sleeper(root.path(), "vissue", &marker);
@@ -553,10 +552,10 @@ fn sleep_cmd(secs: &str) -> std::process::Command {
 /// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
 #[test]
 fn output_within_marks_a_bound_spent_during_the_wait() {
-    let root = tempfile::tempdir().unwrap();
-    let marker = root.path().join("started");
     let _env_read = crate::test_env_read_lock();
     let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
     crate::disarm_wall();
     tool_bound::disarm();
     marked_sleeper(root.path(), "pause", &marker);

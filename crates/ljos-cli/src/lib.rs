@@ -67772,6 +67772,7 @@ mod tests {
     /// RESERVE_SUM: `SITTING_AFTER_LISTING` is the five post-listing waits, 10.4 s.
     #[test]
     fn sitting_after_listing_is_the_five_named_waits() {
+        let _env_read = crate::test_env_read_lock();
         assert_eq!(
             SITTING_AFTER_LISTING,
             SEAT_ANSWER_BUDGET + BALLOT_PROBE + HABITAT_PROBE * 3 + SITTING_TRACKER_RECALL

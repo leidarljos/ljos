@@ -514,6 +514,7 @@ mod tests {
 
     #[test]
     fn a_held_read_returns_the_clock_once_hold_limit_passes() {
+        let _env_read = crate::test_env_read_lock();
         let _bound = arm(Duration::from_secs(30));
         let ticket = ticket().expect("armed");
         ticket.hold_after(1);
@@ -531,6 +532,7 @@ mod tests {
     /// When `expired` returns true the same helper returns with the offset still before `until`.
     #[test]
     fn the_hold_poll_steps_a_fake_clock_to_the_deadline() {
+        let _env_read = crate::test_env_read_lock();
         let start = Instant::now();
         let until = start + Duration::from_micros(2500);
         let offset = std::cell::Cell::new(Duration::ZERO);
