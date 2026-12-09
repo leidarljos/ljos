@@ -83,8 +83,9 @@ struct State {
     #[cfg(test)]
     reads: AtomicUsize,
     /// `0` keeps the clock.
-    /// The `nth` `remaining` read waits up to 2 s (`HOLD_LIMIT`) for `expire`, then reads zero.
-    /// When the 2 s ends first, the read falls through to the clock.
+    /// Every counted `remaining` read from the `nth` on waits until `expire`, or up to `HOLD_LIMIT`.
+    /// The read returns zero when `expire` fires.
+    /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     #[cfg(test)]
     hold_after: AtomicUsize,
 }
@@ -145,8 +146,9 @@ impl Ticket {
         self.0.expired.store(true, Ordering::Release);
     }
 
-    /// The `nth` `remaining` read waits up to 2 s (`HOLD_LIMIT`) for `expire`, then reads zero.
-    /// When the 2 s ends first, the read falls through to the clock.
+    /// Every counted `remaining` read from the `nth` on waits until `expire`, or up to `HOLD_LIMIT`.
+    /// The read returns zero when `expire` fires.
+    /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     /// Earlier reads keep the clock.
     pub(crate) fn hold_after(&self, nth: usize) {
         self.0.hold_after.store(nth, Ordering::Release);
@@ -212,7 +214,7 @@ pub fn remaining() -> Option<Duration> {
     deadline_instant().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
-/// `hold_after` waits 2 s for `expire` before the read falls through to the clock.
+/// The held `remaining` read returns when `expire` fires, or after `HOLD_LIMIT` at most.
 #[cfg(test)]
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
