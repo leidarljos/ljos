@@ -63,6 +63,7 @@ enum MemoryCmd {
     /// `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
     /// When `--out` already holds an export, a missed probe or a failed listing
     /// keeps that file's rows and the command exits 0.
+    /// A pack port another user's writer holds counts as a missed probe.
     /// `--tracker-only` writes the tracker rows and skips the pack.
     /// That file leaves out lessons stored only in the pack.
     ///
@@ -651,6 +652,10 @@ enum MeshCmd {
         from: PathBuf,
     },
     /// Write a seat's memories into a handoff directory as one lane file.
+    ///
+    /// The pack is read until `LJOS_EXPORT_WAIT` seconds pass.
+    /// When that wait ends, the command exits 1 and `<lane>.jsonl` stays as it was.
+    /// `PACKSET_URL=off` pushes the tracker rows alone.
     ///
     /// Example: `ljos mesh push --seat alice --to handoff`
     Push {
@@ -6733,7 +6738,15 @@ fn run_command() -> Result<()> {
             MeshCmd::Push { seat, to, lane } => {
                 let store = ljos_cli::mesh_lane::SeatStore::open(&seat)?;
                 let lane = lane.unwrap_or_else(ljos_cli::memory_port::export_host);
-                ljos_cli::tell_raw!("{}", ljos_cli::mesh_lane::push(&store, &to, &lane)?);
+                // Print the line here, the way `MeshCmd::Pull` does, so the
+                // shared fault path leaves this line as the push wrote it.
+                match ljos_cli::mesh_lane::push(&store, &to, &lane) {
+                    Ok(line) => ljos_cli::tell_raw!("{line}"),
+                    Err(err) => {
+                        ljos_cli::say!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
             }
         },
         Cmd::Sync {

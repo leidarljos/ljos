@@ -25300,6 +25300,10 @@ fn pack_workspace() -> String {
 
 pub fn pack() -> Result<PacksetClient> {
     load_seat_env();
+    #[cfg(test)]
+    if let Some(err) = test_refused_pack() {
+        return Err(err);
+    }
     if let Some(line) = sandbox_memory_off() {
         bail!("{line}");
     }
@@ -25307,6 +25311,19 @@ pub fn pack() -> Result<PacksetClient> {
     Ok(PacksetClient::from_env()
         .context("PACKSET_URL=off: this seat has no pack on purpose")?
         .with_workspace(pack_workspace()))
+}
+
+/// The line in `LJOS_TEST_PACK_REFUSAL`, when a unit test sets it.
+/// `pack_stamp` reads that error the way it reads a port another user's writer holds.
+#[cfg(test)]
+fn test_refused_pack() -> Option<anyhow::Error> {
+    let Ok(text) = std::env::var("LJOS_TEST_PACK_REFUSAL") else {
+        return None;
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(anyhow::anyhow!("{text}"))
 }
 
 /// The pack's last write, RFC 3339, for a HUD watch. `None` when the

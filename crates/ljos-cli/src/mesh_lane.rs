@@ -1183,13 +1183,51 @@ fn push_summary(rows: usize, dest: &Path, queued: usize) -> String {
 
 /// Write this seat's seed and its stored lessons to `to` as `<lane>.jsonl`.
 ///
+/// The pack is read until `LJOS_EXPORT_WAIT` seconds pass.
+/// When that wait ends, this returns the stop line and `<lane>.jsonl` stays as it was.
+/// `PACKSET_URL=off` pushes the tracker rows.
+///
 /// # Errors
 ///
-/// `lane` is not a file name, or the directory did not take the file.
+/// `lane` is not a file name, the directory did not take the file, or the pack missed its read.
 pub fn push(store: &SeatStore, to: &Path, lane: &str) -> Result<String> {
     let place = crate::memory_port::Place::for_seat(&store.seat);
-    let extra = crate::memory_port::portable_rows(&place);
+    let extra = match crate::memory_port::portable_rows(&place) {
+        Ok(rows) => rows,
+        Err(err) => {
+            if let Some(miss) = err.downcast_ref::<crate::memory_port::PackWaitMiss>() {
+                return Err(push_stopped(&store.seat, to, lane, miss));
+            }
+            return Err(err);
+        }
+    };
     push_with(store, to, lane, &extra)
+}
+
+/// One line when the pack read stops the push.
+/// The line carries the pack state and the queued lesson count.
+fn push_stopped(
+    seat: &str,
+    to: &Path,
+    lane: &str,
+    miss: &crate::memory_port::PackWaitMiss,
+) -> anyhow::Error {
+    let dest = to.join(format!("{lane}.jsonl"));
+    let state = miss.state();
+    let queued = crate::note_queue::pending_in(&crate::note_queue::state_dir())
+        .iter()
+        .filter(|note| note.kind == "lesson")
+        .count();
+    let mut line = format!(
+        "mesh: the push stopped: {state}, and {} stays as it was, so run `ljos mesh push --seat {seat} --to {} --lane {lane}`. `PACKSET_URL=off` pushes the tracker rows alone.",
+        dest.display(),
+        to.display()
+    );
+    if queued > 0 {
+        let word = if queued == 1 { "lesson" } else { "lessons" };
+        line.push_str(&format!(" {queued} {word} queued."));
+    }
+    anyhow::anyhow!("{line}")
 }
 
 #[cfg(test)]
