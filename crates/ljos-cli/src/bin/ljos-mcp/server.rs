@@ -500,6 +500,7 @@ fn line_push_failed(line: &str) -> bool {
         || line.contains("push did not land")
         || line.contains("the push did not land")
         || line.contains("push not started")
+        || line.contains("the follow-up stopped")
 }
 
 fn line_pushed(line: &str) -> bool {
@@ -6490,6 +6491,25 @@ tracker git: committed chore(issues): probe; push failed: no upstream\n"
         assert_eq!(
             finish_next_from(queued),
             "next: the claim is released; this sitting is closed"
+        );
+    }
+
+    /// A status line that says the follow-up stopped is a failed push.
+    /// The committed line and the queued line both read as that failure.
+    #[test]
+    fn a_stopped_follow_up_reads_as_a_failed_push() {
+        let _process = crate::process_lock();
+        let stopped = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): probe; the follow-up stopped and the checkout was left clean\n";
+        assert_eq!(
+            finish_next_from(stopped),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+        let queued =
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n";
+        assert_eq!(
+            finish_next_from(queued),
+            "next: the claim is released; the tracker push failed, see the lines above"
         );
     }
 

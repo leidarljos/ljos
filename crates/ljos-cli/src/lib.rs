@@ -58264,6 +58264,10 @@ pub fn drain_tracker_pushes() -> String {
             clear_push_refusal();
             format!("tracker git: pushed {count} queued\n")
         }
+        // A stall leaves the commits queued for the next drain.
+        Err(e) if call_deadline::stalled(&e) => format!(
+            "tracker git: {count} queued; the follow-up stopped and the checkout was left clean\n"
+        ),
         Err(e) => match tracker_push::not_reached(&e) {
             Some(why) => format!("tracker git: {}\n", tracker_push::not_reached_clause(why)),
             None => {
@@ -67445,6 +67449,131 @@ mod tests {
 
         assert!(super::drain_tracker_pushes().is_empty());
         assert_eq!(heads(), before);
+    }
+
+    /// A stalled queued push says the follow-up stopped.
+    /// `drain_tracker_pushes` writes no `tracker-push-*.log` for that stall.
+    /// The next drain pushes that queued commit.
+    #[test]
+    fn a_stalled_queued_push_says_the_follow_up_stopped() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-stall\n:END:\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        let noted = "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-stall\n:END:\n- Note: \"queued stall probe\"\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, noted).unwrap();
+        git(&root, &["add", "Software/probe/issues.org"]);
+        git(&root, &["commit", "-q", "-m", "note the probe"]);
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let stalled = {
+            let _deadline = super::tracker_push::PushDeadline::arm(std::time::Instant::now());
+            super::drain_tracker_pushes()
+        };
+        assert_eq!(
+            stalled,
+            "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
+        );
+        let mut logs = Vec::new();
+        for base in [run.clone(), run.join("ljos")] {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("tracker-push-") && name.ends_with(".log") {
+                    logs.push(ent.path());
+                }
+            }
+        }
+        assert!(logs.is_empty(), "a stall wrote a refusal log: {logs:?}");
+        let drained = super::drain_tracker_pushes();
+        assert_eq!(drained, "tracker git: pushed 1 queued\n");
+        let shown = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["show", "HEAD:Software/probe/issues.org"])
+            .output()
+            .unwrap();
+        assert!(
+            shown.status.success(),
+            "git show: {}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let remote_text = String::from_utf8_lossy(&shown.stdout);
+        assert!(remote_text.contains("queued stall probe"), "{remote_text}");
+        let local = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let remote_head = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(local.status.success() && remote_head.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&local.stdout).trim(),
+            String::from_utf8_lossy(&remote_head.stdout).trim()
+        );
     }
 
     /// A tracker write reaches git: the ticket's file alone is committed, a
