@@ -507,7 +507,9 @@ fn sealed_show_wait_follows_the_armed_wall() {
 }
 
 /// A spent wall makes `tracker_show_within` return `None`.
-/// `tracker_show_within` returns before `vissue show` writes its pid.
+/// `tracker_show_within` starts no `vissue show`, so the stub writes no pid.
+/// `capture_child` names `vissue` as the tool stage before it starts a child.
+/// The stage still names the probe afterwards, so no child started.
 #[cfg(unix)]
 #[test]
 fn a_spent_wall_starts_no_sealed_show() {
@@ -543,6 +545,8 @@ fn a_spent_wall_starts_no_sealed_show() {
         std::env::set_var("LJOS_TRACKER_GIT", "off");
     }
     assert!(super::sealed_dir_for("probe-b").is_some(), "not sealed");
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    tool_bound::note("spent-wall probe");
     let _wall = super::arm_wall_budget_for(Duration::ZERO, "hook wall budget");
     let started = Instant::now();
     let got = super::tracker_show_within("probe-b", Duration::from_secs(5));
@@ -559,6 +563,7 @@ fn a_spent_wall_starts_no_sealed_show() {
         }
         panic!("`vissue show` {pid} started on a spent wall");
     }
+    assert_eq!(tool_bound::timeout_line(), "spent-wall probe timed out");
 }
 
 /// `capture_child` reads `remaining` once before `attempt_limit` and once inside it.

@@ -2,6 +2,8 @@
 //!
 //! A sleeping `claimdag` spends the finish wall. The answer carries the
 //! local-claim line. The timeout `next:` line stays off that answer.
+//!
+//! A CLI `ljos finish` by the seat with the claim hands the heading back.
 
 ljos_test_boot::harness!();
 
