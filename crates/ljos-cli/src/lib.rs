@@ -15981,22 +15981,29 @@ fn reader_hold() -> std::time::Duration {
     }
 }
 
-/// Time left on the armed wall. `for_reader` hides a sitting's claim
-/// reserve, so a read stops when its share is gone and the claim still
-/// has that slice.
-fn wall_remaining(for_reader: bool) -> Option<std::time::Duration> {
+/// Time left on this thread's armed wall, without consulting `tool_bound`.
+/// `for_reader` hides a sitting's claim reserve, so a read stops when its
+/// share is gone and the claim still has that slice.
+fn thread_wall_remaining(for_reader: bool) -> Option<std::time::Duration> {
     let hold = if for_reader {
         reader_hold()
     } else {
         std::time::Duration::ZERO
     };
-    let thread = WALL_DEADLINE.with(|cell| {
+    WALL_DEADLINE.with(|cell| {
         cell.get().map(|(deadline, _)| {
             deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(hold)
         })
-    });
+    })
+}
+
+/// Time left on the armed wall. `for_reader` hides a sitting's claim
+/// reserve, so a read stops when its share is gone and the claim still
+/// has that slice.
+fn wall_remaining(for_reader: bool) -> Option<std::time::Duration> {
+    let thread = thread_wall_remaining(for_reader);
     let tool = tool_bound::remaining();
     match (thread, tool) {
         (Some(thread), Some(tool)) => Some(thread.min(tool)),
@@ -62995,24 +63002,34 @@ struct AttemptLimit {
     tool_spent: bool,
 }
 
-/// `requested` is the caller's deadline. `wall_left` already includes
-/// `tool_bound::remaining`. The child clock wins when that deadline is
-/// the shorter one.
+/// `requested` is the caller's deadline. The shorter of the thread wall
+/// and `tool_bound::remaining` caps the wait when it is below the
+/// child clock, and `tool_spent` is set only when `tool_bound` is that
+/// shorter wall.
 fn attempt_limit(requested: std::time::Duration) -> AttemptLimit {
     let cap = call_deadline::timeout();
+    let thread = thread_wall_remaining(true);
     let tool = tool_bound::remaining();
-    let wall = wall_left();
+    let (wall, tool_is_min) = match (thread, tool) {
+        (Some(thread), Some(tool)) => {
+            if tool <= thread {
+                (Some(tool), true)
+            } else {
+                (Some(thread), false)
+            }
+        }
+        (Some(thread), None) => (Some(thread), false),
+        (None, Some(tool)) => (Some(tool), true),
+        (None, None) => (None, false),
+    };
     let mut wait = requested.min(cap);
     let mut clock = FiredClock::Child;
     let mut tool_spent = false;
     if let Some(left) = wall {
         if left < wait {
             wait = left;
-            let tool_is_min = tool.is_some_and(|left_tool| {
-                left_tool <= left.saturating_add(std::time::Duration::from_millis(2))
-            });
             clock = FiredClock::Spent;
-            tool_spent = tool_bound::armed() && tool_is_min;
+            tool_spent = tool_is_min;
         }
     }
     AttemptLimit {

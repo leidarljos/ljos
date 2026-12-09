@@ -410,14 +410,14 @@ fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
     }
 }
 
-/// `capture_child` reads `remaining` once before `attempt_limit` and twice inside it.
+/// `capture_child` reads `remaining` once before `attempt_limit` and once inside it.
 /// The next read is the post-wait check.
-const CREATE_POST_WAIT_READ: usize = 4;
+const CREATE_POST_WAIT_READ: usize = 3;
 
 /// `output_within` skips the shared-cap read when the request is under the call cap.
-/// `attempt_limit` then reads `remaining` twice.
+/// `attempt_limit` then reads `remaining` once.
 /// The next read is the post-wait check.
-const OUTPUT_POST_WAIT_READ: usize = 3;
+const OUTPUT_POST_WAIT_READ: usize = 2;
 
 /// Added to `tool_bound::HOLD_LIMIT` for the elapsed cap.
 /// The measured time includes the 400 ms child wait, and this 1 s margin sits above the hold.
@@ -696,5 +696,41 @@ fn a_thread_wall_reports_hook_budget_spent() {
     assert!(
         left > Duration::from_secs(20),
         "thread wall marked the tool bound, left {left:?}"
+    );
+}
+
+/// `attempt_limit` reads `tool_bound::remaining` once and does not mark
+/// `tool_spent` when the thread wall is shorter by less than two milliseconds.
+#[test]
+fn attempt_limit_reads_tool_bound_once_and_keeps_a_close_thread_wall() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+    }
+
+    let _bound = tool_bound::arm(Duration::from_millis(500));
+    let ticket = tool_bound::ticket().expect("armed");
+    ticket.hold_after(2);
+    let started = Instant::now();
+    let limit = super::attempt_limit(Duration::from_secs(5));
+    assert!(
+        started.elapsed() < tool_bound::HOLD_LIMIT / 2,
+        "attempt_limit read remaining more than once: {:?}",
+        started.elapsed()
+    );
+    assert!(limit.tool_spent);
+
+    tool_bound::disarm();
+    let _wall = super::arm_wall_budget_for(Duration::from_millis(500), "hook wall budget");
+    let _bound = tool_bound::arm(Duration::from_micros(501_500));
+    let limit = super::attempt_limit(Duration::from_secs(5));
+    assert!(
+        !limit.tool_spent,
+        "close thread wall was attributed to tool_bound: wait={:?}",
+        limit.wait
     );
 }
