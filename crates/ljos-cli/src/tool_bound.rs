@@ -83,7 +83,7 @@ struct State {
     #[cfg(test)]
     reads: AtomicUsize,
     /// `0` keeps the clock.
-    /// Every counted `remaining` read from the `nth` on waits until `expire`, or up to `HOLD_LIMIT`.
+    /// Every counted `remaining` read from read number `hold_after` on waits until `expire` fires, or once `HOLD_LIMIT` has passed.
     /// The read returns zero when `expire` fires.
     /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     #[cfg(test)]
@@ -146,7 +146,8 @@ impl Ticket {
         self.0.expired.store(true, Ordering::Release);
     }
 
-    /// Every counted `remaining` read from the `nth` on waits until `expire`, or up to `HOLD_LIMIT`.
+    /// An `nth` of `0` keeps the clock.
+    /// Every counted `remaining` read from the `nth` on waits until `expire` fires, or once `HOLD_LIMIT` has passed.
     /// The read returns zero when `expire` fires.
     /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     /// Earlier reads keep the clock.
@@ -214,7 +215,7 @@ pub fn remaining() -> Option<Duration> {
     deadline_instant().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
-/// The held `remaining` read returns when `expire` fires, or after `HOLD_LIMIT` at most.
+/// The held `remaining` read returns when `expire` fires, or once `HOLD_LIMIT` has passed.
 #[cfg(test)]
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
@@ -231,7 +232,9 @@ fn forced_remaining() -> Option<Duration> {
     if hold_after > 0 && read >= hold_after {
         let until = Instant::now() + HOLD_LIMIT;
         while !state.expired.load(Ordering::Acquire) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(
+                Duration::from_millis(1).min(until.saturating_duration_since(Instant::now())),
+            );
         }
         if state.expired.load(Ordering::Acquire) {
             return Some(Duration::ZERO);
@@ -488,5 +491,23 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(failure().as_deref(), Some("lock timed out"));
+    }
+
+    /// A kernel wake can land after the duration passed to `sleep`, and 100 ms covers that wake.
+    const HOLD_WAKE_MARGIN: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_held_read_returns_the_clock_once_hold_limit_passes() {
+        let _bound = arm(Duration::from_secs(30));
+        let ticket = ticket().expect("armed");
+        ticket.hold_after(1);
+        let started = Instant::now();
+        let left = remaining().expect("clock");
+        let elapsed = started.elapsed();
+        assert!(left > Duration::ZERO, "clock {left:?}");
+        assert!(
+            elapsed >= HOLD_LIMIT && elapsed < HOLD_LIMIT + HOLD_WAKE_MARGIN,
+            "elapsed {elapsed:?}"
+        );
     }
 }
