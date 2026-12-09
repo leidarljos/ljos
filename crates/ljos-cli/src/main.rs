@@ -56,6 +56,15 @@ enum MemoryCmd {
     /// When the lessons already in the file are the same, the file is left
     /// in place. The seed is the file this command writes.
     /// The line is `seed unchanged: N memories`.
+    /// When `--out` holds no earlier export, a pack that misses its status
+    /// read is read again until `LJOS_EXPORT_WAIT` seconds pass.
+    /// When that wait ends and `--out` holds no earlier export, the command
+    /// exits 1 and `--out` stays as it was.
+    /// `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    /// When `--out` already holds an export, a missed probe or a failed listing
+    /// keeps that file's rows and the command exits 0.
+    /// `--tracker-only` writes the tracker rows and skips the pack.
+    /// That file leaves out lessons stored only in the pack.
     ///
     /// Example: `ljos memory export --out memories.json`
     Export {
@@ -66,8 +75,12 @@ enum MemoryCmd {
         #[arg(long)]
         machine: Option<String>,
         /// Print `memories`, `unchanged` and `path` as JSON.
+        /// `tracker_only` is the key printed when `--tracker-only` is set.
         #[arg(long)]
         json: bool,
+        /// Write the tracker rows alone. The file leaves out lessons stored only in the pack.
+        #[arg(long)]
+        tracker_only: bool,
     },
     /// Read a portable memory file into this seat's import slot.
     ///
@@ -371,8 +384,13 @@ impl MemFilter {
     }
 }
 
-fn export_memories(out: &std::path::Path, machine: Option<&str>, json: bool) -> Result<()> {
-    let said = ljos_cli::memory_port::export_cmd(out, machine, json)?;
+fn export_memories(
+    out: &std::path::Path,
+    machine: Option<&str>,
+    json: bool,
+    tracker_only: bool,
+) -> Result<()> {
+    let said = ljos_cli::memory_port::export_cmd(out, machine, json, tracker_only)?;
     if out == std::path::Path::new("-") {
         ljos_cli::say_raw!("{said}");
     } else {
@@ -383,9 +401,12 @@ fn export_memories(out: &std::path::Path, machine: Option<&str>, json: bool) -> 
 
 fn memory_cmd(cmd: MemoryCmd) -> Result<()> {
     match cmd {
-        MemoryCmd::Export { out, machine, json } => {
-            export_memories(&out, machine.as_deref(), json)?
-        }
+        MemoryCmd::Export {
+            out,
+            machine,
+            json,
+            tracker_only,
+        } => export_memories(&out, machine.as_deref(), json, tracker_only)?,
         MemoryCmd::Import {
             path,
             source_machine,
@@ -1019,8 +1040,12 @@ enum Cmd {
         #[arg(long)]
         machine: Option<String>,
         /// Print `memories`, `unchanged` and `path` as JSON.
+        /// `tracker_only` is the key printed when `--tracker-only` is set.
         #[arg(long)]
         json: bool,
+        /// Write the tracker rows alone. The file leaves out lessons stored only in the pack.
+        #[arg(long)]
+        tracker_only: bool,
     },
     /// Copy memories to a file, or bring a file from another machine into this seat.
     ///
@@ -6599,7 +6624,12 @@ fn run_command() -> Result<()> {
             let yes = ljos_cli::quoted_yes::read(quote.as_deref(), at.as_deref(), via.as_deref())?;
             ljos_cli::tell_raw!("{}", ljos_cli::admit::accept_ids(&ids, yes.as_ref()));
         }
-        Cmd::Export { out, machine, json } => export_memories(&out, machine.as_deref(), json)?,
+        Cmd::Export {
+            out,
+            machine,
+            json,
+            tracker_only,
+        } => export_memories(&out, machine.as_deref(), json, tracker_only)?,
         Cmd::Memory { cmd } => memory_cmd(cmd)?,
         Cmd::Memories { cmd } => memories_cmd(cmd)?,
         Cmd::Handbook {

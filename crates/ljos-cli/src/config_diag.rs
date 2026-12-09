@@ -352,6 +352,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_EXPORT_WAIT",
+        default: "10 seconds",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_EXTRACT",
         default: "unset",
         group: "ljos",

@@ -750,6 +750,13 @@ impl CommandDeadline {
         COMMAND_DEADLINE.with(|cell| *cell.borrow_mut() = Some(next));
         Self { prev }
     }
+
+    /// Time still left on this thread's command deadline.
+    /// `None` when [`Self::enter`] has yet to arm one.
+    #[must_use]
+    pub fn remaining() -> Option<Duration> {
+        command_remaining()
+    }
 }
 
 impl Drop for CommandDeadline {

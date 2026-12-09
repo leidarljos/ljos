@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use packset_client::Hit;
@@ -979,6 +980,7 @@ struct HeldExport {
     machine: String,
     seat: String,
     revision: String,
+    exported_at: String,
     lessons: BTreeSet<String>,
 }
 
@@ -1046,6 +1048,7 @@ fn read_held(path: &Path) -> Option<HeldExport> {
             .as_str()
             .unwrap_or("")
             .to_string(),
+        exported_at: header["exported_at"].as_str().unwrap_or("").to_string(),
         lessons,
     })
 }
@@ -1095,6 +1098,21 @@ fn write_watch(place: &Place, out: &Path, ts: &str) {
     let _ = write_private(&watch_path(place), &bytes);
 }
 
+/// Whole seconds `ljos memory export` waits for a pack that misses its probe.
+/// Ten seconds lets a short busy spell clear, and a dead pack still fails inside one command.
+/// `LJOS_EXPORT_WAIT` overrides this.
+/// `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+const EXPORT_WAIT_SECS: u64 = 10;
+
+/// Status reads during an export. The same budget [`pack_stamp`] uses.
+const EXPORT_PROBE_MS: u64 = 200;
+
+/// First pause after a missed probe. Later pauses double up to [`EXPORT_BACKOFF_CAP`].
+const EXPORT_BACKOFF_START: Duration = Duration::from_millis(250);
+
+/// Longest pause between export probes.
+const EXPORT_BACKOFF_CAP: Duration = Duration::from_secs(2);
+
 /// Status only, and only for a fifth of a second. A busy writer is
 /// [`PackStamp::Busy`]. The full listing is a separate call.
 fn pack_stamp() -> PackStamp {
@@ -1103,7 +1121,7 @@ fn pack_stamp() -> PackStamp {
     };
     note_packset();
     let workspace = client.workspace();
-    let status = crate::with_pack_timeout(200, || client.status(Some(&workspace)));
+    let status = crate::with_pack_timeout(EXPORT_PROBE_MS, || client.status(Some(&workspace)));
     match status {
         Ok(status) => PackStamp::At(
             status
@@ -1119,6 +1137,245 @@ fn pack_stamp() -> PackStamp {
 fn listed_atoms() -> Option<Vec<Value>> {
     note_packset();
     crate::memories::live_atoms().ok()
+}
+
+fn export_wait() -> Duration {
+    let secs = std::env::var("LJOS_EXPORT_WAIT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(EXPORT_WAIT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// What the last probe saw when the wait ended.
+enum PackMiss {
+    /// The status read returned no stamp.
+    Silent,
+    /// Status answered and the listing failed.
+    Listing,
+}
+
+/// Atoms for this export, or an unchanged held file.
+enum PackTake {
+    Rows {
+        atoms: Vec<Value>,
+        stamp: Option<String>,
+    },
+    Unchanged(usize),
+}
+
+/// Read the pack until it answers or [`export_wait`] runs out.
+/// A held export keeps the rows it already has.
+/// `PACKSET_URL=off` writes the tracker rows, the same as a seat with no pack.
+fn take_pack(
+    place: &Place,
+    out: &Path,
+    held: &Option<HeldExport>,
+    local: &[Value],
+    local_lessons: &BTreeSet<String>,
+) -> Result<PackTake> {
+    let wait = export_wait();
+    // `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    // A positive wait caps the pack reads at `LJOS_EXPORT_WAIT`, and an
+    // earlier command deadline that ends sooner stays in force.
+    // The status probe keeps the 200 ms budget and the listing uses the pack's own listing budget.
+    // The limit is that wait, or the earlier deadline when one is already set.
+    // The error line names whole seconds for a whole-second limit, and milliseconds for any other limit.
+    let prior = (!wait.is_zero())
+        .then(crate::pack_link::CommandDeadline::remaining)
+        .flatten();
+    let _bound = if wait.is_zero() {
+        None
+    } else {
+        Some(crate::pack_link::CommandDeadline::enter(wait))
+    };
+    let limit = match prior {
+        Some(sooner) => sooner.min(wait),
+        None => wait,
+    };
+    let started = Instant::now();
+    let mut pause = EXPORT_BACKOFF_START;
+    let mut saw;
+    loop {
+        match pack_stamp() {
+            PackStamp::Off => {
+                return Ok(PackTake::Rows {
+                    atoms: local.to_vec(),
+                    stamp: None,
+                });
+            }
+            PackStamp::Busy => {
+                if let Some(held) = held {
+                    return Ok(held_rows(place, out, held, local, local_lessons));
+                }
+                saw = PackMiss::Silent;
+            }
+            PackStamp::At(ts) => {
+                if let Some(held) = held {
+                    if read_watch(place, out).as_deref() == Some(ts.as_str())
+                        && header_matches(place, held)
+                        && local_lessons.is_subset(&held.lessons)
+                    {
+                        return Ok(PackTake::Unchanged(held.lessons.len()));
+                    }
+                }
+                if let Some(live) = listed_atoms() {
+                    let mut atoms = live;
+                    atoms.extend(local.iter().cloned());
+                    return Ok(PackTake::Rows {
+                        atoms,
+                        stamp: Some(ts),
+                    });
+                }
+                if let Some(held) = held {
+                    return Ok(held_rows(place, out, held, local, local_lessons));
+                }
+                saw = PackMiss::Listing;
+            }
+        }
+        if !export_again(started, limit, &mut pause) {
+            bail!("{}", export_miss_line(place, local_lessons, limit, saw));
+        }
+    }
+}
+
+/// The held file keeps its pack rows when the probe misses.
+fn held_rows(
+    place: &Place,
+    out: &Path,
+    held: &HeldExport,
+    local: &[Value],
+    local_lessons: &BTreeSet<String>,
+) -> PackTake {
+    if header_matches(place, held) && local_lessons.is_subset(&held.lessons) {
+        return PackTake::Unchanged(held.lessons.len());
+    }
+    let mut atoms = atoms_of_export(out);
+    atoms.extend(local.iter().cloned());
+    PackTake::Rows { atoms, stamp: None }
+}
+
+/// `true` when another probe still fits in the wait.
+/// The pause grows from [`EXPORT_BACKOFF_START`] to [`EXPORT_BACKOFF_CAP`].
+fn export_again(started: Instant, limit: Duration, pause: &mut Duration) -> bool {
+    if limit.is_zero() {
+        return false;
+    }
+    let room = wait_room(started, limit);
+    if room.is_zero() {
+        return false;
+    }
+    let nap = (*pause).min(room);
+    std::thread::sleep(nap);
+    *pause = pause.saturating_mul(2).min(EXPORT_BACKOFF_CAP);
+    !wait_room(started, limit).is_zero()
+}
+
+fn wait_room(started: Instant, limit: Duration) -> Duration {
+    let left = limit.saturating_sub(started.elapsed());
+    match crate::pack_link::CommandDeadline::remaining() {
+        Some(cmd) => left.min(cmd),
+        None => left,
+    }
+}
+
+fn export_miss_line(
+    place: &Place,
+    local_lessons: &BTreeSet<String>,
+    limit: Duration,
+    miss: PackMiss,
+) -> String {
+    let span = limit_span(limit);
+    let state = match miss {
+        PackMiss::Silent => format!("the pack gave no answer in {span}"),
+        PackMiss::Listing => format!("the pack listing failed in {span}"),
+    };
+    let count = match pack_only_lessons(place, local_lessons) {
+        Some(n) => {
+            let word = if n == 1 { "lesson" } else { "lessons" };
+            format!("the last export held {n} {word} stored only in the pack")
+        }
+        None => "the pack-only lesson count is unknown".to_string(),
+    };
+    format!(
+        "memory: {state}; {count}. Run again when the pack answers, or pass `--tracker-only` to write the tracker rows alone"
+    )
+}
+
+/// Whole seconds when `limit` is a whole number of seconds, otherwise milliseconds.
+fn limit_span(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("{} s", limit.as_secs())
+    } else {
+        format!("{} ms", limit.as_millis())
+    }
+}
+
+/// `true` when `held_at` is a later export than `best_at`.
+/// `exported_at` is a parsed time. An unparsed value ranks below every parsed one.
+/// Equal times use the later file time, then the later path.
+fn export_is_newer(
+    held_at: &str,
+    best_at: &str,
+    held_modified: SystemTime,
+    best_modified: SystemTime,
+    held_path: &Path,
+    best_path: &Path,
+) -> bool {
+    match (parse_time(held_at), parse_time(best_at)) {
+        (Some(held), Some(best)) => {
+            held > best
+                || (held == best && held_modified > best_modified)
+                || (held == best && held_modified == best_modified && held_path > best_path)
+        }
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => {
+            held_modified > best_modified
+                || (held_modified == best_modified && held_path > best_path)
+        }
+    }
+}
+
+/// Pack-only lessons in the newest earlier export of this machine and seat.
+/// `None` when that directory has no matching copy.
+/// `exported_at` is a parsed time. An unparsed value ranks below every parsed one.
+/// Equal times use the later file time, then the later path.
+fn pack_only_lessons(place: &Place, local_lessons: &BTreeSet<String>) -> Option<usize> {
+    let dir = place.home.join("exports").join(path_segment(&place.seat));
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut best: Option<(String, SystemTime, PathBuf, BTreeSet<String>)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(held) = read_held(&path) else {
+            continue;
+        };
+        if held.machine != place.machine || held.seat != place.seat {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let take = match &best {
+            None => true,
+            Some((at, modified_best, path_best, _)) => export_is_newer(
+                &held.exported_at,
+                at,
+                modified,
+                *modified_best,
+                &path,
+                path_best,
+            ),
+        };
+        if take {
+            best = Some((held.exported_at, modified, path, held.lessons));
+        }
+    }
+    best.map(|(_, _, _, lessons)| lessons.difference(local_lessons).count())
 }
 
 /// Rows already in an export, as atoms, so a later write can keep them
@@ -1148,90 +1405,80 @@ fn atoms_of_export(path: &Path) -> Vec<Value> {
     atoms
 }
 
-fn export_report(unchanged: bool, count: usize, out: &Path, json_out: bool) -> Result<String> {
+fn export_report(
+    unchanged: bool,
+    count: usize,
+    out: &Path,
+    json_out: bool,
+    tracker_only: bool,
+) -> Result<String> {
     if json_out {
-        let body = json!({
+        let mut body = json!({
             "memories": count,
             "unchanged": unchanged,
             "path": out.display().to_string(),
         });
+        if tracker_only {
+            body["tracker_only"] = json!(true);
+        }
         return Ok(format!("{}\n", serde_json::to_string(&body)?));
     }
     if unchanged {
         return Ok(format!("seed unchanged: {count} memories\n"));
     }
+    if tracker_only {
+        return Ok(format!(
+            "exported {count} tracker memories to {} (pack skipped)\n",
+            out.display()
+        ));
+    }
     Ok(format!("exported {count} memories to {}\n", out.display()))
 }
 
-fn export_place(place: &Place, out: &Path, json_out: bool) -> Result<String> {
+fn export_place(place: &Place, out: &Path, json_out: bool, tracker_only: bool) -> Result<String> {
     let local = local_atoms(place);
     let local_lessons = lessons_of(place, &local);
     let held = read_held(out);
     if let Some(held) = &held {
         if same_export(place, held, &local_lessons) {
-            return export_report(true, held.lessons.len(), out, json_out);
+            return export_report(true, held.lessons.len(), out, json_out, tracker_only);
         }
     }
-    let mut atoms = Vec::new();
-    let mut wrote_stamp: Option<String> = None;
-    match pack_stamp() {
-        PackStamp::Off => atoms.extend(local),
-        PackStamp::Busy => {
-            if let Some(held) = &held {
-                if header_matches(place, held) && local_lessons.is_subset(&held.lessons) {
-                    return export_report(true, held.lessons.len(), out, json_out);
-                }
-                atoms.extend(atoms_of_export(out));
+    let (atoms, wrote_stamp) = if tracker_only {
+        (local, None)
+    } else {
+        match take_pack(place, out, &held, &local, &local_lessons)? {
+            PackTake::Unchanged(count) => {
+                return export_report(true, count, out, json_out, false);
             }
-            atoms.extend(local);
+            PackTake::Rows { atoms, stamp } => (atoms, stamp),
         }
-        PackStamp::At(ts) => {
-            if let Some(held) = &held {
-                if read_watch(place, out).as_deref() == Some(ts.as_str())
-                    && header_matches(place, held)
-                    && local_lessons.is_subset(&held.lessons)
-                {
-                    return export_report(true, held.lessons.len(), out, json_out);
-                }
-            }
-            match listed_atoms() {
-                Some(live) => {
-                    atoms.extend(live);
-                    atoms.extend(local);
-                    wrote_stamp = Some(ts);
-                }
-                None => {
-                    if let Some(held) = &held {
-                        if header_matches(place, held) && local_lessons.is_subset(&held.lessons) {
-                            return export_report(true, held.lessons.len(), out, json_out);
-                        }
-                        atoms.extend(atoms_of_export(out));
-                    }
-                    atoms.extend(local);
-                }
-            }
-        }
-    }
+    };
     let lessons = lessons_of(place, &atoms);
     if let Some(held) = &held {
         if same_export(place, held, &lessons) {
             if let Some(ts) = &wrote_stamp {
                 write_watch(place, out, ts);
             }
-            return export_report(true, held.lessons.len(), out, json_out);
+            return export_report(true, held.lessons.len(), out, json_out, tracker_only);
         }
     }
     let count = export_atoms(place, out, &atoms)?;
     if let Some(ts) = &wrote_stamp {
         write_watch(place, out, ts);
     }
-    export_report(false, count, out, json_out)
+    export_report(false, count, out, json_out, tracker_only)
 }
 
-pub fn export_cmd(out: &Path, machine: Option<&str>, json_out: bool) -> Result<String> {
+pub fn export_cmd(
+    out: &Path,
+    machine: Option<&str>,
+    json_out: bool,
+    tracker_only: bool,
+) -> Result<String> {
     let mut place = Place::current();
     place.machine = export_machine(machine);
-    export_place(&place, out, json_out)
+    export_place(&place, out, json_out, tracker_only)
 }
 
 fn push_local(rows: &mut Vec<Row>, batch: Vec<Row>, seat: &str, own_dir: bool) {
@@ -5093,7 +5340,7 @@ mod tests {
         }
         integrate(&target, None, true, false, false).unwrap();
         let out = dir.path().join("seed.jsonl");
-        let first = export_place(&target, &out, false).unwrap();
+        let first = export_place(&target, &out, false, false).unwrap();
         assert!(first.starts_with("exported "), "{first}");
         let bytes = std::fs::read(&out).unwrap();
         let lessons = bytes
@@ -5118,7 +5365,7 @@ mod tests {
         assert_eq!(unchanged, 281);
         let integrated = integrate(&target, None, true, false, false).unwrap();
         assert!(integrated.starts_with("nothing new:"), "{integrated}");
-        let again = export_place(&target, &out, false).unwrap();
+        let again = export_place(&target, &out, false, false).unwrap();
         let took = started.elapsed();
         assert_eq!(again, "seed unchanged: 61 memories\n", "{again}");
         assert_eq!(
@@ -5138,7 +5385,7 @@ mod tests {
             took < std::time::Duration::from_secs(2),
             "unchanged round trip took {took:?}"
         );
-        let body = export_place(&target, &out, true).unwrap();
+        let body = export_place(&target, &out, true, false).unwrap();
         let value: Value = serde_json::from_str(body.trim()).unwrap();
         assert_eq!(value["memories"], json!(61));
         assert_eq!(value["unchanged"], json!(true));
@@ -5181,7 +5428,7 @@ mod tests {
         assert_eq!(done.rows, 1, "{done:?}");
         integrate(&target, None, true, false, false).unwrap();
         reset_work_counts();
-        let wrote = export_place(&target, &out, false).unwrap();
+        let wrote = export_place(&target, &out, false, false).unwrap();
         assert!(wrote.starts_with("exported "), "{wrote}");
         assert!(writer_takes() >= 1, "a changed export took no writer lock");
         let next = std::fs::read(&out).unwrap();
@@ -5273,5 +5520,103 @@ mod tests {
             stop,
             join: Some(join),
         })
+    }
+
+    struct RestoredEnv {
+        pairs: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl RestoredEnv {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self {
+                pairs: keys
+                    .iter()
+                    .map(|key| (*key, std::env::var_os(key)))
+                    .collect(),
+            }
+        }
+    }
+
+    impl Drop for RestoredEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.pairs {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn miss_names_milliseconds(msg: &str) -> bool {
+        if msg.contains("30 s") || !msg.contains("the pack gave no answer in ") {
+            return false;
+        }
+        let Some(rest) = msg.split("the pack gave no answer in ").nth(1) else {
+            return false;
+        };
+        let Some(number) = rest.split(" ms").next() else {
+            return false;
+        };
+        number
+            .parse::<u64>()
+            .is_ok_and(|ms| (1..=400).contains(&ms))
+    }
+
+    /// An earlier `CommandDeadline` stops the pack reads and the error line
+    /// names that limit. `LJOS_EXPORT_WAIT=1` with no earlier deadline stays
+    /// inside that second plus 150 ms.
+    #[test]
+    fn an_outer_deadline_names_the_sooner_limit() {
+        let _lock = crate::test_env_lock();
+        let _saved = RestoredEnv::capture(&[
+            "HOME",
+            "LJOS_EXPORT_WAIT",
+            "PACKSET_URL",
+            "PACKSET_AUTH",
+            "PACKSET_WORKSPACE",
+        ]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (dir, place) = place("outer-deadline");
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("PACKSET_URL", format!("http://127.0.0.1:{port}"));
+            std::env::set_var("PACKSET_AUTH", "off");
+            std::env::set_var("PACKSET_WORKSPACE", "seat");
+            std::env::set_var("LJOS_EXPORT_WAIT", "30");
+        }
+        let out = dir.path().join("fresh.jsonl");
+        let outer = crate::pack_link::CommandDeadline::enter(std::time::Duration::from_millis(400));
+        assert!(crate::pack_link::CommandDeadline::remaining().is_some());
+        let started = std::time::Instant::now();
+        let err = export_place(&place, &out, false, false).unwrap_err();
+        let took = started.elapsed();
+        let msg = err.to_string();
+        assert!(
+            crate::pack_link::CommandDeadline::remaining().is_some(),
+            "{msg}"
+        );
+        drop(outer);
+        assert!(crate::pack_link::CommandDeadline::remaining().is_none());
+        assert!(miss_names_milliseconds(&msg), "{msg}");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?} {msg}");
+        assert!(!out.exists(), "{msg}");
+        unsafe {
+            std::env::set_var("LJOS_EXPORT_WAIT", "1");
+        }
+        let out = dir.path().join("fresh-one.jsonl");
+        let started = std::time::Instant::now();
+        let err = export_place(&place, &out, false, false).unwrap_err();
+        let took = started.elapsed();
+        assert!(err.to_string().contains("in 1 s"), "{err}");
+        assert!(
+            took < std::time::Duration::from_secs(1) + std::time::Duration::from_millis(150),
+            "one second wait took {took:?}"
+        );
+        assert!(!out.exists(), "{err}");
     }
 }
