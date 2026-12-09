@@ -1121,7 +1121,7 @@ fn write_watch(place: &Place, out: &Path, ts: &str) {
 /// Whole seconds `ljos memory export` waits for a pack that misses its probe.
 /// Ten seconds lets a short busy spell clear, and a dead pack still fails inside one command.
 /// `LJOS_EXPORT_WAIT` overrides this.
-/// `0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+/// `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
 const EXPORT_WAIT_SECS: u64 = 10;
 
 /// Status reads during an export. The same budget [`pack_stamp`] uses.

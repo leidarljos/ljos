@@ -230,6 +230,8 @@ struct HoldClock {
     offset: Duration,
     reads: usize,
     steps: Vec<Duration>,
+    /// After this many recorded steps, `HOLD_CLOCK` expires the bound of `ticket`.
+    expire: Option<(usize, Ticket)>,
 }
 
 #[cfg(test)]
@@ -260,16 +262,33 @@ fn hold_poll(
     }
 }
 
+/// Counts one fake clock read and panics past `HOLD_STEP_CAP`.
+#[cfg(test)]
+fn count_read(reads: &mut usize) {
+    *reads += 1;
+    if *reads > HOLD_STEP_CAP {
+        panic!("clock cap {reads}");
+    }
+}
+
+/// Records one fake sleep step.
+/// It panics on a zero step and past `HOLD_STEP_CAP` steps.
+#[cfg(test)]
+fn record_step(steps: &mut Vec<Duration>, step: Duration) {
+    assert!(step > Duration::ZERO, "zero step {step:?}");
+    steps.push(step);
+    if steps.len() > HOLD_STEP_CAP {
+        panic!("step cap {}", steps.len());
+    }
+}
+
 /// Clock read for `hold_until`. A set `HOLD_CLOCK` supplies the instant.
 #[cfg(test)]
 fn poll_now() -> Instant {
     HOLD_CLOCK.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(clock) = guard.as_mut() {
-            clock.reads += 1;
-            if clock.reads > HOLD_STEP_CAP {
-                panic!("clock cap {}", clock.reads);
-            }
+            count_read(&mut clock.reads);
             clock.start + clock.offset
         } else {
             Instant::now()
@@ -277,25 +296,34 @@ fn poll_now() -> Instant {
     })
 }
 
-/// Sleeper for `hold_until`. A set `HOLD_CLOCK` records the step and moves its offset.
+/// Sleeper for `hold_until`.
+/// A set `HOLD_CLOCK` records the step and moves its offset.
+/// An empty slot passes the whole step to `real`.
 #[cfg(test)]
-fn poll_sleep(step: Duration) {
+fn poll_sleep_with(step: Duration, real: impl FnOnce(Duration)) {
     let recorded = HOLD_CLOCK.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(clock) = guard.as_mut() else {
             return false;
         };
-        assert!(step > Duration::ZERO, "zero step {step:?}");
-        clock.steps.push(step);
-        if clock.steps.len() > HOLD_STEP_CAP {
-            panic!("step cap {}", clock.steps.len());
-        }
+        record_step(&mut clock.steps, step);
         clock.offset += step;
+        if let Some((after, ticket)) = clock.expire.as_ref() {
+            if clock.steps.len() == *after {
+                ticket.expire();
+            }
+        }
         true
     });
     if !recorded {
-        std::thread::sleep(step);
+        real(step);
     }
+}
+
+/// `poll_sleep_with` with `std::thread::sleep` as the real sleeper.
+#[cfg(test)]
+fn poll_sleep(step: Duration) {
+    poll_sleep_with(step, std::thread::sleep);
 }
 
 /// The real clock and sleeper for a held `remaining` read.
@@ -306,9 +334,10 @@ fn hold_until(until: Instant, expired: impl Fn() -> bool) {
 }
 
 /// Clears `HOLD_CLOCK` when the test drive drops.
+/// Drop has to run on the thread that armed it, where `HOLD_CLOCK` lives.
 #[cfg(test)]
 #[must_use]
-struct HoldDrive;
+struct HoldDrive(std::marker::PhantomData<*const ()>);
 
 #[cfg(test)]
 impl HoldDrive {
@@ -319,9 +348,18 @@ impl HoldDrive {
                 offset: Duration::ZERO,
                 reads: 0,
                 steps: Vec::new(),
+                expire: None,
             });
         });
-        Self
+        Self(std::marker::PhantomData)
+    }
+
+    fn expire_after(&self, steps: usize, ticket: Ticket) {
+        HOLD_CLOCK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let clock = guard.as_mut().expect("hold clock");
+            clock.expire = Some((steps, ticket));
+        });
     }
 
     fn seen(&self) -> (usize, Vec<Duration>) {
@@ -697,21 +735,13 @@ mod tests {
         let recorded = std::cell::RefCell::new(Vec::new());
         let reads = std::cell::Cell::new(0usize);
         let mut sleep = |step: Duration| {
-            assert!(step > Duration::ZERO, "zero step {step:?}");
-            let mut steps = recorded.borrow_mut();
-            steps.push(step);
-            if steps.len() > HOLD_STEP_CAP {
-                panic!("step cap {}", steps.len());
-            }
-            drop(steps);
+            record_step(&mut recorded.borrow_mut(), step);
             offset.set(offset.get() + step);
         };
         let now = || {
-            let n = reads.get() + 1;
+            let mut n = reads.get();
+            count_read(&mut n);
             reads.set(n);
-            if n > HOLD_STEP_CAP {
-                panic!("clock cap {n}");
-            }
             start + offset.get()
         };
 
@@ -784,5 +814,49 @@ mod tests {
                 Duration::from_micros(500),
             ]
         );
+    }
+
+    /// A held `remaining` read sleeps through `hold_until` on the fake clock.
+    /// The drive expires the bound after 3 steps, and the read returns zero.
+    #[test]
+    fn a_held_read_steps_the_hold_drive_until_expire() {
+        let _env_read = crate::test_env_read_lock();
+        let _bound = arm(Duration::from_secs(30));
+        ticket().expect("armed").hold_after(1);
+        let drive = HoldDrive::arm(Instant::now());
+        drive.expire_after(3, ticket().expect("armed"));
+        let started = Instant::now();
+        assert_eq!(remaining(), Some(Duration::ZERO));
+        let elapsed = started.elapsed();
+        let (reads, steps) = drive.seen();
+        assert_eq!(reads, 3, "clock reads {reads}");
+        assert_eq!(steps.as_slice(), &[Duration::from_millis(1); 3]);
+        assert!(elapsed < HOLD_LIMIT, "elapsed {elapsed:?}");
+    }
+
+    /// An empty slot gives the real sleeper the whole step, and an armed slot records it instead.
+    #[test]
+    fn an_empty_hold_slot_sleeps_the_whole_step() {
+        let _env_read = crate::test_env_read_lock();
+        let got = std::cell::Cell::new(None);
+        poll_sleep_with(Duration::from_micros(250), |step| got.set(Some(step)));
+        assert_eq!(got.get(), Some(Duration::from_micros(250)));
+        let drive = HoldDrive::arm(Instant::now());
+        let slept = std::cell::Cell::new(false);
+        poll_sleep_with(Duration::from_micros(250), |_| slept.set(true));
+        assert!(!slept.get(), "an armed slot slept for real");
+        assert_eq!(drive.seen().1, vec![Duration::from_micros(250)]);
+    }
+
+    /// `HoldDrive` is not `Send`, so its drop clears the slot of the thread that armed it.
+    #[test]
+    fn the_hold_drive_stays_on_its_thread() {
+        let _env_read = crate::test_env_read_lock();
+        trait AmbiguousIfSend<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        let _ = <HoldDrive as AmbiguousIfSend<_>>::some_item;
     }
 }
