@@ -230,7 +230,7 @@ struct HoldClock {
     offset: Duration,
     reads: usize,
     steps: Vec<Duration>,
-    /// After this many recorded steps, `HOLD_CLOCK` expires the bound of `ticket`.
+    /// `HOLD_CLOCK` expires the bound of `ticket` after this many steps.
     expire: Option<(usize, Ticket)>,
 }
 
@@ -354,6 +354,7 @@ impl HoldDrive {
         Self(std::marker::PhantomData)
     }
 
+    /// Expires the bound of `ticket` once the drive records `steps` steps.
     fn expire_after(&self, steps: usize, ticket: Ticket) {
         HOLD_CLOCK.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -362,6 +363,7 @@ impl HoldDrive {
         });
     }
 
+    /// The fake clock reads and the recorded steps so far.
     fn seen(&self) -> (usize, Vec<Duration>) {
         HOLD_CLOCK.with(|slot| {
             let guard = slot.borrow();
@@ -834,7 +836,8 @@ mod tests {
         assert!(elapsed < HOLD_LIMIT, "elapsed {elapsed:?}");
     }
 
-    /// An empty slot gives the real sleeper the whole step, and an armed slot records it instead.
+    /// An empty slot gives the real sleeper the whole step.
+    /// An armed slot records the step instead.
     #[test]
     fn an_empty_hold_slot_sleeps_the_whole_step() {
         let _env_read = crate::test_env_read_lock();
@@ -848,7 +851,8 @@ mod tests {
         assert_eq!(drive.seen().1, vec![Duration::from_micros(250)]);
     }
 
-    /// `HoldDrive` is not `Send`, so its drop clears the slot of the thread that armed it.
+    /// `HoldDrive` is not `Send`, so it drops on the thread that armed it.
+    /// That drop clears the slot of that thread.
     #[test]
     fn the_hold_drive_stays_on_its_thread() {
         let _env_read = crate::test_env_read_lock();
@@ -858,5 +862,43 @@ mod tests {
         impl<T: ?Sized> AmbiguousIfSend<()> for T {}
         impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
         let _ = <HoldDrive as AmbiguousIfSend<_>>::some_item;
+    }
+
+    /// The fake clock passes `HOLD_STEP_CAP` reads and panics on the next.
+    #[test]
+    fn the_clock_cap_passes_hold_step_cap_reads_and_stops_the_next() {
+        let _env_read = crate::test_env_read_lock();
+        let mut reads = 0;
+        for _ in 0..HOLD_STEP_CAP {
+            count_read(&mut reads);
+        }
+        assert_eq!(reads, HOLD_STEP_CAP);
+        let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            count_read(&mut reads);
+        }));
+        let payload = over.expect_err("a read past the cap");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(format!("clock cap {}", HOLD_STEP_CAP + 1).as_str())
+        );
+    }
+
+    /// `record_step` passes `HOLD_STEP_CAP` steps and panics on the next.
+    #[test]
+    fn the_step_cap_passes_hold_step_cap_steps_and_stops_the_next() {
+        let _env_read = crate::test_env_read_lock();
+        let mut steps = Vec::new();
+        for _ in 0..HOLD_STEP_CAP {
+            record_step(&mut steps, Duration::from_millis(1));
+        }
+        assert_eq!(steps.len(), HOLD_STEP_CAP);
+        let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            record_step(&mut steps, Duration::from_millis(1));
+        }));
+        let payload = over.expect_err("a step past the cap");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(format!("step cap {}", HOLD_STEP_CAP + 1).as_str())
+        );
     }
 }
