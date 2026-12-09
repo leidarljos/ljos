@@ -15,7 +15,7 @@ Terms used below: Model Context Protocol (MCP), trusted computing base (TCB), he
 
 ### Fixes
 
-- Avoid resolving `seat_name()` per atom while recording workspace listing origins, short-circuit `seat_resolve` rules lazily, avoid double-reading `/proc` in hook ancestry walks, remove the unbounded retry in `failure_note`, and arm the context-event deadline watchdog for `PostToolUseFailure` so large packs no longer time out the hook.
+- Memoize hook seat resolution, read `/proc` ancestry and loopback listener tables once, defer token-sidecar indexing and score directly over the raw sidecar, cache a compact versioned `-rows.json` listing sidecar, remove the unbounded retry in `failure_note`, and arm the context-event deadline watchdog for `PostToolUseFailure` so large packs no longer time out the hook.
 - Preserve the working directory when probing `init` and `--in-repo` commands, and probe `ljos-policyd --help` before sending Cap'n Proto input over stdin. ([#119](https://github.com/leidarljos/ljos/pull/119))
 - `ljos sitting` prints the busy line when a pack call timed out or went quiet.
   Time `doctor_seat` spends on the listing clock stays out of that line.

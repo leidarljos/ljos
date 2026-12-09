@@ -5323,8 +5323,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         }
     };
     let _wall = ljos_cli::arm_hook_wall_budget();
-    ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
+    let _seat_memo = ljos_cli::HookSeatMemo::enter();
     if let Some(runner) = runner.as_deref() {
+        ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
         if !ljos_cli::runner_hooks::is_runner(runner) {
             anyhow::bail!(
                 "hook: no runner {runner:?}; --runner takes {}",
@@ -5349,8 +5350,22 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if !prompt {
         ljos_cli::hook_timed("arm_gate", || ljos_cli::arm_gate(&input, event.as_deref()));
     }
+    let before_bind = (
+        ljos_cli::call_cursor_conversation(),
+        std::env::var_os("LJOS_HARNESS_SESSION"),
+        std::env::var_os("LJOS_SESSION_ID"),
+    );
     ljos_cli::bind_hook_call(&input, &mut call);
     ljos_cli::ballot_sig::export_hook_session(call.session.as_deref());
+    let after_bind = (
+        ljos_cli::call_cursor_conversation(),
+        std::env::var_os("LJOS_HARNESS_SESSION"),
+        std::env::var_os("LJOS_SESSION_ID"),
+    );
+    if after_bind != before_bind {
+        ljos_cli::HookSeatMemo::invalidate();
+    }
+    ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
     if ljos_cli::subagent::note_hook_call(&input, &call.event) {
         // the editor harness blocks a permission hook that prints nothing.
         // A seat tool named mcp__SERVER__ljos_NAME is that hook
@@ -5402,6 +5417,10 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         }
         return Ok(());
     }
+    // A hook answers within the runner's timeout: lookups that walk
+    // the whole tracker are skipped from here on.
+    // SAFETY: single-threaded here, before spawning the deadline thread.
+    unsafe { std::env::set_var("LJOS_IN_HOOK", "1") };
     if matches!(
         call.event.as_str(),
         "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure"
@@ -5417,10 +5436,6 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             std::process::exit(0);
         });
     }
-    // A hook answers within the runner's timeout: lookups that walk
-    // the whole tracker are skipped from here on.
-    // SAFETY: single-threaded here, before anything reads the environment.
-    unsafe { std::env::set_var("LJOS_IN_HOOK", "1") };
     let _pack_clock = ljos_cli::arm_hook_pack();
     let _side_bound = ljos_cli::arm_side_bound(&call);
     let (subagent, stop_active, agent) = ljos_cli::hook_subagent(&input);

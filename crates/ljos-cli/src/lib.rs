@@ -2945,20 +2945,29 @@ fn stamp_env() -> Vec<(String, String)> {
 fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
     let chain = ancestry();
     let mut stop = chain.len();
+    let mut ancestor_envs: Vec<Option<Vec<(String, String)>>> = Vec::with_capacity(chain.len());
     for (i, (pid, comm)) in chain.iter().enumerate() {
         if *pid <= 1 || is_session(comm) || matches!(comm.as_str(), "ljos" | "ljos-mcp") {
             stop = i;
             break;
         }
         let Some(env) = proc_tree::environ(*pid) else {
+            ancestor_envs.push(None);
             continue;
         };
         if !same_runtime_dir(&env) {
             stop = i;
             break;
         }
+        ancestor_envs.push(Some(env));
     }
     let active = &chain[..stop];
+    let env_of = |pid: u32| -> Option<Vec<(String, String)>> {
+        active
+            .iter()
+            .position(|(p, _)| *p == pid)
+            .and_then(|idx| ancestor_envs.get(idx).and_then(Clone::clone))
+    };
     let is_shell = |comm: &str| {
         matches!(
             comm,
@@ -2966,14 +2975,14 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
         )
     };
     let stamped_id = |pid: u32| {
-        let env = clean_shell_environ(proc_tree::environ(pid)?, false);
+        let env = clean_shell_environ(env_of(pid)?, false);
         let has = env
             .iter()
             .any(|(k, v)| runner_session_var(k, v) && usable_session_id(v).is_some());
         has.then_some(env)
     };
     let stamped_mark = |pid: u32| {
-        let env = clean_shell_environ(proc_tree::environ(pid)?, false);
+        let env = clean_shell_environ(env_of(pid)?, false);
         let has = env.iter().any(|(k, _)| k == "CURSOR_AGENT");
         has.then_some(env)
     };
@@ -2986,7 +2995,7 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
                 .iter()
                 .take_while(|(pid, comm)| !is_harness_process(*pid, comm) && comm != "node")
                 .any(|(pid, _)| stamped_id(*pid).is_some());
-            let git_env = proc_tree::environ(active[git_at].0);
+            let git_env = env_of(active[git_at].0);
             // When `bash -c '<cmd>'` or `zsh -c '<cmd>'` execs `<cmd>`
             // directly, the shell leaves `_=<path-to-cmd>` after `SHLVL`
             // (or `/bin/sh` leaves no `_`). In contrast, `python3 -c
@@ -3042,7 +3051,8 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
         }
         None => (0, true, false),
     };
-    let self_clean = proc_tree::environ(std::process::id()).map(|e| clean_shell_environ(e, true));
+    let self_raw = proc_tree::environ(std::process::id());
+    let self_clean = self_raw.clone().map(|e| clean_shell_environ(e, true));
     let self_has_id = git_exec_ok
         && self_clean.as_ref().is_some_and(|env| {
             env.iter()
@@ -3053,7 +3063,7 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
     let mut mark_only = None;
     for (i, (pid, comm)) in active[start..].iter().enumerate() {
         let env_opt = if i == 0 && start_is_git {
-            proc_tree::environ(*pid).filter(|env| {
+            env_of(*pid).filter(|env| {
                 env.iter()
                     .any(|(k, v)| runner_session_var(k, v) && usable_session_id(v).is_some())
             })
@@ -3063,7 +3073,7 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
             // and this conversation would sit as that one. The id on the
             // shell is the conversation. An id on `ljos` itself is not
             // read here.
-            proc_tree::environ(*pid).filter(|env| {
+            env_of(*pid).filter(|env| {
                 env.iter()
                     .any(|(k, v)| runner_session_var(k, v) && usable_session_id(v).is_some())
             })
@@ -3108,7 +3118,7 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
         let find_key = |key: &str| {
             active
                 .iter()
-                .filter_map(|(pid, _)| proc_tree::environ(*pid))
+                .filter_map(|(pid, _)| env_of(*pid))
                 .chain(std::iter::once_with(|| env_vars().collect()))
                 .find_map(|env| {
                     env.into_iter()
@@ -3144,9 +3154,7 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
     // `bash -c 'ljos ...'` execs ljos in place of the shell, so the shell
     // that carried the stamp is this process: an ancestor that only marks
     // a runner does not outrank the id this process was started with.
-    if self_has_id
-        && proc_tree::environ(std::process::id()).is_some_and(|env| shell_execed_self(&env))
-    {
+    if self_has_id && self_raw.as_ref().is_some_and(|env| shell_execed_self(env)) {
         return None;
     }
     if let Some(env) = mark_only {
@@ -5052,6 +5060,44 @@ fn warn_seat_disagreement() {
 /// ([`holder_for_session`]), so MCP sitting and CLI sitting of one
 /// conversation are one occupancy name.
 ///
+/// Cache [`whoami`] for the lifetime of one bound hook run so a single
+/// short-lived hook process does not re-walk `/proc` or re-read
+/// `seat-writes.log` on every `seat_name()` call.
+static HOOK_SEAT_MEMO: std::sync::Mutex<Option<Option<Seat>>> = std::sync::Mutex::new(None);
+
+/// Guard that caches [`whoami`] while alive and clears the cache on drop.
+pub struct HookSeatMemo;
+
+impl HookSeatMemo {
+    #[must_use]
+    pub fn enter() -> Self {
+        *HOOK_SEAT_MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
+        Self
+    }
+
+    /// Clear any cached seat while keeping memoization active (used when
+    /// hook call binding changes the session or conversation identity).
+    pub fn invalidate() {
+        if let Some(slot) = HOOK_SEAT_MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for HookSeatMemo {
+    fn drop(&mut self) {
+        *HOOK_SEAT_MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// A harness default (`claude`, `codex`, `cursor`, and the same names
 /// from a runner variable) is not shared by two live sessions. With
 /// `LJOS_SEAT` unset, the seat is that runner plus [`session_tag`] of the
@@ -5060,6 +5106,13 @@ fn warn_seat_disagreement() {
 pub fn whoami() -> Seat {
     if let Some(seat) = call_seat_now() {
         return seat;
+    }
+    if let Some(Some(cached)) = HOOK_SEAT_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return cached.clone();
     }
     let seat = whoami_resolved();
     let seat = if named_var("LJOS_SEAT").is_some() || seat_resolve::cli_seat_flag().is_some() {
@@ -5071,6 +5124,13 @@ pub fn whoami() -> Seat {
     // nothing named a seat. A session id replaces that name, so the line
     // waits until here and names the seat the write actually uses.
     seat_resolve::announce_unknown(&seat);
+    if let Some(slot) = HOOK_SEAT_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        *slot = Some(seat.clone());
+    }
     seat
 }
 
@@ -11303,7 +11363,9 @@ pub(crate) fn singular_in(w: &mut String) {
 /// Remembered per text ([`text_memo`]): the match tokens, the cue terms
 /// and the abbreviation check each ask it of the same claim.
 fn prompt_words(text: &str) -> Tokens {
-    text_memo(&PROMPT_WORDS_MEMO, text, prompt_words_of)
+    text_memo(&PROMPT_WORDS_MEMO, text, |t| {
+        sidecar_tokens(t, SidecarField::PromptWords).unwrap_or_else(|| prompt_words_of(t))
+    })
 }
 
 /// The lowercase case-separated parts of one alphanumeric run.
@@ -11490,12 +11552,13 @@ fn alias_words(text: &str, claim: bool) -> Vec<String> {
 /// without a plural of [`RULE_WORDS`] (`keeps`), plus the alias groups
 /// each names.
 fn cue_terms(text: &str, claim: bool) -> Tokens {
-    let memo = if claim {
-        &CLAIM_TERMS_MEMO
+    if claim {
+        text_memo(&CLAIM_TERMS_MEMO, text, |t| {
+            sidecar_tokens(t, SidecarField::ClaimTerms).unwrap_or_else(|| cue_terms_of(t, true))
+        })
     } else {
-        &CUE_TERMS_MEMO
-    };
-    text_memo(memo, text, |t| cue_terms_of(t, claim))
+        text_memo(&CUE_TERMS_MEMO, text, |t| cue_terms_of(t, false))
+    }
 }
 
 fn cue_terms_of(text: &str, claim: bool) -> Vec<String> {
@@ -11583,6 +11646,68 @@ static CLAIM_TERMS_MEMO: std::sync::LazyLock<TextMemo> =
     std::sync::LazyLock::new(TextMemo::default);
 static CUE_TERMS_MEMO: std::sync::LazyLock<TextMemo> = std::sync::LazyLock::new(TextMemo::default);
 
+/// Byte ranges of one atom's pre-computed tokens inside [`RawSidecar::raw`]:
+/// `word-stream`, `acronyms`, and `claim-terms` from `*-tokens.txt`.
+#[derive(Clone, Copy)]
+struct SidecarRanges {
+    words: (usize, usize),
+    acronyms: (usize, usize),
+    terms: (usize, usize),
+}
+
+/// Raw `*-tokens.txt` sidecar kept in one `Arc<String>` and indexed by claim
+/// text so full-listing lexical scoring reads token slices without allocating
+/// hundreds of thousands of per-token `String`s up front.
+struct RawSidecar {
+    raw: std::sync::Arc<String>,
+    by_text: std::collections::HashMap<String, SidecarRanges>,
+}
+
+static RAW_SIDECAR: std::sync::Mutex<Option<std::sync::Arc<RawSidecar>>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Clone, Copy)]
+enum SidecarField {
+    PromptWords,
+    PhraseAcronyms,
+    ClaimTerms,
+    MatchStream,
+}
+
+fn raw_sidecar_snapshot() -> Option<std::sync::Arc<RawSidecar>> {
+    RAW_SIDECAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(std::sync::Arc::clone)
+}
+
+fn sidecar_tokens(text: &str, field: SidecarField) -> Option<Vec<String>> {
+    let sc = raw_sidecar_snapshot()?;
+    let ranges = *sc.by_text.get(text)?;
+    let split = |(s, e): (usize, usize)| -> Vec<String> {
+        sc.raw[s..e]
+            .split(' ')
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    Some(match field {
+        SidecarField::PromptWords => {
+            let mut words = split(ranges.words);
+            words.dedup();
+            words
+        }
+        SidecarField::PhraseAcronyms => split(ranges.acronyms),
+        SidecarField::ClaimTerms => split(ranges.terms),
+        SidecarField::MatchStream => {
+            let words = split(ranges.words);
+            let acronyms = split(ranges.acronyms);
+            stream_with(words, &acronyms)
+        }
+    })
+}
+
 /// Put a value computed elsewhere into a text memo.
 fn seed_text_memo(memo: &TextMemo, text: &str, value: Vec<String>) {
     const TEXT_MEMO_CAP: usize = 20_000;
@@ -11621,7 +11746,9 @@ fn text_memo(memo: &TextMemo, text: &str, compute: impl FnOnce(&str) -> Vec<Stri
 /// them is left alone, so `add lodash dependency` does not become a token.
 /// Remembered per text ([`text_memo`]).
 fn phrase_acronyms(text: &str) -> Tokens {
-    text_memo(&PHRASE_ACRONYMS_MEMO, text, phrase_acronyms_of)
+    text_memo(&PHRASE_ACRONYMS_MEMO, text, |t| {
+        sidecar_tokens(t, SidecarField::PhraseAcronyms).unwrap_or_else(|| phrase_acronyms_of(t))
+    })
 }
 
 fn phrase_acronyms_of(text: &str) -> Vec<String> {
@@ -11679,7 +11806,9 @@ fn match_tokens_of(text: &str) -> Vec<String> {
 /// [`match_tokens`] with repeated words retained for term frequency.
 /// Sorting keeps equal words together for [`document_frequency`].
 fn match_token_stream(text: &str) -> Tokens {
-    text_memo(&MATCH_STREAM_MEMO, text, match_token_stream_of)
+    text_memo(&MATCH_STREAM_MEMO, text, |t| {
+        sidecar_tokens(t, SidecarField::MatchStream).unwrap_or_else(|| match_token_stream_of(t))
+    })
 }
 
 fn match_token_stream_of(text: &str) -> Vec<String> {
@@ -12483,6 +12612,22 @@ fn lexical_prompt_mask(texts: &[&str], cue: &str) -> Vec<bool> {
 /// fused score adds recency on each ballot and then multiplies by
 /// retrievability, so this is the score that does not read the clock.
 fn lexical_match_scores(texts: &[&str], cue: &str) -> Vec<f64> {
+    if let Some(sc) = raw_sidecar_snapshot() {
+        let mut ranges = Vec::with_capacity(texts.len());
+        let mut all_present = !texts.is_empty();
+        for text in texts {
+            match sc.by_text.get(*text) {
+                Some(&r) => ranges.push(r),
+                None => {
+                    all_present = false;
+                    break;
+                }
+            }
+        }
+        if all_present {
+            return lexical_match_scores_sidecar(&sc.raw, &ranges, cue);
+        }
+    }
     let docs: Vec<Tokens> = texts.iter().map(|text| match_token_stream(text)).collect();
     let bm25 = bm25_for_cue(&docs, cue);
     texts
@@ -12496,6 +12641,184 @@ fn lexical_match_scores(texts: &[&str], cue: &str) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+/// [`lexical_match_scores`] directly over [`RawSidecar`] byte slices so
+/// full-listing scoring does not allocate token vectors or lock global text
+/// memos for rows that do not match the cue.
+fn lexical_match_scores_sidecar(raw: &str, ranges: &[SidecarRanges], cue: &str) -> Vec<f64> {
+    let n = ranges.len();
+    let query = match_tokens(cue);
+    let bm25: Vec<f64> = if query.is_empty() || n == 0 {
+        vec![0.0; n]
+    } else {
+        let qmap: std::collections::HashMap<&str, usize> = query
+            .iter()
+            .enumerate()
+            .map(|(qi, term)| (term.as_str(), qi))
+            .collect();
+        let mut df = vec![0usize; query.len()];
+        let mut doc_dl = Vec::with_capacity(n);
+        let mut total_dl = 0usize;
+        let mut doc_hits: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+        let mut counts = vec![0u32; query.len()];
+        let mut touched: Vec<usize> = Vec::with_capacity(query.len());
+        for (i, r) in ranges.iter().enumerate() {
+            let mut dl = 0usize;
+            for tok in raw[r.words.0..r.words.1]
+                .split(' ')
+                .chain(raw[r.acronyms.0..r.acronyms.1].split(' '))
+            {
+                if tok.is_empty() {
+                    continue;
+                }
+                dl += 1;
+                if let Some(&qi) = qmap.get(tok) {
+                    if counts[qi] == 0 {
+                        touched.push(qi);
+                    }
+                    counts[qi] += 1;
+                }
+            }
+            doc_dl.push(dl);
+            total_dl += dl;
+            if !touched.is_empty() {
+                touched.sort_unstable();
+                let mut row_hits = Vec::with_capacity(touched.len());
+                for &qi in &touched {
+                    df[qi] += 1;
+                    row_hits.push((qi, counts[qi]));
+                    counts[qi] = 0;
+                }
+                touched.clear();
+                doc_hits[i] = row_hits;
+            }
+        }
+        let avgdl = (total_dl as f64 / n as f64).max(1.0);
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let idf: Vec<f64> = df
+            .iter()
+            .map(|&docs_with| {
+                if docs_with == 0 {
+                    0.0
+                } else {
+                    ((n as f64 - docs_with as f64 + 0.5) / (docs_with as f64 + 0.5) + 1.0).ln()
+                }
+            })
+            .collect();
+        doc_hits
+            .iter()
+            .enumerate()
+            .map(|(i, row_hits)| {
+                if row_hits.is_empty() {
+                    return 0.0;
+                }
+                let dl = doc_dl[i] as f64;
+                row_hits
+                    .iter()
+                    .map(|&(qi, freq)| {
+                        let freq = f64::from(freq);
+                        let norm = freq * (K1 + 1.0) / (freq + K1 * (1.0 - B + B * dl / avgdl));
+                        idf[qi] * norm
+                    })
+                    .sum()
+            })
+            .collect()
+    };
+
+    let cue_words = prompt_words(cue);
+    let cue_acronyms = phrase_acronyms(cue);
+    let cue_want = cue_terms(cue, false);
+    let cue_words_set: std::collections::HashSet<&str> =
+        cue_words.iter().map(String::as_str).collect();
+    let cue_acronyms_set: std::collections::HashSet<&str> =
+        cue_acronyms.iter().map(String::as_str).collect();
+    let mut cue_want_plain: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut cue_want_alias: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for w in cue_want.iter() {
+        if w.starts_with("alias:") {
+            cue_want_alias.insert(w.as_str());
+        } else {
+            cue_want_plain.insert(w.as_str());
+        }
+    }
+    let cue_plain = cue_want_plain.len();
+    let mut cue_cov_terms = cue_want.to_vec();
+    cue_cov_terms.extend_from_slice(&cue_acronyms);
+    cue_cov_terms.sort_unstable();
+    cue_cov_terms.dedup();
+    let cue_cov_map: std::collections::HashMap<&str, usize> = cue_cov_terms
+        .iter()
+        .enumerate()
+        .map(|(idx, term)| (term.as_str(), idx))
+        .collect();
+    let mut cov_seen = vec![false; cue_cov_map.len()];
+
+    let mut out = Vec::with_capacity(n);
+    for (i, r) in ranges.iter().enumerate() {
+        let words_s = &raw[r.words.0..r.words.1];
+        let acro_s = &raw[r.acronyms.0..r.acronyms.1];
+        let terms_s = &raw[r.terms.0..r.terms.1];
+        let abbrev = (!cue_acronyms_set.is_empty()
+            && words_s
+                .split(' ')
+                .any(|w| !w.is_empty() && cue_acronyms_set.contains(w)))
+            || (!cue_words_set.is_empty()
+                && acro_s
+                    .split(' ')
+                    .any(|a| !a.is_empty() && cue_words_set.contains(a)));
+        let subject = if abbrev {
+            true
+        } else if cue_want.is_empty() {
+            false
+        } else {
+            let mut plain = 0usize;
+            let mut alias = false;
+            let mut prev = "";
+            for term in terms_s.split(' ') {
+                if term.is_empty() || term == prev {
+                    continue;
+                }
+                prev = term;
+                if !cue_want_alias.is_empty() && cue_want_alias.contains(term) {
+                    alias = true;
+                    break;
+                }
+                if cue_want_plain.contains(term) {
+                    plain += 1;
+                    if plain >= 2 || cue_plain <= 2 {
+                        break;
+                    }
+                }
+            }
+            alias || (plain > 0 && (plain >= 2 || cue_plain <= 2))
+        };
+        if subject {
+            let cov = if cue_cov_map.is_empty() {
+                0.0
+            } else {
+                let mut shared = 0usize;
+                for tok in terms_s.split(' ').chain(acro_s.split(' ')) {
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(&idx) = cue_cov_map.get(tok) {
+                        if !cov_seen[idx] {
+                            cov_seen[idx] = true;
+                            shared += 1;
+                        }
+                    }
+                }
+                cov_seen.fill(false);
+                shared as f64 / cue_cov_map.len() as f64
+            };
+            out.push(0.5 + 0.5 * cov);
+        } else {
+            out.push(0.5 * bm25[i] / (1.0 + bm25[i]));
+        }
+    }
+    out
 }
 
 /// How many hits a search asks the pack for, per hit it may show, so the
@@ -18595,11 +18918,14 @@ fn rank_rows(atoms: SharedRows, cue: &str, limit: usize) -> Vec<(Value, f64)> {
     let asked = pack_words(cue);
     let texts: Vec<&str> = atoms.iter().map(atom_text).collect();
     let scores = lexical_match_scores(&texts, cue);
+    // `lexical_match_scores` assigns `0.5 + 0.5 * coverage >= 0.5` iff
+    // `names_the_subject(text, cue)` is true and `0.5 * bm25 / (1 + bm25) < 0.5`
+    // otherwise, so checking `scores[i] >= 0.5` avoids re-tokenizing every
+    // matching claim through `names_the_subject`.
     let mut order: Vec<usize> = (0..atoms.len())
         .filter(|&i| {
             scores[i] > 0.0
-                && (names_the_subject(texts[i], cue)
-                    || pack_word_seq(texts[i]).any(|w| asked.contains(&w)))
+                && (scores[i] >= 0.5 || pack_word_seq(texts[i]).any(|w| asked.contains(&w)))
         })
         .collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
@@ -18933,14 +19259,16 @@ fn port_listening(port: u16) -> Option<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
-            .iter()
-            .filter_map(|path| std::fs::read_to_string(path).ok())
-            .collect();
-        if tables.is_empty() {
-            return None;
+        let mut saw_table = false;
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(table) = std::fs::read_to_string(path) {
+                saw_table = true;
+                if listener_uid_in(&[table], port).is_some() {
+                    return Some(true);
+                }
+            }
         }
-        Some(listener_uid_in(&tables, port).is_some())
+        saw_table.then_some(false)
     }
     #[cfg(target_os = "macos")]
     {
@@ -22085,11 +22413,14 @@ pub fn per_user_pack_port(uid: u32) -> u16 {
 /// nothing listens there, or off Linux where the tables are not files.
 #[cfg(target_os = "linux")]
 fn listener_uid(port: u16) -> Option<u32> {
-    let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .collect();
-    listener_uid_in(&tables, port)
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(table) = std::fs::read_to_string(path) {
+            if let Some(uid) = listener_uid_in(&[table], port) {
+                return Some(uid);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -22230,10 +22561,11 @@ pub fn listener_uid_in(tables: &[String], port: u16) -> Option<u32> {
         .iter()
         .flat_map(|t| t.lines().skip(1))
         .find_map(|row| {
-            let cols: Vec<&str> = row.split_whitespace().collect();
-            let local = cols.get(1)?;
-            (local.ends_with(&want) && cols.get(3) == Some(&"0A"))
-                .then(|| cols.get(7)?.parse().ok())
+            let mut cols = row.split_whitespace();
+            let local = cols.nth(1)?;
+            let state = cols.nth(1)?;
+            (local.ends_with(&want) && state == "0A")
+                .then(|| cols.nth(3)?.parse().ok())
                 .flatten()
         })
 }
@@ -23767,14 +24099,18 @@ fn atoms_listed(
 
 /// The whole listing as [`Row`]s, with this seat's token when the
 /// check on the connection passed, and the result of that check.
+/// Does not eagerly seed the full-listing token sidecar; callers that
+/// score every listed row lexically use [`rows_read`].
 fn rows_listed(client: &PacksetClient, workspace: &str) -> Result<(SharedRows, bool)> {
-    listed_of(client, workspace, true, None, None, false)
+    listed_of(client, workspace, true, None, None, false, false)
 }
 
-/// [`rows_listed`] for a reader that names the person: an unproven
-/// listener's rows are an agent's, as [`atoms_read`] marks atoms.
+/// [`rows_listed`] for a reader that names the person and scores the
+/// whole listing lexically: seeds the token sidecar if not yet seeded,
+/// and marks an unproven listener's rows as an agent's, as [`atoms_read`]
+/// marks atoms.
 fn rows_read(client: &PacksetClient, workspace: &str) -> Result<SharedRows> {
-    let (rows, trusted) = rows_listed(client, workspace)?;
+    let (rows, trusted) = listed_of(client, workspace, true, None, None, false, true)?;
     if trusted {
         return Ok(rows);
     }
@@ -23855,6 +24191,10 @@ trait Listed: Claim + serde::de::DeserializeOwned + Sized + 'static {
     /// The atoms of the listing body `body` in this form, as
     /// [`Self::of_atoms`] gives those of [`body_atoms`].
     fn of_body(body: &str) -> serde_json::Result<Vec<Self>>;
+    /// The cached listing on disk at `path` under `stamp` for `seat`.
+    fn cached_from(path: &Path, stamp: &str, seat: &str) -> Option<(Vec<Self>, bool)> {
+        cached_listing(path, stamp, seat)
+    }
     /// The claim as an atom, for a reader that hands it on as one.
     fn atom(&self) -> Value;
 }
@@ -23883,6 +24223,15 @@ impl Listed for Row {
     }
     fn of_body(body: &str) -> serde_json::Result<Vec<Self>> {
         rows_of_body(body)
+    }
+    fn cached_from(path: &Path, stamp: &str, seat: &str) -> Option<(Vec<Self>, bool)> {
+        let sidecar = rows_sidecar_path(path);
+        if let Some(hit) = cached_rows(&sidecar, stamp, seat) {
+            return Some(hit);
+        }
+        let (rows, trusted) = cached_listing::<Row>(path, stamp, seat)?;
+        keep_rows(&sidecar, stamp, seat, &rows, trusted);
+        Some((rows, trusted))
     }
     fn atom(&self) -> Value {
         serde_json::to_value(self).unwrap_or_default()
@@ -24252,50 +24601,44 @@ pub(crate) fn forget_atom_listings() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    *ORIGINS_RECORDED
+    PENDING_TOKEN_SIDECAR
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *HELD_BY_ID
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    *RAW_SIDECAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// When this hook process last recorded the origin of every row of the
-/// listing ([`keep_origins_of`]). The pass over a few thousand rows ran
-/// once per search, twice a prompt, and between two searches of one hook
-/// the listing is the memo's: a write forgets this with the memo.
-static ORIGINS_RECORDED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Token sidecars deferred when a listing was loaded without full-listing
+/// lexical scoring (such as origin verification for search hits). A later
+/// [`rows_read`] on the same memo key drains and seeds it once.
+static PENDING_TOKEN_SIDECAR: std::sync::Mutex<Vec<(String, PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// The rows of the listing a hook last looked hits up in, by id, with
-/// that listing. The prompt's search and its reranked search look their
-/// hits up in the same one.
-type HeldById = Option<(SharedRows, std::sync::Arc<RowsById>)>;
-static HELD_BY_ID: std::sync::Mutex<HeldById> = std::sync::Mutex::new(None);
-
-type RowsById = std::collections::HashMap<String, usize>;
-
-/// The index of each row of `rows` by id, the first row of an id.
-fn held_by_id(rows: &SharedRows) -> std::sync::Arc<RowsById> {
-    let mut kept = HELD_BY_ID
+fn record_pending_tokens(key: &str, path: &Path, stamp: &str) {
+    let mut pending = PENDING_TOKEN_SIDECAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((held, by_id)) = kept.as_ref() {
-        if std::sync::Arc::ptr_eq(held, rows) {
-            return std::sync::Arc::clone(by_id);
+    pending.retain(|(k, _, _)| k != key);
+    pending.push((key.to_string(), path.to_path_buf(), stamp.to_string()));
+}
+
+fn drain_pending_tokens(key: &str, atoms: &[impl Claim]) {
+    let found = {
+        let mut pending = PENDING_TOKEN_SIDECAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .iter()
+            .position(|(k, _, _)| k == key)
+            .map(|i| pending.swap_remove(i))
+    };
+    if let Some((_, path, stamp)) = found {
+        if !seed_tokens(&path, &stamp, atoms) {
+            keep_tokens(&path, &stamp, atoms);
         }
     }
-    read_claims(rows.len());
-    let mut by_id = RowsById::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        if let Some(id) = row.field("id").and_then(Value::as_str) {
-            by_id.entry(id.to_string()).or_insert(i);
-        }
-    }
-    let by_id = std::sync::Arc::new(by_id);
-    if atoms_memo_on() {
-        *kept = Some((std::sync::Arc::clone(rows), std::sync::Arc::clone(&by_id)));
-    }
-    by_id
 }
 
 thread_local! {
@@ -24321,10 +24664,12 @@ fn atoms_listed_of(
     limit: Option<usize>,
     newest: bool,
 ) -> Result<(SharedAtoms, bool)> {
-    listed_of(client, workspace, token, kind, limit, newest)
+    listed_of(client, workspace, token, kind, limit, newest, false)
 }
 
-/// [`atoms_listed_of`] read into `T`.
+/// [`atoms_listed_of`] read into `T`. When `seed` is true, seeds or writes
+/// the full-listing token sidecar so full-listing lexical scoring avoids
+/// re-tokenizing every atom; callers that only check hit origins pass false.
 fn listed_of<T: Listed>(
     client: &PacksetClient,
     workspace: &str,
@@ -24332,6 +24677,7 @@ fn listed_of<T: Listed>(
     kind: Option<&str>,
     limit: Option<usize>,
     newest: bool,
+    seed: bool,
 ) -> Result<(std::sync::Arc<Vec<T>>, bool)> {
     let url = format!("{}/v1/atoms", client.base());
     let mut query = vec![("workspace", workspace), ("embedding", "omit")];
@@ -24359,6 +24705,11 @@ fn listed_of<T: Listed>(
         .as_deref()
         .and_then(|key| memo_listing(T::memo(), key))
     {
+        if seed {
+            if let Some(key) = memo_key.as_deref() {
+                drain_pending_tokens(key, &kept.0);
+            }
+        }
         return Ok(kept);
     }
     // Due reads atoms and recall reads rows. Both are the same listing.
@@ -24371,6 +24722,9 @@ fn listed_of<T: Listed>(
         let listed = T::of_atoms(std::sync::Arc::clone(&atoms));
         if let Some(key) = &memo_key {
             memo_keep(T::memo(), key, &listed, trusted);
+            if seed {
+                drain_pending_tokens(key, &listed);
+            }
         }
         return Ok((listed, trusted));
     }
@@ -24396,13 +24750,18 @@ fn listed_of<T: Listed>(
         .as_ref()
         .and_then(|_| listing_cache_path(workspace, token));
     if let (Some(path), Some(stamp)) = (&cache, &stamp) {
-        if let Some((atoms, trusted)) = cached_listing::<T>(path, stamp, &seat_name()) {
+        if let Some((atoms, trusted)) = T::cached_from(path, stamp, &seat_name()) {
             read_claims(atoms.len());
             // A listing kept before the sidecar existed, or by another
-            // version, has none that fits: this hook writes it through
-            // the memos it fills anyway.
-            if !seed_tokens(path, stamp, &atoms) {
-                keep_tokens(path, stamp, &atoms);
+            // version, has none that fits: a full-listing lexical reader
+            // writes it through the memos it fills anyway. Origin-only
+            // readers defer seeding until a lexical reader asks for rows.
+            if seed {
+                if !seed_tokens(path, stamp, &atoms) {
+                    keep_tokens(path, stamp, &atoms);
+                }
+            } else if let Some(key) = memo_key.as_deref() {
+                record_pending_tokens(key, path, stamp);
             }
             let atoms = std::sync::Arc::new(atoms);
             if let Some(key) = &memo_key {
@@ -24459,7 +24818,11 @@ fn listed_of<T: Listed>(
     read_claims(atoms.len());
     if let (Some(path), Some(stamp)) = (cache, stamp) {
         keep_listing(&path, &stamp, &atoms, answered.trusted);
-        keep_tokens(&path, &stamp, &atoms);
+        if seed {
+            keep_tokens(&path, &stamp, &atoms);
+        } else {
+            record_pending_tokens(key, &path, &stamp);
+        }
     }
     let atoms = std::sync::Arc::new(atoms);
     let listed = T::of_atoms(std::sync::Arc::clone(&atoms));
@@ -24601,7 +24964,9 @@ fn cached_listing<T: serde::de::DeserializeOwned>(
 }
 
 /// Keep `atoms` at `path` under `stamp`, through a temporary file, so a
-/// hook reading at the same time sees the old listing or the new.
+/// hook reading at the same time sees the old listing or the new. Also
+/// writes the compact [`Row`] sidecar beside it so warm hooks do not parse
+/// discarded fields (`links`, `prose`, `review`, `workspace`, ...).
 fn keep_listing(path: &Path, stamp: &str, atoms: &[Value], trusted: bool) {
     #[derive(serde::Serialize)]
     struct Kept<'a> {
@@ -24610,9 +24975,10 @@ fn keep_listing(path: &Path, stamp: &str, atoms: &[Value], trusted: bool) {
         trusted: bool,
         atoms: &'a [Value],
     }
+    let seat = seat_name();
     let Ok(doc) = serde_json::to_string(&Kept {
         stamp,
-        seat: seat_name(),
+        seat: seat.clone(),
         trusted,
         atoms,
     }) else {
@@ -24620,6 +24986,62 @@ fn keep_listing(path: &Path, stamp: &str, atoms: &[Value], trusted: bool) {
     };
     let Some(dir) = path.parent() else { return };
     let tmp = dir.join(format!(".listing-{}.tmp", std::process::id()));
+    if write_private_through(dir, &tmp, path, doc.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let rows: Vec<Row> = atoms.iter().map(Row::of).collect();
+    keep_rows(&rows_sidecar_path(path), stamp, &seat, &rows, trusted);
+}
+
+/// Beside the cached listing, `listing-<workspace>@<seat>-<who>-rows.json`:
+/// only the [`Row`] fields read by hooks, stamped with the pack stamp, seat
+/// and crate version so schema additions on upgrade cleanly fall back to
+/// the full listing.
+fn rows_sidecar_path(listing: &Path) -> PathBuf {
+    let name = listing
+        .file_name()
+        .map(|n| n.to_string_lossy().replace(".json", "-rows.json"))
+        .unwrap_or_else(|| "listing-rows.json".to_string());
+    listing.with_file_name(name)
+}
+
+fn cached_rows(path: &Path, stamp: &str, seat: &str) -> Option<(Vec<Row>, bool)> {
+    #[derive(serde::Deserialize)]
+    struct KeptRows {
+        stamp: String,
+        #[serde(default)]
+        seat: String,
+        #[serde(default)]
+        version: String,
+        trusted: bool,
+        atoms: Vec<Row>,
+    }
+    let text = private_file::read_private_file(path)?;
+    let kept: KeptRows = serde_json::from_str(&text).ok()?;
+    (kept.stamp == stamp && kept.seat == seat && kept.version == env!("CARGO_PKG_VERSION"))
+        .then_some((kept.atoms, kept.trusted))
+}
+
+fn keep_rows(path: &Path, stamp: &str, seat: &str, rows: &[Row], trusted: bool) {
+    #[derive(serde::Serialize)]
+    struct KeptRows<'a> {
+        stamp: &'a str,
+        seat: &'a str,
+        version: &'static str,
+        trusted: bool,
+        atoms: &'a [Row],
+    }
+    let Ok(doc) = serde_json::to_string(&KeptRows {
+        stamp,
+        seat,
+        version: env!("CARGO_PKG_VERSION"),
+        trusted,
+        atoms: rows,
+    }) else {
+        return;
+    };
+    let Some(dir) = path.parent() else { return };
+    let tmp = dir.join(format!(".rows-{}.tmp", std::process::id()));
     if write_private_through(dir, &tmp, path, doc.as_bytes()).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -24706,41 +25128,76 @@ fn keep_tokens(listing: &Path, stamp: &str, atoms: &[impl Claim]) {
     }
 }
 
-/// Seed the token memos from the sidecar written under `stamp` for these
-/// `atoms`, when it is there, is this version's, and has a line per atom.
-/// False when there is no such sidecar.
+/// Index the raw token sidecar written under `stamp` for these `atoms`,
+/// when it is there, is this version's, and has a line per atom. False
+/// when there is no such sidecar. Storing byte ranges into one `Arc<String>`
+/// lets [`lexical_match_scores`] and the lazy token memos read pre-computed
+/// tokens without eagerly allocating per-token `String`s for every atom.
 fn seed_tokens(listing: &Path, stamp: &str, atoms: &[impl Claim]) -> bool {
     let Some(text) = private_file::read_private_file(&tokens_sidecar_path(listing)) else {
         return false;
     };
-    let mut lines = text.lines();
-    if lines.next() != Some(tokens_header(stamp).as_str()) {
+    let bytes = text.as_bytes();
+    let header_end = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(bytes.len());
+    let header = text[..header_end].trim_end_matches('\r');
+    if header != tokens_header(stamp) {
         return false;
     }
-    let rows: Vec<&str> = lines.collect();
-    if rows.len() != atoms.len() {
+    let mut pos = (header_end + 1).min(bytes.len());
+    let mut line_ranges: Vec<(usize, usize)> = Vec::with_capacity(atoms.len());
+    while pos < bytes.len() {
+        let rel = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - pos);
+        let mut end = pos + rel;
+        if end > pos && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        line_ranges.push((pos, end));
+        pos += rel + 1;
+    }
+    if line_ranges.len() != atoms.len() {
         return false;
     }
-    let tokens = |field: &str| -> Vec<String> {
-        field
-            .split(' ')
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    for (atom, row) in atoms.iter().zip(rows) {
-        let mut fields = row.split('\t');
-        let (Some(words), Some(acronyms), Some(terms)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+    let mut by_text = std::collections::HashMap::with_capacity(atoms.len());
+    for (atom, (start, end)) in atoms.iter().zip(line_ranges) {
+        let line = &bytes[start..end];
+        let Some(t1) = line.iter().position(|&b| b == b'\t') else {
             continue;
         };
-        let text = atom_text(atom);
-        let acronyms = tokens(acronyms);
-        seed_words(text, tokens(words), &acronyms);
-        seed_text_memo(&PHRASE_ACRONYMS_MEMO, text, acronyms);
-        seed_text_memo(&CLAIM_TERMS_MEMO, text, tokens(terms));
+        let rest = &line[t1 + 1..];
+        let Some(t2) = rest.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let after_t2 = &rest[t2 + 1..];
+        let t3 = after_t2
+            .iter()
+            .position(|&b| b == b'\t')
+            .unwrap_or(after_t2.len());
+        let words = (start, start + t1);
+        let acronyms = (start + t1 + 1, start + t1 + 1 + t2);
+        let terms_start = start + t1 + 1 + t2 + 1;
+        let terms = (terms_start, terms_start + t3);
+        by_text.insert(
+            atom_text(atom).to_string(),
+            SidecarRanges {
+                words,
+                acronyms,
+                terms,
+            },
+        );
     }
+    *RAW_SIDECAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::sync::Arc::new(RawSidecar {
+            raw: std::sync::Arc::new(text),
+            by_text,
+        }));
     true
 }
 
@@ -58184,14 +58641,8 @@ fn record_listed_at(atom: &impl Claim, proven: bool, now: &str) {
 /// before: an older packsetd lists a stored row without its origin.
 #[cfg(test)]
 pub(crate) fn keep_origin(atom: &impl Claim) {
-    keep_origin_at(atom, &now_utc());
-}
-
-/// Record the stored origin of `atom` at `now`, for a pass over a
-/// listing that reads the clock once.
-fn keep_origin_at(atom: &impl Claim, now: &str) {
     if let Some(id) = atom.field("id").and_then(Value::as_str) {
-        record_held_at(id, atom, now);
+        record_held_at(id, atom, &now_utc());
     }
 }
 
@@ -58231,24 +58682,27 @@ fn keep_origins_of<'a>(
         }
     };
     let now = now_utc();
-    let recorded_lately = atoms_memo_on()
-        && ORIGINS_RECORDED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|at| at.elapsed() < ATOMS_MEMO);
-    if !recorded_lately {
-        read_claims(atoms.len());
-        atoms.iter().for_each(|atom| keep_origin_at(atom, &now));
-        if atoms_memo_on() {
-            *ORIGINS_RECORDED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(std::time::Instant::now());
+    // Look up only the hit ids in one pass (first row wins), avoiding both
+    // a full-listing HashMap allocation and thousands of mutex inserts for
+    // rows this search did not return.
+    let mut wanted: std::collections::HashMap<&str, Option<usize>> =
+        ids.iter().map(|&id| (id, None)).collect();
+    let mut remaining = wanted.len();
+    for (i, atom) in atoms.iter().enumerate() {
+        if let Some(id) = atom.field("id").and_then(Value::as_str) {
+            if let Some(slot) = wanted.get_mut(id) {
+                if slot.is_none() {
+                    *slot = Some(i);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
         }
     }
-    let held = held_by_id(&atoms);
     for id in ids {
-        match held.get(id).map(|&i| &atoms[i]) {
+        match wanted.get(id).and_then(|&idx| idx).map(|i| &atoms[i]) {
             Some(atom) => record_held_at(id, atom, &now),
             None => record_origin(id, None),
         }
@@ -65238,6 +65692,39 @@ mod tests {
                 "current seat's preference should be admitted after listing"
             );
         }
+    }
+
+    #[test]
+    fn hook_seat_memo_caches_whoami_until_drop() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let state = tempfile::tempdir().unwrap();
+        {
+            let _env = HoldEnv::set(&[
+                ("XDG_STATE_HOME", state.path().to_str().unwrap()),
+                ("LJOS_SEAT", "memo-alpha"),
+            ]);
+            let _memo = super::HookSeatMemo::enter();
+            assert_eq!(super::whoami().seat, "memo-alpha");
+            let _env2 = HoldEnv::set(&[
+                ("XDG_STATE_HOME", state.path().to_str().unwrap()),
+                ("LJOS_SEAT", "memo-beta"),
+            ]);
+            assert_eq!(
+                super::whoami().seat,
+                "memo-alpha",
+                "HookSeatMemo should return the cached seat while active"
+            );
+        }
+        let _env3 = HoldEnv::set(&[
+            ("XDG_STATE_HOME", state.path().to_str().unwrap()),
+            ("LJOS_SEAT", "memo-beta"),
+        ]);
+        assert_eq!(
+            super::whoami().seat,
+            "memo-beta",
+            "dropping HookSeatMemo should clear the cached seat"
+        );
     }
 
     /// A note's bracket label reads its true origin, not the forgeable
@@ -96877,6 +97364,139 @@ lesson, due yesterday, seat ada
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn rows_listed_defers_token_sidecar_until_rows_read() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        super::forget_atom_listings();
+        let root = tempfile::tempdir().unwrap();
+        let unique = "deferred-sidecar-unique-kiln-token-9841";
+        let atoms = vec![serde_json::json!({
+            "id": "defside000000000000000000000001",
+            "kind": "lesson",
+            "text": unique,
+            "origin": "user-declared",
+            "source": {"basis": "person"},
+        })];
+        let (url, _) = serve_http(move |req| {
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /v1/status") {
+                return (
+                    200,
+                    serde_json::json!({"last_write_ts": "2026-12-08T00:00:00Z"}).to_string(),
+                );
+            }
+            (404, r#"{"error":"unexpected"}"#.into())
+        });
+        let root_str = root.path().to_str().unwrap();
+        let _env = HoldEnv::set(&[
+            ("XDG_DATA_HOME", root_str),
+            ("PACKSET_HOME", root_str),
+            ("LJOS_SEAT", "bob"),
+            ("LJOS_IN_HOOK", "1"),
+            ("PACKSET_URL", &url),
+            ("PACKSET_WORKSPACE", "ws"),
+            ("PACKSET_TOKEN", ""),
+        ]);
+        let path = super::listing_cache_path("ws", true).unwrap();
+        super::keep_listing(&path, "2026-12-08T00:00:00Z", &atoms, false);
+        super::keep_tokens(&path, "2026-12-08T00:00:00Z", &atoms);
+        super::forget_atom_listings();
+        super::PROMPT_WORDS_MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(unique);
+
+        let client = crate::PacksetClient::new(&url);
+        let (rows, _) = super::rows_listed(&client, "ws").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            super::raw_sidecar_snapshot().is_none_or(|sc| !sc.by_text.contains_key(unique)),
+            "rows_listed should defer token sidecar indexing"
+        );
+
+        let rows2 = super::rows_read(&client, "ws").unwrap();
+        assert_eq!(rows2.len(), 1);
+        assert!(
+            super::raw_sidecar_snapshot().is_some_and(|sc| sc.by_text.contains_key(unique)),
+            "rows_read should drain and index the deferred token sidecar"
+        );
+        assert!(
+            !super::PROMPT_WORDS_MEMO
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(unique),
+            "indexing the raw sidecar should not eagerly allocate PROMPT_WORDS_MEMO entries"
+        );
+        super::forget_atom_listings();
+    }
+
+    #[test]
+    fn lexical_match_scores_sidecar_matches_reference() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        super::forget_atom_listings();
+        let root = tempfile::tempdir().unwrap();
+        let corpus = [
+            "Never run local cargo builds; submit Slurm jobs to the build cluster instead.",
+            "Conflict of interest disclosures must be filed before panel review.",
+            "Use pnpm rather than npm when adding workspace dependencies.",
+            "Always check glibc symbol version floors on Ubuntu 22.04 release artifacts.",
+            "Unrelated gardening notes about tomatoes and basil.",
+        ];
+        let atoms: Vec<Value> = corpus
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                serde_json::json!({
+                    "id": format!("sidecmp{i:025}"),
+                    "kind": "lesson",
+                    "text": text,
+                })
+            })
+            .collect();
+        let cues = [
+            "local cargo build failed on laptop",
+            "coi disclosure required",
+            "add lodash dependency with npm",
+            "glibc symbol floor release",
+            "completely unmatched query zzzqqq",
+        ];
+        let expected: Vec<Vec<f64>> = cues
+            .iter()
+            .map(|cue| super::lexical_match_scores(&corpus, cue))
+            .collect();
+
+        let listing = root.path().join("listing-cmp.json");
+        super::keep_tokens(&listing, "stamp-cmp", &atoms);
+        let rows: super::SharedRows =
+            std::sync::Arc::new(atoms.iter().map(super::Row::of).collect());
+        let expected_ranked: Vec<Vec<(Value, f64)>> = cues
+            .iter()
+            .map(|cue| super::rank_rows(std::sync::Arc::clone(&rows), cue, 3))
+            .collect();
+        assert!(super::seed_tokens(&listing, "stamp-cmp", &atoms));
+        for ((cue, want), want_ranked) in
+            cues.iter().zip(expected.iter()).zip(expected_ranked.iter())
+        {
+            let got = super::lexical_match_scores(&corpus, cue);
+            assert_eq!(got.len(), want.len(), "cue={cue}");
+            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-12,
+                    "cue={cue} row={i}: sidecar={g} reference={w}"
+                );
+            }
+            let got_ranked = super::rank_rows(std::sync::Arc::clone(&rows), cue, 3);
+            assert_eq!(got_ranked.len(), want_ranked.len(), "ranked cue={cue}");
+            for ((ga, gs), (wa, ws)) in got_ranked.iter().zip(want_ranked.iter()) {
+                assert_eq!(ga["id"], wa["id"], "ranked id cue={cue}");
+                assert!((gs - ws).abs() < 1e-12, "ranked score cue={cue}");
+            }
+        }
+        super::forget_atom_listings();
+    }
+
     /// Answers one scratch pack.
     ///
     /// `down` fails the listing. `refuse` and `attach` report packset
@@ -104125,6 +104745,20 @@ mod claim_chunks_tests {
             mode(&super::tokens_sidecar_path(&path)),
             0o600,
             "the token sidecar"
+        );
+        assert_eq!(
+            mode(&super::rows_sidecar_path(&path)),
+            0o600,
+            "the rows sidecar"
+        );
+        let (rows, trusted) =
+            <super::Row as super::Listed>::cached_from(&path, "stamp", &super::seat_name())
+                .expect("cached rows from sidecar");
+        assert!(!trusted);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].get("text").and_then(serde_json::Value::as_str),
+            Some("a kiln plan")
         );
     }
 

@@ -458,12 +458,24 @@ fn foreign_read(url: &str) -> bool {
         let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
             return false;
         };
-        let owners: Vec<u32> = ["/proc/net/tcp", "/proc/net/tcp6"]
-            .iter()
-            .filter_map(|table| std::fs::read_to_string(table).ok())
-            .flat_map(|text| listen_uids(&text, port))
-            .collect();
-        !owners.is_empty() && owners.iter().all(|uid| *uid != me)
+        let tables = if url.contains("[::1]") {
+            ["/proc/net/tcp6", "/proc/net/tcp"]
+        } else {
+            ["/proc/net/tcp", "/proc/net/tcp6"]
+        };
+        let mut saw_other = false;
+        for table in tables {
+            let Ok(text) = std::fs::read_to_string(table) else {
+                continue;
+            };
+            for uid in listen_uids_iter(&text, port) {
+                if uid == me {
+                    return false;
+                }
+                saw_other = true;
+            }
+        }
+        saw_other
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -486,22 +498,20 @@ fn loopback_port(url: &str) -> Option<u16> {
 }
 
 #[cfg(target_os = "linux")]
-fn listen_uids(table: &str, port: u16) -> Vec<u32> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.get(3) != Some(&"0A") {
-                return None;
-            }
-            let hex = fields.get(1)?.rsplit(':').next()?;
-            if u16::from_str_radix(hex, 16).ok()? != port {
-                return None;
-            }
-            fields.get(7)?.parse().ok()
-        })
-        .collect()
+fn listen_uids_iter(table: &str, port: u16) -> impl Iterator<Item = u32> + '_ {
+    table.lines().skip(1).filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        let local = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        if state != "0A" {
+            return None;
+        }
+        let hex = local.rsplit(':').next()?;
+        if u16::from_str_radix(hex, 16).ok()? != port {
+            return None;
+        }
+        fields.nth(3)?.parse().ok()
+    })
 }
 
 /// A memory write. Searches stay out of this lock: a seat still reads
