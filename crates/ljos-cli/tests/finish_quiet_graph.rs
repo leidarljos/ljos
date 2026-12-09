@@ -1300,3 +1300,98 @@ fn quiet_clear_finish() -> McpFinish {
         serde_json::json!({"seat": "ada", "issue": "demo-uqy6"}),
     )
 }
+
+/// `finish` on a claim this seat already has prints the local-claim line.
+/// The heading afterwards reads `* TODO`.
+/// The same seat adds no `took over from` line.
+#[test]
+fn a_quiet_graph_finish_for_the_same_seat_hands_the_heading_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = dir.path().join("tracker");
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let issues = project.join("issues.org");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        &issues,
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#C] Pick a codec
+:PROPERTIES:
+:ID:         demo-uqy6
+:CLAIMED_BY: ada
+:END:
+:LOGBOOK:
+- State \"STARTED\" from \"TODO\" [2026-12-08 Mon 00:00]
+:END:
+",
+    )
+    .unwrap();
+    script(dir.path(), "claimdag", "#!/bin/sh\nexec sleep 30\n");
+    script(
+        dir.path(),
+        "vissue",
+        "#!/bin/sh\ncase \"$1\" in\n  show) echo '{\"id\":\"demo-uqy6\",\"state\":\"STARTED\",\"title\":\"Pick a codec\",\"claimed_by\":\"ada\"}' ;;\nesac\nexit 0\n",
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    let started = std::time::Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "demo-uqy6"])
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("VISSUE_ROOT", &tracker)
+        .env("LJOS_SEAT", "ada")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        took < Duration::from_secs(15),
+        "finish waited {took:?}\n{text}"
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains(
+            "claim graph did not answer; the claim is in the tracker and reconciles later"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("took over from"), "{text}");
+    let org = std::fs::read_to_string(&issues).unwrap();
+    let heading = org.find("* ").map(|at| &org[at..]).unwrap_or(&org);
+    let first = heading.lines().next().unwrap_or("");
+    assert!(first.starts_with("* TODO"), "{org}");
+    assert!(!heading.contains(":CLAIMED_BY:"), "{org}");
+}

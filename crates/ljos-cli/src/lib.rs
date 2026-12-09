@@ -29593,7 +29593,8 @@ pub fn bind_playbook(issue: &str, name: &str) -> Result<()> {
         }
         // A stopped note may not be on the ticket. Caching the name would
         // report a bind the tracker never got.
-        Err(err) if tracker_stalled(&err) => Err(err),
+        // A tool call whose bound already failed did not send the note.
+        Err(err) if tracker_stalled(&err) || tool_bound::failure().is_some() => Err(err),
         Err(_) => write_playbook_cache(issue, name),
     }
 }
@@ -63258,15 +63259,29 @@ fn tracker_show_within(issue: &str, left: std::time::Duration) -> Option<Value> 
 ///
 /// The wait stays below the call cap, so [`cli_exits_on_stall`] returns
 /// the `show` stall instead of exiting, with or without a tool bound.
+/// It starts nothing once the wall is spent.
 fn sealed_show_within(issue: &str, left: std::time::Duration) -> Option<Value> {
-    let below_cap = call_deadline::timeout().saturating_sub(std::time::Duration::from_millis(1));
-    let wait = left.min(below_cap);
-    if wait < std::time::Duration::from_millis(1) {
-        return None;
-    }
+    let wait = sealed_show_wait(left)?;
     let _wall = arm_wall_budget_for(wait, "tracker read-back wall budget");
     let said = run_captured_within("vissue", &["show", issue, "--json"], None, wait).ok()?;
     serde_json::from_str(&said.stdout).ok()
+}
+
+/// `sealed_show_wait` is the wait for one sealed `vissue show`.
+/// `left` and the call cap less 1 ms both cap that wait.
+/// `wall_left` caps it too when that read is `Some`.
+/// The answer is `None` when the wait is under 1 ms.
+fn sealed_show_wait(left: std::time::Duration) -> Option<std::time::Duration> {
+    let below_cap = call_deadline::timeout().saturating_sub(std::time::Duration::from_millis(1));
+    let mut wait = left.min(below_cap);
+    if let Some(wall) = wall_left() {
+        wait = wait.min(wall);
+    }
+    if wait < std::time::Duration::from_millis(1) {
+        None
+    } else {
+        Some(wait)
+    }
 }
 
 /// How long one holder read may take. An armed wall or tool bound supplies
@@ -81384,6 +81399,62 @@ mod tests {
             None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bind_playbook` returns the recorded `claimdag timed out` failure.
+    /// A fresh `arm` with `failure` empty still stores `sit` on a refusal.
+    #[test]
+    fn a_spent_bound_returns_the_failure_and_skips_the_cache() {
+        let _guard = env_guard();
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let home = root.path().join("home");
+        let state = root.path().join("state");
+        let run = root.path().join("run");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        let log = root.path().join("vissue.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho refused >&2\nexit 1\n",
+            log.display()
+        );
+        crate::install_executable(&bin.join("vissue"), &script).unwrap();
+        let issue = "probe-qh29";
+        // SAFETY: `env_guard` is the environment lock for this test.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_STATE_HOME", &state);
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::remove_var("VISSUE_ROOT");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("LJOS_PROJECT");
+            std::env::remove_var("LJOS_IN_HOOK");
+            std::env::remove_var("LJOS_CALL_TIMEOUT");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+        }
+        disarm_wall();
+        tool_bound::disarm();
+        let bound = tool_bound::arm(std::time::Duration::from_secs(30));
+        tool_bound::mark_failed("claimdag timed out");
+        let err = with_fake_on_path(&bin, || bind_playbook(issue, "sit")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("claimdag timed out"), "{text}");
+        assert!(
+            !playbook_bind_path(issue).exists(),
+            "cache at {}",
+            playbook_bind_path(issue).display()
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logged.trim().is_empty(), "{logged}");
+        drop(bound);
+        tool_bound::disarm();
+        let _bound = tool_bound::arm(std::time::Duration::from_secs(30));
+        with_fake_on_path(&bin, || bind_playbook(issue, "sit")).unwrap();
+        let cached = std::fs::read_to_string(playbook_bind_path(issue)).unwrap();
+        assert_eq!(cached.trim(), "sit", "{cached}");
+        tool_bound::disarm();
     }
 
     /// A forecast is weighed on its ballot and never comes up for review.

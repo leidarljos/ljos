@@ -477,6 +477,90 @@ fn a_sealed_read_back_does_not_outlive_the_call() {
     );
 }
 
+/// `sealed_show_wait` returns `left` at 2 s with the wall disarmed.
+/// `arm_wall_budget_for` at `Duration::ZERO` makes the wait `None`.
+/// A live wall of 300 ms caps a 5 s `left` at 300 ms.
+#[test]
+fn sealed_show_wait_follows_the_armed_wall() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` is the environment lock for this test.
+    unsafe {
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+    }
+    assert_eq!(
+        super::sealed_show_wait(Duration::from_secs(2)),
+        Some(Duration::from_secs(2))
+    );
+    {
+        let _wall = super::arm_wall_budget_for(Duration::ZERO, "hook wall budget");
+        assert_eq!(super::sealed_show_wait(Duration::from_secs(5)), None);
+    }
+    let _wall = super::arm_wall_budget_for(Duration::from_millis(300), "hook wall budget");
+    let got = super::sealed_show_wait(Duration::from_secs(5)).expect("300 ms wall");
+    assert!(
+        got <= Duration::from_millis(300) && got >= Duration::from_millis(1),
+        "{got:?}"
+    );
+}
+
+/// A spent wall makes `tracker_show_within` return `None`.
+/// `tracker_show_within` returns before `vissue show` writes its pid.
+#[cfg(unix)]
+#[test]
+fn a_spent_wall_starts_no_sealed_show() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let show_pid = root.path().join("show.pid");
+    script(
+        &bin,
+        "vissue",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = show ]; then echo $$ > '{}'; fi\nexec sleep 30\n",
+            show_pid.display()
+        ),
+    );
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software/probe/issues/probe-b.sealed")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    put_dir_on_path(&bin);
+    // SAFETY: `env_guard` is the environment lock for this test.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::remove_var("ISSUE_ROOT");
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+    }
+    assert!(super::sealed_dir_for("probe-b").is_some(), "not sealed");
+    let _wall = super::arm_wall_budget_for(Duration::ZERO, "hook wall budget");
+    let started = Instant::now();
+    let got = super::tracker_show_within("probe-b", Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert!(got.is_none(), "{got:?}");
+    assert!(elapsed < Duration::from_secs(1), "show waited {elapsed:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    if show_pid.is_file() {
+        let raw = std::fs::read_to_string(&show_pid).unwrap_or_default();
+        let pid: i32 = raw.trim().parse().unwrap_or(0);
+        if pid > 0 {
+            // SAFETY: `SIGKILL` stops only the pid the stub wrote.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        panic!("`vissue show` {pid} started on a spent wall");
+    }
+}
+
 /// `capture_child` reads `remaining` once before `attempt_limit` and once inside it.
 /// The next read is the post-wait check.
 const CREATE_POST_WAIT_READ: usize = 3;
