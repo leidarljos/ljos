@@ -213,7 +213,7 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
     let mut last = String::from("push refused");
     for _ in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(deadline_line(&["push"], Duration::ZERO));
         }
         let out = push_once(dir);
@@ -223,7 +223,7 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(last);
         }
         if unreached(out.status, &said) {
@@ -255,7 +255,7 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(deadline_line(&["push"], Duration::ZERO));
         }
         if attempt > 0
@@ -263,13 +263,13 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
                 200 * u64::try_from(attempt).unwrap_or(1),
             ))
         {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(deadline_line(&["push"], Duration::ZERO));
         }
         if let Err(e) = integrate(dir) {
             last = e;
             if crate::call_deadline::stalled(&last) {
-                leave_clean(dir);
+                leave_clean_if_unlocked(dir);
                 return Err(last);
             }
             if not_reached(&last).is_some() {
@@ -278,10 +278,12 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
             if last.starts_with("fetch failed") {
                 continue;
             }
-            let _held = if push_until().is_some() {
+            let Some(_held) = (if push_until().is_some() {
                 crate::tracker_commit_lock_by(dir, Instant::now() + ABORT_ALLOWANCE)
             } else {
                 Some(crate::tracker_commit_lock(dir))
+            }) else {
+                return Err(last);
             };
             leave_clean(dir);
             return Err(last);
@@ -293,7 +295,7 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(last);
         }
         if unreached(out.status, &said) {
@@ -321,12 +323,12 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
     let owned = repo_root(start);
     let dir = owned.as_path();
     if push_spent() {
-        leave_clean(dir);
+        leave_clean_if_unlocked(dir);
         return Err(deadline_line(&["push"], Duration::ZERO));
     }
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
         }
         return Err(e);
     }
@@ -335,7 +337,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(deadline_line(&["push"], Duration::ZERO));
         }
         if attempt > 0
@@ -343,13 +345,13 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
                 200 * u64::try_from(attempt).unwrap_or(1),
             ))
         {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(deadline_line(&["push"], Duration::ZERO));
         }
         if let Err(e) = integrate_from(dir, remote, &onto) {
             last = e;
             if crate::call_deadline::stalled(&last) {
-                leave_clean(dir);
+                leave_clean_if_unlocked(dir);
                 return Err(last);
             }
             if not_reached(&last).is_some() {
@@ -359,7 +361,11 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
                 continue;
             }
             if push_until().is_some() {
-                let _held = crate::tracker_commit_lock_by(dir, Instant::now() + ABORT_ALLOWANCE);
+                let Some(_held) =
+                    crate::tracker_commit_lock_by(dir, Instant::now() + ABORT_ALLOWANCE)
+                else {
+                    return Err(last);
+                };
                 leave_clean(dir);
                 return Err(last);
             }
@@ -379,7 +385,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean(dir);
+            leave_clean_if_unlocked(dir);
             return Err(last);
         }
         if unreached(out.status, &said) {
@@ -684,7 +690,7 @@ fn integrate(dir: &Path) -> Result<(), String> {
 
 fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     if push_spent() {
-        leave_clean(dir);
+        leave_clean_if_unlocked(dir);
         return Err(deadline_line(&["fetch"], Duration::ZERO));
     }
     let fetched = git(dir, &["fetch", "-q", remote]);
@@ -693,11 +699,10 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     // fetch, which may wait on the network, is outside. The lock wait stops
     // at the push deadline when one is armed.
     if output_stalled(&fetched) {
-        leave_clean(dir);
+        leave_clean_if_unlocked(dir);
         return Err(first_line(&output_text(&fetched)));
     }
     let Some(_held) = held_lock(dir) else {
-        leave_clean(dir);
         return Err(deadline_line(&["push"], Duration::ZERO));
     };
     if !fetched.status.success() {
@@ -1110,9 +1115,20 @@ fn output_stalled(out: &Output) -> bool {
 ///
 /// The commands run under [`ABORT_ALLOWANCE`], which starts here, so a
 /// push deadline that has already passed still lets them finish.
+/// Callers must hold the tracker commit lock.
 fn leave_clean(dir: &Path) {
     let _ = abort_rebase(dir);
     let _ = abort_merge(dir);
+}
+
+/// Abort a leftover rebase or merge only when no other session holds the
+/// tracker commit lock. A stalling session must not abort another writer's
+/// active rebase or merge.
+fn leave_clean_if_unlocked(dir: &Path) {
+    let Some(_held) = crate::tracker_commit_lock_by(dir, Instant::now()) else {
+        return;
+    };
+    leave_clean(dir);
 }
 
 fn abort_rebase(dir: &Path) -> Result<(), String> {
@@ -3566,5 +3582,57 @@ body b
             String::from_utf8_lossy(&stopped.stderr)
         );
         dir
+    }
+
+    /// A push that stalls while another session holds the tracker commit lock
+    /// must not abort that holder's rebase in progress. Once the lock is
+    /// dropped, a spent deadline cleans up the orphaned rebase.
+    #[test]
+    fn a_stalled_push_does_not_abort_another_holders_rebase() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(rebase_in_progress(&repo));
+
+        let holder = crate::tracker_commit_lock(&repo);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the process instant can move back one second");
+        let err = {
+            let _deadline = PushDeadline::arm(expired);
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            rebase_in_progress(&repo),
+            "expired deadline aborted another holder's rebase"
+        );
+
+        let started = Instant::now();
+        let err = {
+            let _deadline = PushDeadline::arm(Instant::now() + Duration::from_millis(150));
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        let took = started.elapsed();
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            took < Duration::from_secs(3),
+            "lock-wait stall took {took:?}: {err}"
+        );
+        assert!(
+            rebase_in_progress(&repo),
+            "lock-wait stall aborted another holder's rebase"
+        );
+
+        drop(holder);
+        let err = {
+            let _deadline = PushDeadline::arm(expired);
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            !rebase_in_progress(&repo),
+            "orphaned rebase was not cleaned"
+        );
     }
 }
