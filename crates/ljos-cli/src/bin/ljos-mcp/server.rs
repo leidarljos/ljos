@@ -500,6 +500,7 @@ fn line_push_failed(line: &str) -> bool {
         || line.contains("push did not land")
         || line.contains("the push did not land")
         || line.contains("push not started")
+        || line.contains("push stalled")
         || line.contains("the follow-up stopped")
 }
 
@@ -6511,6 +6512,24 @@ tracker git: committed chore(issues): probe; the follow-up stopped and the check
             "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n";
         assert_eq!(
             finish_next_from(queued),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+    }
+
+    /// A `push stalled:` status line is a failed push and never reads as pushed.
+    #[test]
+    fn a_stalled_push_reads_as_a_failed_push() {
+        let _process = crate::process_lock();
+        let stalled = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): probe; push stalled: git did not answer in time; the push was not finished, so run it again\n";
+        assert_eq!(
+            finish_next_from(stalled),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+        let with_pushed_phrase = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): pushed to origin; push stalled: git did not answer in time; the push was not finished, so run it again\n";
+        assert_eq!(
+            finish_next_from(with_pushed_phrase),
             "next: the claim is released; the tracker push failed, see the lines above"
         );
     }

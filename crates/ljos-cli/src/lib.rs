@@ -42172,6 +42172,7 @@ const WRITE_TROUBLE: &[&str] = &[
     "deferred",
     "not started",
     "push queued",
+    "push stalled",
     "still running",
     "not reached",
     "warning:",
@@ -71016,6 +71017,15 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("queued"), "{shown}");
+        let quiet_phrase = format!(
+            "tracker git: committed chore(issues): nothing to commit; {}",
+            super::push_trouble(&stall)
+        );
+        let shown = super::present_write_line(&quiet_phrase).unwrap();
+        assert!(
+            shown.contains("the push stalled (git did not answer in time"),
+            "{shown}"
+        );
     }
 
     fn commit_count(root: &Path) -> usize {
