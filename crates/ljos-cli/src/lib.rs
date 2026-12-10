@@ -42154,6 +42154,7 @@ pub fn routine_git_line(line: &str) -> bool {
         "deferred",
         "not started",
         "push queued",
+        "push stalled",
         "still running",
         "not reached",
     ];
@@ -42301,6 +42302,12 @@ fn plain_write_line(line: &str) -> String {
         return say(
             "The tracker commit landed and the push not started, so run `ljos sync`.".into(),
         );
+    }
+    if let Some((_, why)) = body.split_once("push stalled:") {
+        let why = clip_why(why);
+        return say(format!(
+            "The tracker commit landed and the push stalled ({why}), so run `ljos sync`."
+        ));
     }
     if body.contains("push queued") {
         let why = body
@@ -52121,14 +52128,18 @@ fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()>
     sitting_budget_left("the tracker lock checks", total)
 }
 
-/// Whether `err` is a claim graph that did not answer in time. A missing
-/// binary is not this: that stays a real failure.
+/// Whether `err` is a claim graph that did not answer in time.
+/// A missing binary is not this: that stays a real failure.
+/// Only the claim-graph forms count, so `Connection timed out` and
+/// `git timed out` do not.
 fn graph_timed_out(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     if text.contains("not on PATH") || text.contains("not on path") {
         return false;
     }
-    call_deadline::stalled(&text) || text.contains("timed out") || text.contains("claim budget")
+    text.contains("claimdag timed out")
+        || text.contains("claim graph did not answer in ")
+        || text.contains("the claim graph is slow (")
 }
 
 /// Whether a finish takes the quiet-graph arm for `err`.
@@ -58184,7 +58195,7 @@ fn persist_one_tracker_file(
                     ),
                     None => {
                         record_push_refusal(&e);
-                        format!("tracker git: committed {message}; push queued: {e}\n")
+                        format!("tracker git: committed {message}; {}\n", push_trouble(&e))
                     }
                 },
             },
@@ -58391,6 +58402,17 @@ pub fn drain_tracker_pushes() -> String {
                 format!("tracker git: push queued: {e}\n")
             }
         },
+    }
+}
+
+/// The clause a tracker push prints when it did not land.
+/// A push that ran out of time is `push stalled:`, and any other is
+/// `push queued:`.
+fn push_trouble(err: &str) -> String {
+    if call_deadline::stalled(err) {
+        format!("push stalled: {err}")
+    } else {
+        format!("push queued: {err}")
     }
 }
 
@@ -70970,6 +70992,32 @@ mod tests {
         );
     }
 
+    /// A push that ran out of time reads as stalled, not queued.
+    #[test]
+    fn a_stalled_push_is_not_reported_as_queued() {
+        let _env_read = crate::test_env_read_lock();
+        let stall = call_deadline::stall_line("git", &["push"], std::time::Duration::ZERO);
+        assert_eq!(
+            super::push_trouble(&stall),
+            format!("push stalled: {stall}")
+        );
+        assert_eq!(
+            super::push_trouble("no credential"),
+            "push queued: no credential"
+        );
+        let line = format!(
+            "tracker git: committed chore(issues): probe; {}",
+            super::push_trouble(&stall)
+        );
+        assert!(!super::routine_git_line(&line), "{line}");
+        let shown = super::present_write_line(&line).unwrap();
+        assert!(
+            shown.contains("the push stalled (git did not answer in time"),
+            "{shown}"
+        );
+        assert!(!shown.contains("queued"), "{shown}");
+    }
+
     fn commit_count(root: &Path) -> usize {
         git_text(root, &["rev-list", "--count", "HEAD"])
             .trim()
@@ -81820,6 +81868,34 @@ mod tests {
             "claimdag timed out: claimdag is not on PATH"
         )));
         assert!(!quiet(anyhow::anyhow!("claimdag timed out: not on path")));
+    }
+
+    /// Only a claim-graph timeout counts as a quiet claim graph.
+    /// `Connection timed out`, `git timed out`, a deed store stall and a
+    /// claim lock wait do not.
+    #[test]
+    fn only_a_claim_graph_timeout_is_graph_timed_out() {
+        let _env_read = crate::test_env_read_lock();
+        let timed = |text: &str| graph_timed_out(&anyhow::anyhow!("{text}"));
+        let wait = std::time::Duration::from_secs(3);
+        let graph = call_deadline::stall_line("claimdag", &["claim", "n"], wait);
+        let deed = call_deadline::stall_line("deedar", &["current", "deed"], wait);
+        assert!(timed("claimdag timed out"));
+        assert!(timed(&graph));
+        assert!(timed(
+            "claim: the claim graph is slow (`claimdag ready` did not answer within the claim budget); claim a named id with `ljos claim ID`, or raise LJOS_SITTING_CLAIM_WAIT"
+        ));
+        assert!(!timed("Connection timed out"));
+        assert!(!timed("git timed out"));
+        assert!(!timed("fetch failed: Connection timed out"));
+        assert!(!timed(&deed));
+        assert!(!timed(
+            "claim: another writer held /t/issues.org.lock past the claim budget"
+        ));
+        assert!(!timed("claimdag timed out: claimdag is not on PATH"));
+        assert!(!finish_graph_quiet(&anyhow::anyhow!(
+            "Connection timed out"
+        )));
     }
 
     /// A resolved campaign finding is tool output. It is stored at once

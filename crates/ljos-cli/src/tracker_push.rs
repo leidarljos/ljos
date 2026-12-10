@@ -213,8 +213,8 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
     let mut last = String::from("push refused");
     for _ in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean_if_unlocked(dir);
-            return Err(deadline_line(&["push"], Duration::ZERO));
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         let out = push_once(dir);
         if out.status.success() {
@@ -223,8 +223,7 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean_if_unlocked(dir);
-            return Err(last);
+            return Err(with_cleanup_if_unlocked(dir, last));
         }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
@@ -255,22 +254,21 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean_if_unlocked(dir);
-            return Err(deadline_line(&["push"], Duration::ZERO));
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if attempt > 0
             && !sleep_bounded(Duration::from_millis(
                 200 * u64::try_from(attempt).unwrap_or(1),
             ))
         {
-            leave_clean_if_unlocked(dir);
-            return Err(deadline_line(&["push"], Duration::ZERO));
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if let Err(e) = integrate(dir) {
             last = e;
             if crate::call_deadline::stalled(&last) {
-                leave_clean_if_unlocked(dir);
-                return Err(last);
+                return Err(with_cleanup_if_unlocked(dir, last));
             }
             if not_reached(&last).is_some() {
                 return Err(last);
@@ -285,8 +283,7 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
             }) else {
                 return Err(last);
             };
-            leave_clean(dir);
-            return Err(last);
+            return Err(with_cleanup(dir, last));
         }
         let out = push_once(dir);
         if out.status.success() {
@@ -295,8 +292,7 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean_if_unlocked(dir);
-            return Err(last);
+            return Err(with_cleanup_if_unlocked(dir, last));
         }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
@@ -323,12 +319,12 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
     let owned = repo_root(start);
     let dir = owned.as_path();
     if push_spent() {
-        leave_clean_if_unlocked(dir);
-        return Err(deadline_line(&["push"], Duration::ZERO));
+        let err = deadline_line(&["push"], Duration::ZERO);
+        return Err(with_cleanup_if_unlocked(dir, err));
     }
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
-            leave_clean_if_unlocked(dir);
+            return Err(with_cleanup_if_unlocked(dir, e));
         }
         return Err(e);
     }
@@ -337,22 +333,21 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
         if push_spent() {
-            leave_clean_if_unlocked(dir);
-            return Err(deadline_line(&["push"], Duration::ZERO));
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if attempt > 0
             && !sleep_bounded(Duration::from_millis(
                 200 * u64::try_from(attempt).unwrap_or(1),
             ))
         {
-            leave_clean_if_unlocked(dir);
-            return Err(deadline_line(&["push"], Duration::ZERO));
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if let Err(e) = integrate_from(dir, remote, &onto) {
             last = e;
             if crate::call_deadline::stalled(&last) {
-                leave_clean_if_unlocked(dir);
-                return Err(last);
+                return Err(with_cleanup_if_unlocked(dir, last));
             }
             if not_reached(&last).is_some() {
                 return Err(last);
@@ -366,8 +361,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
                 else {
                     return Err(last);
                 };
-                leave_clean(dir);
-                return Err(last);
+                return Err(with_cleanup(dir, last));
             }
             let Some(_held) = crate::tracker_commit_lock_by(
                 dir,
@@ -375,8 +369,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
             ) else {
                 return Err(last);
             };
-            leave_clean(dir);
-            return Err(last);
+            return Err(with_cleanup(dir, last));
         }
         let out = git_push(dir, &["push", "-q", remote, &spec]);
         if out.status.success() {
@@ -385,8 +378,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
         let said = output_text(&out);
         last = first_line(&said);
         if crate::call_deadline::stalled(&last) {
-            leave_clean_if_unlocked(dir);
-            return Err(last);
+            return Err(with_cleanup_if_unlocked(dir, last));
         }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
@@ -690,8 +682,8 @@ fn integrate(dir: &Path) -> Result<(), String> {
 
 fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     if push_spent() {
-        leave_clean_if_unlocked(dir);
-        return Err(deadline_line(&["fetch"], Duration::ZERO));
+        let err = deadline_line(&["fetch"], Duration::ZERO);
+        return Err(with_cleanup_if_unlocked(dir, err));
     }
     let fetched = git(dir, &["fetch", "-q", remote]);
     // The replay rewrites the index and the working tree, so it waits for
@@ -699,8 +691,8 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     // fetch, which may wait on the network, is outside. The lock wait stops
     // at the push deadline when one is armed.
     if output_stalled(&fetched) {
-        leave_clean_if_unlocked(dir);
-        return Err(first_line(&output_text(&fetched)));
+        let err = first_line(&output_text(&fetched));
+        return Err(with_cleanup_if_unlocked(dir, err));
     }
     let Some(_held) = held_lock(dir) else {
         return Err(deadline_line(&["push"], Duration::ZERO));
@@ -709,8 +701,7 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
         let said = output_text(&fetched);
         let why = first_line(&said);
         if crate::call_deadline::stalled(&why) {
-            leave_clean(dir);
-            return Err(why);
+            return Err(with_cleanup(dir, why));
         }
         let _ = abort_rebase(dir);
         if unreached(fetched.status, &said) {
@@ -720,8 +711,7 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     }
     if let Err(e) = rebase_onto(dir, onto) {
         if crate::call_deadline::stalled(&e) {
-            leave_clean(dir);
-            return Err(e);
+            return Err(with_cleanup(dir, e));
         }
         if rebase_in_progress(dir) || has_unmerged(dir) {
             clear_stopped(dir)?;
@@ -733,15 +723,12 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
     }
     if let Err(e) = fold_orgs(dir) {
         if crate::call_deadline::stalled(&e) {
-            leave_clean(dir);
+            return Err(with_cleanup(dir, e));
         }
         return Err(e);
     }
     match refuse_markers(dir) {
-        Err(e) if crate::call_deadline::stalled(&e) => {
-            leave_clean(dir);
-            Err(e)
-        }
+        Err(e) if crate::call_deadline::stalled(&e) => Err(with_cleanup(dir, e)),
         other => other,
     }
 }
@@ -1115,20 +1102,42 @@ fn output_stalled(out: &Output) -> bool {
 ///
 /// The commands run under [`ABORT_ALLOWANCE`], which starts here, so a
 /// push deadline that has already passed still lets them finish.
+/// It returns the `git rebase --abort` and `git merge --abort` lines that
+/// failed, joined by `; `.
+/// It returns `None` when both aborts finished or had nothing to do.
 /// Callers must hold the tracker commit lock.
-fn leave_clean(dir: &Path) {
-    let _ = abort_rebase(dir);
-    let _ = abort_merge(dir);
+fn leave_clean(dir: &Path) -> Option<String> {
+    let failed: Vec<String> = [
+        abort_rebase(dir)
+            .err()
+            .map(|why| format!("git rebase --abort failed: {why}")),
+        abort_merge(dir)
+            .err()
+            .map(|why| format!("git merge --abort failed: {why}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
-/// Abort a leftover rebase or merge only when no other session holds the
-/// tracker commit lock. A stalling session must not abort another writer's
-/// active rebase or merge.
-fn leave_clean_if_unlocked(dir: &Path) {
+/// `err` plus a failed abort line only when that line is new.
+/// Callers must hold the tracker commit lock.
+fn with_cleanup(dir: &Path, err: String) -> String {
+    match leave_clean(dir) {
+        Some(left) if !err.contains(&left) => format!("{err}; {left}"),
+        _ => err,
+    }
+}
+
+/// [`with_cleanup`] only when no other session holds the tracker commit
+/// lock. A stalling session must not abort another writer's active rebase
+/// or merge, so a held lock returns `err` unchanged.
+fn with_cleanup_if_unlocked(dir: &Path, err: String) -> String {
     let Some(_held) = crate::tracker_commit_lock_by(dir, Instant::now()) else {
-        return;
+        return err;
     };
-    leave_clean(dir);
+    with_cleanup(dir, err)
 }
 
 fn abort_rebase(dir: &Path) -> Result<(), String> {
@@ -1967,6 +1976,46 @@ mod tests {
             std::time::Duration::from_secs(3600)
         ));
         assert!(rebase_in_progress(repo));
+    }
+
+    /// A failed `git rebase --abort` is named in the error.
+    /// A second cleanup leaves the text unchanged, and a clean checkout adds
+    /// nothing.
+    #[test]
+    fn a_failed_abort_is_named_in_the_push_error() {
+        // The locale test puts a fake `git` first on `PATH`. Hold the read
+        // lock so this test runs after that `PATH` is restored.
+        let _env_read = crate::test_env_read_lock();
+        // Set up `repo` as the helper above does, with one commit on `main`.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            let out = crate::git_at(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&["config", key, value]);
+        }
+        crate::write_file(repo.join("issues.org"), "#+TITLE: probe\n").unwrap();
+        run(&["add", "issues.org"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        assert_eq!(leave_clean(repo), None);
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        let err = with_cleanup(repo, "push refused".to_string());
+        assert!(
+            err.starts_with("push refused; git rebase --abort failed: "),
+            "{err}"
+        );
+        assert_eq!(with_cleanup(repo, err.clone()), err);
     }
 
     #[test]
