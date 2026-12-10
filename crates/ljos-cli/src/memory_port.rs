@@ -1122,7 +1122,7 @@ fn write_watch(place: &Place, out: &Path, ts: &str) {
 /// Ten seconds lets a short busy spell clear, and a dead pack still fails inside one command.
 /// `LJOS_EXPORT_WAIT` overrides this.
 /// `LJOS_EXPORT_WAIT=0` makes one pass with a 200 ms status probe.
-/// Its listing runs on the pack's own budget.
+/// The listing in that pass runs on the pack's own listing budget.
 const EXPORT_WAIT_SECS: u64 = 10;
 
 /// Status reads during an export. The same budget [`pack_stamp`] uses.

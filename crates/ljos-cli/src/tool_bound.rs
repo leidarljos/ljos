@@ -296,7 +296,7 @@ fn poll_now() -> Instant {
     })
 }
 
-/// Sleeper for `hold_until`.
+/// Handles one sleep step for `hold_until`.
 /// A set `HOLD_CLOCK` records the step and moves its offset.
 /// An empty slot passes the whole step to `real`.
 #[cfg(test)]
@@ -320,7 +320,7 @@ fn poll_sleep_with(step: Duration, real: impl FnOnce(Duration)) {
     }
 }
 
-/// `poll_sleep_with` with `std::thread::sleep` as the real sleeper.
+/// Calls `poll_sleep_with` with `std::thread::sleep` as the real sleeper.
 #[cfg(test)]
 fn poll_sleep(step: Duration) {
     poll_sleep_with(step, std::thread::sleep);
@@ -354,7 +354,10 @@ impl HoldDrive {
         Self(std::marker::PhantomData)
     }
 
-    /// Expires the bound of `ticket` once the drive records `steps` steps.
+    /// Arms a deferred expiry of the bound of `ticket`.
+    /// `poll_sleep_with` expires that bound when the count of steps
+    /// recorded since `arm` reaches `steps`.
+    /// The check runs after each recorded step, so `steps` of 0 never fires.
     fn expire_after(&self, steps: usize, ticket: Ticket) {
         HOLD_CLOCK.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -363,7 +366,7 @@ impl HoldDrive {
         });
     }
 
-    /// The fake clock reads and the recorded steps so far.
+    /// Returns the fake clock read count and the steps recorded so far.
     fn seen(&self) -> (usize, Vec<Duration>) {
         HOLD_CLOCK.with(|slot| {
             let guard = slot.borrow();
