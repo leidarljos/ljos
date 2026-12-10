@@ -844,11 +844,17 @@ mod tests {
     }
 
     /// `poll_sleep_with` fires `expire_after` only on an equal step count.
-    /// A count of 0 and a count the drive has passed both leave it live.
+    /// A count of 0, a passed count and a count still ahead leave it live.
     #[test]
     fn an_expiry_count_the_drive_has_passed_never_fires() {
         fn no_sleep(_: Duration) {
             panic!("an armed slot slept for real");
+        }
+        fn assert_live(what: &str) {
+            let left = remaining();
+            let live =
+                left.is_some_and(|left| left > Duration::ZERO && left <= Duration::from_secs(30));
+            assert!(live, "{what} fired: {left:?}");
         }
         let _env_read = crate::test_env_read_lock();
         let _bound = arm(Duration::from_secs(30));
@@ -857,17 +863,19 @@ mod tests {
 
         drive.expire_after(0, ticket().expect("armed"));
         poll_sleep_with(step, no_sleep);
-        assert_ne!(remaining(), Some(Duration::ZERO), "a count of 0 fired");
+        assert_live("a count of 0");
 
         poll_sleep_with(step, no_sleep);
         drive.expire_after(1, ticket().expect("armed"));
         poll_sleep_with(step, no_sleep);
-        assert_ne!(remaining(), Some(Duration::ZERO), "a passed count fired");
+        assert_live("a passed count");
 
-        drive.expire_after(4, ticket().expect("armed"));
+        drive.expire_after(5, ticket().expect("armed"));
+        poll_sleep_with(step, no_sleep);
+        assert_live("a count still ahead");
         poll_sleep_with(step, no_sleep);
         assert_eq!(remaining(), Some(Duration::ZERO));
-        assert_eq!(drive.seen().1, vec![step; 4]);
+        assert_eq!(drive.seen().1, vec![step; 5]);
     }
 
     /// An empty slot gives the real sleeper the whole step.
