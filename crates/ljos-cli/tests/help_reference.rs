@@ -496,8 +496,10 @@ fn reference_entry<'a>(org: &'a str, rst: &'a str, synopsis: &str) -> (&'a str, 
     (org_entry, rst_entry)
 }
 
-/// The Org and RST `memory export` entries keep the port, `LJOS_EXPORT_WAIT=0` and limit sentences.
-/// The port and `LJOS_EXPORT_WAIT=0` sentences are also in `ljos memory export --help`.
+/// The Org and RST `memory export` entries keep the port,
+/// `LJOS_EXPORT_WAIT=0` and limit sentences. The port and
+/// `LJOS_EXPORT_WAIT=0` sentences are also in
+/// `ljos memory export --help`.
 #[test]
 fn the_memory_export_entry_keeps_its_merged_sentences() {
     let port = "A pack port refused because another user listens on it counts as a missed probe.";
@@ -530,22 +532,80 @@ fn the_memory_export_entry_keeps_its_merged_sentences() {
     }
 }
 
-/// Both `mesh push` entries say that an earlier command deadline names the limit.
+fn howto_texts() -> (String, String) {
+    let root_dir = repo_root();
+    let org = std::fs::read_to_string(root_dir.join("docs/orgmode/howto-mesh.org")).unwrap();
+    let rst = std::fs::read_to_string(root_dir.join("docs/source/howto-mesh.rst")).unwrap();
+    (org, rst)
+}
+
+/// The two limit sentences of `mesh push`, Org form first and RST second.
+const PUSH_LIMIT: [(&str, &str); 2] = [
+    (
+        "When an earlier command deadline ends sooner than =LJOS_EXPORT_WAIT=, STATE names that limit.",
+        "When an earlier command deadline ends sooner than ``LJOS_EXPORT_WAIT``, STATE names that limit.",
+    ),
+    (
+        "A whole number of seconds prints as =in N s=, including =in 0 s= for a deadline that has already passed, and any other limit prints as =in N ms=, rounded up.",
+        "A whole number of seconds prints as ``in N s``, including ``in 0 s`` for a deadline that has already passed, and any other limit prints as ``in N ms``, rounded up.",
+    ),
+];
+
+/// Both `mesh push` entries keep the two limit sentences whole, and the
+/// mesh how-to keeps each one as its own line.
 #[test]
 fn the_mesh_push_entry_names_the_millisecond_limit() {
     let (org, rst) = reference_texts();
     let (org_entry, rst_entry) = reference_entry(&org, &rst, "mesh push --seat ");
-    for needle in [
-        ", STATE names that limit.",
-        "for a deadline that has already passed, and any other limit prints as ",
-    ] {
+    let (org_howto, rst_howto) = howto_texts();
+    for (org_sentence, rst_sentence) in PUSH_LIMIT {
         assert!(
-            org_entry.contains(needle),
-            "Org `mesh push` lacks {needle:?}"
+            org_entry.contains(org_sentence),
+            "Org `mesh push` lacks {org_sentence:?}"
         );
         assert!(
-            rst_entry.contains(needle),
-            "RST `mesh push` lacks {needle:?}"
+            rst_entry.contains(rst_sentence),
+            "RST `mesh push` lacks {rst_sentence:?}"
+        );
+        assert!(
+            org_howto.lines().any(|line| line == org_sentence),
+            "Org mesh how-to lacks the line {org_sentence:?}"
+        );
+        assert!(
+            rst_howto.lines().any(|line| line == rst_sentence),
+            "RST mesh how-to lacks the line {rst_sentence:?}"
         );
     }
+}
+
+/// The sentence on how the `mesh pull` stop command quotes a seat or a
+/// directory, Org form first and RST second.
+const PULL_QUOTE: (&str, &str) = (
+    "The command in the line puts a seat or directory in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.",
+    "The command in the line puts a seat or directory in single quotes when it is empty, starts with ``-``, or has a character other than an ASCII letter, a digit, an equals sign, or one of ``_ @ % + : , . / -``.",
+);
+
+/// Both `mesh pull` entries and the mesh how-to keep the quote sentence.
+#[test]
+fn the_mesh_pull_entry_names_the_quoted_stop_command() {
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "mesh pull --seat ");
+    let (org_howto, rst_howto) = howto_texts();
+    let (org_sentence, rst_sentence) = PULL_QUOTE;
+    assert!(
+        org_entry.contains(org_sentence),
+        "Org `mesh pull` lacks {org_sentence:?}"
+    );
+    assert!(
+        rst_entry.contains(rst_sentence),
+        "RST `mesh pull` lacks {rst_sentence:?}"
+    );
+    assert!(
+        org_howto.lines().any(|line| line == org_sentence),
+        "Org mesh how-to lacks the line {org_sentence:?}"
+    );
+    assert!(
+        rst_howto.lines().any(|line| line == rst_sentence),
+        "RST mesh how-to lacks the line {rst_sentence:?}"
+    );
 }
