@@ -282,7 +282,9 @@ fn record_step(steps: &mut Vec<Duration>, step: Duration) {
     }
 }
 
-/// Clock read for `hold_until`. A set `HOLD_CLOCK` supplies the instant.
+/// Reads the clock for `hold_until`.
+/// A set `HOLD_CLOCK` counts the read and returns `start + offset`.
+/// An empty slot returns `Instant::now()`.
 #[cfg(test)]
 fn poll_now() -> Instant {
     HOLD_CLOCK.with(|slot| {
@@ -326,8 +328,8 @@ fn poll_sleep(step: Duration) {
     poll_sleep_with(step, std::thread::sleep);
 }
 
-/// The real clock and sleeper for a held `remaining` read.
-/// `hold_poll` receives `poll_now` and `poll_sleep`.
+/// Runs `hold_poll` for a held `remaining` read.
+/// It passes `poll_now` as the clock and `poll_sleep` as the sleeper.
 #[cfg(test)]
 fn hold_until(until: Instant, expired: impl Fn() -> bool) {
     hold_poll(until, expired, poll_now, poll_sleep);
@@ -383,8 +385,10 @@ impl Drop for HoldDrive {
     }
 }
 
-/// `Some` when a test has expired this bound.
-/// `None` keeps the clock.
+/// Returns `Some(Duration::ZERO)` when a test has expired this bound.
+/// A `hold_after` of `0` keeps the clock.
+/// A counted read from `hold_after` on waits in `hold_until` first.
+/// Returns `None` to keep the clock.
 #[cfg(test)]
 fn forced_remaining() -> Option<Duration> {
     let state = current()?;
@@ -837,6 +841,33 @@ mod tests {
         assert_eq!(reads, 3, "clock reads {reads}");
         assert_eq!(steps.as_slice(), &[Duration::from_millis(1); 3]);
         assert!(elapsed < HOLD_LIMIT, "elapsed {elapsed:?}");
+    }
+
+    /// `poll_sleep_with` fires `expire_after` only on an equal step count.
+    /// A count of 0 and a count the drive has passed both leave it live.
+    #[test]
+    fn an_expiry_count_the_drive_has_passed_never_fires() {
+        fn no_sleep(_: Duration) {
+            panic!("an armed slot slept for real");
+        }
+        let _env_read = crate::test_env_read_lock();
+        let _bound = arm(Duration::from_secs(30));
+        let drive = HoldDrive::arm(Instant::now());
+        let step = Duration::from_millis(1);
+
+        drive.expire_after(0, ticket().expect("armed"));
+        poll_sleep_with(step, no_sleep);
+        assert_ne!(remaining(), Some(Duration::ZERO), "a count of 0 fired");
+
+        poll_sleep_with(step, no_sleep);
+        drive.expire_after(1, ticket().expect("armed"));
+        poll_sleep_with(step, no_sleep);
+        assert_ne!(remaining(), Some(Duration::ZERO), "a passed count fired");
+
+        drive.expire_after(4, ticket().expect("armed"));
+        poll_sleep_with(step, no_sleep);
+        assert_eq!(remaining(), Some(Duration::ZERO));
+        assert_eq!(drive.seen().1, vec![step; 4]);
     }
 
     /// An empty slot gives the real sleeper the whole step.
