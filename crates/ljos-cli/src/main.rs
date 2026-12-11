@@ -5662,7 +5662,17 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     // proposal by an older ljos, is sent before this session reads
     // memory, so the next prompt can recall it.
     if matches!(call.event.as_str(), "SessionStart" | "UserPromptSubmit") {
-        let _ = ljos_cli::flush_note_queue();
+        // A different atom is one warning, on the prompt that posted it.
+        // A later prompt in the hold posts nothing and says nothing. A
+        // pack that is down stays quiet here, the same as before.
+        if let Ok(done) = ljos_cli::flush_note_queue() {
+            if done.other_atom.is_some() {
+                let lines = ljos_cli::note_queue::drained_lines(&done);
+                if !lines.is_empty() {
+                    ljos_cli::say_raw!("{lines}");
+                }
+            }
+        }
         ljos_cli::admit::import_open(ljos_cli::admit::IMPORT_SLICE_MS);
     }
     // Search on the prompt. A camel-case runner discards that

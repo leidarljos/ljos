@@ -10,7 +10,11 @@
 //! memory slot with its label and leaves the queue. A line left from
 //! before that rule is cut to what the pack takes on the next send, and
 //! the original stays in the slot. A note that has to wait stays queued.
-//! Later notes are still tried. The queue holds one entry per issue, text,
+//! Later notes are still tried. A pack answer that is a different atom
+//! from the queued lesson stays queued and is not posted again until the
+//! hold on that row ends. A transient outage is still tried on the next
+//! drain. A later lesson is not held, and a row queued while the pack is
+//! being asked is left where it is. The queue holds one entry per issue, text,
 //! workspace, kind, persona, transient horizon and validity window,
 //! and, for a lesson, the atoms it closes. The seat that queued the copy
 //! stays on the row, so a later seat does not take it. packsetd answers an
@@ -75,13 +79,26 @@ pub struct Queued {
     /// before this field. The drain posts this body when it is an object.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub body: Value,
+    /// Unix seconds before which a drain does not post this row again.
+    /// Zero on a line written before this field, and on a row that is
+    /// ready to send. A pack answer that is a different atom holds the
+    /// row; a transient outage does not. The same-copy check ignores it,
+    /// so a hold does not make the row a second lesson.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_after: u64,
 }
 
 fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Queued {
+    /// One queued copy. `at` and `retry_after` say when it waited, not
+    /// which copy it is, so a hold still matches the row a drop removes.
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.issue.trim() == other.issue.trim()
             && self.text.trim() == other.text.trim()
@@ -105,8 +122,11 @@ pub enum Sent {
     /// The pack refused it; the reason. The note leaves the queue.
     /// The caller keeps the text in the memory slot.
     Refused(String),
-    /// The pack did not answer. The note stays queued. Later notes are
-    /// still tried, so one waiting row does not stall the rest.
+    /// The pack did not answer, or answered with a different atom. The
+    /// note stays queued. Later notes are still tried, so one waiting
+    /// row does not stall the rest. A different atom sets
+    /// [`Queued::retry_after`] on the row the callback was given; a
+    /// transient outage does not.
     Wait(String),
 }
 
@@ -119,8 +139,15 @@ pub struct Drained {
     pub refused: Vec<(String, String)>,
     /// Notes still waiting.
     pub left: usize,
+    /// Notes in `left` whose mismatch hold has not ended, including one
+    /// this drain just armed. A transient wait is not one of these.
+    pub held: usize,
     /// Why the first waiting note did not go, when one did not.
     pub waiting_on: Option<String>,
+    /// The warning when a post this drain made returned a different atom.
+    /// Empty when this drain did not post one, so a later drain that only
+    /// skips the hold does not say it again.
+    pub other_atom: Option<String>,
     /// Queue bytes that were not a note, moved out before a rewrite.
     pub set_aside: Vec<SetAside>,
 }
@@ -391,21 +418,68 @@ pub fn drop_text_in(dir: &Path, note: &Queued) -> Result<bool> {
     }
 }
 
+/// Five minutes. Long enough that the git hooks and prompts around one
+/// commit do not post one mismatched lesson again, and short enough that
+/// the row is tried again in the same sitting. A `retry_ms` on the pack
+/// body can make the hold shorter. It cannot make it longer.
+pub(crate) const MISMATCH_HOLD_SECS: u64 = 5 * 60;
+
+#[cfg(test)]
+thread_local! {
+    static QUEUE_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The clock a drain compares with [`Queued::retry_after`]. Tests pin it
+/// so a hold can expire without sleeping.
+#[must_use]
+pub(crate) fn unix_now() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = QUEUE_NOW.get() {
+        return secs;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Pin [`unix_now`] for the tests on this thread. `None` is the real clock.
+#[cfg(test)]
+pub(crate) fn set_queue_now(secs: Option<u64>) {
+    QUEUE_NOW.set(secs);
+}
+
+/// When a different-atom answer may be posted again.
+///
+/// `retry_ms` is the same number a busy pack answer carries. Without one,
+/// the hold is [`MISMATCH_HOLD_SECS`]. The floor is one second, so a hook
+/// that fires again in the same second does not post twice.
+#[must_use]
+pub(crate) fn mismatch_retry_at(now: u64, body: &Value) -> u64 {
+    let hinted = crate::pack_link::json_u64(body.get("retry_ms")).map(|ms| ms.div_ceil(1_000));
+    let secs = hinted
+        .unwrap_or(MISMATCH_HOLD_SECS)
+        .clamp(1, MISMATCH_HOLD_SECS);
+    now.saturating_add(secs)
+}
+
 /// Send each waiting note in `dir` through `send`, oldest first. A kept
 /// or refused note leaves the queue. A note that has to wait stays, and
-/// the drain still tries every later note.
+/// the drain still tries every later note. A row whose `retry_after` is
+/// still ahead is not posted. `send` may set `retry_after` on its row; a
+/// [`Sent::Wait`] then stores that hold, and only on the row this drain
+/// armed, so a row queued during the post keeps the hold it already had.
 ///
 /// # Errors
 ///
 /// The queue file cannot be rewritten.
-pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Drained> {
+pub fn drain_in(dir: &Path, mut send: impl FnMut(&mut Queued) -> Sent) -> Result<Drained> {
     // The queue lock is the file's. Holding it across the pack post is
     // what made `ljos finish` wait out another seat's lesson. The post
     // runs outside the lock. The rewrite takes the lock again and drops
     // only the notes this drain finished, so a note queued during the
     // post stays.
     let held = lock(dir);
-    let (notes, unread) = read_split(dir);
+    let (mut notes, unread) = read_split(dir);
     let mut done = Drained::default();
     if notes.is_empty() {
         if !unread.is_empty() {
@@ -414,18 +488,29 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
         return Ok(done);
     }
     drop(held);
-    let mut finished = Vec::with_capacity(notes.len());
-    for note in &notes {
+    let now = unix_now();
+    let mut finished_at = Vec::with_capacity(notes.len());
+    let mut armed_at = Vec::new();
+    for (index, note) in notes.iter_mut().enumerate() {
+        if note.retry_after > now {
+            continue;
+        }
         match send(note) {
             Sent::Kept(id) => {
                 done.kept.push((note.issue.clone(), id));
-                finished.push(note);
+                finished_at.push(index);
             }
             Sent::Refused(why) => {
                 done.refused.push((note.issue.clone(), why));
-                finished.push(note);
+                finished_at.push(index);
             }
             Sent::Wait(why) => {
+                if note.retry_after > now {
+                    armed_at.push(index);
+                    if done.other_atom.is_none() {
+                        done.other_atom = Some(why.clone());
+                    }
+                }
                 if done.waiting_on.is_none() {
                     done.waiting_on = Some(why);
                 }
@@ -434,12 +519,20 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
     }
     let _held = lock(dir);
     let (mut rest, unread) = read_split(dir);
-    for note in finished {
+    for index in finished_at {
+        let note = &notes[index];
         if let Some(at) = rest.iter().position(|row| row.same(note)) {
             rest.remove(at);
         }
     }
+    for index in armed_at {
+        let note = &notes[index];
+        if let Some(row) = rest.iter_mut().find(|row| row.same(note)) {
+            row.retry_after = note.retry_after;
+        }
+    }
     done.left = rest.len();
+    done.held = rest.iter().filter(|row| row.retry_after > now).count();
     done.set_aside.extend(write(dir, &rest, &unread)?);
     Ok(done)
 }
@@ -473,7 +566,18 @@ pub fn drained_lines(done: &Drained) -> String {
             aside.path.display()
         ));
     }
-    if done.left > 0 {
+    // The still-queued line already carries this warning when it is why
+    // the first row waited. A later drain that only skips the hold has
+    // neither, so it does not say the pack failed to answer.
+    let other = done.other_atom.as_deref();
+    let waiting = done.waiting_on.as_deref();
+    if let Some(line) = other.filter(|line| waiting != Some(*line)) {
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if done.waiting_on.is_some() || done.left > done.held {
         out.push_str(&format!(
             "memory: {} note(s) still queued (the lesson is safe and will be sent automatically; {})\n",
             done.left,
@@ -505,6 +609,7 @@ mod tests {
             valid_from: String::new(),
             valid_to: String::new(),
             body: Value::Null,
+            retry_after: 0,
         }
     }
 
@@ -555,6 +660,7 @@ mod tests {
         assert!(pending[0].supersedes.is_empty());
         assert!(pending[0].seat.is_empty());
         assert!(pending[0].home.is_empty());
+        assert_eq!(pending[0].retry_after, 0);
     }
 
     #[test]
@@ -884,8 +990,11 @@ mod tests {
         );
         assert_eq!(done.refused.len(), 1);
         assert_eq!(done.left, 1);
-        let left: Vec<String> = pending_in(&dir).into_iter().map(|n| n.issue).collect();
+        assert_eq!(done.held, 0, "a transient wait is not a hold");
+        let left_rows = pending_in(&dir);
+        let left: Vec<String> = left_rows.iter().map(|n| n.issue.clone()).collect();
         assert_eq!(left, ["p-3"]);
+        assert_eq!(left_rows[0].retry_after, 0);
         let lines = drained_lines(&done);
         assert!(
             lines.contains("sent 2 queued note(s): p-1 id-1, p-4 id-4"),
@@ -922,6 +1031,185 @@ mod tests {
         })
         .unwrap();
         assert_eq!(done.kept, [("p-1".to_string(), "id".to_string())]);
+        assert!(pending_in(&dir).is_empty());
+    }
+
+    /// The clock a drain reads. Dropped at the end of the test, including
+    /// when an assertion fails, so a later test on this thread sees the
+    /// real clock.
+    struct ClockGuard;
+
+    impl ClockGuard {
+        fn at(secs: u64) -> Self {
+            set_queue_now(Some(secs));
+            Self
+        }
+    }
+
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            set_queue_now(None);
+        }
+    }
+
+    /// `retry_ms` on the pack body shortens the hold and cannot lengthen it.
+    /// Zero still waits a second, so a hook in the same second does not post.
+    #[test]
+    fn a_mismatch_hold_follows_retry_ms_and_does_not_grow() {
+        let _env_read = crate::test_env_read_lock();
+        let now = 1_700_000_000;
+        assert_eq!(
+            mismatch_retry_at(now, &Value::Null),
+            now + MISMATCH_HOLD_SECS
+        );
+        assert_eq!(
+            mismatch_retry_at(now, &serde_json::json!({"retry_ms": 1_500})),
+            now + 2
+        );
+        assert_eq!(
+            mismatch_retry_at(now, &serde_json::json!({"retry_ms": 3_600_000})),
+            now + MISMATCH_HOLD_SECS
+        );
+        assert_eq!(
+            mismatch_retry_at(now, &serde_json::json!({"retry_ms": 0})),
+            now + 1
+        );
+    }
+
+    /// A different atom is one warning. The row stays, a second drain does
+    /// not post it, and the same row is posted once the hold has ended.
+    /// No sleep: the clock is pinned. A row appended while the pack is
+    /// asked, and a lesson queued after the hold, are sent.
+    #[test]
+    fn a_different_atom_is_reported_once_and_retried_when_the_hold_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_read = crate::test_env_read_lock();
+        let _clock = ClockGuard::at(1_700_000_000);
+        let dir = dir("other-atom");
+        let lesson = "The kiln dries slowly.";
+        let phrase = concat!(
+            "memory: the pack returned atom-9, and that atom is not this queued lesson, ",
+            "so the row stays queued."
+        );
+        let old = [
+            r#"{"issue":"p-1","text":""#,
+            lesson,
+            r#"","workspace":"ws","at":1,"kind":"lesson","seat":"ada"}"#,
+            "\n",
+        ]
+        .concat();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(queue_file(&dir), &old).unwrap();
+        let pending = pending_in(&dir);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].retry_after, 0);
+        assert!(!old.contains("retry_after"));
+
+        let mut posts = 0;
+        let done = drain_in(&dir, |row| {
+            posts += 1;
+            assert!(
+                busy_in(&dir).is_none(),
+                "the queue lock was held while the pack was asked"
+            );
+            let mut alongside = note("p-9", "queued while the pack was asked");
+            alongside.kind = "lesson".into();
+            push_in(&dir, alongside).unwrap();
+            row.retry_after = unix_now().saturating_add(60);
+            Sent::Wait(phrase.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            posts, 1,
+            "the first drain posted the mismatched lesson once"
+        );
+        assert_eq!(done.other_atom.as_deref(), Some(phrase));
+        assert_eq!(done.held, 1, "{done:?}");
+        assert_eq!(done.left, 2, "{done:?}");
+        let lines = drained_lines(&done);
+        assert_eq!(
+            lines.matches(phrase).count(),
+            1,
+            "the mismatch was reported more than once: {lines}"
+        );
+        assert!(
+            !lines.contains("kiln"),
+            "the warning named the queued lesson: {lines}"
+        );
+
+        let left = pending_in(&dir);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(left[0].text, lesson);
+        assert_eq!(left[0].seat, "ada");
+        assert_eq!(left[0].retry_after, 1_700_000_060);
+        let mut key = note("p-1", lesson);
+        key.kind = "lesson".into();
+        key.seat = "ada".into();
+        assert!(left[0].same(&key), "a hold stopped the row matching itself");
+        assert_eq!(left[1].issue, "p-9");
+        assert_eq!(left[1].retry_after, 0, "the hold landed on the other row");
+        let stored = std::fs::read_to_string(queue_file(&dir)).unwrap();
+        assert!(stored.contains(lesson), "{stored}");
+        assert!(stored.contains("\"retry_after\":1700000060"), "{stored}");
+        let mode = std::fs::symlink_metadata(queue_file(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "queue mode {mode:o}");
+
+        let mut later = note("p-2", "A later lesson is sent.");
+        later.kind = "lesson".into();
+        assert!(push_in(&dir, later).unwrap());
+        let mut seen = Vec::new();
+        let again = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            Sent::Kept("id".into())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            ["p-9", "p-2"],
+            "the held lesson was posted again: {seen:?}"
+        );
+        assert!(again.other_atom.is_none(), "{again:?}");
+        assert_eq!(again.held, 1, "{again:?}");
+        let again_lines = drained_lines(&again);
+        assert!(
+            !again_lines.contains("not this queued lesson"),
+            "{again_lines}"
+        );
+        assert!(!again_lines.contains("did not answer"), "{again_lines}");
+        let left = pending_in(&dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].issue, "p-1");
+        assert_eq!(left[0].text, lesson);
+        assert_eq!(left[0].retry_after, 1_700_000_060);
+
+        set_queue_now(Some(1_700_000_059));
+        let mut seen = Vec::new();
+        let early = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            Sent::Kept("early".into())
+        })
+        .unwrap();
+        assert!(seen.is_empty(), "the hold posted early: {seen:?}");
+        assert!(early.other_atom.is_none());
+        assert_eq!(drained_lines(&early), "");
+        assert_eq!(pending_in(&dir)[0].retry_after, 1_700_000_060);
+
+        set_queue_now(Some(1_700_000_060));
+        let mut seen = Vec::new();
+        let done = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            Sent::Kept("kept".into())
+        })
+        .unwrap();
+        assert_eq!(seen, ["p-1"]);
+        assert_eq!(done.kept.len(), 1);
         assert!(pending_in(&dir).is_empty());
     }
 }
