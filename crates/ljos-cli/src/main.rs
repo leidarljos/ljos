@@ -4289,8 +4289,8 @@ fn claims_command_end(typed: &[String]) -> usize {
 
 /// The line for `--mine` or `--stale` given with a word that goes to
 /// `vissue claims`. It names the first word of `typed` after the `claims`
-/// command that is not a flag of ljos's own: `--agent` as typed, a flag vissue
-/// takes as one passed to vissue, and anything else as the words passed.
+/// command that is not a flag of ljos's own: `--agent` as typed, a flag
+/// vissue takes as one passed to vissue, and anything else as the words passed.
 /// A `--` in the place of the value of `--days` ends the scan, as it
 /// does in the scan of `claims_flag_sentence`.
 fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
@@ -6917,7 +6917,17 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     // proposal by an older ljos, is sent before this session reads
     // memory, so the next prompt can recall it.
     if matches!(call.event.as_str(), "SessionStart" | "UserPromptSubmit") {
-        let _ = ljos_cli::flush_note_queue();
+        // A different atom is one warning, on the prompt that posted it.
+        // A later prompt in the hold posts nothing and says nothing. A
+        // pack that is down stays quiet here, the same as before.
+        if let Ok(done) = ljos_cli::flush_note_queue() {
+            if done.other_atom.is_some() {
+                let lines = ljos_cli::note_queue::drained_lines(&done);
+                if !lines.is_empty() {
+                    ljos_cli::say_raw!("{lines}");
+                }
+            }
+        }
         ljos_cli::admit::import_open(ljos_cli::admit::IMPORT_SLICE_MS);
     }
     // Search on the prompt. A camel-case runner discards that

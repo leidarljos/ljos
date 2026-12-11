@@ -689,7 +689,7 @@ fn retry_ms_of(body: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
-fn json_u64(value: Option<&Value>) -> Option<u64> {
+pub(crate) fn json_u64(value: Option<&Value>) -> Option<u64> {
     value.and_then(|value| {
         value.as_u64().or_else(|| {
             value

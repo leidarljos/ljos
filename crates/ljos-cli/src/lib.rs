@@ -26679,15 +26679,17 @@ pub(crate) fn queue_memory(
             valid_from: String::new(),
             valid_to: String::new(),
             body: Value::Null,
+            retry_after: 0,
         },
     )
 }
 
 /// Send the memories queued while the pack was off or not answering. A
 /// copy the pack would refuse is dropped. A pack that still cannot be
-/// reached leaves the fitted copies queued. Queue bytes that are not a
-/// memory move to a dated `.damaged` file beside the queue, and the
-/// drain names it.
+/// reached leaves the fitted copies queued. A pack that answers 200 with
+/// a different atom leaves that lesson queued and does not post it again
+/// until the hold on the row ends. Queue bytes that are not a memory
+/// move to a dated `.damaged` file beside the queue, and the drain names it.
 ///
 /// # Errors
 ///
@@ -26761,7 +26763,9 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
         match post_queued_lesson(&client, note) {
             Ok(body) if returned_atom_is_other(note, &body) => {
                 let line = other_atom_line(&body);
-                say!("{line}");
+                // The row stays queued. The hold is what stops the next
+                // git hook from posting it, and from printing this, again.
+                note.retry_after = note_queue::mismatch_retry_at(note_queue::unix_now(), &body);
                 note_queue::Sent::Wait(line)
             }
             Ok(body) => note_queue::Sent::Kept(body["id"].as_str().unwrap_or("?").to_string()),
@@ -27085,7 +27089,8 @@ fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> O
 ///
 /// The caller has found the pack answering and still has time on its own
 /// deadline. An empty queue does not open a socket. A send that does not
-/// land stays queued for the next call.
+/// land stays queued for the next call. A different atom is named on the
+/// call that posted it, and not again while that row is held.
 fn replay_ready_lessons() -> String {
     let dir = note_queue::state_dir();
     if !note_queue::queue_exists(&dir) || note_queue::pending_in(&dir).is_empty() {
@@ -27095,7 +27100,9 @@ fn replay_ready_lessons() -> String {
         return String::new();
     }
     match flush_note_queue() {
-        Ok(done) if !done.kept.is_empty() => note_queue::drained_lines(&done),
+        Ok(done) if !done.kept.is_empty() || done.other_atom.is_some() => {
+            note_queue::drained_lines(&done)
+        }
         _ => String::new(),
     }
 }
@@ -28156,6 +28163,7 @@ fn row_from_remember_body(issue: &str, body: &Value) -> note_queue::Queued {
         valid_from: atom_tag(body, VALID_FROM),
         valid_to: atom_tag(body, VALID_TO),
         body: body.clone(),
+        retry_after: 0,
     }
 }
 
@@ -28197,6 +28205,7 @@ fn unjudged_row(issue: &str, text: &str) -> note_queue::Queued {
         valid_from: String::new(),
         valid_to: String::new(),
         body: Value::Null,
+        retry_after: 0,
     }
 }
 
@@ -28267,8 +28276,9 @@ fn plain_refusal(why: &str) -> String {
 ///
 /// The wait is [`REMEMBER_BUDGET`], the same admission and deadline a
 /// remember uses, and a lesson the pack does not take is tried once more
-/// while that deadline still has time. `ljos search` and `ljos sitting`
-/// call this, and they say when a lesson is still waiting.
+/// while that deadline still has time. A lesson the pack answered with
+/// a different atom is not part of that second try. `ljos search` and
+/// `ljos sitting` call this, and they say when a lesson is still waiting.
 pub fn flush_queued_lessons() {
     let dir = note_queue::state_dir();
     if note_queue::pending_in(&dir).is_empty() {
@@ -28296,16 +28306,32 @@ pub fn flush_queued_lessons() {
             return;
         }
     };
-    let done = if done.left > 0
+    // A mismatch hold is not a busy writer. Posting it again in this
+    // command is the second warning. A transient wait still gets the
+    // one extra try, and so does a row that is not held.
+    let done = if done.left > done.held
         && !queue_waits_on_writer(&done)
         && pack_link::clock_left().is_some_and(|left| left > std::time::Duration::from_millis(50))
     {
         let _quiet = pack_link::QuietPack::enter();
         match flush_note_queue() {
             Ok(mut again) => {
+                let told = done.other_atom.clone();
+                let held_reason = if done.other_atom.is_some() && done.waiting_on == done.other_atom
+                {
+                    done.waiting_on.clone()
+                } else {
+                    None
+                };
                 again.kept.splice(0..0, done.kept);
                 again.refused.splice(0..0, done.refused);
                 again.set_aside.splice(0..0, done.set_aside);
+                if again.other_atom.is_none() {
+                    again.other_atom = told;
+                }
+                if again.waiting_on.is_none() {
+                    again.waiting_on = held_reason;
+                }
                 again
             }
             Err(_) => done,
@@ -91635,6 +91661,7 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                retry_after: 0,
             },
         )
         .unwrap();
@@ -91721,6 +91748,7 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                retry_after: 0,
             },
         )
         .unwrap();
@@ -91817,6 +91845,7 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                retry_after: 0,
             },
         )
         .unwrap();
@@ -108419,6 +108448,7 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                retry_after: 0,
             },
         )
         .unwrap();
