@@ -102897,9 +102897,7 @@ lesson, due yesterday, seat ada
             "{said}"
         );
         assert!(
-            said.contains(
-                "tracker: demo-1a2b no longer claimed by disk-saver; back to BLOCKED"
-            ),
+            said.contains("tracker: demo-1a2b no longer claimed by disk-saver; back to BLOCKED"),
             "{said}"
         );
         let board_text = std::fs::read_to_string(&issues).unwrap();
