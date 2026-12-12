@@ -51656,7 +51656,7 @@ pub fn sitting_stream_started(
         format!("claim-pending: {why}\n")
     } else {
         let bound = arm_wall_budget_for(
-            std::time::Duration::from_secs(2),
+            tracker_verb_wait(), // capped at 4s
             "sitting claim wall budget",
         );
         let claimed = claim(issue, assignee);
@@ -52012,7 +52012,7 @@ pub fn retry_pending_claim(issue: &str) -> String {
         return String::new();
     }
     let bound = arm_wall_budget_for(
-        std::time::Duration::from_secs(2),
+        tracker_verb_wait(), // capped at 4s
         "pending claim wall budget",
     );
     let claimed = claim(issue, assignee);
@@ -52195,7 +52195,7 @@ fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
     // The tracker stamp is the write that still has to happen, on its own
     // short bound.
     let previous = WALL_DEADLINE.with(|cell| cell.replace(None));
-    let wait = std::time::Duration::from_secs(2);
+    let wait = tracker_verb_wait();
     let stamped = match run_captured_within("vissue", &["claim", node], Some(assignee), wait) {
         Ok(_) => Ok(()),
         Err(err)

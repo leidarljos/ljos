@@ -1,0 +1,1 @@
+A sitting, and the claim that `ljos note` or `ljos finish` retries, give `vissue claim` 4 s instead of 2 s, so a claim queued behind another writer's tracker commit reaches the ticket instead of going claim-pending.

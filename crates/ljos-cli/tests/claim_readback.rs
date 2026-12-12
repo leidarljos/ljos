@@ -2,8 +2,8 @@
 //! one claim. The sitting reads the ticket back, leaves no pending file,
 //! and `ljos finish` does not write a second `Claimed by` line.
 //!
-//! A claim that never writes still ends with `tracker did not answer after
-//! 2 retries`, and the ticket stays unclaimed.
+//! A claim that never writes ends with `tracker did not answer in 4s`
+//! and leaves the ticket unclaimed.
 
 ljos_test_boot::harness!();
 
@@ -209,6 +209,44 @@ time.sleep(30)
     .to_string()
 }
 
+/// The `stamp_then_sleep` write, after `secs` and with no trailing sleep.
+fn stamp_after(secs: f64) -> String {
+    format!(
+        r#"exec python3 -c '
+import os, pathlib, time, sys
+time.sleep({secs})
+root = os.environ["VISSUE_ROOT"]
+path = pathlib.Path(root) / "Software" / "probe" / "issues.org"
+agent = os.environ.get("VISSUE_AGENT", "").strip()
+log = os.environ["CLAIM_LOG"]
+text = path.read_text()
+if "* TODO " not in text and "* STARTED " not in text:
+    sys.exit("no heading")
+text = text.replace("* TODO ", "* STARTED ", 1)
+if ":CLAIMED_BY:" not in text:
+    end = text.find(":END:")
+    if end < 0:
+        sys.exit("no properties")
+    text = text[:end] + ":CLAIMED_BY: " + agent + "\n" + text[end:]
+claim = "- Claimed by " + agent + " [2026-12-06 Sun 18:00]\n"
+marker = ":LOGBOOK:\n"
+at = text.find(marker)
+if at < 0:
+    end = text.find(":END:")
+    after = end + len(":END:")
+    if text[after:after + 1] == "\n":
+        after += 1
+    text = text[:after] + marker + claim + ":END:\n" + text[after:]
+else:
+    insert = at + len(marker)
+    text = text[:insert] + claim + text[insert:]
+path.write_text(text)
+with open(log, "a", encoding="utf-8") as handle:
+    handle.write("claim\n")
+'"#
+    )
+}
+
 #[test]
 fn a_claim_that_lands_and_then_sleeps_is_not_written_again() {
     let board = Board::new(&stamp_then_sleep());
@@ -255,7 +293,100 @@ fn a_claim_that_lands_and_then_sleeps_is_not_written_again() {
 }
 
 #[test]
-fn a_claim_that_never_lands_still_reports_the_retries() {
+fn a_claim_behind_a_slow_commit_is_written_by_the_sitting() {
+    let board = Board::new(&stamp_after(2.6));
+    let (sitting, took) = board.ljos(&["sitting", &board.issue]);
+    let said = text_of(&sitting);
+    assert!(
+        sitting.status.success(),
+        "sitting failed after {took:?}\n{said}\n{}",
+        board.org()
+    );
+    assert!(
+        !said.contains("claim-pending"),
+        "a slow commit left the claim pending after {took:?}\n{said}"
+    );
+    assert!(
+        !said.contains("claim graph did not answer"),
+        "the sitting took the quiet-graph arm after {took:?}\n{said}"
+    );
+    assert!(
+        !board.pending().exists(),
+        "pending file after a slow commit: {}",
+        std::fs::read_to_string(board.pending()).unwrap_or_default()
+    );
+    assert_eq!(board.claims(), 1, "claim runs:\n{said}");
+    assert!(
+        board.org().contains(":CLAIMED_BY: saddle"),
+        "holder:\n{}\n{said}",
+        board.org()
+    );
+}
+
+#[test]
+fn a_quiet_graph_still_writes_a_claim_behind_a_slow_commit() {
+    let board = Board::new(&stamp_after(2.6));
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           list)\n\
+             echo 'claim graph refused' >&2\n\
+             exit 1 ;;\n\
+           *) exit 0 ;;\n\
+         esac\n",
+    );
+    let (sitting, took) = board.ljos(&["sitting", &board.issue]);
+    let said = text_of(&sitting);
+    assert!(
+        sitting.status.success(),
+        "sitting failed after {took:?}\n{said}\n{}",
+        board.org()
+    );
+    assert!(
+        !said.contains("the tracker did not stamp"),
+        "a slow commit did not stamp after {took:?}\n{said}\n{}",
+        board.org()
+    );
+    assert!(
+        board.org().contains(":CLAIMED_BY: saddle"),
+        "holder:\n{}\n{said}",
+        board.org()
+    );
+}
+
+#[test]
+fn a_pending_claim_behind_a_slow_commit_is_written_on_note() {
+    let board = Board::new(&stamp_after(2.6));
+    let pending = board.pending();
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&pending, "saddle\nseeded\n").unwrap();
+    let (note, took) = board.ljos(&["note", &board.issue, "probe note"]);
+    let said = text_of(&note);
+    assert!(
+        note.status.success(),
+        "note failed after {took:?}\n{said}\n{}",
+        board.org()
+    );
+    assert!(
+        !said.contains("claim-pending:"),
+        "a slow commit left the claim pending after {took:?}\n{said}"
+    );
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert!(
+        board.org().contains(":CLAIMED_BY: saddle"),
+        "holder:\n{}\n{said}",
+        board.org()
+    );
+}
+
+#[test]
+fn a_claim_that_never_lands_reports_the_tracker_stall() {
     let board = Board::new("exec sleep 60");
     let (sitting, took) = board.ljos(&["sitting", &board.issue]);
     let said = text_of(&sitting);
@@ -263,10 +394,7 @@ fn a_claim_that_never_lands_still_reports_the_retries() {
         took < Duration::from_secs(45),
         "a claim that never writes waited {took:?}\n{said}"
     );
-    assert!(
-        said.contains("tracker did not answer after 2 retries"),
-        "{said}"
-    );
+    assert!(said.contains("tracker did not answer in 4s"), "{said}");
     let org = board.org();
     assert!(
         !org.contains("CLAIMED_BY"),
