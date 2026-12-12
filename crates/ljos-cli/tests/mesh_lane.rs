@@ -634,6 +634,35 @@ fn a_seat_with_a_slash_names_the_flag() {
     assert!(!err.contains("Caused by"), "{err}");
 }
 
+#[test]
+fn a_lane_with_a_newline_names_the_flag() {
+    let (home, root) = world();
+    let dest = root.join("handoff");
+    let pushed = run(
+        &root,
+        home.path(),
+        "off",
+        &[
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--lane",
+            "lane\na",
+            "--to",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(pushed.status.code(), Some(1), "{}", text(&pushed));
+    let err = String::from_utf8_lossy(&pushed.stderr);
+    assert!(err.contains("is not a single name"), "{err}");
+    assert!(
+        err.contains("Pass --lane NAME with no slash or control character"),
+        "{err}"
+    );
+    assert!(!err.contains("Caused by"), "{err}");
+}
+
 fn run_share(
     root: &Path,
     home: &Path,

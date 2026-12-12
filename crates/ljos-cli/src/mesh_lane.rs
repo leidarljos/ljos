@@ -177,9 +177,12 @@ fn require_name(name: &str, what: &str) -> Result<String> {
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
-        || name.contains('\0')
+        || name.chars().any(char::is_control)
     {
-        bail!("mesh: {what} {name:?} is not a single name. Pass --{what} NAME with no slash");
+        bail!(
+            "mesh: {what} {name:?} is not a single name. \
+             Pass --{what} NAME with no slash or control character"
+        );
     }
     Ok(name.to_string())
 }
@@ -1294,6 +1297,18 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter_map(|value| value["text"].as_str().map(str::to_string))
             .collect()
+    }
+
+    #[test]
+    fn a_name_with_a_control_character_is_not_a_single_name() {
+        let _env_read = crate::test_env_read_lock();
+        for name in ["a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b"] {
+            let err = require_name(name, "lane").unwrap_err().to_string();
+            assert!(err.contains("is not a single name"), "{name:?}: {err}");
+            assert!(err.contains("or control character"), "{name:?}: {err}");
+        }
+        assert_eq!(require_name(" lane-a\n", "lane").unwrap(), "lane-a");
+        assert_eq!(require_name("a b", "lane").unwrap(), "a b");
     }
 
     #[test]
