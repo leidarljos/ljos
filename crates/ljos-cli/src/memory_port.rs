@@ -5787,18 +5787,26 @@ mod tests {
     }
 
     /// `LJOS_EXPORT_WAIT` takes whole seconds. Any other value, and a
-    /// number above `u64::MAX`, gives the 10 s default.
+    /// number above `u64::MAX`, gives the 10 s default. Whitespace
+    /// around the number and one leading `+` are ignored.
     #[test]
     fn the_export_wait_takes_whole_seconds_only() {
         let _lock = crate::test_env_lock();
         let _saved = RestoredEnv::capture(&["LJOS_EXPORT_WAIT"]);
-        let ten = Duration::from_secs(EXPORT_WAIT_SECS);
+        let ten = Duration::from_secs(10);
+        let seven = Duration::from_secs(7);
         for (raw, want) in [
             ("1.5", ten),
             ("-1", ten),
             ("abc", ten),
+            ("", ten),
+            ("   ", ten),
+            ("+", ten),
+            ("++7", ten),
             ("18446744073709551616", ten),
-            (" 7 ", Duration::from_secs(7)),
+            (" 7 ", seven),
+            ("\t7\n", seven),
+            ("+7", seven),
             ("0", Duration::ZERO),
             ("18446744073709551615", Duration::from_secs(u64::MAX)),
         ] {

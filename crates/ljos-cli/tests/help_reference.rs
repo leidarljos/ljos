@@ -534,11 +534,16 @@ fn the_memory_export_entry_keeps_its_merged_sentences() {
 }
 
 /// The Org and RST `memory export` entries and `LJOS_EXPORT_WAIT` rows
-/// name every value that gives the 10 s default.
+/// name every value that gives the 10 s default, and say a padded or
+/// `+` value is read as that number.
 #[test]
 fn the_export_wait_default_names_whole_seconds() {
     let default = "10 when unset, not a whole number of seconds, \
                    or above 18446744073709551615";
+    let org_plus = "whitespace around the number and one leading =+= \
+                    are ignored, so =+7= gives 7 s";
+    let rst_plus = "whitespace around the number and one leading ``+`` \
+                    are ignored, so ``+7`` gives 7 s";
     let (org, rst) = reference_texts();
     let synopsis = "memory export --out ";
     let (org_entry, rst_entry) = reference_entry(&org, &rst, synopsis);
@@ -555,13 +560,14 @@ fn the_export_wait_default_names_whole_seconds() {
         .lines()
         .find(|line| line.starts_with("``LJOS_EXPORT_WAIT``"))
         .expect("RST LJOS_EXPORT_WAIT row");
-    for (what, text) in [
-        ("Org `memory export`", org_entry),
-        ("RST `memory export`", rst_entry),
-        ("Org LJOS_EXPORT_WAIT row", org_row),
-        ("RST LJOS_EXPORT_WAIT row", rst_row),
+    for (what, text, plus) in [
+        ("Org `memory export`", org_entry, org_plus),
+        ("RST `memory export`", rst_entry, rst_plus),
+        ("Org LJOS_EXPORT_WAIT row", org_row, org_plus),
+        ("RST LJOS_EXPORT_WAIT row", rst_row, rst_plus),
     ] {
         assert!(text.contains(default), "{what} lacks {default:?}");
+        assert!(text.contains(plus), "{what} lacks {plus:?}");
     }
 }
 
