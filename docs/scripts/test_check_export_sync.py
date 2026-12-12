@@ -6,10 +6,12 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from check_export_sync import exports_match_changes
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+ABSENT_COMMIT = "1" * 40
 
 
 def git_env_without_auto_maintenance() -> dict[str, str]:
@@ -179,6 +181,17 @@ class ExportSyncTests(unittest.TestCase):
             self.assertEqual(check("b.rst"), 0)
 
     def test_shallow_topic_clone_fetches_develop_for_comparison(self) -> None:
+        self.assert_shallow_topic_clone_resolves_develop()
+
+    def test_shallow_topic_clone_ignores_the_callers_compare_base(
+        self,
+    ) -> None:
+        # DOCS_EXPORT_COMPARE_BASE names a commit the depth-1 clone does
+        # not have.
+        with mock.patch.dict(os.environ, {"DOCS_EXPORT_COMPARE_BASE": ABSENT_COMMIT}):
+            self.assert_shallow_topic_clone_resolves_develop()
+
+    def assert_shallow_topic_clone_resolves_develop(self) -> None:
         env = git_env_without_auto_maintenance()
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory)
@@ -225,20 +238,40 @@ class ExportSyncTests(unittest.TestCase):
                 check=True,
                 env=env,
             )
+            develop = subprocess.run(
+                ["git", "--git-dir", str(bare), "rev-parse", "develop"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            ).stdout.strip()
             shutil.copy(
                 ROOT / "docs/scripts/check_docs_export.sh",
                 clone / "docs/scripts/check_docs_export.sh",
             )
+            # A DOCS_EXPORT_COMPARE_BASE from the caller skips the develop
+            # fetch this test checks.
+            child_env = {
+                key: value
+                for key, value in env.items()
+                if key != "DOCS_EXPORT_COMPARE_BASE"
+            }
+            child_env["CHECK_DOCS_EXPORT_REQUIRED"] = "1"
             checked = subprocess.run(
                 ["bash", "docs/scripts/check_docs_export.sh", "--resolve-base"],
                 cwd=clone,
-                env={**env, "CHECK_DOCS_EXPORT_REQUIRED": "1"},
+                env=child_env,
                 capture_output=True,
                 text=True,
             )
 
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertTrue(checked.stdout.strip(), checked.stdout + checked.stderr)
+        # finish_export.py prints its version line first.
+        self.assertEqual(
+            checked.stdout.splitlines()[-1],
+            develop,
+            checked.stdout + checked.stderr,
+        )
 
 
 if __name__ == "__main__":
