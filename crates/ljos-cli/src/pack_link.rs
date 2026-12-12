@@ -3145,31 +3145,38 @@ mod tests {
     }
 
     /// `CommandDeadline::enter` with `Duration::MAX` returns.
-    /// With no earlier deadline, `remaining` is `None`.
-    /// An earlier tighter deadline stays the one `remaining` reports.
+    /// With no earlier deadline, the slot stays empty.
+    /// An earlier deadline stays in the slot, and each drop puts back the
+    /// deadline that was in force before its `enter`.
     #[test]
     fn a_wait_past_the_clock_keeps_an_earlier_deadline() {
+        use super::CommandDeadline;
+        use std::time::{Duration, SystemTime};
+        fn slot() -> Option<SystemTime> {
+            super::COMMAND_DEADLINE.with(|cell| *cell.borrow())
+        }
         let _env_read = crate::test_env_read_lock();
         std::thread::spawn(|| {
-            assert!(super::CommandDeadline::remaining().is_none());
-            let open = super::CommandDeadline::enter(std::time::Duration::MAX);
-            let left = super::CommandDeadline::remaining();
-            assert!(left.is_none(), "{left:?}");
+            assert!(CommandDeadline::remaining().is_none());
+            let open = CommandDeadline::enter(Duration::MAX);
+            assert_eq!(slot(), None);
             drop(open);
-            assert!(super::CommandDeadline::remaining().is_none());
-            let tight = super::CommandDeadline::enter(std::time::Duration::from_secs(30));
-            let before = super::CommandDeadline::remaining().expect("tight deadline");
-            assert!(before <= std::time::Duration::from_secs(30));
-            let huge = super::CommandDeadline::enter(std::time::Duration::MAX);
-            let after = super::CommandDeadline::remaining().expect("kept deadline");
-            assert!(after <= before, "{after:?} {before:?}");
-            let kept = before - after;
-            assert!(
-                kept < std::time::Duration::from_millis(300),
-                "{kept:?} {before:?}"
-            );
+            assert_eq!(slot(), None);
+            let tight = CommandDeadline::enter(Duration::from_secs(30));
+            let kept = slot().expect("tight deadline");
+            let left = CommandDeadline::remaining().expect("tight deadline");
+            assert!(left <= Duration::from_secs(30), "{left:?}");
+            let huge = CommandDeadline::enter(Duration::MAX);
+            assert_eq!(slot(), Some(kept));
+            let tighter = CommandDeadline::enter(Duration::from_secs(1));
+            let close = slot().expect("tighter deadline");
+            assert!(close < kept, "{close:?} {kept:?}");
+            drop(tighter);
+            assert_eq!(slot(), Some(kept));
             drop(huge);
+            assert_eq!(slot(), Some(kept));
             drop(tight);
+            assert_eq!(slot(), None);
         })
         .join()
         .expect("deadline thread");
