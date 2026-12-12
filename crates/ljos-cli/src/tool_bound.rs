@@ -846,7 +846,7 @@ mod tests {
     /// `poll_sleep_with` fires `expire_after` only on an equal step count.
     /// A count of 0, a passed count and a count still ahead leave it live.
     #[test]
-    fn an_expiry_count_the_drive_has_passed_never_fires() {
+    fn an_expiry_count_fires_only_on_an_equal_step() {
         fn no_sleep(_: Duration) {
             panic!("an armed slot slept for real");
         }
@@ -854,7 +854,7 @@ mod tests {
             let left = remaining();
             let live =
                 left.is_some_and(|left| left > Duration::ZERO && left <= Duration::from_secs(30));
-            assert!(live, "{what} fired: {left:?}");
+            assert!(live, "{what} is not live: {left:?}");
         }
         let _env_read = crate::test_env_read_lock();
         let _bound = arm(Duration::from_secs(30));

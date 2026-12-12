@@ -398,7 +398,8 @@ fn help_and_the_reference_list_the_same_flags() {
         .collect();
     let mut invented = Vec::new();
     for name in long_names(prose) {
-        // `--help` is clap's. `--by` is a flag `ljos claims` passes to `vissue claims`.
+        // `--help` is clap's.
+        // `--by` is a flag `ljos claims` passes to `vissue claims`.
         if name == "help" || name == "version" || name == "by" {
             continue;
         }

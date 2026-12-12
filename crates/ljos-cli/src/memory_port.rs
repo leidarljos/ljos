@@ -1264,12 +1264,17 @@ fn read_pack(
     on_list_miss: &mut dyn FnMut() -> Result<Option<PackTake>>,
 ) -> std::result::Result<PackGather, PackReadErr> {
     let wait = export_wait();
-    // `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    // `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a
+    // listing on the pack's own budget.
     // A positive wait caps the pack reads at `LJOS_EXPORT_WAIT`, and an
     // earlier command deadline that ends sooner stays in force.
-    // The status probe keeps the 200 ms budget and the listing uses the pack's own listing budget.
-    // The limit is that wait, or the earlier deadline when one is already set.
-    // The error line names whole seconds for a whole-second limit, and milliseconds for any other limit.
+    // The status probe asks for 200 ms and the listing for the pack's own
+    // budget, and `tightened` in `pack_link.rs` cuts each to what is left
+    // of the command deadline.
+    // The limit is that wait, or the earlier deadline when one is already
+    // set.
+    // The error line names whole seconds for a whole-second limit, and
+    // milliseconds for any other limit.
     let prior = (!wait.is_zero())
         .then(crate::pack_link::CommandDeadline::remaining)
         .flatten();
