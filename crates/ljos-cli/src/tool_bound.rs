@@ -850,13 +850,13 @@ mod tests {
         fn no_sleep(_: Duration) {
             panic!("an armed slot slept for real");
         }
+        let _env_read = crate::test_env_read_lock();
         fn assert_live(what: &str) {
             let left = remaining();
             let live =
                 left.is_some_and(|left| left > Duration::ZERO && left <= Duration::from_secs(30));
             assert!(live, "{what} is not live: {left:?}");
         }
-        let _env_read = crate::test_env_read_lock();
         let _bound = arm(Duration::from_secs(30));
         let drive = HoldDrive::arm(Instant::now());
         let step = Duration::from_millis(1);
