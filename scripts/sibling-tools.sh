@@ -41,9 +41,7 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
   dest=${1:-${LJOS_SIBLING_DEST:-${XDG_CACHE_HOME:-$HOME/.cache}/ljos/sibling-bin}}
   mkdir -p "$dest" || return $?
   dest=$(CDPATH= cd -- "$dest" && pwd) || return $?
-  if ! "$script_path" "$dest"; then
-    return $?
-  fi
+  "$script_path" "$dest" || return $?
   case ":${PATH}:" in
     *":${dest}:"*) ;;
     *) PATH="${dest}:${PATH}" ;;
