@@ -235,19 +235,9 @@ fn row_key(lane: &str, id: &str) -> String {
     format!("{lane}\t{id}")
 }
 
+/// A lane name read on a pull, under the rule `require_name` gives a push.
 fn clean_lane(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        None
-    } else {
-        Some(name.to_string())
-    }
+    require_name(name, "lane").ok()
 }
 
 fn lane_of(path: &Path) -> Option<String> {
@@ -1302,13 +1292,94 @@ mod tests {
     #[test]
     fn a_name_with_a_control_character_is_not_a_single_name() {
         let _env_read = crate::test_env_read_lock();
-        for name in ["a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b"] {
+        for name in ["a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b", "a\u{85}b"] {
             let err = require_name(name, "lane").unwrap_err().to_string();
             assert!(err.contains("is not a single name"), "{name:?}: {err}");
             assert!(err.contains("or control character"), "{name:?}: {err}");
         }
         assert_eq!(require_name(" lane-a\n", "lane").unwrap(), "lane-a");
         assert_eq!(require_name("a b", "lane").unwrap(), "a b");
+    }
+
+    #[test]
+    fn pull_skips_a_lane_with_a_control_character() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, store) = handoff(dir.path());
+        write_lane(&from, "lane\tb", &["tab kiln"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane\u{85}b.jsonl"), "").unwrap();
+        let tab_path = from.join("lane\tb.jsonl");
+        let mut tab_body = std::fs::read(&tab_path).unwrap();
+        let carried = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "own kiln",
+            "lane": "kiln",
+        });
+        tab_body.extend_from_slice(format!("{carried}\n").as_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&tab_path, tab_body).unwrap();
+        let mut body = lane_body("lane-a", &["alpha kiln"]);
+        let tagged = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "tagged kiln",
+            "lane": "lane\nc",
+            "lanes": ["lane\u{85}d"],
+            "entities": ["lane:lane\re"],
+        });
+        body.extend_from_slice(format!("{tagged}\n").as_bytes());
+        let c1 = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "c1 kiln",
+            "lane": "lane\u{80}c",
+            "entities": ["lane:lane\u{80}e"],
+        });
+        body.extend_from_slice(format!("{c1}\n").as_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane-a.jsonl"), body).unwrap();
+        let summary = pull_with(
+            &store,
+            &from,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut texts = texts_of(dir.path());
+        texts.sort();
+        assert_eq!(texts, ["alpha kiln", "c1 kiln", "tagged kiln"]);
+        assert!(
+            !texts.iter().any(|text| text == "own kiln"),
+            "a clean lane tag in the tab file was imported: {texts:?}"
+        );
+        let seed = std::fs::read_to_string(store.seed_path()).unwrap();
+        for line in seed.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["text"].as_str().is_none() {
+                continue;
+            }
+            let lanes: Vec<String> = string_list(&row["entities"])
+                .into_iter()
+                .filter(|tag| tag.starts_with("lane:"))
+                .collect();
+            assert_eq!(lanes, ["lane:lane-a"], "{row}");
+        }
+        assert_eq!(summary.exports_imported, 1, "{summary:?}");
+        let mark_bytes = std::fs::read(marks_path(&store)).unwrap();
+        let marks = load_marks(&mark_bytes);
+        assert!(!marks.contains_key("lane\tb.jsonl"), "{marks:?}");
     }
 
     #[test]
