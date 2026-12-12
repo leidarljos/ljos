@@ -57,12 +57,12 @@ enum MemoryCmd {
     /// in place. The seed is the file this command writes.
     /// The line is `seed unchanged: N memories`.
     /// The pack is this seat's memory store.
-    /// When `--out` holds no earlier export, a pack that misses its status
+    /// When `--out` has no earlier export, a pack that misses its status
     /// read is read again until `LJOS_EXPORT_WAIT` seconds pass.
-    /// When that wait ends and `--out` holds no earlier export, the command
+    /// When that wait ends and `--out` has no earlier export, the command
     /// exits 1 and `--out` stays as it was.
     /// `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
-    /// When `--out` already holds an export, a missed probe or a failed listing
+    /// When `--out` already has an export, a missed probe or a failed listing
     /// keeps that file's rows and the command exits 0.
     /// A pack port refused because another user listens on it counts as a missed probe.
     /// `--tracker-only` writes the tracker rows and skips the pack.

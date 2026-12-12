@@ -76513,8 +76513,14 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        // SAFETY: flock on a descriptor this test owns.
-        let free = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        // A fork another test thread has not exec'd yet still has a copy of
+        // the descriptor of `file`, and a `flock` lock stays while any copy
+        // is open. So the check waits up to 5 s; the helper sleeps for 30 s.
+        let fd = again.as_raw_fd();
+        let free = wait_until(std::time::Duration::from_secs(5), || {
+            // SAFETY: flock on a descriptor this test owns.
+            unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        });
         assert!(free, "the helper still holds the lock");
     }
 
