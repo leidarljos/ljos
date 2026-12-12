@@ -1122,7 +1122,8 @@ fn write_watch(place: &Place, out: &Path, ts: &str) {
 /// Ten seconds lets a short busy spell clear, and a dead pack still fails inside one command.
 /// `LJOS_EXPORT_WAIT` overrides this.
 /// `LJOS_EXPORT_WAIT=0` makes one pass with a 200 ms status probe.
-/// The listing in that pass runs on the pack's own listing budget.
+/// The listing in that pass asks for the pack's own listing budget.
+/// A command deadline already set still cuts it through `tightened`.
 const EXPORT_WAIT_SECS: u64 = 10;
 
 /// Status reads during an export. The same budget [`pack_stamp`] uses.
@@ -1266,13 +1267,15 @@ fn read_pack(
     let wait = export_wait();
     // `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a
     // listing on the pack's own budget.
+    // That pass enters no deadline of its own, but `tightened` still
+    // cuts both reads to a command deadline already set.
     // A positive wait caps the pack reads at `LJOS_EXPORT_WAIT`, and an
     // earlier command deadline that ends sooner stays in force.
     // The status probe asks for 200 ms and the listing for the pack's own
     // budget, and `tightened` in `pack_link.rs` cuts each to what is left
     // of the command deadline.
-    // The limit is that wait, or the earlier deadline when one is already
-    // set.
+    // For a positive wait the limit is that wait, or the earlier deadline
+    // when one is already set; a zero wait keeps a zero limit.
     // The error line names whole seconds for a whole-second limit, and
     // milliseconds for any other limit.
     let prior = (!wait.is_zero())
