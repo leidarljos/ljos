@@ -35,6 +35,35 @@ fn install_sh() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh")
 }
 
+#[test]
+fn sourcing_a_failed_sibling_install_returns_its_status_and_preserves_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let installer = scripts.join("sibling-tools.sh");
+    std::fs::copy(install_sh().with_file_name("sibling-tools.sh"), &installer).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "exercises the installer in an isolated shell"
+    )]
+    let out = Command::new("bash")
+        .args([
+            "-c",
+            r#"source "$1" "$2"; status=$?; printf '%s' "$PATH"; exit "$status""#,
+            "test",
+        ])
+        .arg(&installer)
+        .arg(dir.path().join("bin"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert_eq!(out.stdout, b"/usr/bin:/bin");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no pin file"));
+}
+
 fn checkout_version() -> String {
     let toml =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"))
