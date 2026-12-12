@@ -56375,6 +56375,9 @@ unsafe fn wait_holding(fd: libc::c_int) {
             libc::_exit(1);
         }
     }
+    // A concurrent fork of the launcher can still hold the same open file
+    // description. Release its flock as soon as the protected command exits.
+    libc::flock(fd, libc::LOCK_UN);
     if libc::WIFEXITED(status) {
         libc::_exit(libc::WEXITSTATUS(status));
     }
@@ -76527,6 +76530,46 @@ mod tests {
         // SAFETY: flock on a descriptor this test owns.
         let free = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
         assert!(free, "the helper still holds the lock");
+    }
+
+    #[test]
+    fn an_open_copy_keeps_the_flock_only_while_the_command_runs() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::io::AsRawFd;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commit.lock");
+        #[expect(clippy::disallowed_methods, reason = "opens a temporary lock file")]
+        let lock = std::fs::File::create(&path).unwrap();
+        let other = std::fs::File::open(&path).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a fixture outside git hooks"
+        )]
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "echo held; read -r release; exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        hold_lock_while_child_runs(&mut command, lock.as_raw_fd(), 5);
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "held\n");
+        // SAFETY: the test owns this descriptor throughout both calls.
+        let try_lock = || unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(try_lock(), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert_eq!(try_lock(), 0);
+        drop(lock);
     }
 
     #[test]
