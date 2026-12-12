@@ -5786,6 +5786,33 @@ mod tests {
         assert!(!out.exists(), "{err}");
     }
 
+    /// `LJOS_EXPORT_WAIT` takes whole seconds. Any other value, and a
+    /// number above `u64::MAX`, gives the 10 s default.
+    #[test]
+    fn the_export_wait_takes_whole_seconds_only() {
+        let _lock = crate::test_env_lock();
+        let _saved = RestoredEnv::capture(&["LJOS_EXPORT_WAIT"]);
+        let ten = Duration::from_secs(EXPORT_WAIT_SECS);
+        for (raw, want) in [
+            ("1.5", ten),
+            ("-1", ten),
+            ("abc", ten),
+            ("18446744073709551616", ten),
+            (" 7 ", Duration::from_secs(7)),
+            ("0", Duration::ZERO),
+            ("18446744073709551615", Duration::from_secs(u64::MAX)),
+        ] {
+            unsafe {
+                std::env::set_var("LJOS_EXPORT_WAIT", raw);
+            }
+            assert_eq!(export_wait(), want, "{raw:?}");
+        }
+        unsafe {
+            std::env::remove_var("LJOS_EXPORT_WAIT");
+        }
+        assert_eq!(export_wait(), ten);
+    }
+
     /// `PACKSET_URL=off` and a sandbox home are a pack turned off on purpose.
     /// The `pick_pack_port` line is a refused port.
     #[test]
