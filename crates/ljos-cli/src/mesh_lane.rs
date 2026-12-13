@@ -2153,8 +2153,10 @@ mod tests {
     }
 
     /// `ShareRead::meta` answers `None` for a lane path that is not a
-    /// regular file. `list_files` drops these kinds first, so no pull
-    /// reaches this check with one, and this test pins it on its own.
+    /// regular file. `list_files` drops these kinds first, so a pull
+    /// reaches this check with one only when the path changes kind between
+    /// the listing and this stat. `quiet_pull` takes no lock, so nothing
+    /// closes that window, and this test pins the check on its own.
     #[test]
     fn share_meta_skips_a_lane_path_that_is_not_a_regular_file() {
         let _env_read = crate::test_env_read_lock();

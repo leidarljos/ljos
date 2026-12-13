@@ -592,7 +592,7 @@ mod tests {
             )]
             std::fs::write(dir.join(name), b"{}\n").unwrap();
             // A fifo is neither a file nor a directory, so a check that
-            // skipped only directories would keep it.
+            // skipped only symlinks and directories would keep it.
             let fifo = dir.join("pipe.jsonl");
             let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
             // SAFETY: `c_fifo` is a NUL-terminated path that lives until
@@ -600,7 +600,7 @@ mod tests {
             let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
             assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
             // A socket is another such kind, so a check that skipped only
-            // directories and fifos would still keep it.
+            // symlinks, directories and fifos would still keep it.
             let socket = dir.join("sock.jsonl");
             let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         }
