@@ -4540,7 +4540,7 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
     let text = rest.join(" ");
     if text.is_empty() {
-        bail!("ljos note: pass the note after {id}");
+        bail!("note: the text is empty, so run `ljos note {id} \"TEXT\"`.");
     }
     Ok((id.to_string(), text, false))
 }
