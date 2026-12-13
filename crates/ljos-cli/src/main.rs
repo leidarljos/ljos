@@ -10338,7 +10338,8 @@ mod usage_hint {
         assert!(root_synonym("finsh").is_none());
         let here = words_at(&[]);
         for word in [
-            "find", "query", "lookup", "add", "save", "store", "note-add", "add-note",
+            "find", "query", "lookup", "add", "save", "store", "note-add", "add-note", "view",
+            "unclaim",
         ] {
             let real = root_synonym(word).unwrap();
             assert!(
