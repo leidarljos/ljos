@@ -69814,7 +69814,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let started = std::time::Instant::now();
         stop_output_group(&mut child);
+        let waited = started.elapsed();
         assert_eq!(
             std::fs::read_to_string(&mark).unwrap_or_default(),
             "TERM\n",
@@ -69822,11 +69824,17 @@ mod tests {
         );
         // The trap exits the shell inside the grace, so the SIGKILL that
         // follows finds no shell left to kill.
-        let status = child.try_wait().unwrap().expect("the shell was not reaped");
+        let status = child.wait().unwrap();
         assert_eq!(
             status.code(),
             Some(0),
             "the shell did not exit from its trap: {status:?}"
+        );
+        // A shell that exited from its trap ends the grace early. A stop
+        // that sat out the whole grace did not watch for that exit.
+        assert!(
+            waited < STOP_GRACE,
+            "the stop took {waited:?} after the shell exited"
         );
     }
 
@@ -69883,21 +69891,32 @@ mod tests {
     #[test]
     fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
         let _env_read = crate::test_env_read_lock();
+        use std::io::Read as _;
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
         // The shell writes `ready` once SIGTERM is ignored, so the stop
-        // is not sent before that disposition is installed.
+        // is not sent before that disposition is installed. The subshell
+        // inherits the ignored SIGTERM and holds stdout, so stdout ends
+        // only when the group SIGKILL reaches a process that is not the
+        // leader.
         let script = format!(
-            "trap '' TERM; : > \"{}\"; while :; do sleep 0.05; done",
+            "trap '' TERM; ( while :; do sleep 0.05; done ) & \
+             : > \"{}\"; while :; do sleep 0.05; done",
             ready.display()
         );
         let mut child = crate::program("sh")
             .unwrap()
             .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stdout.read_to_end(&mut Vec::new()));
+        });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             if std::time::Instant::now() >= until {
@@ -69909,8 +69928,14 @@ mod tests {
         let started = std::time::Instant::now();
         stop_output_group(&mut child);
         let waited = started.elapsed();
-        let status = child.try_wait().unwrap().expect("the shell was not reaped");
+        let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        if rx.recv_timeout(TEST_WAIT).is_err() {
+            // SAFETY: the group led by the reaped shell; its id is not
+            // reused while the subshell is still in it.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            panic!("the subshell outlived the stop");
+        }
         // STOP_GRACE is 500 ms. A floor below it leaves room to tune the
         // grace, and a load can only make the wait longer.
         assert!(
