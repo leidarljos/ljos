@@ -3787,6 +3787,9 @@ fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     {
         return Some(sitting_project_line());
     }
+    // clap marks a repeated value as `<WORDS>...`. The line ends in a
+    // period, so the marker would print four dots.
+    let missing = missing.replace(">...", ">");
     Some(format!(
         "{cmd} needs {missing}. `{help}` lists what to pass."
     ))

@@ -306,7 +306,19 @@ fn a_mistyped_ticket_id_names_the_closest_ticket_on_show_note_and_finish() {
 #[test]
 fn missing_arguments_on_nested_commands_and_empty_prefer_or_policy_name_their_help() {
     let home = Home::new();
-    let cases: [(&[&str], &str); 11] = [
+    let cases: [(&[&str], &str); 14] = [
+        (
+            &["note"],
+            "note needs <WORDS>. `ljos note --help` lists what to pass.",
+        ),
+        (
+            &["send"],
+            "send needs <WORDS>. `ljos send --help` lists what to pass.",
+        ),
+        (
+            &["reply"],
+            "reply needs <ID>, <TEXT>. `ljos reply --help` lists what to pass.",
+        ),
         (
             &["seat", "add"],
             "seat add needs <NAME>. `ljos seat add --help` lists what to pass.",
