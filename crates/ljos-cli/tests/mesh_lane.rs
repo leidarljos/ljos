@@ -925,7 +925,7 @@ fn pull_reads_only_the_lane_files_the_how_to_names() {
     let link_name = from.join("linked.jsonl");
     #[expect(
         clippy::disallowed_methods,
-        reason = "links a lane file into the handoff directory"
+        reason = "links a path that is not a git hook"
     )]
     std::os::unix::fs::symlink(&linked_file, &link_name).unwrap();
     std::fs::create_dir(from.join("folder.jsonl")).unwrap();
@@ -940,6 +940,17 @@ fn pull_reads_only_the_lane_files_the_how_to_names() {
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(&tab_file, tab_body).unwrap();
+    let newline_row = concat!(
+        r#"{"format":"ljos-memory-1","kind":"lesson","#,
+        r#""text":"newline kiln"}"#,
+    );
+    let newline_file = from.join("lane\nb.jsonl");
+    let newline_body = format!("{newline_row}\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&newline_file, newline_body).unwrap();
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;

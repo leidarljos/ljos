@@ -552,4 +552,48 @@ mod tests {
         assert!(err.to_string().contains(&os_words(libc::ENOTCONN)), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"old\n");
     }
+
+    /// `list_files` keeps only a regular `*.jsonl` file. A pull checks
+    /// the symlink, the directory and the UTF-8 name again later, so this
+    /// test pins the first check on its own.
+    #[test]
+    fn list_files_keeps_only_regular_lane_files() {
+        let _env_read = crate::test_env_read_lock();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("handoff");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = root.path().join("outside.jsonl");
+        for path in [
+            dir.join("lane-a.jsonl"),
+            dir.join(".hidden.jsonl"),
+            dir.join("box.seed.jsonl"),
+            dir.join("notes.txt"),
+            outside.clone(),
+        ] {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            std::fs::write(&path, b"{}\n").unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(&outside, dir.join("linked.jsonl")).unwrap();
+        std::fs::create_dir(dir.join("folder.jsonl")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"lane-\xff.jsonl");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            std::fs::write(dir.join(name), b"{}\n").unwrap();
+        }
+        let want = [dir.join("lane-a.jsonl")];
+        assert_eq!(list_files(&dir).unwrap(), want);
+        assert_eq!(share(&dir).list_files(&dir).unwrap(), want);
+    }
 }

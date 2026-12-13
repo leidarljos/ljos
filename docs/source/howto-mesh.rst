@@ -28,7 +28,8 @@ and exits 1. An empty directory prints
 ``exports skipped 0, imported 0``.
 Each regular ``*.jsonl`` file is one lane, and the lane name is the file name with ``.jsonl`` removed and whitespace at either end trimmed.
 ``pull`` skips a name that starts with a dot, and a name that ends in ``.seed.jsonl``, a seed already written for a seat.
-It also skips a symlink, a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a backslash or a control character.
+It reads only regular files and skips a symlink, a directory such as ``folder.jsonl``, or any other entry.
+It also skips a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a slash, a backslash or a control character.
 A line that is a header, or a line that is not a lesson, is left
 unread as well.
 

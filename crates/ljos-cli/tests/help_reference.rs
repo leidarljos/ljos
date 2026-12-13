@@ -651,7 +651,7 @@ fn the_mesh_pull_entry_names_the_quoted_stop_command() {
 
 /// The lane-file sentences of the mesh how-to, Org form first and RST
 /// second, and the same rule in `docs/mesh.md`.
-const PULL_LANES: [(&str, &str, &str); 3] = [
+const PULL_LANES: [(&str, &str, &str); 4] = [
     (
         "Each regular =*.jsonl= file is one lane, and the lane name is the file name with =.jsonl= removed and whitespace at either end trimmed.",
         "Each regular ``*.jsonl`` file is one lane, and the lane name is the file name with ``.jsonl`` removed and whitespace at either end trimmed.",
@@ -663,9 +663,14 @@ const PULL_LANES: [(&str, &str, &str); 3] = [
         "A pull skips a name that starts with a dot or ends in `.seed.jsonl`.",
     ),
     (
-        "It also skips a symlink, a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a backslash or a control character.",
-        "It also skips a symlink, a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a backslash or a control character.",
-        "It also skips a symlink, a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a backslash or a control character.",
+        "It reads only regular files and skips a symlink, a directory such as =folder.jsonl=, or any other entry.",
+        "It reads only regular files and skips a symlink, a directory such as ``folder.jsonl``, or any other entry.",
+        "It reads only regular files and skips a symlink, a directory such as `folder.jsonl`, or any other entry.",
+    ),
+    (
+        "It also skips a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a slash, a backslash or a control character.",
+        "It also skips a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a slash, a backslash or a control character.",
+        "It also skips a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a slash, a backslash or a control character.",
     ),
 ];
 
