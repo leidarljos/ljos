@@ -3291,16 +3291,30 @@ body b
         assert!(digest.ends_with(" merged\n"), "{digest}");
     }
 
-    /// The built `ljos`. `cargo test` compiles the bin next to this harness.
-    fn ljos_bin() -> PathBuf {
+    /// The built `ljos`, which `cargo test` writes next to this test
+    /// binary. `cargo test --lib` builds only the test binary. When the bin
+    /// is absent this prints one line and returns `None`.
+    /// `LJOS_TEST_REQUIRE_TOOLS=1` fails the test with that line.
+    fn ljos_bin() -> Option<PathBuf> {
         let exe = std::env::current_exe().unwrap();
         let bin = exe
             .parent()
             .and_then(|deps| deps.parent())
             .map(|debug| debug.join("ljos"))
             .unwrap();
-        assert!(bin.is_file(), "ljos binary at {}", bin.display());
-        bin
+        if bin.is_file() {
+            return Some(bin);
+        }
+        let line = format!(
+            "ljos is not built at {}, so run `cargo build -p ljos`.",
+            bin.display()
+        );
+        assert!(
+            std::env::var("LJOS_TEST_REQUIRE_TOOLS").ok().as_deref() != Some("1"),
+            "{line}"
+        );
+        say!("{line}");
+        None
     }
 
     /// git passes `%A` relative to the work tree. A driver that only accepts
@@ -3315,6 +3329,9 @@ body b
             say!("skipped: packsetd is not installed");
             return;
         }
+        let Some(ljos) = ljos_bin() else {
+            return;
+        };
         let _lock = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -3380,7 +3397,6 @@ body b
         .unwrap();
         let record = dir.path().join("percent-a");
         let wrapper = dir.path().join("atoms-driver");
-        let ljos = ljos_bin();
         crate::install_executable(
             &wrapper,
             format!(
