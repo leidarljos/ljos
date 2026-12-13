@@ -7713,7 +7713,14 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let out = git(root, &["commit", "-q", "-m", message, "--", rel]).unwrap();
+        // An exported commit date would date this commit, and an old one
+        // makes the log look quiet to the adopt check. git dates it now.
+        let mut cmd = crate::git_at(root);
+        cmd.args(["commit", "-q", "-m", message, "--", rel])
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE");
+        crate::seat_git_child(&mut cmd).unwrap();
+        let out = crate::bounded_output(&mut cmd).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -9853,11 +9860,15 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // With no date given, git dates the commit now, not with an
+        // exported commit date that could make a young log look quiet.
         let mut cmd = crate::git_cmd();
         cmd.arg("-C")
             .arg(root)
             .args(["commit", "-q", "-m", message, "--"])
-            .args(rels);
+            .args(rels)
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE");
         if let Some(date) = date {
             cmd.env("GIT_AUTHOR_DATE", date);
             cmd.env("GIT_COMMITTER_DATE", date);
