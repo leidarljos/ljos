@@ -3150,12 +3150,12 @@ mod tests {
     /// deadline that was in force before its `enter`.
     #[test]
     fn a_wait_past_the_clock_keeps_an_earlier_deadline() {
+        let _env_read = crate::test_env_read_lock();
         use super::CommandDeadline;
         use std::time::{Duration, SystemTime};
         fn slot() -> Option<SystemTime> {
             super::COMMAND_DEADLINE.with(|cell| *cell.borrow())
         }
-        let _env_read = crate::test_env_read_lock();
         std::thread::spawn(|| {
             assert!(CommandDeadline::remaining().is_none());
             let open = CommandDeadline::enter(Duration::MAX);
