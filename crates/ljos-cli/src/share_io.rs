@@ -591,6 +591,14 @@ mod tests {
                 reason = "writes a file that is not a git hook"
             )]
             std::fs::write(dir.join(name), b"{}\n").unwrap();
+            // A fifo is neither a file nor a directory, so a check that
+            // skipped only directories would keep it.
+            let fifo = dir.join("pipe.jsonl");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a NUL-terminated path that lives until
+            // `mkfifo` returns.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
         }
         let want = [dir.join("lane-a.jsonl")];
         assert_eq!(list_files(&dir).unwrap(), want);
