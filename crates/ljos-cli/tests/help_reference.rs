@@ -648,3 +648,44 @@ fn the_mesh_pull_entry_names_the_quoted_stop_command() {
         "RST mesh how-to lacks the line {rst_sentence:?}"
     );
 }
+
+/// The lane-file sentences of the mesh how-to, Org form first and RST
+/// second, and the same rule in `docs/mesh.md`.
+const PULL_LANES: [(&str, &str, &str); 3] = [
+    (
+        "Each regular =*.jsonl= file is one lane, and the lane name is the file name with =.jsonl= removed and whitespace at either end trimmed.",
+        "Each regular ``*.jsonl`` file is one lane, and the lane name is the file name with ``.jsonl`` removed and whitespace at either end trimmed.",
+        "The lane is the file name without `.jsonl`, with whitespace at either end trimmed.",
+    ),
+    (
+        "=pull= skips a name that starts with a dot, and a name that ends in =.seed.jsonl=, a seed already written for a seat.",
+        "``pull`` skips a name that starts with a dot, and a name that ends in ``.seed.jsonl``, a seed already written for a seat.",
+        "A pull skips a name that starts with a dot or ends in `.seed.jsonl`.",
+    ),
+    (
+        "It also skips a symlink, a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a backslash or a control character.",
+        "It also skips a symlink, a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a backslash or a control character.",
+        "It also skips a symlink, a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a backslash or a control character.",
+    ),
+];
+
+/// The mesh how-to and `docs/mesh.md` name the handoff files a pull
+/// reads as lanes, each sentence on its own line.
+#[test]
+fn the_mesh_howto_names_the_lane_files_a_pull_reads() {
+    let (org_howto, rst_howto) = howto_texts();
+    let md_path = repo_root().join("docs/mesh.md");
+    let mesh_md = std::fs::read_to_string(md_path).unwrap();
+    for (org, rst, md) in PULL_LANES {
+        for (what, text, line) in [
+            ("Org mesh how-to", &org_howto, org),
+            ("RST mesh how-to", &rst_howto, rst),
+            ("docs/mesh.md", &mesh_md, md),
+        ] {
+            assert!(
+                text.lines().any(|have| have == line),
+                "{what} lacks the line {line:?}"
+            );
+        }
+    }
+}

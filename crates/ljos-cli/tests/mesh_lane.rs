@@ -899,3 +899,95 @@ fn a_slow_share_stops_within_the_wait() {
         "ljos mesh pull --seat box --from",
     );
 }
+
+/// A pull reads each regular `*.jsonl` file as one lane, named by the
+/// file name with `.jsonl` removed and whitespace at either end trimmed.
+/// A dot name, a `.seed.jsonl` name, a symlink, a directory, a name that
+/// is not UTF-8, and a lane name that is empty, `.` or `..`, or has a
+/// backslash or a control character, stay unread.
+#[test]
+fn pull_reads_only_the_lane_files_the_how_to_names() {
+    let (home, root) = world();
+    let from = root.join("handoff");
+    std::fs::create_dir(&from).unwrap();
+    write_lane(&from, "lane-a", &["alpha kiln"]);
+    write_lane(&from, " lane-b ", &["padded kiln"]);
+    write_lane(&from, ".hidden", &["dot kiln"]);
+    write_lane(&from, "box.seed", &["seed kiln"]);
+    write_lane(&from, " ", &["blank kiln"]);
+    write_lane(&from, " .", &["one dot kiln"]);
+    write_lane(&from, " ..", &["two dot kiln"]);
+    write_lane(&from, "back\\slash", &["slash kiln"]);
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    write_lane(&outside, "linked", &["link kiln"]);
+    let linked_file = outside.join("linked.jsonl");
+    let link_name = from.join("linked.jsonl");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "links a lane file into the handoff directory"
+    )]
+    std::os::unix::fs::symlink(&linked_file, &link_name).unwrap();
+    std::fs::create_dir(from.join("folder.jsonl")).unwrap();
+    let tab_row = concat!(
+        r#"{"format":"ljos-memory-1","kind":"lesson","#,
+        r#""text":"tab kiln"}"#,
+    );
+    let tab_file = from.join("lane\tb.jsonl");
+    let tab_body = format!("{tab_row}\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&tab_file, tab_body).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"lane-\xff.jsonl");
+        let row = concat!(
+            r#"{"format":"ljos-memory-1","kind":"lesson","#,
+            r#""text":"byte kiln"}"#,
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join(name), format!("{row}\n")).unwrap();
+    }
+    let pull = run(
+        &root,
+        home.path(),
+        "off",
+        &[
+            "mesh",
+            "pull",
+            "--seat",
+            "box",
+            "--from",
+            from.to_str().unwrap(),
+        ],
+    );
+    assert!(pull.status.success(), "{}", text(&pull));
+    let stdout = String::from_utf8(pull.stdout).unwrap();
+    assert_eq!(counts(&stdout), (2, 0, 0), "{stdout}");
+    assert!(stdout.contains("exports skipped 0, imported 2"), "{stdout}");
+    let seed_path = root.join(".ljos/memory/mesh/box/seed.jsonl");
+    let seed = std::fs::read_to_string(&seed_path).unwrap();
+    let mut rows = Vec::new();
+    for line in seed.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let Some(text) = row["text"].as_str() else {
+            continue;
+        };
+        rows.push((text.to_string(), row["lanes"].to_string()));
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("alpha kiln".to_string(), r#"["lane-a"]"#.to_string()),
+            ("padded kiln".to_string(), r#"["lane-b"]"#.to_string()),
+        ],
+        "{seed}"
+    );
+}

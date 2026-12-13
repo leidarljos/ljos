@@ -108,7 +108,9 @@ No user owns a tag, so a node cannot tag itself into another swarm.
 ## Lane memory
 
 `ljos mesh pull --seat S --from DIR` reads the lane `.jsonl` files in `DIR` into seat `S` and writes a seed at `<tracker>/.ljos/memory/mesh/<seat>/seed.jsonl`.
-The lane is the file name without `.jsonl`.
+The lane is the file name without `.jsonl`, with whitespace at either end trimmed.
+A pull skips a name that starts with a dot or ends in `.seed.jsonl`.
+It also skips a symlink, a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a backslash or a control character.
 A row already in the pack stays unchanged and is not imported again. The match is the text SHA-256, or that lane plus the row id (`atom_id`, `row_id` or `id`).
 The printed lines are `imported N, unchanged U, skipped M duplicates` and `exports skipped S, imported I`.
 `N` is new texts. `U` is texts or row ids already held. `M` is a repeated text in this pull.
