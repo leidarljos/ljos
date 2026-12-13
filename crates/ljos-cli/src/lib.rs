@@ -69820,6 +69820,103 @@ mod tests {
             "TERM\n",
             "the group was killed without a SIGTERM"
         );
+        // The trap exits the shell inside the grace, so the SIGKILL that
+        // follows finds no shell left to kill.
+        let status = child.try_wait().unwrap().expect("the shell was not reaped");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the shell did not exit from its trap: {status:?}"
+        );
+    }
+
+    /// The SIGTERM goes to the whole process group, so a grandchild gets
+    /// its own chance to clean up before the SIGKILL.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_command_terminates_its_whole_group() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let sub_ready = dir.path().join("sub-ready");
+        let mark = dir.path().join("terminated");
+        // Only the subshell writes the mark, so a SIGTERM sent to the
+        // leader alone leaves it unwritten. The leader's trap waits for the
+        // subshell, so the group outlives the leader's own SIGTERM.
+        // The subshell starts, g is stored, and the leader trap is
+        // installed before the leader ready file. Each ready file is
+        // written after that process's trap, and the stop waits for both.
+        let script = format!(
+            "( trap 'echo TERM > \"{}\"; exit 0' TERM; : > \"{}\"; \
+             while :; do sleep 0.05; done ) & g=$!; \
+             trap 'wait \"$g\"; exit 0' TERM; : > \"{}\"; wait \"$g\"",
+            mark.display(),
+            sub_ready.display(),
+            ready.display()
+        );
+        let mut child = crate::program("sh")
+            .unwrap()
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() || !sub_ready.exists() {
+            if std::time::Instant::now() >= until {
+                stop_output_group(&mut child);
+                panic!("the group did not arm both TERM traps within 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stop_output_group(&mut child);
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap_or_default(),
+            "TERM\n",
+            "the subshell got no SIGTERM"
+        );
+    }
+
+    /// A group that ignores SIGTERM still has the grace period before the
+    /// SIGKILL, long enough for a git to remove its lock files.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        // The shell writes `ready` once SIGTERM is ignored, so the stop
+        // is not sent before that disposition is installed.
+        let script = format!(
+            "trap '' TERM; : > \"{}\"; while :; do sleep 0.05; done",
+            ready.display()
+        );
+        let mut child = crate::program("sh")
+            .unwrap()
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if std::time::Instant::now() >= until {
+                stop_output_group(&mut child);
+                panic!("the shell did not ignore SIGTERM within 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        stop_output_group(&mut child);
+        let waited = started.elapsed();
+        let status = child.try_wait().unwrap().expect("the shell was not reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        // STOP_GRACE is 500 ms. A floor below it leaves room to tune the
+        // grace, and a load can only make the wait longer.
+        assert!(
+            waited >= std::time::Duration::from_millis(400),
+            "SIGKILL came {waited:?} after SIGTERM"
+        );
     }
 
     /// A tracker write sweeps whole-file temporaries an interrupted writer
