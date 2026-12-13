@@ -1312,6 +1312,11 @@ mod tests {
             reason = "writes a file that is not a git hook"
         )]
         std::fs::write(from.join("lane\u{85}b.jsonl"), "").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane\u{80}b.jsonl"), "").unwrap();
         let tab_path = from.join("lane\tb.jsonl");
         let mut tab_body = std::fs::read(&tab_path).unwrap();
         let carried = json!({
@@ -1341,6 +1346,7 @@ mod tests {
             "kind": "lesson",
             "text": "c1 kiln",
             "lane": "lane\u{80}c",
+            "lanes": ["lane\u{80}d"],
             "entities": ["lane:lane\u{80}e"],
         });
         body.extend_from_slice(format!("{c1}\n").as_bytes());
