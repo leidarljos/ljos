@@ -1331,6 +1331,25 @@ mod tests {
             let kept = kept_from_line(&row, "lane-a").unwrap();
             assert_eq!(kept.lanes, file_only, "{c:?}");
             assert!(kept_from_line(&row, &name).is_none(), "{c:?}");
+            let field = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "lane": name,
+            });
+            let kept = kept_from_line(&field, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept_from_line(&field, "").is_none(), "{c:?}");
+            let tagged = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "entities": [format!("lane:{name}")],
+            });
+            let kept = kept_from_line(&tagged, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept.entities.is_empty(), "{c:?}");
+            assert!(kept_from_line(&tagged, "").is_none(), "{c:?}");
         }
     }
 
@@ -1364,6 +1383,18 @@ mod tests {
         assert_eq!(
             kept.lanes,
             BTreeSet::from(["kiln".to_string(), "lane-b".to_string()])
+        );
+        let format_chars = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lane": "lane\u{ad}c",
+            "entities": ["lane:lane\u{200b}d"],
+        });
+        let kept = kept_from_line(&format_chars, "").unwrap();
+        assert_eq!(
+            kept.lanes,
+            BTreeSet::from(["lane\u{ad}c".to_string(), "lane\u{200b}d".to_string()])
         );
         assert_eq!(
             lane_of(Path::new("lane\u{ad}c.jsonl")),
