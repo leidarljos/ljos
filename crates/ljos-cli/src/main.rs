@@ -2805,7 +2805,9 @@ enum Cmd {
     /// interactively when you want to check published versions on
     /// `https://index.crates.io/`; do not pass it indiscriminately in scripts,
     /// loops, CI, or ephemeral hosts.
-    #[command(after_help = "Example: `ljos doctor`")]
+    ///
+    /// `ljos status` runs this same check.
+    #[command(visible_alias = "status", after_help = "Example: `ljos doctor`")]
     Doctor {
         /// Print every row, the ones that answer included.
         #[arg(long, visible_alias = "verbose")]
@@ -3494,7 +3496,7 @@ fn root_synonym(typed: &str) -> Option<&'static str> {
         "close" => Some("finish"),
         "create" | "new" => Some("file"),
         "delete" | "rm" | "remove" => Some("forget"),
-        "status" => Some("doctor"),
+        "stat" | "status" => Some("doctor"),
         "stats" => Some("digest"),
         "edit" => Some("memories"),
         "memorize" | "memorise" => Some("remember"),

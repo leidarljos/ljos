@@ -40,6 +40,8 @@ They still run.
 
    Offline by default (`--offline`): no network calls to crates.io are made, and fresh 24-hour day-cache entries under `$XDG_CACHE_HOME/ljos` are read locally. Pass `--check-crates` (alias `--do-cargo-check`) only interactively when you want to check published versions on `https://index.crates.io/`; do not pass it indiscriminately in scripts, loops, CI, or ephemeral hosts.
 
+   `ljos status` runs this same check.
+
    Usage: ljos doctor [OPTIONS]
 
    Options:

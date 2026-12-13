@@ -281,10 +281,6 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: no command rm, and the closest is forget, so run `ljos forget <value>`.\n",
     ),
     (
-        &["status"],
-        "ljos: no command status, and the closest is doctor, so run `ljos doctor`.\n",
-    ),
-    (
         &["stats"],
         "ljos: no command stats, and the closest is digest, so run `ljos digest`.\n",
     ),
@@ -448,6 +444,42 @@ fn list_and_ls_are_commands_and_a_capital_names_them() {
             "{word}\n{said}"
         );
     }
+}
+
+#[test]
+fn status_runs_the_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let doctor = run(dir.path(), &["doctor"], &[]);
+    let status = run(dir.path(), &["status"], &[]);
+    let said = text(&status);
+    assert_ne!(status.status.code(), Some(2), "{said}");
+    assert_eq!(status.status.code(), doctor.status.code(), "{said}");
+    assert!(
+        !String::from_utf8_lossy(&status.stderr).contains("no command status"),
+        "{said}"
+    );
+    for word in ["stat", "Status", "STATUS"] {
+        let out = run(dir.path(), &[word], &[]);
+        let said = text(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{word}\n{said}");
+        assert!(out.stdout.is_empty(), "{word}\n{said}");
+        assert!(
+            err.contains("ljos doctor"),
+            "{word} did not name ljos doctor\n{said}"
+        );
+        assert!(
+            !err.contains("seat") && !err.contains("statusline"),
+            "{word} named seat or statusline\n{said}"
+        );
+    }
+    let help = run(dir.path(), &["help", "status"], &[]);
+    let said = text(&help);
+    assert!(help.status.success(), "{said}");
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("Usage: ljos doctor"),
+        "{said}"
+    );
 }
 
 #[test]
