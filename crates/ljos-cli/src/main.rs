@@ -3787,12 +3787,18 @@ fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     {
         return Some(sitting_project_line());
     }
-    // clap marks a repeated value as `<WORDS>...`. The line ends in a
-    // period, so the marker would print four dots.
-    let missing = missing.replace(">...", ">");
+    let missing = drop_repeat_marker(&missing);
     Some(format!(
         "{cmd} needs {missing}. `{help}` lists what to pass."
     ))
+}
+
+/// clap marks a repeated value as `<WORDS>...`. The missing-argument line
+/// ends in a period, so the marker would print four dots. Only the marker
+/// right after a closing `>` goes, wherever it sits in the list; `...`
+/// inside a name stays.
+fn drop_repeat_marker(missing: &str) -> String {
+    missing.replace(">...", ">")
 }
 
 /// `-p` on `sitting` files a plan. Without `--plan` the line says so and
@@ -10290,6 +10296,19 @@ mod help_list {
 #[cfg(test)]
 mod usage_hint {
     use super::*;
+
+    #[test]
+    fn only_the_repeat_marker_after_a_name_is_dropped() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(drop_repeat_marker("<WORDS>..."), "<WORDS>");
+        assert_eq!(drop_repeat_marker("<ID>, <TEXT>..."), "<ID>, <TEXT>");
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --out <OUT>"),
+            "<IDS>, --out <OUT>"
+        );
+        assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
+        assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
 
     #[test]
     fn statusline_at_a_terminal_names_the_pipe() {
