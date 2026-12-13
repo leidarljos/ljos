@@ -1292,13 +1292,83 @@ mod tests {
     #[test]
     fn a_name_with_a_control_character_is_not_a_single_name() {
         let _env_read = crate::test_env_read_lock();
-        for name in ["a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b", "a\u{85}b"] {
+        for name in [
+            "a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b", "a\u{1b}b", "a\u{1f}b", "a\u{80}b",
+            "a\u{81}b", "a\u{85}b", "a\u{9f}b",
+        ] {
             let err = require_name(name, "lane").unwrap_err().to_string();
             assert!(err.contains("is not a single name"), "{name:?}: {err}");
             assert!(err.contains("or control character"), "{name:?}: {err}");
         }
         assert_eq!(require_name(" lane-a\n", "lane").unwrap(), "lane-a");
         assert_eq!(require_name("a b", "lane").unwrap(), "a b");
+        assert_eq!(require_name("a\u{ad}b", "lane").unwrap(), "a\u{ad}b");
+    }
+
+    #[test]
+    fn every_control_character_is_refused_by_lane_of_and_kept_from_line() {
+        let _env_read = crate::test_env_read_lock();
+        let controls: Vec<char> = ('\u{0}'..='\u{1f}')
+            .chain(std::iter::once('\u{7f}'))
+            .chain('\u{80}'..='\u{9f}')
+            .collect();
+        let every: Vec<char> = (0..=0x10_ffff_u32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_control())
+            .collect();
+        assert_eq!(controls, every);
+        assert_eq!(controls.len(), 65);
+        let file_only = BTreeSet::from(["lane-a".to_string()]);
+        for c in controls {
+            let name = format!("lane{c}b");
+            assert_eq!(lane_of(Path::new(&format!("{name}.jsonl"))), None, "{c:?}");
+            let row = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "lanes": [name],
+            });
+            let kept = kept_from_line(&row, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept_from_line(&row, &name).is_none(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_lanes_arm_trims_and_refuses_what_a_push_refuses() {
+        let _env_read = crate::test_env_read_lock();
+        let row = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lanes": [
+                "lane\tb", "lane\nb", "lane\rb", "lane\0b", "lane\u{1b}b", "lane\u{7f}b",
+                "", "  ", ".", " .. ", "/", "a/b", "\\", "a\\b", " lane-b\n",
+                "lane\u{ad}c", "lane\u{200b}d",
+            ],
+        });
+        let kept = kept_from_line(&row, "lane-a").unwrap();
+        let want: BTreeSet<String> = ["lane-a", "lane-b", "lane\u{ad}c", "lane\u{200b}d"]
+            .map(str::to_string)
+            .into();
+        assert_eq!(kept.lanes, want);
+        let carried = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lane": "kiln",
+        });
+        let kept = kept_from_line(&carried, "lane\u{81}b").unwrap();
+        assert_eq!(kept.lanes, BTreeSet::from(["kiln".to_string()]));
+        let kept = kept_from_line(&carried, " lane-b ").unwrap();
+        assert_eq!(
+            kept.lanes,
+            BTreeSet::from(["kiln".to_string(), "lane-b".to_string()])
+        );
+        assert_eq!(
+            lane_of(Path::new("lane\u{ad}c.jsonl")),
+            Some("lane\u{ad}c".to_string())
+        );
     }
 
     #[test]
