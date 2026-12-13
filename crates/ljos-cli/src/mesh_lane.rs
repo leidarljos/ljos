@@ -2151,4 +2151,43 @@ mod tests {
         );
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
+
+    /// `ShareRead::meta` answers `None` for a lane path that is not a
+    /// regular file. `list_files` drops these kinds first, so no pull
+    /// reaches this check with one, and this test pins it on its own.
+    #[test]
+    fn share_meta_skips_a_lane_path_that_is_not_a_regular_file() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, _store) = handoff(dir.path());
+        write_lane(&from, "lane-a", &["kept"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(from.join("lane-a.jsonl"), from.join("linked.jsonl")).unwrap();
+        std::fs::create_dir(from.join("folder.jsonl")).unwrap();
+        let mut skipped = vec![from.join("linked.jsonl"), from.join("folder.jsonl")];
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = from.join("pipe.jsonl");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a NUL-terminated path that lives until
+            // `mkfifo` returns.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+            let socket = from.join("sock.jsonl");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            skipped.push(fifo);
+            skipped.push(socket);
+        }
+        let share = Share::mesh_pull("box", &from);
+        let source = ShareRead { share: &share };
+        let kept = source.meta(&from.join("lane-a.jsonl")).unwrap().unwrap();
+        assert_eq!(kept.size, lane_body("lane-a", &["kept"]).len() as u64);
+        for path in skipped {
+            assert!(source.meta(&path).unwrap().is_none(), "{}", path.display());
+        }
+    }
 }
