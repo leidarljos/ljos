@@ -383,12 +383,17 @@ fn a_note_with_no_sitting_names_sit() {
     assert_eq!(one_line(&out.stderr), ljos_cli::NO_OPEN_SITTING);
 }
 
-/// An id with no text names the command to run, as an empty `remember`
-/// does. The id is a default mint, so no tracker is asked.
+/// An id with no text, or only spaces, names the command to run, as an
+/// empty `remember` does. The id is a default mint, so no tracker is asked.
 #[test]
 fn a_note_with_an_id_and_no_text_names_the_command() {
     let home = Home::new();
-    for args in [&["note", "demo-kiln"][..], &["note", "demo-kiln", ""][..]] {
+    for args in [
+        &["note", "demo-kiln"][..],
+        &["note", "demo-kiln", ""][..],
+        &["note", "demo-kiln", "", ""][..],
+        &["note", "demo-kiln", " \t "][..],
+    ] {
         let out = home.run(args, &[("LJOS_SEAT", "alice")]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}\n{said}");
