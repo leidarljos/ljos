@@ -599,6 +599,10 @@ mod tests {
             // `mkfifo` returns.
             let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
             assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+            // A socket is another such kind, so a check that skipped only
+            // directories and fifos would still keep it.
+            let socket = dir.join("sock.jsonl");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         }
         let want = [dir.join("lane-a.jsonl")];
         assert_eq!(list_files(&dir).unwrap(), want);
