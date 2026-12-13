@@ -3501,6 +3501,8 @@ fn root_synonym(typed: &str) -> Option<&'static str> {
         "edit" => Some("memories"),
         "memorize" | "memorise" => Some("remember"),
         "review" => Some("proposals"),
+        "view" | "info" | "get" | "details" | "describe" | "children" => Some("show"),
+        "unclaim" | "unassign" => Some("release"),
         _ => None,
     }
 }
@@ -3611,14 +3613,14 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
     found.next().is_none().then_some(first.as_str())
 }
 
-/// `issues`, `tickets` and `todo` are not commands.
+/// `issues`, `tickets`, `todo` and `board` are not commands.
 ///
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
-        "issues" | "tickets" | "todo" => Some(format!(
+        "issues" | "tickets" | "todo" | "board" => Some(format!(
             "ljos: no command {typed}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held."
         )),
         _ => None,

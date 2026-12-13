@@ -281,6 +281,26 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: no command rm, and the closest is forget, so run `ljos forget <value>`.\n",
     ),
     (
+        &["view", "demo-4b1s"],
+        "ljos: no command view, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["info", "demo-4b1s"],
+        "ljos: no command info, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["children", "demo-4b1s"],
+        "ljos: no command children, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["unclaim", "demo-4b1s"],
+        "ljos: no command unclaim, and the closest is release, so run `ljos release <value>`.\n",
+    ),
+    (
+        &["help", "info"],
+        "ljos: no command info, and the closest is show, so run `ljos help show`.\n",
+    ),
+    (
         &["stats"],
         "ljos: no command stats, and the closest is digest, so run `ljos digest`.\n",
     ),
@@ -400,7 +420,7 @@ fn listing_words_point_at_ready_and_claims() {
             "ljos: no command {word}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n"
         )
     };
-    for word in ["issues", "tickets", "todo", "ISSUES"] {
+    for word in ["issues", "tickets", "todo", "board", "ISSUES"] {
         let out = run(dir.path(), &[word], &[]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(2), "{word}\n{said}");
