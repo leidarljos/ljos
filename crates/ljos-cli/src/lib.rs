@@ -69790,10 +69790,15 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         use std::os::unix::process::CommandExt as _;
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
         let mark = dir.path().join("terminated");
+        // The shell writes `ready` once its trap is set. The trap writes
+        // the mark with a redirection, so no new process has to start
+        // inside the grace period.
         let script = format!(
-            "trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
-            mark.display()
+            "trap 'echo TERM > \"{}\"; exit 0' TERM; : > \"{}\"; while :; do sleep 0.05; done",
+            mark.display(),
+            ready.display()
         );
         let mut child = crate::program("sh")
             .unwrap()
@@ -69801,9 +69806,20 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if std::time::Instant::now() >= until {
+                stop_output_group(&mut child);
+                panic!("the shell did not set its TERM trap within 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         stop_output_group(&mut child);
-        assert!(mark.exists(), "the group was killed without a SIGTERM");
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap_or_default(),
+            "TERM\n",
+            "the group was killed without a SIGTERM"
+        );
     }
 
     /// A tracker write sweeps whole-file temporaries an interrupted writer
