@@ -70400,8 +70400,8 @@ mod tests {
     /// it.
     #[test]
     fn tracker_gc_packs_on_loose_bytes_one_at_a_time() {
-        use std::os::unix::io::AsRawFd as _;
         let _env = env_guard();
+        use std::os::unix::io::AsRawFd as _;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         seeded_tracker(root);
@@ -73972,8 +73972,8 @@ mod tests {
     /// set it takes the Cursor id, not the resolved thread id.
     #[test]
     fn every_conversation_reader_agrees_with_the_resolver() {
-        use super::{CallConversation, HookCall, HookShape};
         let _g = env_guard();
+        use super::{CallConversation, HookCall, HookShape};
         let dir = tempfile::tempdir().unwrap();
         let id = "4eeb651b-18e3-4c42-910e-5e16f4f7825b";
         unsafe {
@@ -76478,8 +76478,8 @@ mod tests {
 
     #[test]
     fn a_helper_the_command_leaves_running_does_not_keep_the_lock() {
-        use std::os::unix::io::AsRawFd;
         let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ljos-commit.lock");
         #[expect(

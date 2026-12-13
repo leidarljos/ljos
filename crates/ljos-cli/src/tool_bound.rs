@@ -847,10 +847,10 @@ mod tests {
     /// A count of 0, a passed count and a count still ahead leave it live.
     #[test]
     fn an_expiry_count_fires_only_on_an_equal_step() {
+        let _env_read = crate::test_env_read_lock();
         fn no_sleep(_: Duration) {
             panic!("an armed slot slept for real");
         }
-        let _env_read = crate::test_env_read_lock();
         fn assert_live(what: &str) {
             let left = remaining();
             let live =
