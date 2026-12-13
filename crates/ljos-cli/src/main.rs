@@ -1740,7 +1740,7 @@ enum Cmd {
     ///
     /// `ljos note TEXT...` notes on the issue this conversation holds.
     /// With none open, it exits 1 and names `ljos sitting ISSUE`.
-    /// An empty id exits 1 and writes nothing.
+    /// An empty id exits 1 and writes nothing. An empty text exits 2.
     /// `ljos note ID TEXT...` notes on ID. When ID is not that issue, the
     /// note is still written and stderr names both. `--quiet` leaves that
     /// line off. A first word that is an id `vissue create` mints is the
@@ -4549,7 +4549,9 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
     let text = rest.join(" ");
     if text.trim().is_empty() {
-        bail!("note: the text is empty, so run `ljos note {id} \"TEXT\"`.");
+        // A usage error, as an empty `remember`, `prefer` or `search` is.
+        ljos_cli::say!("note: the text is empty, so run `ljos note {id} \"TEXT\"`.");
+        std::process::exit(USAGE_STATUS);
     }
     Ok((id.to_string(), text, false))
 }
