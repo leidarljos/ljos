@@ -12892,11 +12892,16 @@ mod tests {
     }
 
     fn git_ok(cwd: &Path, args: &[&str]) {
+        // An exported commit date would date the peer's commits, and an old
+        // one puts every one of them behind a `--shallow-since` cut. git
+        // dates them now. A test that wants a date sets it on its own call.
         let out = crate::git_cmd()
             .arg("-C")
             .arg(cwd)
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE")
             .output()
             .unwrap();
         assert!(
