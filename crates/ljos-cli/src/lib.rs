@@ -73572,8 +73572,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, remote) = (dir.path().join("work"), dir.path().join("remote.git"));
         std::fs::create_dir_all(root.join("Software")).unwrap();
+        // An exported commit date would date the commits below, and an old
+        // one ages the unpushed commit past the wait. git dates them now.
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let o = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            let o = git_cmd()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env_remove("GIT_AUTHOR_DATE")
+                .env_remove("GIT_COMMITTER_DATE")
+                .output()
+                .unwrap();
             assert!(
                 o.status.success(),
                 "git {args:?}: {}",
