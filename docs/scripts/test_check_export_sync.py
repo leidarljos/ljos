@@ -181,7 +181,7 @@ class ExportSyncTests(unittest.TestCase):
             self.assertEqual(check("b.rst"), 0)
 
     def test_shallow_topic_clone_fetches_develop_for_comparison(self) -> None:
-        self.assert_shallow_topic_clone_resolves_develop()
+        self.assert_shallow_topic_clone_resolves_the_merge_base()
 
     def test_shallow_topic_clone_ignores_the_callers_compare_base(
         self,
@@ -189,9 +189,9 @@ class ExportSyncTests(unittest.TestCase):
         # DOCS_EXPORT_COMPARE_BASE names a commit the depth-1 clone does
         # not have.
         with mock.patch.dict(os.environ, {"DOCS_EXPORT_COMPARE_BASE": ABSENT_COMMIT}):
-            self.assert_shallow_topic_clone_resolves_develop()
+            self.assert_shallow_topic_clone_resolves_the_merge_base()
 
-    def assert_shallow_topic_clone_resolves_develop(self) -> None:
+    def assert_shallow_topic_clone_resolves_the_merge_base(self) -> None:
         env = git_env_without_auto_maintenance()
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory)
@@ -202,27 +202,112 @@ class ExportSyncTests(unittest.TestCase):
                 check=True,
                 env=env,
             )
-            subprocess.run(
-                ["git", "--git-dir", str(bare), "branch", "-f", "develop", "HEAD^"],
+            tree = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
                 check=True,
-                env=env,
-            )
-            subprocess.run(
-                ["git", "--git-dir", str(bare), "branch", "-f", "topic", "HEAD"],
-                check=True,
-                env=env,
-            )
-            subprocess.run(
-                ["git", "--git-dir", str(bare), "symbolic-ref", "HEAD", "refs/heads/develop"],
-                check=True,
-                env=env,
-            )
-            subprocess.run(
-                ["git", "--git-dir", str(bare), "branch", "-D", "work"],
-                check=False,
                 capture_output=True,
+                text=True,
+                env=env,
+            ).stdout.strip()
+            commit_env = env.copy()
+            commit_env["GIT_AUTHOR_NAME"] = "Docs Test"
+            commit_env["GIT_AUTHOR_EMAIL"] = "docs@example.test"
+            commit_env["GIT_COMMITTER_NAME"] = "Docs Test"
+            commit_env["GIT_COMMITTER_EMAIL"] = "docs@example.test"
+            commit_env["GIT_AUTHOR_DATE"] = "2020-01-01T00:00:00Z"
+            commit_env["GIT_COMMITTER_DATE"] = "2020-01-01T00:00:00Z"
+
+            def commit_on_tree(message: str, parent: str | None) -> str:
+                command = ["git", "--git-dir", str(bare), "commit-tree", tree]
+                if parent is not None:
+                    command.extend(["-p", parent])
+                command.extend(["-m", message])
+                return subprocess.run(
+                    command,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=commit_env,
+                ).stdout.strip()
+
+            # These commits share the caller's tree. develop sits two
+            # commits above one fork, and the topic sits three commits above
+            # it, so HEAD^, HEAD^^, origin/develop and origin/develop^ in the
+            # clone are not the fork. HEAD~3 and origin/develop~2 are the
+            # fork, so this graph cannot tell them from the merge base. The
+            # merge base of the topic and develop is the fork.
+            fork = commit_on_tree("fork", None)
+            develop_parent = commit_on_tree("develop_parent", fork)
+            develop = commit_on_tree("develop", develop_parent)
+            topic_grandparent = commit_on_tree("topic_grandparent", fork)
+            topic_parent = commit_on_tree("topic_parent", topic_grandparent)
+            topic = commit_on_tree("topic", topic_parent)
+            commits = (
+                fork,
+                develop_parent,
+                develop,
+                topic_grandparent,
+                topic_parent,
+                topic,
+            )
+            self.assertEqual(len(set(commits)), 6, commits)
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(bare),
+                    "update-ref",
+                    "refs/heads/develop",
+                    develop,
+                ],
+                check=True,
                 env=env,
             )
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(bare),
+                    "update-ref",
+                    "refs/heads/topic",
+                    topic,
+                ],
+                check=True,
+                env=env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(bare),
+                    "symbolic-ref",
+                    "HEAD",
+                    "refs/heads/topic",
+                ],
+                check=True,
+                env=env,
+            )
+            refs = subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(bare),
+                    "for-each-ref",
+                    "--format=%(refname)",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            ).stdout.splitlines()
+            for ref in refs:
+                if ref in {"refs/heads/develop", "refs/heads/topic"}:
+                    continue
+                subprocess.run(
+                    ["git", "--git-dir", str(bare), "update-ref", "-d", ref],
+                    check=True,
+                    env=env,
+                )
             subprocess.run(
                 [
                     "git",
@@ -238,13 +323,6 @@ class ExportSyncTests(unittest.TestCase):
                 check=True,
                 env=env,
             )
-            develop = subprocess.run(
-                ["git", "--git-dir", str(bare), "rev-parse", "develop"],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=env,
-            ).stdout.strip()
             shutil.copy(
                 ROOT / "docs/scripts/check_docs_export.sh",
                 clone / "docs/scripts/check_docs_export.sh",
@@ -264,12 +342,33 @@ class ExportSyncTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            # The script unshallows the clone, so these walks resolve.
+            walks = {
+                revision: subprocess.run(
+                    ["git", "rev-parse", revision],
+                    cwd=clone,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                for revision in ("HEAD^", "HEAD^^", "origin/develop", "origin/develop^")
+            }
 
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        # finish_export.py prints its version line first.
+        # A walk that does not resolve exits nonzero and prints its own
+        # name, so each walk must exit 0 and print a commit sha. If one of
+        # these walks were the fork, a script that printed it in place of
+        # the merge base would also pass.
+        for revision, walk in walks.items():
+            self.assertEqual(walk.returncode, 0, revision + "\n" + walk.stderr)
+            commit = walk.stdout.strip()
+            self.assertRegex(commit, "^[0-9a-f]{40}$", revision)
+            self.assertNotEqual(commit, fork, revision)
+        # finish_export.py prints its version line first. The last line is
+        # the fork commit, the merge base of the topic and develop.
         self.assertEqual(
             checked.stdout.splitlines()[-1],
-            develop,
+            fork,
             checked.stdout + checked.stderr,
         )
 
