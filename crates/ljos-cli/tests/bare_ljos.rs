@@ -293,8 +293,24 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: no command children, and the closest is show, so run `ljos show <value>`.\n",
     ),
     (
+        &["get", "demo-4b1s"],
+        "ljos: no command get, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["details", "demo-4b1s"],
+        "ljos: no command details, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["describe", "demo-4b1s"],
+        "ljos: no command describe, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
         &["unclaim", "demo-4b1s"],
         "ljos: no command unclaim, and the closest is release, so run `ljos release <value>`.\n",
+    ),
+    (
+        &["unassign", "demo-4b1s"],
+        "ljos: no command unassign, and the closest is release, so run `ljos release <value>`.\n",
     ),
     (
         &["help", "info"],
