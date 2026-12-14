@@ -707,7 +707,9 @@ fn grant_close(board: &Board) {
 /// on the closed ticket do not claim it again.
 ///
 /// The file names `carol` and the tracker shows `saddle`, so the retry is
-/// refused and writes the file again before the close.
+/// refused and writes the file again before the close. The claim graph has
+/// no node for the ticket, so the close drops the tracker's claim and runs
+/// no `claimdag complete`.
 #[test]
 fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
     let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
@@ -721,6 +723,41 @@ fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
         "finish waited {took:?}\n{said}"
     );
     assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!pending.exists(), "the close left the pending file\n{said}");
+    assert!(
+        !said.contains("claim-pending:"),
+        "the answer names a claim the close removed\n{said}"
+    );
+}
+
+/// A close the claim graph completes removes the pending file and prints no
+/// `claim-pending:` line.
+///
+/// The claim graph gives a generation and takes the complete, so the close
+/// runs `claimdag complete` once.
+#[test]
+fn a_close_the_claim_graph_completes_drops_the_pending_claim() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    grant_close(&board);
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=1' ;;\n  complete) printf '%s\\n' complete >> \"$CLAIM_LOG\"; echo 'gen=2 status done' ;;\n  list) echo '[]' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert_eq!(
+        board.log_lines("complete"),
+        1,
+        "the close did not complete the node\n{said}"
+    );
     assert!(!pending.exists(), "the close left the pending file\n{said}");
     assert!(
         !said.contains("claim-pending:"),
