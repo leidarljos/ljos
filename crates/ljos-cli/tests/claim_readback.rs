@@ -648,6 +648,80 @@ fn a_finish_whose_release_drops_the_pending_claim_prints_no_pending_line() {
     );
 }
 
+/// A closing finish leaves the pending file where it was, so the retry's
+/// `claim-pending:` line stays in the answer.
+///
+/// The file names `carol` and the tracker shows `saddle`, so the retry is
+/// refused and writes the file again. Completing the node does not remove
+/// it.
+#[test]
+fn a_close_that_keeps_the_pending_claim_prints_the_pending_line() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "seat@example.invalid"],
+        &["config", "user.name", "seat"],
+        &["config", "commit.gpgsign", "false"],
+        &["config", "core.hooksPath", "/dev/null"],
+        &["add", "."],
+        &["commit", "-q", "-m", "seed"],
+    ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&board.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &board.home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}\n{}", text_of(&out));
+    }
+    let close = format!("close={}", board.issue);
+    let quote = format!("yes saddle may close {}", board.issue);
+    for (seat, args) in [
+        ("clerk", vec!["seat", "add", "clerk"]),
+        ("clerk", vec!["seat", "add", "saddle"]),
+        (
+            "clerk",
+            vec![
+                "seat",
+                "grant",
+                "saddle",
+                &close,
+                "--quote",
+                &quote,
+                "--at",
+                "2026-12-06T00:00:00Z",
+                "--via",
+                "clerk",
+            ],
+        ),
+    ] {
+        let (out, _) = board.ljos_env(&args, &[("LJOS_SEAT", seat)]);
+        assert!(out.status.success(), "{args:?}\n{}", text_of(&out));
+    }
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(
+        pending.exists(),
+        "the close removed the pending file\n{said}"
+    );
+    assert!(
+        said.contains("claim-pending:"),
+        "the answer dropped the claim still pending\n{said}"
+    );
+}
+
 /// A finish whose retry lands the pending claim prints that claim, though
 /// the file is gone by the time the finish answers.
 #[test]
