@@ -49815,8 +49815,15 @@ fn row_with_title(first: &str, lead: &str, title: &str, width: Width) -> String 
     } else {
         |text: &str| text.chars().count()
     };
+    let breaks: fn(char) -> bool = if width.terminal().is_some() {
+        crate::output_wrap::break_space
+    } else {
+        char::is_whitespace
+    };
     let room = cols.saturating_sub(measure(&head));
-    if title.split_whitespace().any(|word| measure(word) > room) {
+    // A terminal does not break at a no-break space, so the words it joins
+    // are measured as one.
+    if title.split(breaks).any(|word| measure(word) > room) {
         return whole();
     }
     let hang = " ".repeat(measure(&head));
@@ -49964,6 +49971,38 @@ mod show_row_tests {
                 );
             }
         }
+    }
+
+    /// A terminal keeps words joined by a no-break space on one line, and
+    /// breaks that piece inside a word when it is wider than the terminal.
+    /// The row then wraps whole, as before, rather than breaking it under
+    /// the title. When the piece fits after the lead, it hangs.
+    #[test]
+    fn a_no_break_piece_wider_than_the_terminal_wraps_the_whole_row() {
+        let _env_read = crate::test_env_read_lock();
+        let joined = "fire\u{a0}the\u{a0}kiln\u{a0}tonight\u{a0}and\u{a0}again";
+        let title = format!("{joined} then rest");
+        let row = format!("x-1  TODO  {title}");
+        for cols in [22, 26, 30] {
+            let width = Width::columns(cols);
+            let shown = row_with_title("  ", "x-1  TODO  ", &title, width);
+            let before = scan::wrap_hang_for(&row, width, "  ", "  ");
+            assert_eq!(shown, before, "{cols}");
+        }
+        let hung = format!("{joined} {KILN}");
+        let shown = row_with_title("  ", "x-1  TODO  ", &hung, Width::columns(60));
+        let lines: Vec<&str> = shown.lines().collect();
+        assert!(
+            lines[0].starts_with(&format!("  x-1  TODO  {joined}")),
+            "{shown}"
+        );
+        assert!(lines.len() >= 2, "{shown}");
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| line.chars().take_while(|ch| *ch == ' ').count() == 13),
+            "{shown}"
+        );
     }
 
     /// A word wider than the whole terminal is wider than the room too, so
