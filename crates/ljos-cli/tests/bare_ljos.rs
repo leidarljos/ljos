@@ -399,6 +399,18 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         &["help", "prop"],
         "ljos: no command prop, and the closest is proposals, so run `ljos help proposals`.\n",
     ),
+    (
+        &["claims", "--bogus"],
+        "ljos: claims has no flag --bogus, so run `ljos claims --help`.\n",
+    ),
+    (
+        &["claims", "--stal"],
+        "ljos: claims has no flag --stal, and the closest is --stale, so run `ljos claims --stale`.\n",
+    ),
+    (
+        &["claims", "--mine", "--bogus"],
+        "ljos: claims has no flag --bogus, so run `ljos claims --help`.\n",
+    ),
 ];
 
 #[test]
@@ -606,6 +618,90 @@ fn file_reads_the_types_of_the_tracker_it_stands_in() {
     );
     let said = text(&out);
     assert!(!said.contains("is not a type"), "{said}");
+}
+
+/// A `--` ends the flag check on `ljos claims` anywhere in its words.
+/// `vissue claims` gets the words clap passes on: a `--` clap dropped in
+/// front of them stays out, and one inside them stays in.
+#[test]
+fn claims_ends_the_flag_check_at_the_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    ljos_cli::install_executable(
+        &bin.join("vissue"),
+        concat!(
+            "#!/bin/sh\ncase \"$1\" in\n",
+            "  --version) echo 'vissue 0.25.0' ;;\n",
+            "  *) echo \"vissue $*\" ;;\nesac\n",
+        ),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    for (args, sent) in [
+        (&["claims", "--", "--bogus"][..], "claims --bogus"),
+        (&["claims", "--json", "--", "-x"], "claims --json -x"),
+        (
+            &["claims", "--prefix", "--", "--bogus"],
+            "claims --prefix -- --bogus",
+        ),
+        (&["claims", "--", "--by", "ada"], "claims --by ada"),
+    ] {
+        let out = run(dir.path(), args, &[("PATH", &path)]);
+        let said = text(&out);
+        assert!(out.status.success(), "{args:?}\n{said}");
+        assert!(!said.contains("has no flag"), "{args:?}\n{said}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.starts_with("vissue ") && line.ends_with(sent)),
+            "{args:?} did not forward {sent:?}\n{said}"
+        );
+    }
+}
+
+/// `vissue claims` takes options only, so a flag after a leading `--`
+/// exits 2 there. A `--` clap dropped in front of the forwarded words does
+/// not reach it, and the flags after it work.
+#[test]
+fn claims_sends_no_dropped_separator_to_vissue() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    ljos_cli::install_executable(
+        &bin.join("vissue"),
+        concat!(
+            "#!/bin/sh\ncase \"$1\" in\n",
+            "  --version) echo 'vissue 0.25.0' ;;\n",
+            "  claims)\n",
+            "    for word in \"$@\"; do\n",
+            "      if [ \"$word\" = -- ]; then echo 'error: unexpected argument' >&2; exit 2; fi\n",
+            "    done\n",
+            "    echo \"vissue $*\" ;;\n",
+            "esac\n",
+        ),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    for (args, sent) in [
+        (&["claims", "--", "--by", "ada"][..], "claims --by ada"),
+        (&["claims", "--", "--agent=ada"], "claims --by=ada"),
+        (
+            &["claims", "--json", "--", "--root", "/x"],
+            "claims --json --root /x",
+        ),
+    ] {
+        let out = run(dir.path(), args, &[("PATH", &path)]);
+        let said = text(&out);
+        assert!(out.status.success(), "{args:?}\n{said}");
+        assert!(!said.contains("unexpected argument"), "{args:?}\n{said}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.strip_prefix("vissue ") == Some(sent)),
+            "{args:?} did not send {sent:?}\n{said}"
+        );
+    }
 }
 
 #[test]

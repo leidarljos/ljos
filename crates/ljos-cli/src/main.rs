@@ -3635,6 +3635,81 @@ fn listing_sentence(typed: &str) -> Option<String> {
     }
 }
 
+/// Whether `vissue claims` takes this flag. `ljos claims` forwards the
+/// words after its own flags, and maps `--agent` to `--by` on the way.
+/// The list is the pinned vissue's, with `-P`, the short alias of
+/// `--project` its help does not print.
+fn vissue_claims_flag(arg: &str) -> bool {
+    matches!(
+        flag_name(arg),
+        "--" | "--by"
+            | "--agent"
+            | "-p"
+            | "-P"
+            | "--project"
+            | "--root"
+            | "--prefix"
+            | "--json"
+            | "--no-route"
+            | "-h"
+            | "--help"
+    )
+}
+
+/// Whether this `vissue claims` flag takes the next word as its value.
+/// A value joined to it, as in `--root=/x` or `-pdemo`, is not the next word.
+fn claims_flag_takes_value(arg: &str) -> bool {
+    let name = flag_name(arg);
+    name.len() == arg.len()
+        && matches!(
+            name,
+            "--by" | "--agent" | "-p" | "-P" | "--project" | "--root" | "--prefix"
+        )
+}
+
+/// The first word of `args` that `vissue claims` would refuse as a flag.
+/// The words after `--` are not flags, and neither is the value after a
+/// flag that takes one, so the check lets `--prefix -x` through. A `--`
+/// in the place of that value still ends the scan, as vissue's parser
+/// reads it as the separator and not as the value.
+fn unknown_claims_flag(args: &[String]) -> Option<&String> {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            continue;
+        }
+        if !vissue_claims_flag(arg) {
+            return Some(arg);
+        }
+        if claims_flag_takes_value(arg) && words.next().is_some_and(|value| value == "--") {
+            return None;
+        }
+    }
+    None
+}
+
+/// The words the `ljos claims` flag check reads: the forwarded words, with
+/// the `--` clap drops put back. clap keeps a `--` once the trailing words
+/// have started, but drops one that comes before them, as in
+/// `ljos claims -- --bogus`. When the command line `typed` ends with `args`
+/// and the word before them is `--`, that `--` goes back in front. Only the
+/// check reads it: `vissue claims` takes options only and refuses any word
+/// after a leading `--`, so the forward sends clap's words.
+fn claims_words(args: &[String], typed: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    let before = typed.len().checked_sub(args.len() + 1);
+    if let Some(at) = before {
+        if !args.is_empty() && typed[at] == "--" && typed[at + 1..] == *args {
+            words.push("--".to_string());
+        }
+    }
+    words.extend_from_slice(args);
+    words
+}
+
 fn command_sentence(typed: &str, args: &[String]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
@@ -7958,6 +8033,19 @@ fn run_command() -> Result<()> {
             project,
             args,
         } => {
+            // The words after the known flags go to `vissue claims`. A flag
+            // it does not take printed vissue's usage page and exited 1. clap
+            // drops a `--` in front of those words, so the check reads it
+            // back from the command line. The forward below sends `args`.
+            let typed_args: Vec<String> = std::env::args_os()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let words = claims_words(&args, &typed_args);
+            if let Some(typed) = unknown_claims_flag(&words) {
+                ljos_cli::say!("{}", flag_sentence(typed, &typed_args));
+                std::process::exit(USAGE_STATUS);
+            }
             let forwarded =
                 by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
             if (mine || stale) && forwarded {
@@ -10441,6 +10529,102 @@ mod usage_hint {
         );
         assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
         assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
+
+    #[test]
+    fn claims_forwards_only_the_flags_vissue_claims_takes() {
+        let _env_read = crate::test_env_read_lock();
+        for arg in [
+            "--root",
+            "--root=/srv/tracker",
+            "--prefix",
+            "--no-route",
+            "--json",
+            "--by=ada",
+            "--agent",
+            "-p",
+            "-pdemo",
+            "-P",
+            "-Pdemo",
+            "--project=demo",
+            "--",
+            "-h",
+            "--help",
+        ] {
+            assert!(vissue_claims_flag(arg), "{arg}");
+        }
+        for arg in ["--bogus", "--stal", "--roots", "--mine", "-x"] {
+            assert!(!vissue_claims_flag(arg), "{arg}");
+        }
+    }
+
+    #[test]
+    fn claims_skips_option_values_and_the_words_after_the_separator() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let first = |list: &[&str]| unknown_claims_flag(&words(list)).cloned();
+        for passes in [
+            &["--prefix", "-x"][..],
+            &["--root", "-r", "--by", "-ada", "--json"],
+            &["-P", "demo"],
+            &["-p", "-q"],
+            &["--", "--bogus"],
+            &["--json", "--", "-x"],
+            &["--prefix", "--", "--bogus"],
+            &["--agent", "-x"],
+            &["-P", "-q"],
+        ] {
+            assert_eq!(first(passes), None, "{passes:?}");
+        }
+        assert_eq!(first(&["-", "--bogus"]).as_deref(), Some("-"));
+        assert_eq!(first(&["--prefix=-x", "-x"]).as_deref(), Some("-x"));
+        assert_eq!(first(&["-pdemo", "--bogus"]).as_deref(), Some("--bogus"));
+        assert_eq!(
+            first(&["--prefix", "-x", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--no-route", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--json", "--bogus", "--", "-y"]).as_deref(),
+            Some("--bogus")
+        );
+    }
+
+    #[test]
+    fn claims_puts_back_the_separator_clap_drops() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let back = |args: &[&str], typed: &[&str]| claims_words(&words(args), &words(typed));
+        assert_eq!(
+            back(&["--bogus"], &["claims", "--", "--bogus"]),
+            words(&["--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["-x"], &["claims", "--json", "--", "-x"]),
+            words(&["--", "-x"])
+        );
+        assert_eq!(
+            back(
+                &["--prefix", "--", "--bogus"],
+                &["claims", "--prefix", "--", "--bogus"]
+            ),
+            words(&["--prefix", "--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["--root", "/x"], &["claims", "--json", "--root", "/x"]),
+            words(&["--root", "/x"])
+        );
+        assert!(back(&[], &["claims", "--"]).is_empty());
+        // Only the word right before the forwarded words is clap's dropped
+        // `--`, and only when the command line ends with those words.
+        assert_eq!(
+            back(&["-x"], &["claims", "--", "--json", "-x"]),
+            words(&["-x"])
+        );
+        assert_eq!(back(&["-x"], &["claims", "--", "-y"]), words(&["-x"]));
     }
 
     #[test]
