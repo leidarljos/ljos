@@ -421,8 +421,8 @@ fn a_since_the_digest_cannot_read_names_the_forms() {
         assert!(out.stdout.is_empty(), "{since}\n{said}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM) or last, \
-             so run `ljos digest --since last`.\n",
+            "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM in UTC, \
+             or RFC 3339) or last, so run `ljos digest --since last`.\n",
             "{since}"
         );
     }

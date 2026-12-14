@@ -214,8 +214,8 @@ fn show(
 
 /// The line for a `--since` that [`since_reads`] refuses.
 pub const SINCE_LINE: &str = concat!(
-    "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM) or last, ",
-    "so run `ljos digest --since last`."
+    "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM in UTC, ",
+    "or RFC 3339) or last, so run `ljos digest --since last`."
 );
 
 /// Whether the digest reads this `--since`: empty, `last`, a day or a time.
