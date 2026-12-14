@@ -159,6 +159,19 @@ fn as_tool_error(e: McpError) -> Result<CallToolResponse, McpError> {
     }
 }
 
+/// Refuse a message or a reply with no text before the pack is asked.
+/// The refusal is an error result that names the field, so the model
+/// writes the text and calls again. A policy label would read as success.
+fn empty_mail_text(tool: &str, what: &str, text: &str) -> Result<(), McpError> {
+    if text.trim().is_empty() {
+        return Err(McpError::internal_error(
+            format!("{tool}: the text is empty, so pass the {what} as text"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// What every bot hears at initialize. Short on purpose: the runner injects
 /// this into the model's context, and the tools do the bookkeeping.
 pub const SERVER_INSTRUCTIONS: &str = "\
@@ -4420,6 +4433,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SendMailArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_send", "message", &args.text)?;
         mail_said(ljos_cli::mail::send(&ljos_cli::mail::Send {
             seat: args.to.as_deref(),
             group: args.group.as_deref(),
@@ -4478,6 +4492,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ReplyArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_reply", "reply", &args.text)?;
         mail_said(ljos_cli::mail::reply(
             &args.id,
             &args.text,
@@ -7211,6 +7226,55 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(text.contains("no such issue"), "{text}");
         let bad = McpError::invalid_params("missing field `issue`", None);
         assert!(as_tool_error(bad).is_err());
+    }
+
+    /// An empty message or reply is an error result that names the field.
+    /// It is refused before the pack is asked, so no policy label is kept.
+    #[tokio::test]
+    async fn an_empty_message_is_an_error_result() {
+        let _process = crate::process_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = LjosServer::at(dir.path().to_path_buf());
+        for text in ["", " 	 "] {
+            let sent = server
+                .ljos_send(Parameters(SendMailArgs {
+                    to: Some("bob".to_string()),
+                    text: text.to_string(),
+                    group: None,
+                    interrupt: None,
+                    issue: None,
+                    new_seat: None,
+                }))
+                .await;
+            let replied = server
+                .ljos_reply(Parameters(ReplyArgs {
+                    id: "msg-1".to_string(),
+                    text: text.to_string(),
+                    interrupt: None,
+                }))
+                .await;
+            for (said, line) in [
+                (
+                    sent,
+                    "ljos_send: the text is empty, so pass the message as text",
+                ),
+                (
+                    replied,
+                    "ljos_reply: the text is empty, so pass the reply as text",
+                ),
+            ] {
+                let Err(err) = said else {
+                    panic!("{line:?} was not refused for {text:?}");
+                };
+                assert_eq!(err.message, line);
+                let CallToolResponse::Complete(result) =
+                    as_tool_error(err).expect("an empty text is a result")
+                else {
+                    panic!("an empty text completes the call");
+                };
+                assert_eq!(result.is_error, Some(true), "{line}");
+            }
+        }
     }
 
     /// The ordered writers are writers and the ordered reads are read-only,
