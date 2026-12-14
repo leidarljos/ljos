@@ -2169,9 +2169,11 @@ mod tests {
         )]
         std::os::unix::fs::symlink(from.join("lane-a.jsonl"), from.join("linked.jsonl")).unwrap();
         std::fs::create_dir(from.join("folder.jsonl")).unwrap();
-        let mut skipped = vec![from.join("linked.jsonl"), from.join("folder.jsonl")];
+        let skipped = [from.join("linked.jsonl"), from.join("folder.jsonl")];
+        // Linux adds a fifo and a socket. The listener lives to the end of
+        // the test, so the socket stays bound while it is checked.
         #[cfg(target_os = "linux")]
-        {
+        let (skipped, _listener) = {
             use std::os::unix::ffi::OsStrExt;
             let fifo = from.join("pipe.jsonl");
             let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -2180,10 +2182,11 @@ mod tests {
             let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
             assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
             let socket = from.join("sock.jsonl");
-            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            skipped.push(fifo);
-            skipped.push(socket);
-        }
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let mut all = Vec::from(skipped);
+            all.extend([fifo, socket]);
+            (all, listener)
+        };
         let share = Share::mesh_pull("box", &from);
         let source = ShareRead { share: &share };
         let kept = source.meta(&from.join("lane-a.jsonl")).unwrap().unwrap();

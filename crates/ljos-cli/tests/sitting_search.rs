@@ -1049,11 +1049,15 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     .unwrap();
     let tracker = root.path().join("tracker");
     std::fs::create_dir_all(tracker.join("Software")).unwrap();
+    // Each probe stub sleeps 1.5 s under its 2 s wait, as `recall` does.
+    // The rest of that wait covers the shell and the perl call that logs
+    // the time, which start slower on a loaded runner. A 1.9 s sleep left
+    // 0.1 s for them.
     script(
         root.path(),
         "vissue",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.9; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.9; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.5; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.5; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
             log.display(),
             tracker.display(),
             stamp = CALL_STAMP
@@ -1063,7 +1067,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "claimdag",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.9; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.5; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
             log.display(),
             stamp = CALL_STAMP
         ),
@@ -1072,7 +1076,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "deedar",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.9; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.5; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
             log.display(),
             stamp = CALL_STAMP
         ),
