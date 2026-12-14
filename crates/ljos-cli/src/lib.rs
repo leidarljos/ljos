@@ -49796,6 +49796,190 @@ fn flat_title_or_none(raw: &str) -> String {
     }
 }
 
+/// One parent, child or blocker row of the show page: `first`, then
+/// `lead`, then the title. The title wraps under its own first column, so
+/// a continuation does not start where the next row's id does. A blank
+/// title, a title word wider than the columns left after the lead, or on a
+/// terminal a piece the wrap keeps whole, such as a code span, wider than
+/// those columns, wraps the whole row as before.
+fn row_with_title(first: &str, lead: &str, title: &str, width: Width) -> String {
+    let row = format!("{lead}{title}");
+    let whole = || scan::wrap_hang_for(row.trim_end(), width, first, "  ");
+    if title.is_empty() {
+        return whole();
+    }
+    let head = format!("{first}{lead}");
+    let cols = width.terminal().unwrap_or(scan::COLS);
+    let measure: fn(&str) -> usize = if width.terminal().is_some() {
+        crate::output_wrap::prose_display_width
+    } else {
+        |text: &str| text.chars().count()
+    };
+    let room = cols.saturating_sub(measure(&head));
+    if title.split_whitespace().any(|word| measure(word) > room) {
+        return whole();
+    }
+    let hang = " ".repeat(measure(&head));
+    let hung = scan::wrap_hang_for(title, width, &head, &hang);
+    // A terminal keeps a code span whole, so it can still be wider than the
+    // room when each of its words fits.
+    if hung.lines().skip(1).all(|line| line.starts_with(&hang)) {
+        hung
+    } else {
+        whole()
+    }
+}
+
+#[cfg(test)]
+mod show_row_tests {
+    use super::{row_with_title, scan, Width};
+
+    const KILN: &str = "Keep the north kiln room warm all winter so the glaze cures evenly";
+
+    /// The hang counts columns, not bytes, so a non-ASCII letter in the id
+    /// keeps the continuation under the title on a pipe and on a terminal.
+    #[test]
+    fn a_non_ascii_lead_hangs_under_its_title() {
+        let _env_read = crate::test_env_read_lock();
+        for width in [Width::FIXED, Width::columns(40)] {
+            let shown = row_with_title("  ", "d\u{e9}mo-\u{e9}1  TODO  ", KILN, width);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert!(lines.len() >= 2, "{width:?}\n{shown}");
+            assert!(
+                lines[0].starts_with("  d\u{e9}mo-\u{e9}1  TODO  Keep"),
+                "{shown}"
+            );
+            for line in &lines[1..] {
+                assert_eq!(
+                    line.chars().take_while(|ch| *ch == ' ').count(),
+                    17,
+                    "{width:?}\n{shown}"
+                );
+            }
+        }
+    }
+
+    /// A blank title prints the lead with no trailing spaces.
+    #[test]
+    fn a_blank_title_leaves_no_trailing_space() {
+        let _env_read = crate::test_env_read_lock();
+        let parent = row_with_title("parent: ", "demo-kiln  TODO  ", "", Width::FIXED);
+        assert_eq!(parent, "parent: demo-kiln  TODO");
+        let blocker = row_with_title("  ", "demo-kiln  TODO  open  ", "", Width::FIXED);
+        assert_eq!(blocker, "  demo-kiln  TODO  open");
+    }
+
+    /// A lead wider than the pipe, or one that leaves less room than a title
+    /// word, wraps the whole row as before and stays inside 80 columns,
+    /// title or not. The title is not broken one letter at a time.
+    #[test]
+    fn a_lead_near_the_pipe_width_wraps_the_whole_row() {
+        let _env_read = crate::test_env_read_lock();
+        for (ps, title) in [
+            (70, "Keep the north kiln room warm"),
+            (70, ""),
+            (58, "Keep the north kiln room warm"),
+            (58, ""),
+        ] {
+            let lead = format!("{}-ab  TODO  ", "p".repeat(ps));
+            let shown = row_with_title("parent: ", &lead, title, Width::FIXED);
+            let row = format!("{lead}{title}");
+            let before = scan::wrap_hang_for(row.trim_end(), Width::FIXED, "parent: ", "  ");
+            assert_eq!(shown, before, "{ps} {title:?}");
+            assert!(
+                shown.lines().all(|line| line.chars().count() <= scan::COLS),
+                "{shown}"
+            );
+            assert!(shown.lines().count() <= 3, "{shown}");
+        }
+    }
+
+    /// On a terminal the lead can fit while a later title word, or a code
+    /// span, does not fit after it. The row then wraps whole under two
+    /// spaces, so no continuation drops to column 0. When every word fits,
+    /// it hangs.
+    #[test]
+    fn a_word_wider_than_the_room_wraps_the_whole_row() {
+        let _env_read = crate::test_env_read_lock();
+        let shown = row_with_title("parent: ", "demo-kiln  TODO  ", KILN, Width::columns(30));
+        let row = format!("demo-kiln  TODO  {KILN}");
+        let before = scan::wrap_hang_for(&row, Width::columns(30), "parent: ", "  ");
+        assert_eq!(shown, before);
+        assert!(
+            shown.lines().skip(1).all(|line| line.starts_with("  ")),
+            "{shown}"
+        );
+        let code = "Fix `ljos show --all` paging";
+        let span = row_with_title("parent: ", "demo-kiln  TODO  ", code, Width::columns(40));
+        let row = format!("demo-kiln  TODO  {code}");
+        let before = scan::wrap_hang_for(&row, Width::columns(40), "parent: ", "  ");
+        assert_eq!(span, before);
+        assert!(
+            span.lines().skip(1).all(|line| line.starts_with("  ")),
+            "{span}"
+        );
+        let hung = row_with_title("parent: ", "demo-kiln  TODO  ", KILN, Width::columns(40));
+        let lines: Vec<&str> = hung.lines().collect();
+        assert!(lines.len() >= 2, "{hung}");
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| line.chars().take_while(|ch| *ch == ' ').count() == 25),
+            "{hung}"
+        );
+    }
+
+    /// A word that exactly fills the columns left after the lead still
+    /// hangs under the title.
+    #[test]
+    fn a_word_that_fills_the_room_hangs() {
+        let _env_read = crate::test_env_read_lock();
+        let shown = row_with_title(
+            "parent: ",
+            "demo-kiln  TODO  ",
+            "Keep north",
+            Width::columns(30),
+        );
+        let hung = format!("{}north", " ".repeat(25));
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines, ["parent: demo-kiln  TODO  Keep", hung.as_str()]);
+    }
+
+    /// A terminal counts the hang in display columns, so a wide glyph in the
+    /// id puts the title one column past its char count. A pipe counts
+    /// chars, as the old wrap does.
+    #[test]
+    fn a_wide_glyph_lead_hangs_by_display_width_on_a_terminal() {
+        let _env_read = crate::test_env_read_lock();
+        let title = format!("{KILN} and keep it dry");
+        for (width, spaces) in [(Width::columns(40), 14), (Width::FIXED, 13)] {
+            let shown = row_with_title("  ", "\u{5e02}-1  TODO  ", &title, width);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert!(lines.len() >= 2, "{width:?}\n{shown}");
+            for line in &lines[1..] {
+                assert_eq!(
+                    line.chars().take_while(|ch| *ch == ' ').count(),
+                    spaces,
+                    "{width:?}\n{shown}"
+                );
+            }
+        }
+    }
+
+    /// A word wider than the whole terminal is wider than the room too, so
+    /// the row wraps whole and the word is not broken under the title.
+    #[test]
+    fn a_word_wider_than_the_terminal_wraps_the_whole_row() {
+        let _env_read = crate::test_env_read_lock();
+        let title = "X".repeat(70);
+        let width = Width::columns(40);
+        let shown = row_with_title("parent: ", "demo-kiln  TODO  ", &title, width);
+        let row = format!("demo-kiln  TODO  {title}");
+        let before = scan::wrap_hang_for(&row, width, "parent: ", "  ");
+        assert_eq!(shown, before);
+    }
+}
+
 fn format_show(card: &Value, all: bool, width: Width) -> String {
     let id = card["id"].as_str().unwrap_or("");
     let state = card["state"].as_str().unwrap_or("");
@@ -49837,12 +50021,8 @@ fn format_show(card: &Value, all: bool, width: Width) -> String {
             .unwrap_or("")
             .replace(['\n', '\r', '\t'], " ");
         let ptitle = ptitle.trim();
-        let line = if ptitle.is_empty() {
-            format!("{pid}  {pstate}")
-        } else {
-            format!("{pid}  {pstate}  {ptitle}")
-        };
-        out.push_str(&scan::wrap_hang_for(&line, width, "parent: ", "  "));
+        let lead = format!("{pid}  {pstate}  ");
+        out.push_str(&row_with_title("parent: ", &lead, ptitle, width));
         out.push('\n');
     }
     let children = children_rows(id);
@@ -49854,8 +50034,8 @@ fn format_show(card: &Value, all: bool, width: Width) -> String {
             let cid = child["id"].as_str().unwrap_or("");
             let cstate = child["state"].as_str().unwrap_or("?");
             let ctitle = flat_title_or_none(child["title"].as_str().unwrap_or(""));
-            let line = format!("{cid}  {cstate}  {ctitle}");
-            out.push_str(&scan::wrap_hang_for(&line, width, "  ", "  "));
+            let lead = format!("{cid}  {cstate}  ");
+            out.push_str(&row_with_title("  ", &lead, &ctitle, width));
             out.push('\n');
         }
     }
@@ -49877,12 +50057,8 @@ fn format_show(card: &Value, all: bool, width: Width) -> String {
                 .unwrap_or("")
                 .replace(['\n', '\r', '\t'], " ");
             let btitle = btitle.trim();
-            let line = if btitle.is_empty() {
-                format!("{bid}  {bstate}  {kind}")
-            } else {
-                format!("{bid}  {bstate}  {kind}  {btitle}")
-            };
-            out.push_str(&scan::wrap_hang_for(&line, width, "  ", "  "));
+            let lead = format!("{bid}  {bstate}  {kind}  ");
+            out.push_str(&row_with_title("  ", &lead, btitle, width));
             out.push('\n');
         }
     }

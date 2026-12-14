@@ -335,3 +335,51 @@ fn a_full_ticket_shows_long_title_claim_family_body_and_notes() {
         assert!(!note["time"].as_str().unwrap_or("").is_empty());
     }
 }
+
+/// A parent, child or blocker row whose title is too long for one line
+/// keeps two spaces between its columns and wraps the title under the
+/// title's first column, not under the id where the next row starts.
+#[test]
+fn a_wrapped_family_row_hangs_under_its_title() {
+    let board = Board::new();
+    let parent_title = "Keep the north kiln room warm all winter so the glaze cures evenly";
+    let child_title = "Record the damper and flue temperature every cold morning before firing";
+    let blocker_title = "Order a new flue gasket and fit it before the cold weather sets in";
+    let file = |args: &[&str]| board.ok(args).lines().next().unwrap().trim().to_string();
+    let parent_id = file(&["file", parent_title, "--top", "-p", "demo"]);
+    let blocker_id = file(&["file", blocker_title, "--top", "-p", "demo"]);
+    let id = file(&["file", "Fire the batch", "--parent", &parent_id]);
+    let child_id = file(&["file", child_title, "--parent", &id]);
+    board.ok(&["block", &id, "--on", &blocker_id]);
+
+    let shown = board.ok(&["show", &id]);
+    assert!(
+        shown.lines().all(|line| line.chars().count() <= 80),
+        "a line is wider than 80 columns:\n{shown}"
+    );
+    let lines: Vec<&str> = shown.lines().collect();
+    for (start, title) in [
+        (format!("parent: {parent_id}  "), parent_title),
+        (format!("  {child_id}  "), child_title),
+        (format!("  {blocker_id}  "), blocker_title),
+    ] {
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no row starts with {start:?}:\n{shown}"));
+        let first = title.split_whitespace().next().unwrap();
+        let column = lines[at]
+            .find(first)
+            .unwrap_or_else(|| panic!("the row for {first} has no title:\n{shown}"));
+        let next = lines.get(at + 1).copied().unwrap_or_default();
+        let hang = " ".repeat(column);
+        assert!(
+            next.starts_with(&hang) && !next[column..].starts_with(' '),
+            "the {first} row does not hang under its title:\n{shown}"
+        );
+        assert!(
+            words_in_order(&lines[at..].join("\n"), title),
+            "the {first} title is cut:\n{shown}"
+        );
+    }
+}
