@@ -415,6 +415,32 @@ fn a_note_with_an_id_and_no_text_names_the_command() {
     }
 }
 
+/// A seat or a message id with no text, or only spaces, names the command
+/// to run and exits 2, as an empty note does.
+#[test]
+fn a_send_or_reply_with_no_text_names_the_command() {
+    let home = Home::new();
+    let send = "send: the text is empty, so run `ljos send bob \"TEXT\"`.";
+    let group = "send: the text is empty, so run `ljos send --group crew \"TEXT\"`.";
+    let reply = "reply: the text is empty, so run `ljos reply 1 \"TEXT\"`.";
+    for (args, line) in [
+        (&["send", "bob"][..], send),
+        (&["send", "bob", ""][..], send),
+        (&["send", "bob", "", ""][..], send),
+        (&["send", "bob", " \t "][..], send),
+        (&["send", "--group", "crew", ""][..], group),
+        (&["send", "--group", "crew", " "][..], group),
+        (&["reply", "1", ""][..], reply),
+        (&["reply", "1", " \t "][..], reply),
+    ] {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), line, "{args:?}\n{said}");
+    }
+}
+
 #[test]
 fn a_bad_limit_names_help_and_exits_2() {
     let home = Home::new();

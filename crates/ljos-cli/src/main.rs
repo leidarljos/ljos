@@ -1862,6 +1862,8 @@ enum Cmd {
     },
     /// Write to one seat (`SEAT TEXT...`), or to a group with `--group NAME`.
     ///
+    /// An empty message exits 2.
+    ///
     /// Example: `ljos send bob "the codec is chosen"`
     Send {
         /// The seat and the message, or with `--group` the message alone.
@@ -1917,6 +1919,8 @@ enum Cmd {
         id: String,
     },
     /// Answer a message. The reply goes to its sender and keeps its issue.
+    ///
+    /// An empty reply exits 2.
     ///
     /// Example: `ljos reply 1 agreed`
     Reply {
@@ -4544,6 +4548,16 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
         _ => false,
     };
     blank.then_some(ljos_cli::EMPTY_TICKET_ID)
+}
+
+/// An empty `send` or `reply` text is a usage error, as an empty note is:
+/// print the command to run and exit [`USAGE_STATUS`]. `run` is that command
+/// without `ljos` and the text.
+fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
+    if text.trim().is_empty() {
+        ljos_cli::say!("{verb}: the text is empty, so run `ljos {run} \"TEXT\"`.");
+        std::process::exit(USAGE_STATUS);
+    }
 }
 
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
@@ -7699,12 +7713,18 @@ fn run_command() -> Result<()> {
                 (None, words.join(" "))
             } else {
                 let mut words = words;
-                if words.len() < 2 {
+                if words.is_empty() {
                     bail!("send: name a seat and the message");
                 }
                 let seat = words.remove(0);
                 (Some(seat), words.join(" "))
             };
+            let run = match (&group, &seat) {
+                (Some(name), _) => format!("send --group {name}"),
+                (None, Some(seat)) if !seat.trim().is_empty() => format!("send {seat}"),
+                (None, _) => "send SEAT".to_string(),
+            };
+            exit_on_empty_text("send", &run, &text);
             ljos_cli::tell_raw!(
                 "{}",
                 ljos_cli::mail::send(&ljos_cli::mail::Send {
@@ -7725,10 +7745,13 @@ fn run_command() -> Result<()> {
             id,
             text,
             interrupt,
-        } => ljos_cli::tell_raw!(
-            "{}",
-            ljos_cli::mail::reply(&id, &text.join(" "), interrupt)?
-        ),
+        } => {
+            let text = text.join(" ");
+            if !id.trim().is_empty() {
+                exit_on_empty_text("reply", &format!("reply {}", id.trim()), &text);
+            }
+            ljos_cli::tell_raw!("{}", ljos_cli::mail::reply(&id, &text, interrupt)?)
+        }
         Cmd::Group { name, add, remove } => {
             ljos_cli::tell_raw!("{}", ljos_cli::mail::group(&name, &add, &remove)?)
         }

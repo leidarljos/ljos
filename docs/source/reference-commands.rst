@@ -152,13 +152,13 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``digest [since TIME or last] [--json]``
    Stores: tracker, deed, pack. One view of what each seat did, newest first: tickets filed, claimed and closed, votes, consensus, deeds, claims, guard warnings and rewrites, and memory. last continues from the previous run. ``--mark`` moves that marker. JSON does not, unless ``--mark`` is set.
 ``send SEAT TEXT... [--group NAME] [--interrupt] [--issue ID] [--new-seat]``
-   Stores: pack. Write to one seat, or with ``--group`` to the other members of that group; ``--interrupt`` leads the next prompt; ``--issue`` threads the message on that vissue issue and the atom takes the issue's scope, so ``ljos sync`` carries it in that repository's sealed log.
+   Stores: pack. Write to one seat, or with ``--group`` to the other members of that group; ``--interrupt`` leads the next prompt; ``--issue`` threads the message on that vissue issue and the atom takes the issue's scope, so ``ljos sync`` carries it in that repository's sealed log. An empty message exits 2.
 ``inbox [--all] [--sync [COMMIT]]``
    Stores: pack. Mail this seat has not read, then receipts on what it sent that it has not been shown. Each unread message shown is marked read, and a receipt is written. ``ljos hook --prompt`` writes a receipt for each message it shows. A memory store that does not answer is an error and the exit is non-zero, and so is a writer that refuses kind ``message``. A memory store that runs out of time prints ``pack busy, try again`` and exits 75. The pack is this seat's memory store. ``--all`` includes mail already read. ``--sync`` fetches the tracker and imports its sealed logs before listing.
 ``read ID``
    Stores: pack. Write a read receipt for one message; a second read writes nothing.
 ``reply ID TEXT... [--interrupt]``
-   Stores: pack. Answer the sender, keep the issue, and carry ``reply:ID``.
+   Stores: pack. Answer the sender, keep the issue, and carry ``reply:ID``. An empty reply exits 2.
 ``group NAME [--add SEAT]... [--remove SEAT]...``
    Stores: pack. List a group, or add and drop members; membership is atoms and travels in the sealed log.
 ``wake [SEAT] [--command CMD [--timeout S]|--webhook URL [--key-file F] [--key-env VAR]|--clear|--fire]``

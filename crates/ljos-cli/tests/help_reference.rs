@@ -443,6 +443,8 @@ fn help_and_the_reference_list_the_same_flags() {
         ("remember", "An empty text exits 2"),
         ("remember", "A text past 1000 characters exits 2"),
         ("show", "An unknown id exits 1"),
+        ("send", "An empty message exits 2"),
+        ("reply", "An empty reply exits 2"),
         ("recall", "exits 75 when the line names `packset ensure`"),
         ("recall", "exits 1 when packset is not on PATH"),
         ("memory export", "exits 1"),
