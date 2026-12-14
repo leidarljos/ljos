@@ -2,13 +2,17 @@
 //!
 //! A push onto a protected branch asks when the ticket has no settled
 //! consensus. That check lives in the sitting gate and reads
-//! [`consensus_push`] and [`protected_push`] here. Commit, merge, evidence
-//! and foreign-owner gates are gone.
+//! [`consensus_push`] and [`protected_push`] here. A push whose tip has no
+//! passing test run warns through [`untested_tip`], and
+//! [`record_evidence`] stores that run. A force, delete or dry-run push
+//! does not add that warning. Commit, merge and foreign-owner gates are gone.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// Nothing left for a push to warn about. The evidence gate is gone.
+/// Always `None`. A push without a passing test run warns through the
+/// guard's labels instead, which [`untested_tip`] feeds. A force, delete or
+/// dry-run push does not add that warning.
 #[must_use]
 pub fn take_push_warning() -> Option<String> {
     None
@@ -122,6 +126,8 @@ struct GitCmd {
 #[derive(Debug, Clone, Default)]
 struct GateConfig {
     protected: Vec<String>,
+    /// The `test` key: the command a push wants a passing run of.
+    test: Option<String>,
 }
 
 fn branch_of(name: &str) -> String {
@@ -207,6 +213,15 @@ fn apply_gate_file(cfg: &mut GateConfig, path: &Path) -> Result<(), String> {
             .map(|name| branch_of(&name))
             .filter(|name| !name.is_empty())
             .collect();
+    }
+    // A later file can turn the test record off with `test = ""`. A value
+    // that is not a string is not a command, so it counts as unset.
+    if let Some(test) = src.get("test") {
+        cfg.test = test
+            .as_str()
+            .map(str::trim)
+            .filter(|test| !test.is_empty())
+            .map(str::to_string);
     }
     Ok(())
 }
@@ -561,6 +576,140 @@ pub fn protected_push(call: &GitCall, line: &str, branches: &[String]) -> Option
     })
 }
 
+/// The warning a push from `cwd` carries when the config layers
+/// [`config_layers`] reads set `test` and the checkout's HEAD has no
+/// passing `ljos evidence record` run of that command. `None` with no
+/// `test`, no checkout, no commit, a layer that does not parse, or a
+/// passing run.
+pub(crate) fn untested_tip(cwd: &Path) -> Option<String> {
+    let root = repo_root(cwd)?;
+    let mut cfg = GateConfig::default();
+    for path in config_layers(&root) {
+        if path.is_file() {
+            apply_gate_file(&mut cfg, &path).ok()?;
+        }
+    }
+    let test = cfg.test?;
+    let sha = tip_sha(cwd)?;
+    if evidence_dir(cwd).is_some_and(|dir| passing_run(&dir, &sha, &test)) {
+        return None;
+    }
+    let short = sha.get(..12).unwrap_or(&sha);
+    Some(format!(
+        "the tip {short} has no passing `ljos evidence record -- {test}` run, and the push runs anyway. Run that command, then push again"
+    ))
+}
+
+/// A run [`record_evidence`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    /// The commit the run tested.
+    pub sha: String,
+    /// The command's exit status, or -1 when a signal ended it.
+    pub exit: i32,
+    /// The record file, when the run passed.
+    pub path: Option<PathBuf>,
+}
+
+/// Run `argv` in `cwd` with its output on this terminal. A run that
+/// exits 0 is stored as `ljos-evidence/SHA.json` in the common git
+/// directory, which every worktree of the checkout shares: the argv, the
+/// command as one line, the exit status, the commit and the UTC time.
+/// [`untested_tip`] reads it. A failing run is not stored.
+///
+/// # Errors
+///
+/// No command, a directory with no commit, uncommitted changes to tracked
+/// files, a command that does not start, or a record that cannot be
+/// written.
+pub fn record_evidence(argv: &[String], cwd: &Path) -> Result<Recorded, String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(
+            "evidence record: pass the test command after `--`, as in `ljos evidence record -- cargo test`."
+                .into(),
+        );
+    };
+    let sha = tip_sha(cwd).ok_or_else(|| {
+        format!(
+            "evidence record: {} is not a git checkout with a commit, so there is no tip to test.",
+            cwd.display()
+        )
+    })?;
+    let changed = git_text(cwd, &["status", "--porcelain", "--untracked-files=no"])
+        .ok_or_else(|| "evidence record: `git status` failed in this checkout.".to_string())?;
+    if !changed.is_empty() {
+        return Err(
+            "evidence record: tracked files have uncommitted changes, so a run would not test the tip. Commit or stash them, then run again."
+                .into(),
+        );
+    }
+    let dir = evidence_dir(cwd).ok_or_else(|| {
+        "evidence record: git did not name this checkout's git directory.".to_string()
+    })?;
+    let status = crate::program(program)
+        .map_err(|e| format!("evidence record: {e}"))?
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .map_err(|e| format!("evidence record: `{program}` did not start ({e})."))?;
+    let exit = status.code().unwrap_or(-1);
+    if exit != 0 {
+        return Ok(Recorded {
+            sha,
+            exit,
+            path: None,
+        });
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("evidence record: {} cannot be made ({e}).", dir.display()))?;
+    let path = dir.join(format!("{sha}.json"));
+    let run = serde_json::json!({
+        "argv": argv,
+        "command": argv.join(" "),
+        "exit": exit,
+        "sha": sha,
+        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    crate::write_file(&path, format!("{run}\n")).map_err(|e| {
+        format!(
+            "evidence record: {} cannot be written ({e}).",
+            path.display()
+        )
+    })?;
+    Ok(Recorded {
+        sha,
+        exit,
+        path: Some(path),
+    })
+}
+
+/// The commit HEAD names in `cwd`.
+fn tip_sha(cwd: &Path) -> Option<String> {
+    git_text(cwd, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]).filter(|sha| !sha.is_empty())
+}
+
+/// `ljos-evidence` in the common git directory of the checkout at `cwd`:
+/// `.git/ljos-evidence` in a plain clone, shared by its worktrees.
+fn evidence_dir(cwd: &Path) -> Option<PathBuf> {
+    git_text(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .filter(|dir| !dir.is_empty())
+    .map(|dir| PathBuf::from(dir).join("ljos-evidence"))
+}
+
+/// Whether `dir` holds a run of `test` on `sha` that exited 0.
+fn passing_run(dir: &Path, sha: &str, test: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(format!("{sha}.json"))) else {
+        return false;
+    };
+    let Ok(run) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    run["exit"] == 0 && run["sha"] == sha && run["command"].as_str().map(str::trim) == Some(test)
+}
+
 fn repo_root(cwd: &Path) -> Option<PathBuf> {
     git_text(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
@@ -909,6 +1058,57 @@ mod tests {
             reason = "writes a file that is not a git hook"
         )]
         std::fs::write(dir.join(".ljos").join("gates.toml"), body).unwrap();
+    }
+
+    /// A record whose `sha` field is not the commit its file name says is
+    /// not a passing run of that commit.
+    #[test]
+    fn a_record_for_another_commit_is_not_a_passing_run() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let record = dir.path().join(format!("{sha}.json"));
+        let mine = format!("{{\"command\":\"true\",\"exit\":0,\"sha\":\"{sha}\"}}\n");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&record, mine).unwrap();
+        assert!(passing_run(dir.path(), sha, "true"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &record,
+            "{\"command\":\"true\",\"exit\":0,\"sha\":\"deadbeef\"}\n",
+        )
+        .unwrap();
+        assert!(!passing_run(dir.path(), sha, "true"));
+    }
+
+    /// A later layer's `test = ""` turns off the test an earlier layer set.
+    #[test]
+    fn a_later_empty_test_clears_an_earlier_one() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo_layer = dir.path().join("ljos.toml");
+        let gate_layer = dir.path().join("gates.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&repo_layer, "test = \"true\"\n").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&gate_layer, "test = \"\"\n").unwrap();
+        let mut cfg = GateConfig::default();
+        apply_gate_file(&mut cfg, &repo_layer).unwrap();
+        assert_eq!(cfg.test.as_deref(), Some("true"));
+        apply_gate_file(&mut cfg, &gate_layer).unwrap();
+        assert_eq!(cfg.test, None);
     }
 
     #[test]

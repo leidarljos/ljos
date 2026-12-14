@@ -1517,8 +1517,10 @@ enum Cmd {
     ///
     /// The id names that stored file. `at=` is the produced time in ISO 8601
     /// with this machine's offset. `record -- COMMAND` runs the repo's test
-    /// command and stores a passing record for the current tip, which
-    /// `git push` requires.
+    /// command and stores a passing record for the current tip in
+    /// `.git/ljos-evidence`. With `test` set in `.ljos/gates.toml`, a push
+    /// whose tip has no passing run of that command warns, and still runs. A
+    /// force, delete or dry-run push does not add that warning.
     ///
     /// Example: `ljos evidence ACCESSION`
     Evidence {
@@ -7202,14 +7204,39 @@ fn run_command() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Evidence { args } => {
-            if args.len() == 1 {
-                let said = run_captured("deedar", &["evidence", &args[0]])?;
-                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
-            } else {
-                bail!("evidence: pass one deed accession");
+        Cmd::Evidence { args } => match args.split_first() {
+            Some((verb, rest)) if verb == "record" => {
+                // The `--` in front of the command can reach this list.
+                let argv = match rest {
+                    [dash, command @ ..] if dash == "--" => command,
+                    _ => rest,
+                };
+                let cwd = ljos_cli::process_cwd()
+                    .context("evidence record: the working directory is not readable")?;
+                let run =
+                    ljos_cli::gates::record_evidence(argv, &cwd).map_err(anyhow::Error::msg)?;
+                match &run.path {
+                    Some(path) => ljos_cli::tell!(
+                        "evidence: recorded a passing run on {} in {}",
+                        run.sha,
+                        path.display()
+                    ),
+                    None => {
+                        ljos_cli::say!(
+                            "evidence: the command exited {}, so no run was recorded on {}",
+                            run.exit,
+                            run.sha
+                        );
+                        std::process::exit(if run.exit > 0 { run.exit } else { 1 });
+                    }
+                }
             }
-        }
+            Some((accession, [])) => {
+                let said = run_captured("deedar", &["evidence", accession])?;
+                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
+            }
+            _ => bail!("evidence: pass one deed accession, or `record -- COMMAND`"),
+        },
         Cmd::Record { cmd } => match cmd {
             RecordCmd::Check {
                 tracker: Some(root),

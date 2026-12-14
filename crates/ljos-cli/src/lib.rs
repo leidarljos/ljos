@@ -35914,6 +35914,16 @@ pub fn gate_push(rule: Option<&Rule>, line: &str, cwd: Option<&str>) -> Option<R
         if deletes {
             label("git-push-delete", line);
         }
+        // A force or delete push already carries its one warning line, and
+        // a dry run sends nothing.
+        if !forces && !deletes && !gates::is_dry(&call.args) {
+            if let Some(warning) = dir
+                .as_deref()
+                .and_then(|d| gates::untested_tip(Path::new(d)))
+            {
+                label_saying("git-push-evidence", warning, line);
+            }
+        }
     }
     refusing(kept)
 }
@@ -86367,6 +86377,50 @@ mod tests {
             .expect("a force push with evidence runs");
         assert!(cited.contains(FORCE_SAID), "{cited}");
         assert_eq!(labels_logged("git-force-push"), 2);
+    }
+
+    /// With `test` set, `ljos_guard_check` lets a push run whose tip has
+    /// no passing `ljos evidence record` run, and the answer names that
+    /// command. A passing run on the tip, a force push, a dry run or a delete
+    /// adds no warning.
+    #[test]
+    fn a_push_without_a_passing_test_run_runs_with_a_warning() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ljos-policyd");
+        crate::install_executable(&bin, "#!/bin/sh\nprintf 'allow\\n'\n").unwrap();
+        let home = SeatDir::new("push-evidence-check");
+        let _env = HoldEnv::set(&[
+            ("POLICYD_BIN", bin.to_str().unwrap()),
+            ("HOME", home.path().to_str().unwrap()),
+            ("XDG_DATA_HOME", home.path().join("data").to_str().unwrap()),
+        ]);
+        let repo = evidenced_push_repo();
+        let line = "git push origin HEAD:topic";
+        let tested = guard_report_in(line, Some(repo.path())).expect("a tested push runs");
+        assert!(!tested.contains("git-push-evidence"), "{tested}");
+        std::fs::remove_dir_all(repo.path().join(".git/ljos-evidence")).unwrap();
+        let untested = guard_report_in(line, Some(repo.path())).expect("an untested push runs");
+        assert_eq!(
+            untested.matches("git-push-evidence").count(),
+            1,
+            "{untested}"
+        );
+        assert!(
+            untested.contains("`ljos evidence record -- true`"),
+            "{untested}"
+        );
+        let forced = guard_report_in("git push --force origin HEAD:topic", Some(repo.path()))
+            .expect("a force push runs");
+        assert!(!forced.contains("git-push-evidence"), "{forced}");
+        let dry = guard_report_in("git push --dry-run origin HEAD:topic", Some(repo.path()))
+            .expect("a dry run runs");
+        assert!(!dry.contains("git-push-evidence"), "{dry}");
+        let deleted = guard_report_in("git push origin --delete old", Some(repo.path()))
+            .expect("a delete push runs");
+        assert!(!deleted.contains("git-push-evidence"), "{deleted}");
+        assert_eq!(labels_logged("git-push-evidence"), 1);
     }
 
     fn habitat_row(name: &'static str, state: &str, ok: bool) -> Habitat {
