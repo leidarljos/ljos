@@ -10325,28 +10325,55 @@ mod usage_hint {
     }
 
     #[test]
-    fn find_add_and_note_add_name_real_commands() {
+    fn every_synonym_names_its_own_real_command() {
         let _env_read = crate::test_env_read_lock();
-        assert_eq!(root_synonym("find"), Some("search"));
-        assert_eq!(root_synonym("FIND"), Some("search"));
-        assert_eq!(root_synonym("add"), Some("remember"));
-        assert_eq!(root_synonym("save"), Some("remember"));
-        assert_eq!(root_synonym("store"), Some("remember"));
-        assert_eq!(root_synonym("note-add"), Some("note"));
-        assert_eq!(root_synonym("add-note"), Some("note"));
         assert!(root_synonym("serch").is_none());
         assert!(root_synonym("finsh").is_none());
         let here = words_at(&[]);
-        for word in [
-            "find", "query", "lookup", "add", "save", "store", "note-add", "add-note", "view",
-            "unclaim",
+        // Each word names the one command it stands for, so a row moved onto
+        // another real command fails here and not only in the hint text.
+        for (word, want) in [
+            ("find", "search"),
+            ("query", "search"),
+            ("lookup", "search"),
+            ("add", "remember"),
+            ("save", "remember"),
+            ("store", "remember"),
+            ("note-add", "note"),
+            ("add-note", "note"),
+            ("close", "finish"),
+            ("create", "file"),
+            ("new", "file"),
+            ("delete", "forget"),
+            ("rm", "forget"),
+            ("remove", "forget"),
+            ("stat", "doctor"),
+            ("status", "doctor"),
+            ("stats", "digest"),
+            ("edit", "memories"),
+            ("memorize", "remember"),
+            ("memorise", "remember"),
+            ("review", "proposals"),
+            ("view", "show"),
+            ("info", "show"),
+            ("get", "show"),
+            ("details", "show"),
+            ("describe", "show"),
+            ("children", "show"),
+            ("unclaim", "release"),
+            ("unassign", "release"),
         ] {
-            let real = root_synonym(word).unwrap();
+            let Some(real) = root_synonym(word) else {
+                panic!("{word} is no longer a synonym, and it should name {want}");
+            };
+            assert_eq!(real, want, "{word} names {real}, not {want}");
             assert!(
                 here.commands.iter().any(|name| name == real),
                 "{word} -> {real} is not a command"
             );
         }
+        // After the loop, so a dropped find fails there with its name.
+        assert_eq!(root_synonym("FIND"), Some("search"));
         assert_eq!(closest("finsh", &here.commands), Some("finish"));
         assert_eq!(closest("serch", &here.commands), Some("search"));
         let search = words_at(&["search".to_string()]);
