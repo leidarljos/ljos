@@ -10306,6 +10306,10 @@ mod usage_hint {
             drop_repeat_marker("<IDS>..., --out <OUT>"),
             "<IDS>, --out <OUT>"
         );
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --tag <TAG>..."),
+            "<IDS>, --tag <TAG>"
+        );
         assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
         assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
     }
