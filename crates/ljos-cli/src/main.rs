@@ -7697,6 +7697,14 @@ fn run_command() -> Result<()> {
         Cmd::Log { seat } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_log(Some(&seat))?),
         Cmd::Usage { since } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_usage(&since)?),
         Cmd::Digest { since, json, mark } => {
+            // A value the digest cannot read is a usage error: one line, exit 2.
+            if since
+                .as_deref()
+                .is_some_and(|raw| !ljos_cli::digest::since_reads(raw))
+            {
+                ljos_cli::say!("{}", ljos_cli::digest::SINCE_LINE);
+                std::process::exit(USAGE_STATUS);
+            }
             ljos_cli::emit_raw!(
                 "{}",
                 ljos_cli::digest::digest_cli(since.as_deref(), json, mark, Width::stdout())?

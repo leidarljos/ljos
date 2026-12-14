@@ -410,6 +410,24 @@ fn mistyped_commands_and_flags_print_one_line() {
     }
 }
 
+/// A `--since` the digest cannot read names the forms it takes and exits 2.
+#[test]
+fn a_since_the_digest_cannot_read_names_the_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    for since in ["banana", "2026-13-40"] {
+        let out = run(dir.path(), &["digest", "--since", since], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{since}\n{said}");
+        assert!(out.stdout.is_empty(), "{since}\n{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM) or last, \
+             so run `ljos digest --since last`.\n",
+            "{since}"
+        );
+    }
+}
+
 #[test]
 fn help_search_prints_the_search_page() {
     let dir = tempfile::tempdir().unwrap();
