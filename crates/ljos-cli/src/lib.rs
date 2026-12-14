@@ -100215,7 +100215,7 @@ lesson, due yesterday, seat ada
                 let (code, body): (u16, &str) = if line.starts_with("GET /v1/status") {
                     match kind {
                         "refuse" | "attach" => (200, r#"{"version":"0.12.1"}"#),
-                        "unversioned" | "reject" => (200, r#"{}"#),
+                        "unversioned" | "reject" | "probe-down" => (200, r#"{}"#),
                         _ => (200, r#"{"version":"0.13.0"}"#),
                     }
                 } else if line.starts_with("GET /v1/atoms") {
@@ -100231,7 +100231,9 @@ lesson, due yesterday, seat ada
                     }
                 } else if line.starts_with("POST /v1/atoms") {
                     count.fetch_add(1, Ordering::SeqCst);
-                    if kind == "reject" && req.contains("\"text\":\"\"") {
+                    if kind == "probe-down" && req.contains("\"level\":\"nope\"") {
+                        (500, r#"{"error":"the store is down"}"#)
+                    } else if kind == "reject" && req.contains("\"text\":\"\"") {
                         // What every packset answers an empty message, before the kind.
                         (400, r#"{"error":"tool dump is attach, not an atom"}"#)
                     } else if kind == "reject" {
@@ -100408,8 +100410,9 @@ lesson, due yesterday, seat ada
         assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 
-    /// A send, a reply and the inbox stop before they write when the pack
-    /// does not answer, and the line says nothing was written.
+    /// A send, a reply, a read, a group listing and the inbox stop before
+    /// they write when the pack does not answer, and the line says nothing
+    /// was written.
     #[test]
     fn a_pack_that_does_not_answer_wrote_nothing() {
         let _env_read = crate::test_env_read_lock();
@@ -100425,8 +100428,16 @@ lesson, due yesterday, seat ada
             new_seat: false,
         });
         let replied = super::mail::reply("msg-1", "agreed", false);
+        let read = super::mail::read("msg-1");
+        let grouped = super::mail::group("crew", &[], &[]);
         let listed = super::mail::inbox(false);
-        for (verb, said) in [("send", sent), ("reply", replied), ("inbox", listed)] {
+        for (verb, said) in [
+            ("send", sent),
+            ("reply", replied),
+            ("read", read),
+            ("group", grouped),
+            ("inbox", listed),
+        ] {
             let text = format!("{:#}", said.unwrap_err());
             assert!(
                 text.starts_with(
@@ -100436,6 +100447,40 @@ lesson, due yesterday, seat ada
             );
         }
         assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was posted");
+    }
+
+    /// A writer with no version that lists no mail is asked with the probe,
+    /// which names a level no pack keeps. A probe that is not answered
+    /// stops a send and the inbox before they write, with the same line.
+    #[test]
+    fn a_probe_that_is_not_answered_wrote_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (url, posts) = serve_pack("probe-down");
+        let _held = PackUrl::set(&url);
+        let sent = super::mail::send(&super::mail::Send {
+            seat: Some("scratch"),
+            group: None,
+            text: "hello",
+            interrupt: false,
+            issue: None,
+            new_seat: true,
+        });
+        let listed = super::mail::inbox(false);
+        for (verb, said) in [("send", sent), ("inbox", listed)] {
+            let text = format!("{:#}", said.unwrap_err());
+            assert!(
+                text.starts_with(
+                    "mail: the pack did not answer, so nothing was written; run the command again: "
+                ),
+                "{verb}: {text}"
+            );
+        }
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            2,
+            "only the two probes went out"
+        );
     }
 
     /// `ljos inbox --sync` fetches the tracker before it asks the pack, so
