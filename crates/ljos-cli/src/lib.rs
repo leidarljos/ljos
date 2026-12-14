@@ -23606,6 +23606,23 @@ pub fn prompt_writer_line() -> Option<String> {
         .then(fault_line)
 }
 
+/// The prompt hook's note once a pack call was refused. `line`, the
+/// down-writer line, replaces `ctx`, except that a note whose first line is
+/// the mail line [`mail::is_unchecked_line`] names stays and `line` is
+/// added after its last line. A pack that is not listening fails the mail
+/// check and marks the writer down in the same call, so the hook prints the
+/// mail line and then the line that names how to start or install the
+/// pack. A note that only quotes [`mail::MAIL_UNCHECKED`] gives way like
+/// any other note.
+#[must_use]
+pub fn with_writer_line(ctx: &str, line: String) -> String {
+    if ctx.lines().next().is_some_and(mail::is_unchecked_line) {
+        format!("{ctx}\n{line}")
+    } else {
+        line
+    }
+}
+
 /// Print `line` once. A flush and the command that follows share it, so
 /// a down writer is one line.
 pub fn say_fault(line: &str) {
@@ -23621,11 +23638,24 @@ pub fn writer_retries(line: &str) -> bool {
     line.contains("packset ensure")
 }
 
+/// Whether `err` is a quiet mail line over a down writer that a later run
+/// can reach. The mail line takes the place of the down line, and the
+/// status stays the one the down line gives.
+#[must_use]
+pub fn quiet_mail_retries(err: &anyhow::Error) -> bool {
+    mail::is_quiet(err) && writer_is_down(err) && writer_retries(&fault_line())
+}
+
 /// [`pack_down_line`] when `err` is a writer that is not answering,
 /// including a lesson queued while it was down. `None` for any other
 /// failure, so a refusal the writer actually sent keeps its own words.
 #[must_use]
 pub fn pack_down_message(err: &anyhow::Error) -> Option<String> {
+    // A mail command that did not reach the pack keeps its own line, which
+    // says whether anything was written and to run the command again.
+    if mail::is_quiet(err) {
+        return None;
+    }
     writer_is_down(err).then(fault_line)
 }
 
@@ -27234,6 +27264,11 @@ pub fn plain_server_fault(err: &anyhow::Error) -> Option<String> {
     }
     if let Some(line) = pack_down_message(err) {
         return Some(line);
+    }
+    // A quiet mail line says what was written. A cause that names a
+    // missing program, or a refused connect, must not replace it.
+    if mail::is_quiet(err) {
+        return Some(err.to_string());
     }
     let full = format!("{err:#}").to_ascii_lowercase();
     if full.contains("not on path") {
@@ -100573,7 +100608,10 @@ lesson, due yesterday, seat ada
     /// 0.12.1. `reject` reports no version: an empty message is the tool
     /// dump every packset returns before it looks at the kind, and any
     /// other message is `unknown atom kind`. `keep` and `unversioned`
-    /// accept the kind and refuse the level probe.
+    /// accept the kind and refuse the level probe. `probe-kept` reports no
+    /// version, stores the level probe as `probe-1`, takes a delete of it,
+    /// and fails the listing. A delete counts as a post only when it names
+    /// `probe-1`.
     fn serve_pack(kind: &'static str) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -100587,11 +100625,11 @@ lesson, due yesterday, seat ada
                 let (code, body): (u16, &str) = if line.starts_with("GET /v1/status") {
                     match kind {
                         "refuse" | "attach" => (200, r#"{"version":"0.12.1"}"#),
-                        "unversioned" | "reject" | "probe-down" => (200, r#"{}"#),
+                        "unversioned" | "reject" | "probe-down" | "probe-kept" => (200, r#"{}"#),
                         _ => (200, r#"{"version":"0.13.0"}"#),
                     }
                 } else if line.starts_with("GET /v1/atoms") {
-                    if kind == "down" {
+                    if kind == "down" || kind == "probe-kept" {
                         (500, r#"{"error":"the store is down"}"#)
                     } else if kind == "roster" {
                         (
@@ -100601,10 +100639,18 @@ lesson, due yesterday, seat ada
                     } else {
                         (200, r#"{"atoms":[]}"#)
                     }
+                } else if kind == "probe-kept" && line.starts_with("POST /v1/atoms/delete") {
+                    if req.contains("\"id\":\"probe-1\"") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, r#"{"deleted":"probe-1"}"#)
                 } else if line.starts_with("POST /v1/atoms") {
                     count.fetch_add(1, Ordering::SeqCst);
                     if kind == "probe-down" && req.contains("\"level\":\"nope\"") {
                         (500, r#"{"error":"the store is down"}"#)
+                    } else if kind == "probe-kept" {
+                        // A writer that stores the level probe.
+                        (200, r#"{"id":"probe-1","kind":"message"}"#)
                     } else if kind == "reject" && req.contains("\"text\":\"\"") {
                         // What every packset answers an empty message, before the kind.
                         (400, r#"{"error":"tool dump is attach, not an atom"}"#)
@@ -100898,6 +100944,73 @@ lesson, due yesterday, seat ada
         assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was posted");
     }
 
+    /// Adding a member loads the group before it writes. A pack that does
+    /// not answer stops that load, so nothing was written.
+    #[test]
+    fn a_group_change_the_pack_does_not_answer_wrote_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (url, posts) = serve_pack("down");
+        let _held = PackUrl::set(&url);
+        let added = super::mail::group("crew", &["ada".to_string()], &[]);
+        let text = format!("{:#}", added.unwrap_err());
+        assert!(
+            text.starts_with(&format!("{}: ", super::mail::MAIL_QUIET)),
+            "group add: {text}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was posted");
+    }
+
+    /// A writer with no version that stores the level probe, then fails the
+    /// listing. The probe is deleted, so the line that says nothing was
+    /// written is true.
+    #[test]
+    fn a_probe_the_writer_kept_is_deleted() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (url, posts) = serve_pack("probe-kept");
+        let _held = PackUrl::set(&url);
+        let sent = super::mail::send(&super::mail::Send {
+            seat: None,
+            group: Some("crew"),
+            text: "hello",
+            interrupt: false,
+            issue: None,
+            new_seat: false,
+        });
+        let text = format!("{:#}", sent.unwrap_err());
+        assert!(
+            text.starts_with(&format!("{}: ", super::mail::MAIL_QUIET)),
+            "{text}"
+        );
+        // The probe, then its delete.
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A mail line over a refused connect stays the mail line. The line for
+    /// a down writer, which names the packset install or start, does not
+    /// replace it.
+    #[test]
+    fn a_mail_line_over_a_refused_connect_is_not_the_down_line() {
+        let _env_read = crate::test_env_read_lock();
+        let refused =
+            || anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(super::writer_is_down(&refused()));
+        for quiet in [super::mail::MAIL_QUIET, super::mail::MAIL_QUIET_AFTER_FETCH] {
+            let err = refused().context(quiet);
+            assert_eq!(super::pack_down_message(&err), None, "{err:#}");
+            assert_eq!(super::plain_server_fault(&err).as_deref(), Some(quiet));
+        }
+        let missing = anyhow::anyhow!("no pack writer is answering and packset is not on PATH")
+            .context(super::mail::MAIL_QUIET);
+        assert!(super::writer_is_down(&missing));
+        assert_eq!(super::pack_down_message(&missing), None, "{missing:#}");
+        assert_eq!(
+            super::plain_server_fault(&missing).as_deref(),
+            Some(super::mail::MAIL_QUIET)
+        );
+    }
+
     #[test]
     fn a_prompt_says_when_mail_could_not_be_checked() {
         let _env_read = crate::test_env_read_lock();
@@ -100905,7 +101018,17 @@ lesson, due yesterday, seat ada
         let (url, _) = serve_pack("down");
         let _held = PackUrl::set(&url);
         let (text, ids) = super::mail::prompt_note();
-        assert_eq!(text, super::mail::MAIL_UNCHECKED);
+        assert!(
+            text.starts_with(&format!("{}: ", super::mail::MAIL_UNCHECKED)),
+            "{text}"
+        );
+        assert!(text.contains("status code 500"), "{text}");
+        assert!(
+            text.ends_with("; run `ljos inbox` to check again"),
+            "{text}"
+        );
+        assert!(!text.contains("nothing was written"), "{text}");
+        assert!(!text.contains('\n'), "{text}");
         assert!(ids.is_empty(), "{ids:?}");
         let call = prompt_call("check the mail please");
         let out = hook_output(&call, &text);
@@ -100917,6 +101040,42 @@ lesson, due yesterday, seat ada
         let (empty, ids) = super::mail::prompt_note();
         assert_eq!(empty, "");
         assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    /// A down writer's line follows a mail line that could not be checked,
+    /// after the note's other lines, and replaces any other note, as before.
+    /// A note that only quotes the words of the mail line is another note.
+    #[test]
+    fn a_down_writer_line_follows_the_mail_line() {
+        let _env_read = crate::test_env_read_lock();
+        let mail = format!(
+            "{}: connection refused; run `ljos inbox` to check again",
+            super::mail::MAIL_UNCHECKED
+        );
+        let down =
+            "the pack writer at http://127.0.0.1:9 is not answering, so run `packset ensure`";
+        assert_eq!(
+            super::with_writer_line(&mail, down.to_string()),
+            format!("{mail}\n{down}")
+        );
+        assert_eq!(
+            super::with_writer_line("a lesson line", down.to_string()),
+            down
+        );
+        assert_eq!(super::with_writer_line("", down.to_string()), down);
+        let rules = "User rules (standing):\n- Tag the kiln.";
+        let held = format!("{mail}\n{rules}");
+        assert_eq!(
+            super::with_writer_line(&held, down.to_string()),
+            format!("{held}\n{down}")
+        );
+        let quoted = format!(
+            "- Remember: {} last time.\n- Tag the kiln.",
+            super::mail::MAIL_UNCHECKED
+        );
+        assert_eq!(super::with_writer_line(&quoted, down.to_string()), down);
+        let later = format!("{rules}\n{mail}");
+        assert_eq!(super::with_writer_line(&later, down.to_string()), down);
     }
 
     #[test]

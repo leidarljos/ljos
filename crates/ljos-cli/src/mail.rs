@@ -729,7 +729,8 @@ fn writer_version(client: &crate::PacksetClient) -> Option<String> {
 /// An empty message is a tool dump on every packset, refused before the
 /// kind, so it reads the same from a pack that keeps mail and from one
 /// that does not. The probe names a level the pack does not keep. The
-/// kind is refused, or the level is, and neither answer is stored.
+/// kind is refused, or the level is, and neither answer is stored. A
+/// writer that stores the probe anyway is asked to delete it.
 fn ensure_mail(client: &crate::PacksetClient, verb: &str, quiet: &'static str) -> Result<()> {
     // The writer's version decides when it gives one. Without a version
     // the probe below is the check.
@@ -754,7 +755,18 @@ fn ensure_mail(client: &crate::PacksetClient, verb: &str, quiet: &'static str) -
     });
     let posted = super::with_writer(|| client.post_atom(&probe).map_err(anyhow::Error::from));
     match posted {
-        Ok(_) => Ok(()),
+        // This writer stored the probe. Take it back out, so a line that
+        // later says nothing was written stays true.
+        Ok(answer) => {
+            if let Some(id) = answer.get("id").and_then(Value::as_str) {
+                let _ = super::with_writer(|| {
+                    client
+                        .delete_atom(&client.workspace(), id, None)
+                        .map_err(anyhow::Error::from)
+                });
+            }
+            Ok(())
+        }
         Err(err) => match probe_of(&format!("{err:#}")) {
             Probe::Kept => Ok(()),
             Probe::Refused => {
@@ -769,8 +781,9 @@ fn ensure_mail(client: &crate::PacksetClient, verb: &str, quiet: &'static str) -
     }
 }
 
-/// The line for a pack that did not answer a mail command. Every command
-/// that prints it asks the pack before it writes, so nothing was written.
+/// The line for a pack that did not answer before the command writes, so
+/// nothing was written. `ljos reap --apply` releases the claim first, so
+/// it does not print this line: it names the `ljos send` to run.
 /// `ljos inbox --sync` fetches the tracker first and prints
 /// [`MAIL_QUIET_AFTER_FETCH`] instead.
 pub const MAIL_QUIET: &str =
@@ -781,6 +794,14 @@ pub const MAIL_QUIET: &str =
 /// line does not say that nothing was written.
 pub const MAIL_QUIET_AFTER_FETCH: &str =
     "mail: the pack did not answer after the tracker fetch; run the command again";
+
+/// Whether `err` is [`MAIL_QUIET`] or [`MAIL_QUIET_AFTER_FETCH`].
+/// The line for a down writer does not replace either one.
+#[must_use]
+pub fn is_quiet(err: &anyhow::Error) -> bool {
+    let line = err.to_string();
+    line == MAIL_QUIET || line == MAIL_QUIET_AFTER_FETCH
+}
 
 fn mail_store_error(err: anyhow::Error, quiet: &'static str) -> anyhow::Error {
     let text = format!("{err:#}");
@@ -1322,10 +1343,37 @@ fn remember_receipts(keys: &[String]) {
     let _ = std::fs::write(path, text);
 }
 
-/// What the prompt hook prints when the pack does not answer.
+/// How the prompt hook's line opens when the pack does not answer.
 ///
-/// One line. The hook still exits 0, so the prompt is not blocked.
+/// One line: this, the pack's error, and the command that checks again.
+/// When the pack is not listening, the down-writer line follows it on a
+/// later line. The hook still exits 0, so the prompt is not blocked.
 pub const MAIL_UNCHECKED: &str = "mail could not be checked";
+
+/// How the prompt hook's mail line ends when the pack does not answer.
+const UNCHECKED_RUN: &str = "; run `ljos inbox` to check again";
+
+/// Whether `line` is the mail line `unchecked_line` writes: it opens with
+/// [`MAIL_UNCHECKED`] and a colon, and ends with `UNCHECKED_RUN`. A line
+/// that only quotes those words is not.
+#[must_use]
+pub fn is_unchecked_line(line: &str) -> bool {
+    line.strip_prefix(MAIL_UNCHECKED)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .is_some_and(|rest| rest.ends_with(UNCHECKED_RUN))
+}
+
+/// The prompt hook's line for a pack that did not answer: [`MAIL_UNCHECKED`],
+/// the pack's error without the mail line over it, and `ljos inbox`.
+fn unchecked_line(err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    let pack = [MAIL_QUIET, MAIL_QUIET_AFTER_FETCH]
+        .iter()
+        .find_map(|quiet| text.strip_prefix(quiet)?.strip_prefix(": "))
+        .unwrap_or(&text);
+    let pack = pack.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{MAIL_UNCHECKED}: {pack}{UNCHECKED_RUN}")
+}
 
 /// Unread mail and unseen receipts for the prompt hook. A pack that does
 /// not answer leaves one line, so unread mail is not silent. A pack that
@@ -1337,7 +1385,7 @@ pub fn prompt_note() -> (String, Vec<String>) {
     let atoms = match listed() {
         Ok(atoms) => atoms,
         Err(err) if super::pack_settled(&err) => return (String::new(), Vec::new()),
-        Err(_) => return (MAIL_UNCHECKED.to_string(), Vec::new()),
+        Err(err) => return (unchecked_line(&err), Vec::new()),
     };
     let seat = super::seat_name();
     let letters = inbox_letters(&atoms, &seat, false);

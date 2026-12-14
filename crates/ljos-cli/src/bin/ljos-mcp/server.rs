@@ -4442,7 +4442,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes.",
+        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Send",
             read_only_hint = false,
@@ -4467,7 +4467,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer is an error, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
+        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer before the command writes is an error that says nothing was written and to call again, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
         annotations(
             title = "Inbox",
             read_only_hint = false,
@@ -4501,7 +4501,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue.",
+        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Reply",
             read_only_hint = false,

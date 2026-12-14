@@ -1897,7 +1897,10 @@ enum Cmd {
     /// `ljos inbox --all` shows mail already read. `ljos reply` still
     /// answers it. `ljos hook --prompt` writes a receipt for each message
     /// it shows. A memory store that does not answer is an error and the exit is
-    /// non-zero. The pack is this seat's memory store. A memory store that runs
+    /// non-zero. The pack is this seat's memory store. A pack that does not
+    /// answer before the command writes says nothing was written and to run
+    /// the command again; after `--sync` it says the pack did not answer
+    /// after the tracker fetch. A memory store that runs
     /// out of time prints `pack busy, try again` and exits 75.
     ///
     /// Example: `ljos inbox`
@@ -4996,11 +4999,13 @@ fn main() {
         }
         if let Some(line) = ljos_cli::plain_server_fault(e) {
             ljos_cli::say_fault(&line);
-            std::process::exit(if ljos_cli::writer_retries(&line) {
-                ljos_cli::PACK_BUSY_EXIT
-            } else {
-                1
-            });
+            std::process::exit(
+                if ljos_cli::writer_retries(&line) || ljos_cli::quiet_mail_retries(e) {
+                    ljos_cli::PACK_BUSY_EXIT
+                } else {
+                    1
+                },
+            );
         }
         // A gate whose hook fails answers allow in the runner's JSON with
         // the note that says why, and exits 0: a broken ljos blocks nothing.
@@ -6111,7 +6116,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             if call.event == "UserPromptSubmit" {
                 if let Some(line) = ljos_cli::prompt_writer_line() {
-                    ctx = line;
+                    ctx = ljos_cli::with_writer_line(&ctx, line);
                 }
             }
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)

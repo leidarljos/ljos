@@ -154,7 +154,7 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``send SEAT TEXT... [--group NAME] [--interrupt] [--issue ID] [--new-seat]``
    Stores: pack. Write to one seat, or with ``--group`` to the other members of that group; ``--interrupt`` leads the next prompt; ``--issue`` threads the message on that vissue issue and the atom takes the issue's scope, so ``ljos sync`` carries it in that repository's sealed log. An empty message exits 2.
 ``inbox [--all] [--sync [COMMIT]]``
-   Stores: pack. Mail this seat has not read, then receipts on what it sent that it has not been shown. Each unread message shown is marked read, and a receipt is written. ``ljos hook --prompt`` writes a receipt for each message it shows. A memory store that does not answer is an error and the exit is non-zero, and so is a writer that refuses kind ``message``. A memory store that runs out of time prints ``pack busy, try again`` and exits 75. The pack is this seat's memory store. ``--all`` includes mail already read. ``--sync`` fetches the tracker and imports its sealed logs before listing.
+   Stores: pack. Mail this seat has not read, then receipts on what it sent that it has not been shown. Each unread message shown is marked read, and a receipt is written. ``ljos hook --prompt`` writes a receipt for each message it shows. A memory store that does not answer before the command writes is an error and the exit is non-zero. The line says nothing was written and to run the command again; after ``--sync`` it says the pack did not answer after the tracker fetch. A writer that refuses kind ``message`` is an error too. A memory store that runs out of time prints ``pack busy, try again`` and exits 75. The pack is this seat's memory store. ``--all`` includes mail already read. ``--sync`` fetches the tracker and imports its sealed logs before listing.
 ``read ID``
    Stores: pack. Write a read receipt for one message; a second read writes nothing.
 ``reply ID TEXT... [--interrupt]``
@@ -317,7 +317,11 @@ the note: the prompt prints nothing and writes no receipt, and the
 receipt is written when the note is delivered, on ``postToolUse`` as
 ``additional_context``, or on ``Stop`` when the turn ran no tool, as
 ``followup_message``. When the pack does not answer, the hook prints
-``mail could not be checked`` and still exits 0. A shell seat polls ``ljos inbox``.
+``mail could not be checked:``, the pack's error and
+``run `ljos inbox` to check again``, and still exits 0. When the pack is not
+listening, a later line says the pack writer is not answering and names
+``packset ensure``, or how to install packset when it is not on ``PATH``.
+A shell seat polls ``ljos inbox``.
 
 ``send`` and ``reply`` start the recipient's wake, when it has one, after the message is written.
 ``ljos wake --command CMD`` runs ``CMD`` under ``sh -c`` with ``LJOS_SEAT`` set to the seat, so ``ljos inbox`` in it reads that seat's mail.

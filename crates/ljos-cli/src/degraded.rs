@@ -105,7 +105,7 @@ pub fn of_error(err: &anyhow::Error) -> Option<State> {
     let closed = format!("{err:#}")
         .to_ascii_lowercase()
         .contains("closed the socket");
-    if crate::pack_unreachable(err) || closed || crate::pack_down_message(err).is_some() {
+    if crate::pack_unreachable(err) || closed || crate::writer_is_down(err) {
         return Some(State::Down);
     }
     crate::pack_memory_down(err).then_some(State::Busy)
