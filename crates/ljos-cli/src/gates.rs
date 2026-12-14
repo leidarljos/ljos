@@ -670,12 +670,22 @@ pub fn record_evidence(argv: &[String], cwd: &Path) -> Result<Recorded, String> 
         "sha": sha,
         "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
-    crate::write_file(&path, format!("{run}\n")).map_err(|e| {
-        format!(
+    // A push check reading the record mid-write, or a write cut short, must
+    // never see half a file.
+    let staged = dir.join(format!(".{sha}.json.{}", std::process::id()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "renames a record that is not a git hook"
+    )]
+    let written = crate::write_file(&staged, format!("{run}\n"))
+        .and_then(|()| std::fs::rename(&staged, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
             "evidence record: {} cannot be written ({e}).",
             path.display()
-        )
-    })?;
+        ));
+    }
     Ok(Recorded {
         sha,
         exit,

@@ -113,6 +113,11 @@ fn a_passing_run_is_stored_for_the_tip_and_a_failing_one_is_not() {
         run["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')),
         "{run}"
     );
+    let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, [format!("{sha}.json")], "{left:?}");
 
     put(&repo.join("f.txt"), "two\n");
     git(&repo, &["commit", "-q", "-am", "two"]);
