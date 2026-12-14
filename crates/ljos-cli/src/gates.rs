@@ -576,9 +576,10 @@ pub fn protected_push(call: &GitCall, line: &str, branches: &[String]) -> Option
     })
 }
 
-/// The warning a push from `cwd` carries when the config layers
+/// The warning an ordinary push from `cwd` carries when the config layers
 /// [`config_layers`] reads set `test` and the checkout's HEAD has no
-/// passing `ljos evidence record` run of that command. `None` with no
+/// passing `ljos evidence record` run of that command. The push gate does
+/// not ask for it on a force, delete or dry-run push. `None` with no
 /// `test`, no checkout, no commit, a layer that does not parse, or a
 /// passing run.
 pub(crate) fn untested_tip(cwd: &Path) -> Option<String> {

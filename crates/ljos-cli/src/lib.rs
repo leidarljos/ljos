@@ -35877,14 +35877,16 @@ fn tracker_write_instead(words: &[String]) -> Option<(String, String)> {
 }
 
 /// The rule the push gate warns with on a line: `None` has no warning.
-/// Every push runs. An ordinary branch push has no warning, including when
-/// a seat rule says `git push*` and when the remote's owner cannot be
-/// read. A force push, a `+refspec` and a mirror push name
-/// `git-force-push` for [`take_guard_note`]. Deleting a remote branch
-/// names `git-push-delete`. A tag push is ordinary. A seat rule labelled
-/// `deny` on the force or the delete is the warning instead. A rule about
-/// some other command on the same line is left as it is when the push
-/// itself is ordinary.
+/// Every push runs. An ordinary branch or tag push has no warning,
+/// including when a seat rule says `git push*` and when the remote's
+/// owner cannot be read, unless `test` is set and the checkout's tip has
+/// no passing run: then it names `git-push-evidence`. A force push, a
+/// `+refspec` and a mirror push name `git-force-push` for
+/// [`take_guard_note`]. Deleting a remote branch names `git-push-delete`.
+/// Neither those nor a dry run add `git-push-evidence`. A seat rule
+/// labelled `deny` on the force or the delete is the warning instead. A
+/// rule about some other command on the same line is left as it is when
+/// the push itself is ordinary.
 #[must_use]
 pub fn gate_push(rule: Option<&Rule>, line: &str, cwd: Option<&str>) -> Option<Rule> {
     // A temporary HOME and LJOS_OFF switch the whole guard off, the push
@@ -86382,7 +86384,7 @@ mod tests {
     /// With `test` set, `ljos_guard_check` lets a push run whose tip has
     /// no passing `ljos evidence record` run, and the answer names that
     /// command. A passing run on the tip, a force push, a dry run or a delete
-    /// adds no warning.
+    /// adds no `git-push-evidence` warning.
     #[test]
     fn a_push_without_a_passing_test_run_runs_with_a_warning() {
         let _env_read = crate::test_env_read_lock();
