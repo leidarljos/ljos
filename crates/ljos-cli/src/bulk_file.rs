@@ -26,6 +26,9 @@ pub struct Row {
     pub parent: Option<String>,
     pub priority: Option<char>,
     pub kind: Option<String>,
+    /// The row number the parser's errors give this row: its line in JSON
+    /// Lines, blank lines counted, or its CSV record with the header as 1.
+    pub line: usize,
 }
 
 /// Values a row leaves out: the `ljos file` flags given with `--from`.
@@ -102,7 +105,10 @@ pub fn parse_jsonl(text: &str) -> Result<Vec<Row>> {
         let Some(object) = value.as_object() else {
             bail!("file --from: row {line} is not a JSON object");
         };
-        let mut row = Row::default();
+        let mut row = Row {
+            line,
+            ..Row::default()
+        };
         for (key, value) in object {
             let text = match value {
                 serde_json::Value::Null => String::new(),
@@ -162,7 +168,10 @@ pub fn parse_csv_rows(what: &str, bytes: &[u8]) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     for (at, cells) in csv.rows.iter().enumerate() {
         let line = at + 2;
-        let mut row = Row::default();
+        let mut row = Row {
+            line,
+            ..Row::default()
+        };
         for (name, cell) in csv.header.iter().zip(cells) {
             set(&mut row, line, name.trim(), cell)?;
         }
@@ -717,6 +726,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("row 1: unknown column \"owner\""), "{e}");
+    }
+
+    #[test]
+    fn a_row_keeps_the_number_its_errors_name() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = parse_jsonl("{\"title\":\"a\"}\n\n{\"title\":\"b\"}\n").unwrap();
+        assert_eq!(rows.iter().map(|r| r.line).collect::<Vec<_>>(), [1, 3]);
+        let rows = parse_csv_rows("s.csv", b"title,type\na,bug\nb,epic\n").unwrap();
+        assert_eq!(rows.iter().map(|r| r.line).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]

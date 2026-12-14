@@ -831,6 +831,37 @@ fn file_from_refuses_a_row_before_the_hold_is_resolved() {
     );
 }
 
+/// A refused row type names the row as the parser's own row errors do:
+/// the CSV header is row 1, and a blank JSON Lines line is counted.
+#[test]
+fn file_from_names_a_refused_row_type_by_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, board, env) = epic_tracker(dir.path());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (name, rows) in [
+        ("rows.csv", "title,type\nGlaze the pots,bug\nLoad the kiln,nonsense\n"),
+        (
+            "rows.jsonl",
+            "{\"title\":\"Glaze the pots\"}\n\n{\"title\":\"Load the kiln\",\"type\":\"nonsense\"}\n",
+        ),
+    ] {
+        let rows = write_rows(dir.path(), name, rows);
+        let out = run(
+            dir.path(),
+            &["file", "--from", &rows, "-p", "demo", "--top"],
+            &env,
+        );
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{name}: {said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "file --from: row 3: \"nonsense\" is not a type. The types are bug, feature, task, chore, plan, decision and epic.\n",
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(&issues).unwrap(), board, "{name}");
+    }
+}
+
 /// A known type is filed in lowercase, from `-t` and from a row's `type`.
 /// `--type-checked`, which `ljos-mcp` passes once it checked the type,
 /// skips the check.

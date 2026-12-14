@@ -4673,14 +4673,14 @@ fn settle_from_rows(
     rows: &mut [ljos_cli::bulk_file::Row],
     types: &mut ljos_cli::file_type::Settler,
 ) {
-    for (at, row) in rows.iter_mut().enumerate() {
+    for row in rows.iter_mut() {
         let Some(kind) = row.kind.as_mut() else {
             continue;
         };
         match types.settle(kind) {
             Ok(spelling) => *kind = spelling,
             Err(refusal) => {
-                ljos_cli::say!("{}", refusal.row_line(at + 1));
+                ljos_cli::say!("{}", refusal.row_line(row.line));
                 std::process::exit(USAGE_STATUS);
             }
         }
