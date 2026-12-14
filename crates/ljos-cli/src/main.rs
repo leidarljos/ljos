@@ -4695,15 +4695,20 @@ fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
 /// under, and a word that is neither built in nor in use on the tracker gets
 /// the refusal line. `None` when this command is not `file`, the type is
 /// absent or known, or `ljos-mcp` checked it already (`--type-checked`).
+/// A checked type is still filed in lowercase, since the flag can be typed.
 fn settle_file_type(cmd: &mut Cmd, types: &mut ljos_cli::file_type::Settler) -> Option<String> {
     let Cmd::File {
         kind: Some(kind),
-        type_checked: false,
+        type_checked,
         ..
     } = cmd
     else {
         return None;
     };
+    if *type_checked {
+        *kind = kind.trim().to_lowercase();
+        return None;
+    }
     match types.settle(kind) {
         Ok(spelling) => {
             *kind = spelling;
@@ -10601,6 +10606,33 @@ mod file_type_flag {
                     panic!("not file");
                 };
                 assert_eq!(kind.as_deref(), Some("bug"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+
+    #[test]
+    fn a_checked_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from([
+                    "ljos",
+                    "file",
+                    "-t",
+                    "Relic",
+                    "--type-checked",
+                    "Pick a codec",
+                ])
+                .expect("parse")
+                .cmd;
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("relic"));
             })
             .expect("spawn");
         ran.join().expect("the type check panicked");

@@ -925,6 +925,40 @@ fn file_stores_a_known_type_in_lowercase() {
     assert!(filed.contains(":TYPE:       relic\n"), "{filed}");
 }
 
+/// `--type-checked` skips the check, not the lowercase: a `-t` typed with
+/// the flag is filed in lowercase.
+#[test]
+fn a_checked_type_is_still_filed_in_lowercase() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, _, env) = epic_tracker(dir.path());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let rows = write_rows(
+        dir.path(),
+        "rows.jsonl",
+        "{\"title\":\"Sweep the floor\"}\n{\"title\":\"Stack the shelves\"}\n",
+    );
+    let out = run(
+        dir.path(),
+        &[
+            "file",
+            "--from",
+            &rows,
+            "-p",
+            "demo",
+            "--top",
+            "-t",
+            "Relic",
+            "--type-checked",
+        ],
+        &env,
+    );
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    let filed = std::fs::read_to_string(&issues).unwrap();
+    assert_eq!(filed.matches(":TYPE:       relic\n").count(), 2, "{filed}");
+    assert!(!filed.contains(":TYPE:       Relic"), "{filed}");
+}
+
 #[test]
 fn help_search_prints_the_search_page() {
     let dir = tempfile::tempdir().unwrap();
