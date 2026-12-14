@@ -100408,6 +100408,79 @@ lesson, due yesterday, seat ada
         assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 
+    /// A send, a reply and the inbox stop before they write when the pack
+    /// does not answer, and the line says nothing was written.
+    #[test]
+    fn a_pack_that_does_not_answer_wrote_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (url, posts) = serve_pack("down");
+        let _held = PackUrl::set(&url);
+        let sent = super::mail::send(&super::mail::Send {
+            seat: Some("scratch"),
+            group: None,
+            text: "hello",
+            interrupt: false,
+            issue: None,
+            new_seat: false,
+        });
+        let replied = super::mail::reply("msg-1", "agreed", false);
+        let listed = super::mail::inbox(false);
+        for (verb, said) in [("send", sent), ("reply", replied), ("inbox", listed)] {
+            let text = format!("{:#}", said.unwrap_err());
+            assert!(
+                text.starts_with(
+                    "mail: the pack did not answer, so nothing was written; run the command again: "
+                ),
+                "{verb}: {text}"
+            );
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was posted");
+    }
+
+    /// `ljos inbox --sync` fetches the tracker before it asks the pack, so
+    /// when the pack does not answer the line names the fetch and does not
+    /// say nothing was written.
+    #[test]
+    fn a_pack_that_does_not_answer_after_a_fetch_names_the_fetch() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".config");
+        // A checkout with no remote: the fetch runs and has nothing to fetch.
+        let tracker = tempfile::tempdir().unwrap();
+        let init = super::git_at(tracker.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let _env = HoldEnv::set(&[
+            ("HOME", home.path().to_str().unwrap()),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            ("ISSUE_ROOT", tracker.path().to_str().unwrap()),
+            ("VISSUE_ROOT", tracker.path().to_str().unwrap()),
+            ("LJOS_WAKE_COMMIT", ""),
+        ]);
+        let (url, posts) = serve_pack("down");
+        let _held = PackUrl::set(&url);
+        let text = format!(
+            "{:#}",
+            super::mail::inbox_sync(false, Some("")).unwrap_err()
+        );
+        assert!(
+            text.starts_with(
+                "mail: the pack did not answer after the tracker fetch; run the command again: "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("nothing was written"), "{text}");
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was posted");
+    }
+
     #[test]
     fn a_prompt_says_when_mail_could_not_be_checked() {
         let _env_read = crate::test_env_read_lock();

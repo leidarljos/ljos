@@ -730,7 +730,7 @@ fn writer_version(client: &crate::PacksetClient) -> Option<String> {
 /// kind, so it reads the same from a pack that keeps mail and from one
 /// that does not. The probe names a level the pack does not keep. The
 /// kind is refused, or the level is, and neither answer is stored.
-fn ensure_mail(client: &crate::PacksetClient, verb: &str) -> Result<()> {
+fn ensure_mail(client: &crate::PacksetClient, verb: &str, quiet: &'static str) -> Result<()> {
     // The writer's version decides when it gives one. Without a version
     // the probe below is the check.
     if let Some(version) = writer_version(client) {
@@ -764,21 +764,40 @@ fn ensure_mail(client: &crate::PacksetClient, verb: &str) -> Result<()> {
                     format!("{verb}: {}", unsupported_mail(version.as_deref())),
                 ))
             }
-            Probe::Store => Err(mail_store_error(err)),
+            Probe::Store => Err(mail_store_error(err, quiet)),
         },
     }
 }
 
-fn mail_store_error(err: anyhow::Error) -> anyhow::Error {
+/// The line for a pack that did not answer a mail command. Every command
+/// that prints it asks the pack before it writes, so nothing was written.
+/// `ljos inbox --sync` fetches the tracker first and prints
+/// [`MAIL_QUIET_AFTER_FETCH`] instead.
+pub const MAIL_QUIET: &str =
+    "mail: the pack did not answer, so nothing was written; run the command again";
+
+/// The line for a pack that did not answer `ljos inbox --sync`. The tracker
+/// fetch and its import may have run before the pack was asked, so this
+/// line does not say that nothing was written.
+pub const MAIL_QUIET_AFTER_FETCH: &str =
+    "mail: the pack did not answer after the tracker fetch; run the command again";
+
+fn mail_store_error(err: anyhow::Error, quiet: &'static str) -> anyhow::Error {
     let text = format!("{err:#}");
     if text.contains("refused this seat's token") || text.contains("status code 401") {
         err
     } else {
-        err.context("mail: the pack did not answer")
+        err.context(quiet)
     }
 }
 
 fn listed() -> Result<Vec<Value>> {
+    listed_as(MAIL_QUIET)
+}
+
+/// The mail listing, with `quiet` as the line for a pack that did not
+/// answer.
+fn listed_as(quiet: &'static str) -> Result<Vec<Value>> {
     let _clock = super::arm_cmd_pack();
     let client = super::pack()?;
     let workspace = client.workspace();
@@ -787,17 +806,22 @@ fn listed() -> Result<Vec<Value>> {
         Err(err) if crate::degraded::of_error(&err) == Some(crate::degraded::State::Busy) => {
             Err(super::pack_busy_err())
         }
-        Err(err) => Err(mail_store_error(err)),
+        Err(err) => Err(mail_store_error(err, quiet)),
         Ok(atoms) => Ok(atoms),
     }
 }
 
 fn load(verb: &str) -> Result<Vec<Value>> {
+    load_as(verb, MAIL_QUIET)
+}
+
+/// [`load`], with `quiet` as the line for a pack that did not answer.
+fn load_as(verb: &str, quiet: &'static str) -> Result<Vec<Value>> {
     let _clock = super::arm_cmd_pack();
     let client = super::pack()?;
-    let atoms = listed()?;
+    let atoms = listed_as(quiet)?;
     if !atoms.iter().any(is_mail_atom) {
-        ensure_mail(&client, verb)?;
+        ensure_mail(&client, verb, quiet)?;
     }
     Ok(atoms)
 }
@@ -851,7 +875,7 @@ pub fn send(args: &Send<'_>) -> Result<String> {
     // A named seat is checked before the pack, so "this seat" stays that
     // error. A group has no roster until the pack answers.
     let atoms = if group.is_some() {
-        ensure_mail(&client, "send")?;
+        ensure_mail(&client, "send", MAIL_QUIET)?;
         listed()?
     } else {
         Vec::new()
@@ -862,7 +886,7 @@ pub fn send(args: &Send<'_>) -> Result<String> {
         .unwrap_or_default();
     let to = recipients(from.as_str(), args.seat, group.as_deref(), &roster)?;
     if group.is_none() {
-        ensure_mail(&client, "send")?;
+        ensure_mail(&client, "send", MAIL_QUIET)?;
         if !args.new_seat {
             let known = known_seats(&seats_heard()?);
             for seat in &to {
@@ -959,6 +983,13 @@ pub fn inbox(all: bool) -> Result<String> {
 /// The named commit is not hex, a scope file does not parse, the import
 /// fails, or the pack does not answer. A fetch that fails still lists.
 pub fn inbox_sync(all: bool, until: Option<&str>) -> Result<String> {
+    // The fetch and its import may write before the pack is asked, so the
+    // line for a pack that did not answer does not say nothing was written.
+    let quiet = if until.is_some() {
+        MAIL_QUIET_AFTER_FETCH
+    } else {
+        MAIL_QUIET
+    };
     if let Some(until) = until {
         let named = commit_named(until);
         let note = super::sync::fetch_for_inbox(named.as_deref())?;
@@ -972,7 +1003,7 @@ pub fn inbox_sync(all: bool, until: Option<&str>) -> Result<String> {
     // read, which is what turned a fast list into `pack busy`.
     let atoms = {
         let _clock = super::arm_cmd_pack();
-        load("inbox")?
+        load_as("inbox", quiet)?
     };
     let seat = super::seat_name();
     let seen = receipt_seen();
@@ -1022,7 +1053,7 @@ fn seats_heard() -> Result<Vec<Value>> {
         Err(err) if crate::degraded::of_error(&err) == Some(crate::degraded::State::Busy) => {
             Err(super::pack_busy_err())
         }
-        Err(err) => Err(mail_store_error(err)),
+        Err(err) => Err(mail_store_error(err, MAIL_QUIET)),
         Ok(atoms) => Ok(atoms),
     }
 }
