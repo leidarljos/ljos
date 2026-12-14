@@ -3714,6 +3714,43 @@ fn claims_words(args: &[String], typed: &[String]) -> Vec<String> {
     words
 }
 
+/// The flags of `ljos claims` that stay in ljos and never go to vissue.
+const CLAIMS_OWN_FLAGS: [&str; 3] = ["--mine", "--stale", "--days"];
+
+/// The flags `vissue claims` takes that `ljos claims` does not name itself.
+const VISSUE_CLAIMS_ONLY: [&str; 3] = ["--root", "--prefix", "--no-route"];
+
+/// The line for a word of `words` that `vissue claims` would refuse.
+///
+/// clap passes every word from the first one it does not know on to
+/// vissue, so `--mine`, `--stale` or `--days` after a vissue flag lands
+/// there. That flag is ljos's own, so the line says it does not go with
+/// the vissue flag rather than that claims has no such flag. It never
+/// names `--agent`, which the forward sends to vissue as `--by`. Any other
+/// word gets the mistyped-flag line, with the flags only vissue takes
+/// among the ones the closest is picked from.
+fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) -> String {
+    if CLAIMS_OWN_FLAGS.contains(&flag_name(typed)) {
+        let own = flag_shown(typed);
+        let passed = words.iter().find(|word| {
+            word.starts_with('-')
+                && *word != "--"
+                && flag_name(word) != "--agent"
+                && vissue_claims_flag(word)
+        });
+        return match passed {
+            Some(word) => format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            ),
+            None => format!(
+                "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+            ),
+        };
+    }
+    flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY)
+}
+
 fn command_sentence(typed: &str, args: &[String]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
@@ -3753,10 +3790,18 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
 }
 
 fn flag_sentence(typed: &str, args: &[String]) -> String {
+    flag_sentence_with(typed, args, &[])
+}
+
+/// [`flag_sentence`], with `more` added to the flags the closest one is
+/// picked from. `ljos claims` adds the flags only `vissue claims` takes.
+fn flag_sentence_with(typed: &str, args: &[String], more: &[&str]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
     let bare = flag_name(typed).trim_start_matches('-').to_string();
-    let names = flag_names(&here.flags);
+    let mut flags = here.flags.clone();
+    flags.extend(more.iter().map(|flag| (*flag).to_string()));
+    let names = flag_names(&flags);
     let where_ = if here.at.is_empty() {
         "ljos".to_string()
     } else {
@@ -3778,7 +3823,7 @@ fn flag_sentence(typed: &str, args: &[String]) -> String {
     let shown = flag_shown(typed);
     match closest(&bare, &names) {
         Some(name) => {
-            let flag = flag_text(typed, name, &here.flags);
+            let flag = flag_text(typed, name, &flags);
             let rewritten = rewrite_arg(args, typed, flag, &here.at);
             format!(
                 "ljos: {where_} has no flag {shown}, and the closest is {flag}, so run `{rewritten}`."
@@ -8089,7 +8134,7 @@ fn run_command() -> Result<()> {
                 .collect();
             let words = claims_words(&args, &typed_args);
             if let Some(typed) = unknown_claims_flag(&words) {
-                ljos_cli::say!("{}", flag_sentence(typed, &typed_args));
+                ljos_cli::say!("{}", claims_flag_sentence(typed, &words, &typed_args));
                 std::process::exit(USAGE_STATUS);
             }
             let forwarded =
@@ -10620,6 +10665,7 @@ mod usage_hint {
             &["--prefix", "--", "--bogus"],
             &["--agent", "-x"],
             &["-P", "-q"],
+            &["--project", "-q"],
         ] {
             assert_eq!(first(passes), None, "{passes:?}");
         }
@@ -10638,6 +10684,62 @@ mod usage_hint {
             first(&["--json", "--bogus", "--", "-y"]).as_deref(),
             Some("--bogus")
         );
+    }
+
+    #[test]
+    fn claims_names_its_own_flags_and_the_closest_vissue_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        assert_eq!(
+            line("--mine", &["--root", "/x", "--mine"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["--prefix", "p-", "--stale"]),
+            "ljos: claims --stale does not go with --prefix, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--days", &["--no-route", "--days", "3"]),
+            "ljos: claims --days does not go with --no-route, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--mine", &["demo", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The forward sends `--agent` as `--by`, so the line never names it.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["demo", "--agent=ada", "--root", "/x", "--stale"]),
+            "ljos: claims --stale does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        for (typed, flag) in [
+            ("--rot", "--root"),
+            ("--prefx", "--prefix"),
+            ("--no-rote", "--no-route"),
+        ] {
+            let said = line(typed, &[typed, "x"]);
+            assert!(
+                said.contains(&format!(
+                    "the closest is {flag}, so run `ljos claims {flag}"
+                )),
+                "{typed}: {said}"
+            );
+        }
+        assert_eq!(
+            line("--bogus", &["--bogus"]),
+            "ljos: claims has no flag --bogus, so run `ljos claims --help`."
+        );
+        // Only claims picks from the vissue flags.
+        let ready = flag_sentence("--rot", &words(&["ready", "--rot"]));
+        assert!(!ready.contains("--root"), "{ready}");
     }
 
     #[test]

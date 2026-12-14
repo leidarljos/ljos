@@ -411,6 +411,18 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         &["claims", "--mine", "--bogus"],
         "ljos: claims has no flag --bogus, so run `ljos claims --help`.\n",
     ),
+    (
+        &["claims", "--rot", "/x"],
+        "ljos: claims has no flag --rot, and the closest is --root, so run `ljos claims --root <value>`.\n",
+    ),
+    (
+        &["claims", "--root", "/x", "--mine"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--agent", "ada", "--mine"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
 ];
 
 #[test]
