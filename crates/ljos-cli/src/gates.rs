@@ -709,7 +709,8 @@ fn evidence_dir(cwd: &Path) -> Option<PathBuf> {
     .map(|dir| PathBuf::from(dir).join("ljos-evidence"))
 }
 
-/// Whether `dir` holds a run of `test` on `sha` that exited 0.
+/// Whether `dir` holds a run of `test` on `sha` that exited 0. The words
+/// are compared, so `test` spaced unlike the recorded argv still matches.
 fn passing_run(dir: &Path, sha: &str, test: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join(format!("{sha}.json"))) else {
         return false;
@@ -717,7 +718,11 @@ fn passing_run(dir: &Path, sha: &str, test: &str) -> bool {
     let Ok(run) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    run["exit"] == 0 && run["sha"] == sha && run["command"].as_str().map(str::trim) == Some(test)
+    run["exit"] == 0
+        && run["sha"] == sha
+        && run["command"]
+            .as_str()
+            .is_some_and(|command| command.split_whitespace().eq(test.split_whitespace()))
 }
 
 fn repo_root(cwd: &Path) -> Option<PathBuf> {
@@ -1095,6 +1100,26 @@ mod tests {
         )
         .unwrap();
         assert!(!passing_run(dir.path(), sha, "true"));
+    }
+
+    /// `test = "cargo  test"` is the run `ljos evidence record -- cargo
+    /// test` stores, whose command line is single-spaced.
+    #[test]
+    fn a_test_spaced_unlike_the_record_still_matches_it() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            dir.path().join(format!("{sha}.json")),
+            format!("{{\"command\":\"cargo test --workspace\",\"exit\":0,\"sha\":\"{sha}\"}}\n"),
+        )
+        .unwrap();
+        assert!(passing_run(dir.path(), sha, "cargo  test\t--workspace"));
+        assert!(!passing_run(dir.path(), sha, "cargo test"));
     }
 
     /// A later layer's `test = ""` turns off the test an earlier layer set.
