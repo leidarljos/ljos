@@ -725,12 +725,63 @@ fn filing_with_no_project_says_which_argument_to_pass() {
 }
 
 #[test]
+fn filing_with_a_type_it_does_not_know_names_the_types() {
+    let tracker = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.path().join("vissue.toml"), "seats = [\"ada\"]\n").unwrap();
+    let root = tracker.path().to_str().unwrap().to_string();
+    let mut session = Session::open(&[("VISSUE_ROOT", &root), ("VISSUE_NO_ROUTE", "1")]);
+    let said = blocks(&session.call(
+        "ljos_file",
+        serde_json::json!({"title": "a task", "issue_kind": "feat", "seat": "ada"}),
+    ));
+    assert_eq!(
+        said[0],
+        "ljos_file: \"feat\" is not a type, and the closest is feature, so pass issue_kind \"feature\". The types are bug, feature, task, chore, plan and decision.",
+        "{said:?}"
+    );
+}
+
+#[test]
+fn filing_many_with_a_type_it_does_not_know_names_issue_kind() {
+    let tracker = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.path().join("vissue.toml"), "seats = [\"ada\"]\n").unwrap();
+    let root = tracker.path().to_str().unwrap().to_string();
+    // ljos_file_from is outside the core set; this server lists core and file_from.
+    let mut session = Session::open(&[
+        ("VISSUE_ROOT", &root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("LJOS_MCP_TOOLS", "core,file_from"),
+    ]);
+    let said = blocks(&session.call(
+        "ljos_file_from",
+        serde_json::json!({"rows": [{"title": "a task"}], "issue_kind": "nonsense", "seat": "ada"}),
+    ));
+    assert_eq!(
+        said[0],
+        "ljos_file_from: \"nonsense\" is not a type, so pass issue_kind \"task\". The types are bug, feature, task, chore, plan and decision.",
+        "{said:?}"
+    );
+    assert!(!said[0].contains("ljos file -t"), "{said:?}");
+}
+
+#[test]
 fn the_file_schema_names_the_type_values_and_no_other_client() {
     let mut session = Session::open(&[]);
     let tools = listed_tools(&mut session);
     let props = &tools["ljos_file"]["inputSchema"]["properties"];
     let kind = props["issue_kind"]["description"].as_str().unwrap();
-    assert_eq!(kind, "The type: `bug`, `task`, `feature` or `decision`.");
+    assert_eq!(
+        kind,
+        "The type: `bug`, `feature`, `task`, `chore`, `plan`, `decision`, or one a ticket on the tracker already carries. Case is ignored."
+    );
     assert_eq!(props["priority"]["description"], "`A`, `B` or `C`.");
     let all = serde_json::to_string(&tools).unwrap();
     assert!(!all.contains("OpenHands"), "a schema names another client");

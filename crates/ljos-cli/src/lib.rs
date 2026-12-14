@@ -169,6 +169,7 @@ pub mod digest;
 mod doctor_fix;
 mod exe_publish;
 pub mod extract;
+pub mod file_type;
 pub mod gates;
 pub mod git_hooks;
 mod git_identity;

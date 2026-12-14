@@ -1667,7 +1667,9 @@ enum Cmd {
         /// held issue's files at its top level.
         #[arg(short, long)]
         project: Option<String>,
-        /// The type tag: bug, task, feature, decision.
+        /// The type tag: bug, feature, task, chore, plan, decision, or a type a ticket on the
+        /// tracker already carries. Case is ignored and the type is filed in lowercase. Any
+        /// other word exits 2.
         #[arg(short = 't', long = "type")]
         kind: Option<String>,
         /// Comma-separated tags.
@@ -4562,6 +4564,26 @@ fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
     }
 }
 
+/// For `ljos file -t WORD`: a known type is put in the spelling it is filed
+/// under, and a word that is neither built in nor in use on the tracker gets
+/// the refusal line. `None` when this command is not `file`, or the type is
+/// absent or known.
+fn settle_file_type(cmd: &mut Cmd) -> Option<String> {
+    let Cmd::File {
+        kind: Some(kind), ..
+    } = cmd
+    else {
+        return None;
+    };
+    match ljos_cli::file_type::settle(kind) {
+        Ok(spelling) => {
+            *kind = spelling;
+            None
+        }
+        Err(refusal) => Some(refusal.cli_line()),
+    }
+}
+
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
     let text = rest.join(" ");
     if text.trim().is_empty() {
@@ -6122,7 +6144,7 @@ fn run_command() -> Result<()> {
     let parsed = Cli::command()
         .try_get_matches_from(args)
         .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
-    let cmd = match parsed {
+    let mut cmd = match parsed {
         Ok((cli, _)) => cli.cmd,
         Err(err) => {
             let shown = matches!(
@@ -6177,6 +6199,13 @@ fn run_command() -> Result<()> {
     // A following id on `block` is `--on`. A mix with `--on` or `--off`,
     // or a word that is not an id, is a usage error. Refuse before the seat.
     if let Some(line) = block_usage_line(&cmd) {
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
+    // A type the tracker does not know is refused before the seat notice,
+    // a `--from` read, or any tracker call. vissue took any word and filed
+    // it as the type.
+    if let Some(line) = settle_file_type(&mut cmd) {
         ljos_cli::say!("{line}");
         std::process::exit(USAGE_STATUS);
     }

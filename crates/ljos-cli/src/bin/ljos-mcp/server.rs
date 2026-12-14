@@ -1265,7 +1265,8 @@ pub struct FileArgs {
     pub project: Option<String>,
     // Not `kind` in the schema: OpenHands builds a class per tool and a
     // field of that name collides with its own. `kind` is still read.
-    /// The type: `bug`, `task`, `feature` or `decision`.
+    /// The type: `bug`, `feature`, `task`, `chore`, `plan`, `decision`, or one a
+    /// ticket on the tracker already carries. Case is ignored.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags, such as `flaky,ci`.
@@ -2219,6 +2220,14 @@ fn argument_reason(rest: &str) -> String {
         .join(" ")
 }
 
+/// The type an MCP filing passes on: the spelling `file_type::settle` gives,
+/// or the tool's refusal, which names its `issue_kind` field.
+fn file_kind(tool: &str, kind: Option<&str>) -> Result<Option<String>, McpError> {
+    kind.map(ljos_cli::file_type::settle)
+        .transpose()
+        .map_err(|refusal| refused(anyhow::anyhow!(refusal.tool_line(tool))))
+}
+
 /// A refusal. `call_tool` hands it to the model as a tool result with
 /// `isError`, so the model reads the reason.
 fn refused(e: anyhow::Error) -> McpError {
@@ -3006,6 +3015,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file", args.kind.as_deref())?;
         let bare = !args.top
             && args.parent.is_none()
             && args.project.is_none()
@@ -3033,7 +3043,7 @@ impl LjosServer {
         for (flag, value) in [
             ("--parent", args.parent),
             ("-p", args.project),
-            ("-t", args.kind),
+            ("-t", kind),
             ("--tags", args.tags),
             ("--priority", args.priority),
             ("--body", args.body),
@@ -3075,6 +3085,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileFromArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file_from", args.kind.as_deref())?;
         let mut scratch = None;
         let from = match (args.path, args.rows.is_empty()) {
             (Some(_), false) => {
@@ -3104,7 +3115,7 @@ impl LjosServer {
         for (flag, value) in [
             ("-p", args.project),
             ("--parent", args.parent),
-            ("-t", args.kind),
+            ("-t", kind),
             ("--tags", args.tags),
             ("--priority", args.priority),
         ] {

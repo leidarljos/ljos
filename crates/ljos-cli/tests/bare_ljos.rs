@@ -428,6 +428,108 @@ fn a_since_the_digest_cannot_read_names_the_forms() {
     }
 }
 
+/// A type the tracker does not know is refused before anything is filed.
+#[test]
+fn file_refuses_a_type_it_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("no-tracker");
+    let tracker = [
+        ("VISSUE_ROOT", empty.to_str().unwrap()),
+        ("VISSUE_NO_ROUTE", "1"),
+    ];
+    let types = "bug, feature, task, chore, plan and decision";
+    let rows: [(&[&str], String); 2] = [
+        (
+            &["file", "-t", "nonsense", "Pick a codec"],
+            format!(
+                "file: \"nonsense\" is not a type, so run `ljos file -t task \"TITLE\"`. The types are {types}.\n"
+            ),
+        ),
+        (
+            &["file", "--type", "feat", "Pick a codec"],
+            format!(
+                "file: \"feat\" is not a type, and the closest is feature, so run `ljos file -t feature \"TITLE\"`. The types are {types}.\n"
+            ),
+        ),
+    ];
+    for (args, line) in rows {
+        let out = run(dir.path(), args, &tracker);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), line, "{args:?}");
+    }
+    for kind in ["decision", "Bug", "TASK"] {
+        let out = run(dir.path(), &["file", "-t", kind, "Pick a codec"], &tracker);
+        let said = text(&out);
+        assert!(!said.contains("is not a type"), "{kind}: {said}");
+    }
+}
+
+/// A type a ticket on the tracker already carries is known, in any case.
+/// A word that is neither built in nor in use is still refused, with the
+/// types in use on the list, and the tracker is left as it was.
+#[test]
+fn file_takes_a_type_the_tracker_already_carries() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = dir.path().join("tracker");
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let board = "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#B] Fire the kiln
+:PROPERTIES:
+:ID:         demo-kiln
+:CREATED:    [2026-06-01 Mon]
+:TYPE:       epic
+:END:
+";
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(project.join("issues.org"), board).unwrap();
+    let env = [
+        ("VISSUE_ROOT", tracker.to_str().unwrap()),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("LJOS_TRACKER_GIT", "off"),
+    ];
+    let out = run(
+        dir.path(),
+        &["file", "-t", "nonsense", "-p", "demo", "Pick a codec"],
+        &env,
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "file: \"nonsense\" is not a type, so run `ljos file -t task \"TITLE\"`. The types are bug, feature, task, chore, plan, decision and epic.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("issues.org")).unwrap(),
+        board
+    );
+    for kind in ["epic", "Epic"] {
+        let out = run(
+            dir.path(),
+            &["file", "-t", kind, "-p", "demo", "Pick a codec"],
+            &env,
+        );
+        let said = text(&out);
+        assert!(!said.contains("is not a type"), "{kind}: {said}");
+    }
+}
+
 #[test]
 fn help_search_prints_the_search_page() {
     let dir = tempfile::tempdir().unwrap();
