@@ -3,7 +3,7 @@ Memory, a work tracker and a command guard for coding runners
 Usage: ljos <COMMAND>
 
 Start:
-  doctor       Check that ljos is ready, and print the rows that need action
+  doctor       Check that ljos is ready, and print the rows that need action [alias: status]
   onboard      Connect ljos to a coding runner, or print the MCP entry to paste into one
   protocol     Print how work on one ticket is meant to run
   prefer       Save one standing preference for how work should be done
@@ -19,7 +19,7 @@ Daily:
   file         File a ticket. The new id is the only line on stdout
   show         Show one ticket, or one memory
   ready        List tickets that are open and not waiting on another open ticket
-  list         List the open tickets. The same command as `ljos ready`
+  list         List the open tickets. The same command as `ljos ready` [alias: ls]
   claims       Show who holds which ticket
   inbox        List mail this seat has not read
   digest       Show what every seat did, newest first

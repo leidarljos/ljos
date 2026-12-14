@@ -10319,6 +10319,20 @@ mod help_list {
             );
         }
         assert!(short.contains("`ljos help --all` lists every command."));
+        // A command's other names are on its row, and only on its row, on
+        // the short list and under `help --all` alike.
+        for page in [&short, &all] {
+            let row = |name: &str| {
+                page.lines()
+                    .find(|line| line.split_whitespace().next() == Some(name))
+                    .unwrap_or_else(|| panic!("{name} has no row\n{page}"))
+                    .to_string()
+            };
+            assert!(row("doctor").ends_with(" [alias: status]"), "{page}");
+            assert!(row("list").ends_with(" [alias: ls]"), "{page}");
+            assert!(!row("ready").contains("[alias"), "{page}");
+            assert_eq!(page.matches("[alias").count(), 2, "{page}");
+        }
         assert_eq!(
             cmd.get_about().map(|text| text.to_string()).as_deref(),
             Some(ABOUT_LINE)

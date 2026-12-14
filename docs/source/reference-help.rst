@@ -26,7 +26,7 @@ They still run.
    Usage: ljos <COMMAND>
 
    Start:
-     doctor       Check that ljos is ready, and print the rows that need action
+     doctor       Check that ljos is ready, and print the rows that need action [alias: status]
 
    Options:
      -h, --help     Print help
