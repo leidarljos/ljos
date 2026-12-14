@@ -393,6 +393,29 @@ fn release_stale_drops_quiet_claims_and_leaves_the_rest() {
     );
 }
 
+/// A claim graph that fails or prints no list hands nothing back, and the
+/// line says so and names the command to run again.
+#[test]
+fn a_claim_graph_with_no_list_hands_nothing_back() {
+    let want =
+        "release: the claim graph did not list the claims, so no claim was handed back; run `ljos release --stale` again";
+    for body in [
+        "#!/bin/sh\necho 'claimdag: store locked' >&2\nexit 1\n",
+        "#!/bin/sh\necho 'not a list'\nexit 0\n",
+    ] {
+        let seat = Seat::open();
+        let before = std::fs::read(&seat.org).unwrap();
+        script(&seat.bin, "claimdag", body);
+        let out = seat.run(&["release", "--stale"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{body}\n{err}");
+        let lines: Vec<_> = err.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines, [want], "{body}\n{err}");
+        assert!(out.stdout.is_empty(), "{body}");
+        assert_eq!(std::fs::read(&seat.org).unwrap(), before, "{body}");
+    }
+}
+
 #[test]
 fn a_silent_claim_graph_is_one_line_inside_the_deadline() {
     let seat = Seat::open();

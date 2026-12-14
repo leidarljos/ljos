@@ -40003,8 +40003,10 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
                 &mut out,
                 Habitat {
                     name,
-                    state: "did not answer; the claim is in the tracker and reconciles later"
-                        .into(),
+                    state: LOCAL_CLAIM_LINE
+                        .trim_end()
+                        .trim_start_matches("claim graph ")
+                        .to_string(),
                     ok: true,
                 },
             );
@@ -46481,6 +46483,35 @@ pub(crate) fn took_over_from(old: &str, current: &str, node: &str) -> Option<Str
     Some(old.to_string())
 }
 
+/// The tracker side of a quiet-graph finish.
+///
+/// `Some(line)` is a hand-back `unstamp_tracker` wrote, so the finish line
+/// is true. `None` means nothing was written: a claim another seat holds
+/// and an error each push their `tracker: ` line onto `ended`, and a heading
+/// with nothing to hand back pushes nothing.
+fn quiet_unstamp_written(
+    said: Result<Option<String>>,
+    issue: &str,
+    holder: &str,
+    ended: &mut String,
+) -> Option<String> {
+    match said {
+        Ok(Some(line)) if !line.contains(" stays claimed by ") => Some(line),
+        Ok(Some(line)) => {
+            ended.push_str(&line);
+            ended.push('\n');
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            ended.push_str(&format!(
+                "tracker: could not drop {holder}'s claim on {issue} ({e:#}); the person's `vissue update {issue} -s TODO` drops it\n"
+            ));
+            None
+        }
+    }
+}
+
 fn unstamped_old_holder(line: &str) -> Option<&str> {
     let rest = line.trim().strip_prefix("tracker: ")?;
     let (_, after) = rest.split_once(" no longer claimed by ")?;
@@ -51389,10 +51420,15 @@ const SITTING_QUERY_CHARS: usize = 400;
 /// leaves it unparsed rather than ranking a pack-sized body.
 const SITTING_LIST_CAP: usize = 512 * 1024;
 
-/// The one line a sitting or a finish prints when the claim graph does not
-/// answer. The tracker already holds the claim or the release.
+/// The one line a sitting prints when the claim graph does not answer.
+/// The tracker already holds the claim, so the seat has nothing to redo.
 pub const LOCAL_CLAIM_LINE: &str =
-    "claim graph did not answer; the claim is in the tracker and reconciles later\n";
+    "claim graph did not answer; the claim is saved in the tracker, so there is nothing to run again\n";
+
+/// The one line a finish prints when the claim graph does not answer.
+/// It is printed only when the tracker wrote the release or the close.
+pub const LOCAL_FINISH_LINE: &str =
+    "claim graph did not answer; the finish is saved in the tracker, so there is nothing to run again\n";
 
 thread_local! {
     static CLAIM_GRAPH_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -52362,7 +52398,7 @@ fn graph_timed_out(err: &anyhow::Error) -> bool {
 /// Whether a finish takes the quiet-graph arm for `err`.
 ///
 /// A stopped tracker write is not a quiet graph: the line printed for
-/// a quiet graph says the claim is in the tracker.
+/// a quiet graph says the finish is saved in the tracker.
 /// A git stall is not one either.
 /// A pending-claim persist stores `git timed out`, and the next
 /// claim-graph call returns that line without running `claimdag`.
@@ -54006,14 +54042,20 @@ pub fn finish(
             // background push starts.
             tool_bound::clear_failure();
             let mut timed = String::new();
-            if let Ok(Some(line)) = unstamp_tracker(issue, assignee, !closing) {
+            let written = quiet_unstamp_written(
+                unstamp_tracker(issue, assignee, !closing),
+                issue,
+                assignee,
+                &mut timed,
+            );
+            if let Some(line) = &written {
                 if let Some(old) =
-                    unstamped_old_holder(&line).and_then(|who| took_over_from(who, assignee, issue))
+                    unstamped_old_holder(line).and_then(|who| took_over_from(who, assignee, issue))
                 {
                     timed.push_str(&format!("took over from {old}\n"));
                 }
             }
-            (timed, true)
+            (timed, written.is_some())
         }
         Err(e) => {
             let text = e.to_string();
@@ -54030,7 +54072,7 @@ pub fn finish(
     };
     let mut out = pending;
     if graph_quiet {
-        out.push_str(LOCAL_CLAIM_LINE);
+        out.push_str(LOCAL_FINISH_LINE);
     }
     // "back to TODO" is the tracker returning the heading to the state it
     // had before the claim. The work was not undone: the sitting ended and
@@ -63378,12 +63420,30 @@ fn tracker_retry_budget() -> std::time::Duration {
         .max(std::time::Duration::from_secs(8))
 }
 
-fn tracker_retry_line(retries: usize) -> String {
-    if retries == 1 {
-        "tracker did not answer after 1 retry".to_string()
+/// The line for a tracker verb that stayed quiet through its retries: what
+/// may not have happened, and the command that shows whether it did.
+fn tracker_retry_line(retries: usize, args: &[impl AsRef<str>]) -> String {
+    let tries = if retries == 1 {
+        "1 retry".to_string()
     } else {
-        format!("tracker did not answer after {retries} retries")
-    }
+        format!("{retries} retries")
+    };
+    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
+    let issue = args
+        .get(1)
+        .map(|word| word.as_ref().trim())
+        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+        .unwrap_or("ID");
+    let next = match verb {
+        "show" => "nothing was written, so run it again".to_string(),
+        "note" => format!(
+            "the note may not be saved, so check `ljos show {issue}` and run the note again if it is missing"
+        ),
+        _ => format!(
+            "{issue} may not have changed, so check `ljos show {issue}` before you run it again"
+        ),
+    };
+    format!("tracker did not answer after {tries}; {next}")
 }
 
 /// Whether a timed-out `vissue note` or `vissue claim` is already on the ticket.
@@ -64227,7 +64287,7 @@ fn capture_child(
                         }
                     }
                     let line = if retries > 0 && retryable {
-                        tracker_retry_line(retries)
+                        tracker_retry_line(retries, args)
                     } else {
                         call_deadline::stall_line(bin, &words, deadline)
                     };
@@ -65496,6 +65556,80 @@ pub(crate) use tests::{serve_sync_pack, SyncPack};
 
 #[cfg(test)]
 mod tests {
+    /// A tracker verb quiet through its retries names what may be missing
+    /// and the command that shows it.
+    #[test]
+    fn a_tracker_retry_line_names_what_to_check() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            super::tracker_retry_line(2, &["note", "demo-n", "hello"]),
+            "tracker did not answer after 2 retries; the note may not be saved, so check `ljos show demo-n` and run the note again if it is missing"
+        );
+        assert_eq!(
+            super::tracker_retry_line(1, &["claim", "demo-n"]),
+            "tracker did not answer after 1 retry; demo-n may not have changed, so check `ljos show demo-n` before you run it again"
+        );
+        assert_eq!(
+            super::tracker_retry_line(2, &["show", "--json", "demo-n"]),
+            "tracker did not answer after 2 retries; nothing was written, so run it again"
+        );
+        assert_eq!(
+            super::tracker_retry_line(2, &["close"]),
+            "tracker did not answer after 2 retries; ID may not have changed, so check `ljos show ID` before you run it again"
+        );
+    }
+
+    /// A quiet-graph finish says the finish is saved only for a hand-back
+    /// the tracker wrote.
+    #[test]
+    fn a_quiet_finish_says_saved_only_when_the_tracker_wrote() {
+        let _env_read = crate::test_env_read_lock();
+        for line in [
+            "tracker: demo-q no longer claimed by ada; back to TODO",
+            "tracker: demo-q no longer claimed by ada; its state stays",
+            "tracker: demo-q back to TODO; nobody held it",
+        ] {
+            let mut ended = String::new();
+            let said = super::quiet_unstamp_written(
+                Ok(Some(line.to_string())),
+                "demo-q",
+                "ada",
+                &mut ended,
+            );
+            assert_eq!(said.as_deref(), Some(line), "{line}");
+            assert_eq!(ended, "", "{line}");
+        }
+        let mut ended = String::new();
+        let said = super::quiet_unstamp_written(
+            Ok(Some(
+                "tracker: demo-q stays claimed by bob, not ada".to_string(),
+            )),
+            "demo-q",
+            "ada",
+            &mut ended,
+        );
+        assert_eq!(said, None);
+        assert_eq!(ended, "tracker: demo-q stays claimed by bob, not ada\n");
+        let mut ended = String::new();
+        assert_eq!(
+            super::quiet_unstamp_written(Ok(None), "demo-q", "ada", &mut ended),
+            None
+        );
+        assert_eq!(ended, "");
+        let mut ended = String::new();
+        let said = super::quiet_unstamp_written(
+            Err(anyhow::anyhow!("issues.org did not write")),
+            "demo-q",
+            "ada",
+            &mut ended,
+        );
+        assert_eq!(said, None);
+        assert_eq!(
+            ended,
+            "tracker: could not drop ada's claim on demo-q (issues.org did not write); the person's `vissue update demo-q -s TODO` drops it\n"
+        );
+    }
+
     /// How long a lib test waits for another thread to show a result.
     /// Ten seconds is a busy suite. A condition that is already true
     /// returns at once.
