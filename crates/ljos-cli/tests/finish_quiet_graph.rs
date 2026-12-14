@@ -1402,6 +1402,18 @@ fn a_quiet_graph_finish_for_the_same_seat_hands_the_heading_back() {
 /// one heading is `heading`. The fake `vissue show` names `claimed_by`.
 /// Returns the output and the board afterwards.
 fn quiet_cli_finish(heading: &str, claimed_by: &str) -> (String, String) {
+    let (text, org, _) = quiet_cli_finish_pending(heading, claimed_by, None);
+    (text, org)
+}
+
+/// [`quiet_cli_finish`], with a claim-pending file holding `pending`
+/// written for the ticket first. The third value says whether that file is
+/// still there after the finish.
+fn quiet_cli_finish_pending(
+    heading: &str,
+    claimed_by: &str,
+    pending: Option<&str>,
+) -> (String, String, bool) {
     let dir = tempfile::tempdir().unwrap();
     let tracker = dir.path().join("tracker");
     let project = tracker.join("Software/demo");
@@ -1431,6 +1443,15 @@ fn quiet_cli_finish(heading: &str, claimed_by: &str) -> (String, String) {
     );
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join("run")).unwrap();
+    let pending_file = home.join("run/ljos/claim-pending/demo-uqy6");
+    if let Some(body) = pending {
+        std::fs::create_dir_all(pending_file.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pending_file, body).unwrap();
+    }
     let path = format!("{}:/usr/bin:/bin", dir.path().display());
     #[expect(
         clippy::disallowed_methods,
@@ -1460,7 +1481,7 @@ fn quiet_cli_finish(heading: &str, claimed_by: &str) -> (String, String) {
         String::from_utf8_lossy(&out.stderr)
     );
     let org = std::fs::read_to_string(&issues).unwrap();
-    (text, org)
+    (text, org, pending_file.exists())
 }
 
 /// A quiet-graph `finish` on a heading another seat holds writes nothing.
@@ -1487,4 +1508,45 @@ fn a_quiet_graph_finish_with_nothing_to_hand_back_does_not_say_saved() {
     let (text, org) = quiet_cli_finish(heading, "ada");
     assert!(!text.contains(LOCAL_CLAIM), "{text}");
     assert!(org.ends_with(heading), "{org}");
+}
+
+/// A quiet-graph `finish` removes the claim a sitting left pending and
+/// does not announce it.
+///
+/// The pending file names another holder, so the retry at the top of the
+/// finish cannot clear it and prints a `claim-pending:` line. The finish
+/// hands the heading back without the claim graph and drops the file, so a
+/// later note or finish on the ticket does not claim it again, and the
+/// answer has no line for the claim it dropped.
+#[test]
+fn a_quiet_graph_finish_drops_the_pending_claim() {
+    let (text, org, left) = quiet_cli_finish_pending(
+        concat!(
+            "* STARTED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-uqy6\n",
+            ":CLAIMED_BY: ada\n:END:\n:LOGBOOK:\n",
+            "- State \"STARTED\" from \"TODO\" [2026-12-08 Mon 00:00]\n:END:\n",
+        ),
+        "ada",
+        Some("bob\ntracker did not answer after 2 retries\n"),
+    );
+    assert!(text.contains(LOCAL_CLAIM), "{text}");
+    assert!(!left, "the pending claim outlived the finish\n{text}");
+    assert!(!text.contains("claim-pending"), "{text}");
+    let heading = org.find("* ").map(|at| &org[at..]).unwrap_or(&org);
+    assert!(heading.starts_with("* TODO"), "{org}");
+    assert!(!heading.contains(":CLAIMED_BY:"), "{org}");
+}
+
+/// A quiet-graph `finish` on a heading another seat holds hands nothing
+/// back, and still drops the claim this sitting left pending.
+#[test]
+fn a_quiet_graph_finish_on_another_seats_claim_drops_the_pending_claim() {
+    let (text, org, left) = quiet_cli_finish_pending(
+        "* STARTED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-uqy6\n:CLAIMED_BY: bob\n:END:\n",
+        "ada",
+        Some("carol\ntracker did not answer after 2 retries\n"),
+    );
+    assert!(org.contains(":CLAIMED_BY: bob"), "{org}");
+    assert!(!left, "the pending claim outlived the finish\n{text}");
+    assert!(!text.contains("claim-pending"), "{text}");
 }

@@ -54071,6 +54071,10 @@ pub fn finish(
                     timed.push_str(&format!("took over from {old}\n"));
                 }
             }
+            // The pending claim goes whether or not the heading went back
+            // and whoever holds it now. Left on disk, every later note and
+            // finish on this ticket would try to claim it again.
+            clear_claim_pending(issue);
             (timed, written.is_some())
         }
         Err(e) => {
@@ -54086,7 +54090,14 @@ pub fn finish(
             )
         }
     };
-    let mut out = pending;
+    // The retry's `claim-pending:` line is dropped once this finish has
+    // removed the pending file, so the answer names no claim it cleared.
+    let pending_kept = claim_pending_path(issue).is_some_and(|path| path.exists());
+    let mut out = if pending.starts_with("claim-pending:") && !pending_kept {
+        String::new()
+    } else {
+        pending
+    };
     if graph_quiet {
         out.push_str(LOCAL_FINISH_LINE);
     }

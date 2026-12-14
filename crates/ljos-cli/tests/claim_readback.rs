@@ -611,3 +611,66 @@ fn finish_skips_the_graph_claim_when_the_pending_reason_is_the_graph_miss() {
     assert_eq!(claimed_by_lines(&board.org()), 1, "{}\n{said}", board.org());
     assert!(!pending.exists(), "pending file kept\n{said}");
 }
+
+/// Write a claim-pending file for the board's ticket holding `body`.
+fn seed_pending(board: &Board, body: &str) -> PathBuf {
+    let pending = board.pending();
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&pending, body).unwrap();
+    pending
+}
+
+/// A finish whose release removes the pending file prints no
+/// `claim-pending:` line, though the retry at the top of the finish missed.
+///
+/// The file names `carol` and the tracker shows `saddle`, so the retry is
+/// refused and writes the file again. The release that follows removes it.
+#[test]
+fn a_finish_whose_release_drops_the_pending_claim_prints_no_pending_line() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert!(
+        !said.contains("claim-pending"),
+        "the answer names the claim the release removed\n{said}"
+    );
+}
+
+/// A finish whose retry lands the pending claim prints that claim, though
+/// the file is gone by the time the finish answers.
+#[test]
+fn a_finish_prints_the_pending_claim_its_retry_landed() {
+    let board = Board::new(&stamp_after(0.1));
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\n  list) echo '[]' ;;\n  claim) printf '%s\\n' 'gen=1' 'the graph took the claim' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "saddle\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert_eq!(board.claims(), 1, "the retry did not claim\n{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert!(
+        said.contains("the graph took the claim"),
+        "the answer dropped the claim the retry landed\n{said}"
+    );
+    assert!(!said.contains("claim-pending"), "{said}");
+}
