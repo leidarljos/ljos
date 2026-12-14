@@ -1672,6 +1672,10 @@ enum Cmd {
         /// other word exits 2.
         #[arg(short = 't', long = "type")]
         kind: Option<String>,
+        /// The type was checked by `ljos-mcp` before it started this command,
+        /// so the tracker is not read for it again.
+        #[arg(long = "type-checked", hide = true, requires = "kind")]
+        type_checked: bool,
         /// Comma-separated tags.
         #[arg(long)]
         tags: Option<String>,
@@ -4641,21 +4645,45 @@ fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
 
 /// For `ljos file -t WORD`: a known type is put in the spelling it is filed
 /// under, and a word that is neither built in nor in use on the tracker gets
-/// the refusal line. `None` when this command is not `file`, or the type is
-/// absent or known.
-fn settle_file_type(cmd: &mut Cmd) -> Option<String> {
+/// the refusal line. `None` when this command is not `file`, the type is
+/// absent or known, or `ljos-mcp` checked it already (`--type-checked`).
+fn settle_file_type(cmd: &mut Cmd, types: &mut ljos_cli::file_type::Settler) -> Option<String> {
     let Cmd::File {
-        kind: Some(kind), ..
+        kind: Some(kind),
+        type_checked: false,
+        ..
     } = cmd
     else {
         return None;
     };
-    match ljos_cli::file_type::settle(kind) {
+    match types.settle(kind) {
         Ok(spelling) => {
             *kind = spelling;
             None
         }
         Err(refusal) => Some(refusal.cli_line()),
+    }
+}
+
+/// Settle every `--from` row type before the seat notice or any write.
+///
+/// A known type is replaced by the spelling it is filed under. Any other
+/// type prints the row line and exits [`USAGE_STATUS`].
+fn settle_from_rows(
+    rows: &mut [ljos_cli::bulk_file::Row],
+    types: &mut ljos_cli::file_type::Settler,
+) {
+    for (at, row) in rows.iter_mut().enumerate() {
+        let Some(kind) = row.kind.as_mut() else {
+            continue;
+        };
+        match types.settle(kind) {
+            Ok(spelling) => *kind = spelling,
+            Err(refusal) => {
+                ljos_cli::say!("{}", refusal.row_line(at + 1));
+                std::process::exit(USAGE_STATUS);
+            }
+        }
     }
 }
 
@@ -6280,9 +6308,23 @@ fn run_command() -> Result<()> {
     // A type the tracker does not know is refused before the seat notice,
     // a `--from` read, or any tracker call. vissue took any word and filed
     // it as the type.
-    if let Some(line) = settle_file_type(&mut cmd) {
+    // One read of the tracker serves `-t` and every `--from` row's type.
+    let mut file_types = ljos_cli::file_type::Settler::default();
+    if let Some(line) = settle_file_type(&mut cmd, &mut file_types) {
         ljos_cli::say!("{line}");
         std::process::exit(USAGE_STATUS);
+    }
+    // A `--from` row is settled here too, before `prepare`, the refresh
+    // stamps and the seat notice. The settled rows are what the File arm
+    // files, so the file is not read again.
+    let mut from_rows = None;
+    if let Cmd::File {
+        from: Some(path), ..
+    } = &cmd
+    {
+        let mut rows = ljos_cli::bulk_file::read_rows(path)?;
+        settle_from_rows(&mut rows, &mut file_types);
+        from_rows = Some(rows);
     }
     ljos_cli::seat_resolve::prepare(seat_flag, seat_kind(&cmd));
     // A lesson left while the pack was busy goes out on the next call
@@ -7506,6 +7548,7 @@ fn run_command() -> Result<()> {
             top,
             project,
             kind,
+            type_checked: _,
             tags,
             priority,
             body,
@@ -7520,10 +7563,13 @@ fn run_command() -> Result<()> {
         } => {
             // The same seat line `ljos remember` prints. A seat taken from
             // the most recent write that is still the fallback, and the
-            // commit line alone does not say to name one.
+            // commit line alone does not say to name one. Row types were
+            // settled before this, so a refusal never reaches it.
             ljos_cli::seat_resolve::announce_named_unknown(&ljos_cli::whoami());
-            if let Some(from) = from {
-                let rows = ljos_cli::bulk_file::read_rows(&from)?;
+            if let Some(_from) = from {
+                let rows = from_rows
+                    .take()
+                    .expect("file --from rows are read before the seat notice");
                 if let Some(parent) = parent.as_deref() {
                     stop_ticket(parent);
                 }
@@ -10499,7 +10545,8 @@ mod file_type_flag {
                 let mut cmd = Cli::try_parse_from(["ljos", "file", "-t", "Bug", "Pick a codec"])
                     .expect("parse")
                     .cmd;
-                assert_eq!(settle_file_type(&mut cmd), None);
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
                 let Cmd::File { kind, .. } = cmd else {
                     panic!("not file");
                 };

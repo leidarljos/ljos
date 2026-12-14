@@ -64,6 +64,21 @@ impl Refusal {
         }
     }
 
+    /// The line `ljos file --from` prints for row `row` of its file.
+    #[must_use]
+    pub fn row_line(&self, row: usize) -> String {
+        let kind = &self.kind;
+        let types = self.listed();
+        match &self.closest {
+            Some(near) => format!(
+                "file --from: row {row}: {kind:?} is not a type, and the closest is {near}. The types are {types}."
+            ),
+            None => format!(
+                "file --from: row {row}: {kind:?} is not a type. The types are {types}."
+            ),
+        }
+    }
+
     fn listed(&self) -> String {
         match self.types.split_last() {
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -140,6 +155,37 @@ fn judge(kind: &str, in_use: &BTreeSet<String>) -> Result<String, Refusal> {
     })
 }
 
+/// Types settled against one read of the tracker. The first word that is
+/// not built in reads it, and every later word reuses that read, so
+/// `ljos file -t` and the types of its `--from` rows read it once.
+#[derive(Debug, Default)]
+pub struct Settler {
+    in_use: Option<BTreeSet<String>>,
+}
+
+impl Settler {
+    /// [`settle`], with the tracker read at most once for this settler.
+    ///
+    /// # Errors
+    ///
+    /// The word is neither a built-in type nor one in use.
+    pub fn settle(&mut self, kind: &str) -> Result<String, Refusal> {
+        self.settle_with(kind, in_use)
+    }
+
+    fn settle_with(
+        &mut self,
+        kind: &str,
+        read: impl FnOnce() -> BTreeSet<String>,
+    ) -> Result<String, Refusal> {
+        let wanted = kind.trim().to_lowercase();
+        if !wanted.is_empty() && known().contains(&wanted) {
+            return Ok(wanted);
+        }
+        judge(kind, self.in_use.get_or_insert_with(read))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +258,32 @@ mod tests {
         );
         assert!(judge("", &none()).is_err());
         assert!(judge("  ", &none()).is_err());
+        assert_eq!(
+            refused("nonsense").row_line(2),
+            format!("file --from: row 2: \"nonsense\" is not a type. The types are {TYPES}.")
+        );
+        assert_eq!(
+            refused("feat").row_line(1),
+            format!(
+                "file --from: row 1: \"feat\" is not a type, and the closest is feature. The types are {TYPES}."
+            )
+        );
+    }
+
+    #[test]
+    fn a_settler_reads_the_tracker_once() {
+        let _env_read = crate::test_env_read_lock();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            BTreeSet::from(["epic", "docs"].map(String::from))
+        };
+        let mut types = Settler::default();
+        assert_eq!(types.settle_with("Bug", read), Ok("bug".to_string()));
+        assert_eq!(reads.get(), 0, "a built-in type read the tracker");
+        assert_eq!(types.settle_with("Epic", read), Ok("epic".to_string()));
+        assert_eq!(types.settle_with("docs", read), Ok("docs".to_string()));
+        assert!(types.settle_with("nonsense", read).is_err());
+        assert_eq!(reads.get(), 1, "the tracker was read more than once");
     }
 }

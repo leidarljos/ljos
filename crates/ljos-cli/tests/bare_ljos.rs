@@ -704,6 +704,184 @@ fn claims_sends_no_dropped_separator_to_vissue() {
     }
 }
 
+/// A tracker at `dir/tracker` whose one ticket carries the type `epic`,
+/// and the environment that names it. Returns the board file and its text.
+fn epic_tracker(dir: &Path) -> (std::path::PathBuf, String, [(&'static str, String); 3]) {
+    let tracker = dir.join("tracker");
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let board = "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#B] Fire the kiln
+:PROPERTIES:
+:ID:         demo-kiln
+:CREATED:    [2026-06-01 Mon]
+:TYPE:       epic
+:END:
+";
+    let issues = project.join("issues.org");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&issues, board).unwrap();
+    let env = [
+        ("VISSUE_ROOT", tracker.display().to_string()),
+        ("VISSUE_NO_ROUTE", "1".to_string()),
+        ("LJOS_TRACKER_GIT", "off".to_string()),
+    ];
+    (issues, board.to_string(), env)
+}
+
+fn write_rows(dir: &Path, name: &str, rows: &str) -> String {
+    let path = dir.join(name);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&path, rows).unwrap();
+    path.display().to_string()
+}
+
+/// The `type` of a `--from` row is checked as `-t` is. A row with a type
+/// the tracker does not know files no row, names the row, and exits 2.
+/// No seat is named. The refusal is the only line, and the seat hint and
+/// the refresh stamps are not written.
+#[test]
+fn file_from_refuses_a_row_type_it_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, board, env) = epic_tracker(dir.path());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let rows = write_rows(
+        dir.path(),
+        "rows.jsonl",
+        "{\"title\":\"Glaze the pots\",\"type\":\"Epic\"}\n{\"title\":\"Load the kiln\",\"type\":\"nonsense\"}\n",
+    );
+    let out = run(
+        dir.path(),
+        &["file", "--from", &rows, "-p", "demo", "--top"],
+        &env,
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "file --from: row 2: \"nonsense\" is not a type. The types are bug, feature, task, chore, plan, decision and epic.\n"
+    );
+    assert_eq!(std::fs::read_to_string(&issues).unwrap(), board);
+    for rel in [
+        "state/ljos/seat-hint",
+        "data/ljos/skill-refresh-version",
+        "data/ljos/env-refresh-version",
+    ] {
+        assert!(!dir.path().join(rel).exists(), "{rel}\n{said}");
+    }
+}
+
+/// A bad row is refused before a hold is resolved. There is no `--top`,
+/// so a hold would be resolved, and the record names an issue the tracker
+/// does not have. Resolving it would drop the record.
+#[test]
+fn file_from_refuses_a_row_before_the_hold_is_resolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, board, env) = epic_tracker(dir.path());
+    let mut env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    env.push(("LJOS_SEAT", "ada"));
+    let hold = dir.path().join("run/ljos/hold-ada");
+    std::fs::create_dir_all(hold.parent().unwrap()).unwrap();
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let record = format!(
+        "ada\nada\n{}\n{}\n2026-11-03T00:00:00Z\ndemo-gone\n-\n",
+        std::process::id(),
+        comm.trim()
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&hold, &record).unwrap();
+    let rows = write_rows(
+        dir.path(),
+        "rows.jsonl",
+        "{\"title\":\"Load the kiln\",\"type\":\"nonsense\"}\n",
+    );
+    let out = run(dir.path(), &["file", "--from", &rows, "-p", "demo"], &env);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "file --from: row 1: \"nonsense\" is not a type. The types are bug, feature, task, chore, plan, decision and epic.\n"
+    );
+    assert_eq!(std::fs::read_to_string(&issues).unwrap(), board);
+    assert_eq!(
+        std::fs::read_to_string(&hold).unwrap_or_default(),
+        record,
+        "{said}"
+    );
+}
+
+/// A known type is filed in lowercase, from `-t` and from a row's `type`.
+/// `--type-checked`, which `ljos-mcp` passes once it checked the type,
+/// skips the check.
+#[test]
+fn file_stores_a_known_type_in_lowercase() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, _, env) = epic_tracker(dir.path());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let rows = write_rows(
+        dir.path(),
+        "rows.jsonl",
+        "{\"title\":\"Sweep the floor\"}\n{\"title\":\"Glaze the pots\",\"type\":\"Epic\"}\n",
+    );
+    let out = run(
+        dir.path(),
+        &["file", "--from", &rows, "-p", "demo", "--top", "-t", "Bug"],
+        &env,
+    );
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    let filed = std::fs::read_to_string(&issues).unwrap();
+    assert_eq!(filed.matches(":TYPE:       bug\n").count(), 1, "{filed}");
+    assert_eq!(filed.matches(":TYPE:       epic\n").count(), 2, "{filed}");
+    assert!(!filed.contains(":TYPE:       Bug"), "{filed}");
+    assert!(!filed.contains(":TYPE:       Epic"), "{filed}");
+    let rows = write_rows(
+        dir.path(),
+        "more.jsonl",
+        "{\"title\":\"Stack the shelves\"}\n",
+    );
+    let out = run(
+        dir.path(),
+        &[
+            "file",
+            "--from",
+            &rows,
+            "-p",
+            "demo",
+            "--top",
+            "-t",
+            "relic",
+            "--type-checked",
+        ],
+        &env,
+    );
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    let filed = std::fs::read_to_string(&issues).unwrap();
+    assert!(filed.contains(":TYPE:       relic\n"), "{filed}");
+}
+
 #[test]
 fn help_search_prints_the_search_page() {
     let dir = tempfile::tempdir().unwrap();

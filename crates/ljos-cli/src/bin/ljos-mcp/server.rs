@@ -1221,7 +1221,8 @@ pub struct FileFromArgs {
     pub project: Option<String>,
     /// The parent for a row that names none.
     pub parent: Option<String>,
-    /// The type for a row that names none.
+    /// Type for a row that names none: bug, feature, task, chore, plan,
+    /// decision, or one in use. Case ignored. Row type checked the same way.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags for a row that names none.
@@ -3033,6 +3034,7 @@ impl LjosServer {
                 return Ok(Json(Said { text, aside: None }));
             }
         }
+        let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), args.title];
         if args.top {
             argv.push("--top".into());
@@ -3053,6 +3055,11 @@ impl LjosServer {
                 argv.push(flag.into());
                 argv.push(v);
             }
+        }
+        // The type was settled above; the child does not read the tracker
+        // for it again.
+        if checked {
+            argv.push("--type-checked".into());
         }
         if !args.options.is_empty() {
             ljos_cli::options_line(&args.options).map_err(refused)?;
@@ -3111,6 +3118,7 @@ impl LjosServer {
                 from
             }
         };
+        let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), "--from".into(), from];
         for (flag, value) in [
             ("-p", args.project),
@@ -3123,6 +3131,9 @@ impl LjosServer {
                 argv.push(flag.into());
                 argv.push(v);
             }
+        }
+        if checked {
+            argv.push("--type-checked".into());
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let said = habitat("ljos", &refs);
@@ -8536,5 +8547,83 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         );
         crate::lifetime::forget_calls();
         clear_call_queue();
+    }
+
+    /// Both filing tools settle `issue_kind` and then pass `--type-checked`,
+    /// so the child does not read the tracker for that type again.
+    #[tokio::test]
+    async fn filing_tools_pass_type_checked_after_the_type_is_settled() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.log");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        ljos_cli::install_executable(
+            &bin.join("ljos"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // SAFETY: the process lock is held, and RestoreEnv puts PATH back.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let filed = server
+            .ljos_file(Parameters(FileArgs {
+                title: "Glaze the pots".to_string(),
+                parent: None,
+                top: true,
+                project: Some("demo".to_string()),
+                kind: Some("Bug".to_string()),
+                tags: None,
+                priority: None,
+                body: None,
+                options: Vec::new(),
+                encrypt: false,
+                scope: None,
+            }))
+            .await;
+        if let Err(err) = filed {
+            panic!("ljos_file: {err}");
+        }
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "title".to_string(),
+            serde_json::Value::String("Sweep the floor".to_string()),
+        );
+        let many = server
+            .ljos_file_from(Parameters(FileFromArgs {
+                rows: vec![row],
+                path: None,
+                project: Some("demo".to_string()),
+                parent: None,
+                kind: Some("Task".to_string()),
+                tags: None,
+                priority: None,
+            }))
+            .await;
+        if let Err(err) = many {
+            panic!("ljos_file_from: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        flag_follows_settled(lines[0], "bug");
+        flag_follows_settled(lines[1], "task");
+    }
+
+    fn flag_follows_settled(line: &str, spelling: &str) {
+        let typed = format!(" -t {spelling}");
+        let at = line.find(&typed);
+        let flag = line.find(" --type-checked");
+        assert!(
+            at.is_some() && flag.is_some() && at < flag,
+            "settled type {spelling:?} is not followed by --type-checked: {line}"
+        );
     }
 }
