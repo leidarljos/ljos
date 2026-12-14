@@ -40958,11 +40958,13 @@ const SEAT_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_millis
 
 /// How long one habitat probe may take: `deedar log head`, `vissue identity`,
 /// or `claimdag list`. The pre-claim check and `doctor_seat` use this wait.
-const HABITAT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Public so a test stub can sleep under it.
+pub const HABITAT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long `vissue vote --help` may take. `doctor_seat` runs this probe
 /// on the main thread after the `vissue` `--version` probe is joined.
-const BALLOT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Public so a test stub can sleep under it.
+pub const BALLOT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Rows a sitting cannot open without. A claim writes the tracker, takes a
 /// node in the claim graph, and cites the deed store. Every other doctor
@@ -51364,8 +51366,9 @@ fn format_sitting_recall(rows: &[Value]) -> String {
 }
 
 /// How long `vissue recall` may take in the `== recall` section.
-/// This is a tracker read. It is separate from [`SITTING_PACK_READ`].
-const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::from_secs(2);
+/// This is a tracker read. It is separate from `SITTING_PACK_READ`.
+/// Public so a test stub can sleep under it.
+pub const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Time a cold listing leaves for the sections that follow it.
 ///

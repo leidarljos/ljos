@@ -1017,6 +1017,27 @@ fn first_post_listing_version(calls: &str) -> Option<PostListingVersion> {
         })
 }
 
+/// What each probe stub in the cold sitting test leaves of its wait for
+/// the shell and the `perl` call that logs the time. Both start slower on
+/// a loaded runner.
+const STUB_START_ROOM: Duration = Duration::from_millis(500);
+
+/// The `sleep` argument for a stub that answers [`STUB_START_ROOM`] inside
+/// `wait`, a probe wait read from the binary. The room must be at least
+/// 500 ms, and the sleep must be at least 500 ms under `wait`. Either
+/// miss fails in this process.
+fn stub_sleep(wait: Duration) -> String {
+    let room = STUB_START_ROOM;
+    let min_room = Duration::from_millis(500);
+    assert!(room >= min_room, "STUB_START_ROOM must be at least 500 ms");
+    let sleep = wait.saturating_sub(room);
+    assert!(
+        wait.saturating_sub(sleep) >= min_room,
+        "stub sleep must be at least 500 ms under the wait"
+    );
+    format!("{:.3}", sleep.as_secs_f64())
+}
+
 /// Fractional seconds from `perl` and `Time::HiRes`, on macOS and Ubuntu.
 const CALL_STAMP: &str = "$(perl -MTime::HiRes=time -e 'printf \"%.6f\", time')";
 
@@ -1049,15 +1070,16 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     .unwrap();
     let tracker = root.path().join("tracker");
     std::fs::create_dir_all(tracker.join("Software")).unwrap();
-    // Each probe stub sleeps 1.5 s under its 2 s wait, as `recall` does.
-    // The rest of that wait covers the shell and the perl call that logs
-    // the time, which start slower on a loaded runner. A 1.9 s sleep left
-    // 0.1 s for them.
+    // Each probe stub sleeps `STUB_START_ROOM` under the wait the binary
+    // gives it, so a change to a wait moves the stub with it.
+    let habitat = stub_sleep(ljos_cli::HABITAT_PROBE);
+    let ballot = stub_sleep(ljos_cli::BALLOT_PROBE);
+    let recall = stub_sleep(ljos_cli::SITTING_TRACKER_RECALL);
     script(
         root.path(),
         "vissue",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep 1.5; echo noted ;;\n  identity) sleep 1.5; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep 1.5; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"vissue $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'vissue 99.0.0' ;;\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  recall) sleep {recall}; echo noted ;;\n  identity) sleep {habitat}; printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) sleep {ballot}; echo 'usage: vissue vote --used --confidence' ;;\n  claim) echo claimed ;;\n  note) sleep 5; echo noted ;;\nesac\nexit 0\n",
             log.display(),
             tracker.display(),
             stamp = CALL_STAMP
@@ -1067,7 +1089,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "claimdag",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep 1.5; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'claimdag 99.0.0' ;;\n  get) echo 'not found' >&2; exit 1 ;;\n  list) sleep {habitat}; echo '[]' ;;\n  claim) sleep 30; echo gen=2 ;;\nesac\necho ok\nexit 0\n",
             log.display(),
             stamp = CALL_STAMP
         ),
@@ -1076,7 +1098,7 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         root.path(),
         "deedar",
         &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep 1.5; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"{stamp}\" \"deedar $*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'deedar 99.0.0' ;;\n  log) sleep {habitat}; echo head ;;\n  *) echo head ;;\nesac\nexit 0\n",
             log.display(),
             stamp = CALL_STAMP
         ),
