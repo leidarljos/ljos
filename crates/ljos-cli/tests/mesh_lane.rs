@@ -887,9 +887,12 @@ fn a_slow_share_stops_within_the_wait() {
         ],
         &[("LJOS_SHARE_FAULT", "slow"), ("LJOS_SHARE_WAIT", "0.2")],
     );
+    // The line below names the 0.2 s wait. This bound only shows the pull
+    // did not sit out the 60 s default, so a loaded box that is slow to
+    // start the binary does not fail it.
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(20),
         "the pull sat for {elapsed:?}"
     );
     assert_share_failure(

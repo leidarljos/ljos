@@ -417,10 +417,12 @@ fn io<T: Send + 'static>(
         .name("ljos-share".to_string())
         .spawn(move || {
             let result = if fault_is_slow(fault) {
-                // The caller stops at `bound`. This thread must not write
-                // the file after that, or a reported failure would still land.
-                std::thread::sleep(bound + Duration::from_millis(250));
-                Err(IoError::new(std::io::ErrorKind::TimedOut, "slow"))
+                // The caller stops at `bound` and names its own wait.
+                // This thread never answers and never writes the file, so a
+                // stall before `recv_timeout` cannot swap that line for another.
+                loop {
+                    std::thread::park();
+                }
             } else {
                 work()
             };
