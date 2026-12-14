@@ -1038,22 +1038,39 @@ fn stub_sleep(wait: Duration) -> String {
     format!("{:.3}", sleep.as_secs_f64())
 }
 
+/// The `== recall` line for a `vissue recall` that runs past
+/// `ljos_cli::SITTING_TRACKER_RECALL`, in whole seconds as
+/// `call_deadline::stall_line` prints the wait. A literal would stop
+/// matching the line when the wait moves.
+fn recall_stall_line() -> String {
+    format!(
+        "recall: tracker did not answer in {}s",
+        ljos_cli::SITTING_TRACKER_RECALL.as_secs()
+    )
+}
+
 /// Fractional seconds from `perl` and `Time::HiRes`, on macOS and Ubuntu.
 const CALL_STAMP: &str = "$(perl -MTime::HiRes=time -e 'printf \"%.6f\", time')";
 
-/// COLD_SITTING_BALLOT: `LJOS_MCP_TIMEOUT_MS=27000` arms the CLI wall
-/// under the 30 s harness bound. The child finishes inside that bound,
-/// `== recall` carries `noted` after `vissue vote --help`, and the time
-/// from that wall's deadline back to the first post-listing `--version`
-/// is at least `SITTING_AFTER_LISTING` minus 0.5 s. The anchor is the
-/// earliest `vissue --version`, `deedar --version` or `claimdag --version`
-/// after `vissue note`.
-#[test]
+/// What a cold sitting left once its child exited.
+struct ColdRun {
+    said: String,
+    calls: String,
+    took: Duration,
+    armed: Option<f64>,
+    version: Option<PostListingVersion>,
+}
+
+/// A cold sitting under the CLI wall: `LJOS_MCP_TIMEOUT_MS=27000`, a pack
+/// whose `/v1/search` holds 20 s, and probe stubs that answer
+/// [`STUB_START_ROOM`] inside their waits. `vissue recall` sleeps `recall`
+/// seconds. The child must finish inside the 30 s bound and exit 0. The
+/// harness log records the child time and the reserve.
 #[allow(
     clippy::disallowed_macros,
     reason = "the harness log records the child time and the reserve"
 )]
-fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
+fn cold_sitting(recall: &str) -> ColdRun {
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
     let home = root.path().join("home");
@@ -1074,7 +1091,6 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
     // gives it, so a change to a wait moves the stub with it.
     let habitat = stub_sleep(ljos_cli::HABITAT_PROBE);
     let ballot = stub_sleep(ljos_cli::BALLOT_PROBE);
-    let recall = stub_sleep(ljos_cli::SITTING_TRACKER_RECALL);
     script(
         root.path(),
         "vissue",
@@ -1216,19 +1232,49 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         status.success(),
         "sitting refused after {took:?}:\n{said}\ncalls:\n{calls}"
     );
-    let recall = said
-        .split("== recall\n")
+    drop(search);
+    ColdRun {
+        said,
+        calls,
+        took,
+        armed,
+        version,
+    }
+}
+
+/// The `== recall` section of a sitting's output, up to the next heading.
+fn recall_section(said: &str) -> &str {
+    said.split("== recall\n")
         .nth(1)
         .unwrap_or("")
         .split("\n== ")
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// COLD_SITTING_BALLOT: `LJOS_MCP_TIMEOUT_MS=27000` arms the CLI wall
+/// under the 30 s harness bound. The child finishes inside that bound,
+/// `== recall` carries `noted` after `vissue vote --help`, and the time
+/// from that wall's deadline back to the first post-listing `--version`
+/// is at least `SITTING_AFTER_LISTING` minus 0.5 s. The anchor is the
+/// earliest `vissue --version`, `deedar --version` or `claimdag --version`
+/// after `vissue note`.
+#[test]
+fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
+    let ColdRun {
+        said,
+        calls,
+        took,
+        armed,
+        version,
+    } = cold_sitting(&stub_sleep(ljos_cli::SITTING_TRACKER_RECALL));
+    let recall = recall_section(&said);
     assert!(
         recall.contains("noted"),
         "`== recall` carries `noted` after {took:?}:\n{recall}\n{said}\ncalls:\n{calls}"
     );
     assert!(
-        !said.contains("recall: tracker did not answer in 2s"),
+        !said.contains(&recall_stall_line()),
         "recall stall after {took:?}:\n{said}\ncalls:\n{calls}"
     );
     // `sitting_outer_wall` arms `LJOS_MCP_TIMEOUT_MS` and the next write is
@@ -1243,5 +1289,29 @@ fn a_cold_sitting_under_the_cli_timeout_reaches_recall() {
         "wall deadline minus `{}` is {left:.3} s; `SITTING_AFTER_LISTING` minus 0.5 s is 9.9 s\n{calls}",
         found.args
     );
-    drop(search);
+}
+
+/// COLD_SITTING_STALL: the cold sitting above with a `vissue recall` that
+/// sleeps 2 s past `SITTING_TRACKER_RECALL`. The pack search is stalled, so
+/// the busy line prints, and `== recall` still carries the tracker stall
+/// line and not `noted`.
+#[test]
+fn a_cold_sitting_with_a_late_recall_prints_the_stall_line() {
+    let late = ljos_cli::SITTING_TRACKER_RECALL + Duration::from_secs(2);
+    let ColdRun {
+        said, took, calls, ..
+    } = cold_sitting(&format!("{:.3}", late.as_secs_f64()));
+    let recall = recall_section(&said);
+    assert!(
+        said.contains(BUSY_LINE),
+        "the pack search did not stall after {took:?}:\n{said}\ncalls:\n{calls}"
+    );
+    assert!(
+        recall.contains(&recall_stall_line()),
+        "`== recall` lost the stall line after {took:?}:\n{recall}\n{said}\ncalls:\n{calls}"
+    );
+    assert!(
+        !recall.contains("noted"),
+        "`== recall` printed tracker text past the wait:\n{recall}"
+    );
 }

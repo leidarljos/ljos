@@ -348,7 +348,6 @@ fn said_per_call_two_sequential_silent_sittings_each_carry_the_busy_line() {
 /// `ljos_digest`, started once that recall is in the log, against the
 /// atom path that answers.
 /// With tool time left the sitting stays a success after a recall past `SITTING_TRACKER_RECALL`.
-/// `search_stalled` leaves the tracker sentence out.
 /// The busy line is the `aside`.
 /// B is the overlap check.
 #[test]

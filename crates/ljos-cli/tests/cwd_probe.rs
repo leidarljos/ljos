@@ -238,8 +238,7 @@ fn slow_lib(dir: &Path) -> std::path::PathBuf {
 /// How long a `Seat` run waits before it kills the child and panics.
 /// A row that checks the time asserts its own bound, 8 s at most, and
 /// that assert prints the child's output. This limit only stops a child
-/// that hangs, so it stays well above every bound. At 6 s it cut the 8 s
-/// bound short, and a slow child got a panic with no output.
+/// that hangs, so it stays well above every bound.
 const CHILD_HANG_LIMIT: Duration = Duration::from_secs(20);
 
 struct Seat {

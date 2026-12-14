@@ -52210,13 +52210,6 @@ pub fn sitting_stream_started(
                 &said.stdout,
                 SITTING_WIDTH,
             )),
-            Capture::Stall(stall) if call_deadline::stalled(&stall.line) => {
-                if pack_link::search_stalled() {
-                    note_stalled();
-                } else {
-                    piece.push_str(&format!("recall: {}\n", stall.line));
-                }
-            }
             Capture::Stall(stall) => piece.push_str(&format!("recall: {}\n", stall.line)),
             Capture::Failed(e) => piece.push_str(&format!("recall: {e:#}\n")),
         }
