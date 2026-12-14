@@ -10397,6 +10397,32 @@ mod help_list {
 }
 
 #[cfg(test)]
+mod file_type_flag {
+    use super::*;
+
+    #[test]
+    fn a_known_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        // Parsing builds the whole command tree, which needs more than a
+        // test thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from(["ljos", "file", "-t", "Bug", "Pick a codec"])
+                    .expect("parse")
+                    .cmd;
+                assert_eq!(settle_file_type(&mut cmd), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("bug"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+}
+
+#[cfg(test)]
 mod usage_hint {
     use super::*;
 

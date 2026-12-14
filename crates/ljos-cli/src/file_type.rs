@@ -91,15 +91,18 @@ pub fn settle(kind: &str) -> Result<String, Refusal> {
 
 /// The `TYPE` of every ticket on the tracker this command files in,
 /// trimmed and lowercased. That tracker is the one the environment names,
-/// else the one the seat's configuration names, else vissue's default.
+/// else the working directory when it is a tracker with a `vissue.toml`,
+/// else the seat's configured root when it is a directory, else vissue's
+/// default. `VISSUE_PREFIX` is honoured as vissue honours it.
 fn in_use() -> BTreeSet<String> {
-    let layout = match crate::tracker_place::configured()
-        .filter(|_| !crate::tracker_place::named_in_env())
-    {
-        Some(root) => vissue_core::config::layout_at(&root).ok(),
-        None => vissue_core::Layout::resolve(None, None).ok(),
+    let here = crate::process_cwd().unwrap_or_default();
+    let standing = here.join("vissue.toml").is_file() && crate::tracker_place::is_tracker(&here);
+    let root = if crate::tracker_place::named_in_env() || standing {
+        None
+    } else {
+        crate::tracker_place::configured().filter(|root| root.is_dir())
     };
-    let Some(layout) = layout else {
+    let Ok(layout) = vissue_core::Layout::resolve(root.as_deref(), None) else {
         return BTreeSet::new();
     };
     let Ok(issues) = vissue_core::store::load_all(&layout) else {

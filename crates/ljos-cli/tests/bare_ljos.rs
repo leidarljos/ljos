@@ -14,11 +14,18 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn run(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    run_in(None, root, args, extra)
+}
+
+fn run_in(cwd: Option<&Path>, root: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     cmd.args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -528,6 +535,77 @@ fn file_takes_a_type_the_tracker_already_carries() {
         let said = text(&out);
         assert!(!said.contains("is not a type"), "{kind}: {said}");
     }
+}
+
+/// Standing in a tracker files there, so the types in use are read there
+/// and not from the tracker the seat's configuration names.
+#[test]
+fn file_reads_the_types_of_the_tracker_it_stands_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let seat_tracker = dir.path().join("seat-tracker");
+    let here = dir.path().join("here");
+    for (tracker, kind) in [(&seat_tracker, "relic"), (&here, "epic")] {
+        let project = tracker.join("Software/demo");
+        std::fs::create_dir_all(&project).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        let board = format!(
+            "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#B] Fire the kiln
+:PROPERTIES:
+:ID:         demo-kiln
+:CREATED:    [2026-06-01 Mon]
+:TYPE:       {kind}
+:END:
+"
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(project.join("issues.org"), board).unwrap();
+    }
+    let config = dir.path().join("config/vissue");
+    std::fs::create_dir_all(&config).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        config.join("config.toml"),
+        format!("root = {:?}\n", seat_tracker.to_str().unwrap()),
+    )
+    .unwrap();
+    let env = [("VISSUE_NO_ROUTE", "1"), ("LJOS_TRACKER_GIT", "off")];
+    let out = run_in(
+        Some(&here),
+        dir.path(),
+        &["file", "-t", "relic", "-p", "demo", "Pick a codec"],
+        &env,
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "file: \"relic\" is not a type, and the closest is epic, so run `ljos file -t epic \"TITLE\"`. The types are bug, feature, task, chore, plan, decision and epic.\n"
+    );
+    let out = run_in(
+        Some(&here),
+        dir.path(),
+        &["file", "-t", "epic", "-p", "demo", "Pick a codec"],
+        &env,
+    );
+    let said = text(&out);
+    assert!(!said.contains("is not a type"), "{said}");
 }
 
 #[test]
