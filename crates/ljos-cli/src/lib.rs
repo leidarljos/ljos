@@ -64090,7 +64090,9 @@ enum Spawned {
     Started(std::process::Child, Box<std::process::Command>),
     Failed(std::io::Error),
     /// The spawn was still blocked when the wait ran out.
-    Late,
+    /// Set when the child was past its stop check and was killed, so it may
+    /// have run for a moment after exec.
+    Late(bool),
 }
 
 /// Stops a child that is still inside `cmd.spawn` when its wait runs out.
@@ -64177,7 +64179,8 @@ impl SpawnGate {
     /// Stop the child of a spawn that is still blocked.
     /// The caller must not let the helper reap that child until this returns,
     /// so the pid read here still names it.
-    fn stop_late_child(&self) {
+    /// True when the child was past its stop check and was killed.
+    fn stop_late_child(&self) -> bool {
         #[cfg(unix)]
         {
             use std::io::{Read as _, Write as _};
@@ -64186,13 +64189,13 @@ impl SpawnGate {
             if !matches!((&self.pid_read).read(&mut pid), Ok(n) if n == pid.len()) {
                 // Not forked yet, or forked and not at the hook: the child finds the stop
                 // byte there.
-                return;
+                return false;
             }
             let mut stop = [0u8; 1];
             if !matches!((&self.stop_read).read(&mut stop), Ok(1)) {
                 // The child took the stop byte, so it exits before exec and the spawn
                 // reaps it.
-                return;
+                return false;
             }
             let pid = libc::pid_t::from_ne_bytes(pid);
             // SAFETY: the child got past the hook without the stop byte.
@@ -64203,6 +64206,11 @@ impl SpawnGate {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
             }
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            false
         }
     }
 }
@@ -64246,8 +64254,7 @@ fn spawn_within(
         Err(_) => {
             // `rx` lives until this returns, so the helper cannot reap the child
             // before the stop.
-            gate.stop_late_child();
-            Spawned::Late
+            Spawned::Late(gate.stop_late_child())
         }
     }
 }
@@ -64625,9 +64632,9 @@ fn capture_child(
                     anyhow::Error::from(err).context(format!("{bin}: could not start")),
                 );
             }
-            Spawned::Late => {
-                // The wait ran out before the child reached exec.
-                // `spawn_within` stopped it there, so it did not write.
+            Spawned::Late(killed) => {
+                // The wait ran out before the spawn returned.
+                // `spawn_within` stopped the child at its hook or killed it.
                 if limit.tool_spent {
                     return settle_stall(
                         ChildStall {
@@ -64637,6 +64644,21 @@ fn capture_child(
                         true,
                         false,
                     );
+                }
+                // A killed child was past its stop check. A helper thread that
+                // runs late can leave it running after exec long enough to write,
+                // so read the ticket back as a stall after the spawn does.
+                if killed && retryable {
+                    let left = retry_budget.saturating_sub(retry_start.elapsed());
+                    let read_for = tool_bound::remaining()
+                        .map(|tool| left.min(tool))
+                        .unwrap_or(left);
+                    if tracker_write_landed(args, who.as_deref(), read_for) {
+                        return Capture::Ready(Said {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
                 }
                 let line = if retries > 0 && retryable {
                     tracker_retry_line(retries, args)
@@ -70966,7 +70988,7 @@ mod tests {
         let spawned = spawn_within(cmd, &gate, wait);
         let waited = started.elapsed();
         assert!(
-            matches!(spawned, Spawned::Late),
+            matches!(spawned, Spawned::Late(_)),
             "a spawn blocked for 2 s did not come back late"
         );
         assert!(
@@ -71017,7 +71039,7 @@ mod tests {
                 });
             }
             let spawned = spawn_within(cmd, &gate, std::time::Duration::from_millis(200));
-            if matches!(spawned, Spawned::Late) {
+            if matches!(spawned, Spawned::Late(_)) {
                 std::process::exit(0);
             }
             std::process::exit(3);
