@@ -662,11 +662,11 @@ fn the_mesh_push_entry_names_the_millisecond_limit() {
             "RST `mesh push` lacks {rst_sentence:?}"
         );
         assert!(
-            doc_text::has_sentence(&org_howto, org_sentence),
+            doc_text::has_whole_sentence(&org_howto, org_sentence),
             "Org mesh how-to lacks {org_sentence:?}"
         );
         assert!(
-            doc_text::has_sentence(&rst_howto, rst_sentence),
+            doc_text::has_whole_sentence(&rst_howto, rst_sentence),
             "RST mesh how-to lacks {rst_sentence:?}"
         );
     }
@@ -695,11 +695,11 @@ fn the_mesh_pull_entry_names_the_quoted_stop_command() {
         "RST `mesh pull` lacks {rst_sentence:?}"
     );
     assert!(
-        doc_text::has_sentence(&org_howto, org_sentence),
+        doc_text::has_whole_sentence(&org_howto, org_sentence),
         "Org mesh how-to lacks {org_sentence:?}"
     );
     assert!(
-        doc_text::has_sentence(&rst_howto, rst_sentence),
+        doc_text::has_whole_sentence(&rst_howto, rst_sentence),
         "RST mesh how-to lacks {rst_sentence:?}"
     );
 }
@@ -742,7 +742,10 @@ fn the_mesh_howto_names_the_lane_files_a_pull_reads() {
             ("RST mesh how-to", &rst_howto, rst),
             ("docs/mesh.md", &mesh_md, md),
         ] {
-            assert!(doc_text::has_sentence(text, line), "{what} lacks {line:?}");
+            assert!(
+                doc_text::has_whole_sentence(text, line),
+                "{what} lacks {line:?}"
+            );
         }
     }
 }

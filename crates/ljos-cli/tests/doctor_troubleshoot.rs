@@ -449,6 +449,11 @@ fn the_troubleshooting_registry_section_names_the_release_install() {
             Some(row.as_str()),
             "{rel}: {paragraph}"
         );
+        let rest = &paragraph[row.len()..];
+        assert!(
+            rest.is_empty() || rest.starts_with(' '),
+            "{rel}: {paragraph}"
+        );
     }
 }
 
@@ -463,6 +468,22 @@ fn a_rewrapped_sentence_is_found_in_its_paragraph() {
     );
     assert!(doc_text::has_sentence(page, "two\nthree four"));
     assert!(!doc_text::has_sentence(page, "four five"));
+    assert!(!doc_text::has_sentence(page, " \n"));
+}
+
+/// A whole sentence starts its paragraph or follows the end of another
+/// sentence, and ends at a space or at the end of the paragraph.
+#[test]
+fn a_whole_sentence_is_not_found_inside_another() {
+    let page = "Run =a=.\nIt reads\nfiles. It skips =b=.\n\n- It reads files.\n";
+    assert!(doc_text::has_whole_sentence(page, "Run =a=."));
+    assert!(doc_text::has_whole_sentence(page, "It reads files."));
+    assert!(doc_text::has_whole_sentence(page, "It skips =b=."));
+    assert!(!doc_text::has_whole_sentence(page, "Run =a"));
+    assert!(!doc_text::has_whole_sentence(page, "reads files."));
+    assert!(!doc_text::has_whole_sentence(page, "It skips"));
+    assert!(!doc_text::has_whole_sentence(page, "files. It"));
+    assert!(!doc_text::has_whole_sentence(page, ""));
 }
 
 /// A fresh `ljos doctor --check-crates` reads each seat crate from the sparse index once.
