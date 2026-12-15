@@ -11,7 +11,14 @@ Deciding whether a fragment is needed is the contributor's job.
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 A second fragment for the same number and type is `<PR number>.<type>.1.md`, then `.2`, and so on.
-Write the entry as one Markdown bullet body, one sentence per line, with no leading dash.
+Write the entry as one Markdown bullet body with no leading dash.
+All prose in this repository, changelog fragments included, is wrapped
+with `snapper -w 72`, so a fragment must pass `snapper --check -w 72`.
+Snapper starts each sentence on its own line, fills it up to 72 columns
+and carries the rest onto the next lines.
+It joins a sentence broken short by hand, and it never splits a code
+span, so a span longer than 72 columns sits on a line of its own.
+`snapper -w 72 -i <fragment>` rewraps a fragment in place.
 CI runs `towncrier build --draft --version <version>` with the version from `[workspace.package]` in `Cargo.toml`.
 A malformed name or an unknown type fails that draft.
 Towncrier 26.9.0 keys each fragment on its issue, its category and its counter.
