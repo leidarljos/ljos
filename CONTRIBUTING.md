@@ -19,14 +19,28 @@ The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 A second fragment for the same number and type is
 `<PR number>.<type>.1.md`, then `.2`, and so on.
-Write the entry as one Markdown bullet body with no leading dash.
-All prose in this repository, changelog fragments included, is wrapped
-with `snapper -w 72`, so a fragment must pass `snapper --check -w 72`.
+Write the entry as one Markdown bullet body with no leading dash, and
+end it with a full stop.
+All prose in this repository is wrapped with `snapper -w 72`, so it must
+pass `snapper --check -w 72`.
 Snapper starts each sentence on its own line, fills it up to 72 columns
 and carries the rest onto the next lines.
 It joins a sentence broken short by hand, and it never splits a code
 span, so a span longer than 72 columns sits on a line of its own.
-`snapper -w 72 -i <fragment>` rewraps a fragment in place.
+A fragment is the one exception: it is wrapped with `snapper -w 70` and
+must pass `snapper --check -w 70`.
+Towncrier puts each fragment under a `- ` bullet.
+It indents every later line by two spaces.
+A 70 column line is then 72 columns in `CHANGELOG.md`.
+`snapper -w 70 -i <fragment>` rewraps a fragment in place.
+`scripts/changelog-template.md` is the towncrier template.
+It gives an entry's pull request links a line of their own, one link to
+a line.
+Snapper puts them there after the full stop.
+The template is a Markdown code block, so the prose check leaves it
+alone.
+`python3 scripts/changelog-wrap-check.py` checks each fragment at 70
+columns and the draft at 72, and CI runs it.
 CI runs `towncrier build --draft --version <version>` with the version
 from `[workspace.package]` in `Cargo.toml`.
 A malformed name or an unknown type fails that draft.

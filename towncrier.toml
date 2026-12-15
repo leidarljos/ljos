@@ -13,8 +13,11 @@ underlines = ["", "", ""]
 # `readme`, `readme.md` and `readme.rst`, matched with `fnmatch` on the
 # lower-cased name, plus each `ignore` entry. The template basename is
 # added to that set only when `config.template` is a `str`. This file
-# loads `('towncrier.templates', 'default.md')`.
+# names `scripts/changelog-template.md`, so towncrier also skips a
+# fragment named `changelog-template.md`; `scripts/changelog-check.py`
+# does not, so never give a fragment that name.
 ignore = []
+template = "scripts/changelog-template.md"
 
 [[tool.towncrier.type]]
 directory = "feature"
