@@ -54114,7 +54114,9 @@ pub fn finish(
             // A close the claim graph answered ends the ticket, so the
             // pending claim goes with it. Left on disk, every later note on
             // the closed ticket would try to claim it again. A release
-            // removes the file on its own path.
+            // removes the file on its own path. `graph_stalled` can be set
+            // here: a holder read ran out of time, but the complete or the
+            // graph's `not found` still answered.
             if closing {
                 clear_claim_pending(issue);
             }
