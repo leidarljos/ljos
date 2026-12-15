@@ -15936,6 +15936,9 @@ pub fn arm_wall_budget() -> WallGuard {
 /// The wall name a tracker push arms around its git commands.
 const TRACKER_PUSH_WALL: &str = "tracker push";
 
+/// The wall name `ljos finish` arms around its claim graph wait.
+const FINISH_WALL: &str = "finish wall budget";
+
 /// Bound this call to `total` from now. `name` is the budget a line names
 /// when this bound cuts a wait short. An earlier bound already armed on
 /// the thread keeps its deadline and its name.
@@ -54098,7 +54101,7 @@ pub fn finish(
         // reconciles the graph. `LJOS_CALL_TIMEOUT` cuts this wait only when
         // it is shorter, and then the stall ends the process.
         GRAPH_STALL_RETURNED.with(|cell| cell.set(false));
-        let bound = arm_wall_budget_for(graph_wait, "finish wall budget");
+        let bound = arm_wall_budget_for(graph_wait, FINISH_WALL);
         let ended = if closing {
             complete_with_grant(
                 issue,
@@ -63736,10 +63739,12 @@ fn sealed_show_wait(left: std::time::Duration) -> Option<std::time::Duration> {
     }
 }
 
-/// How long one holder read may take. An armed wall or tool bound supplies
-/// that time. Otherwise the retry budget does.
+/// How long one holder read may take: one [`tracker_verb_wait`], cut to
+/// what is left of an armed wall or tool bound. A read is one call, so it
+/// does not get the retry budget of a verb that tries again.
 fn claim_read_left() -> std::time::Duration {
-    wall_left().unwrap_or_else(|| tracker_retry_budget(tracker_verb_wait()))
+    let wait = tracker_verb_wait();
+    wall_left().map_or(wait, |left| left.min(wait))
 }
 
 /// Whether the tracker shows `issue` as `STARTED` under `holder`.
@@ -63995,6 +64000,14 @@ fn output_within(
 /// Stop `child` and the process group it leads. A grandchild that kept
 /// the pipe open dies with the group, so the reader is not left waiting.
 fn stop_output_group(child: &mut std::process::Child) {
+    stop_output_group_within(child, STOP_GRACE);
+}
+
+/// [`stop_output_group`] with `grace` between the SIGTERM and the
+/// SIGKILL. The process group stop tests pass a grace longer than any
+/// scheduling delay, so a busy host that runs a trap late cannot fail
+/// them.
+fn stop_output_group_within(child: &mut std::process::Child, grace: std::time::Duration) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -64004,7 +64017,7 @@ fn stop_output_group(child: &mut std::process::Child) {
         // SAFETY: `pid` is the child's process group, started with
         // `process_group(0)`. The signal does not go to this process.
         unsafe { libc::kill(-pid, libc::SIGTERM) };
-        let until = std::time::Instant::now() + STOP_GRACE;
+        let until = std::time::Instant::now() + grace;
         while std::time::Instant::now() < until {
             if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
                 break;
@@ -64015,6 +64028,8 @@ fn stop_output_group(child: &mut std::process::Child) {
         // child itself exited.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
+    #[cfg(not(unix))]
+    let _ = grace;
     let _ = child.kill();
     reap_child(child);
 }
@@ -64202,8 +64217,8 @@ fn tool_bound_is_spent() -> bool {
 ///
 /// `call_deadline::stop` runs when `exit_cli` is set and no tool bound is armed.
 /// A thread wall that has run out, with no tool bound, passes `exit_cli`
-/// false, so the stall returns to the caller. A call cap that still fits
-/// in that wall keeps the exit.
+/// false, so the stall returns to the caller. [`cli_exits_on_stall`] says
+/// which call cap stalls inside a wall still exit.
 /// `tool_bound::mark_failed` runs when `tool_spent` is set.
 fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture {
     if tool_spent {
@@ -64219,8 +64234,12 @@ fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture 
 /// was the shared call cap.
 /// An armed tool bound returns the stall.
 /// A thread wall that has run out, with no tool bound, returns the stall
-/// to the caller. A call cap that fit in the wall when the last attempt
-/// started keeps the exit, as `clock` `FiredClock::Child` records.
+/// to the caller.
+/// Inside a finish's claim graph wall, a call cap stall exits when `clock`
+/// is `FiredClock::Child`: [`attempt_limit`] sets that when the cap was no
+/// longer than the wall left as the last attempt started.
+/// Inside any other wall, a call cap stall exits only when a whole cap is
+/// still left on that wall.
 /// A thread wall also skips the retry when `wall_left` is shorter than the
 /// wait, the minimum of the caller deadline and the call cap.
 /// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
@@ -64230,11 +64249,6 @@ fn cli_exits_on_stall(line: &str, requested: std::time::Duration, clock: FiredCl
     if tool_bound::armed() {
         return false;
     }
-    // The sitting's claim wall is shorter than the call cap, so it runs
-    // out first. The stall goes back to the caller and the sitting records
-    // its local claim. A longer wall, such as finish's, still exits when
-    // the call cap fits inside it. `call_deadline::stop` stays on the CLI
-    // path when no wall is armed.
     let cap = call_deadline::timeout();
     let wall_spent = WALL_DEADLINE.with(|cell| cell.get().is_some())
         && wall_left().is_none_or(|left| left < cap);
@@ -64245,9 +64259,15 @@ fn cli_exits_on_stall(line: &str, requested: std::time::Duration, clock: FiredCl
         return true;
     }
     // The wall left now is short by the cap just spent, so a finish wall
-    // under twice the cap would read as spent. The clock was set when the
-    // attempt started: `Child` means the cap fit inside the wall then.
-    requested >= cap && clock == FiredClock::Child
+    // under twice the cap would read as spent. A finish reads the clock
+    // set when the attempt started instead. Any other wall, such as a
+    // sitting's claim wall, keeps the stall unless a whole cap is left.
+    let finish_wall =
+        WALL_DEADLINE.with(|cell| cell.get().is_some_and(|(_, name)| name == FINISH_WALL));
+    if finish_wall {
+        return requested >= cap && clock == FiredClock::Child;
+    }
+    requested >= cap && wall_left().is_none_or(|left| left >= cap)
 }
 
 /// [`run_captured_as`] that stops the child at `deadline`. Stdout and
@@ -69795,6 +69815,100 @@ mod tests {
         assert!(wall_left().is_some_and(|left| left <= five));
     }
 
+    /// A call cap stall inside a finish's claim graph wall exits when the
+    /// cap fit in the wall as the attempt started. Inside a claim wall or
+    /// a sitting's wall the same stall exits only when a whole cap is still
+    /// left.
+    #[test]
+    fn only_a_finish_wall_exits_on_a_cap_that_fit_when_the_wait_began() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        std::env::set_var("LJOS_CALL_TIMEOUT", "3");
+        let line = "claim graph did not answer in 3s; nothing was written";
+        let asked = std::time::Duration::from_secs(180);
+        let two = std::time::Duration::from_secs(2);
+        let thirty = std::time::Duration::from_secs(30);
+        let finish = {
+            let _wall = arm_wall_budget_for(two, FINISH_WALL);
+            cli_exits_on_stall(line, asked, FiredClock::Child)
+        };
+        let finish_spent = {
+            let _wall = arm_wall_budget_for(two, FINISH_WALL);
+            cli_exits_on_stall(line, asked, FiredClock::Spent)
+        };
+        let claim = {
+            let _wall = arm_wall_budget_for(two, "claim wall budget");
+            cli_exits_on_stall(line, asked, FiredClock::Child)
+        };
+        let claim_roomy = {
+            let _wall = arm_wall_budget_for(thirty, "claim wall budget");
+            cli_exits_on_stall(line, asked, FiredClock::Child)
+        };
+        let sitting: Vec<bool> = ["sitting wall budget", "sitting claim wall budget"]
+            .into_iter()
+            .map(|name| {
+                let _wall = arm_wall_budget_for(two, name);
+                cli_exits_on_stall(line, asked, FiredClock::Child)
+            })
+            .collect();
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        assert!(finish, "a finish wall exits on a cap that fit");
+        assert!(
+            !finish_spent,
+            "a finish wall that ended the wait returns it"
+        );
+        assert!(!claim, "a claim wall under a whole cap returns the stall");
+        assert!(claim_roomy, "a claim wall with a whole cap left exits");
+        assert_eq!(
+            sitting,
+            [false, false],
+            "a sitting wall under a whole cap returns the stall"
+        );
+    }
+
+    /// One holder read waits one verb wait, not the retry budget, and an
+    /// armed wall or `LJOS_CALL_TIMEOUT` cuts it. Inside a sitting's
+    /// pre-claim read it stops at the reader's share of the wall.
+    #[test]
+    fn a_holder_read_waits_one_verb_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        for var in [
+            "LJOS_TRACKER_VERB_WAIT",
+            "LJOS_TRACKER_LOCK_WAIT",
+            "LJOS_CALL_TIMEOUT",
+        ] {
+            std::env::remove_var(var);
+        }
+        let secs = std::time::Duration::from_secs;
+        let unset = claim_read_left();
+        std::env::set_var("LJOS_TRACKER_VERB_WAIT", "4");
+        let four = claim_read_left();
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+        std::env::set_var("LJOS_CALL_TIMEOUT", "3");
+        let capped = claim_read_left();
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        let walled = {
+            let _wall = arm_wall_budget_for(secs(2), "claim wall budget");
+            claim_read_left()
+        };
+        let reserved = {
+            let budget = begin_sitting_preclaim_for(secs(10), secs(6));
+            let read = preclaim_read("holder read", claim_read_left);
+            budget.finish();
+            read
+        };
+        assert_eq!(unset, secs(TRACKER_VERB_WAIT_SECS));
+        assert_eq!(four, secs(4));
+        assert_eq!(capped, secs(3));
+        assert!(walled <= secs(2), "{walled:?}");
+        assert!(reserved <= secs(4), "{reserved:?}");
+    }
+
     /// The retry budget is twice the shorter of the verb wait and the
     /// caller's own wait, and at least 8 s, so a short ask keeps a short
     /// budget and the 180 s capture default keeps twice the verb wait.
@@ -70583,8 +70697,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // The grace here is TEST_WAIT, not STOP_GRACE. On a busy host the
+        // trap can run after 500 ms, and the SIGKILL would then fail a
+        // stop that did send its SIGTERM first. The test for a group that
+        // ignores SIGTERM keeps the 500 ms grace.
         let started = std::time::Instant::now();
-        stop_output_group(&mut child);
+        stop_output_group_within(&mut child, TEST_WAIT);
         let waited = started.elapsed();
         assert_eq!(
             std::fs::read_to_string(&mark).unwrap_or_default(),
@@ -70602,7 +70720,7 @@ mod tests {
         // A shell that exited from its trap ends the grace early. A stop
         // that sat out the whole grace did not watch for that exit.
         assert!(
-            waited < STOP_GRACE,
+            waited < TEST_WAIT,
             "the stop took {waited:?} after the shell exited"
         );
     }
@@ -70646,7 +70764,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        stop_output_group(&mut child);
+        // TEST_WAIT, as above, so a late subshell trap still runs before
+        // the SIGKILL.
+        stop_output_group_within(&mut child, TEST_WAIT);
         assert_eq!(
             std::fs::read_to_string(&mark).unwrap_or_default(),
             "TERM\n",
@@ -70709,6 +70829,12 @@ mod tests {
         // grace, and a load can only make the wait longer.
         assert!(
             waited >= std::time::Duration::from_millis(400),
+            "SIGKILL came {waited:?} after SIGTERM"
+        );
+        // A real stop holds a caller's deadline, so the grace stays short.
+        // The ceiling is loose because a load only adds to the wait.
+        assert!(
+            waited < std::time::Duration::from_secs(5),
             "SIGKILL came {waited:?} after SIGTERM"
         );
     }

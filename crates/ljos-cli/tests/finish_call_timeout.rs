@@ -16,9 +16,11 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 /// `ljos finish demo-uqy6` against a `claimdag` that sleeps, with
-/// `extra` added to the seat's environment. Returns the time it took
-/// and its stdout and stderr together.
-fn finish_with_a_sleeping_graph(extra: &[(&str, &str)]) -> (std::time::Duration, String) {
+/// `extra` added to the seat's environment. Returns the time it took,
+/// its stdout and stderr together, and its exit code.
+fn finish_with_a_sleeping_graph(
+    extra: &[(&str, &str)],
+) -> (std::time::Duration, String, Option<i32>) {
     let dir = tempfile::tempdir().unwrap();
     let tracker = dir.path().join("tracker");
     let project = tracker.join("Software/demo");
@@ -86,12 +88,12 @@ fn finish_with_a_sleeping_graph(extra: &[(&str, &str)]) -> (std::time::Duration,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    (took, text)
+    (took, text, out.status.code())
 }
 
 #[test]
 fn finish_that_runs_out_of_time_names_ljos_show() {
-    let (took, text) = finish_with_a_sleeping_graph(&[("LJOS_CALL_TIMEOUT", "1")]);
+    let (took, text, _) = finish_with_a_sleeping_graph(&[("LJOS_CALL_TIMEOUT", "1")]);
     assert!(
         took < std::time::Duration::from_secs(8),
         "finish waited {took:?}\n{text}"
@@ -108,7 +110,7 @@ fn finish_that_runs_out_of_time_names_ljos_show() {
 /// default 3 s, and the stall line names the 5 s it waited.
 #[test]
 fn a_raised_claim_graph_wait_holds_the_finish_longer() {
-    let (took, text) =
+    let (took, text, _) =
         finish_with_a_sleeping_graph(&[("LJOS_CLAIM_GRAPH_WAIT", "5"), ("LJOS_CALL_TIMEOUT", "8")]);
     assert!(text.contains("claim graph did not answer in 5s"), "{text}");
     assert!(
@@ -118,11 +120,14 @@ fn a_raised_claim_graph_wait_holds_the_finish_longer() {
 }
 
 /// A 3 s `LJOS_CALL_TIMEOUT` inside a 5 s claim graph wait, which is less
-/// than twice the timeout, still ends the finish on its stall line.
+/// than twice the timeout, still ends the finish on its stall line, and
+/// the finish exits 1. The 3s in that line, not the clock, shows the call
+/// timeout ended the wait. The clock bound only catches a hang.
 #[test]
 fn a_shorter_call_timeout_ends_a_finish_whose_graph_wait_is_under_twice_it() {
-    let (took, text) =
+    let (took, text, code) =
         finish_with_a_sleeping_graph(&[("LJOS_CLAIM_GRAPH_WAIT", "5"), ("LJOS_CALL_TIMEOUT", "3")]);
+    assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("claim graph did not answer in 3s"), "{text}");
     assert!(
         !text.contains("a later call settles the claim graph"),

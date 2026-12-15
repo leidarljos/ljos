@@ -162,15 +162,36 @@ Only a lock that is still taken after that wait leaves the write on disk, with a
 When a budget cut the wait short, the line names that budget and the ``LJOS_TRACKER_LOCK_WAIT`` it fell short of.
 
 A tracker verb waits on ``vissue`` itself for ``LJOS_TRACKER_VERB_WAIT`` seconds (15 when unset).
-That wait stops at ``LJOS_TRACKER_LOCK_WAIT``, at an armed wall or tool budget, and at ``LJOS_CALL_TIMEOUT``.
-A verb still running then is stopped, and the line names the seconds it waited, as in ``tracker did not answer in 15s; the tracker was not written, so run it again`` for a write.
+That wait stops at ``LJOS_TRACKER_LOCK_WAIT``, at an armed wall or tool budget, at ``LJOS_CALL_TIMEOUT``, and at the time left in a CLI ``ljos finish``.
+That time is ``LJOS_CALL_TIMEOUT`` counted from the start of the finish.
+A verb still running then is stopped, and the line names the seconds it waited.
+``ljos file`` gives a create one verb wait, so when nothing cuts that wait the create prints ``tracker did not answer in 15s; the tracker was not written, so run it again``.
+An update or append waits ``LJOS_CALL_TIMEOUT`` instead, 60 s when unset, unless a wall or tool budget ends sooner.
+So does the update that closes a ticket in ``ljos finish``, which runs after the claim graph wait.
+With nothing armed, its line reads ``tracker did not answer in 60s; the tracker was not written, so run it again``.
+An update tries again only when one more try still fits in its retry budget.
+That budget is twice the verb wait, or 8 s when that is longer, and the time already spent counts against it.
+With ``LJOS_CALL_TIMEOUT`` unset one more try never fits, so an update does not try again.
+``ljos note`` ends its line with ``the note was not written, so run it again`` instead.
+A verb that tried again first prints ``tracker did not answer after 1 retry`` or ``after 2 retries``.
+A ``show`` then says ``nothing was written, so run it again``, since a read changes nothing.
+A note says it may not be saved, so check ``ljos show ID`` and run the note again if it is missing.
+Any other verb says the ticket may not have changed, so check ``ljos show ID`` before you run it again.
+After a claim is stopped, or when a pending claim is tried again, ljos reads the ticket to see which seat has it.
+That read waits one verb wait at most.
 
-A sitting checks each seat binary with ``--version`` for 0.4 s, and the deed store, tracker and claim graph for 2 s each.
-On a loaded box ``LJOS_PROBE_WAIT`` sets all of those probes to that many seconds, so ``vissue --version timed out`` and ``ljos is not ready: vissue does not answer`` stop.
-``ljos finish`` waits 3 s on the claim graph, then hands the tracker back and leaves the graph for a later call; ``LJOS_CLAIM_GRAPH_WAIT`` raises that wait.
-Past that wait the finish prints the quiet-graph line or ``claim graph did not answer in 3s; a later call settles the claim graph``.
-The first says the finish is saved in the tracker; the second names the seconds of the wait.
-``LJOS_CALL_TIMEOUT`` ends the wait first only when it is shorter, and then the stall line ends the finish.
+A sitting checks each seat binary with ``--version`` for 0.4 s.
+It gives the deed store, tracker and claim graph 2 s each, and the ballot check ``vissue vote --help`` 2 s.
+``LJOS_PROBE_WAIT`` sets every one of those probes to that many seconds.
+``LJOS_CALL_TIMEOUT`` and an armed budget still cut each probe.
+Raise ``LJOS_PROBE_WAIT`` on a loaded box when a row reads ``/usr/local/bin/vissue --version timed out``, with the path the probe ran, and the summary reads ``ljos is not ready: vissue does not answer.``
+
+``ljos finish`` waits on the claim graph for ``LJOS_CLAIM_GRAPH_WAIT`` seconds, 3 when unset.
+A value of 1 or 2 shortens that wait.
+Then the finish hands the tracker back and leaves the graph for a later call.
+It prints the quiet-graph line, which says the finish is saved in the tracker, or a line that names the seconds of the wait.
+With the 3 s default that line is ``claim graph did not answer in 3s; a later call settles the claim graph``.
+A ``LJOS_CALL_TIMEOUT`` shorter than the graph wait ends the wait first, and its stall line ends the finish.
 
 A missing habitat binary
 ========================
