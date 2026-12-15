@@ -3831,6 +3831,33 @@ fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
     }
 }
 
+/// The usage line for a `claims` mix, or `None` when the command may run.
+///
+/// The missing-tracker line comes later, so in a checkout that has no
+/// tracker, `claims --mine --in-repo --root` names `--root`.
+/// The run line for a mistyped flag reads the line as typed, so it keeps
+/// `--seat NAME` and `--in-repo` in their places.
+fn claims_usage_line(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> Option<String> {
+    let typed_args = parsed_command_line();
+    let words = claims_words(args, &typed_args);
+    if let Some(typed) = unknown_claims_flag(&words) {
+        return Some(claims_flag_sentence(typed, &words, &typed_command_line()));
+    }
+    let forwarded = by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
+    if (mine || stale) && forwarded {
+        let own = if mine { "--mine" } else { "--stale" };
+        return Some(claims_mix_sentence(own, &typed_args));
+    }
+    None
+}
+
 /// The words `ljos claims` sends to `vissue claims`, with ljos's `--agent`
 /// spelled `--by`. A flag's value and every word after `--` go as typed.
 fn claims_forward_words(args: &[String]) -> Vec<String> {
@@ -5486,6 +5513,7 @@ fn mcp_serve_args() -> Option<Vec<std::ffi::OsString>> {
 /// `--seat` that comes after the command, because there it filters.
 /// The command is the first word that is not a flag or the name after
 /// `--seat`, so `ljos --seat ada log --seat bob` keeps `--seat bob`.
+/// Flags end at `--`, so a `--seat` after it stays.
 fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi::OsString>) {
     let mut command_at = None;
     let mut seat_name = false;
@@ -5515,6 +5543,10 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
     let mut index = 1;
     while index < args.len() {
         let arg = args[index].to_string_lossy();
+        if arg == "--" {
+            kept.extend_from_slice(&args[index..]);
+            break;
+        }
         let after = command_at.is_some_and(|at| index > at);
         let steal = !(keep_later && after) && (arg == "--seat" || arg.starts_with("--seat="));
         if steal {
@@ -5533,6 +5565,36 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
         index += 1;
     }
     (seat, kept)
+}
+
+/// Take `--seat NAME` and then `--in-repo` off the command line.
+/// `main` parses what this leaves, and the claims scan reads the same.
+fn take_process_flags(
+    args: &[std::ffi::OsString],
+) -> (Option<String>, bool, Vec<std::ffi::OsString>) {
+    let (seat, args) = take_seat_flag(args);
+    let (in_repo, args) = take_in_repo_flag(&args);
+    (seat, in_repo, args)
+}
+
+/// The words after the program name as the parser reads them.
+/// The flags [`take_process_flags`] takes are already gone.
+fn parsed_command_line() -> Vec<String> {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let (_, _, args) = take_process_flags(&raw);
+    args.iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The words after the program name as typed, with `--seat NAME` and
+/// `--in-repo` still in them.
+fn typed_command_line() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Pull `--in-repo` off the command line so any tracker verb can explicitly
@@ -6406,8 +6468,7 @@ fn run_command() -> Result<()> {
         return Ok(());
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let (seat_flag, args) = take_seat_flag(&raw);
-    let (in_repo_flag, args) = take_in_repo_flag(&args);
+    let (seat_flag, in_repo_flag, args) = take_process_flags(&raw);
     if in_repo_flag {
         std::env::set_var("LJOS_IN_REPO", "1");
         std::env::set_var("VISSUE_IN_REPO", "1");
@@ -6454,6 +6515,25 @@ fn run_command() -> Result<()> {
             std::process::exit(err.exit_code());
         }
     };
+    // A claims mix is a bad invocation.
+    // Name it before a missing in-repo tracker is required, so
+    // `claims --mine --in-repo --root` names `--root` in a checkout that has
+    // no tracker.
+    if let Cmd::Claims {
+        mine,
+        stale,
+        by,
+        agent,
+        project,
+        args,
+        ..
+    } = &cmd
+    {
+        if let Some(line) = claims_usage_line(*mine, *stale, by, agent, project, args) {
+            ljos_cli::say!("{line}");
+            std::process::exit(USAGE_STATUS);
+        }
+    }
     if in_repo_flag
         && !matches!(
             cmd,
@@ -8263,24 +8343,16 @@ fn run_command() -> Result<()> {
             project,
             args,
         } => {
-            // The words after the known flags go to `vissue claims`. A flag
-            // it does not take printed vissue's usage page and exited 1. clap
-            // drops a `--` in front of those words, so the check reads it
-            // back from the command line. The forward below sends `args`.
-            let typed_args: Vec<String> = std::env::args_os()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            let words = claims_words(&args, &typed_args);
-            if let Some(typed) = unknown_claims_flag(&words) {
-                ljos_cli::say!("{}", claims_flag_sentence(typed, &words, &typed_args));
-                std::process::exit(USAGE_STATUS);
-            }
-            let forwarded =
-                by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
-            if (mine || stale) && forwarded {
-                let own = if mine { "--mine" } else { "--stale" };
-                ljos_cli::say!("{}", claims_mix_sentence(own, &typed_args));
+            // The words after the known flags go to `vissue claims`.
+            // A flag it does not take printed vissue's usage page and exited 1.
+            // clap drops a `--` in front of those words, so the check reads it back
+            // from the line clap parsed.
+            // A `--seat NAME` or `--in-repo` after the command is gone from that line.
+            // The run line for a mistyped flag reads them back from the line as typed.
+            // The same line is printed before the missing-tracker exit.
+            // The forward below sends `args`.
+            if let Some(line) = claims_usage_line(mine, stale, &by, &agent, &project, &args) {
+                ljos_cli::say!("{line}");
                 std::process::exit(USAGE_STATUS);
             }
             if mine {
@@ -10656,6 +10728,54 @@ mod seat_flag {
             )
         );
     }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn a_seat_after_the_separator_stays() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            take(&["ljos", "claims", "--", "--seat", "ada"]),
+            (None, words(&["ljos", "claims", "--", "--seat", "ada"]))
+        );
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "claims", "--", "--seat=bob"]),
+            (
+                Some("ada".to_string()),
+                words(&["ljos", "claims", "--", "--seat=bob"])
+            )
+        );
+    }
+
+    #[test]
+    fn the_process_flags_come_off_after_the_command_too() {
+        let _env_read = crate::test_env_read_lock();
+        let typed = [
+            "ljos",
+            "claims",
+            "--mine",
+            "--seat",
+            "ada",
+            "--in-repo",
+            "--root",
+        ];
+        let raw: Vec<std::ffi::OsString> = typed.iter().map(Into::into).collect();
+        let (seat, in_repo, kept) = take_process_flags(&raw);
+        let kept: Vec<String> = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            (seat, in_repo, kept),
+            (
+                Some("ada".to_string()),
+                true,
+                words(&["ljos", "claims", "--mine", "--root"])
+            )
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11008,6 +11128,19 @@ mod usage_hint {
             mix("--mine", &["--seat", "claims", "claims", "--mine", "--root"]),
             "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
         );
+        // `--seat=NAME` and `--in-repo` take no next word.
+        // `--json` is ljos's own, so each line names `--root`.
+        for typed in [
+            &["--seat=claims", "claims", "--mine", "--root"][..],
+            &["--in-repo", "claims", "--mine", "--root"],
+            &["claims", "--mine", "--json", "--root"],
+        ] {
+            assert_eq!(
+                mix("--mine", typed),
+                "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.",
+                "{typed:?}"
+            );
+        }
 
         let sent = |args: &[&str]| claims_forward_words(&words(args));
         assert_eq!(sent(&["--agent", "ada"]), words(&["--by", "ada"]));

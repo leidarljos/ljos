@@ -474,8 +474,45 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
     ),
     (
+        &["claims", "--mine", "--seat", "ada", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--seat", "ada", "--mine", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--mine", "--in-repo", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--mine", "--json", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["--seat=claims", "claims", "--mine", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["--in-repo", "claims", "--mine", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
         &["claims", "--no-rote=/x"],
         "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`.\n",
+    ),
+    // The run line keeps `--in-repo` and `--seat` in their places.
+    (
+        &["claims", "--no-rote", "--in-repo"],
+        "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route --in-repo`.\n",
+    ),
+    (
+        &["claims", "--seat", "ada", "--no-rote", "--in-repo"],
+        "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --seat <value> --no-route --in-repo`.\n",
+    ),
+    (
+        &["--in-repo", "--seat=ada", "claims", "--no-rote"],
+        "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos --in-repo --seat=<value> claims --no-route`.\n",
     ),
 ];
 
@@ -712,6 +749,8 @@ fn claims_ends_the_flag_check_at_the_separator() {
             "claims --prefix -- --bogus",
         ),
         (&["claims", "--", "--by", "ada"], "claims --by ada"),
+        // Flags end at `--`, so ljos does not take this `--seat`.
+        (&["claims", "--", "--seat", "ada"], "claims --seat ada"),
     ] {
         let out = run(dir.path(), args, &[("PATH", &path)]);
         let said = text(&out);
