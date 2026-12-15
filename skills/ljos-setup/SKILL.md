@@ -5,13 +5,16 @@ description: Install the ljos programs and check they answer. Use when a hook or
 
 # Set up ljos
 
-The plugin brings the hooks, the tool server entry, the skills and the rules.
+The plugin brings the hooks, the tool server entry, the skills and the
+rules.
 Those parts call the ljos programs, which you install once per machine.
 Check the programs first.
 
-1. Check what is there: `ljos doctor`. If `ljos` is not found, go to step 2.
+1. Check what is there: `ljos doctor`.
+   If `ljos` is not found, go to step 2.
    If every required row says `ok`, stop: the seat is ready.
-2. Install the programs. Prefer prebuilt binaries:
+2. Install the programs.
+   Prefer prebuilt binaries:
 
    ```
    cargo binstall --locked ljos packset packset-embed vissue-cli vissue-mcp deedar-cli claimdag-cli ljos-policyd ljos-consensus
@@ -26,8 +29,11 @@ Check the programs first.
 4. Tell the person to start a new chat, or reload the window, so the hooks and
    the tool server pick up the programs.
 
-`ljos onboard`, bare or with `--harness cursor`, sees this plugin and leaves
-the editor harness to it. The plugin already registers the hooks and the tool server, so
-onboarding writes nothing to `~/.cursor/hooks.json` and each hook runs once.
+`ljos onboard`, bare or with `--harness cursor`, sees this plugin and
+leaves the editor harness to it.
+The plugin already registers the hooks and the tool server, so
+onboarding writes nothing to `~/.cursor/hooks.json` and each hook runs
+once.
 
-The binaries go to `~/.cargo/bin`. The plugin also looks in `~/.local/bin`.
+The binaries go to `~/.cargo/bin`.
+The plugin also looks in `~/.local/bin`.
