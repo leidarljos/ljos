@@ -410,6 +410,164 @@ fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
     }
 }
 
+/// A close whose holder read stalls and whose `claimdag complete` answers
+/// removes the pending file and prints no `claim-pending:` line.
+///
+/// The first `claimdag get` answers and every later one sleeps. Under the
+/// tool bound, the 1 s call cap returns the holder read's stall, so the
+/// finish answers `Ok` with its claim graph wait line. The complete still
+/// ran, so the claim graph ended the claim.
+#[test]
+fn a_close_whose_holder_read_stalls_drops_the_pending_claim() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    let home = root.path().join("home");
+    let run = root.path().join("run");
+    for dir in [&bin, &home, &run] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let tracker = root.path().join("tracker");
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    std::fs::create_dir_all(layout.projects_dir()).unwrap();
+    vissue_core::ops::create(&layout, "probe", "close the probe", Default::default()).unwrap();
+    let issues = layout.project_issues_path("probe");
+    let issue = vissue_core::IssueDoc::parse_file("probe", &issues)
+        .unwrap()
+        .headings[0]
+        .id
+        .clone();
+    let org = std::fs::read_to_string(&issues)
+        .unwrap()
+        .replacen("* TODO ", "* STARTED ", 1);
+    let end = org.find(":END:").expect("properties");
+    let org = format!(
+        "{}:CLAIMED_BY: saddle\n:END:\n:LOGBOOK:\n- Claimed by saddle [2026-12-06 Sun 18:00]\n:END:\n{}",
+        &org[..end],
+        &org[end + ":END:".len()..]
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&issues, org).unwrap();
+    let log = root.path().join("calls.log");
+    let answered = root.path().join("answered");
+    script(
+        &bin,
+        "vissue",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  *) exit 0 ;;\nesac\n",
+            tracker.display()
+        ),
+    );
+    script(
+        &bin,
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{log}'\ncase \"$1\" in\n  get)\n    if [ -e '{answered}' ]; then sleep 5; fi\n    touch '{answered}'\n    echo 'gen=1' ;;\n  complete) echo 'gen=2 status done' ;;\n  list) echo '[]' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+            log = log.display(),
+            answered = answered.display(),
+        ),
+    );
+    script(&bin, "deedar", "#!/bin/sh\necho head\n");
+    crate::disarm_wall();
+    tool_bound::disarm();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("XDG_STATE_HOME", home.join(".state"));
+        std::env::set_var("XDG_DATA_HOME", home.join(".data"));
+        std::env::set_var("XDG_RUNTIME_DIR", &run);
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::remove_var("ISSUE_ROOT");
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::remove_var("LJOS_PROJECT");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        std::env::set_var("LJOS_HOOKD", "off");
+        std::env::set_var("LJOS_LEASE_SECS", "0");
+        std::env::set_var("LJOS_USER_RULES_SYNC", "off");
+        std::env::set_var("PACKSET_URL", "off");
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    git(&tracker, &["init", "-q", "-b", "main"]);
+    git(&tracker, &["config", "user.email", "seat@example.invalid"]);
+    git(&tracker, &["config", "user.name", "seat"]);
+    git(&tracker, &["config", "commit.gpgsign", "false"]);
+    git(&tracker, &["config", "core.hooksPath", "/dev/null"]);
+    git(&tracker, &["add", "."]);
+    git(&tracker, &["commit", "-q", "-m", "seed"]);
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("LJOS_SEAT", "clerk");
+    }
+    super::seat_roster::add("clerk").unwrap();
+    super::seat_roster::add("saddle").unwrap();
+    super::seat_roster::grant(
+        "saddle",
+        &format!("close={issue}"),
+        &format!("yes saddle may close {issue}"),
+        "2026-12-06T00:00:00Z",
+        "clerk",
+        None,
+    )
+    .unwrap();
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("LJOS_SEAT", "saddle");
+        std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+        std::env::set_var("LJOS_CLAIM_GRAPH_WAIT", "10");
+    }
+    let pending = run.join("ljos").join("claim-pending").join(&issue);
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&pending, "carol\ntracker did not answer in 4s\n").unwrap();
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let started = Instant::now();
+    let result = super::finish(
+        &issue,
+        "done",
+        None,
+        None,
+        false,
+        0.5,
+        "saddle",
+        Some(1),
+        true,
+        false,
+        Width::FIXED,
+    );
+    let elapsed = started.elapsed();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let said = result.unwrap_or_else(|err| panic!("the close failed: {err:#}\n{calls}"));
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "finish held for {elapsed:?}\n{said}"
+    );
+    assert_eq!(
+        calls.lines().filter(|line| *line == "complete").count(),
+        1,
+        "the close did not complete the node\n{calls}\n{said}"
+    );
+    assert!(
+        said.contains("claim graph did not answer in 10s"),
+        "the holder read did not stall\n{calls}\n{said}"
+    );
+    assert!(!pending.exists(), "the close left the pending file\n{said}");
+    assert!(
+        !said.contains("claim-pending:"),
+        "the answer names a claim the close removed\n{said}"
+    );
+}
+
 /// A timed-out `vissue note` on a sealed ticket reads the ticket back with
 /// `vissue show`. That show is stopped before the call returns. A show
 /// left running would wait the call cap with no tool bound and then exit
