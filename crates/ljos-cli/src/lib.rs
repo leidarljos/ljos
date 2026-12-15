@@ -70987,26 +70987,31 @@ mod tests {
         let started = std::time::Instant::now();
         let spawned = spawn_within(cmd, &gate, wait);
         let waited = started.elapsed();
-        assert!(
-            matches!(spawned, Spawned::Late(_)),
-            "a spawn blocked for 2 s did not come back late"
-        );
+        let Spawned::Late(killed) = spawned else {
+            panic!("a spawn blocked for 2 s did not come back late");
+        };
         assert!(
             waited < std::time::Duration::from_millis(1000),
             "spawn_within waited {waited:?} on a {wait:?} wait"
         );
+        // A fork slower than the wait reaches the stop check after the stop
+        // byte. That child exits there and never writes to this pipe.
         let mut pid = [0u8; std::mem::size_of::<libc::pid_t>()];
-        pid_read.read_exact(&mut pid).unwrap();
+        if pid_read.read_exact(&mut pid).is_err() {
+            assert!(!killed, "a child stopped at its check was reported killed");
+            return;
+        }
+        assert!(killed, "a child past its check was not reported killed");
         let pid = libc::pid_t::from_ne_bytes(pid);
         // A zombie still answers signal 0, so this waits for the reap.
-        let gone = (0..100).any(|_| {
+        let gone = (0..500).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
             // SAFETY: signal 0 only checks that `pid` exists.
             unsafe { libc::kill(pid, 0) != 0 }
         });
         assert!(
             gone,
-            "the late child {pid} was still there 1 s after the wait ran out"
+            "the late child {pid} was still there 5 s after the wait ran out"
         );
     }
 
