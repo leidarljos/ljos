@@ -651,16 +651,9 @@ fn a_finish_whose_release_drops_the_pending_claim_prints_no_pending_line() {
     );
 }
 
-/// A closing finish leaves the pending file where it was, so the retry's
-/// `claim-pending:` line stays in the answer.
-///
-/// The file names `carol` and the tracker shows `saddle`, so the retry is
-/// refused and writes the file again. Completing the node does not remove
-/// it.
-#[test]
-fn a_close_that_keeps_the_pending_claim_prints_the_pending_line() {
-    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
-    started_under(&board, "saddle");
+/// Make the board a git checkout and give `saddle` a standing grant to
+/// close its ticket, so `ljos finish --close` reaches the claim graph.
+fn grant_close(board: &Board) {
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.email", "seat@example.invalid"],
@@ -707,6 +700,19 @@ fn a_close_that_keeps_the_pending_claim_prints_the_pending_line() {
         let (out, _) = board.ljos_env(&args, &[("LJOS_SEAT", seat)]);
         assert!(out.status.success(), "{args:?}\n{}", text_of(&out));
     }
+}
+
+/// A close the claim graph answers removes the pending file, so the
+/// retry's `claim-pending:` line is left out of the answer and later notes
+/// on the closed ticket do not claim it again.
+///
+/// The file names `carol` and the tracker shows `saddle`, so the retry is
+/// refused and writes the file again before the close.
+#[test]
+fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    grant_close(&board);
     let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
     let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
     let said = text_of(&finish);
@@ -715,13 +721,45 @@ fn a_close_that_keeps_the_pending_claim_prints_the_pending_line() {
         "finish waited {took:?}\n{said}"
     );
     assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!pending.exists(), "the close left the pending file\n{said}");
     assert!(
-        pending.exists(),
-        "the close removed the pending file\n{said}"
+        !said.contains("claim-pending:"),
+        "the answer names a claim the close removed\n{said}"
     );
+}
+
+/// A close the claim graph refuses leaves the ticket open, so the pending
+/// file stays for the next call to retry.
+///
+/// The claim graph gives a generation and then refuses the complete. That
+/// is an answer and not a stall, so the finish fails off the quiet-graph
+/// path.
+#[test]
+fn a_close_the_claim_graph_refuses_keeps_the_pending_claim() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    grant_close(&board);
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=1' ;;\n  complete) echo 'claimdag: stale generation' >&2; exit 1 ;;\n  list) echo '[]' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
     assert!(
-        said.contains("claim-pending:"),
-        "the answer dropped the claim still pending\n{said}"
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(!finish.status.success(), "{said}\n{}", board.org());
+    assert!(
+        said.contains("was not completed"),
+        "the close failed before the claim graph\n{said}"
+    );
+    let kept = std::fs::read_to_string(&pending).unwrap_or_default();
+    assert!(
+        kept.starts_with("carol\n"),
+        "the refused close removed the pending file\n{said}"
     );
 }
 

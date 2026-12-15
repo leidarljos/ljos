@@ -54110,7 +54110,16 @@ pub fn finish(
     };
     let graph_stalled = GRAPH_STALL_RETURNED.with(|cell| cell.replace(false));
     let (ended, graph_quiet) = match ended {
-        Ok(done) => (done, false),
+        Ok(done) => {
+            // A close the claim graph answered ends the ticket, so the
+            // pending claim goes with it. Left on disk, every later note on
+            // the closed ticket would try to claim it again. A release
+            // removes the file on its own path.
+            if closing {
+                clear_claim_pending(issue);
+            }
+            (done, false)
+        }
         Err(e) if finish_graph_quiet(&e) => {
             // Clearing the stored failure lets the rest of this finish,
             // including `outcome`, run.
