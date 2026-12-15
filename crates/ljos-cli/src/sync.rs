@@ -226,8 +226,10 @@ pub fn cloud_identity_path() -> PathBuf {
 const AGE_BECH32: &[u8] = b"QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
 
 /// Whether `text` is an age identity file: comments, blank lines, and one
-/// or more `AGE-SECRET-KEY-1` lines. The payload length is the X25519
-/// identity `age` writes today.
+/// or more identity lines. A line is `AGE-SECRET-KEY-1` (X25519) or
+/// `AGE-SECRET-KEY-PQ-1` (the post-quantum hybrid key that `age-keygen`
+/// writes by default from age 1.4.0), then a payload of the length `age`
+/// writes today. Both payloads are a 32-byte secret.
 #[must_use]
 pub(crate) fn age_identity(text: &str) -> bool {
     if text.len() > 8192 || text.contains('\0') {
@@ -239,7 +241,10 @@ pub(crate) fn age_identity(text: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(rest) = line.strip_prefix("AGE-SECRET-KEY-1") else {
+        let Some(rest) = line
+            .strip_prefix("AGE-SECRET-KEY-PQ-1")
+            .or_else(|| line.strip_prefix("AGE-SECRET-KEY-1"))
+        else {
             return false;
         };
         if !(58..=96).contains(&rest.len()) || !rest.bytes().all(|b| AGE_BECH32.contains(&b)) {
@@ -8685,6 +8690,17 @@ mod tests {
         assert!(!age_identity("# only a comment\n"));
         assert!(!age_identity(&format!("{line}\nnot a key\n")));
         assert!(!age_identity(&format!("{line}\0\n")));
+        let pq = format!("AGE-SECRET-KEY-PQ-1{}", "Q".repeat(58));
+        assert!(age_identity(&format!(
+            "# created: 2026-12-01T14:22:00Z\n# public key: age1pq1example\n{pq}\n"
+        )));
+        assert!(age_identity(&format!("{line}\n{pq}\n")));
+        assert!(!age_identity(&pq.to_lowercase()));
+        assert!(!age_identity("AGE-SECRET-KEY-PQ-1\n"));
+        assert!(!age_identity(&format!(
+            "AGE-SECRET-KEY-PQ-{}\n",
+            "Q".repeat(58)
+        )));
     }
 
     #[test]

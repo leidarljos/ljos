@@ -5878,8 +5878,12 @@ mod tests {
         .unwrap();
         assert!(matches!(got, PackTake::Unchanged(1)), "{got:?}");
 
+        // The probe that answers comes after two refused probes and pauses
+        // of 250 ms and 500 ms. A 1 s wait left 250 ms for both refused
+        // probes, and a loaded macOS runner spent more, so the wait ran out.
+        // The wait is 5 s, and the answer still ends it at the third probe.
         unsafe {
-            std::env::set_var("LJOS_EXPORT_WAIT", "1");
+            std::env::set_var("LJOS_EXPORT_WAIT", "5");
         }
         let mut left = 2;
         let mut probe = move || {

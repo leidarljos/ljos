@@ -724,10 +724,6 @@ fn a_spent_wall_starts_no_sealed_show() {
     assert_eq!(tool_bound::timeout_line(), "spent-wall probe timed out");
 }
 
-/// `capture_child` reads `remaining` once before `attempt_limit` and once inside it.
-/// The next read is the post-wait check.
-const CREATE_POST_WAIT_READ: usize = 3;
-
 /// `output_within` skips the shared-cap read when the request is under the call cap.
 /// `attempt_limit` then reads `remaining` once.
 /// The next read is the post-wait check.
@@ -792,10 +788,11 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
 
     let _bound = tool_bound::arm(Duration::from_secs(30));
     let ticket = tool_bound::ticket().expect("armed");
-    // The marker is written after spawn, which is after `attempt_limit`.
-    // `hold_after` waits on the post-wait read until `expire` runs.
-    // `remaining` then reads zero from that flag.
-    ticket.hold_after(CREATE_POST_WAIT_READ);
+    // The marker is written after spawn. Until it exists, reads keep the
+    // clock, as the `attempt_limit` read before the spawn does.
+    // Once it exists, a read waits until `expire` runs, and `remaining`
+    // then reads zero from that flag.
+    ticket.hold_once_file(&marker);
     let watcher = expire_on_marker(&marker, ticket);
     let started = Instant::now();
     let err = super::run_captured_within(
