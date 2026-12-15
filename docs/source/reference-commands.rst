@@ -386,6 +386,7 @@ A test fails when this list and the binary differ.
    # proseguard:off
 
 .. BEGIN ljos-help-flags
+
 accept --at --quote --via
 agents --dry-run --harness
 ask

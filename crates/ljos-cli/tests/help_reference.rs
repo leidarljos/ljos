@@ -203,6 +203,11 @@ fn write_marked(path: &std::path::Path, begin: &str, end: &str, body: &str) {
     let mut next = String::new();
     next.push_str(&text[..start]);
     next.push('\n');
+    // docutils warns when a reStructuredText comment runs into the text
+    // under it, so the list starts after a blank line.
+    if begin.starts_with("..") {
+        next.push('\n');
+    }
     next.push_str(body);
     if !body.ends_with('\n') {
         next.push('\n');

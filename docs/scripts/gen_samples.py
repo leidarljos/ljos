@@ -53,6 +53,13 @@ SAMPLE_FILES = (
     ROOT / "docs/orgmode/reference-help.org",
     ROOT / "docs/source/reference-help.rst",
 )
+# The pty wraps each sample at 80 columns, and the scratch paths are
+# replaced after that, so a path's length moves the breaks.
+# With a scratch home under /tmp, the `file:` line of `ljos file` and
+# the receive check line up to "says" are each exactly 80 columns, as
+# the committed samples have them.
+# A longer TMPDIR breaks both lines earlier.
+SCRATCH_ROOT = "/tmp"
 LONGMEMEVAL_FILES = (
     ROOT / "docs/orgmode/explanation.org",
     ROOT / "docs/source/explanation.rst",
@@ -1691,6 +1698,8 @@ def main() -> int:
     parser.add_argument("--no-build", action="store_true", help="do not build ljos when it is missing")
     args = parser.parse_args()
     sys.dont_write_bytecode = True
+    if os.path.isdir(SCRATCH_ROOT):
+        tempfile.tempdir = SCRATCH_ROOT
     check_longmemeval()
     ljos = find_ljos(build=not args.no_build)
     if ljos is None:
