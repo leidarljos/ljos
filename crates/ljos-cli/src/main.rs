@@ -3723,24 +3723,43 @@ const CLAIMS_OWN_FLAGS: [&str; 3] = ["--mine", "--stale", "--days"];
 /// The flags `vissue claims` takes that `ljos claims` does not name itself.
 const VISSUE_CLAIMS_ONLY: [&str; 3] = ["--root", "--prefix", "--no-route"];
 
+/// The flags of [`VISSUE_CLAIMS_ONLY`] that take no value.
+const VISSUE_CLAIMS_BARE: [&str; 1] = ["--no-route"];
+
 /// The line for a word of `words` that `vissue claims` would refuse.
 ///
 /// clap passes every word from the first one it does not know on to
 /// vissue, so `--mine`, `--stale` or `--days` after a vissue flag lands
 /// there. That flag is ljos's own, so the line says it does not go with
-/// the vissue flag rather than that claims has no such flag. It never
-/// names `--agent`, which the forward sends to vissue as `--by`. Any other
-/// word gets the mistyped-flag line, with the flags only vissue takes
-/// among the ones the closest is picked from.
+/// the vissue flag rather than that claims has no such flag. It skips
+/// `--agent` and the value after it, as the forward sends `--agent` to
+/// vissue as `--by`, and it stops at `--`, even a `--` in the place of
+/// that value, as vissue reads it as the separator. Any other word gets
+/// the mistyped-flag line, which picks the closest from the flags of
+/// claims and the ones only vissue takes.
 fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) -> String {
     if CLAIMS_OWN_FLAGS.contains(&flag_name(typed)) {
         let own = flag_shown(typed);
-        let passed = words.iter().find(|word| {
-            word.starts_with('-')
-                && *word != "--"
-                && flag_name(word) != "--agent"
-                && vissue_claims_flag(word)
-        });
+        let mut rest = words.iter();
+        let mut passed = None;
+        while let Some(word) = rest.next() {
+            if word == "--" {
+                break;
+            }
+            if !word.starts_with('-') || !vissue_claims_flag(word) {
+                continue;
+            }
+            if flag_name(word) != "--agent" {
+                passed = Some(word);
+                break;
+            }
+            if claims_flag_takes_value(word) {
+                match rest.next() {
+                    Some(value) if value != "--" => {}
+                    _ => break,
+                }
+            }
+        }
         return match passed {
             Some(word) => format!(
                 "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
@@ -3751,7 +3770,79 @@ fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) ->
             ),
         };
     }
-    flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY)
+    flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY, &VISSUE_CLAIMS_BARE)
+}
+
+/// The line for `--mine` or `--stale` given with a word that goes to
+/// `vissue claims`. It names the first word of `typed` after `claims`
+/// that is not a flag of ljos's own: `--agent` as typed, a flag vissue
+/// takes as one passed to vissue, and anything else as the words passed.
+/// A `--` in the place of the value of `--days` ends the scan, as it
+/// does in the scan of `claims_flag_sentence`.
+fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
+    let start = typed
+        .iter()
+        .position(|word| word == "claims")
+        .map_or(0, |at| at + 1);
+    let mut words = typed[start..].iter();
+    let mut first = None;
+    while let Some(word) = words.next() {
+        let name = flag_name(word);
+        if name == "--days" && name.len() == word.len() {
+            match words.next() {
+                Some(value) if value != "--" => continue,
+                _ => break,
+            }
+        }
+        if CLAIMS_OWN_FLAGS.contains(&name) || name == "--json" {
+            continue;
+        }
+        first = Some(word);
+        break;
+    }
+    match first {
+        Some(word) if flag_name(word) == "--agent" => {
+            format!("ljos: claims {own} does not go with --agent, so drop one of them.")
+        }
+        Some(word) if word != "--" && word.starts_with('-') && vissue_claims_flag(word) => {
+            format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            )
+        }
+        _ => format!(
+            "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+        ),
+    }
+}
+
+/// The words `ljos claims` sends to `vissue claims`, with ljos's `--agent`
+/// spelled `--by`. A flag's value and every word after `--` go as typed.
+fn claims_forward_words(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut value = false;
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            out.push(arg.clone());
+        } else if arg == "--" {
+            literal = true;
+            value = false;
+            out.push(arg.clone());
+        } else if value {
+            value = false;
+            out.push(arg.clone());
+        } else {
+            value = arg.starts_with('-') && claims_flag_takes_value(arg);
+            out.push(match arg.as_str() {
+                "--agent" => "--by".to_string(),
+                a => a
+                    .strip_prefix("--agent=")
+                    .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
+            });
+        }
+    }
+    out
 }
 
 fn command_sentence(typed: &str, args: &[String]) -> String {
@@ -3793,15 +3884,17 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
 }
 
 fn flag_sentence(typed: &str, args: &[String]) -> String {
-    flag_sentence_with(typed, args, &[])
+    flag_sentence_with(typed, args, &[], &[])
 }
 
 /// [`flag_sentence`], with `more` added to the flags the closest one is
 /// picked from. `ljos claims` adds the flags only `vissue claims` takes.
-fn flag_sentence_with(typed: &str, args: &[String], more: &[&str]) -> String {
+/// A closest flag in `bare` takes no value, so the line drops a `=value`
+/// typed with the mistyped flag.
+fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
-    let bare = flag_name(typed).trim_start_matches('-').to_string();
+    let stem = flag_name(typed).trim_start_matches('-').to_string();
     let mut flags = here.flags.clone();
     flags.extend(more.iter().map(|flag| (*flag).to_string()));
     let names = flag_names(&flags);
@@ -3824,10 +3917,24 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str]) -> String {
         }
     }
     let shown = flag_shown(typed);
-    match closest(&bare, &names) {
+    match closest(&stem, &names) {
         Some(name) => {
             let flag = flag_text(typed, name, &flags);
-            let rewritten = rewrite_arg(args, typed, flag, &here.at);
+            let rewritten = if bare.contains(&flag) {
+                let plain: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        if arg == typed {
+                            flag_name(arg).to_string()
+                        } else {
+                            arg.clone()
+                        }
+                    })
+                    .collect();
+                rewrite_arg(&plain, flag_name(typed), flag, &here.at)
+            } else {
+                rewrite_arg(args, typed, flag, &here.at)
+            };
             format!(
                 "ljos: {where_} has no flag {shown}, and the closest is {flag}, so run `{rewritten}`."
             )
@@ -8150,9 +8257,9 @@ fn run_command() -> Result<()> {
             let forwarded =
                 by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
             if (mine || stale) && forwarded {
-                bail!(
-                    "claims: --by and -p belong to `vissue claims`, so drop them with --mine and --stale"
-                );
+                let own = if mine { "--mine" } else { "--stale" };
+                ljos_cli::say!("{}", claims_mix_sentence(own, &typed_args));
+                std::process::exit(USAGE_STATUS);
             }
             if mine {
                 if json {
@@ -8179,15 +8286,7 @@ fn run_command() -> Result<()> {
                 return Ok(());
             }
             // vissue names the holder filter `--by`; `--agent` is ljos's word.
-            let mapped: Vec<String> = args
-                .iter()
-                .map(|a| match a.as_str() {
-                    "--agent" => "--by".to_string(),
-                    a => a
-                        .strip_prefix("--agent=")
-                        .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
-                })
-                .collect();
+            let mapped = claims_forward_words(&args);
             let mut argv = vec!["claims".to_string()];
             if json {
                 argv.push("--json".to_string());
@@ -10777,6 +10876,87 @@ mod usage_hint {
         // Only claims picks from the vissue flags.
         let ready = flag_sentence("--rot", &words(&["ready", "--rot"]));
         assert!(!ready.contains("--root"), "{ready}");
+    }
+
+    #[test]
+    fn claims_lines_skip_values_and_name_what_was_typed() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        let passed =
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.";
+        // The word after `--agent` is its value.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "--json", "--mine"]),
+            passed
+        );
+        assert_eq!(line("--mine", &["demo", "--agent=ada", "--mine"]), passed);
+        // `--by` goes to vissue as typed, so the line names it.
+        assert_eq!(
+            line("--mine", &["demo", "--by", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --by, which is passed to vissue claims, so drop one of them."
+        );
+        // The scan stops at `--`.
+        assert_eq!(line("--mine", &["demo", "--mine", "--", "--root"]), passed);
+        // A `--` where the value of `--agent` goes is the separator, not
+        // the value, so the scan stops there too.
+        assert_eq!(
+            line("--mine", &["demo", "--mine", "--agent", "--", "--root"]),
+            passed
+        );
+        assert_eq!(
+            line(
+                "--mine",
+                &["demo", "--mine", "--agent", "ada", "--", "--root"]
+            ),
+            passed
+        );
+
+        let mix = |own: &str, typed: &[&str]| claims_mix_sentence(own, &words(typed));
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --agent, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "3", "-p", "demo"]),
+            "ljos: claims --stale does not go with -p, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "--", "--root"]),
+            "ljos: claims --stale does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "demo"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+
+        let sent = |args: &[&str]| claims_forward_words(&words(args));
+        assert_eq!(sent(&["--agent", "ada"]), words(&["--by", "ada"]));
+        assert_eq!(
+            sent(&["--agent=ada", "--json"]),
+            words(&["--by=ada", "--json"])
+        );
+        assert_eq!(
+            sent(&["--prefix", "--agent"]),
+            words(&["--prefix", "--agent"])
+        );
+        assert_eq!(
+            sent(&["--root", "/x", "--", "--agent"]),
+            words(&["--root", "/x", "--", "--agent"])
+        );
+
+        assert_eq!(
+            line("--no-rote=/x", &["--no-rote=/x"]),
+            "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`."
+        );
     }
 
     #[test]

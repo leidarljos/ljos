@@ -423,6 +423,38 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         &["claims", "demo", "--agent", "ada", "--mine"],
         "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
     ),
+    (
+        &["claims", "demo", "--agent", "--json", "--mine"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--by", "ada", "--mine"],
+        "ljos: claims --mine does not go with --by, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--mine", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--agent", "ada", "--mine"],
+        "ljos: claims --mine does not go with --agent, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--mine", "--", "--root"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--mine", "--agent", "--", "--root"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--mine", "--agent", "ada", "--", "--root"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--no-rote=/x"],
+        "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`.\n",
+    ),
 ];
 
 #[test]
@@ -701,6 +733,11 @@ fn claims_sends_no_dropped_separator_to_vissue() {
         (
             &["claims", "--json", "--", "--root", "/x"],
             "claims --json --root /x",
+        ),
+        // The value of `--prefix` goes as typed.
+        (
+            &["claims", "--prefix", "--agent"],
+            "claims --prefix --agent",
         ),
     ] {
         let out = run(dir.path(), args, &[("PATH", &path)]);
