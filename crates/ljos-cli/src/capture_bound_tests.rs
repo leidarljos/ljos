@@ -887,6 +887,74 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
     assert!(left > Duration::from_secs(20), "open bound left {left:?}");
 }
 
+/// A spawn that blocks counts against the wait.
+/// Each child sleeps 2 s before it execs.
+/// Under a 3 s wait the stall comes about 3 s after the call, not 3 s after
+/// the child started.
+/// Under a 400 ms wait it comes before the spawn returns.
+#[test]
+fn a_slow_spawn_counts_against_the_child_wait() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    crate::disarm_wall();
+    tool_bound::disarm();
+    marked_sleeper(root.path(), "vissue", &marker);
+    put_dir_on_path(root.path());
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let _slow = super::delay_spawns_for_test(Duration::from_secs(2));
+
+    for wait in [Duration::from_secs(3), Duration::from_millis(400)] {
+        let started = Instant::now();
+        let err = super::run_captured_within("vissue", &["create", "probe-title"], None, wait)
+            .expect_err("create");
+        let elapsed = started.elapsed();
+        let text = stall_text(&err);
+        assert!(call_deadline::stalled(&text), "{text}");
+        assert!(
+            elapsed < wait + Duration::from_millis(1200),
+            "create waited {elapsed:?} on a {wait:?} wait with a 2 s spawn: {text}"
+        );
+    }
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+}
+
+/// The setup before the spawn counts against the first wait too.
+/// The setup takes 2 s and the child sleeps 3 s before it execs.
+/// Under a 3 s wait the stall comes about 3 s after the call, not 3 s after
+/// the setup.
+#[test]
+fn a_slow_setup_counts_against_the_child_wait() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    crate::disarm_wall();
+    tool_bound::disarm();
+    marked_sleeper(root.path(), "vissue", &marker);
+    put_dir_on_path(root.path());
+    let _bound = tool_bound::arm(Duration::from_secs(30));
+    let _setup = super::delay_setup_for_test(Duration::from_secs(2));
+    let _slow = super::delay_spawns_for_test(Duration::from_secs(3));
+
+    let wait = Duration::from_secs(3);
+    let started = Instant::now();
+    let err = super::run_captured_within("vissue", &["create", "probe-title"], None, wait)
+        .expect_err("create");
+    let elapsed = started.elapsed();
+    let text = stall_text(&err);
+    assert!(call_deadline::stalled(&text), "{text}");
+    assert!(
+        elapsed < wait + Duration::from_millis(1200),
+        "create waited {elapsed:?} on a {wait:?} wait after a 2 s setup and a 3 s spawn: {text}"
+    );
+}
+
 fn sleep_cmd(secs: &str) -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,

@@ -64084,6 +64084,213 @@ fn stop_captured(child: &mut std::process::Child, group: bool) {
     reap_child(child);
 }
 
+/// What [`spawn_within`] saw before its wait ran out.
+enum Spawned {
+    /// The child, and the command back for a retry.
+    Started(std::process::Child, Box<std::process::Command>),
+    Failed(std::io::Error),
+    /// The spawn was still blocked when the wait ran out.
+    Late,
+}
+
+/// Stops a child that is still inside `cmd.spawn` when its wait runs out.
+///
+/// `Command::spawn` returns the pid only after exec.
+/// Until then it blocks the helper thread that called it.
+/// Before exec, the child writes its pid to one pipe and then reads a stop
+/// byte from another.
+/// [`SpawnGate::stop_late_child`] writes the stop byte and then reads the
+/// pid.
+/// Either the child finds the byte and exits before exec, or its pid is
+/// already in the pipe and it is killed.
+struct SpawnGate {
+    #[cfg(unix)]
+    pid_read: std::io::PipeReader,
+    #[cfg(unix)]
+    pid_write: std::io::PipeWriter,
+    #[cfg(unix)]
+    stop_read: std::io::PipeReader,
+    #[cfg(unix)]
+    stop_write: std::io::PipeWriter,
+}
+
+impl SpawnGate {
+    /// Add the stop check to every spawn of `cmd`.
+    /// Call it once for each command, as a retry spawns the same one.
+    /// The pre_exec hook it adds runs before any hook added after it.
+    fn on(cmd: &mut std::process::Command) -> std::io::Result<std::sync::Arc<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::process::CommandExt as _;
+            let (pid_read, pid_write) = std::io::pipe()?;
+            let (stop_read, stop_write) = std::io::pipe()?;
+            for fd in [
+                pid_read.as_raw_fd(),
+                pid_write.as_raw_fd(),
+                stop_read.as_raw_fd(),
+            ] {
+                set_nonblocking(fd)?;
+            }
+            let gate = std::sync::Arc::new(Self {
+                pid_read,
+                pid_write,
+                stop_read,
+                stop_write,
+            });
+            let child_side = std::sync::Arc::clone(&gate);
+            // SAFETY: the closure runs in the forked child before exec.
+            // It calls only getpid and the plain read and write of a pipe, which are
+            // async-signal-safe and do not allocate.
+            // `cmd` keeps `child_side`, so both pipes stay open.
+            unsafe {
+                cmd.pre_exec(move || {
+                    use std::io::{Read as _, Write as _};
+                    let _ = (&child_side.pid_write).write(&libc::getpid().to_ne_bytes());
+                    let mut stop = [0u8; 1];
+                    if matches!((&child_side.stop_read).read(&mut stop), Ok(1)) {
+                        return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                    Ok(())
+                });
+            }
+            Ok(gate)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = cmd;
+            Ok(std::sync::Arc::new(Self {}))
+        }
+    }
+
+    /// Empty both pipes before a spawn, so a stop reads only that spawn's pid.
+    fn clear(&self) {
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            let mut buf = [0u8; 64];
+            while matches!((&self.pid_read).read(&mut buf), Ok(n) if n > 0) {}
+            while matches!((&self.stop_read).read(&mut buf), Ok(n) if n > 0) {}
+        }
+    }
+
+    /// Stop the child of a spawn that is still blocked.
+    /// The caller must not let the helper reap that child until this returns,
+    /// so the pid read here still names it.
+    fn stop_late_child(&self) {
+        #[cfg(unix)]
+        {
+            use std::io::{Read as _, Write as _};
+            let _ = (&self.stop_write).write(&[1]);
+            let mut pid = [0u8; std::mem::size_of::<libc::pid_t>()];
+            if !matches!((&self.pid_read).read(&mut pid), Ok(n) if n == pid.len()) {
+                // Not forked yet, or forked and not at the hook: the child finds the stop
+                // byte there.
+                return;
+            }
+            let mut stop = [0u8; 1];
+            if !matches!((&self.stop_read).read(&mut stop), Ok(1)) {
+                // The child took the stop byte, so it exits before exec and the spawn
+                // reaps it.
+                return;
+            }
+            let pid = libc::pid_t::from_ne_bytes(pid);
+            // SAFETY: the child got past the hook without the stop byte.
+            // Only the helper reaps it, after this side stops waiting, so the pid
+            // still names it, running or a zombie.
+            // It leads its own group, and the signal does not reach this process.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is an open pipe this process owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Start `cmd` on a helper thread and wait at most `wait` for it.
+/// A spawn can block far past a short wait: on a loaded macOS runner a
+/// child took about 4 s to start under a 400 ms wait.
+/// A child still inside the spawn when the wait runs out is stopped through
+/// `gate` before this returns.
+/// This process may exit on the stall line right after, and a child left
+/// running would then run the tool that line says did not write.
+fn spawn_within(
+    mut cmd: std::process::Command,
+    gate: &SpawnGate,
+    wait: std::time::Duration,
+) -> Spawned {
+    gate.clear();
+    // A rendezvous channel: once this side stops waiting, the helper's send
+    // fails and hands the late child back to the helper to reap.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        let spawned = cmd.spawn();
+        if let Err(std::sync::mpsc::SendError((Ok(mut child), _))) = tx.send((spawned, cmd)) {
+            stop_captured(&mut child, true);
+        }
+    });
+    match rx.recv_timeout(wait) {
+        Ok((Ok(child), cmd)) => Spawned::Started(child, Box::new(cmd)),
+        Ok((Err(err), _)) => Spawned::Failed(err),
+        Err(_) => {
+            // `rx` lives until this returns, so the helper cannot reap the child
+            // before the stop.
+            gate.stop_late_child();
+            Spawned::Late
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sleep before exec for each tool child this thread starts.
+    static SPAWN_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The sleep at the start of each capture on this thread, in the place of a
+    /// slow setup before the spawn.
+    static SETUP_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Resets both test delays when dropped.
+#[cfg(test)]
+pub(crate) struct SpawnDelay;
+
+#[cfg(test)]
+impl Drop for SpawnDelay {
+    fn drop(&mut self) {
+        SPAWN_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+        SETUP_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+    }
+}
+
+/// Make each capture on this thread sleep `by` before it finds the tool, so
+/// the setup before the spawn takes that long.
+#[cfg(test)]
+pub(crate) fn delay_setup_for_test(by: std::time::Duration) -> SpawnDelay {
+    SETUP_DELAY.with(|cell| cell.set(by));
+    SpawnDelay
+}
+
+/// Make each tool child this thread starts sleep `by` before it execs, so
+/// its spawn blocks that long.
+#[cfg(test)]
+pub(crate) fn delay_spawns_for_test(by: std::time::Duration) -> SpawnDelay {
+    SPAWN_DELAY.with(|cell| cell.set(by));
+    SpawnDelay
+}
+
 /// Wait until `child` exits, but not past a short grace. A child stuck in
 /// an uninterruptible read of a mount must not keep the command after the
 /// deadline: this process exits and the child is reparented.
@@ -64292,6 +64499,11 @@ fn capture_child(
 ) -> Capture {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
+    // The first attempt's wait counts from here.
+    // The setup and the spawn count against it.
+    let entered = std::time::Instant::now();
+    #[cfg(test)]
+    std::thread::sleep(SETUP_DELAY.with(std::cell::Cell::get));
     if let Err(err) = check_vissue_note(bin, args) {
         return Capture::Failed(err);
     }
@@ -64345,6 +64557,14 @@ fn capture_child(
     if bin == "packset" && args.first().is_some_and(|arg| arg.as_ref() == "ensure") {
         cmd.current_dir(child_work_dir());
     }
+    let gate = match SpawnGate::on(&mut cmd) {
+        Ok(gate) => gate,
+        Err(err) => {
+            return Capture::Failed(
+                anyhow::Error::from(err).context(format!("{bin}: could not start")),
+            );
+        }
+    };
     // The child leads its own group. A shell that sleeps in a grandchild
     // would otherwise keep the pipe open after the deadline, and the
     // caller would sit there past it. A shielded child also ignores
@@ -64364,7 +64584,24 @@ fn capture_child(
             }
         }
         cmd.process_group(0);
+        #[cfg(test)]
+        {
+            let delay = SPAWN_DELAY.with(std::cell::Cell::get);
+            if !delay.is_zero() {
+                // SAFETY: the closure runs in the forked child before exec and only
+                // sleeps.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        std::thread::sleep(delay);
+                        Ok(())
+                    });
+                }
+            }
+        }
     }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let retryable = tracker_retryable_verb(bin, args);
     let retry_budget = tracker_retry_budget(requested);
     let retry_start = std::time::Instant::now();
@@ -64373,17 +64610,50 @@ fn capture_child(
     'attempt: loop {
         let limit = attempt_limit(requested);
         let deadline = limit.wait;
-        let mut child = match cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
+        let started = if retries == 0 {
+            entered
+        } else {
+            std::time::Instant::now()
+        };
+        let mut child = match spawn_within(cmd, &gate, deadline.saturating_sub(started.elapsed())) {
+            Spawned::Started(child, back) => {
+                cmd = *back;
+                child
+            }
+            Spawned::Failed(err) => {
                 return Capture::Failed(
                     anyhow::Error::from(err).context(format!("{bin}: could not start")),
                 );
+            }
+            Spawned::Late => {
+                // The wait ran out before the child reached exec.
+                // `spawn_within` stopped it there, so it did not write.
+                if limit.tool_spent {
+                    return settle_stall(
+                        ChildStall {
+                            line: format!("{bin} timed out"),
+                            clock: FiredClock::Spent,
+                        },
+                        true,
+                        false,
+                    );
+                }
+                let line = if retries > 0 && retryable {
+                    tracker_retry_line(retries, args)
+                } else {
+                    call_deadline::stall_line(bin, &words, deadline)
+                };
+                let tool_spent = tool_bound_is_spent();
+                let clock = if tool_spent {
+                    FiredClock::Spent
+                } else {
+                    limit.clock
+                };
+                let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+                if bin == "claimdag" && !exit_cli {
+                    GRAPH_STALL_RETURNED.with(|cell| cell.set(true));
+                }
+                return settle_stall(ChildStall { line, clock }, tool_spent, exit_cli);
             }
         };
         let mut out_pipe = match child.stdout.take() {
@@ -64412,7 +64682,6 @@ fn capture_child(
             let _ = err_pipe.read_to_end(&mut buf);
             buf
         });
-        let started = std::time::Instant::now();
         let mut noted = false;
         let waited = call_deadline::waiting_label(bin);
         let status = loop {
@@ -70663,6 +70932,123 @@ mod tests {
         for var in ["LJOS_TRACKER_GIT", "LJOS_SEAT"] {
             std::env::remove_var(var);
         }
+    }
+
+    /// A spawn still blocked when the wait runs out returns `Late` then, not
+    /// when the spawn returns.
+    /// Its child is killed and reaped long before its 2 s sleep ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_that_blocks_past_the_wait_comes_back_late() {
+        let _env_read = crate::test_env_read_lock();
+        use std::io::Read as _;
+        use std::os::unix::process::CommandExt as _;
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.args(["-c", "exec sleep 30"])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let gate = SpawnGate::on(&mut cmd).unwrap();
+        let (mut pid_read, pid_write) = std::io::pipe().unwrap();
+        // SAFETY: the closure runs in the forked child before exec.
+        // It writes the child's pid to a pipe, then sleeps.
+        unsafe {
+            cmd.pre_exec(move || {
+                use std::io::Write as _;
+                let _ = (&pid_write).write(&libc::getpid().to_ne_bytes());
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Ok(())
+            });
+        }
+        let wait = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let spawned = spawn_within(cmd, &gate, wait);
+        let waited = started.elapsed();
+        assert!(
+            matches!(spawned, Spawned::Late),
+            "a spawn blocked for 2 s did not come back late"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(1000),
+            "spawn_within waited {waited:?} on a {wait:?} wait"
+        );
+        let mut pid = [0u8; std::mem::size_of::<libc::pid_t>()];
+        pid_read.read_exact(&mut pid).unwrap();
+        let pid = libc::pid_t::from_ne_bytes(pid);
+        // A zombie still answers signal 0, so this waits for the reap.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            // SAFETY: signal 0 only checks that `pid` exists.
+            unsafe { libc::kill(pid, 0) != 0 }
+        });
+        assert!(
+            gone,
+            "the late child {pid} was still there 1 s after the wait ran out"
+        );
+    }
+
+    /// A late child does not outlive this process.
+    /// The test runs itself again as a child process that exits as soon as
+    /// `spawn_within` comes back late.
+    /// Its own child would write a mark 1 s later if it were left running.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_child_does_not_outlive_the_process() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::CommandExt as _;
+        if let Some(mark) = std::env::var_os("LJOS_TEST_LATE_CHILD_MARK") {
+            let mut cmd = crate::program("sh").unwrap();
+            cmd.arg("-c")
+                .arg("echo ran > \"$1\"")
+                .arg("sh")
+                .arg(&mark)
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let gate = SpawnGate::on(&mut cmd).unwrap();
+            // SAFETY: the closure runs in the forked child before exec.
+            // It waits 1 s there and calls nothing else.
+            unsafe {
+                cmd.pre_exec(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    Ok(())
+                });
+            }
+            let spawned = spawn_within(cmd, &gate, std::time::Duration::from_millis(200));
+            if matches!(spawned, Spawned::Late) {
+                std::process::exit(0);
+            }
+            std::process::exit(3);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_late_child_does_not_outlive_the_process",
+                "--test-threads=1",
+            ])
+            .env("LJOS_TEST_LATE_CHILD_MARK", &mark)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(
+            !mark.exists(),
+            "the late child ran its command after this process exited"
+        );
     }
 
     /// A command stopped at its deadline gets SIGTERM before SIGKILL, so

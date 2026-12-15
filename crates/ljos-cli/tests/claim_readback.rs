@@ -475,9 +475,9 @@ fn a_sitting_reaches_its_local_claim_when_update_passes_the_wall() {
     );
 }
 
-/// The S2 sitting with a `vissue note` that sleeps. The playbook note runs
-/// under the sitting wall and stops there. The sitting says the playbook
-/// was not bound instead of printing it as bound.
+/// The S2 sitting with a `vissue note` that sleeps. The playbook note is
+/// asked under the sitting wall, and the wall stops it. The sitting says
+/// the playbook was not bound instead of printing it as bound.
 #[test]
 fn a_sitting_whose_playbook_note_stalls_does_not_report_it_bound() {
     let board = Board::new("exit 0");
@@ -495,9 +495,12 @@ fn a_sitting_whose_playbook_note_stalls_does_not_report_it_bound() {
         said.contains("claim-pending:"),
         "the sitting wall was not kept\n{said}"
     );
-    assert!(board.log_lines("note") >= 1, "no playbook note\n{said}");
     assert!(
         said.contains("playbook: ") && said.contains("tracker did not answer"),
+        "a stalled playbook note was reported as bound\n{said}"
+    );
+    assert!(
+        said.contains("the note was not written"),
         "a stalled playbook note was reported as bound\n{said}"
     );
 }
