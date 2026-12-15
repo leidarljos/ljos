@@ -3888,7 +3888,13 @@ fn claims_forward_words(args: &[String]) -> Vec<String> {
 }
 
 fn command_sentence(typed: &str, args: &[String]) -> String {
-    let path = command_words(args, typed);
+    // An earlier copy of the word can be the verb, as in
+    // `ljos file title file`, so the path ends at the last copy.
+    let end = args
+        .iter()
+        .rposition(|arg| arg == typed)
+        .unwrap_or(args.len());
+    let path = command_words_rest(&args[..end]);
     let here = words_at(&path);
     if here.at == ["recall"] && here.commands.is_empty() {
         return recall_words_sentence(args);
@@ -3907,12 +3913,26 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     } else {
         None
     };
-    let picked = picked.or_else(|| pick_verb(typed, &here.commands));
+    // A word already in the path is not a mistyped command.
+    // Matching it would rewrite the verb, as in `ljos mesh mesh`.
+    let in_path = here.at.iter().any(|word| word == typed);
+    let picked = picked.or_else(|| {
+        if in_path {
+            None
+        } else {
+            pick_verb(typed, &here.commands)
+        }
+    });
     match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, typed, &name, &here.at);
             let word = shown_word(typed).map_or(String::new(), |word| format!(" {word}"));
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
+        }
+        // A verb with no subcommands under it has no command to mistype.
+        // The word is one past the last one the verb takes.
+        None if !here.at.is_empty() && here.commands.is_empty() => {
+            extra_word_sentence(typed, args, &here)
         }
         None => {
             let help = if here.at.is_empty() {
@@ -3923,6 +3943,154 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
             format!("ljos: that is not a command, so run `{help}`.")
         }
     }
+}
+
+/// The words a usage line uses for an extra word.
+/// It names the word itself only when that word is safe to repeat.
+fn extra_word_phrase(typed: &str) -> String {
+    shown_word(typed).map_or_else(
+        || "an extra word".to_string(),
+        |word| format!("the extra word {word}"),
+    )
+}
+
+/// The line for a word past the last one a verb takes.
+///
+/// clap reports that word as an unknown argument.
+/// A mistyped command is a different kind, and both reach
+/// [`command_sentence`].
+/// Here the verb is right and the word is extra.
+/// A word after the title of `file` is most often the body, so that line
+/// moves it to `--body`.
+fn extra_word_sentence(typed: &str, args: &[String], here: &UsageWords) -> String {
+    let verb = here.at.join(" ");
+    let help = format!("ljos {verb} --help");
+    let phrase = extra_word_phrase(typed);
+    if verb == "file" && !args.iter().any(|arg| flag_name(arg) == "--body") {
+        let line = body_line(args, typed, here);
+        if let Some(line) = line.filter(|line| line_parses(line)) {
+            return format!(
+                "ljos: file got {phrase} after its title, so run `{line}` to make it the body, or see `{help}`."
+            );
+        }
+    }
+    format!("ljos: {verb} got {phrase}, so run `{help}`.")
+}
+
+/// The command, with the extra word `typed` moved to `--body`.
+/// It is `None` when the line cannot be read well enough to print a command
+/// that runs.
+///
+/// The extra word is found by its place: the first word past the command
+/// words and the ones the verb takes.
+/// A flag value equal to it stays where it is.
+/// A command word stays at its own place and nowhere else.
+/// Flag names stay too.
+/// Every other word is `<value>`, so no typed text is repeated.
+/// `--body` goes before a `--`, where it is still a flag.
+/// A word past the extra one is dropped, since `--body` takes one value.
+fn body_line(args: &[String], typed: &str, here: &UsageWords) -> Option<String> {
+    let mut words = vec!["ljos".to_string()];
+    let mut taken = 0;
+    let mut value_next = false;
+    let mut separator = None;
+    let mut body_at = None;
+    for arg in args {
+        if value_next {
+            value_next = false;
+            words.push("<value>".to_string());
+        } else if separator.is_none() && arg == "--" {
+            separator = Some(words.len());
+            words.push(arg.clone());
+        } else if separator.is_none() && arg.len() > 1 && arg.starts_with('-') {
+            let (shown, takes_next) = flag_word(arg, here)?;
+            value_next = takes_next;
+            words.push(shown);
+        } else {
+            taken += 1;
+            if taken <= here.at.len() {
+                if *arg != here.at[taken - 1] {
+                    return None;
+                }
+                words.push(arg.clone());
+            } else if taken == here.at.len() + here.slots + 1 {
+                if arg != typed {
+                    return None;
+                }
+                body_at = Some(separator.unwrap_or(words.len()));
+            } else if taken <= here.at.len() + here.slots {
+                words.push("<value>".to_string());
+            }
+        }
+    }
+    words.insert(body_at?, "--body <value>".to_string());
+    Some(words.join(" "))
+}
+
+/// Whether clap takes `line`, a whole command, with each `<value>` filled
+/// in.
+/// `--from` conflicts with the title and `--body`.
+/// A line that keeps it would not run, so it is not printed.
+///
+/// Each value is filled with a word.
+/// A number would pass `--quorum`, so a line with it would be printed and
+/// then refused once a word went in.
+fn line_parses(line: &str) -> bool {
+    let words: Vec<String> = line
+        .replace("<value>", "V")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || Cli::try_parse_from(words).is_ok())
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Repeats a flag word for a usage line.
+/// The bool is true when the next word is the flag's value.
+/// A flag the verb does not take gives `None`.
+///
+/// A value in the same word prints as `<value>`: `--parent=<value>`, and
+/// `-p<value>` for a short flag with its value joined on.
+/// One short word can hold more than one flag, as in `-qp`.
+fn flag_word(arg: &str, here: &UsageWords) -> Option<(String, bool)> {
+    let known = |name: &str| here.flags.iter().any(|flag| flag.as_str() == name);
+    let takes = |name: &str| here.value_flags.iter().any(|flag| flag.as_str() == name);
+    if arg.starts_with("--") {
+        let name = flag_name(arg);
+        if !known(name) {
+            return None;
+        }
+        if arg.len() > name.len() {
+            return Some((format!("{name}=<value>"), false));
+        }
+        return Some((name.to_string(), takes(name)));
+    }
+    let mut shown = "-".to_string();
+    for (at, letter) in arg.char_indices().skip(1) {
+        let name = format!("-{letter}");
+        if !known(name.as_str()) {
+            return None;
+        }
+        shown.push(letter);
+        if takes(name.as_str()) {
+            let rest = &arg[at + letter.len_utf8()..];
+            if rest.is_empty() {
+                return Some((shown, true));
+            }
+            let joined = if rest.starts_with('=') {
+                "=<value>"
+            } else {
+                "<value>"
+            };
+            return Some((format!("{shown}{joined}"), false));
+        }
+    }
+    Some((shown, false))
 }
 
 fn flag_sentence(typed: &str, args: &[String]) -> String {
@@ -4184,6 +4352,10 @@ struct UsageWords {
     at: Vec<String>,
     commands: Vec<String>,
     flags: Vec<String>,
+    /// The flag spellings that take a value, as `--parent` or `-p`.
+    value_flags: Vec<String>,
+    /// How many words the verb takes by place.
+    slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
     form: Option<(String, String)>,
     /// Verbs whose short flag `-p` names a project, in name order.
@@ -4217,6 +4389,8 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         at,
         commands: child_names(&cmd),
         flags: flag_spellings(&cmd),
+        value_flags: value_flag_spellings(&cmd),
+        slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
     }
@@ -4332,8 +4506,17 @@ fn child_names(cmd: &clap::Command) -> Vec<String> {
 }
 
 fn flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |_| true)
+}
+
+/// The spellings of the flags that take a value.
+fn value_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| arg.get_action().takes_values())
+}
+
+fn spellings_where(cmd: &clap::Command, keep: impl Fn(&clap::Arg) -> bool) -> Vec<String> {
     let mut names = Vec::new();
-    for arg in cmd.get_arguments() {
+    for arg in cmd.get_arguments().filter(|arg| keep(arg)) {
         if let Some(long) = arg.get_long() {
             names.push(format!("--{long}"));
         }
@@ -4769,10 +4952,12 @@ fn warn_other_sitting(wrote: &str, quiet: bool, inferred: bool, finish: bool) {
     }
 }
 
-/// A `block` line that names the edge twice, or names a word that is not an id.
+/// A `block` line that names the edge twice, or names a word that is not an
+/// id.
 ///
-/// Following ids are `--on`. `--on` or `--off` on the same line is the other
-/// way to name that edge. A word that is not an id is still not a command.
+/// Following ids are `--on`.
+/// `--on` or `--off` on the same line is the other way to name that edge.
+/// A word that is not an id and does not look like one is named as extra.
 fn block_usage_line(cmd: &Cmd) -> Option<String> {
     let Cmd::Block { also, on, off, .. } = cmd else {
         return None;
@@ -4788,7 +4973,10 @@ fn block_usage_line(cmd: &Cmd) -> Option<String> {
             "block: that looks like a ticket id, so run `ljos block ISSUE --on ID`.".to_string(),
         );
     }
-    Some("ljos: that is not a command, so run `ljos block --help`.".to_string())
+    Some(format!(
+        "ljos: block got {}, which is not a ticket id, so run `ljos block --help`.",
+        extra_word_phrase(word)
+    ))
 }
 
 /// `ljos sitting TITLE` without `--plan`, when TITLE is not a ticket id.
@@ -10926,6 +11114,253 @@ mod file_type_flag {
 #[cfg(test)]
 mod usage_hint {
     use super::*;
+
+    /// The run line in the extra-word line for `args`, the words after `ljos`,
+    /// when clap names `typed` as the extra word.
+    fn file_body_run(args: &[&str], typed: &str) -> String {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let line = command_sentence(typed, &args);
+        let run = line
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(run, _)| run.to_string());
+        run.unwrap_or_else(|| panic!("no run line: {line}"))
+    }
+
+    /// The run line, with each `<value>` filled in, parses as `file`.
+    /// `--body` gets `BODY` and every other value gets `V`, so the title must
+    /// be `V`.
+    fn file_body_parses(run: &str) {
+        let filled = run
+            .replace("--body <value>", "--body BODY")
+            .replace("<value>", "V");
+        let words: Vec<String> = filled.split_whitespace().map(str::to_string).collect();
+        // Parsing builds the whole command tree, which needs more than a test
+        // thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let cli =
+                    Cli::try_parse_from(words).unwrap_or_else(|err| panic!("{filled}: {err}"));
+                let Cmd::File { title, body, .. } = cli.cmd else {
+                    panic!("{filled}: not file");
+                };
+                assert_eq!(title.as_deref(), Some("V"), "{filled}");
+                assert_eq!(body.as_deref(), Some("BODY"), "{filled}");
+            })
+            .expect("spawn");
+        ran.join().expect("the run line did not parse");
+    }
+
+    #[test]
+    fn a_body_line_after_the_separator_runs() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "--", "a title", "extra"], "extra");
+        assert_eq!(run, "ljos file --body <value> -- <value>");
+        file_body_parses(&run);
+    }
+
+    #[test]
+    fn a_body_line_keeps_a_joined_short_value() {
+        let _env_read = crate::test_env_read_lock();
+        for (flag, shown) in [
+            ("-pdemo", "-p<value>"),
+            ("-tbug", "-t<value>"),
+            ("-p=demo", "-p=<value>"),
+        ] {
+            let run = file_body_run(&["file", flag, "a title", "extra"], "extra");
+            assert_eq!(run, format!("ljos file {shown} <value> --body <value>"));
+            file_body_parses(&run);
+        }
+    }
+
+    /// Each case runs the extra-word line and parses the run line it prints.
+    fn file_body_cases(cases: &[(&[&str], &str, &str)]) {
+        for (args, typed, want) in cases {
+            let run = file_body_run(args, typed);
+            assert_eq!(run, *want, "{args:?}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_moves_the_extra_word_by_place() {
+        let _env_read = crate::test_env_read_lock();
+        // A flag value equal to the extra word is a value, wherever it is.
+        file_body_cases(&[
+            (
+                &["file", "a title", "notes", "--parent", "notes"][..],
+                "notes",
+                "ljos file <value> --body <value> --parent <value>",
+            ),
+            (
+                &["file", "a title", "extra", "--project", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value> --project <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_spelled_like_the_verb_is_a_value() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent", "file", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent <value> <value> --body <value>",
+            ),
+            (
+                &["file", "file", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn every_value_flag_of_file_skips_its_value() {
+        let _env_read = crate::test_env_read_lock();
+        let plain = "ljos: file got the extra word extra, so run `ljos file --help`.";
+        // Each of these conflicts with the title or needs another flag.
+        // The body line would not run with it.
+        let refused = ["--from", "--quorum", "--deadline"];
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // A number is a valid quorum, and `--deadline` needs `--quorum`.
+        // A word in place of the quorum would not run.
+        let pair = [
+            "file",
+            "--quorum",
+            "2",
+            "--deadline",
+            "2026-01-01T00:00:00Z",
+            "a title",
+            "extra",
+        ];
+        assert_eq!(command_sentence("extra", &words(&pair)), plain);
+        let here = words_at(&["file".to_string()]);
+        for flag in here.value_flags.iter().filter(|flag| *flag != "--body") {
+            let typed = ["file", flag.as_str(), "1", "a title", "extra"];
+            let args: Vec<String> = typed.iter().map(|arg| arg.to_string()).collect();
+            if refused.contains(&flag.as_str()) {
+                assert_eq!(command_sentence("extra", &args), plain, "{flag}");
+                continue;
+            }
+            let run = file_body_run(&typed, "extra");
+            let want = format!("ljos file {flag} <value> <value> --body <value>");
+            assert_eq!(run, want, "{flag}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_keeps_long_values_and_short_clusters() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "--project=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --project=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "-qpdemo", "a title", "extra"][..],
+                "extra",
+                "ljos file -qp<value> <value> --body <value>",
+            ),
+        ]);
+    }
+
+    /// The word at the extra place must be the word clap named.
+    /// Any other word gives the plain line.
+    #[test]
+    fn a_body_line_needs_the_named_word_at_the_extra_place() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("other", &words(&["file", "a title", "extra"])),
+            "ljos: file got the extra word other, so run `ljos file --help`."
+        );
+    }
+
+    /// Each suggested command parses, or asks for help, so following it cannot
+    /// lead back to the line that printed it.
+    #[test]
+    fn a_suggested_line_parses_so_it_cannot_loop() {
+        let _env_read = crate::test_env_read_lock();
+        for (args, typed) in [
+            (&["mesh", "mesh"][..], "mesh"),
+            (&["mesh", "xyzzy"][..], "xyzzy"),
+            (&["mesh", "pull", "pull"][..], "pull"),
+            (&["shwo", "demo-kiln"][..], "shwo"),
+            (&["file", "a title", "file"][..], "file"),
+            (&["show", "demo-kiln", "show"][..], "show"),
+        ] {
+            let list: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let line = command_sentence(typed, &list);
+            let run = file_body_run(args, typed);
+            let words: Vec<String> = run
+                .replace("<value>", "V")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let ran = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || match Cli::try_parse_from(words) {
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            clap::error::ErrorKind::DisplayHelp
+                                | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                })
+                .expect("spawn")
+                .join()
+                .expect("the parse panicked");
+            assert!(
+                ran.is_ok(),
+                "{args:?}: {line}
+{ran:?}"
+            );
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("mesh", &words(&["mesh", "mesh"])),
+            "ljos: that is not a command, so run `ljos mesh --help`."
+        );
+    }
+
+    #[test]
+    fn a_body_line_drops_a_second_extra_word() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "a title", "one", "two"], "one");
+        assert_eq!(run, "ljos file <value> --body <value>");
+        file_body_parses(&run);
+    }
+
+    #[test]
+    fn an_extra_word_equal_to_the_verb_is_named_as_extra() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("file", &words(&["file", "a title", "file"])),
+            "ljos: file got the extra word file after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
+        );
+        assert_eq!(
+            command_sentence("show", &words(&["show", "demo-kiln", "show"])),
+            "ljos: show got the extra word show, so run `ljos show --help`."
+        );
+        file_body_parses(&file_body_run(&["file", "a title", "file"], "file"));
+    }
 
     #[test]
     fn only_the_repeat_marker_after_a_name_is_dropped() {
