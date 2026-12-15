@@ -70839,6 +70839,98 @@ mod tests {
         );
     }
 
+    /// The stop watches for the child's exit while the grace runs, so it
+    /// returns soon after a child that ignores SIGTERM exits on its own.
+    /// The clock starts when the child's stdout ends, or at the stop call
+    /// if the child ended first. A slow test thread is not counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_returns_soon_after_the_child_exits_inside_the_grace() {
+        let _env_read = crate::test_env_read_lock();
+        use std::io::Read as _;
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        // SIGTERM is ignored, so the child ends when its sleep ends and
+        // not when the stop starts. The sleep keeps stdout open until then.
+        let script = format!("trap '' TERM; : > \"{}\"; exec sleep 0.1", ready.display());
+        let mut child = crate::program("sh")
+            .unwrap()
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = stdout.read_to_end(&mut Vec::new());
+            let _ = tx.send(std::time::Instant::now());
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if std::time::Instant::now() >= until {
+                stop_output_group(&mut child);
+                panic!("the shell did not ignore SIGTERM within 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        stop_output_group_within(&mut child, TEST_WAIT);
+        let returned = std::time::Instant::now();
+        let ended = rx
+            .recv_timeout(TEST_WAIT)
+            .expect("the child kept its stdout after the stop");
+        let late = returned.saturating_duration_since(ended.max(started));
+        // The loop checks every 10 ms. With 1 s between checks the stop
+        // returns about 900 ms after the child. With no checks it sits out
+        // the whole grace.
+        assert!(
+            late < std::time::Duration::from_millis(500),
+            "the stop returned {late:?} after the child exited"
+        );
+    }
+
+    /// A group that ignores SIGTERM keeps the whole grace the stop was
+    /// given, not `STOP_GRACE`.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_holds_the_grace_it_is_given() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "trap '' TERM; : > \"{}\"; while :; do sleep 0.05; done",
+            ready.display()
+        );
+        let mut child = crate::program("sh")
+            .unwrap()
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if std::time::Instant::now() >= until {
+                stop_output_group(&mut child);
+                panic!("the shell did not ignore SIGTERM within 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grace = std::time::Duration::from_millis(1500);
+        let started = std::time::Instant::now();
+        stop_output_group_within(&mut child, grace);
+        let waited = started.elapsed();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        // A load can only make the wait longer, so the floor is firm.
+        assert!(
+            waited >= std::time::Duration::from_millis(1400),
+            "SIGKILL came {waited:?} after SIGTERM, inside a {grace:?} grace"
+        );
+    }
+
     /// A tracker write sweeps whole-file temporaries an interrupted writer
     /// left beside the board an hour or more ago, and leaves a young one
     /// that may still be a live writer's.
