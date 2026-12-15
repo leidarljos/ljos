@@ -88,11 +88,11 @@ struct State {
     /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     #[cfg(test)]
     hold_after: AtomicUsize,
-    /// Set by [`Ticket::hold_once_file`].
-    /// Once this file exists, a counted `remaining` read waits as a
-    /// `hold_after` read does. Reads before it exists keep the clock.
+    /// Set by [`Ticket::expire_once_file`].
+    /// Once this file exists, a `remaining` read expires the bound and
+    /// reads zero. Reads before it exists keep the clock.
     #[cfg(test)]
-    hold_file: Mutex<Option<std::path::PathBuf>>,
+    expire_file: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn fresh(deadline: Instant, stage: String) -> Arc<State> {
@@ -110,7 +110,7 @@ fn fresh(deadline: Instant, stage: String) -> Arc<State> {
         #[cfg(test)]
         hold_after: AtomicUsize::new(0),
         #[cfg(test)]
-        hold_file: Mutex::new(None),
+        expire_file: Mutex::new(None),
     })
 }
 
@@ -162,13 +162,15 @@ impl Ticket {
         self.0.hold_after.store(nth, Ordering::Release);
     }
 
-    /// Hold every counted `remaining` read made once `path` exists, as
-    /// [`Ticket::hold_after`] does.
+    /// Once `path` exists, the next `remaining` read expires the bound, so
+    /// it and every later read return zero.
     /// A read before then keeps the clock, however many reads came first.
-    /// A child that writes `path` when it starts marks its start without
-    /// a count of the reads made before the spawn.
-    pub(crate) fn hold_once_file(&self, path: &std::path::Path) {
-        *locked(&self.0.hold_file) = Some(path.to_path_buf());
+    /// A child can write `path` as it starts.
+    /// The bound then expires after the spawn.
+    /// No count of earlier reads matters, and no thread has to see the file
+    /// in time.
+    pub(crate) fn expire_once_file(&self, path: &std::path::Path) {
+        *locked(&self.0.expire_file) = Some(path.to_path_buf());
     }
 }
 
@@ -402,22 +404,25 @@ impl Drop for HoldDrive {
 }
 
 /// Returns `Some(Duration::ZERO)` when a test has expired this bound.
+/// Once the `expire_once_file` file exists, a read expires it first.
 /// A `hold_after` of `0` keeps the clock.
-/// A counted read from `hold_after` on waits in `hold_until` first, and
-/// so does a read once the `hold_once_file` file exists.
+/// A counted read from `hold_after` on waits in `hold_until` first.
 /// Returns `None` to keep the clock.
 #[cfg(test)]
 fn forced_remaining() -> Option<Duration> {
     let state = current()?;
+    let file_spent = locked(&state.expire_file)
+        .as_deref()
+        .is_some_and(std::path::Path::is_file);
+    if file_spent {
+        state.expired.store(true, Ordering::Release);
+    }
     if state.expired.load(Ordering::Acquire) {
         return Some(Duration::ZERO);
     }
     let read = state.reads.fetch_add(1, Ordering::Relaxed) + 1;
     let hold_after = state.hold_after.load(Ordering::Acquire);
-    let file_held = locked(&state.hold_file)
-        .as_deref()
-        .is_some_and(std::path::Path::is_file);
-    if file_held || (hold_after > 0 && read >= hold_after) {
+    if hold_after > 0 && read >= hold_after {
         let until = Instant::now() + HOLD_LIMIT;
         hold_until(until, || state.expired.load(Ordering::Acquire));
         if state.expired.load(Ordering::Acquire) {
@@ -865,32 +870,25 @@ mod tests {
 
     /// Reads before the file exists keep the clock, however many there are.
     /// The `attempt_limit` read before a spawn is one of them.
-    /// Once the file exists, the next read waits until the drive expires
-    /// the bound, and returns zero.
+    /// Once the file exists, each read returns zero with no hold.
     #[test]
-    fn a_file_hold_waits_only_once_the_file_exists() {
+    fn a_file_expiry_reads_zero_only_once_the_file_exists() {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
         let _bound = arm(Duration::from_secs(30));
-        ticket().expect("armed").hold_once_file(&marker);
-        let started = Instant::now();
+        ticket().expect("armed").expire_once_file(&marker);
         for _ in 0..8 {
             let left = remaining().expect("clock");
             assert!(left > Duration::from_secs(20), "clock {left:?}");
         }
-        assert!(
-            started.elapsed() < HOLD_LIMIT / 2,
-            "reads before the file waited {:?}",
-            started.elapsed()
-        );
         crate::write_file(&marker, b"").unwrap();
         let drive = HoldDrive::arm(Instant::now());
-        drive.expire_after(3, ticket().expect("armed"));
+        assert_eq!(remaining(), Some(Duration::ZERO));
         assert_eq!(remaining(), Some(Duration::ZERO));
         let (reads, steps) = drive.seen();
-        assert_eq!(reads, 3, "clock reads {reads}");
-        assert_eq!(steps.as_slice(), &[Duration::from_millis(1); 3]);
+        assert_eq!(reads, 0, "clock reads {reads}");
+        assert!(steps.is_empty(), "hold steps {steps:?}");
     }
 
     /// `poll_sleep_with` fires `expire_after` only on an equal step count.

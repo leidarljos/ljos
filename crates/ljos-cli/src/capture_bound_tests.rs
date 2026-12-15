@@ -724,20 +724,32 @@ fn a_spent_wall_starts_no_sealed_show() {
     assert_eq!(tool_bound::timeout_line(), "spent-wall probe timed out");
 }
 
-/// `output_within` skips the shared-cap read when the request is under the call cap.
-/// `attempt_limit` then reads `remaining` once.
-/// The next read is the post-wait check.
-const OUTPUT_POST_WAIT_READ: usize = 2;
+/// Child waits for a test whose stub has to start inside the wait,
+/// shortest first.
+/// The stub writes its marker as it starts, and the bound reads zero once
+/// the marker exists.
+/// On a loaded macOS runner the stub had not written it after 400 ms.
+/// The child was stopped first, so the bound never ran out and the
+/// spent-bound mark did not run.
+/// A wait that ends on a stall line and no marker runs again at the next
+/// length.
+const STUB_START_WAITS: [Duration; 3] = [
+    Duration::from_millis(400),
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+];
 
-/// Added to `tool_bound::HOLD_LIMIT` for the elapsed cap.
-/// The measured time includes the 400 ms child wait, and this 1 s margin sits above the hold.
-const ELAPSED_CAP_MARGIN: Duration = Duration::from_secs(1);
+/// Added to the child wait for the elapsed cap.
+/// It covers the stop, the reap and the reads after the wait.
+const ELAPSED_CAP_MARGIN: Duration = Duration::from_secs(3);
 
+/// The stub sleeps past the longest of [`STUB_START_WAITS`], so every
+/// wait ends with the child still running.
 fn marked_sleeper(dir: &Path, name: &str, marker: &Path) {
     script(
         dir,
         name,
-        &format!("#!/bin/sh\ntouch '{}'\nsleep 8\nexit 0\n", marker.display()),
+        &format!("#!/bin/sh\n: > '{}'\nsleep 30\nexit 0\n", marker.display()),
     );
 }
 
@@ -750,17 +762,66 @@ fn put_dir_on_path(dir: &Path) {
     }
 }
 
-fn expire_on_marker(marker: &Path, ticket: tool_bound::Ticket) -> std::thread::JoinHandle<()> {
-    let marker = marker.to_path_buf();
-    std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(5);
-        while !marker.is_file() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
+/// What the run that [`spent_after_start`] kept saw.
+/// Its bound stays armed until this drops.
+struct SpentRun {
+    text: String,
+    wait: Duration,
+    elapsed: Duration,
+    _bound: tool_bound::ThreadGuard,
+}
+
+/// Run `call` with each wait in [`STUB_START_WAITS`], under a fresh 30 s
+/// bound that reads zero once `marker` exists.
+/// Keep the first run whose stub wrote `marker`, or whose text is not a
+/// stall line.
+fn spent_after_start(marker: &Path, mut call: impl FnMut(Duration) -> String) -> SpentRun {
+    for wait in STUB_START_WAITS {
+        tool_bound::disarm();
+        let bound = tool_bound::arm(Duration::from_secs(30));
+        tool_bound::ticket()
+            .expect("armed")
+            .expire_once_file(marker);
+        let started = Instant::now();
+        let text = call(wait);
+        let elapsed = started.elapsed();
+        if marker.is_file() || !call_deadline::stalled(&text) {
+            return SpentRun {
+                text,
+                wait,
+                elapsed,
+                _bound: bound,
+            };
         }
-        if marker.is_file() {
-            ticket.expire();
-        }
-    })
+    }
+    panic!(
+        "the stub never wrote {} inside any of {STUB_START_WAITS:?}",
+        marker.display()
+    );
+}
+
+/// The run kept under a bound that ran out once the child started.
+/// The stall line comes back, the bound reads zero, and `failure()`
+/// stores that same line.
+fn assert_spent_run(run: &SpentRun, marker: &Path, what: &str) {
+    assert!(call_deadline::stalled(&run.text), "{what}: {}", run.text);
+    assert!(marker.is_file(), "child marker missing");
+    assert!(
+        run.elapsed >= run.wait * 7 / 8 && run.elapsed < run.wait + ELAPSED_CAP_MARGIN,
+        "{what} waited {:?} on a {:?} wait: {}",
+        run.elapsed,
+        run.wait,
+        run.text
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left.is_zero(), "expired bound still had {left:?}");
+    assert_eq!(
+        tool_bound::failure().as_deref(),
+        Some(run.text.as_str()),
+        "failure {:?} err {}",
+        tool_bound::failure(),
+        run.text
+    );
 }
 
 fn pause_cmd() -> std::process::Command {
@@ -772,9 +833,11 @@ fn pause_cmd() -> std::process::Command {
     cmd
 }
 
-/// A 400 ms `vissue create` under a 30 s tool bound.
-/// The test expires that bound after the child starts, and `failure()` records the stall line.
-/// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
+/// The test spends a 30 s tool bound once the `vissue create` child has
+/// started.
+/// `failure()` records the stall line.
+/// The same 400 ms wait, with the bound left running, returns the stall
+/// line with tool time left and `failure()` empty.
 #[test]
 fn a_bound_spent_during_a_child_wait_is_marked() {
     let _env_read = crate::test_env_read_lock();
@@ -786,40 +849,16 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
     marked_sleeper(root.path(), "vissue", &marker);
     put_dir_on_path(root.path());
 
-    let _bound = tool_bound::arm(Duration::from_secs(30));
-    let ticket = tool_bound::ticket().expect("armed");
-    // The marker is written after spawn. Until it exists, reads keep the
-    // clock, as the `attempt_limit` read before the spawn does.
-    // Once it exists, a read waits until `expire` runs, and `remaining`
-    // then reads zero from that flag.
-    ticket.hold_once_file(&marker);
-    let watcher = expire_on_marker(&marker, ticket);
-    let started = Instant::now();
-    let err = super::run_captured_within(
-        "vissue",
-        &["create", "probe-title"],
-        None,
-        Duration::from_millis(400),
-    )
-    .expect_err("create");
-    watcher.join().expect("expire thread");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(350)
-            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
-        "create waited {elapsed:?}: {err}"
-    );
-    assert!(marker.is_file(), "child marker missing");
-    let left = tool_bound::remaining().unwrap_or_default();
-    assert!(left.is_zero(), "expired bound still had {left:?}");
-    let text = stall_text(&err);
-    assert!(call_deadline::stalled(&text), "{text}");
-    assert_eq!(
-        tool_bound::failure().as_deref(),
-        Some(text.as_str()),
-        "failure {:?} err {text}",
-        tool_bound::failure()
-    );
+    // Before the marker exists, reads keep the clock, the `attempt_limit`
+    // read before the spawn among them. Once it exists, the next
+    // `remaining` read returns zero, and the check after the wait reads
+    // that zero again.
+    let run = spent_after_start(&marker, |wait| {
+        let err = super::run_captured_within("vissue", &["create", "probe-title"], None, wait)
+            .expect_err("create");
+        stall_text(&err)
+    });
+    assert_spent_run(&run, &marker, "create");
 
     tool_bound::disarm();
     let _bound = tool_bound::arm(Duration::from_secs(30));
@@ -834,7 +873,7 @@ fn a_bound_spent_during_a_child_wait_is_marked() {
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(350)
-            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
+            && elapsed < Duration::from_millis(400) + ELAPSED_CAP_MARGIN,
         "open bound waited {elapsed:?}: {err}"
     );
     let text = stall_text(&err);
@@ -858,9 +897,11 @@ fn sleep_cmd(secs: &str) -> std::process::Command {
     cmd
 }
 
-/// `output_within` at 400 ms under a 30 s bound.
-/// The test expires that bound after the child starts, and `failure()` records the stall line this function returns.
-/// The same wait, with the bound left running, returns the stall line with tool time left and `failure()` empty.
+/// The test spends a 30 s bound once the `output_within` child has
+/// started.
+/// `failure()` records the stall line this function returns.
+/// The same 400 ms wait, with the bound left running, returns the stall
+/// line with tool time left and `failure()` empty.
 #[test]
 fn output_within_marks_a_bound_spent_during_the_wait() {
     let _env_read = crate::test_env_read_lock();
@@ -872,26 +913,12 @@ fn output_within_marks_a_bound_spent_during_the_wait() {
     marked_sleeper(root.path(), "pause", &marker);
     put_dir_on_path(root.path());
 
-    let _bound = tool_bound::arm(Duration::from_secs(30));
-    let ticket = tool_bound::ticket().expect("armed");
-    ticket.hold_after(OUTPUT_POST_WAIT_READ);
-    let watcher = expire_on_marker(&marker, ticket);
-    let started = Instant::now();
-    let err =
-        super::output_within(pause_cmd(), None, Duration::from_millis(400)).expect_err("pause");
-    watcher.join().expect("expire thread");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(350)
-            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
-        "waited {elapsed:?}: {err}"
-    );
-    assert!(marker.is_file(), "child marker missing");
-    let left = tool_bound::remaining().unwrap_or_default();
-    assert!(left.is_zero(), "expired bound still had {left:?}");
-    let text = err.to_string();
-    assert!(call_deadline::stalled(&text), "{text}");
-    assert_eq!(tool_bound::failure().as_deref(), Some(text.as_str()));
+    let run = spent_after_start(&marker, |wait| {
+        super::output_within(pause_cmd(), None, wait)
+            .expect_err("pause")
+            .to_string()
+    });
+    assert_spent_run(&run, &marker, "pause");
 
     let marker = root.path().join("started-open");
     marked_sleeper(root.path(), "pause", &marker);
@@ -903,7 +930,7 @@ fn output_within_marks_a_bound_spent_during_the_wait() {
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(350)
-            && elapsed < tool_bound::HOLD_LIMIT + ELAPSED_CAP_MARGIN,
+            && elapsed < Duration::from_millis(400) + ELAPSED_CAP_MARGIN,
         "open bound waited {elapsed:?}: {err}"
     );
     let text = err.to_string();
