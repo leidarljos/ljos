@@ -3644,8 +3644,9 @@ fn listing_sentence(typed: &str) -> Option<String> {
 
 /// Whether `vissue claims` takes this flag. `ljos claims` forwards the
 /// words after its own flags, and maps `--agent` to `--by` on the way.
-/// The list is the pinned vissue's, with `-P`, the short alias of
-/// `--project` its help does not print.
+/// The list is the pinned vissue's, with `-P`, the hidden short alias of
+/// `--project`: vissue takes it, and its help does not print it. A
+/// `bare_ljos` test checks that the pinned vissue takes `-P`.
 fn vissue_claims_flag(arg: &str) -> bool {
     matches!(
         flag_name(arg),
@@ -3773,18 +3774,32 @@ fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) ->
     flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY, &VISSUE_CLAIMS_BARE)
 }
 
+/// Where the words after the `claims` command start in `typed`, the
+/// command line after the program name. The command is the first word
+/// that is not a flag or the name after `--seat`, so a seat named
+/// `claims` does not move the scan.
+fn claims_command_end(typed: &[String]) -> usize {
+    let mut seat_name = false;
+    for (at, word) in typed.iter().enumerate() {
+        if seat_name {
+            seat_name = false;
+        } else if word == "--seat" {
+            seat_name = true;
+        } else if !word.starts_with('-') {
+            return at + 1;
+        }
+    }
+    0
+}
+
 /// The line for `--mine` or `--stale` given with a word that goes to
-/// `vissue claims`. It names the first word of `typed` after `claims`
-/// that is not a flag of ljos's own: `--agent` as typed, a flag vissue
+/// `vissue claims`. It names the first word of `typed` after the `claims`
+/// command that is not a flag of ljos's own: `--agent` as typed, a flag vissue
 /// takes as one passed to vissue, and anything else as the words passed.
 /// A `--` in the place of the value of `--days` ends the scan, as it
 /// does in the scan of `claims_flag_sentence`.
 fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
-    let start = typed
-        .iter()
-        .position(|word| word == "claims")
-        .map_or(0, |at| at + 1);
-    let mut words = typed[start..].iter();
+    let mut words = typed[claims_command_end(typed)..].iter();
     let mut first = None;
     while let Some(word) = words.next() {
         let name = flag_name(word);
@@ -5469,10 +5484,17 @@ fn mcp_serve_args() -> Option<Vec<std::ffi::OsString>> {
 /// Pull `--seat NAME` off the command line. It names this process, and
 /// it wins over `LJOS_SEAT`. `log`, `memories` and `proposals` keep a
 /// `--seat` that comes after the command, because there it filters.
+/// The command is the first word that is not a flag or the name after
+/// `--seat`, so `ljos --seat ada log --seat bob` keeps `--seat bob`.
 fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi::OsString>) {
     let mut command_at = None;
+    let mut seat_name = false;
     for (index, arg) in args.iter().enumerate().skip(1) {
-        if !arg.to_string_lossy().starts_with('-') {
+        if seat_name {
+            seat_name = false;
+        } else if arg == "--seat" {
+            seat_name = true;
+        } else if !arg.to_string_lossy().starts_with('-') {
             command_at = Some(index);
             break;
         }
@@ -10594,6 +10616,49 @@ fn prompt_as_text(limit: usize, budget_tokens: Option<usize>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod seat_flag {
+    use super::*;
+
+    fn take(args: &[&str]) -> (Option<String>, Vec<String>) {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let (seat, kept) = take_seat_flag(&raw);
+        let kept = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        (seat, kept)
+    }
+
+    #[test]
+    fn the_name_after_seat_is_not_the_command() {
+        let _env_read = crate::test_env_read_lock();
+        // `log` filters by its own `--seat`, so that one stays.
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos", "log", "--seat", "bob"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            take(&["ljos", "--seat=ada", "log", "--seat", "bob"]),
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"])
+        );
+        // A seat named `log` does not keep a later `--seat` for `claims`.
+        assert_eq!(
+            take(&["ljos", "--seat", "log", "claims", "--seat", "ada"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos".to_string(), "claims".to_string()]
+            )
+        );
+    }
+}
+
+#[cfg(test)]
 mod help_list {
     use super::*;
 
@@ -10936,6 +11001,12 @@ mod usage_hint {
         assert_eq!(
             mix("--mine", &["claims", "--mine", "demo"]),
             "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The command is found by its place, so a seat named claims does
+        // not move the scan.
+        assert_eq!(
+            mix("--mine", &["--seat", "claims", "claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
         );
 
         let sent = |args: &[&str]| claims_forward_words(&words(args));

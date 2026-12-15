@@ -9,6 +9,8 @@ ljos_test_boot::harness!();
 
 #[path = "common/seat_env.rs"]
 mod seat_env;
+#[path = "common/tools.rs"]
+mod tools;
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -452,6 +454,26 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
     ),
     (
+        &["claims", "--mine", "--", "--root"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "demo", "--mine", "--agent=ada", "--", "--root"],
+        "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--mine", "--prefix", "--", "--root"],
+        "ljos: claims --mine does not go with --prefix, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["claims", "--stale", "--days", "3", "--", "--root"],
+        "ljos: claims --stale does not go with the words passed to vissue claims, so drop one of them.\n",
+    ),
+    (
+        &["--seat", "claims", "claims", "--mine", "--root"],
+        "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.\n",
+    ),
+    (
         &["claims", "--no-rote=/x"],
         "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`.\n",
     ),
@@ -751,6 +773,36 @@ fn claims_sends_no_dropped_separator_to_vissue() {
             "{args:?} did not send {sent:?}\n{said}"
         );
     }
+}
+
+/// The pinned `vissue claims` takes `-P`, the short alias of `--project`
+/// its help does not print, so ljos forwards `-P` as a vissue flag. clap
+/// reads the words in order, so a `-P` it did not take would end the run
+/// with exit 2 before `--help` printed.
+#[test]
+fn the_pinned_vissue_claims_takes_the_project_alias_ljos_forwards() {
+    if tools::halt(tools::Tool::Vissue) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = Command::new("vissue");
+    let out = cmd
+        .args(["claims", "-P", "demo", "--help"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("-p, --project"),
+        "{said}"
+    );
 }
 
 /// A tracker at `dir/tracker` whose one ticket carries the type `epic`,
