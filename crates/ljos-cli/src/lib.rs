@@ -15940,7 +15940,11 @@ const TRACKER_PUSH_WALL: &str = "tracker push";
 /// when this bound cuts a wait short. An earlier bound already armed on
 /// the thread keeps its deadline and its name.
 fn arm_wall_budget_for(total: std::time::Duration, name: &'static str) -> WallGuard {
-    let wanted = (std::time::Instant::now() + total, name);
+    // A wait past the last instant the clock can hold bounds nothing.
+    let Some(until) = std::time::Instant::now().checked_add(total) else {
+        return WallGuard(WALL_DEADLINE.with(std::cell::Cell::get));
+    };
+    let wanted = (until, name);
     let previous = WALL_DEADLINE.with(|cell| {
         let deadline = cell.get().map_or(
             wanted,
@@ -69723,6 +69727,33 @@ mod tests {
             assert_eq!(finish_graph_wait(), three, "{bad:?}");
         }
         std::env::remove_var("LJOS_CLAIM_GRAPH_WAIT");
+    }
+
+    /// A `LJOS_CLAIM_GRAPH_WAIT` past what the clock can hold arms no
+    /// wall, and a shorter wall already armed keeps its deadline.
+    #[test]
+    fn a_claim_graph_wait_past_the_clock_arms_no_wall() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+        std::env::set_var("LJOS_CLAIM_GRAPH_WAIT", u64::MAX.to_string());
+        let wait = finish_graph_wait();
+        std::env::remove_var("LJOS_CLAIM_GRAPH_WAIT");
+        assert_eq!(wait, std::time::Duration::from_secs(u64::MAX));
+        {
+            let _bound = arm_wall_budget_for(wait, "finish wall budget");
+            assert_eq!(wall_left(), None);
+        }
+        let five = std::time::Duration::from_secs(5);
+        let _outer = arm_wall_budget_for(five, "sitting wall budget");
+        {
+            let _bound = arm_wall_budget_for(wait, "finish wall budget");
+            assert!(wall_left().is_some_and(|left| left <= five));
+            assert_eq!(tracker_lock_budget().cut_by, Some("sitting wall budget"));
+        }
+        assert!(wall_left().is_some_and(|left| left <= five));
     }
 
     /// The retry budget is twice the shorter of the verb wait and the
