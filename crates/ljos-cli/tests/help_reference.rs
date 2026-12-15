@@ -7,6 +7,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -642,8 +645,8 @@ const PUSH_LIMIT: [(&str, &str); 2] = [
     ),
 ];
 
-/// Both `mesh push` entries keep the two limit sentences whole, and the
-/// mesh how-to keeps each one as its own line.
+/// Both `mesh push` entries keep the two limit sentences whole, and so does
+/// the mesh how-to, however it is wrapped.
 #[test]
 fn the_mesh_push_entry_names_the_millisecond_limit() {
     let (org, rst) = reference_texts();
@@ -659,12 +662,12 @@ fn the_mesh_push_entry_names_the_millisecond_limit() {
             "RST `mesh push` lacks {rst_sentence:?}"
         );
         assert!(
-            org_howto.lines().any(|line| line == org_sentence),
-            "Org mesh how-to lacks the line {org_sentence:?}"
+            doc_text::has_sentence(&org_howto, org_sentence),
+            "Org mesh how-to lacks {org_sentence:?}"
         );
         assert!(
-            rst_howto.lines().any(|line| line == rst_sentence),
-            "RST mesh how-to lacks the line {rst_sentence:?}"
+            doc_text::has_sentence(&rst_howto, rst_sentence),
+            "RST mesh how-to lacks {rst_sentence:?}"
         );
     }
 }
@@ -692,12 +695,12 @@ fn the_mesh_pull_entry_names_the_quoted_stop_command() {
         "RST `mesh pull` lacks {rst_sentence:?}"
     );
     assert!(
-        org_howto.lines().any(|line| line == org_sentence),
-        "Org mesh how-to lacks the line {org_sentence:?}"
+        doc_text::has_sentence(&org_howto, org_sentence),
+        "Org mesh how-to lacks {org_sentence:?}"
     );
     assert!(
-        rst_howto.lines().any(|line| line == rst_sentence),
-        "RST mesh how-to lacks the line {rst_sentence:?}"
+        doc_text::has_sentence(&rst_howto, rst_sentence),
+        "RST mesh how-to lacks {rst_sentence:?}"
     );
 }
 
@@ -727,7 +730,7 @@ const PULL_LANES: [(&str, &str, &str); 4] = [
 ];
 
 /// The mesh how-to and `docs/mesh.md` name the handoff files a pull
-/// reads as lanes, each sentence on its own line.
+/// reads as lanes, each sentence whole however the page is wrapped.
 #[test]
 fn the_mesh_howto_names_the_lane_files_a_pull_reads() {
     let (org_howto, rst_howto) = howto_texts();
@@ -739,10 +742,7 @@ fn the_mesh_howto_names_the_lane_files_a_pull_reads() {
             ("RST mesh how-to", &rst_howto, rst),
             ("docs/mesh.md", &mesh_md, md),
         ] {
-            assert!(
-                text.lines().any(|have| have == line),
-                "{what} lacks the line {line:?}"
-            );
+            assert!(doc_text::has_sentence(text, line), "{what} lacks {line:?}");
         }
     }
 }

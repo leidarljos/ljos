@@ -3,6 +3,9 @@
 //! on purpose, or quotes a private shape as an example. Anything else is a
 //! false refusal.
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
+
 use ljos_cli::public_text::{allowed, classify, scan, Class, Line, Screen};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization as _;
@@ -220,26 +223,25 @@ fn address_and_workflow_trust_docs_match_the_rules() {
     let handbook_rst = std::fs::read_to_string(root.join("source/howto-handbook.rst")).unwrap();
     let workflow = std::fs::read_to_string(root.join("orgmode/howto-workflow.org")).unwrap();
     let workflow_rst = std::fs::read_to_string(root.join("source/howto-workflow.rst")).unwrap();
+    let piece = "A piece is at most 45 characters, the longest address the parsers read";
+    assert!(doc_text::has_sentence(&handbook, piece), "{handbook}");
     assert!(
-        handbook
-            .contains("A piece is at most 45 characters, the\nlongest address the parsers read"),
-        "{handbook}"
-    );
-    assert!(
-        handbook_rst
-            .contains("A piece is at most 45 characters, the\nlongest address the parsers read"),
+        doc_text::has_sentence(&handbook_rst, piece),
         "{handbook_rst}"
     );
     assert!(
-        workflow.contains("The gate reads only the index"),
+        doc_text::has_sentence(&workflow, "The gate reads only the index"),
         "{workflow}"
     );
     assert!(
-        workflow.contains("notes on the parent are a human-readable mirror only"),
+        doc_text::has_sentence(
+            &workflow,
+            "notes on the parent are a human-readable mirror only"
+        ),
         "{workflow}"
     );
     assert!(
-        workflow_rst.contains("The gate reads only the index"),
+        doc_text::has_sentence(&workflow_rst, "The gate reads only the index"),
         "{workflow_rst}"
     );
 }

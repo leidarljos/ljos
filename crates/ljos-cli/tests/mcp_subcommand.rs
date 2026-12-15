@@ -3,6 +3,8 @@
 //! and memory tools.
 
 ljos_test_boot::harness!();
+#[path = "common/doc_text.rs"]
+mod doc_text;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -206,6 +208,9 @@ fn measured_tool_counts_are_the_documented_counts() {
         let text = std::fs::read_to_string(root.join(path))
             .unwrap()
             .replace(',', "");
-        assert!(text.contains(&clause), "{path} lacks {clause:?}");
+        assert!(
+            doc_text::has_sentence(&text, &clause),
+            "{path} lacks {clause:?}"
+        );
     }
 }
