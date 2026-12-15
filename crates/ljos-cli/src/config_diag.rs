@@ -327,6 +327,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_CLAIM_GRAPH_WAIT",
+        default: "3 seconds",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_CLAIM_NOW",
         default: "unset, the clock",
         group: "ljos",
@@ -712,6 +717,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_PROBE_WAIT",
+        default: "unset; 0.4 seconds for a --version probe, 2 seconds for the others",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_PROCESS_NONCE",
         default: "unset",
         group: "ljos",
@@ -894,6 +904,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_TRACKER_TOKEN",
         default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_VERB_WAIT",
+        default: "15 seconds",
         group: "ljos",
     },
     Var {

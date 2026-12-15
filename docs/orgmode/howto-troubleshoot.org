@@ -106,6 +106,17 @@ A wall budget, such as a hook's, a sitting's or a claim's, or a tool budget that
 Only a lock that is still taken after that wait leaves the write on disk, with a line that says how long the write waited and that the commit is deferred to the next write or push.
 When a budget cut the wait short, the line names that budget and the =LJOS_TRACKER_LOCK_WAIT= it fell short of.
 
+A tracker verb waits on =vissue= itself for =LJOS_TRACKER_VERB_WAIT= seconds (15 when unset).
+That wait stops at =LJOS_TRACKER_LOCK_WAIT=, at an armed wall or tool budget, and at =LJOS_CALL_TIMEOUT=.
+A verb still running then is stopped, and the line names the seconds it waited, as in =tracker did not answer in 15s; the tracker was not written, so run it again= for a write.
+
+A sitting checks each seat binary with =--version= for 0.4 s, and the deed store, tracker and claim graph for 2 s each.
+On a loaded box =LJOS_PROBE_WAIT= sets all of those probes to that many seconds, so =vissue --version timed out= and =ljos is not ready: vissue does not answer= stop.
+=ljos finish= waits 3 s on the claim graph, then hands the tracker back and leaves the graph for a later call; =LJOS_CLAIM_GRAPH_WAIT= raises that wait.
+Past that wait the finish prints the quiet-graph line or =claim graph did not answer in 3s; a later call settles the claim graph=.
+The first says the finish is saved in the tracker; the second names the seconds of the wait.
+=LJOS_CALL_TIMEOUT= ends the wait first only when it is shorter, and then the stall line ends the finish.
+
 * A missing habitat binary
 
 =deedar=, =vissue= and =claimdag= not on =PATH= printed:

@@ -92,6 +92,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_CAPTURE= default on
 - =LJOS_CARDS_DIR= default unset
 - =LJOS_CITE= default unset
+- =LJOS_CLAIM_GRAPH_WAIT= default 3 seconds
 - =LJOS_CLAIM_NOW= default unset, the clock
 - =LJOS_CLOUD_AGE_SECRET= default unset
 - =LJOS_CONFIG= default unset
@@ -169,6 +170,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_PANE_TOOL= default the first tool that answers
 - =LJOS_POLICYD_WIRE= default unset; capnp for native binary
 - =LJOS_POLICY_RECALL_WAIT= default 3 seconds
+- =LJOS_PROBE_WAIT= default unset; 0.4 seconds for a --version probe, 2 seconds for the others
 - =LJOS_PROCESS_NONCE= default unset
 - =LJOS_PROC_TREE_PROBE= default unset
 - =LJOS_PROGRAMS= default unset
@@ -206,6 +208,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =LJOS_TRACKER_SEARCH= default unset
 - =LJOS_TRACKER_SPLIT_BYTES= default 1048576 bytes
 - =LJOS_TRACKER_TOKEN= default unset
+- =LJOS_TRACKER_VERB_WAIT= default 15 seconds
 - =LJOS_TRACK_WORK= default off
 - =LJOS_UNATTENDED= default unset
 - =LJOS_USER_RULES_SYNC= default on

@@ -3,7 +3,7 @@
 //! and `ljos finish` does not write a second `Claimed by` line.
 //!
 //! A claim that never writes ends with `tracker did not answer in 4s`
-//! and leaves the ticket unclaimed.
+//! under `LJOS_TRACKER_VERB_WAIT=4`, and leaves the ticket unclaimed.
 
 ljos_test_boot::harness!();
 
@@ -388,7 +388,10 @@ fn a_pending_claim_behind_a_slow_commit_is_written_on_note() {
 #[test]
 fn a_claim_that_never_lands_reports_the_tracker_stall() {
     let board = Board::new("exec sleep 60");
-    let (sitting, took) = board.ljos(&["sitting", &board.issue]);
+    let (sitting, took) = board.ljos_env(
+        &["sitting", &board.issue],
+        &[("LJOS_TRACKER_VERB_WAIT", "4")],
+    );
     let said = text_of(&sitting);
     assert!(
         took < Duration::from_secs(45),

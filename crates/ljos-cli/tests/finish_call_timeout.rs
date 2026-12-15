@@ -1,7 +1,8 @@
 //! `ljos finish` that runs out of time names `ljos show ID`.
 //!
 //! `LJOS_CALL_TIMEOUT` stops a sleeping `claimdag`. The stall line is
-//! followed by the finish `next:` line.
+//! followed by the finish `next:` line. `LJOS_CLAIM_GRAPH_WAIT` holds
+//! the finish on the graph longer.
 
 ljos_test_boot::harness!();
 
@@ -14,8 +15,10 @@ fn script(dir: &Path, name: &str, body: &str) {
     ljos_cli::install_executable(&path, body).unwrap();
 }
 
-#[test]
-fn finish_that_runs_out_of_time_names_ljos_show() {
+/// `ljos finish demo-uqy6` against a `claimdag` that sleeps, with
+/// `extra` added to the seat's environment. Returns the time it took
+/// and its stdout and stderr together.
+fn finish_with_a_sleeping_graph(extra: &[(&str, &str)]) -> (std::time::Duration, String) {
     let dir = tempfile::tempdir().unwrap();
     let tracker = dir.path().join("tracker");
     let project = tracker.join("Software/demo");
@@ -71,7 +74,7 @@ fn finish_that_runs_out_of_time_names_ljos_show() {
         .env("LJOS_TRACKER_GIT", "off")
         .env("PACKSET_URL", "off")
         .env("LJOS_HOOKD", "off")
-        .env("LJOS_CALL_TIMEOUT", "1")
+        .envs(extra.iter().copied())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .current_dir(dir.path())
         .stdin(Stdio::null())
@@ -83,6 +86,12 @@ fn finish_that_runs_out_of_time_names_ljos_show() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    (took, text)
+}
+
+#[test]
+fn finish_that_runs_out_of_time_names_ljos_show() {
+    let (took, text) = finish_with_a_sleeping_graph(&[("LJOS_CALL_TIMEOUT", "1")]);
     assert!(
         took < std::time::Duration::from_secs(8),
         "finish waited {took:?}\n{text}"
@@ -92,6 +101,42 @@ fn finish_that_runs_out_of_time_names_ljos_show() {
         text.lines()
             .any(|line| line.trim() == ljos_cli::FINISH_TIMEOUT_NEXT_CLI),
         "{text}"
+    );
+}
+
+/// `LJOS_CLAIM_GRAPH_WAIT` gives a sleeping claim graph 5 s instead of the
+/// default 3 s, and the stall line names the 5 s it waited.
+#[test]
+fn a_raised_claim_graph_wait_holds_the_finish_longer() {
+    let (took, text) =
+        finish_with_a_sleeping_graph(&[("LJOS_CLAIM_GRAPH_WAIT", "5"), ("LJOS_CALL_TIMEOUT", "8")]);
+    assert!(text.contains("claim graph did not answer in 5s"), "{text}");
+    assert!(
+        took >= std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(20),
+        "finish waited {took:?}\n{text}"
+    );
+}
+
+/// A 3 s `LJOS_CALL_TIMEOUT` inside a 5 s claim graph wait, which is less
+/// than twice the timeout, still ends the finish on its stall line.
+#[test]
+fn a_shorter_call_timeout_ends_a_finish_whose_graph_wait_is_under_twice_it() {
+    let (took, text) =
+        finish_with_a_sleeping_graph(&[("LJOS_CLAIM_GRAPH_WAIT", "5"), ("LJOS_CALL_TIMEOUT", "3")]);
+    assert!(text.contains("claim graph did not answer in 3s"), "{text}");
+    assert!(
+        !text.contains("a later call settles the claim graph"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == ljos_cli::FINISH_TIMEOUT_NEXT_CLI),
+        "{text}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "finish waited {took:?}
+{text}"
     );
 }
 

@@ -37735,7 +37735,7 @@ fn probe_version(bin: &str) -> ProbedVersion {
     )]
     let mut cmd = Command::new(&path);
     cmd.arg("--version");
-    let Ok(said) = output_within(cmd, None, SEAT_ANSWER_BUDGET) else {
+    let Ok(said) = output_within(cmd, None, seat_probe_wait()) else {
         return ProbedVersion {
             version: None,
             error: Some("timed out".into()),
@@ -39527,8 +39527,8 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     )]
     let mut cmd = Command::new(path);
     cmd.args(["vote", "--help"]);
-    let said =
-        output_within(cmd, None, BALLOT_PROBE).context("could not check vissue vote --help")?;
+    let said = output_within(cmd, None, ballot_probe_wait())
+        .context("could not check vissue vote --help")?;
     if !said.status.success() {
         bail!("vissue vote --help failed ({})", said.status);
     }
@@ -40028,9 +40028,10 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
         // A habitat that accepts the probe and never answers used to hold
         // the sitting for the full capture wait. Two seconds is enough for
         // identity, a log head, or an empty graph, and then the row says so.
+        // A loaded box raises it with `LJOS_PROBE_WAIT`.
         doctor_push(
             &mut out,
-            match run_captured_within(bin, args, None, HABITAT_PROBE) {
+            match run_captured_within(bin, args, None, habitat_probe_wait()) {
                 Ok(said) if name == "tracker" => {
                     let (state, ok) = tracker_state(&said.stdout, &root_source());
                     Habitat { name, state, ok }
@@ -40965,6 +40966,36 @@ pub const HABITAT_PROBE: std::time::Duration = std::time::Duration::from_secs(2)
 /// on the main thread after the `vissue` `--version` probe is joined.
 /// Public so a test stub can sleep under it.
 pub const BALLOT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `LJOS_PROBE_WAIT` in whole seconds, when it is set above zero.
+fn probe_wait_asked() -> Option<std::time::Duration> {
+    std::env::var("LJOS_PROBE_WAIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// How long one seat binary's `--version` probe waits.
+///
+/// [`SEAT_ANSWER_BUDGET`] when nothing is set. `LJOS_PROBE_WAIT` sets
+/// every readiness probe to that many seconds, so a loaded box can give
+/// `vissue --version` more room before the row reads as timed out.
+fn seat_probe_wait() -> std::time::Duration {
+    probe_wait_asked().unwrap_or(SEAT_ANSWER_BUDGET)
+}
+
+/// How long one habitat probe waits: [`HABITAT_PROBE`], or
+/// `LJOS_PROBE_WAIT` seconds when that is set.
+fn habitat_probe_wait() -> std::time::Duration {
+    probe_wait_asked().unwrap_or(HABITAT_PROBE)
+}
+
+/// How long `vissue vote --help` waits: [`BALLOT_PROBE`], or
+/// `LJOS_PROBE_WAIT` seconds when that is set.
+fn ballot_probe_wait() -> std::time::Duration {
+    probe_wait_asked().unwrap_or(BALLOT_PROBE)
+}
 
 /// Rows a sitting cannot open without. A claim writes the tracker, takes a
 /// node in the claim graph, and cites the deed store. Every other doctor
@@ -51392,10 +51423,20 @@ pub const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::fro
 /// and the clock is the cap a pack socket takes when one runs.
 /// `sync_repo_in_passing` and a decision's panel keep the budgets those
 /// paths already arm.
+#[cfg_attr(not(test), allow(dead_code))]
 const SITTING_AFTER_LISTING: std::time::Duration = SEAT_ANSWER_BUDGET
     .saturating_add(BALLOT_PROBE)
     .saturating_add(HABITAT_PROBE.saturating_mul(3))
     .saturating_add(SITTING_TRACKER_RECALL);
+
+/// [`SITTING_AFTER_LISTING`] with the probe waits this run uses.
+/// `LJOS_PROBE_WAIT` grows the reserve with the probes it lengthens.
+fn sitting_after_listing() -> std::time::Duration {
+    seat_probe_wait()
+        .saturating_add(ballot_probe_wait())
+        .saturating_add(habitat_probe_wait().saturating_mul(3))
+        .saturating_add(SITTING_TRACKER_RECALL)
+}
 
 /// One pack read at the start of the memory half of a sitting. A busy
 /// writer is shed inside this, and the sitting does not ask again.
@@ -51419,7 +51460,7 @@ fn sitting_memory_budget() -> std::time::Duration {
     let Some(left) = wall_left() else {
         return COLD_SEARCH_BUDGET;
     };
-    let room = left.saturating_sub(SITTING_AFTER_LISTING);
+    let room = left.saturating_sub(sitting_after_listing());
     COLD_SEARCH_BUDGET.min(room).max(SITTING_PACK_READ)
 }
 
@@ -51448,6 +51489,23 @@ pub const LOCAL_FINISH_LINE: &str =
 
 thread_local! {
     static CLAIM_GRAPH_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Set when a `claimdag` call ran out of time and its stall went back
+    /// to the caller instead of ending the process. A finish reads it to
+    /// name its claim graph wait.
+    static GRAPH_STALL_RETURNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The line a finish prints when the claim graph ran past `wait`, the
+/// finish's claim graph wait, and the finish went on without it.
+fn graph_wait_line(wait: std::time::Duration) -> String {
+    format!(
+        "claim graph did not answer in {}s; a later call settles the claim graph
+",
+        wait.as_secs()
+    )
 }
 
 struct ClaimGraphMark;
@@ -51924,7 +51982,7 @@ pub fn sitting_stream_started(
         format!("claim-pending: {why}\n")
     } else {
         let bound = arm_wall_budget_for(
-            tracker_verb_wait(), // capped at 4s
+            tracker_verb_wait(), // already cut to the sitting's budget
             "sitting claim wall budget",
         );
         let claimed = claim(issue, assignee);
@@ -52280,7 +52338,7 @@ pub fn retry_pending_claim(issue: &str) -> String {
         return String::new();
     }
     let bound = arm_wall_budget_for(
-        tracker_verb_wait(), // capped at 4s
+        tracker_verb_wait(), // already cut to any armed budget
         "pending claim wall budget",
     );
     let claimed = claim(issue, assignee);
@@ -52503,35 +52561,37 @@ fn sitting_hard_down() -> (Vec<String>, bool, &'static str, Vec<String>) {
             "tracker" => "tracker",
             _ => "claim-graph",
         });
-        rows.push(match run_captured_within(bin, args, None, HABITAT_PROBE) {
-            Ok(said) if name == "tracker" => {
-                let (state, ok) = tracker_state(&said.stdout, &root_source());
-                Habitat { name, state, ok }
-            }
-            Ok(said) => Habitat {
-                name,
-                state: said.stdout.lines().next().unwrap_or("").to_string(),
-                ok: true,
-            },
-            Err(e) if name == "tracker" => Habitat {
-                name,
-                state: habitat_down_state(name, &e),
-                ok: false,
-            },
-            Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
-                let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
-                Habitat {
-                    name,
-                    state: format!("none yet; the first claim creates it at {dir}"),
-                    ok: true,
+        rows.push(
+            match run_captured_within(bin, args, None, habitat_probe_wait()) {
+                Ok(said) if name == "tracker" => {
+                    let (state, ok) = tracker_state(&said.stdout, &root_source());
+                    Habitat { name, state, ok }
                 }
-            }
-            Err(e) => Habitat {
-                name,
-                state: habitat_down_state(name, &e),
-                ok: false,
+                Ok(said) => Habitat {
+                    name,
+                    state: said.stdout.lines().next().unwrap_or("").to_string(),
+                    ok: true,
+                },
+                Err(e) if name == "tracker" => Habitat {
+                    name,
+                    state: habitat_down_state(name, &e),
+                    ok: false,
+                },
+                Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
+                    let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
+                    Habitat {
+                        name,
+                        state: format!("none yet; the first claim creates it at {dir}"),
+                        ok: true,
+                    }
+                }
+                Err(e) => Habitat {
+                    name,
+                    state: habitat_down_state(name, &e),
+                    ok: false,
+                },
             },
-        });
+        );
     }
     let claim_missed = rows.iter().any(|row| row.name == "claim graph" && !row.ok);
     if claim_missed {
@@ -53999,10 +54059,14 @@ pub fn finish(
         _ => None,
     };
     let closing = closed_as.is_some();
+    let graph_wait = finish_graph_wait();
     let ended = {
-        // The claim graph gets three seconds. Past that the tracker is
-        // handed back locally, and a later call reconciles the graph.
-        let bound = arm_wall_budget_for(std::time::Duration::from_secs(3), "finish wall budget");
+        // The claim graph gets three seconds, or `LJOS_CLAIM_GRAPH_WAIT`.
+        // Past that the tracker is handed back locally, and a later call
+        // reconciles the graph. `LJOS_CALL_TIMEOUT` cuts this wait only when
+        // it is shorter, and then the stall ends the process.
+        GRAPH_STALL_RETURNED.with(|cell| cell.set(false));
+        let bound = arm_wall_budget_for(graph_wait, "finish wall budget");
         let ended = if closing {
             complete_with_grant(
                 issue,
@@ -54047,6 +54111,7 @@ pub fn finish(
         drop(bound);
         ended
     };
+    let graph_stalled = GRAPH_STALL_RETURNED.with(|cell| cell.replace(false));
     let (ended, graph_quiet) = match ended {
         Ok(done) => (done, false),
         Err(e) if finish_graph_quiet(&e) => {
@@ -54100,6 +54165,10 @@ pub fn finish(
     };
     if graph_quiet {
         out.push_str(LOCAL_FINISH_LINE);
+    } else if graph_stalled {
+        // The graph ran past the wait and the finish went on without it.
+        // Name the wait, which the quiet line above leaves out.
+        out.push_str(&graph_wait_line(graph_wait));
     }
     // "back to TODO" is the tracker returning the heading to the state it
     // had before the claim. The work was not undone: the sitting ended and
@@ -55042,12 +55111,46 @@ pub fn tracker_lock_wait() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// How long a tracker verb waits on `vissue` itself. The lock wait, and
-/// never more than four seconds: a quiet `vissue` must not hold the seat
-/// for the old three-minute capture.
+/// Seconds `ljos finish` gives the claim graph when nothing is set.
+const FINISH_GRAPH_WAIT_SECS: u64 = 3;
+
+/// How long `ljos finish` waits on the claim graph before it hands the
+/// tracker back locally and leaves the graph for a later call.
+///
+/// [`FINISH_GRAPH_WAIT_SECS`] when nothing is set, and
+/// `LJOS_CLAIM_GRAPH_WAIT` seconds when that is a whole number above zero.
+/// A shorter outer wall budget and `LJOS_CALL_TIMEOUT` still cut it.
+fn finish_graph_wait() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("LJOS_CLAIM_GRAPH_WAIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(FINISH_GRAPH_WAIT_SECS),
+    )
+}
+
+/// How long a tracker verb waits on `vissue` when
+/// `LJOS_TRACKER_VERB_WAIT` is unset, in whole seconds.
+pub const TRACKER_VERB_WAIT_SECS: u64 = 15;
+
+/// How long a tracker verb waits on `vissue` itself:
+/// `LJOS_TRACKER_VERB_WAIT` seconds, else [`TRACKER_VERB_WAIT_SECS`]. A value
+/// that is not a whole number of seconds above zero is ignored. The wait
+/// never runs past [`tracker_lock_wait`], what is left of an armed wall
+/// budget or tool budget, `LJOS_CALL_TIMEOUT`, or the time left in a CLI
+/// `ljos finish`.
 #[must_use]
 pub fn tracker_verb_wait() -> std::time::Duration {
-    tracker_lock_wait().min(std::time::Duration::from_secs(4))
+    let asked = std::env::var("LJOS_TRACKER_VERB_WAIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(TRACKER_VERB_WAIT_SECS);
+    let wait = std::time::Duration::from_secs(asked)
+        .min(tracker_lock_budget().wait)
+        .min(call_deadline::timeout());
+    call_deadline::finish_left().map_or(wait, |left| wait.min(left))
 }
 
 /// The wait a tracker write gives another writer's commit lock.
@@ -63441,8 +63544,12 @@ fn tracker_retryable_verb(bin: &str, args: &[impl AsRef<str>]) -> bool {
     )
 }
 
-fn tracker_retry_budget() -> std::time::Duration {
+/// How long a retryable tracker verb keeps trying: twice the shorter of
+/// [`tracker_verb_wait`] and `requested`, the caller's own wait, and never
+/// under 8 s. A caller that asks for a short wait keeps a short budget.
+fn tracker_retry_budget(requested: std::time::Duration) -> std::time::Duration {
     tracker_verb_wait()
+        .min(requested)
         .saturating_mul(2)
         .max(std::time::Duration::from_secs(8))
 }
@@ -63589,7 +63696,7 @@ fn sealed_show_wait(left: std::time::Duration) -> Option<std::time::Duration> {
 /// How long one holder read may take. An armed wall or tool bound supplies
 /// that time. Otherwise the retry budget does.
 fn claim_read_left() -> std::time::Duration {
-    wall_left().unwrap_or_else(tracker_retry_budget)
+    wall_left().unwrap_or_else(|| tracker_retry_budget(tracker_verb_wait()))
 }
 
 /// Whether the tracker shows `issue` as `STARTED` under `holder`.
@@ -64069,13 +64176,14 @@ fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture 
 /// was the shared call cap.
 /// An armed tool bound returns the stall.
 /// A thread wall that has run out, with no tool bound, returns the stall
-/// to the caller. A call cap that still fits in the wall keeps the exit.
+/// to the caller. A call cap that fit in the wall when the last attempt
+/// started keeps the exit, as `clock` `FiredClock::Child` records.
 /// A thread wall also skips the retry when `wall_left` is shorter than the
 /// wait, the minimum of the caller deadline and the call cap.
 /// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
 /// The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
 /// With no wall and no tool bound, this exit sees the first attempt's line.
-fn cli_exits_on_stall(line: &str, requested: std::time::Duration) -> bool {
+fn cli_exits_on_stall(line: &str, requested: std::time::Duration, clock: FiredClock) -> bool {
     if tool_bound::armed() {
         return false;
     }
@@ -64093,7 +64201,10 @@ fn cli_exits_on_stall(line: &str, requested: std::time::Duration) -> bool {
     {
         return true;
     }
-    requested >= cap && wall_left().map(|left| left >= cap).unwrap_or(true)
+    // The wall left now is short by the cap just spent, so a finish wall
+    // under twice the cap would read as spent. The clock was set when the
+    // attempt started: `Child` means the cap fit inside the wall then.
+    requested >= cap && clock == FiredClock::Child
 }
 
 /// [`run_captured_as`] that stops the child at `deadline`. Stdout and
@@ -64192,7 +64303,7 @@ fn capture_child(
         cmd.process_group(0);
     }
     let retryable = tracker_retryable_verb(bin, args);
-    let retry_budget = tracker_retry_budget();
+    let retry_budget = tracker_retry_budget(requested);
     let retry_start = std::time::Instant::now();
     let mut retries = 0usize;
     let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
@@ -64328,13 +64439,17 @@ fn capture_child(
                     } else {
                         limit.clock
                     };
+                    let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+                    if bin == "claimdag" && !exit_cli {
+                        GRAPH_STALL_RETURNED.with(|cell| cell.set(true));
+                    }
                     return settle_stall(
                         ChildStall {
                             line: line.clone(),
                             clock,
                         },
                         tool_spent,
-                        cli_exits_on_stall(&line, requested),
+                        exit_cli,
                     );
                 }
                 Ok(None) => {
@@ -69422,6 +69537,214 @@ mod tests {
         assert!(said.contains("another writer held"), "{said}");
         assert!(said.contains("of the sitting wall budget"), "{said}");
         assert!(!said.contains("hook"), "{said}");
+    }
+
+    /// A tracker verb waits 15 s on `vissue` when nothing is set, and
+    /// `LJOS_TRACKER_VERB_WAIT` raises that up to the lock wait.
+    #[test]
+    fn a_tracker_verb_wait_is_fifteen_seconds_and_its_variable_raises_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        for var in [
+            "LJOS_TRACKER_VERB_WAIT",
+            "LJOS_TRACKER_LOCK_WAIT",
+            "LJOS_CALL_TIMEOUT",
+        ] {
+            std::env::remove_var(var);
+        }
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(15));
+        std::env::set_var("LJOS_TRACKER_VERB_WAIT", "18");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(18));
+        std::env::set_var("LJOS_TRACKER_LOCK_WAIT", "60");
+        std::env::set_var("LJOS_TRACKER_VERB_WAIT", "40");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(40));
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+    }
+
+    /// `LJOS_TRACKER_VERB_WAIT` does not wait past `LJOS_TRACKER_LOCK_WAIT`.
+    #[test]
+    fn a_tracker_verb_wait_stops_at_the_lock_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+        std::env::set_var("LJOS_TRACKER_VERB_WAIT", "40");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(20));
+        std::env::set_var("LJOS_TRACKER_LOCK_WAIT", "3");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(3));
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(3));
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+    }
+
+    /// An armed wall budget, a tool budget and `LJOS_CALL_TIMEOUT` each end
+    /// a tracker verb's wait sooner than 15 s.
+    #[test]
+    fn a_tracker_verb_wait_stops_at_an_armed_budget() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        for var in [
+            "LJOS_TRACKER_VERB_WAIT",
+            "LJOS_TRACKER_LOCK_WAIT",
+            "LJOS_CALL_TIMEOUT",
+        ] {
+            std::env::remove_var(var);
+        }
+        let five = std::time::Duration::from_secs(5);
+        let walled = {
+            let _wall = arm_wall_budget_for(five, "finish wall budget");
+            tracker_verb_wait()
+        };
+        assert!(
+            walled <= five && walled > std::time::Duration::from_secs(4),
+            "{walled:?}"
+        );
+        let tooled = {
+            let _tool = tool_bound::arm(std::time::Duration::from_secs(2));
+            tracker_verb_wait()
+        };
+        tool_bound::disarm();
+        assert!(
+            tooled <= std::time::Duration::from_secs(2) && !tooled.is_zero(),
+            "{tooled:?}"
+        );
+        std::env::set_var("LJOS_CALL_TIMEOUT", "7");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(7));
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(15));
+    }
+
+    /// A `LJOS_TRACKER_VERB_WAIT` that is not a whole number of seconds
+    /// above zero is ignored, and the wait stays 15 s.
+    #[test]
+    fn a_bad_tracker_verb_wait_falls_back_to_fifteen_seconds() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        for bad in ["", "soon", "-3", "0", "1.5", "9s"] {
+            std::env::set_var("LJOS_TRACKER_VERB_WAIT", bad);
+            assert_eq!(
+                tracker_verb_wait(),
+                std::time::Duration::from_secs(15),
+                "{bad:?}"
+            );
+        }
+        std::env::set_var("LJOS_TRACKER_VERB_WAIT", " 9 ");
+        assert_eq!(tracker_verb_wait(), std::time::Duration::from_secs(9));
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+    }
+
+    /// Readiness probes keep their short waits when nothing is set, and
+    /// `LJOS_PROBE_WAIT` sets each one, and the sitting's reserve, to it.
+    #[test]
+    fn a_probe_wait_raises_every_readiness_probe() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        std::env::remove_var("LJOS_PROBE_WAIT");
+        assert_eq!(seat_probe_wait(), SEAT_ANSWER_BUDGET);
+        assert_eq!(habitat_probe_wait(), HABITAT_PROBE);
+        assert_eq!(ballot_probe_wait(), BALLOT_PROBE);
+        assert_eq!(sitting_after_listing(), SITTING_AFTER_LISTING);
+        std::env::set_var("LJOS_PROBE_WAIT", "6");
+        let six = std::time::Duration::from_secs(6);
+        assert_eq!(seat_probe_wait(), six);
+        assert_eq!(habitat_probe_wait(), six);
+        assert_eq!(ballot_probe_wait(), six);
+        assert_eq!(sitting_after_listing(), six * 5 + SITTING_TRACKER_RECALL);
+        for bad in ["", "soon", "-3", "0", "1.5", "9s"] {
+            std::env::set_var("LJOS_PROBE_WAIT", bad);
+            assert_eq!(seat_probe_wait(), SEAT_ANSWER_BUDGET, "{bad:?}");
+            assert_eq!(habitat_probe_wait(), HABITAT_PROBE, "{bad:?}");
+            assert_eq!(ballot_probe_wait(), BALLOT_PROBE, "{bad:?}");
+        }
+        std::env::remove_var("LJOS_PROBE_WAIT");
+    }
+
+    /// A `--version` that answers after a second times out under the
+    /// default probe wait and reads back once `LJOS_PROBE_WAIT` is 3.
+    #[test]
+    fn a_slow_version_answers_inside_a_raised_probe_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        crate::install_executable(
+            &dir.path().join("vissue"),
+            "#!/bin/sh\nsleep 1\necho 'vissue 9.9.9'\n",
+        )
+        .unwrap();
+        let path = std::env::var_os("PATH");
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.path().display()));
+        std::env::remove_var("LJOS_PROBE_WAIT");
+        let quick = probe_version("vissue");
+        std::env::set_var("LJOS_PROBE_WAIT", "3");
+        let raised = probe_version("vissue");
+        std::env::remove_var("LJOS_PROBE_WAIT");
+        match path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        assert_eq!(
+            quick.error.as_deref(),
+            Some("timed out"),
+            "{:?}",
+            quick.version
+        );
+        assert_eq!(
+            raised.version.as_deref(),
+            Some("9.9.9"),
+            "{:?}",
+            raised.error
+        );
+    }
+
+    /// `ljos finish` gives the claim graph 3 s when nothing is set, and
+    /// `LJOS_CLAIM_GRAPH_WAIT` raises that. A bad value keeps 3 s.
+    #[test]
+    fn a_finish_graph_wait_is_three_seconds_and_its_variable_raises_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        std::env::remove_var("LJOS_CLAIM_GRAPH_WAIT");
+        let three = std::time::Duration::from_secs(3);
+        assert_eq!(finish_graph_wait(), three);
+        std::env::set_var("LJOS_CLAIM_GRAPH_WAIT", "12");
+        assert_eq!(finish_graph_wait(), std::time::Duration::from_secs(12));
+        for bad in ["", "soon", "-3", "0", "1.5", "9s"] {
+            std::env::set_var("LJOS_CLAIM_GRAPH_WAIT", bad);
+            assert_eq!(finish_graph_wait(), three, "{bad:?}");
+        }
+        std::env::remove_var("LJOS_CLAIM_GRAPH_WAIT");
+    }
+
+    /// The retry budget is twice the shorter of the verb wait and the
+    /// caller's own wait, and at least 8 s, so a short ask keeps a short
+    /// budget and the 180 s capture default keeps twice the verb wait.
+    #[test]
+    fn a_tracker_retry_budget_stops_at_the_callers_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        disarm_wall();
+        tool_bound::disarm();
+        for var in [
+            "LJOS_TRACKER_VERB_WAIT",
+            "LJOS_TRACKER_LOCK_WAIT",
+            "LJOS_CALL_TIMEOUT",
+        ] {
+            std::env::remove_var(var);
+        }
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(tracker_retry_budget(ms(4200)), ms(8400));
+        assert_eq!(tracker_retry_budget(ms(400)), ms(8000));
+        assert_eq!(tracker_retry_budget(CAPTURE_DEADLINE), ms(30_000));
     }
 
     /// A sitting lock wait names the armed wall budget. A shorter tool
