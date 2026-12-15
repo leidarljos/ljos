@@ -33,7 +33,15 @@ def exports_match_changes(
     )
 
 
+# Marker lines around the help flags and the samples are tooling.
+# Pandoc counts one that joined a paragraph as words.
+# The Org export never has those words, so moving the marker out of the
+# paragraph would read as drift.
+MARKER = re.compile(r"^\.\. (?:BEGIN|END) ljos-.*\n?", re.MULTILINE)
+
+
 def rst_words(data: bytes) -> list[str]:
+    data = MARKER.sub("", data.decode("utf-8")).encode("utf-8")
     plain = subprocess.run(
         ["pandoc", "-f", "rst", "-t", "plain", "--wrap=none"],
         input=data,

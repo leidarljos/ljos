@@ -198,26 +198,64 @@ fn marked(text: &str, begin: &str, end: &str) -> String {
 
 fn write_marked(path: &std::path::Path, begin: &str, end: &str, body: &str) {
     let text = std::fs::read_to_string(path).unwrap();
+    let next = splice_marked(&text, begin, end, body);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(path, next).unwrap();
+}
+
+/// `text` with the lines between `begin` and `end` replaced by `body`.
+fn splice_marked(text: &str, begin: &str, end: &str, body: &str) -> String {
     let start = text.find(begin).unwrap() + begin.len();
     let stop = text[start..].find(end).unwrap() + start;
+    // docutils needs a blank line between a reStructuredText comment and the
+    // text next to it.
+    // It warns when the begin marker lacks one.
+    // An end marker that lacks one joins the last flag line as page text.
+    let rst = begin.starts_with("..");
     let mut next = String::new();
     next.push_str(&text[..start]);
     next.push('\n');
-    // docutils warns when a reStructuredText comment runs into the text
-    // under it, so the list starts after a blank line.
-    if begin.starts_with("..") {
+    if rst {
         next.push('\n');
     }
     next.push_str(body);
     if !body.ends_with('\n') {
         next.push('\n');
     }
+    if rst {
+        next.push('\n');
+    }
     next.push_str(&text[stop..]);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(path, next).unwrap();
+    next
+}
+
+/// A refresh keeps the Org list as is.
+/// It puts a blank line on each side of the reStructuredText flag list.
+#[test]
+fn a_refresh_keeps_the_rst_markers_off_the_flag_list() {
+    let page = "Flags.\n\n.. BEGIN ljos-help-flags\nold\n.. END ljos-help-flags\n\nMore.\n";
+    assert_eq!(
+        splice_marked(
+            page,
+            ".. BEGIN ljos-help-flags",
+            ".. END ljos-help-flags",
+            "ask\nwake --clear",
+        ),
+        "Flags.\n\n.. BEGIN ljos-help-flags\n\nask\nwake --clear\n\n.. END ljos-help-flags\n\nMore.\n"
+    );
+    let org = "# BEGIN ljos-help-flags\nold\n# END ljos-help-flags\n";
+    assert_eq!(
+        splice_marked(
+            org,
+            "# BEGIN ljos-help-flags",
+            "# END ljos-help-flags",
+            "ask"
+        ),
+        "# BEGIN ljos-help-flags\nask\n# END ljos-help-flags\n"
+    );
 }
 
 fn mentioned_flags(
@@ -368,6 +406,13 @@ fn help_and_the_reference_list_the_same_flags() {
     let rst = std::fs::read_to_string(&rst_path).unwrap();
     let org_index = marked(&org, "# BEGIN ljos-help-flags", "# END ljos-help-flags");
     let rst_index = marked(&rst, ".. BEGIN ljos-help-flags", ".. END ljos-help-flags");
+    for marker in [".. BEGIN ljos-help-flags\n\n", "\n\n.. END ljos-help-flags"] {
+        assert!(
+            rst.contains(marker),
+            "docs/source/reference-commands.rst needs a blank line between {:?} and the flag list",
+            marker.trim()
+        );
+    }
     assert_eq!(
         org_index, rendered,
         "docs/orgmode/reference-commands.org drifted from ljos --help"
