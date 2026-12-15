@@ -10,6 +10,8 @@ scripts/changelog-template.md: one link, two links on one entry, a
 sublist at two and at zero spaces, a plus sublist, and ordered lists.
 Three ordered samples open on a wrapped item, with `1.`, `1)` and `10.`.
 The `1)` entry carries two links and the `10.` entry none.
+Three more open on a wrapped `-`, `*` and `+` item, again with one, two
+and no links.
 
     python3 scripts/changelog-wrap-check.py
     python3 scripts/changelog-wrap-check.py --template PATH
@@ -45,6 +47,10 @@ SAMPLES = {
     "1008.bugfix.md": "1) The hook now names the claim wait and the push wait it gave up on,\n   so a stalled run says which side to look at.\n2) It exits with the code of the first wait.\n",
     "1009.bugfix.md": "The hook now names the two waits it gave up on:\n\n  + the claim wait, which the tracker sets;\n  + the push wait, which the pack sets.\n",
     "+ordered-ten.feature.md": "10. The pack now keeps the tenth step of a sitting in the recall line,\n    so a long sitting still shows where it stopped.\n11. It prints the recall.\n",
+    "1010.bugfix.md": "- The hook now names the claim wait and the push wait it gave up on,\n  so a stalled run says which side to look at.\n- It exits with the code of the first wait.\n",
+    "1011.feature.md": "* `ljos sitting` reads the blockers before it claims the issue, so a\n  stalled tracker shows up in the first line it prints.\n* It claims the issue.\n",
+    "1012.feature.md": "* `ljos sitting` reads the blockers before it claims the issue, so a\n  stalled tracker shows up in the first line it prints.\n* It claims the issue.\n",
+    "+plus-list.feature.md": "+ The pack now keeps the tenth step of a sitting in the recall line,\n  so a long sitting still shows where it stopped.\n+ It prints the recall.\n",
 }
 
 
