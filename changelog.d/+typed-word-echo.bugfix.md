@@ -1,8 +1,9 @@
-A usage line no longer repeats a typed word with a `_` in it, in mixed
-case, or longer than 24 bytes.
-That covers the no-command, help, shell and extra-word lines.
-It also covers the lines for a lessons or issues word, a file type, a
-hook runner, a proposals status, a search date, a calibrate method and
-a supervise restart or exit kind.
-A word with a digit in it, such as a date, is not named.
-`ljos completions ba_sh` now says `no shell` and names `bash`.
+The lines for a mistyped command, a `help` topic, a shell, a lessons
+or issues word, a file type, a hook runner, a proposals status, a
+search date, a calibrate method and a supervise restart or exit kind
+now name a typed word only when it is letters and `-`, in one case,
+and at most 24 bytes.
+So `tok_live_secret`, `ghp-AbCd...` and a date are no longer repeated.
+A type line says `that word`, and the other lines leave the word out.
+A plain word such as `bogus` or `ba-sh` is still named.
+Flag names and some other value lines still repeat what was typed.
