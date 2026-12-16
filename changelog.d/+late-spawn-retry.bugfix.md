@@ -1,4 +1,5 @@
-A tracker write whose child was still starting when its wait ran out
-now retries under the same limits as one that stalled after it
-started.
-Before this, a `vissue note` with a slow start gave up at once.
+A tracker verb that ljos tries again, such as the one behind
+`ljos note`, now tries again when the tracker was still starting as
+its wait ran out.
+It keeps the limits of a verb that stalled after the tracker started.
+Before this, a slow start ended the call at once.

@@ -161,6 +161,8 @@ An update tries again only when one more try still fits in its retry
 budget.
 That budget is twice the verb wait, or 8 s when that is longer, and the
 time already spent counts against it.
+A verb whose tracker is still starting when its wait runs out tries
+again under the same budget.
 With =LJOS_CALL_TIMEOUT= unset one more try never fits, so an update
 does not try again.
 =ljos note= ends its line with
