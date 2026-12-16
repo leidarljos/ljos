@@ -4127,10 +4127,18 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
+///
+/// `mail`, `mailbox`, `message` and `messages` are not commands either.
+/// Reading mail is `inbox` and writing it is `send`, so the line names both.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
         "issues" | "tickets" | "todo" | "board" => Some(format!(
             "ljos: no command{}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.",
+            spaced_word(typed)
+        )),
+        "mail" | "mailbox" | "message" | "messages" => Some(format!(
+            "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
+             run `ljos send <seat> <words>`.",
             spaced_word(typed)
         )),
         _ => None,
@@ -13290,5 +13298,41 @@ mod usage_hint {
         assert!(line.contains("`ljos search \"<words>\"`"), "{line}");
         assert!(line.contains("`ljos remember "), "{line}");
         assert!(line.contains("`ljos proposals`"), "{line}");
+    }
+
+    /// The mail words are not commands, and the line names inbox and send.
+    /// `MaIl` is the same line with no word after `no command`.
+    #[test]
+    fn mail_words_name_inbox_and_send_and_both_are_commands() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&[]);
+        for name in ["inbox", "send"] {
+            assert!(
+                here.commands.iter().any(|command| command == name),
+                "{name} is not a command"
+            );
+        }
+        for name in ["mail", "mailbox", "message", "messages"] {
+            assert!(
+                !here.commands.iter().any(|command| command == name),
+                "{name} is a command"
+            );
+        }
+        let tail =
+            "To read mail run `ljos inbox`, and to send a message run `ljos send <seat> <words>`.";
+        for word in ["mail", "mailbox", "message", "messages", "MAIL"] {
+            let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
+            assert!(line.contains("`ljos inbox`"), "{word}: {line}");
+            assert!(
+                line.contains("`ljos send <seat> <words>`"),
+                "{word}: {line}"
+            );
+            assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
+        }
+        let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
+        assert!(mixed.contains("`ljos inbox`"), "{mixed}");
+        assert!(mixed.contains("`ljos send <seat> <words>`"), "{mixed}");
+        assert_eq!(mixed, format!("ljos: no command. {tail}"));
+        assert!(!mixed.contains("MaIl"), "{mixed}");
     }
 }
