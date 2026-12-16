@@ -63650,8 +63650,8 @@ fn retry_issue(args: &[impl AsRef<str>]) -> &str {
         .unwrap_or("ID")
 }
 
-/// The line for a late write whose child may have run, when the ticket
-/// cannot show whether the write landed.
+/// The line for a write whose child was stopped, when the ticket cannot
+/// show whether the write landed.
 /// No retry runs, since a second write could apply twice.
 fn tracker_unread_line(args: &[impl AsRef<str>]) -> String {
     let verb = args.first().map(AsRef::as_ref).unwrap_or("");
@@ -63662,21 +63662,47 @@ fn tracker_unread_line(args: &[impl AsRef<str>]) -> String {
     )
 }
 
-/// Whether a timed-out `vissue note` or `vissue claim` is already on the ticket.
+/// Settle a stopped tracker child from a read of its ticket.
 ///
-/// The read is one [`tracker_show_json`], the same card as `vissue show --json`,
-/// and it stops when `left` of the retry budget is gone. A note matches the
-/// newest logbook note. A claim matches a ticket that is `STARTED` under the
-/// same holder: [`same_holder`] of the two [`unscoped_holder`] names, and both
-/// names are non-empty. Either one is the write: the caller returns success
-/// and prints nothing extra.
-fn tracker_write_landed(
+/// `Landed` ends the call with empty output.
+/// `Unknown` ends it on the unread line and does not retry.
+/// `Missing` is `None`, so the caller can try again.
+/// The wait is what is left of the retry budget.
+/// An armed tool bound caps that wait.
+fn settle_read_back(
     args: &[impl AsRef<str>],
-    identity: Option<&str>,
-    left: std::time::Duration,
-) -> bool {
-    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
-    matches!(verb, "note" | "claim") && tracker_read_back(args, identity, left) == ReadBack::Landed
+    who: Option<&str>,
+    retry_budget: std::time::Duration,
+    retry_start: std::time::Instant,
+    limit: &AttemptLimit,
+    requested: std::time::Duration,
+) -> Option<Capture> {
+    let left = retry_budget.saturating_sub(retry_start.elapsed());
+    let read_for = tool_bound::remaining()
+        .map(|tool| left.min(tool))
+        .unwrap_or(left);
+    match tracker_read_back(args, who, read_for) {
+        ReadBack::Landed => Some(Capture::Ready(Said {
+            stdout: String::new(),
+            stderr: String::new(),
+        })),
+        ReadBack::Unknown => {
+            let line = tracker_unread_line(args);
+            let tool_spent = tool_bound_is_spent();
+            let clock = if tool_spent {
+                FiredClock::Spent
+            } else {
+                limit.clock
+            };
+            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+            Some(settle_stall(
+                ChildStall { line, clock },
+                tool_spent,
+                exit_cli,
+            ))
+        }
+        ReadBack::Missing => None,
+    }
 }
 
 /// What a read of the ticket shows about a write whose child may have run.
@@ -63690,14 +63716,15 @@ enum ReadBack {
     Unknown,
 }
 
-/// Read the ticket back after a tracker verb whose child was stopped.
+/// Read the ticket after a stopped tracker child, late or stalled.
+/// A late spawn and a stall past the wait both use this read.
 ///
 /// `show` writes nothing, so it is `Missing` with no read.
 /// A note matches the newest logbook note.
 /// A claim matches a ticket that is `STARTED` under the same holder.
 /// A release matches once that holder no longer has the ticket `STARTED`.
 /// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
-/// An update matches only when it sets the state with `-s` or `--state`.
+/// An update matches only when it sets the state and nothing else.
 /// Any other update, and a block, read as `Unknown`.
 /// The read stops when `left` runs out.
 /// A ticket that is not read in that time is `Unknown`.
@@ -63735,10 +63762,15 @@ fn tracker_read_back(
         "release" if !holder.trim().is_empty() => Want::Release,
         "close" => Want::Closed,
         "cancel" => Want::Cancelled,
-        "update" => match update_state_arg(args) {
-            Some(state) => Want::State(state),
-            None => return ReadBack::Unknown,
-        },
+        "update" => {
+            if update_carries_other_flag(args) {
+                return ReadBack::Unknown;
+            }
+            match update_state_arg(args) {
+                Some(state) => Want::State(state),
+                None => return ReadBack::Unknown,
+            }
+        }
         _ => return ReadBack::Unknown,
     };
     let Some(card) = tracker_show_within(issue, left) else {
@@ -63758,6 +63790,23 @@ fn tracker_read_back(
     } else {
         ReadBack::Missing
     }
+}
+
+/// Whether an `update` passes a flag that is not the state.
+///
+/// `-s`, `--state` and `--state=VALUE` set the state.
+/// Any other word after the id that starts with `-` is another flag.
+/// The card cannot show that flag, so the read is unknown.
+fn update_carries_other_flag(args: &[impl AsRef<str>]) -> bool {
+    args.iter().skip(2).any(|word| {
+        let word = word.as_ref();
+        word.starts_with('-') && !update_state_flag(word)
+    })
+}
+
+/// `-s`, `--state` or `--state=VALUE`.
+fn update_state_flag(word: &str) -> bool {
+    matches!(word, "-s" | "--state") || word.starts_with("--state=")
 }
 
 /// The state an `update` sets with `-s`, `--state` or `--state=`, if any.
@@ -64950,29 +64999,15 @@ fn capture_child(
                 // A write the card cannot show gets no retry, since an update could apply
                 // twice.
                 if killed && retryable {
-                    let left = retry_budget.saturating_sub(retry_start.elapsed());
-                    let read_for = tool_bound::remaining()
-                        .map(|tool| left.min(tool))
-                        .unwrap_or(left);
-                    match tracker_read_back(args, who.as_deref(), read_for) {
-                        ReadBack::Landed => {
-                            return Capture::Ready(Said {
-                                stdout: String::new(),
-                                stderr: String::new(),
-                            });
-                        }
-                        ReadBack::Unknown => {
-                            let line = tracker_unread_line(args);
-                            let tool_spent = tool_bound_is_spent();
-                            let clock = if tool_spent {
-                                FiredClock::Spent
-                            } else {
-                                limit.clock
-                            };
-                            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
-                            return settle_stall(ChildStall { line, clock }, tool_spent, exit_cli);
-                        }
-                        ReadBack::Missing => {}
+                    if let Some(done) = settle_read_back(
+                        args,
+                        who.as_deref(),
+                        retry_budget,
+                        retry_start,
+                        &limit,
+                        requested,
+                    ) {
+                        return done;
                     }
                 }
                 // The retry rule is the one a stall after the spawn uses.
@@ -65076,20 +65111,22 @@ fn capture_child(
                             false,
                         );
                     }
-                    // A note or a claim the stopped child already wrote is
-                    // the write. The read uses the retry budget that is left,
-                    // and an armed tool bound caps that wait. It runs before
-                    // a retry and before the stall, including when the thread
+                    // A write the stopped child already made is the write.
+                    // The read uses the retry budget that is left.
+                    // An armed tool bound caps that wait.
+                    // It runs before a retry and before the stall, including when the thread
                     // wall spent the child clock.
-                    let left = retry_budget.saturating_sub(retry_start.elapsed());
-                    let read_for = tool_bound::remaining()
-                        .map(|tool| left.min(tool))
-                        .unwrap_or(left);
-                    if retryable && tracker_write_landed(args, who.as_deref(), read_for) {
-                        return Capture::Ready(Said {
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        });
+                    if retryable {
+                        if let Some(done) = settle_read_back(
+                            args,
+                            who.as_deref(),
+                            retry_budget,
+                            retry_start,
+                            &limit,
+                            requested,
+                        ) {
+                            return done;
+                        }
                     }
                     // `FiredClock::Child` is the retry arm.
                     // A thread wall skips this retry when `wall_left` is
