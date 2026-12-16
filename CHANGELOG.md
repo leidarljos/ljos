@@ -221,6 +221,7 @@ European Environment for Scientific Software Installations (EESSI).
   does not run a second time.
   When the ticket cannot show whether the write landed, ljos stops and
   says to check `ljos show ID` instead of running it again.
+  A command that started and then stalled still retries as before.
   A tracker wait over about 3.9 s now leaves room for one retry.
 - When the claim graph is quiet, the `ljos sitting` line says the claim
   is saved in the tracker and the `ljos finish` line says the finish is
