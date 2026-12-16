@@ -69436,19 +69436,32 @@ mod tests {
         );
     }
 
-    /// A drain commits `.gitattributes` before it fetches.
-    /// The live stall test now commits that file in its setup, so it no longer holds this order.
-    /// A fetch that runs first, or a drain that skips the commit, fails this test.
-    #[test]
-    fn a_drain_commits_the_attributes_before_it_fetches() {
-        let _env_read = crate::test_env_read_lock();
-        let _env = env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("work");
-        let remote = dir.path().join("remote.git");
-        let run = dir.path().join("run");
-        let counts = dir.path().join("fetch-attr-counts");
-        std::fs::create_dir_all(&run).unwrap();
+    /// Read `cmd_name` events from a git trace2 file in the order git wrote them.
+    fn git_trace_cmd_names(path: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut names = Vec::new();
+        for line in text.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value.get("event").and_then(|item| item.as_str()) != Some("cmd_name") {
+                continue;
+            }
+            let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
+                continue;
+            };
+            names.push(name.to_string());
+        }
+        names
+    }
+
+    /// Build the bare remote, the queued note and the upload-pack stub the drain order tests share.
+    fn drain_attributes_order_fixture(
+        dir: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = dir.join("work");
+        let remote = dir.join("remote.git");
+        let counts = dir.join("fetch-attr-counts");
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
             assert!(
@@ -69458,7 +69471,7 @@ mod tests {
             );
         };
         git(
-            dir.path(),
+            dir,
             &[
                 "init",
                 "-q",
@@ -69541,7 +69554,7 @@ mod tests {
             "one note is queued and .gitattributes is not committed"
         );
         // The stub appends how many commits touch `.gitattributes`, then runs upload-pack.
-        let stub = dir.path().join("attr-upload-pack.sh");
+        let stub = dir.join("attr-upload-pack.sh");
         let root_sh = crate::tools::sh_quote(root.to_str().unwrap());
         let counts_sh = crate::tools::sh_quote(counts.to_str().unwrap());
         let script = format!(
@@ -69559,6 +69572,126 @@ mod tests {
             &root,
             &["config", "remote.origin.uploadpack", stub.to_str().unwrap()],
         );
+        (root, remote)
+    }
+
+    /// The stub covers fetches through `origin` and records the attribute commits each one saw.
+    /// The trace covers any `fetch`, `ls-remote` or `pull`, including a fetch of a raw URL.
+    /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
+    #[test]
+    fn a_drain_commits_the_attributes_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        // The process trace is set for the drain and removed as soon as it returns.
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
+        let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
+        assert!(drained.starts_with("tracker git: pushed "), "{drained}");
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            !lines.is_empty(),
+            "the upload-pack stub recorded no fetch: {log}"
+        );
+        let touched = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "HEAD", "--", ".gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            touched.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&touched.stderr)
+        );
+        let count = String::from_utf8_lossy(&touched.stdout);
+        assert_ne!(
+            count.trim(),
+            "0",
+            "the drain never committed `.gitattributes`: {log}"
+        );
+        assert!(
+            lines.iter().all(|line| line.trim() == "1"),
+            "a fetch through `origin` ran before the commit: {log}"
+        );
+        let names = git_trace_cmd_names(&trace);
+        let order = names.join(" ");
+        let commit_at = names.iter().position(|name| name == "commit");
+        let Some(commit_at) = commit_at else {
+            panic!("the trace has no commit: {order}");
+        };
+        if let Some(fetch_at) = names
+            .iter()
+            .position(|name| matches!(name.as_str(), "fetch" | "ls-remote" | "pull"))
+        {
+            assert!(
+                commit_at < fetch_at,
+                "the trace shows a fetch before the commit: {order}"
+            );
+        }
+        let shown = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["show", "main:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            shown.status.success(),
+            "git show: {}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let text = String::from_utf8_lossy(&shown.stdout);
+        let has_merge = text.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            let pattern = parts.next() == Some("*.org");
+            pattern && parts.any(|word| word.starts_with("merge="))
+        });
+        assert!(has_merge, "remote .gitattributes has no merge rule: {text}");
+    }
+
+    /// A setup error stops the push before the drain fetches.
+    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    #[test]
+    fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        std::fs::create_dir(root.join(".gitattributes")).unwrap();
+        let main_at = |when: &str| -> String {
+            let out = git_cmd()
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["rev-parse", "main"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{when} rev-parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let before = main_at("before");
         unsafe {
             std::env::set_var("VISSUE_ROOT", &root);
             std::env::remove_var("ISSUE_ROOT");
@@ -69566,30 +69699,17 @@ mod tests {
             std::env::set_var("XDG_RUNTIME_DIR", &run);
         }
         let drained = super::drain_tracker_pushes();
-        assert!(drained.starts_with("tracker git: pushed "), "{drained}");
+        assert!(
+            drained.starts_with("tracker git: push queued: "),
+            "{drained}"
+        );
         let log = std::fs::read_to_string(&counts).unwrap_or_default();
-        let lines: Vec<&str> = log.lines().collect();
         assert!(
-            !lines.is_empty() && lines.iter().all(|line| line.trim() == "1"),
-            "a fetch ran before the attributes commit: {log}"
+            log.trim().is_empty(),
+            "a fetch ran after the attributes commit failed: {log}"
         );
-        let remote_attrs = git_cmd()
-            .arg("--git-dir")
-            .arg(&remote)
-            .args(["log", "--format=%H", "--", ".gitattributes"])
-            .output()
-            .unwrap();
-        assert!(
-            remote_attrs.status.success(),
-            "git log: {}",
-            String::from_utf8_lossy(&remote_attrs.stderr)
-        );
-        assert!(
-            !String::from_utf8_lossy(&remote_attrs.stdout)
-                .trim()
-                .is_empty(),
-            "the remote main has no .gitattributes commit"
-        );
+        let after = main_at("after");
+        assert_eq!(after, before, "the remote main moved: {after}");
     }
 
     /// A concurrent session holding the tracker commit lock bounds
