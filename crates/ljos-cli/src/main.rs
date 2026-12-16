@@ -3557,7 +3557,7 @@ fn separator_sentence(args: &[String]) -> Option<String> {
     let claim = facts.path.len() == 1 && facts.path[0] == "claims";
     let kept = others
         .iter()
-        .any(|word| ljos_keeps(word) || facts.takes(word).is_some());
+        .any(|word| ljos_keeps(word) || facts.takes(word).is_some() || facts.glued(word).is_some());
     if !kept && (others.is_empty() || facts.forwards) && run_line_runs(&first.typed) {
         return Some(say(&first.shown));
     }
@@ -3583,6 +3583,8 @@ fn separator_sentence(args: &[String]) -> Option<String> {
             } else {
                 in_repo_off = true;
             }
+        } else if let Some(short) = facts.glued(word) {
+            moved.push(format!("{short}<value>"), word);
         } else if let Some(takes) = facts.takes(word) {
             moved.push(separator_word(word), word);
             if let Some(value) = (takes && bare).then(|| words.next()).flatten() {
@@ -3763,6 +3765,15 @@ impl SeparatorFacts {
             .iter()
             .find(|(flag, _)| flag.as_str() == name)
             .map(|&(_, takes)| takes)
+    }
+
+    /// The short flag of the command that `word` names with its value glued
+    /// on, as `-pdemo` names `-p`.
+    /// `None` unless that flag takes a value, so `-hunter2` stays one word.
+    fn glued<'a>(&self, word: &'a str) -> Option<&'a str> {
+        let name = flag_name(word);
+        let glued = !word.starts_with("--") && !word.contains('=') && name.len() < word.len();
+        (glued && self.takes(name) == Some(true)).then_some(name)
     }
 }
 
@@ -11514,6 +11525,9 @@ mod seat_flag {
                 "ljos --seat <value> claims",
             ),
             (&["--", "-hunter2", "evidence"], "ljos evidence -- -hunter2"),
+            (&["--", "-pdemo", "claims"], "ljos claims -p<value>"),
+            (&["--", "claims", "-Pdemo"], "ljos claims -P<value>"),
+            (&["-pdemo", "--", "claims"], "ljos claims -p<value>"),
             (
                 &["--", "--root", "/srv/secret", "claims"],
                 "ljos claims -- --root <value>",
