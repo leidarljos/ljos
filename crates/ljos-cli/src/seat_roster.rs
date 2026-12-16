@@ -959,8 +959,8 @@ fn add_id(ids: &mut Vec<String>, raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// A tracker id: a letter, then letters or digits with single `-` or `_`
-/// separators, containing at least one hyphen.
+/// A tracker id: a letter, then letters, digits, or single separators
+/// (`-`, `_`, `.`, `/`), with at least one hyphen and ending in a letter or digit.
 fn ticket_id(id: &str) -> bool {
     if id.len() > 80 || !id.contains('-') {
         return false;
@@ -971,7 +971,7 @@ fn ticket_id(id: &str) -> bool {
     }
     let mut prev_sep = false;
     for c in chars {
-        if c == '-' || c == '_' {
+        if matches!(c, '-' | '_' | '.' | '/') {
             if prev_sep {
                 return false;
             }
@@ -1619,5 +1619,37 @@ via = \"bea\"
         assert!(!super::ticket_id("my_-ab12"));
         assert!(!super::ticket_id("_proj-ab12"));
         assert!(!super::ticket_id("proj-ab_"));
+    }
+
+    #[test]
+    fn ticket_id_accepts_underscores_dots_and_slashes_in_project_prefix() {
+        let _env_read = crate::test_env_read_lock();
+        for valid in [
+            "rgpot-ve0h",
+            "gpr_optim-7qco",
+            "sige_repro-ixaw",
+            "asv_runner-8641",
+            "haozeke.github.io-44pt",
+            "AUR/readcon-core-93et",
+            "conda-forge/eon-opal",
+        ] {
+            assert!(super::ticket_id(valid), "expected valid id: {valid}");
+        }
+        for invalid in [
+            "",
+            "nohyphen",
+            "-leading-hyphen",
+            "_leading-under",
+            "trailing-",
+            "trailing_",
+            "double--hyphen",
+            "double__under-1",
+            "adj_-sep",
+            "adj._sep-1",
+            "space in-id",
+            "bad$char-1",
+        ] {
+            assert!(!super::ticket_id(invalid), "expected invalid id: {invalid}");
+        }
     }
 }
