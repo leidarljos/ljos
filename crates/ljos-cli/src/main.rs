@@ -3915,7 +3915,8 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     };
     // A word already in the path is not a mistyped command.
     // Matching it would rewrite the verb, as in `ljos mesh mesh`.
-    let in_path = here.at.iter().any(|word| word == typed);
+    // `pick_verb` ignores case, so this check does too.
+    let in_path = here.at.iter().any(|word| word.eq_ignore_ascii_case(typed));
     let picked = picked.or_else(|| {
         if in_path {
             None
@@ -11336,6 +11337,25 @@ mod usage_hint {
         assert_eq!(
             command_sentence("mesh", &words(&["mesh", "mesh"])),
             "ljos: that is not a command, so run `ljos mesh --help`."
+        );
+    }
+
+    /// A repeated verb in another case is still the verb, not a command
+    /// near it.
+    #[test]
+    fn a_repeated_verb_in_another_case_is_not_matched() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for typed in ["MESH", "Mesh"] {
+            assert_eq!(
+                command_sentence(typed, &words(&["mesh", typed])),
+                "ljos: that is not a command, so run `ljos mesh --help`.",
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            command_sentence("FILE", &words(&["file", "a title", "FILE"])),
+            "ljos: file got the extra word FILE after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
         );
     }
 
