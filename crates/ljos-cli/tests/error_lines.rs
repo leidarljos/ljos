@@ -935,6 +935,36 @@ fn a_restart_word_is_named_only_when_it_is_a_plain_word() {
     }
 }
 
+/// A `hook --runner` that names no runner names the word only when it is
+/// a plain word.
+#[test]
+fn a_hook_runner_is_named_only_when_it_is_a_plain_word() {
+    let home = Home::new();
+    for (runner, named) in [
+        ("tok_live_secret", false),
+        ("ghp-AbCdEfGhIjKlMnOpQrSt", false),
+        ("bogus", true),
+    ] {
+        let out = home.run(&["hook", "--runner", runner], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{runner}\n{said}");
+        assert!(out.stdout.is_empty(), "{runner}\n{said}");
+        let line = one_line(&out.stderr);
+        if named {
+            assert!(
+                line.starts_with(&format!("hook: no runner \"{runner}\"; --runner takes ")),
+                "{said}"
+            );
+        } else {
+            assert!(
+                line.starts_with("hook: no runner; --runner takes "),
+                "{said}"
+            );
+            assert!(!said.contains(runner), "{said}");
+        }
+    }
+}
+
 #[test]
 fn impossible_as_of_dates_exit_2() {
     let home = Home::new();

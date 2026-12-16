@@ -1132,6 +1132,33 @@ fn file_from_refuses_a_row_type_it_does_not_know() {
     }
 }
 
+/// A row type that is not a plain word is refused without printing it
+/// back.
+#[test]
+fn file_from_does_not_print_a_row_type_that_is_not_a_plain_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let (issues, board, env) = epic_tracker(dir.path());
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for kind in ["tok_live_secret", "ghp-AbCdEfGhIjKlMnOpQrSt"] {
+        let rows = write_rows(
+            dir.path(),
+            "rows.jsonl",
+            &format!("{{\"title\":\"Load the kiln\",\"type\":\"{kind}\"}}\n"),
+        );
+        let out = run(dir.path(), &["file", "--from", &rows, "-p", "demo"], &env);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{kind}\n{said}");
+        assert!(out.stdout.is_empty(), "{kind}\n{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "file --from: row 1: that word is not a type. The types are bug, feature, task, chore, plan, decision and epic.\n",
+            "{kind}"
+        );
+        assert!(!said.contains(kind), "{said}");
+        assert_eq!(std::fs::read_to_string(&issues).unwrap(), board);
+    }
+}
+
 /// A bad row is refused before a hold is resolved. There is no `--top`,
 /// so a hold would be resolved, and the record names an issue the tracker
 /// does not have. Resolving it would drop the record.
