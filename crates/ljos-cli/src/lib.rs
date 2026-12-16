@@ -69667,6 +69667,7 @@ mod tests {
 
     /// A setup error stops the push before the drain fetches.
     /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// The trace covers a fetch or `ls-remote` of a raw URL, which the stub never sees.
     #[test]
     fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
         let _env_read = crate::test_env_read_lock();
@@ -69698,7 +69699,14 @@ mod tests {
             std::env::set_var("LJOS_TRACKER_GIT", "push");
             std::env::set_var("XDG_RUNTIME_DIR", &run);
         }
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
         let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
         assert!(
             drained.starts_with("tracker git: push queued: "),
             "{drained}"
@@ -69707,6 +69715,15 @@ mod tests {
         assert!(
             log.trim().is_empty(),
             "a fetch ran after the attributes commit failed: {log}"
+        );
+        let names = git_trace_cmd_names(&trace);
+        let order = names.join(" ");
+        assert!(!names.is_empty(), "the trace recorded no git process");
+        assert!(
+            !names
+                .iter()
+                .any(|name| matches!(name.as_str(), "fetch" | "ls-remote" | "pull")),
+            "the trace shows a fetch after the attributes commit failed: {order}"
         );
         let after = main_at("after");
         assert_eq!(after, before, "the remote main moved: {after}");
