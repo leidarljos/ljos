@@ -45341,7 +45341,14 @@ fn stamp_tracker_claim(node: &str, assignee: &str, force: bool) -> Result<Said> 
 }
 
 fn stamp_tracker(node: &str, assignee: &str) -> Result<Option<String>> {
-    if run_captured("vissue", &["show", node, "--json"]).is_err() {
+    if let Err(e) = run_captured("vissue", &["show", node, "--json"]) {
+        if tracker_stamp_timed_out(&e) {
+            return Err(e).with_context(|| {
+                format!(
+                    "claim: the claim graph took {node} but the tracker timed out before stamping it under {assignee}; `ljos release {node}` frees the graph"
+                )
+            });
+        }
         return Ok(None);
     }
     let claimed = match stamp_tracker_claim(node, assignee, false) {
@@ -93649,6 +93656,7 @@ lesson, due yesterday, seat ada
         let saved_git = std::env::var_os("LJOS_TRACKER_GIT");
         let saved_pack = std::env::var_os("PACKSET_URL");
         let saved_seat = std::env::var_os("LJOS_SEAT");
+        let saved_graph_wait = std::env::var_os("LJOS_CLAIM_GRAPH_WAIT");
         unsafe {
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
             std::env::set_var("XDG_RUNTIME_DIR", &run);
@@ -93656,6 +93664,7 @@ lesson, due yesterday, seat ada
             std::env::set_var("LJOS_TRACKER_GIT", "off");
             std::env::set_var("PACKSET_URL", "off");
             std::env::set_var("LJOS_SEAT", "alice");
+            std::env::set_var("LJOS_CLAIM_GRAPH_WAIT", "30");
         }
         super::PERSON_AT_TERMINAL.with(|p| p.set(true));
         let person = super::person_present();
@@ -93685,6 +93694,7 @@ lesson, due yesterday, seat ada
                 ("LJOS_TRACKER_GIT", saved_git),
                 ("PACKSET_URL", saved_pack),
                 ("LJOS_SEAT", saved_seat),
+                ("LJOS_CLAIM_GRAPH_WAIT", saved_graph_wait),
             ] {
                 match v {
                     Some(val) => std::env::set_var(k, val),
@@ -104662,7 +104672,7 @@ lesson, due yesterday, seat ada
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
         let slow = dir.path().join("slow");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --assignee|--actor) actor=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"; else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n  upsert)\n    [ -f \"$state\" ] || : > \"$state\"\n    echo ok ;;\n  claim)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -n \"$h\" ] && [ \"$h\" != \"$actor\" ]; then echo 'claim: status claimed' >&2; exit 1; fi\n    printf '%s' \"$actor\" > \"$state\"\n    echo claimed ;;\n  release)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n    if [ \"$h\" != \"$actor\" ]; then echo 'release: not assignee' >&2; exit 1; fi\n    : > \"$state\"\n    echo released ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
@@ -104695,7 +104705,7 @@ lesson, due yesterday, seat ada
         let newest = "disk-saver@ibs0dvopw1";
         let err = with_fake_on_path(&bin, || {
             let _wall =
-                arm_wall_budget_for(std::time::Duration::from_millis(400), "claim wall budget");
+                arm_wall_budget_for(std::time::Duration::from_millis(2000), "claim wall budget");
             claim(issue, old)
         })
         .unwrap_err();
@@ -104768,12 +104778,12 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
         );
-        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"demo-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
         crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
         crate::install_executable(&bin.join("vissue"), vissue).unwrap();
         unsafe {
@@ -104787,7 +104797,7 @@ lesson, due yesterday, seat ada
             std::env::remove_var("CLAIMDAG_DIR");
             std::env::remove_var("CURSOR_CONVERSATION_ID");
         }
-        let board = dir.path().join("tracker/Software/Software");
+        let board = dir.path().join("tracker/Software/demo");
         std::fs::create_dir_all(&board).unwrap();
         #[expect(
             clippy::disallowed_methods,
@@ -104806,14 +104816,14 @@ lesson, due yesterday, seat ada
         std::fs::write(
             &issues,
             "\
-#+TITLE: Software issues
+#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :END:
 :LOGBOOK:
 - State \"STARTED\" from \"BLOCKED\" [2026-12-08 Mon 00:00]
@@ -104846,7 +104856,7 @@ lesson, due yesterday, seat ada
         assert_eq!(bound_playbook(issue).as_deref(), Some("sit"));
         let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
         assert!(
-            said.contains("tracker: Software-ai7h back to BLOCKED; nobody held it"),
+            said.contains("tracker: demo-ai7h back to BLOCKED; nobody held it"),
             "{said}"
         );
         let board_text = std::fs::read_to_string(&issues).unwrap();
@@ -104874,12 +104884,12 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
         );
-        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"disk-saver\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"demo-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"disk-saver\"}' ;;\n  *) exit 0 ;;\nesac\n";
         crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
         crate::install_executable(&bin.join("vissue"), vissue).unwrap();
         unsafe {
@@ -104893,7 +104903,7 @@ lesson, due yesterday, seat ada
             std::env::remove_var("CLAIMDAG_DIR");
             std::env::remove_var("CURSOR_CONVERSATION_ID");
         }
-        let board = dir.path().join("tracker/Software/Software");
+        let board = dir.path().join("tracker/Software/demo");
         std::fs::create_dir_all(&board).unwrap();
         #[expect(
             clippy::disallowed_methods,
@@ -104912,14 +104922,14 @@ lesson, due yesterday, seat ada
         std::fs::write(
             &issues,
             "\
-#+TITLE: Software issues
+#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :CLAIMED_BY: disk-saver
 :END:
 :LOGBOOK:
@@ -104953,17 +104963,15 @@ lesson, due yesterday, seat ada
         assert_eq!(bound_playbook(issue).as_deref(), Some("sit"));
         let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
         assert!(
-            said.contains("claim graph: Software-ai7h held by nobody (status ready)"),
+            said.contains("claim graph: demo-ai7h held by nobody (status ready)"),
             "{said}"
         );
         assert!(
-            said.contains("released Software-ai7h under disk-saver@qi054obior"),
+            said.contains("released demo-ai7h under disk-saver@qi054obior"),
             "{said}"
         );
         assert!(
-            said.contains(
-                "tracker: Software-ai7h no longer claimed by disk-saver; back to BLOCKED"
-            ),
+            said.contains("tracker: demo-ai7h no longer claimed by disk-saver; back to BLOCKED"),
             "{said}"
         );
         let board_text = std::fs::read_to_string(&issues).unwrap();
@@ -104990,12 +104998,12 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --assignee|--actor) actor=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"; else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n  release)\n    h=\n    [ -f \"$state\" ] && h=$(cat \"$state\")\n    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n    if [ \"$h\" != \"$actor\" ]; then echo 'release: not assignee' >&2; exit 1; fi\n    : > \"$state\"\n    echo released ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
         );
-        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"demo-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n";
         crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
         crate::install_executable(&bin.join("vissue"), vissue).unwrap();
         unsafe {
@@ -105009,7 +105017,7 @@ lesson, due yesterday, seat ada
             std::env::remove_var("CLAIMDAG_DIR");
             std::env::remove_var("CURSOR_CONVERSATION_ID");
         }
-        let board = dir.path().join("tracker/Software/Software");
+        let board = dir.path().join("tracker/Software/demo");
         std::fs::create_dir_all(&board).unwrap();
         #[expect(
             clippy::disallowed_methods,
@@ -105028,14 +105036,14 @@ lesson, due yesterday, seat ada
         std::fs::write(
             &issues,
             "\
-#+TITLE: Software issues
+#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * TODO [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :END:
 ",
         )
@@ -105071,14 +105079,14 @@ lesson, due yesterday, seat ada
         );
         assert!(!stale.exists(), "{said}");
         assert!(
-            said.contains("released Software-ai7h under disk-saver@qi054obior"),
+            said.contains("released demo-ai7h under disk-saver@qi054obior"),
             "{said}"
         );
         assert!(said.lines().any(|line| line == "released"), "{said}");
         assert!(!pending.exists(), "{said}");
     }
 
-    /// The ticket is sealed at `issues/Software-ai7h.sealed` and `vissue show`
+    /// The ticket is sealed at `issues/demo-ai7h.sealed` and `vissue show`
     /// reports `claimed_by` `other-seat`. The claim graph answers `ready`, and
     /// a gone `disk-saver@qi054obior` hold is on disk. `release` returns the
     /// unclaimed bail, and the hold file is still on disk.
@@ -105091,12 +105099,12 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
         );
-        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"demo-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
         crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
         crate::install_executable(&bin.join("vissue"), vissue).unwrap();
         unsafe {
@@ -105112,7 +105120,7 @@ lesson, due yesterday, seat ada
         }
         let sealed = dir
             .path()
-            .join("tracker/Software/Software/issues/Software-ai7h.sealed");
+            .join("tracker/Software/demo/issues/demo-ai7h.sealed");
         std::fs::create_dir_all(&sealed).unwrap();
         #[expect(
             clippy::disallowed_methods,
@@ -105160,12 +105168,12 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         let claimdag = format!(
             "#!/bin/sh\nstate='{state}'\ncmd=\"$1\"\nid=\"$2\"\ncase \"$cmd\" in\n  get)\n    [ -f \"$state\" ] || {{ echo 'not found' >&2; exit 1; }}\n    echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\" ;;\n  release)\n    echo 'release: status ready' >&2; exit 1 ;;\n  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\nesac\n",
             state = state.display(),
         );
-        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
+        let vissue = "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"demo-ai7h\",\"state\":\"STARTED\",\"claimed_by\":\"other-seat\"}' ;;\n  *) exit 0 ;;\nesac\n";
         crate::install_executable(&bin.join("claimdag"), claimdag).unwrap();
         crate::install_executable(&bin.join("vissue"), vissue).unwrap();
         unsafe {
@@ -105179,7 +105187,7 @@ lesson, due yesterday, seat ada
             std::env::remove_var("CLAIMDAG_DIR");
             std::env::remove_var("CURSOR_CONVERSATION_ID");
         }
-        let board = dir.path().join("tracker/Software/Software");
+        let board = dir.path().join("tracker/Software/demo");
         std::fs::create_dir_all(&board).unwrap();
         #[expect(
             clippy::disallowed_methods,
@@ -105198,14 +105206,14 @@ lesson, due yesterday, seat ada
         std::fs::write(
             &issues,
             "\
-#+TITLE: Software issues
+#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :CLAIMED_BY: other-seat
 :END:
 ",
@@ -105333,7 +105341,7 @@ lesson, due yesterday, seat ada
     }
 
     fn write_software_issues(dir: &Path, body: &str) -> PathBuf {
-        let board = dir.join("tracker/Software/Software");
+        let board = dir.join("tracker/Software/demo");
         std::fs::create_dir_all(&board).unwrap();
         write_text(&dir.join("tracker/vissue.toml"), "prefix = \"Software\"\n");
         let issues = board.join("issues.org");
@@ -105341,14 +105349,14 @@ lesson, due yesterday, seat ada
         issues
     }
 
-    const STARTED_BY_DISK_SAVER: &str = r#"#+TITLE: Software issues
+    const STARTED_BY_DISK_SAVER: &str = r#"#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :CLAIMED_BY: disk-saver
 :END:
 :LOGBOOK:
@@ -105356,14 +105364,14 @@ lesson, due yesterday, seat ada
 :END:
 "#;
 
-    const STARTED_BY_OTHER_SEAT: &str = r#"#+TITLE: Software issues
+    const STARTED_BY_OTHER_SEAT: &str = r#"#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :CLAIMED_BY: other-seat
 :END:
 :LOGBOOK:
@@ -105371,14 +105379,14 @@ lesson, due yesterday, seat ada
 :END:
 "#;
 
-    const TODO_NOBODY: &str = r#"#+TITLE: Software issues
+    const TODO_NOBODY: &str = r#"#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * TODO [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :END:
 "#;
 
@@ -105517,7 +105525,7 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
         let log = dir.path().join("calls.log");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &graph_release_script(&state, &log),
@@ -105595,7 +105603,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
         seat_env(dir.path(), "disk-saver");
         let issues = write_software_issues(dir.path(), TODO_NOBODY);
@@ -105679,7 +105687,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
         seat_env(dir.path(), "disk-saver");
         let issues = write_software_issues(dir.path(), TODO_NOBODY);
@@ -105746,7 +105754,7 @@ lesson, due yesterday, seat ada
         disarm_wall();
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &quiet_status_script("claimed task gen=2", "status claimed"),
@@ -105801,7 +105809,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &ready_script(&state),
@@ -105810,7 +105818,7 @@ lesson, due yesterday, seat ada
         seat_env(dir.path(), "disk-saver");
         let sealed = dir
             .path()
-            .join("tracker/Software/Software/issues/Software-ai7h.sealed");
+            .join("tracker/Software/demo/issues/demo-ai7h.sealed");
         std::fs::create_dir_all(&sealed).unwrap();
         write_text(
             &dir.path().join("tracker/vissue.toml"),
@@ -105850,7 +105858,7 @@ lesson, due yesterday, seat ada
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
         let log = dir.path().join("calls");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &graph_release_script(&state, &log),
@@ -105994,7 +106002,7 @@ lesson, due yesterday, seat ada
             let bin = dir.path().join("bin");
             let state = dir.path().join("holder");
             let log = dir.path().join("calls.log");
-            let issue = "Software-ai7h";
+            let issue = "demo-ai7h";
             install_pair(
                 &bin,
                 &graph_release_script(&state, &log),
@@ -106031,7 +106039,7 @@ lesson, due yesterday, seat ada
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             let state = dir.path().join("holder");
-            let issue = "Software-ai7h";
+            let issue = "demo-ai7h";
             install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
             seat_env(dir.path(), "disk-saver");
             write_software_issues(dir.path(), TODO_NOBODY);
@@ -106064,7 +106072,7 @@ lesson, due yesterday, seat ada
         {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
-            let issue = "Software-ai7h";
+            let issue = "demo-ai7h";
             install_pair(
                 &bin,
                 &quiet_status_script("claimed task gen=2", "status claimed"),
@@ -106117,7 +106125,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(&bin, &done_script(&state), &show_vissue(issue, "TODO", ""));
         seat_env(dir.path(), "disk-saver");
         let issues = write_software_issues(dir.path(), TODO_NOBODY);
@@ -106138,14 +106146,14 @@ lesson, due yesterday, seat ada
         let board = std::fs::read_to_string(&issues).unwrap();
         assert!(board.contains("* TODO [#C] Hand a heading back"), "{board}");
 
-        let started_unowned = r#"#+TITLE: Software issues
+        let started_unowned = r#"#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :END:
 :LOGBOOK:
 - State "STARTED" from "BLOCKED" [2026-12-08 Mon 00:00]
@@ -106196,21 +106204,21 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &ready_script(&state),
             &show_vissue(issue, "STARTED", ""),
         );
         seat_env(dir.path(), "disk-saver");
-        let started_unowned = r#"#+TITLE: Software issues
+        let started_unowned = r#"#+TITLE: demo issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: demo
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * STARTED [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         demo-ai7h
 :END:
 :LOGBOOK:
 - State "STARTED" from "BLOCKED" [2026-12-08 Mon 00:00]
@@ -106253,7 +106261,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &done_script(&state),
@@ -106354,7 +106362,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &done_script(&state),
@@ -106396,7 +106404,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &done_script(&state),
@@ -106448,7 +106456,7 @@ lesson, due yesterday, seat ada
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let state = dir.path().join("holder");
-        let issue = "Software-ai7h";
+        let issue = "demo-ai7h";
         install_pair(
             &bin,
             &done_script(&state),

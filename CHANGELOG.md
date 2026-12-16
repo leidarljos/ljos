@@ -10,6 +10,470 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.2.1 (2026-12-16)
+
+### Fixes
+
+- A `--seat` followed by `--` or another flag now exits 2 and asks for a
+  seat name.
+  Before, ljos took that word as the seat.
+  A command typed after a leading `--` gets a line that moves it in
+  front.
+  That line names a command that runs, or the help for that command.
+  A claims forward that vissue refuses is not named.
+- A `LJOS_CLAIM_GRAPH_WAIT` too large for the clock no longer panics
+  `ljos finish`; that wait bounds nothing, and a shorter armed budget
+  still ends it.
+- A `vissue recall` past `SITTING_TRACKER_RECALL` now prints its stall
+  line under `== recall` whether or not the pack answered.
+  Such a recall used to leave `== recall` empty under a stalled pack
+  search, with the busy line as its only sign.
+- A child deadline under an armed tool bound returns that stall line.
+  `call_deadline::stop` runs when no tool bound is armed.
+  A retry reads `wall_left` again and returns `{bin} timed out` when the
+  next attempt exceeds the time left.
+  A bound that reaches zero during the wait is marked spent, and
+  `failure()` records the line that wait returns.
+  `output_within` records the stall line it returns when the tool bound
+  is spent.
+  `bounded_output` returns `hook budget spent` when a thread wall is the
+  clock, and the stall line when the call cap is the clock with tool
+  time left.
+  `ljos_note`, `ljos_digest`, and `ljos_finish` report a stalled read in
+  the tool error or the text.
+- A cold search takes the `min` of `COLD_SEARCH_BUDGET` (15 s) and the
+  time left minus `SITTING_AFTER_LISTING`, and stays at least
+  `SITTING_PACK_READ` (1 s).
+  `SITTING_AFTER_LISTING` is `SEAT_ANSWER_BUDGET` plus `BALLOT_PROBE`
+  plus three `HABITAT_PROBE` waits plus `SITTING_TRACKER_RECALL`, 10.4
+  s.
+  `LJOS_MCP_TIMEOUT_MS` or `LJOS_MCP_TIMEOUT` arms the CLI sitting wall
+  for a CLI sitting.
+  `ljos protocol` names the 2 s wait in `== recall` and the stall line
+  `recall: tracker did not answer in 2s; nothing was written`.
+- A command word repeated in another case, as in `ljos mesh MESH`, now
+  names that command's help instead of a command near it.
+- A finish whose claim graph does not answer now removes the ticket's
+  claim-pending file, whether or not it hands the ticket back.
+  Later notes and finishes on that ticket no longer claim it again.
+  A finish no longer prints a claim-pending line for a claim it removes.
+  A close the claim graph completes, or finds no node for, now removes
+  the claim-pending file too.
+  Later notes on the closed ticket no longer claim it again.
+- A finish whose claim-graph call returns a stored `git timed out` or a
+  git stall line reports the error and prints no local-claim line.
+- A finished `ljos release` as `SEAT@TAG` keeps that tag when the
+  tracker names another seat and the claim graph names someone else, and
+  it prints the naming line for the gone record the graph does name.
+  `ljos release --stale`, `ljos reap` and the `ljos_release` tool leave
+  the tracker logbook alone when a release returns no text or only names
+  the gone older-tag records it dropped.
+  The line naming the caller's own gone hold calls it the caller's own
+  hold.
+- A lock wait under an MCP tool call marks the call failed only when its
+  own time bound is spent, so a sitting whose lock wait runs out still
+  returns the sitting.
+  A tracker write under a sitting's wall that runs out of time returns
+  to the caller, so the sitting still records its local claim.
+- A mail command that asks the pack before it writes keeps its line that
+  says nothing was written, instead of the line that names how to start
+  or install packset.
+  It still exits 75 when `packset ensure` can start the writer.
+  The prompt hook's mail line carries the pack's error and names
+  `ljos inbox` to check again.
+  When the pack is not listening, the hook keeps that line, and the line
+  that says the pack writer is not answering follows it.
+  A writer with no version that stores the mail probe is asked to delete
+  it.
+- A mail command whose pack did not answer now says nothing was written
+  and to run the command again.
+  `ljos inbox --sync` fetches the tracker first, so its line says the
+  pack did not answer after the tracker fetch, and does not say nothing
+  was written.
+- A missing repeated argument no longer ends in four dots.
+  `ljos note` with nothing after it says `note needs <WORDS>.`, and
+  `ljos send` and `ljos reply` print one period too.
+- A pack reason that repeats
+  `Reword the lesson and keep it with: ljos remember ` keeps the pushed
+  line on `ljos_finish`.
+  `finish_lesson` drops the trailing space on each copy of that suffix
+  in the reason before it appends `sh_quote`.
+  A quiet-graph `ljos_finish` with `outcome` clears the stored failure
+  before the rest of the finish, and the answer carries the local-claim
+  line.
+- A quiet-graph finish waits for the tracker push at most
+  `LJOS_TRACKER_PUSH_WAIT`, and stops sooner at `wall_left()` or the
+  `ljos finish` budget.
+  The background line reports that wait's whole seconds, and `under 1s`
+  when the wait was shorter than one second.
+  A tool-budget ballot read keeps the local-claim line after a quiet
+  graph.
+  A `raw_ballot_json` timeout appends the `ljos learn` line on a close
+  and when the ticket stays open.
+  An error from `bounded_output` on the tracker `git rev-parse` prints
+  `tracker git:` and that error.
+- A read of which seat has a claim now waits for one tracker verb wait
+  at most.
+  That is 15 seconds when unset, where it used to be twice that.
+  A sitting gets a `LJOS_CALL_TIMEOUT` stall back again unless its claim
+  wall still has a whole timeout left.
+  Only a finish's claim graph wait still ends the process on that stall
+  when the timeout fits inside it.
+- A stalled push setup now aborts a rebase or merge left in the tracker
+  checkout.
+  It does so only when the commit lock is free.
+  A failed fetch now names a failed `git rebase --abort` in the push
+  error.
+- A timed-out `vissue claim` is read back before it is run again, so a
+  claim the stopped child already wrote is kept and `ljos finish` does
+  not add a second `Claimed by` line.
+- A tool call's wait now counts the time its child takes to start.
+  On a loaded macOS runner one child took about 4 s to start, and a call
+  with a 400 ms wait came back that late.
+  A child still starting when the wait runs out is stopped before it
+  runs the tool, or killed.
+  A killed `vissue note` or `vissue claim` is read back from the ticket,
+  as after any other stall, so one that was saved is not reported as
+  lost.
+- A tracker push that gives up names a failed `git rebase --abort` or
+  `git merge --abort` in its error.
+  A tracker push that ran out of time says `push stalled:` and no longer
+  says `push queued:`.
+  A finish treats only a `claimdag` timeout as a quiet claim graph, so
+  `Connection timed out` keeps the finish error.
+- A tracker verb that ljos tries again, such as the one behind
+  `ljos note`, now tries again when the tracker was still starting as
+  its wait ran out.
+  It keeps the limits of a verb that stalled after the tracker started.
+  Before this, a slow start ended the call at once.
+- A usage line for an extra word no longer repeats a word with a `_` in
+  it, such as `tok_live_...`, or a word in mixed case, such as
+  `ghp-AbCd...`.
+  It says `an extra word` instead.
+- A word past the last one a verb takes is now named as an extra word,
+  with that verb's help.
+  For `ljos file`, the line also names a command that runs with a word
+  after the title moved to `--body`.
+  Before, the line said that word is not a command.
+- After `mark_finish`, a rejected push in the push wait runs its fetch,
+  rebase, push, and commit lock on that same instant, and a stall says
+  the follow-up stopped and the checkout was left clean.
+  A push still running when the wait ends keeps going in the background,
+  in and out of `ljos finish`.
+  MCP `ljos_finish` leaves that persist deadline unset, and `finish`
+  arms it for the leftover push on the CLI and on MCP, where a stall is
+  an empty string.
+- An MCP tool call keeps `PACK_QUIET`, `QUIET_HELD`, `PACK_TIMED_OUT`
+  and the degraded line on that call.
+  `ljos_sitting` returns the line in `aside`.
+  A command with no call scope still prints the line once on stderr.
+- An empty `ljos_send` or `ljos_reply` text is now an error result that
+  names the field.
+  Before, an empty send answered with a policy label that read as
+  success.
+  The check runs before the pack is asked, so no label is recorded.
+- The `ljos_finish` `next:` line says the tracker push failed when the
+  follow-up stopped.
+  A stalled queued push says the follow-up stopped and the checkout was
+  left clean.
+- The config reference lists `LJOS_MESH_SOCKS_PORT`,
+  `LJOS_MESH_SHIELDS_UP`, `LJOS_MESH_SOCKET`, `LJOS_HOOK_TRACE` and
+  `LJOS_SITTING_CLAIM_RESERVE`.
+- The export miss line rounds a millisecond limit up, so a limit above
+  zero and under 1 ms prints as `1 ms`.
+  When an earlier command deadline ends sooner than `LJOS_EXPORT_WAIT`,
+  the command reference gives that limit as `in N s` for whole seconds
+  and `in N ms` otherwise.
+- The read-back of a timed-out note or claim on a sealed ticket stops
+  with the call, so an MCP server no longer exits a minute after a
+  tracker stall.
+  A playbook note that runs out of time is reported as a failure, so
+  `ljos sitting` no longer prints the playbook as bound when the tracker
+  never got it.
+  `ljos claim`, `ljos claim --next` and `ljos finish` report a tracker
+  write that ran out of time as a tracker failure, not as a slow claim
+  graph.
+  A playbook bind in a tool call whose bound already ran out reports
+  that failure.
+  The read-back of a sealed ticket starts no `vissue show` once the wall
+  of the call is spent.
+- The root `ljos --help` page names `status` on the doctor row and `ls`
+  on the list row.
+- Three claim paths now give `vissue claim` up to 4 s, not 2 s.
+  They are the sitting's claim, the claim `ljos note` or `ljos finish`
+  retries, and the tracker write after a quiet claim graph.
+  A claim queued behind another writer's tracker commit then reaches the
+  ticket instead of going claim-pending.
+- Tracker verbs now wait on `vissue` for `LJOS_TRACKER_VERB_WAIT`
+  seconds, 15 when unset, instead of at most 4.
+  A slow tracker under load no longer fails every write.
+  The wait still stops at `LJOS_TRACKER_LOCK_WAIT`, an armed budget,
+  `LJOS_CALL_TIMEOUT`, and the time left in a CLI `ljos finish`.
+  Readiness probes in a sitting wait `LJOS_PROBE_WAIT` seconds when it
+  is set.
+  A finish gives the claim graph `LJOS_CLAIM_GRAPH_WAIT` seconds, or 3
+  while that is unset.
+  When the claim graph runs past that wait, a finish without the
+  quiet-graph line names the wait.
+- When the claim graph is quiet, the `ljos sitting` line says the claim
+  is saved in the tracker and the `ljos finish` line says the finish is
+  saved.
+  Both lines say there is nothing to run again.
+  The finish line used to say the claim was still in the tracker.
+  Now it appears only when the tracker wrote the release or the close.
+  A `show` that stays quiet through its retries says nothing was
+  written, so run it again.
+  For a `note` that stays quiet through its retries, the line says the
+  note may not be saved, so check `ljos show ID` and run the note again
+  if it is missing.
+  Any other tracker verb that stays quiet through its retries says the
+  id may not have changed, so check `ljos show ID` before you run it
+  again.
+  When the claim graph gives no list, `ljos release --stale` says no
+  claim was handed back and to run it again.
+- `AGE-SECRET-KEY-PQ-1` identities, the post-quantum keys that
+  `age-keygen` writes by default from age 1.4.0, now count as age
+  identities.
+  `ljos cloud up` refused such a key.
+  A `cloud.age` that held one was left out when a scope cloud log was
+  opened, so that log stayed unread.
+- `drain_tracker_pushes` now writes a `tracker-push-*.log` when its push
+  of the queued tracker commits stalls, so `ljos doctor` names the stall
+  for the commits that stay queued.
+  The persist follow-up that stops on a stall writes that log too.
+- `ljos --seat ada log --seat bob` now lists bob's commits.
+  The `--seat` in front of the command took the name after it for the
+  command, so `log` lost its own `--seat`.
+- `ljos --seat claims claims --mine --root` now names `--root`.
+  The `--mine` and `--stale` line found the claims command by its name,
+  so a seat named `claims` moved where it looked.
+- `ljos claims --mine` now names `--root` when `--seat NAME` or
+  `--in-repo` comes after the command, even with no in-repo tracker.
+  A `--seat` after `--` is no longer taken as the seat, so
+  `ljos claims -- --seat ada` passes `--seat ada` to `vissue claims`.
+- `ljos claims --mine` or `--stale` with a word that goes to
+  `vissue claims` now exits 2.
+  The line reads the first word after ljos's own flags, `--json` and a
+  `--days` value.
+  It names that word when it is `--agent` or a `vissue claims` flag.
+  Any other word gets the line that says the words are passed.
+  `ljos claims --mine demo` and `ljos claims --mine demo --root` both
+  get it.
+  `ljos claims --mine --root` and `ljos claims --agent ada --mine` named
+  `--by` and `-p`, and exited 1.
+  An own flag after an unknown word now skips the value after `--agent`
+  and stops at `--`.
+  So `demo --agent --json --mine` no longer names `--json`.
+  A `--` where that value goes stops it too, so
+  `demo --mine --agent -- --root` no longer names `--root`.
+  A flag value, or a word after `--`, now goes to `vissue claims` as
+  typed.
+  So `--prefix --agent` keeps `--agent`.
+  `--no-rote=/x` now suggests `--no-route`, which takes no value, in
+  place of `--no-route=<value>`.
+- `ljos claims` with a flag that neither `ljos claims` nor
+  `vissue claims` takes prints the mistyped-flag line and exits 2, where
+  it printed the usage page of `vissue claims` and exited 1.
+  The closest flag comes from the flags of both commands, so `--rot`
+  names `--root`.
+  After an unknown word, clap passes `--mine`, `--stale` or `--days` on
+  to `vissue claims`.
+  If it is the first flag there that vissue refuses, a new line says it
+  does not go with a vissue flag in those words, or with the words when
+  none is there.
+  A `--` ends that check, also one typed right after `claims`, so
+  `ljos claims -- --bogus` still reaches `vissue claims`.
+- `ljos digest --since` with a value it cannot read names `--since`, the
+  day and time forms and `ljos digest --since last`, and exits 2 where
+  it exited 1.
+- `ljos evidence record -- COMMAND` runs the command and stores a
+  passing run for the current tip, as the command reference says.
+  With `test` set in `.ljos/gates.toml`, a push whose tip has no passing
+  run of that command now carries a warning that names it.
+  A force, delete or dry-run push does not add that warning.
+- `ljos file --from` checks the type of each row as `-t` is checked: a
+  row whose type the tracker does not know files nothing, and ljos exits
+  2 naming the row.
+  A known row type is filed in lowercase.
+- `ljos file --from` now names a row it cannot place or file by its
+  parser row number.
+  The CSV header is row 1, and a blank JSON Lines line is counted.
+  A `-t` typed with the hidden `--type-checked` flag is filed in
+  lowercase.
+- `ljos file -t` with a type that is neither built in nor already on the
+  tracker exits 2 before it files anything.
+  The line lists every type it takes, and the closest one when one is
+  near.
+  A type is matched in any case and filed in lowercase.
+  The `ljos_file` and `ljos_file_from` tools refuse the same types and
+  name `issue_kind`.
+- `ljos memory export` reads the pack again until `LJOS_EXPORT_WAIT`
+  seconds pass when `--out` has no earlier export, whether the status
+  probe misses or the listing fails.
+  The command exits 1 and leaves that file as it was, and the line names
+  the pack-only lessons in the newest export of this machine and seat.
+  `--tracker-only` writes the tracker rows and skips the pack.
+- `ljos mesh pull` now skips a lane file or a lane tag with a newline, a
+  tab or another control character, as `ljos mesh push` refuses such a
+  lane.
+  A control character in the C1 range, such as U+0085, counts too.
+- `ljos mesh push` now refuses a seat or lane with a newline, a tab or
+  another control character, as it refuses one with a slash.
+  `ljos mesh pull` does the same for the seat.
+- `ljos mesh push` reads the pack until `LJOS_EXPORT_WAIT` seconds pass,
+  and exits 1 with `<lane>.jsonl` left as it was when that wait ends.
+  A pack port refused because another user listens on it is a missed
+  read for `ljos mesh push` and `ljos memory export`.
+  `PACKSET_URL=off` pushes the tracker rows on `ljos mesh push`.
+  The command in the `ljos mesh push` stop line puts a seat, directory
+  or lane in single quotes unless it is a plain shell word.
+  `ljos mesh push` checks the seat and the lane before it reads the
+  pack, and its stop command carries the trimmed lane.
+  The command in the `ljos mesh pull` stop line puts the seat and the
+  directory in single quotes unless each is a plain shell word.
+  An `LJOS_EXPORT_WAIT` too large for the clock is a wait with no end of
+  its own, and an earlier command deadline still applies.
+- `ljos note ID` with no text, or only spaces, says the text is empty
+  and names `ljos note ID "TEXT"`.
+  It exits 2, as an empty `ljos remember`, `ljos prefer` or
+  `ljos search` does.
+  It used to print a line with no command to run, pass the spaces to the
+  tracker, or exit 1.
+- `ljos reap --apply` whose pack did not answer the mail now says the
+  claim was released and the mail was not sent, and names the
+  `ljos send` to run.
+  Before, it printed the mail line that says to run the command again,
+  and a second reap finds the claim released and sends nothing.
+- `ljos release ISSUE` frees the node an older same-seat `SEAT@TAG`
+  keeps once that conversation is gone, including a release under the
+  bare seat.
+  When the tracker claim runs out of time, the message says the tracker
+  timed out, and that release clears the pending line.
+- `ljos send` with a seat or a group and an empty text, or only spaces,
+  exits 2 and names the command to run, as an empty `ljos note` does,
+  where it printed a label and exited 0.
+  `ljos send SEAT` with no text exits 2 the same way, where it exited 1.
+  `ljos reply ID` with an empty text, or only spaces, exits 2 the same
+  way, where it exited 1.
+- `ljos show` wraps a parent, child or blocker title under the title's
+  first column, so the next line no longer reads as another row.
+  A blank title, a title word wider than the room beside the text before
+  it, or on a terminal a code span or other unbroken piece wider than
+  that room, still wraps the whole row as before.
+- `ljos status` runs `ljos doctor`.
+  `status` stays a synonym and `stat` joins it, so `Status`, `STATUS`,
+  and `stat` name `ljos doctor`.
+- `ljos view`, `info`, `get`, `details`, `describe` and `children` point
+  at `ljos show`; `info` used to point at `inbox`.
+  `ljos unclaim` and `unassign` point at `ljos release`, not `claim`,
+  and `ljos board` points at `ljos ready`, not `onboard`.
+
+### Documentation
+
+- Help pages that use `pack` define it before the first use.
+  Help pages that use `sitting` define it before the first use.
+- The `memory export` entries and the `LJOS_EXPORT_WAIT` environment
+  rows say a value that is not a whole number of seconds, or is above
+  18446744073709551615, gives the 10 s default.
+  They also say whitespace around the number and one leading `+` are
+  ignored, so `+7` gives 7 s.
+- The command reference builds under `sphinx-build -n -W` again.
+  The doc samples no longer change with the length of TMPDIR.
+- The command reference no longer shows the end marker of its flag list
+  as text.
+- The command reference says where `ljos evidence record -- COMMAND`
+  stores a passing run, and that it refuses uncommitted changes to
+  tracked files and exits with a failing run's status.
+- The mail how-to says the nothing-was-written line covers a pack that
+  does not answer before the command writes.
+  A message whose post fails after it went out prints
+  `send: POST /v1/atoms failed`, and the how-to says that line does not
+  say whether the message was kept.
+- The mesh how-to names the `*.jsonl` files `ljos mesh pull` reads as
+  lanes, and so does `docs/mesh.md`.
+  A pull skips a name that starts with a dot or ends in `.seed.jsonl`.
+  It reads only regular files and skips a symlink, a directory such as
+  `folder.jsonl`, or any other entry.
+  It also skips a name that is not UTF-8, and a lane name that is empty,
+  `.` or `..` after trimming, or has a slash, a backslash or a control
+  character.
+- The two troubleshooting pages are wrapped at 72 columns, so a
+  whole-page `snapper --check -w 72` passes on both.
+  No words changed.
+- When an earlier command deadline ends sooner than `LJOS_EXPORT_WAIT`,
+  the `ljos mesh push` docs give that limit as `in N s` for whole
+  seconds and `in N ms` otherwise.
+- `CONTRIBUTING.md` now asks for each changelog fragment to be wrapped
+  with `snapper -w 70`, not `-w 72`.
+  Towncrier indents every later line of an entry by two spaces.
+  A fragment line of 70 columns is then 72 columns in `CHANGELOG.md`,
+  and the changelog passes `snapper --check -w 72`.
+  A towncrier template in the repo puts the pull request links of an
+  entry on a line of their own.
+  `scripts/changelog-wrap-check.py` checks the fragments and the draft,
+  and CI runs it.
+- `CONTRIBUTING.md` now says all prose, changelog fragments included, is
+  wrapped with `snapper -w 72`, so a fragment must pass
+  `snapper --check -w 72`.
+  Each sentence starts on its own line and wraps at 72 columns.
+  The guide used to ask for one sentence per line, and that check
+  rejects the line once a sentence runs past 72 columns.
+- `ljos memory export` and `ljos export` say the pack is this seat's
+  memory store.
+- `ljos mesh acl` reads the policy fields in `mesh.toml`.
+  `ljos mesh up` takes `ports.socks` and `shields_up` from a `mesh.toml`
+  with every required field, no unknown field, and a swarm id of 1 to 53
+  lowercase letters, digits and inner dashes, and only when no flag or
+  environment variable supplies that field.
+  A `mesh.toml` that `ljos mesh acl` cannot read leaves `up` on its
+  built-in default for a field that no flag or environment variable
+  supplies.
+  `ljos mesh down` reads nothing in that file.
+  `up` ignores `login_server`, `key_env`, `swarm` and the four box
+  ports.
+  The join key is `--key-file` or `LJOS_MESH_KEY_FILE`.
+  The login server is `--login-server` or `LJOS_MESH_LOGIN_SERVER`, or
+  `https://hs.grund.rgoswami.me` when both are unset.
+  The hostname is `--hostname`, or the system hostname.
+  When `--socks-port` is omitted or `0`, a zero or unparseable
+  `LJOS_MESH_SOCKS_PORT`, after surrounding whitespace is removed, falls
+  through to the file, and a padded positive port is kept.
+  When `--shields-up` is omitted, `LJOS_MESH_SHIELDS_UP` is true only
+  for `1`, `true`, `yes` and `on` after trimming and lowercasing.
+  Any other non-empty value means false and leaves the file unread.
+  A value that is blank after trimming falls through to the file.
+  A missing `mesh.toml` names the policy read and those two defaults.
+
+### Miscellaneous
+
+- A stop now has a test for how soon it returns after its child exits.
+  Another test checks that it gives a group the whole grace it was
+  passed.
+  The earlier tests passed with 1 s between checks of the child.
+- Tests that read a sentence from the docs now compare the words of its
+  paragraph, not one line.
+  The troubleshooting registry test failed on Linux once that page was
+  wrapped at 72 columns.
+- The test that compares the README with the registry server name strips
+  the `\r` that ends a line before it compares.
+  Before, a README with Windows line endings failed it.
+- The two tests that stop a process group now give its trap 10 s before
+  the SIGKILL, in place of the 500 ms grace.
+  On a busy host the trap could run after 500 ms, so the tests failed
+  with no fault in the stop.
+  The test for a group that ignores SIGTERM keeps the 500 ms grace, and
+  now fails when the SIGKILL comes 5 s or more after the SIGTERM.
+- Two tests that spend a tool bound during a child wait now wait for
+  their stub to start.
+  On a slow macOS runner the stub had not started within 400 ms, so the
+  bound never ran out and the test failed.
+- `HABITAT_PROBE`, `BALLOT_PROBE` and `SITTING_TRACKER_RECALL` are
+  public, so a test stub can sleep under the wait ljos gives it.
+  The cold sitting test's stubs read those waits, and the cwd probe
+  tests stop a hung child after 20 s, above the 8 s bound one of them
+  asserts.
+
+
 ## 1.2.0 (2026-12-08)
 
 ### Features
