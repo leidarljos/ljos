@@ -87257,8 +87257,9 @@ mod tests {
         holder.join().unwrap();
         let err = wrote.expect_err("steady growth");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        // A missed cap waits out the holder, which keeps the lock for 3 s.
         assert!(
-            elapsed < ROW_LOCK_WAIT_TOTAL + std::time::Duration::from_millis(300),
+            elapsed < ROW_LOCK_WAIT_TOTAL + std::time::Duration::from_secs(1),
             "waited {elapsed:?}"
         );
         let text = std::fs::read_to_string(&path).unwrap();

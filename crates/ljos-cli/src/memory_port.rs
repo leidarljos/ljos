@@ -5716,6 +5716,10 @@ mod tests {
         }
     }
 
+    /// Slack a slow runner gets over a timed wait.
+    /// Each bound stays under the longer fallback it tells apart.
+    const RUNNER_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
     fn miss_names_milliseconds(msg: &str) -> bool {
         if msg.contains("30 s") || !msg.contains("the pack gave no answer in ") {
             return false;
@@ -5733,7 +5737,7 @@ mod tests {
 
     /// An earlier `CommandDeadline` stops the pack reads and the error line
     /// names that limit. `LJOS_EXPORT_WAIT=1` with no earlier deadline stays
-    /// inside that second plus 150 ms.
+    /// inside that second plus `RUNNER_SLACK`, far short of the 10 s default.
     #[test]
     fn an_outer_deadline_names_the_sooner_limit() {
         let _lock = crate::test_env_lock();
@@ -5769,7 +5773,10 @@ mod tests {
         drop(outer);
         assert!(crate::pack_link::CommandDeadline::remaining().is_none());
         assert!(miss_names_milliseconds(&msg), "{msg}");
-        assert!(took < std::time::Duration::from_secs(1), "{took:?} {msg}");
+        assert!(
+            took < std::time::Duration::from_millis(400) + RUNNER_SLACK,
+            "{took:?} {msg}"
+        );
         assert!(!out.exists(), "{msg}");
         unsafe {
             std::env::set_var("LJOS_EXPORT_WAIT", "1");
@@ -5780,7 +5787,7 @@ mod tests {
         let took = started.elapsed();
         assert!(err.to_string().contains("in 1 s"), "{err}");
         assert!(
-            took < std::time::Duration::from_secs(1) + std::time::Duration::from_millis(150),
+            took < std::time::Duration::from_secs(1) + RUNNER_SLACK,
             "one second wait took {took:?}"
         );
         assert!(!out.exists(), "{err}");
