@@ -765,6 +765,82 @@ fn claims_ends_the_flag_check_at_the_separator() {
     }
 }
 
+/// A `--seat` whose value starts with a dash names no seat, so ljos stops
+/// before any command runs, `mcp` included.
+/// A command after a leading `--` gets a line that moves it in front.
+/// The line runs, or it names the help for that command.
+/// A claims forward that vissue refuses names `ljos help`.
+#[test]
+fn a_dash_seat_value_and_a_command_after_the_separator_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, line) in [
+        (
+            &["claims", "--seat", "--"][..],
+            "ljos: --seat got --, which starts with a dash, so put a seat name right after --seat.",
+        ),
+        (
+            &["claims", "--seat", "--no-rote", "--no-rote"],
+            "ljos: --seat got --no-rote, which starts with a dash, so put a seat name right after --seat.",
+        ),
+        (
+            &["--", "--seat", "ada", "claims"],
+            "ljos: a command goes before --, so run `ljos --seat <value> claims`.",
+        ),
+        (
+            &["--seat", "ada", "--", "claims", "--mine"],
+            "ljos: a command goes before --, so run `ljos --seat <value> claims --mine`.",
+        ),
+        (
+            &["--", "--foo;id", "claims"],
+            "ljos: that is not a command, so run `ljos help`.",
+        ),
+        (
+            &["--", "claims", "--json"],
+            "ljos: a command goes before --, so run `ljos claims --json`.",
+        ),
+        (
+            &["--project", "demo", "--", "claims"],
+            "ljos: a command goes before --, so run `ljos claims --project <value>`.",
+        ),
+        (
+            &["--", "--seat", "file", "claims"],
+            "ljos: a command goes before --, so run `ljos --seat <value> claims`.",
+        ),
+        (
+            &["--stale", "--days=3", "--", "claims"],
+            "ljos: a command goes before --, so run `ljos claims --stale --days=<value>`.",
+        ),
+        (
+            &["--mine", "--", "claims", "--no-route"],
+            "ljos: a command goes before --, so run `ljos help claims`.",
+        ),
+        (
+            &["--seat", "--", "mcp"],
+            "ljos: --seat got --, which starts with a dash, so put a seat name right after --seat.",
+        ),
+        (
+            &["mcp", "--seat", "--"],
+            "ljos: --seat got --, which starts with a dash, so put a seat name right after --seat.",
+        ),
+        (
+            &["--mine", "--", "claims"],
+            "ljos: a command goes before --, so run `ljos claims --mine`.",
+        ),
+        (
+            &["--", "help", "--all"],
+            "ljos: a command goes before --, so run `ljos help --all`.",
+        ),
+    ] {
+        let out = run(dir.path(), args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(said.contains(line), "{args:?}\n{said}");
+        assert!(!said.contains("ada"), "{args:?}\n{said}");
+        assert!(!said.contains("foo"), "{args:?}\n{said}");
+        assert!(!said.contains("demo"), "{args:?}\n{said}");
+    }
+}
+
 /// `vissue claims` takes options only, so a flag after a leading `--`
 /// exits 2 there. A `--` clap dropped in front of the forwarded words does
 /// not reach it, and the flags after it work.
