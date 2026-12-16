@@ -3492,6 +3492,8 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
 /// `--`.
 /// The search skips the word right after `--seat` or after a flag that
 /// takes a value in every command.
+/// It also skips the word after a `vissue claims` flag that takes a value,
+/// such as `--root`, which no ljos command names.
 /// The command may forward the other words.
 /// A word ljos does not keep stays after the `--` when the line runs, as
 /// `ljos claims -- --root <value>` does.
@@ -3527,7 +3529,10 @@ fn separator_sentence(args: &[String]) -> Option<String> {
     let rest = &args[at + 1..];
     let value_flags = value_flags_everywhere();
     let found = (0..rest.len()).find(|&index| {
-        is_command(&rest[index]) && (index == 0 || !value_flags.contains(&rest[index - 1]))
+        is_command(&rest[index])
+            && (index == 0
+                || !(value_flags.contains(&rest[index - 1])
+                    || claims_flag_takes_value(&rest[index - 1])))
     });
     let Some(found) = found else {
         return Some("ljos: a command goes before --, so run `ljos help`.".to_string());
@@ -11745,7 +11750,8 @@ mod seat_flag {
     /// A word right after a flag before `--` is that flag's value, unless it
     /// names a command.
     /// After `--`, a word right after `--seat` or a flag that always takes a
-    /// value names no command.
+    /// value names no command, and neither does one after `--root` or
+    /// `--prefix`.
     #[test]
     fn a_flag_value_names_no_command() {
         let _env_read = crate::test_env_read_lock();
@@ -11778,6 +11784,18 @@ mod seat_flag {
             (
                 &["--", "--project", "file", "claims"],
                 Some("ljos claims --project <value>"),
+            ),
+            (
+                &["--", "--root", "file", "claims"],
+                Some("ljos claims -- --root <value>"),
+            ),
+            (
+                &["--", "--prefix", "list", "claims"],
+                Some("ljos claims -- --prefix <value>"),
+            ),
+            (
+                &["--", "--prefix", "help", "claims"],
+                Some("ljos claims -- --prefix <value>"),
             ),
             (&["--by", "list", "--", "claims"], None),
             (&["demo", "--", "claims"], None),
