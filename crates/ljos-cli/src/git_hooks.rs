@@ -1068,12 +1068,7 @@ fn refuse_push_messages(refs: &str) -> Result<()> {
         if is_zero_name(local_sha) {
             continue;
         }
-        let listed = if is_zero_name(remote_sha) {
-            listed_commits(&[local_sha, "--not", "--remotes"])?
-        } else {
-            let range = format!("{remote_sha}..{local_sha}");
-            listed_commits(&[&range])?
-        };
+        let listed = push_commits(local_sha, remote_sha)?;
         for sha in listed {
             let body = commit_body(&sha)?;
             if message_refused(&body) {
@@ -1093,6 +1088,25 @@ fn is_object_name(text: &str) -> bool {
 
 fn is_zero_name(text: &str) -> bool {
     is_object_name(text) && text.bytes().all(|b| b == b'0')
+}
+
+fn commit_exists(sha: &str) -> bool {
+    let spec = format!("{sha}^{{commit}}");
+    git_command(&["cat-file", "-e", &spec], &[])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn push_commits(local_sha: &str, remote_sha: &str) -> Result<Vec<String>> {
+    if is_zero_name(remote_sha) || !commit_exists(remote_sha) {
+        listed_commits(&[local_sha, "--not", "--remotes"])
+    } else {
+        let range = format!("{remote_sha}..{local_sha}");
+        listed_commits(&[&range])
+    }
 }
 
 fn listed_commits(args: &[&str]) -> Result<Vec<String>> {
@@ -2599,5 +2613,60 @@ mod tests {
         assert!(!super::line_refused("Tests: ran cargo test"));
         assert!(!super::line_refused("Ask the author by mail."));
         assert!(!super::line_refused("Signed-off-by"));
+    }
+
+    #[test]
+    fn refuse_push_messages_handles_unfetched_remote_sha() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::program("git")
+                .unwrap()
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        crate::write_file(repo.join("a.txt"), b"hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "feat: clean commit"]);
+        let clean_sha = git(&["rev-parse", "HEAD"]);
+
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+        let missing_remote = "1111111111111111111111111111111111111111";
+        let clean_refs = format!("refs/heads/main {clean_sha} refs/heads/main {missing_remote}\n");
+        let clean_res = super::refuse_push_messages(&clean_refs);
+        let fallback_commits = super::push_commits(&clean_sha, missing_remote);
+
+        crate::write_file(repo.join("b.txt"), b"second\n").unwrap();
+        git(&["add", "b.txt"]);
+        git(&["commit", "-m", "feat: second commit"]);
+        let second_sha = git(&["rev-parse", "HEAD"]);
+        let present_commits = super::push_commits(&second_sha, &clean_sha);
+        let fallback_two = super::push_commits(&second_sha, missing_remote);
+        let bad_local = super::push_commits(missing_remote, missing_remote);
+        std::env::set_current_dir(cwd).unwrap();
+
+        assert!(clean_res.is_ok(), "unfetched remote sha should fall back cleanly: {clean_res:?}");
+        assert_eq!(fallback_commits.unwrap(), vec![clean_sha.clone()]);
+        assert_eq!(present_commits.unwrap(), vec![second_sha.clone()]);
+        assert_eq!(fallback_two.unwrap(), vec![second_sha, clean_sha]);
+        assert!(bad_local.is_err(), "missing local sha must still error");
     }
 }
