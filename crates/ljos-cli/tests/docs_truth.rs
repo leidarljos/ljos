@@ -89,6 +89,43 @@ fn getting_started_distinguishes_open_non_plan_sittings() {
     }
 }
 
+#[test]
+fn reference_docs_name_the_mail_words_in_both_places() {
+    for (rel, sentence) in [
+        (
+            "docs/orgmode/reference-commands.org",
+            "=ljos mail=, =ljos mailbox=, =ljos message= and =ljos messages= \
+             are not commands, and each names =ljos inbox= to read and =ljos send= to write.",
+        ),
+        (
+            "docs/source/reference-commands.rst",
+            "``ljos mail``, ``ljos mailbox``, ``ljos message`` and ``ljos messages`` \
+             are not commands, and each names ``ljos inbox`` to read and ``ljos send`` to write.",
+        ),
+    ] {
+        let paragraphs = doc_text::paragraphs(&page(rel));
+        let wanted = doc_text::words(sentence);
+        for (marker, place) in [
+            (
+                "A word that is not a command names the verb",
+                "unknown-word paragraph",
+            ),
+            ("inbox [--all] [--sync [COMMIT]]", "inbox entry"),
+        ] {
+            let Some(paragraph) = paragraphs
+                .iter()
+                .find(|paragraph| paragraph.contains(marker))
+            else {
+                panic!("{rel} has no {place}");
+            };
+            assert!(
+                paragraph.contains(&wanted),
+                "{rel} {place} does not name the mail words"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 fn script(dir: &Path, name: &str, body: &str) {
     std::fs::create_dir_all(dir).unwrap();

@@ -1439,7 +1439,7 @@ fn mail_words_point_at_inbox_and_send() {
     let line = |shown: &str| {
         format!(
             "ljos: no command{shown}. To read mail run `ljos inbox`, \
-             and to send a message run `ljos send <seat> <words>`.\n"
+             and to send a message run `ljos send <WORDS>...`, with the seat first.\n"
         )
     };
     for word in ["mail", "mailbox", "message", "messages", "MAIL"] {
@@ -1468,10 +1468,27 @@ fn mail_words_point_at_inbox_and_send() {
         let out = run(dir.path(), &["help", word], &[]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(0), "{word}\n{said}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains(&format!("Usage: ljos {word}")),
+            stdout.contains(&format!("Usage: ljos {word}")),
             "{word}\n{said}"
         );
+        if word == "send" {
+            let usage = stdout
+                .lines()
+                .find(|row| row.starts_with("Usage: ljos send"))
+                .unwrap_or_else(|| panic!("help send has no usage line\n{said}"));
+            let token = usage
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_else(|| panic!("usage line has no token\n{usage}"));
+            let placeholder = format!("`ljos send {token}`");
+            assert!(
+                line("").contains(&placeholder),
+                "the hint's placeholder {placeholder} is not in the hint\n{}",
+                line("")
+            );
+        }
     }
     for (typed, real) in [("INBOX", "inbox"), ("Send", "send")] {
         let out = run(dir.path(), &[typed], &[]);

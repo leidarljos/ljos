@@ -4143,7 +4143,7 @@ fn listing_sentence(typed: &str) -> Option<String> {
         )),
         "mail" | "mailbox" | "message" | "messages" => Some(format!(
             "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
-             run `ljos send <seat> <words>`.",
+             run `ljos send <WORDS>...`, with the seat first.",
             spaced_word(typed)
         )),
         _ => None,
@@ -13347,20 +13347,17 @@ mod usage_hint {
                 "{name} is a command"
             );
         }
-        let tail =
-            "To read mail run `ljos inbox`, and to send a message run `ljos send <seat> <words>`.";
+        let tail = "To read mail run `ljos inbox`, \
+                    and to send a message run `ljos send <WORDS>...`, with the seat first.";
         for word in ["mail", "mailbox", "message", "messages", "MAIL"] {
             let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
             assert!(line.contains("`ljos inbox`"), "{word}: {line}");
-            assert!(
-                line.contains("`ljos send <seat> <words>`"),
-                "{word}: {line}"
-            );
+            assert!(line.contains("`ljos send <WORDS>...`"), "{word}: {line}");
             assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
         }
         let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
         assert!(mixed.contains("`ljos inbox`"), "{mixed}");
-        assert!(mixed.contains("`ljos send <seat> <words>`"), "{mixed}");
+        assert!(mixed.contains("`ljos send <WORDS>...`"), "{mixed}");
         assert_eq!(mixed, format!("ljos: no command. {tail}"));
         assert!(!mixed.contains("MaIl"), "{mixed}");
         for word in [
