@@ -69433,6 +69433,162 @@ mod tests {
         );
     }
 
+    /// A drain commits `.gitattributes` before it fetches.
+    /// The live stall test now commits that file in its setup, so it no longer holds this order.
+    /// A fetch that runs first, or a drain that skips the commit, fails this test.
+    #[test]
+    fn a_drain_commits_the_attributes_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        let run = dir.path().join("run");
+        let counts = dir.path().join("fetch-attr-counts");
+        std::fs::create_dir_all(&run).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        let noted = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+            "- Note: \"queued attr order probe\"\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, noted).unwrap();
+        git(&root, &["add", "Software/probe/issues.org"]);
+        git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // `origin/HEAD` is set so the drain reads it and does not call `ls-remote`.
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let absent = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["cat-file", "-e", "HEAD:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            !absent.status.success(),
+            "HEAD already contains .gitattributes: {}",
+            String::from_utf8_lossy(&absent.stderr)
+        );
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            queued.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&queued.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "1",
+            "one note is queued and .gitattributes is not committed"
+        );
+        // The stub appends how many commits touch `.gitattributes`, then runs upload-pack.
+        let stub = dir.path().join("attr-upload-pack.sh");
+        let root_sh = crate::tools::sh_quote(root.to_str().unwrap());
+        let counts_sh = crate::tools::sh_quote(counts.to_str().unwrap());
+        let script = format!(
+            "#!/bin/sh\n\
+                 git -C {root_sh} rev-list --count HEAD -- .gitattributes >> {counts_sh}\n\
+                 exec git upload-pack \"$@\"\n"
+        );
+        crate::exe_publish::publish(
+            &stub,
+            crate::exe_publish::Content::Bytes(script.as_bytes()),
+            crate::exe_publish::Mode::Exactly(0o755),
+        )
+        .unwrap();
+        git(
+            &root,
+            &["config", "remote.origin.uploadpack", stub.to_str().unwrap()],
+        );
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let drained = super::drain_tracker_pushes();
+        assert!(drained.starts_with("tracker git: pushed "), "{drained}");
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            !lines.is_empty() && lines.iter().all(|line| line.trim() == "1"),
+            "a fetch ran before the attributes commit: {log}"
+        );
+        let remote_attrs = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["log", "--format=%H", "--", ".gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            remote_attrs.status.success(),
+            "git log: {}",
+            String::from_utf8_lossy(&remote_attrs.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&remote_attrs.stdout)
+                .trim()
+                .is_empty(),
+            "the remote main has no .gitattributes commit"
+        );
+    }
+
     /// A concurrent session holding the tracker commit lock bounds
     /// `drain_tracker_pushes` to the call timeout instead of blocking forever
     /// on flock, writes the stall to a refusal log, and leaves the commit for
