@@ -225,6 +225,8 @@ fn an_extra_word_that_looks_like_a_value_is_not_repeated() {
     let home = Home::new();
     for word in [
         "tok_live_secret",
+        "ghp-AbCdEfGhIjKlMnOpQrSt",
+        "QwErTyUiOpAsDfGhJkLzXcVb",
         "/srv/secret",
         "/",
         "a/b",

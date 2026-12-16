@@ -3948,11 +3948,16 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
 
 /// The words a usage line uses for an extra word.
 /// It names the word itself only when that word is safe to repeat.
-/// A token such as `tok_live_...` has a `_` in it, so a word with a `_` is
-/// not named.
+/// A token such as `tok_live_...` or `ghp-AbCd...` has a `_` or mixed case,
+/// so a word is named only with no `_` and in one case: all lower, all
+/// upper, or a capital and then lower.
 fn extra_word_phrase(typed: &str) -> String {
+    let one_case = |word: &str| {
+        word.bytes().all(|b| !b.is_ascii_lowercase())
+            || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+    };
     shown_word(typed)
-        .filter(|word| !word.contains('_'))
+        .filter(|word| !word.contains('_') && one_case(word))
         .map_or_else(
             || "an extra word".to_string(),
             |word| format!("the extra word {word}"),
@@ -11390,7 +11395,13 @@ mod usage_hint {
         for (typed, phrase) in [
             ("hello", "the extra word hello"),
             ("re-run", "the extra word re-run"),
+            ("Hello", "the extra word Hello"),
+            ("FILE", "the extra word FILE"),
             ("tok_live_secret", "an extra word"),
+            ("ghp-AbCdEfGhIjKlMnOpQrSt", "an extra word"),
+            ("pk-live-Abcdefghi", "an extra word"),
+            ("QwErTyUiOpAsDfGhJkLzXcVb", "an extra word"),
+            ("hELLO", "an extra word"),
             ("/srv/secret", "an extra word"),
             ("/", "an extra word"),
             ("a/b", "an extra word"),
