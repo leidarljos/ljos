@@ -3390,8 +3390,9 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(err.to_string(), "busy", "{err}");
         assert_eq!(seen.lock().unwrap().len(), 1, "the long wait was taken");
-        // Sleeping the Retry-After of 30 s is the fallback this stays under.
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        // This stays under the 2 s health deadline, so a sleep of what is
+        // left of that deadline fails, as well as the Retry-After of 30 s.
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     /// The daemon's busy answer: 503 and the busy error, with no

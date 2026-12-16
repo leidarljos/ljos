@@ -5718,7 +5718,9 @@ mod tests {
 
     /// Slack a slow runner gets over a timed wait.
     /// Each bound stays under the longer fallback it tells apart.
-    const RUNNER_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+    /// It stays under 750 ms: a 1 s wait whose last backoff nap is not cut
+    /// to the time left sleeps 250, 500 and 1000 ms, and must still fail.
+    const RUNNER_SLACK: std::time::Duration = std::time::Duration::from_millis(600);
 
     fn miss_names_milliseconds(msg: &str) -> bool {
         if msg.contains("30 s") || !msg.contains("the pack gave no answer in ") {
