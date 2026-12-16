@@ -3678,6 +3678,36 @@ thread_local! {
     /// seat, and it is dropped when the worker returns. Another call's
     /// worker does not read it.
     static BOUND_CALL_SEAT: std::cell::RefCell<Option<Seat>> = const { std::cell::RefCell::new(None) };
+    /// The conversation id of the MCP call a blocking worker is running.
+    static BOUND_CALL_CONVERSATION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The conversation id installed on this thread while a blocking worker runs one call.
+pub(crate) struct BoundCallConversation {
+    previous: Option<String>,
+}
+
+impl BoundCallConversation {
+    #[must_use]
+    pub(crate) fn enter(id: String) -> Self {
+        let previous = BOUND_CALL_CONVERSATION.with(|slot| slot.replace(Some(id)));
+        Self { previous }
+    }
+}
+
+impl Drop for BoundCallConversation {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        BOUND_CALL_CONVERSATION.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+pub(crate) fn call_conversation_now() -> Option<String> {
+    if let Ok(id) = CALL_CONVERSATION.try_with(Clone::clone) {
+        return Some(id);
+    }
+    BOUND_CALL_CONVERSATION.with(|slot| slot.borrow().clone())
 }
 
 /// The seat installed on this thread while a blocking worker runs one call.
@@ -3735,10 +3765,7 @@ pub async fn as_thread<F: std::future::Future>(thread: Option<String>, f: F) -> 
 /// The full identifier of this call or process, independent of its display name.
 #[must_use]
 pub fn conversation_id() -> Option<String> {
-    CALL_CONVERSATION
-        .try_with(Clone::clone)
-        .ok()
-        .or_else(|| resolve_conversation().map(|(id, _)| id))
+    call_conversation_now().or_else(|| resolve_conversation().map(|(id, _)| id))
 }
 
 /// Run `f` as the seat this call named. Nest it inside [`as_thread`]: the
@@ -24017,15 +24044,18 @@ fn skip_writer_ensure() -> bool {
 fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
     admit::note_list_lock();
     let start = |op: &dyn Fn() -> Result<T>| match ensure_writer() {
-        Ok(()) => match op() {
-            // The start did not bring a writer up. A later miss is that
-            // same down writer, not a pack that is busy.
-            Err(err) if degraded::of_error(&err).is_some() || writer_unreachable(&err) => {
-                mark_writer_down();
-                Err(anyhow::anyhow!("{}", pack_down_line()))
+        Ok(()) => {
+            pack_link::reset_circuits();
+            match op() {
+                // The start did not bring a writer up. A later miss is that
+                // same down writer, not a pack that is busy.
+                Err(err) if degraded::of_error(&err).is_some() || writer_unreachable(&err) => {
+                    mark_writer_down();
+                    Err(anyhow::anyhow!("{}", pack_down_line()))
+                }
+                other => other,
             }
-            other => other,
-        },
+        }
         Err(err) => {
             mark_writer_down();
             Err(err)
@@ -26679,6 +26709,8 @@ pub(crate) fn queue_memory(
             valid_from: String::new(),
             valid_to: String::new(),
             body: Value::Null,
+            next_retry_at: None,
+            wait_count: 0,
         },
     )
 }
@@ -26716,6 +26748,10 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
             // drain from the row fields rather than post the old text.
             if item.body.is_object() && item.body["text"].as_str() != Some(item.text.as_str()) {
                 item.body = Value::Null;
+            }
+            if !intact {
+                item.next_retry_at = None;
+                item.wait_count = 0;
             }
             if out.iter().any(|seen: &note_queue::Queued| seen.same(&item)) {
                 continue;
@@ -28156,6 +28192,8 @@ fn row_from_remember_body(issue: &str, body: &Value) -> note_queue::Queued {
         valid_from: atom_tag(body, VALID_FROM),
         valid_to: atom_tag(body, VALID_TO),
         body: body.clone(),
+        next_retry_at: None,
+        wait_count: 0,
     }
 }
 
@@ -28197,6 +28235,8 @@ fn unjudged_row(issue: &str, text: &str) -> note_queue::Queued {
         valid_from: String::new(),
         valid_to: String::new(),
         body: Value::Null,
+        next_retry_at: None,
+        wait_count: 0,
     }
 }
 
@@ -28298,6 +28338,7 @@ pub fn flush_queued_lessons() {
     };
     let done = if done.left > 0
         && !queue_waits_on_writer(&done)
+        && !queue_waits_on_other_atom(&done)
         && pack_link::clock_left().is_some_and(|left| left > std::time::Duration::from_millis(50))
     {
         let _quiet = pack_link::QuietPack::enter();
@@ -28333,6 +28374,17 @@ pub fn flush_queued_lessons() {
 /// The drain left lessons because the writer refused the connection.
 fn queue_waits_on_writer(done: &note_queue::Drained) -> bool {
     done.left > 0 && done.waiting_on.as_deref().is_some_and(text_is_down)
+}
+
+/// The drain left lessons because the writer returned a different atom
+/// than the queued row. A second send in the same call gets the same
+/// answer, so retrying right away only doubles the wait.
+fn queue_waits_on_other_atom(done: &note_queue::Drained) -> bool {
+    done.left > 0
+        && done
+            .waiting_on
+            .as_deref()
+            .is_some_and(note_queue::is_deterministic_mismatch)
 }
 
 /// The preference `ljos prefer` writes, stored at once from any caller.
@@ -28605,7 +28657,8 @@ pub fn persona_atom(p: &Persona, workspace: &str) -> Result<Value> {
             return Err(policy_label::labelled(
                 "persona-owner-warning",
                 format!(
-                    "persona: runner {r:?} is not a [[harness]] in {}; it names {}",
+                    "persona: {} is not a [[harness]] in {}; it names {}",
+                    public_text::runner_phrase(r),
                     harnesses_path().display(),
                     names.join(", ")
                 ),
@@ -29201,6 +29254,18 @@ pub fn shipped_playbooks() -> Vec<Playbook> {
     ]
 }
 
+/// The refusal for a playbook name outside [`PLAYBOOK_NAMES`].
+fn unknown_playbook(name: &str) -> anyhow::Error {
+    policy_label::labelled(
+        "playbook-warning",
+        public_text::unknown_name_line(
+            "playbook",
+            name,
+            &format!("the closed set is {}", PLAYBOOK_NAMES.join(", ")),
+        ),
+    )
+}
+
 /// Refuse a name that is not in [`PLAYBOOK_NAMES`].
 ///
 /// # Errors
@@ -29221,15 +29286,7 @@ pub fn parse_playbook_name(name: &str) -> Result<&'static str> {
         .iter()
         .copied()
         .find(|k| *k == n)
-        .ok_or_else(|| {
-            policy_label::labelled(
-                "playbook-warning",
-                format!(
-                    "playbook: unknown name {n:?}; the closed set is {}",
-                    PLAYBOOK_NAMES.join(", ")
-                ),
-            )
-        })
+        .ok_or_else(|| unknown_playbook(n))
 }
 
 /// The `playbook` atom: kind `playbook`, the recipe as text.
@@ -29402,15 +29459,7 @@ pub fn playbook_among(name: &str, pack: &[Playbook]) -> Result<Playbook> {
     shipped_playbooks()
         .into_iter()
         .find(|p| p.name == name)
-        .ok_or_else(|| {
-            policy_label::labelled(
-                "playbook-warning",
-                format!(
-                    "playbook: unknown name {name:?}; the closed set is {}",
-                    PLAYBOOK_NAMES.join(", ")
-                ),
-            )
-        })
+        .ok_or_else(|| unknown_playbook(name))
 }
 
 /// Look up one playbook by name: pack latest first, shipped seed only when
@@ -29760,8 +29809,12 @@ pub fn parse_workflow_name(name: &str) -> Result<&'static str> {
         .find(|k| *k == n)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "workflow: unknown name {n:?}; the workflows are {}",
-                WORKFLOW_NAMES.join(", ")
+                "{}",
+                public_text::unknown_name_line(
+                    "workflow",
+                    n,
+                    &format!("the workflows are {}", WORKFLOW_NAMES.join(", ")),
+                )
             )
         })
 }
@@ -37749,6 +37802,7 @@ fn version_named(bin: &str, stdout: &str) -> Option<String> {
 
 /// What `--version` actually reported. `error` is the program's first
 /// line when the run did not exit 0 with a line that names `bin`.
+#[derive(Clone)]
 struct ProbedVersion {
     version: Option<String>,
     error: Option<String>,
@@ -37760,6 +37814,41 @@ fn first_output_line(text: &str) -> Option<String> {
     (!flat.is_empty()).then_some(flat)
 }
 
+fn binary_file_stamp(path: &Path) -> Option<(u64, u32, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((modified.as_secs(), modified.subsec_nanos(), meta.len(), ino))
+}
+
+type ProbeFileStamp = (u64, u32, u64, u64);
+type VersionCacheEntry = (ProbeFileStamp, ProbedVersion);
+type BallotProtocolCache = std::collections::HashMap<PathBuf, ProbeFileStamp>;
+
+fn version_probe_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), VersionCacheEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), VersionCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn ballot_protocol_cache() -> &'static std::sync::Mutex<BallotProtocolCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BallotProtocolCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn probe_version(bin: &str) -> ProbedVersion {
     use std::process::Command;
     let Some(path) = which::which(bin).ok() else {
@@ -37768,6 +37857,19 @@ fn probe_version(bin: &str) -> ProbedVersion {
             error: None,
         };
     };
+    let stamp = binary_file_stamp(&path);
+    let cache_key = (path.clone(), bin.to_string());
+    if let Some(stamp) = stamp {
+        if let Some((cached_stamp, cached)) = version_probe_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cache_key)
+        {
+            if *cached_stamp == stamp {
+                return cached.clone();
+            }
+        }
+    }
     // A binary that does not implement --version, or never exits, used to
     // hold doctor for as long as it sat. Every seat binary gets the same
     // short wait, and a grandchild it leaves on the pipe is stopped with it.
@@ -37790,10 +37892,17 @@ fn probe_version(bin: &str) -> ProbedVersion {
     // start, and that token is not the release.
     if said.status.success() {
         if let Some(version) = version_named(bin, &stdout) {
-            return ProbedVersion {
+            let probed = ProbedVersion {
                 version: Some(version),
                 error: None,
             };
+            if let Some(stamp) = stamp {
+                version_probe_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(cache_key, (stamp, probed.clone()));
+            }
+            return probed;
         }
     }
     ProbedVersion {
@@ -39563,6 +39672,17 @@ fn bin_health(path: &str, have: Option<&str>, latest: Option<&CrateVersion>) -> 
 /// A version line alone does not establish that the tracker accepts them.
 fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     use std::process::Command;
+    let stamp = binary_file_stamp(path);
+    if let Some(stamp) = stamp {
+        if ballot_protocol_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            == Some(&stamp)
+        {
+            return Ok(());
+        }
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -39584,6 +39704,12 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
             "incompatible ballot protocol: missing {}; install vissue-cli >= 0.16.2",
             missing.join(", ")
         );
+    }
+    if let Some(stamp) = stamp {
+        ballot_protocol_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.to_path_buf(), stamp);
     }
     Ok(())
 }
@@ -40046,63 +40172,113 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
             },
         },
     );
-    for (name, bin, args) in [
-        ("deed store", "deedar", &["log", "head"][..]),
-        ("tracker", "vissue", &["identity"][..]),
-        ("claim graph", "claimdag", &["list"][..]),
-    ] {
-        // The sitting already waited out this probe. Asking again holds
-        // the doctor for another two seconds while the graph stays quiet.
-        if name == "claim graph" && claim_graph_marked_down() {
-            doctor_push(
-                &mut out,
-                Habitat {
-                    name,
-                    state: LOCAL_CLAIM_LINE
-                        .trim_end()
-                        .trim_start_matches("claim graph ")
-                        .to_string(),
-                    ok: true,
-                },
-            );
-            continue;
-        }
-        // A habitat that accepts the probe and never answers used to hold
-        // the sitting for the full capture wait. Two seconds is enough for
-        // identity, a log head, or an empty graph, and then the row says so.
-        // A loaded box raises it with `LJOS_PROBE_WAIT`.
-        doctor_push(
-            &mut out,
-            match run_captured_within(bin, args, None, habitat_probe_wait()) {
-                Ok(said) if name == "tracker" => {
-                    let (state, ok) = tracker_state(&said.stdout, &root_source());
-                    Habitat { name, state, ok }
-                }
-                Ok(said) => Habitat {
-                    name,
-                    state: said.stdout.lines().next().unwrap_or("").to_string(),
-                    ok: true,
-                },
-                Err(e) if name == "tracker" => Habitat {
-                    name,
-                    state: habitat_down_state(name, &e),
-                    ok: false,
-                },
-                Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
-                    let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
-                    Habitat {
+    let claim_graph_down = claim_graph_marked_down();
+    let probe_wait = habitat_probe_wait();
+    let source = root_source();
+    let wall = WALL_DEADLINE.with(std::cell::Cell::get);
+    let reserve = CLAIM_RESERVE.with(std::cell::Cell::get);
+    let in_preclaim = IN_PRECLAIM_READ.with(std::cell::Cell::get);
+    let seat = call_seat_now();
+    let conversation = call_conversation_now();
+    let (session, agent) = ballot_sig::call_session_snapshot();
+    let specs: [(&'static str, &'static str, &'static [&'static str]); 3] = [
+        ("deed store", "deedar", &["log", "head"]),
+        ("tracker", "vissue", &["identity"]),
+        ("claim graph", "claimdag", &["list"]),
+    ];
+    let rows = std::thread::scope(|s| {
+        let handles: Vec<_> = specs
+            .into_iter()
+            .map(|(name, bin, args)| {
+                // The sitting already waited out this probe. Asking again holds
+                // the doctor for another two seconds while the graph stays quiet.
+                if name == "claim graph" && claim_graph_down {
+                    return (
                         name,
-                        state: format!("none yet; the first claim creates it at {dir}"),
-                        ok: true,
-                    }
+                        None,
+                        Some(Habitat {
+                            name,
+                            state: LOCAL_CLAIM_LINE
+                                .trim_end()
+                                .trim_start_matches("claim graph ")
+                                .to_string(),
+                            ok: true,
+                        }),
+                    );
                 }
-                Err(e) => Habitat {
+                let ticket = tool_bound::ticket();
+                let seat = seat.clone();
+                let conversation = conversation.clone();
+                let session = session.clone();
+                let agent = agent.clone();
+                let source = source.as_str();
+                // A habitat that accepts the probe and never answers used to hold
+                // the sitting for the full capture wait. Two seconds is enough for
+                // identity, a log head, or an empty graph, and then the row says so.
+                // A loaded box raises it with `LJOS_PROBE_WAIT`.
+                let handle = s.spawn(move || {
+                    let _bound = ticket.map(tool_bound::Ticket::bind);
+                    let _seat = seat.map(BoundCallSeat::enter);
+                    let _conversation = conversation.map(BoundCallConversation::enter);
+                    let _session = ballot_sig::bind_call_session(session, agent);
+                    let _wall = WallGuard(WALL_DEADLINE.with(|cell| cell.replace(wall)));
+                    CLAIM_RESERVE.with(|cell| cell.set(reserve));
+                    IN_PRECLAIM_READ.with(|cell| cell.set(in_preclaim));
+                    match run_captured_within(bin, args, None, probe_wait) {
+                        Ok(said) if name == "tracker" => {
+                            let (state, ok) = tracker_state(&said.stdout, source);
+                            Habitat { name, state, ok }
+                        }
+                        Ok(said) => Habitat {
+                            name,
+                            state: said.stdout.lines().next().unwrap_or("").to_string(),
+                            ok: true,
+                        },
+                        Err(e) if name == "tracker" => Habitat {
+                            name,
+                            state: habitat_down_state(name, &e),
+                            ok: false,
+                        },
+                        Err(e)
+                            if name == "claim graph"
+                                && claim_graph_absent(&e.to_string()).is_some() =>
+                        {
+                            let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
+                            Habitat {
+                                name,
+                                state: format!("none yet; the first claim creates it at {dir}"),
+                                ok: true,
+                            }
+                        }
+                        Err(e) => Habitat {
+                            name,
+                            state: habitat_down_state(name, &e),
+                            ok: false,
+                        },
+                    }
+                });
+                (name, Some(handle), None)
+            })
+            .collect();
+        let mut probed = Vec::with_capacity(handles.len());
+        for (name, handle, preset) in handles {
+            let row = if let Some(row) = preset {
+                row
+            } else if let Some(handle) = handle {
+                handle.join().unwrap_or_else(|_| Habitat {
                     name,
-                    state: habitat_down_state(name, &e),
+                    state: format!("{name} probe panicked"),
                     ok: false,
-                },
-            },
-        );
+                })
+            } else {
+                continue;
+            };
+            probed.push(row);
+        }
+        probed
+    });
+    for row in rows {
+        doctor_push(&mut out, row);
     }
     out
 }
@@ -46961,21 +47137,15 @@ pub(crate) fn write_hold(actor: &str, assignee: &str, node: &str) {
     // both `CODEX_THREAD_ID` and `CURSOR_CONVERSATION_ID` set, the resolver
     // picks the thread id, and that hold would be refused to the conversation
     // that wrote it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    let _ = std::fs::write(
-        path,
-        format!(
-            "{assignee}\n{}\n{pid}\n{comm}\n{}\n{node}\n{}\n{}\n{}\n",
-            seat_name(),
-            now_utc(),
-            claim_graph_scope(),
-            tracker_line(node),
-            cursor_conversation().unwrap_or_default()
-        ),
+    let body = format!(
+        "{assignee}\n{}\n{pid}\n{comm}\n{}\n{node}\n{}\n{}\n{}\n",
+        seat_name(),
+        now_utc(),
+        claim_graph_scope(),
+        tracker_line(node),
+        cursor_conversation().unwrap_or_default()
     );
+    let _ = rewrite_state_file(&path, body.as_bytes());
 }
 
 /// `<root>\t<prefix>` of the tracker that holds `node`, or empty when no
@@ -48872,12 +49042,62 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
     let v = tracker_show_json(issue)?;
     let title = v["title"].as_str().unwrap_or(issue).to_string();
     let mut events = tracker_events(&v);
-    for accession in v["deeds"].as_array().into_iter().flatten() {
-        let Some(accession) = accession.as_str() else {
-            continue;
-        };
-        if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
-            if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
+    let accessions: Vec<&str> = v["deeds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if accessions.len() <= 1 {
+        for accession in accessions {
+            if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
+                if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
+                    events.push(ev);
+                }
+            }
+        }
+    } else {
+        let workers = accessions.len().min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let wall = WALL_DEADLINE.with(std::cell::Cell::get);
+        let seat = call_seat_now();
+        let conversation = call_conversation_now();
+        let (session, agent) = ballot_sig::call_session_snapshot();
+        let slots: Vec<std::sync::Mutex<Option<Event>>> = (0..accessions.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let ticket = tool_bound::ticket();
+                let seat = seat.clone();
+                let conversation = conversation.clone();
+                let session = session.clone();
+                let agent = agent.clone();
+                let next = &next;
+                let accessions = &accessions;
+                let slots = &slots;
+                s.spawn(move || {
+                    let _bound = ticket.map(tool_bound::Ticket::bind);
+                    let _seat = seat.map(BoundCallSeat::enter);
+                    let _conversation = conversation.map(BoundCallConversation::enter);
+                    let _session = ballot_sig::bind_call_session(session, agent);
+                    let _wall = WallGuard(WALL_DEADLINE.with(|cell| cell.replace(wall)));
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&accession) = accessions.get(idx) else {
+                            break;
+                        };
+                        if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
+                            if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
+                                *slots[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(ev);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        for slot in slots {
+            if let Some(ev) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
                 events.push(ev);
             }
         }
@@ -52342,11 +52562,7 @@ fn note_claim_pending(issue: &str, assignee: &str, why: &str) {
     };
     let _ = std::fs::create_dir_all(parent);
     let body = format!("{assignee}\n{why}\n");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    let _ = std::fs::write(path, body);
+    let _ = rewrite_state_file(&path, body.as_bytes());
 }
 
 fn clear_claim_pending(issue: &str) {
@@ -52590,50 +52806,103 @@ fn stamp_tracker_quick(node: &str, assignee: &str) -> Result<()> {
 /// sitting still stamps the tracker. None of the three is a pack read.
 /// A `warn` tracker row answered: unpushed commits do not refuse the claim.
 fn sitting_hard_down() -> (Vec<String>, bool, &'static str, Vec<String>) {
-    let mut rows = Vec::new();
-    for (name, bin, args) in [
-        ("deed store", "deedar", &["log", "head"][..]),
-        ("tracker", "vissue", &["identity"][..]),
-        ("claim graph", "claimdag", &["list"][..]),
-    ] {
-        // `vissue identity` then walks uncommitted issue files. That walk
-        // is a read: it stops when the claim's reserve is all that is left.
-        let _step = preclaim_step(match name {
-            "deed store" => "deed",
-            "tracker" => "tracker",
-            _ => "claim-graph",
-        });
-        rows.push(
-            match run_captured_within(bin, args, None, habitat_probe_wait()) {
-                Ok(said) if name == "tracker" => {
-                    let (state, ok) = tracker_state(&said.stdout, &root_source());
-                    Habitat { name, state, ok }
-                }
-                Ok(said) => Habitat {
-                    name,
-                    state: said.stdout.lines().next().unwrap_or("").to_string(),
-                    ok: true,
-                },
-                Err(e) if name == "tracker" => Habitat {
-                    name,
-                    state: habitat_down_state(name, &e),
-                    ok: false,
-                },
-                Err(e) if name == "claim graph" && claim_graph_absent(&e.to_string()).is_some() => {
-                    let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
+    let probe_wait = habitat_probe_wait();
+    let source = root_source();
+    let wall = WALL_DEADLINE.with(std::cell::Cell::get);
+    let reserve = CLAIM_RESERVE.with(std::cell::Cell::get);
+    let in_preclaim = IN_PRECLAIM_READ.with(std::cell::Cell::get);
+    let seat = call_seat_now();
+    let conversation = call_conversation_now();
+    let (session, agent) = ballot_sig::call_session_snapshot();
+    let specs: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    ); 3] = [
+        ("deed store", "deed", "deedar", &["log", "head"]),
+        ("tracker", "tracker", "vissue", &["identity"]),
+        ("claim graph", "claim-graph", "claimdag", &["list"]),
+    ];
+    let results = std::thread::scope(|s| {
+        let handles: Vec<_> = specs
+            .into_iter()
+            .map(|(name, step_name, bin, args)| {
+                let ticket = tool_bound::ticket();
+                let seat = seat.clone();
+                let conversation = conversation.clone();
+                let session = session.clone();
+                let agent = agent.clone();
+                let source = source.as_str();
+                // `vissue identity` then walks uncommitted issue files. That walk
+                // is a read: it stops when the claim's reserve is all that is left.
+                let handle = s.spawn(move || {
+                    let _bound = ticket.map(tool_bound::Ticket::bind);
+                    let _seat = seat.map(BoundCallSeat::enter);
+                    let _conversation = conversation.map(BoundCallConversation::enter);
+                    let _session = ballot_sig::bind_call_session(session, agent);
+                    let _wall = WallGuard(WALL_DEADLINE.with(|cell| cell.replace(wall)));
+                    CLAIM_RESERVE.with(|cell| cell.set(reserve));
+                    IN_PRECLAIM_READ.with(|cell| cell.set(in_preclaim.saturating_add(1)));
+                    let started = std::time::Instant::now();
+                    let row = match run_captured_within(bin, args, None, probe_wait) {
+                        Ok(said) if name == "tracker" => {
+                            let (state, ok) = tracker_state(&said.stdout, source);
+                            Habitat { name, state, ok }
+                        }
+                        Ok(said) => Habitat {
+                            name,
+                            state: said.stdout.lines().next().unwrap_or("").to_string(),
+                            ok: true,
+                        },
+                        Err(e) if name == "tracker" => Habitat {
+                            name,
+                            state: habitat_down_state(name, &e),
+                            ok: false,
+                        },
+                        Err(e)
+                            if name == "claim graph"
+                                && claim_graph_absent(&e.to_string()).is_some() =>
+                        {
+                            let dir = claim_graph_absent(&e.to_string()).unwrap_or_default();
+                            Habitat {
+                                name,
+                                state: format!("none yet; the first claim creates it at {dir}"),
+                                ok: true,
+                            }
+                        }
+                        Err(e) => Habitat {
+                            name,
+                            state: habitat_down_state(name, &e),
+                            ok: false,
+                        },
+                    };
+                    (step_name, started.elapsed(), row)
+                });
+                (name, step_name, handle)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for (name, step_name, handle) in handles {
+            let entry = handle.join().unwrap_or_else(|_| {
+                (
+                    step_name,
+                    std::time::Duration::ZERO,
                     Habitat {
                         name,
-                        state: format!("none yet; the first claim creates it at {dir}"),
-                        ok: true,
-                    }
-                }
-                Err(e) => Habitat {
-                    name,
-                    state: habitat_down_state(name, &e),
-                    ok: false,
-                },
-            },
-        );
+                        state: format!("{name} probe panicked"),
+                        ok: false,
+                    },
+                )
+            });
+            out.push(entry);
+        }
+        out
+    });
+    let mut rows = Vec::with_capacity(results.len());
+    for (step_name, took, row) in results {
+        note_preclaim_step(step_name, took);
+        rows.push(row);
     }
     let claim_missed = rows.iter().any(|row| row.name == "claim graph" && !row.ok);
     if claim_missed {
@@ -54051,7 +54320,7 @@ pub fn finish(
     let pending = retry_pending_claim(issue);
     let terminal = ["done", "failed", "cancelled"];
     if !terminal.contains(&status) {
-        bail!("finish: status {status:?} is not one of done, failed, cancelled");
+        bail!("{}", public_text::finish_status_line(status));
     }
     let title = match issue_title(issue) {
         Ok(title) => title,
@@ -54525,17 +54794,35 @@ impl CommitLock {
             clippy::disallowed_methods,
             reason = "opens a path that is not a git hook"
         )]
-        let Ok(file) = std::fs::OpenOptions::new()
+        let file = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-        else {
-            return Self(None);
+        {
+            Ok(file) => file,
+            Err(err) => {
+                #[cfg(not(test))]
+                say!(
+                    "lock: could not open {} ({:?}); continuing unlocked",
+                    path.display(),
+                    err.kind()
+                );
+                #[cfg(test)]
+                let _ = err;
+                return Self(None);
+            }
         };
         // SAFETY: flock on a descriptor this struct owns until drop.
         let ok = flock_ex_retry(file.as_raw_fd());
         if ok {
             admit::note_list_lock();
+        } else {
+            #[cfg(not(test))]
+            say!(
+                "lock: flock failed on {} ({:?}); continuing unlocked",
+                path.display(),
+                std::io::Error::last_os_error().kind()
+            );
         }
         Self(ok.then_some(file))
     }
@@ -63650,8 +63937,8 @@ fn retry_issue(args: &[impl AsRef<str>]) -> &str {
         .unwrap_or("ID")
 }
 
-/// The line for a late write whose child may have run, when the ticket
-/// cannot show whether the write landed.
+/// The line for a write whose child was stopped, when the ticket cannot
+/// show whether the write landed.
 /// No retry runs, since a second write could apply twice.
 fn tracker_unread_line(args: &[impl AsRef<str>]) -> String {
     let verb = args.first().map(AsRef::as_ref).unwrap_or("");
@@ -63662,21 +63949,47 @@ fn tracker_unread_line(args: &[impl AsRef<str>]) -> String {
     )
 }
 
-/// Whether a timed-out `vissue note` or `vissue claim` is already on the ticket.
+/// Settle a stopped tracker child from a read of its ticket.
 ///
-/// The read is one [`tracker_show_json`], the same card as `vissue show --json`,
-/// and it stops when `left` of the retry budget is gone. A note matches the
-/// newest logbook note. A claim matches a ticket that is `STARTED` under the
-/// same holder: [`same_holder`] of the two [`unscoped_holder`] names, and both
-/// names are non-empty. Either one is the write: the caller returns success
-/// and prints nothing extra.
-fn tracker_write_landed(
+/// `Landed` ends the call with empty output.
+/// `Unknown` ends it on the unread line and does not retry.
+/// `Missing` is `None`, so the caller can try again.
+/// The wait is what is left of the retry budget.
+/// An armed tool bound caps that wait.
+fn settle_read_back(
     args: &[impl AsRef<str>],
-    identity: Option<&str>,
-    left: std::time::Duration,
-) -> bool {
-    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
-    matches!(verb, "note" | "claim") && tracker_read_back(args, identity, left) == ReadBack::Landed
+    who: Option<&str>,
+    retry_budget: std::time::Duration,
+    retry_start: std::time::Instant,
+    limit: &AttemptLimit,
+    requested: std::time::Duration,
+) -> Option<Capture> {
+    let left = retry_budget.saturating_sub(retry_start.elapsed());
+    let read_for = tool_bound::remaining()
+        .map(|tool| left.min(tool))
+        .unwrap_or(left);
+    match tracker_read_back(args, who, read_for) {
+        ReadBack::Landed => Some(Capture::Ready(Said {
+            stdout: String::new(),
+            stderr: String::new(),
+        })),
+        ReadBack::Unknown => {
+            let line = tracker_unread_line(args);
+            let tool_spent = tool_bound_is_spent();
+            let clock = if tool_spent {
+                FiredClock::Spent
+            } else {
+                limit.clock
+            };
+            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+            Some(settle_stall(
+                ChildStall { line, clock },
+                tool_spent,
+                exit_cli,
+            ))
+        }
+        ReadBack::Missing => None,
+    }
 }
 
 /// What a read of the ticket shows about a write whose child may have run.
@@ -63690,14 +64003,15 @@ enum ReadBack {
     Unknown,
 }
 
-/// Read the ticket back after a tracker verb whose child was stopped.
+/// Read the ticket after a stopped tracker child, late or stalled.
+/// A late spawn and a stall past the wait both use this read.
 ///
 /// `show` writes nothing, so it is `Missing` with no read.
 /// A note matches the newest logbook note.
 /// A claim matches a ticket that is `STARTED` under the same holder.
 /// A release matches once that holder no longer has the ticket `STARTED`.
 /// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
-/// An update matches only when it sets the state with `-s` or `--state`.
+/// An update matches only when it sets the state and nothing else.
 /// Any other update, and a block, read as `Unknown`.
 /// The read stops when `left` runs out.
 /// A ticket that is not read in that time is `Unknown`.
@@ -63735,10 +64049,15 @@ fn tracker_read_back(
         "release" if !holder.trim().is_empty() => Want::Release,
         "close" => Want::Closed,
         "cancel" => Want::Cancelled,
-        "update" => match update_state_arg(args) {
-            Some(state) => Want::State(state),
-            None => return ReadBack::Unknown,
-        },
+        "update" => {
+            if update_carries_other_flag(args) {
+                return ReadBack::Unknown;
+            }
+            match update_state_arg(args) {
+                Some(state) => Want::State(state),
+                None => return ReadBack::Unknown,
+            }
+        }
         _ => return ReadBack::Unknown,
     };
     let Some(card) = tracker_show_within(issue, left) else {
@@ -63758,6 +64077,23 @@ fn tracker_read_back(
     } else {
         ReadBack::Missing
     }
+}
+
+/// Whether an `update` passes a flag that is not the state.
+///
+/// `-s`, `--state` and `--state=VALUE` set the state.
+/// Any other word after the id that starts with `-` is another flag.
+/// The card cannot show that flag, so the read is unknown.
+fn update_carries_other_flag(args: &[impl AsRef<str>]) -> bool {
+    args.iter().skip(2).any(|word| {
+        let word = word.as_ref();
+        word.starts_with('-') && !update_state_flag(word)
+    })
+}
+
+/// `-s`, `--state` or `--state=VALUE`.
+fn update_state_flag(word: &str) -> bool {
+    matches!(word, "-s" | "--state") || word.starts_with("--state=")
 }
 
 /// The state an `update` sets with `-s`, `--state` or `--state=`, if any.
@@ -64377,7 +64713,10 @@ fn spawn_within(
         Err(_) => {
             // `rx` lives until this returns, so the helper cannot reap the child
             // before the stop.
-            Spawned::Late(gate.stop_late_child())
+            let killed = gate.stop_late_child();
+            #[cfg(test)]
+            LATE_STOPS.with(|stops| stops.borrow_mut().push(killed));
+            Spawned::Late(killed)
         }
     }
 }
@@ -64402,6 +64741,25 @@ thread_local! {
     /// A file the next child creates once it is past its stop check.
     static PAST_GATE_MARK: std::cell::Cell<Option<std::ffi::CString>> =
         const { std::cell::Cell::new(None) };
+    /// For each spawn this thread stopped late, whether it killed the child.
+    static LATE_STOPS: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The retry backoff this thread has slept.
+    static BACKOFF_SLEPT: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Take the late stops this thread has made, oldest first.
+/// Each one is true when that stop killed its child.
+#[cfg(test)]
+pub(crate) fn take_late_stops_for_test() -> Vec<bool> {
+    LATE_STOPS.with(std::cell::RefCell::take)
+}
+
+/// Take the retry backoff this thread has slept, and start again from zero.
+#[cfg(test)]
+pub(crate) fn take_backoff_slept_for_test() -> std::time::Duration {
+    BACKOFF_SLEPT.with(|slept| slept.replace(std::time::Duration::ZERO))
 }
 
 /// Resets the test delays when dropped.
@@ -64609,14 +64967,14 @@ enum NextAttempt {
 /// A retry reads `wall_left` again.
 /// When it cannot fund the backoff plus the caller deadline, the stall is
 /// `NoRoom`.
-/// A retry also has to end its own wait inside
-/// `retry_budget`, counted from `retry_start`.
+/// A retry also has to end its own wait inside `retry_budget`.
+/// `elapsed` is the time since the retry clock started.
 fn next_attempt(
     limit: &AttemptLimit,
     retryable: bool,
     retries: usize,
     requested: std::time::Duration,
-    retry_start: std::time::Instant,
+    elapsed: std::time::Duration,
     retry_budget: std::time::Duration,
 ) -> NextAttempt {
     if limit.clock != FiredClock::Child || !retryable || retries >= 2 {
@@ -64627,15 +64985,20 @@ fn next_attempt(
         return NextAttempt::NoRoom;
     }
     let next = attempt_limit(requested);
-    let ends = retry_start
-        .elapsed()
-        .saturating_add(backoff)
-        .saturating_add(next.wait);
+    let ends = elapsed.saturating_add(backoff).saturating_add(next.wait);
     if ends <= retry_budget {
         NextAttempt::After(backoff)
     } else {
         NextAttempt::Last
     }
+}
+
+/// Sleep the backoff before a retry.
+/// A test reads back how long this thread slept here.
+fn retry_backoff(backoff: std::time::Duration) {
+    #[cfg(test)]
+    BACKOFF_SLEPT.with(|slept| slept.set(slept.get().saturating_add(backoff)));
+    std::thread::sleep(backoff);
 }
 
 /// `wall_left` can fund `backoff` plus another try of `requested`.
@@ -64923,29 +65286,15 @@ fn capture_child(
                 // A write the card cannot show gets no retry, since an update could apply
                 // twice.
                 if killed && retryable {
-                    let left = retry_budget.saturating_sub(retry_start.elapsed());
-                    let read_for = tool_bound::remaining()
-                        .map(|tool| left.min(tool))
-                        .unwrap_or(left);
-                    match tracker_read_back(args, who.as_deref(), read_for) {
-                        ReadBack::Landed => {
-                            return Capture::Ready(Said {
-                                stdout: String::new(),
-                                stderr: String::new(),
-                            });
-                        }
-                        ReadBack::Unknown => {
-                            let line = tracker_unread_line(args);
-                            let tool_spent = tool_bound_is_spent();
-                            let clock = if tool_spent {
-                                FiredClock::Spent
-                            } else {
-                                limit.clock
-                            };
-                            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
-                            return settle_stall(ChildStall { line, clock }, tool_spent, exit_cli);
-                        }
-                        ReadBack::Missing => {}
+                    if let Some(done) = settle_read_back(
+                        args,
+                        who.as_deref(),
+                        retry_budget,
+                        retry_start,
+                        &limit,
+                        requested,
+                    ) {
+                        return done;
                     }
                 }
                 // The retry rule is the one a stall after the spawn uses.
@@ -64954,7 +65303,7 @@ fn capture_child(
                     retryable,
                     retries,
                     requested,
-                    retry_start,
+                    retry_start.elapsed(),
                     retry_budget,
                 ) {
                     NextAttempt::After(backoff) => {
@@ -64968,7 +65317,7 @@ fn capture_child(
                             }
                         };
                         retries += 1;
-                        std::thread::sleep(backoff);
+                        retry_backoff(backoff);
                         continue 'attempt;
                     }
                     NextAttempt::NoRoom => {
@@ -65049,20 +65398,22 @@ fn capture_child(
                             false,
                         );
                     }
-                    // A note or a claim the stopped child already wrote is
-                    // the write. The read uses the retry budget that is left,
-                    // and an armed tool bound caps that wait. It runs before
-                    // a retry and before the stall, including when the thread
+                    // A write the stopped child already made is the write.
+                    // The read uses the retry budget that is left.
+                    // An armed tool bound caps that wait.
+                    // It runs before a retry and before the stall, including when the thread
                     // wall spent the child clock.
-                    let left = retry_budget.saturating_sub(retry_start.elapsed());
-                    let read_for = tool_bound::remaining()
-                        .map(|tool| left.min(tool))
-                        .unwrap_or(left);
-                    if retryable && tracker_write_landed(args, who.as_deref(), read_for) {
-                        return Capture::Ready(Said {
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        });
+                    if retryable {
+                        if let Some(done) = settle_read_back(
+                            args,
+                            who.as_deref(),
+                            retry_budget,
+                            retry_start,
+                            &limit,
+                            requested,
+                        ) {
+                            return done;
+                        }
                     }
                     // `FiredClock::Child` is the retry arm.
                     // A thread wall skips this retry when `wall_left` is
@@ -65076,12 +65427,12 @@ fn capture_child(
                         retryable,
                         retries,
                         requested,
-                        retry_start,
+                        retry_start.elapsed(),
                         retry_budget,
                     ) {
                         NextAttempt::After(backoff) => {
                             retries += 1;
-                            std::thread::sleep(backoff);
+                            retry_backoff(backoff);
                             continue 'attempt;
                         }
                         NextAttempt::NoRoom => {
@@ -82589,6 +82940,13 @@ mod tests {
         assert_eq!(cfg.tie, "revise");
         assert!(parse_workflow_name(&cfg.default).is_ok());
         assert!(parse_workflow_name("overnight").is_err());
+        let token = parse_workflow_name("tok_live_secret")
+            .unwrap_err()
+            .to_string();
+        assert!(token.contains("that name is unknown"), "{token}");
+        assert!(!token.contains("tok_live_secret"), "{token}");
+        let plain = parse_workflow_name("bogus").unwrap_err().to_string();
+        assert!(plain.contains("unknown name \"bogus\""), "{plain}");
     }
 
     #[test]
@@ -87193,8 +87551,9 @@ mod tests {
         holder.join().unwrap();
         let err = wrote.expect_err("steady growth");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        // A missed cap waits out the holder, which keeps the lock for 3 s.
         assert!(
-            elapsed < ROW_LOCK_WAIT_TOTAL + std::time::Duration::from_millis(300),
+            elapsed < ROW_LOCK_WAIT_TOTAL + std::time::Duration::from_secs(1),
             "waited {elapsed:?}"
         );
         let text = std::fs::read_to_string(&path).unwrap();
@@ -91562,6 +91921,8 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
             },
         )
         .unwrap();
@@ -91648,6 +92009,8 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
             },
         )
         .unwrap();
@@ -91744,6 +92107,8 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
             },
         )
         .unwrap();
@@ -92644,6 +93009,15 @@ lesson, due yesterday, seat ada
         };
         let err = persona_atom(&stray, "seat").unwrap_err().to_string();
         assert!(err.contains("grok, shell"), "{err}");
+        assert!(err.contains("runner \"nowhere\""), "{err}");
+        let token = Persona {
+            runner: Some("tok_live_secret".into()),
+            ..stray
+        };
+        let err = persona_atom(&token, "seat").unwrap_err().to_string();
+        assert!(err.contains("that runner"), "{err}");
+        assert!(err.contains("grok, shell"), "{err}");
+        assert!(!err.contains("tok_live_secret"), "{err}");
         // SAFETY: as above.
         unsafe {
             match saved {
@@ -108337,6 +108711,8 @@ lesson, due yesterday, seat ada
                 valid_from: String::new(),
                 valid_to: String::new(),
                 body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
             },
         )
         .unwrap();

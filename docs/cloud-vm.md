@@ -1,7 +1,7 @@
 # A fresh machine
 
 <!-- [[[cog import ljos_version as v; v.lines("These notes describe ljos {version}.")]]] -->
-These notes describe ljos 1.2.1.
+These notes describe ljos 1.2.2.
 <!-- [[[end]]] -->
 
 `ljos cloud up` installs the release binaries into `~/.local/bin`, and

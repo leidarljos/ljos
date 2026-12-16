@@ -906,6 +906,52 @@ tokio::task_local! {
 
 std::thread_local! {
     static HOOK_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static BOUND_CALL_SESSION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static BOUND_CALL_AGENT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the MCP session and subagent bound on a blocking worker thread.
+pub(crate) struct BoundCallSession {
+    prev_session: Option<String>,
+    prev_agent: Option<String>,
+}
+
+impl Drop for BoundCallSession {
+    fn drop(&mut self) {
+        let prev_session = self.prev_session.take();
+        let prev_agent = self.prev_agent.take();
+        BOUND_CALL_SESSION.with(|slot| *slot.borrow_mut() = prev_session);
+        BOUND_CALL_AGENT.with(|slot| *slot.borrow_mut() = prev_agent);
+    }
+}
+
+/// Snapshot the task- or thread-bound MCP session and subagent for a
+/// `spawn_blocking` worker.
+pub(crate) fn call_session_snapshot() -> (Option<String>, Option<String>) {
+    let session = CALL_SESSION
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| BOUND_CALL_SESSION.with(|slot| slot.borrow().clone()));
+    let agent = CALL_AGENT
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| BOUND_CALL_AGENT.with(|slot| slot.borrow().clone()));
+    (session, agent)
+}
+
+#[must_use]
+pub(crate) fn bind_call_session(
+    session: Option<String>,
+    agent: Option<String>,
+) -> BoundCallSession {
+    let prev_session = BOUND_CALL_SESSION.with(|slot| slot.replace(session));
+    let prev_agent = BOUND_CALL_AGENT.with(|slot| slot.replace(agent));
+    BoundCallSession {
+        prev_session,
+        prev_agent,
+    }
 }
 
 /// The session id the MCP call named, when this task is inside one.
@@ -914,6 +960,7 @@ pub fn call_session() -> Option<String> {
     CALL_SESSION
         .try_with(|s| s.clone())
         .ok()
+        .or_else(|| BOUND_CALL_SESSION.with(|slot| slot.borrow().clone()))
         .filter(|s| !s.is_empty())
 }
 
@@ -949,6 +996,9 @@ pub fn hook_agent(agent: Option<String>) {
 /// parent cannot cast as its subagent.
 fn subagent(parent: &str) -> Option<String> {
     if let Ok(agent) = CALL_AGENT.try_with(Clone::clone) {
+        return (!agent.is_empty()).then_some(agent);
+    }
+    if let Some(agent) = BOUND_CALL_AGENT.with(|slot| slot.borrow().clone()) {
         return (!agent.is_empty()).then_some(agent);
     }
     PROCESS_AGENT

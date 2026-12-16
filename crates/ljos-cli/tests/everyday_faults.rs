@@ -935,3 +935,233 @@ fn a_stored_agent_lesson_names_the_terminal() {
     assert_eq!(line.matches('.').count(), 1, "{line}");
     assert!(!line.contains("lesson, today"), "{line}");
 }
+
+/// An empty word after the title of `file` and a second `--` after it are
+/// extra words.
+/// A word of only spaces is an empty word too.
+/// Each line says what was extra and names a `--body` line that parses, not
+/// clap's own error or a flag that was never typed.
+#[test]
+fn an_empty_word_or_a_second_separator_after_the_file_title_is_extra() {
+    let home = Home::new();
+    for (args, want) in [
+        (
+            &["file", "t", ""][..],
+            "ljos: file got an empty word after its title, so run \
+             `ljos file <value> --body <value>` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "t", "   "],
+            "ljos: file got an empty word after its title, so run \
+             `ljos file <value> --body <value>` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "--", "t", "--", "x"],
+            "ljos: file got a second -- after its title, so run \
+             `ljos file --body <value> -- <value>` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(!said.contains("has no flag"), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+    }
+}
+
+/// A dash word after `--` is extra on any verb, and never a ticket id.
+/// `--help` and `--json` after that `--` are extra words, not ticket ids.
+/// A copy of it before the `--` is the flag clap names.
+#[test]
+fn a_dash_word_after_the_separator_is_extra_and_a_copy_before_it_is_a_flag() {
+    let home = Home::new();
+    for (args, want) in [
+        (
+            &["file", "--bogus", "--", "--bogus"][..],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        (
+            &["show", "demo-1", "--", "--x"],
+            "ljos: show got the extra word --x, so run `ljos show --help`.",
+        ),
+        (
+            &["show", "demo-1", "--", "--help"],
+            "ljos: show got the extra word --help, so run `ljos show --help`.",
+        ),
+        (
+            &["show", "demo-1", "--", "--json"],
+            "ljos: show got the extra word --json, so run `ljos show --help`.",
+        ),
+        (
+            &["claim", "demo-1", "--", "--x"],
+            "ljos: claim got the extra word --x, so run `ljos claim --help`.",
+        ),
+        (
+            &["mesh", "--", "-x"],
+            "ljos: mesh got the extra word -x, so run `ljos mesh --help`.",
+        ),
+        (
+            &["show", "demo-1", "--", "--"],
+            "ljos: show got a second --, so run `ljos show --help`.",
+        ),
+        (
+            &["block", "demo-1", "--", "--x"],
+            "ljos: block got the extra word --x, which is not a ticket id, so run \
+             `ljos block --help`.",
+        ),
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+    }
+    let out = home.run(&["file", "-x", "--", "-x"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("ljos: file has no flag -x"), "{said}");
+    assert!(!said.contains("extra word"), "{said}");
+}
+
+/// A flag the verb takes before the `--` is no copy, so the same word after
+/// it is extra.
+/// `-p`, `--parent`, `-t`, `--body`, `--json`, `--verbose` and `--top` are.
+/// `--project` and `--type` are the long spellings of `-p` and `-t`.
+/// A joined copy of an unknown flag is the copy clap names.
+/// A verb with commands under it names a dash word after the `--` as extra.
+/// An exact command before the `--` names the help after it.
+/// An exact command after a leading `--` keeps the separator line.
+#[test]
+fn a_real_flag_a_joined_copy_and_an_exact_command_after_the_separator() {
+    let home = Home::new();
+    for (args, want) in [
+        (
+            &["file", "--bogus=foo", "--", "--bogus"][..],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        // `log` keeps its own `--seat`, so clap names `-x` there.
+        (
+            &["log", "--seat", "-x", "--", "extra"],
+            "ljos: log has no flag -x, so run `ljos log --help`.",
+        ),
+        (
+            &["mesh", "pull", "--seat", "-x", "--", "/tmp"],
+            "ljos: mesh pull has no flag -x, so run `ljos mesh pull --help`.",
+        ),
+        // The value `log` keeps is the flag clap names when it is repeated.
+        (
+            &["log", "--seat", "-x", "--", "-x"],
+            "ljos: log has no flag -x, so run `ljos log --help`.",
+        ),
+        (
+            &["mesh", "pull", "--seat", "-x", "--", "-x"],
+            "ljos: mesh pull has no flag -x, so run `ljos mesh pull --help`.",
+        ),
+        (
+            &["notes", "proj-1", "--", "--"],
+            "ljos: notes got a second --, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "proj-1", "--", "-x"],
+            "ljos: notes got the extra word -x, so run `ljos notes --help`.",
+        ),
+        (
+            &["mesh", "--", "up"],
+            "ljos: a command goes before --, so run `ljos help mesh up`.",
+        ),
+        (
+            &["seat", "--", "add", "ada"],
+            "ljos: a command goes before --, so run `ljos help seat add`.",
+        ),
+        // A mistyped command before the `--` already goes before it.
+        (
+            &["mesh", "upp", "--", "x"],
+            "ljos: no command upp, and the closest is up, so run `ljos help mesh up`.",
+        ),
+        (
+            &["mesh", "--", "upp"],
+            "ljos: a command goes before --, so run `ljos help mesh up`.",
+        ),
+        (
+            &["--", "mesh", "up"],
+            "ljos: a command goes before --, so run `ljos mesh up`.",
+        ),
+        (
+            &["--", "doctor"],
+            "ljos: a command goes before --, so run `ljos doctor`.",
+        ),
+        // A flag `file` already took is the extra word, in each spelling.
+        (
+            &["file", "--top", "t", "--", "--top"],
+            "ljos: file got the extra word --top after its title, so run \
+             `ljos file --top <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "t", "--", "-p"],
+            "ljos: file got the extra word -p after its title, so run \
+             `ljos file -p <value> <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "--project", "demo", "t", "--", "--project"],
+            "ljos: file got the extra word --project after its title, so run \
+             `ljos file --project <value> <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "--parent", "demo", "t", "--", "--parent"],
+            "ljos: file got the extra word --parent after its title, so run \
+             `ljos file --parent <value> <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "-t", "bug", "t", "--", "-t"],
+            "ljos: file got the extra word -t after its title, so run \
+             `ljos file -t <value> <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "--type", "bug", "t", "--", "--type"],
+            "ljos: file got the extra word --type after its title, so run \
+             `ljos file --type <value> <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "t", "--body", "hello", "--", "--body"],
+            "ljos: file got the extra word --body, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "--json", "t", "--", "--json"],
+            "ljos: file got the extra word --json after its title, so run \
+             `ljos file --json <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["file", "--verbose", "t", "--", "--verbose"],
+            "ljos: file got the extra word --verbose after its title, so run \
+             `ljos file --verbose <value> --body <value> --` to make it the body, or see \
+             `ljos file --help`.",
+        ),
+        (
+            &["show", "demo-1", "--json", "--", "--json"],
+            "ljos: show got the extra word --json, so run `ljos show --help`.",
+        ),
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+    }
+    // clap keeps its own error for an empty word under a verb with commands.
+    let out = home.run(&["notes", "proj-1", ""], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(!said.contains("ljos: notes"), "{said}");
+}

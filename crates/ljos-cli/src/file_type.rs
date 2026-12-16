@@ -34,17 +34,25 @@ pub struct Refusal {
 }
 
 impl Refusal {
+    /// The typed word, in quotes, when [`crate::public_text::shown_word`] takes
+    /// it.
+    /// Any other word is `that word`, so a token is never printed back.
+    fn named(&self) -> String {
+        crate::public_text::shown_word(&self.kind)
+            .map_or_else(|| "that word".to_string(), |word| format!("{word:?}"))
+    }
+
     /// The line `ljos file` prints.
     #[must_use]
     pub fn cli_line(&self) -> String {
-        let kind = &self.kind;
+        let kind = self.named();
         let types = self.listed();
         match &self.closest {
             Some(near) => format!(
-                "file: {kind:?} is not a type, and the closest is {near}, so run `ljos file -t {near} \"TITLE\"`. The types are {types}."
+                "file: {kind} is not a type, and the closest is {near}, so run `ljos file -t {near} \"TITLE\"`. The types are {types}."
             ),
             None => format!(
-                "file: {kind:?} is not a type, so run `ljos file -t task \"TITLE\"`. The types are {types}."
+                "file: {kind} is not a type, so run `ljos file -t task \"TITLE\"`. The types are {types}."
             ),
         }
     }
@@ -52,14 +60,14 @@ impl Refusal {
     /// The line an MCP tool returns, naming its `issue_kind` field.
     #[must_use]
     pub fn tool_line(&self, tool: &str) -> String {
-        let kind = &self.kind;
+        let kind = self.named();
         let types = self.listed();
         match &self.closest {
             Some(near) => format!(
-                "{tool}: {kind:?} is not a type, and the closest is {near}, so pass issue_kind {near:?}. The types are {types}."
+                "{tool}: {kind} is not a type, and the closest is {near}, so pass issue_kind {near:?}. The types are {types}."
             ),
             None => format!(
-                "{tool}: {kind:?} is not a type, so pass issue_kind \"task\". The types are {types}."
+                "{tool}: {kind} is not a type, so pass issue_kind \"task\". The types are {types}."
             ),
         }
     }
@@ -67,14 +75,14 @@ impl Refusal {
     /// The line `ljos file --from` prints for row `row` of its file.
     #[must_use]
     pub fn row_line(&self, row: usize) -> String {
-        let kind = &self.kind;
+        let kind = self.named();
         let types = self.listed();
         match &self.closest {
             Some(near) => format!(
-                "file --from: row {row}: {kind:?} is not a type, and the closest is {near}. The types are {types}."
+                "file --from: row {row}: {kind} is not a type, and the closest is {near}. The types are {types}."
             ),
             None => format!(
-                "file --from: row {row}: {kind:?} is not a type. The types are {types}."
+                "file --from: row {row}: {kind} is not a type. The types are {types}."
             ),
         }
     }
@@ -268,6 +276,35 @@ mod tests {
                 "file --from: row 1: \"feat\" is not a type, and the closest is feature. The types are {TYPES}."
             )
         );
+    }
+
+    /// A word that is not a plain word is never printed back.
+    /// Each of the three lines says `that word` in its place.
+    #[test]
+    fn a_type_that_is_not_a_plain_word_is_not_printed_back() {
+        let _env_read = crate::test_env_read_lock();
+        for kind in [
+            "tok_live_secret",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "FeAt",
+            "search-search-search-abcd",
+        ] {
+            let refused = judge(kind, &none()).unwrap_err();
+            for (line, start) in [
+                (refused.cli_line(), "file: that word is not a type"),
+                (
+                    refused.tool_line("ljos_file"),
+                    "ljos_file: that word is not a type",
+                ),
+                (
+                    refused.row_line(3),
+                    "file --from: row 3: that word is not a type",
+                ),
+            ] {
+                assert!(line.starts_with(start), "{kind}: {line}");
+                assert!(!line.contains(kind), "{kind}: {line}");
+            }
+        }
     }
 
     #[test]

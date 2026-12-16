@@ -131,7 +131,7 @@ fn check_name(kind: &str, name: &str) -> Result<String> {
             .chars()
             .any(|c| c.is_whitespace() || c == ',' || c == ':')
     {
-        bail!("{kind}: {name:?} is not a name");
+        bail!("{}", crate::public_text::name_refusal(kind, name));
     }
     Ok(name.to_string())
 }

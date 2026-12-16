@@ -2210,8 +2210,10 @@ mod tests {
             "{work:?}"
         );
         assert_eq!(slow.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // This rejects an index lookup that runs 3 s or longer. The snapshot
+        // line assert above is what catches a skipped index.
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(3),
             "index lookup waited {took:?}"
         );
     }

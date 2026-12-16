@@ -23,13 +23,13 @@ pub fn parse_idle(s: &str) -> Result<Duration> {
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = n
         .parse()
-        .map_err(|_| anyhow::anyhow!("reap: --idle {s:?} wants a number and s, m, h or d"))?;
+        .map_err(|_| anyhow::anyhow!("{}", crate::public_text::idle_line(s)))?;
     let secs = match unit {
         "s" => n,
         "m" | "" => n * 60,
         "h" => n * 3600,
         "d" => n * 86400,
-        _ => bail!("reap: --idle {s:?} wants a number and s, m, h or d"),
+        _ => bail!("{}", crate::public_text::idle_line(s)),
     };
     Ok(Duration::from_secs(secs))
 }

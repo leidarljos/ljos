@@ -35,6 +35,32 @@ fn home_of(dir: &Path) -> std::path::PathBuf {
     home
 }
 
+/// A readable ticket for `id` that does not hold the note.
+fn open_ticket(dir: &Path, id: &str) {
+    let project = id.rsplit_once('-').expect("project").0;
+    let tracker = home_of(dir).join("tracker");
+    let board = tracker.join("Software").join(project);
+    std::fs::create_dir_all(&board).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        board.join("issues.org"),
+        format!(
+            "#+TITLE: demo\n#+VISSUE: 1\n#+CATEGORY: demo\n\
+             #+TODO: TODO STARTED | DONE CANCELLED\n\n\
+             * TODO [#C] Open\n:PROPERTIES:\n:ID:         {id}\n:END:\n"
+        ),
+    )
+    .unwrap();
+}
+
 fn ljos(dir: &Path, pack: &str, args: &[&str]) -> (std::process::Output, Duration) {
     ljos_at(dir, pack, args, false)
 }
@@ -267,6 +293,7 @@ fn a_note_returns_when_claimdag_never_answers() {
 #[test]
 fn a_note_returns_when_the_tracker_does_not_answer() {
     let dir = tempfile::tempdir().unwrap();
+    open_ticket(dir.path(), "demo-n");
     script(dir.path(), "vissue", "#!/bin/sh\nexec sleep 60\n");
     let home = home_of(dir.path());
     let path = format!(
@@ -314,6 +341,7 @@ fn a_note_returns_when_the_tracker_does_not_answer() {
 #[test]
 fn a_tracker_timeout_then_retry_writes_one_note() {
     let dir = tempfile::tempdir().unwrap();
+    open_ticket(dir.path(), "demo-n");
     let noted = dir.path().join("noted");
     let state = dir.path().join("first");
     script(

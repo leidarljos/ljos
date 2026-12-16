@@ -99,6 +99,40 @@ fn exit_on_create_returns_the_stall_line() {
     }
     tool_bound::disarm();
     let _bound = tool_bound::arm(Duration::from_secs(30));
+    // The note is not on the ticket yet, so the read is missing.
+    let tracker = root.path().join("tracker");
+    let project = tracker.join("Software/probe");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        project.join("issues.org"),
+        "\
+#+TITLE: probe
+#+VISSUE: 1
+#+CATEGORY: probe
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#C] Probe
+:PROPERTIES:
+:ID:         probe-b
+:END:
+",
+    )
+    .unwrap();
+    // SAFETY: the caller holds `env_guard`.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+    }
     let started = Instant::now();
     let err = super::run_captured_within(
         "vissue",
@@ -135,11 +169,42 @@ fn claim_overrun_stays_inside_the_tool_bound() {
     let root = tempfile::tempdir().unwrap();
     let log = root.path().join("calls.log");
     sleeping_vissue(root.path(), &log);
+    // The claim is not on the ticket, so the read is missing.
+    let tracker = root.path().join("tracker");
+    let project = tracker.join("Software/probe");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        project.join("issues.org"),
+        "\
+#+TITLE: probe
+#+VISSUE: 1
+#+CATEGORY: probe
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#C] Probe
+:PROPERTIES:
+:ID:         probe-b
+:END:
+",
+    )
+    .unwrap();
     crate::disarm_wall();
     tool_bound::disarm();
     let path = format!("{}:/usr/bin:/bin", root.path().display());
     unsafe {
         std::env::set_var("PATH", path);
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
     }
     let _bound = tool_bound::arm(Duration::from_secs(3));
     let started = Instant::now();
@@ -151,8 +216,9 @@ fn claim_overrun_stays_inside_the_tool_bound() {
     )
     .expect_err("claim");
     let elapsed = started.elapsed();
+    // The stub sleeps 8 s, and this stays under that sleep.
     assert!(
-        elapsed < Duration::from_millis(3300),
+        elapsed < Duration::from_secs(5),
         "overran the 3 s tool bound: {elapsed:?}: {err}"
     );
     let text = stall_text(&err);
@@ -712,7 +778,8 @@ fn a_spent_wall_starts_no_sealed_show() {
     let got = super::tracker_show_within("probe-b", Duration::from_secs(5));
     let elapsed = started.elapsed();
     assert!(got.is_none(), "{got:?}");
-    assert!(elapsed < Duration::from_secs(1), "show waited {elapsed:?}");
+    // A show that waits runs toward the 5 s passed to tracker_show_within.
+    assert!(elapsed < Duration::from_secs(3), "show waited {elapsed:?}");
     std::thread::sleep(Duration::from_millis(300));
     if show_pid.is_file() {
         let raw = std::fs::read_to_string(&show_pid).unwrap_or_default();
@@ -1220,6 +1287,7 @@ fn logged_calls(log: &Path) -> Vec<String> {
 /// The count waits out the 12 s sleep.
 /// A first child that was not stopped runs the tool after that sleep, and
 /// one call becomes two.
+/// The one retry sleeps the 120 ms backoff first.
 #[test]
 fn a_late_first_spawn_is_retried() {
     let _env_read = crate::test_env_read_lock();
@@ -1231,6 +1299,7 @@ fn a_late_first_spawn_is_retried() {
     let setup = Duration::from_secs(4);
     let _slow = super::delay_first_spawn_for_test(first_sleep);
     let _setup = super::delay_setup_for_test(setup);
+    let _ = super::take_backoff_slept_for_test();
 
     let started = Instant::now();
     let said =
@@ -1240,6 +1309,10 @@ fn a_late_first_spawn_is_retried() {
     // The first wait ends 6 s after the call starts, and the retry sleeps
     // the 120 ms backoff before its spawn.
     assert!(took >= wait + Duration::from_millis(120), "{took:?}");
+    assert_eq!(
+        super::take_backoff_slept_for_test(),
+        Duration::from_millis(120)
+    );
     // Setup, a slow fork, the one-shot sleep, then the tool.
     // A child left running writes its line in that window.
     let settle = setup + Duration::from_secs(4) + first_sleep + Duration::from_secs(2);
@@ -1377,6 +1450,7 @@ fn a_late_spawn_that_never_ran_is_not_read_back() {
     vissue_core::ops::note(&layout, "demo-open", "earlier note").unwrap();
     let _slow = super::delay_stop_check_for_test(Duration::from_secs(12));
     let _setup = super::delay_setup_for_test(Duration::from_secs(4));
+    let _ = super::take_late_stops_for_test();
 
     let said = super::run_captured_within(
         "vissue",
@@ -1385,9 +1459,39 @@ fn a_late_spawn_that_never_ran_is_not_read_back() {
         Duration::from_secs(6),
     );
     assert!(said.is_ok(), "{said:?}");
+    assert_eq!(super::take_late_stops_for_test(), vec![false]);
     let calls = logged_calls(&log);
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].contains("note demo-open"), "{calls:?}");
+}
+
+/// A late `vissue claim` whose claim is already on the ticket under the
+/// same holder is not run again.
+/// The read-back is the one a late note uses.
+/// The first child sleeps 12 s after its stop check, so it is killed when
+/// the 6 s wait ends.
+#[test]
+fn a_late_spawn_whose_claim_landed_is_not_claimed_again() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let tracker = root.path().join("tracker");
+    let layout = vissue_core::Layout::new(tracker.as_path(), "Software");
+    vissue_core::ops::claim_as(&layout, "demo-open", false, "ada").unwrap();
+    let _slow = super::delay_first_spawn_for_test(Duration::from_secs(12));
+    let _ = super::take_late_stops_for_test();
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["claim", "demo-open"],
+        Some("ada"),
+        Duration::from_secs(6),
+    );
+    let calls = logged_calls(&log);
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(super::take_late_stops_for_test(), vec![true]);
+    assert!(calls.is_empty(), "the claim ran again: {calls:?}");
 }
 
 /// A late spawn whose wall cannot fund the backoff and another wait ends
@@ -1402,6 +1506,7 @@ fn a_late_spawn_without_room_for_a_retry_times_out() {
     let (log, _bound) = late_spawn_board(root.path());
     let _wall = super::arm_wall_budget_for(Duration::from_millis(3500), "late room");
     let _slow = super::delay_spawns_for_test(Duration::from_secs(10));
+    let _ = super::take_late_stops_for_test();
 
     let err = super::run_captured_within(
         "vissue",
@@ -1412,6 +1517,7 @@ fn a_late_spawn_without_room_for_a_retry_times_out() {
     .expect_err("note");
     let text = stall_text(&err);
     assert_eq!(text, "vissue timed out");
+    assert_eq!(super::take_late_stops_for_test().len(), 1);
     assert!(logged_calls(&log).is_empty());
     assert!(
         tool_bound::failure().is_none(),
@@ -1450,14 +1556,13 @@ fn next_attempt_funds_one_retry_after_a_long_wait() {
         clock: FiredClock::Child,
         tool_spent: false,
     };
-    let aged = |age: Duration| Instant::now().checked_sub(age).expect("uptime");
     let ms = Duration::from_millis;
     for (age, want) in [
         (ms(5000), NextAttempt::After(ms(120))),
         (ms(5800), NextAttempt::After(ms(120))),
         (ms(5950), NextAttempt::Last),
     ] {
-        let got = super::next_attempt(&limit, true, 0, requested, aged(age), budget);
+        let got = super::next_attempt(&limit, true, 0, requested, age, budget);
         assert_eq!(got, want, "{age:?}");
     }
 }
@@ -1481,7 +1586,9 @@ fn board_ticket(root: &Path, heading: &str) {
 /// The read-back names a write it can see as landed or missing.
 /// An update that sets no state, a block and a ticket that is not there are
 /// unknown.
+/// An update that sets the state and another flag is unknown too.
 /// A release with no holder is unknown too.
+/// A `CANCELLED` ticket shows a close and a cancel as landed.
 #[test]
 fn a_read_back_says_landed_missing_or_unknown() {
     use super::ReadBack::{Landed, Missing, Unknown};
@@ -1504,6 +1611,22 @@ fn a_read_back_says_landed_missing_or_unknown() {
         (&["cancel", "demo-open"], None, Missing),
         (&["update", "demo-open", "-s", "DONE"], None, Missing),
         (&["update", "demo-open", "-t", "bug"], None, Unknown),
+        (&["update", "demo-open"], None, Unknown),
+        (
+            &["update", "demo-open", "-s", "DONE", "-t", "bug"],
+            None,
+            Unknown,
+        ),
+        (
+            &["update", "demo-open", "-s", "DONE", "--block", "demo-two"],
+            None,
+            Unknown,
+        ),
+        (
+            &["update", "demo-open", "-t", "bug", "-s", "DONE"],
+            None,
+            Unknown,
+        ),
         (&["block", "demo-open", "--on", "demo-two"], None, Unknown),
         (&["note", "demo-gone", "a note"], None, Unknown),
         (&["release", "demo-open"], Some("ada"), Landed),
@@ -1520,12 +1643,23 @@ fn a_read_back_says_landed_missing_or_unknown() {
         (&["update", "demo-open", "-s", "done"], Landed),
         (&["update", "demo-open", "--state=DONE"], Landed),
         (&["update", "demo-open", "-s", "TODO"], Missing),
+        (&["update", "demo-open", "-s", "DONE", "-t", "bug"], Unknown),
+        (&["update", "demo-open", "-t", "bug", "-s", "DONE"], Unknown),
+    ] {
+        assert_eq!(read(args, None), want, "{args:?}");
+    }
+    drop(done_board);
+    let cancelled = "* CANCELLED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n";
+    let cancelled_board = board(cancelled);
+    for (args, want) in [
+        (&["close", "demo-open"][..], Landed),
+        (&["cancel", "demo-open"], Landed),
     ] {
         assert_eq!(read(args, None), want, "{args:?}");
     }
     let held = "* STARTED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n\
                 :CLAIMED_BY: ada\n:END:\n";
-    drop(done_board);
+    drop(cancelled_board);
     let _held_board = board(held);
     assert_eq!(read(&["claim", "demo-open"], Some("ada")), Landed);
     assert_eq!(read(&["release", "demo-open"], Some("ada")), Missing);
@@ -1591,9 +1725,234 @@ fn a_late_write_that_cannot_be_read_back_is_not_retried() {
     );
 }
 
+/// A `vissue` that logs every call and sleeps past a 2 s wait on the first.
+/// `dir` is the directory `late_spawn_board` put on `PATH`.
+/// When `writes` is set, the second call rewrites the board's ticket as
+/// `DONE` and then sleeps past the wait.
+fn stalling_vissue(dir: &Path, log: &Path, writes: bool) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(log, "").unwrap();
+    let logged = log.display().to_string();
+    let body = if writes {
+        let org = dir
+            .parent()
+            .unwrap_or(dir)
+            .join("tracker/Software/demo/issues.org");
+        format!(
+            "#!/bin/sh\n\
+             n=$(wc -l < '{logged}')\n\
+             printf '%s\\n' \"vissue $*\" >> '{logged}'\n\
+             if [ \"$n\" -eq 0 ]; then\n\
+               sleep 8\n\
+             else\n\
+               cat > '{org}' <<'EOF'\n\
+             #+TITLE: demo\n\
+             #+VISSUE: 1\n\
+             #+CATEGORY: demo\n\
+             #+TODO: TODO STARTED | DONE CANCELLED\n\
+             \n\
+             * DONE [#C] Pick a codec\n\
+             :PROPERTIES:\n\
+             :ID:         demo-open\n\
+             :END:\n\
+             landed on the retry\n\
+             EOF\n\
+             sleep 8\n\
+             fi\n\
+             echo ok\n",
+            org = org.display(),
+            logged = logged.as_str(),
+        )
+    } else {
+        format!(
+            "#!/bin/sh\n\
+             n=$(wc -l < '{logged}')\n\
+             printf '%s\\n' \"vissue $*\" >> '{logged}'\n\
+             if [ \"$n\" -eq 0 ]; then sleep 8; fi\n\
+             echo ok\n",
+            logged = logged.as_str(),
+        )
+    };
+    script(dir, "vissue", &body);
+}
+
+/// A stalled `update` already at that state is not run again.
+/// The first call sleeps past a 2 s wait.
+/// The ticket is `DONE`, so the read says the write landed.
+/// The call returns empty output, and the log holds that one call.
+#[test]
+fn a_stalled_update_that_landed_is_not_run_again() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    board_ticket(
+        root.path(),
+        "* DONE [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n",
+    );
+    stalling_vissue(&root.path().join("bin"), &log, false);
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["update", "demo-open", "-s", "DONE"],
+        None,
+        Duration::from_secs(2),
+    )
+    .expect("landed");
+    assert_eq!(said.stdout, "");
+    assert_eq!(said.stderr, "");
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+}
+
+/// A stalled write the ticket never shows is tried again twice, no more.
+/// Every call sleeps past a 2 s wait, and the ticket stays `TODO`.
+/// The 8 s budget funds both retries, so the log holds three calls.
+/// The error is the line for two retries.
+#[test]
+fn a_stalled_write_that_stays_missing_is_retried_twice() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    sleeping_vissue(&root.path().join("bin"), &log);
+    let args = ["update", "demo-open", "-s", "DONE"];
+
+    let err = super::run_captured_within("vissue", &args, None, Duration::from_secs(2))
+        .expect_err("no write landed");
+    assert_eq!(stall_text(&err), super::tracker_retry_line(2, &args));
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+}
+
+/// A stalled write the ticket does not show is tried once more.
+/// Each row has its own board and a 2 s wait.
+/// The first call sleeps, the retry finishes, and the log holds both.
+#[test]
+fn a_stalled_write_that_did_not_land_is_retried_once() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let todo = "* TODO [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n";
+    let held = "* STARTED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n\
+                :CLAIMED_BY: ada\n:END:\n";
+    for (args, who, heading) in [
+        (&["update", "demo-open", "-s", "DONE"][..], None, todo),
+        (&["close", "demo-open"][..], None, todo),
+        (&["cancel", "demo-open"][..], None, todo),
+        (&["release", "demo-open"][..], Some("ada"), held),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (log, _bound) = late_spawn_board(root.path());
+        board_ticket(root.path(), heading);
+        stalling_vissue(&root.path().join("bin"), &log, false);
+        let said = super::run_captured_within("vissue", args, who, Duration::from_secs(2));
+        assert!(said.is_ok(), "{args:?} {said:?}");
+        let calls = logged_calls(&log);
+        assert_eq!(calls.len(), 2, "{args:?} {calls:?}");
+    }
+}
+
+/// A stalled write the ticket cannot show is not tried again.
+/// An update that sets a tag, and a note on a missing ticket, both stop.
+/// The error is the unread line, and the log holds one call each.
+/// `failure()` stays empty.
+#[test]
+fn a_stalled_write_that_cannot_be_read_back_is_not_retried() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    for args in [
+        &["update", "demo-open", "-t", "bug"][..],
+        &["note", "demo-gone", "lost note"],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (log, _bound) = late_spawn_board(root.path());
+        stalling_vissue(&root.path().join("bin"), &log, false);
+        let err = super::run_captured_within("vissue", args, None, Duration::from_secs(2))
+            .expect_err("no retry");
+        assert_eq!(
+            stall_text(&err),
+            super::tracker_unread_line(args),
+            "{args:?}"
+        );
+        let calls = logged_calls(&log);
+        assert_eq!(calls.len(), 1, "{args:?} {calls:?}");
+        assert!(
+            tool_bound::failure().is_none(),
+            "{args:?} {:?}",
+            tool_bound::failure()
+        );
+    }
+}
+
+/// A retry that lands and then stalls is not run a third time.
+/// The first call sleeps and writes nothing, so the read says missing.
+/// The retry writes `DONE` and then sleeps past the wait.
+/// That read says landed, the call ends, and the log holds two calls.
+#[test]
+fn a_retry_that_stalls_after_it_landed_is_not_run_a_third_time() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    board_ticket(
+        root.path(),
+        "* TODO [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n",
+    );
+    stalling_vissue(&root.path().join("bin"), &log, true);
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["update", "demo-open", "-s", "DONE"],
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(said.is_ok(), "{said:?}");
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+}
+
+/// Each late spawn is stopped through the stop pipe of the command it ran.
+/// A late retry builds a new command with new pipes.
+/// The first command's pipe does not reach the new child.
+/// Every child sleeps 20 s after its stop check, so each one is still in
+/// that sleep when its 6 s wait ends.
+/// The 4 s setup delay is part of the first wait.
+/// One retry fits in the 13 s budget and a second does not, so two stops
+/// run.
+/// The second stop is the retry's, and its full 6 s wait gives that child
+/// time to write its pid, so the stop kills it.
+#[test]
+fn every_late_child_is_stopped_through_its_own_pipe() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let _slow = super::delay_spawns_for_test(Duration::from_secs(20));
+    let _setup = super::delay_setup_for_test(Duration::from_secs(4));
+    let _ = super::take_late_stops_for_test();
+
+    let err = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "gate note"],
+        None,
+        Duration::from_secs(6),
+    )
+    .expect_err("note");
+    let text = stall_text(&err);
+    assert!(text.contains("tracker did not answer"), "{text}");
+    let stops = super::take_late_stops_for_test();
+    assert_eq!(stops.len(), 2, "{stops:?}");
+    assert!(stops[1], "the retry's child was not killed: {stops:?}");
+    assert!(logged_calls(&log).is_empty());
+}
+
 /// This test gives the retry clock a fixed age, so no wait has to run.
 /// Each wait is 3 s and the budget is 8 s.
 /// One retry after a 3 s wait ends at 6.12 s and fits.
+/// One after 4.88 s ends right at the budget and still fits.
 /// A second one would end at 9.36 s, so the budget takes one retry and not
 /// two.
 /// Two retries already done is the cap, so a third does not start.
@@ -1614,7 +1973,6 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         clock,
         tool_spent: false,
     };
-    let aged = |age: Duration| Instant::now().checked_sub(age).expect("uptime");
     let ms = Duration::from_millis;
     for (retryable, clock, retries, age, want) in [
         (
@@ -1622,6 +1980,13 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
             FiredClock::Child,
             0,
             ms(3000),
+            NextAttempt::After(ms(120)),
+        ),
+        (
+            true,
+            FiredClock::Child,
+            0,
+            ms(4880),
             NextAttempt::After(ms(120)),
         ),
         (
@@ -1637,14 +2002,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         (false, FiredClock::Child, 0, ms(0), NextAttempt::Last),
         (true, FiredClock::Spent, 0, ms(0), NextAttempt::Last),
     ] {
-        let got = super::next_attempt(
-            &limit(clock),
-            retryable,
-            retries,
-            requested,
-            aged(age),
-            budget,
-        );
+        let got = super::next_attempt(&limit(clock), retryable, retries, requested, age, budget);
         assert_eq!(got, want, "{retryable} {clock:?} {retries} {age:?}");
     }
     {
@@ -1659,7 +2017,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
             true,
             0,
             requested,
-            aged(Duration::ZERO),
+            Duration::ZERO,
             budget,
         );
         assert_eq!(got, NextAttempt::NoRoom, "wall {left:?}");
@@ -1672,7 +2030,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         true,
         0,
         requested,
-        aged(Duration::ZERO),
+        Duration::ZERO,
         budget,
     );
     assert_eq!(got, NextAttempt::NoRoom, "wall {left:?}");

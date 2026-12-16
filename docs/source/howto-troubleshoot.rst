@@ -236,6 +236,32 @@ After a claim is stopped, or when a pending claim is tried again, ljos
 reads the ticket to see which seat has it.
 That read waits one verb wait at most.
 
+A write that started and then ran past its wait is stopped.
+Before it is tried again, ljos reads the ticket back to see whether
+the write is already there.
+A tracker that is still starting when its wait runs out gets the same
+read only when the child was killed after its stop check.
+A child stopped at that check, before it ran, is not read back.
+The read waits for what is left of the retry budget, and an armed tool
+budget caps that wait.
+A ``claim``, ``close`` or ``cancel`` that the ticket shows counts as done.
+So does an ``update`` that sets only the state, when the ticket shows that
+state.
+A ``note`` counts as done when its text is the newest note in the logbook.
+A ``release`` is done once the ticket is no longer started under
+the seat that ran it.
+The call then ends with no output and no second run.
+A write that the read does not find is tried again, up to twice, only
+when that try ends inside the same retry budget.
+A write that has started and cannot be read back is not tried again,
+because a second write could apply twice.
+That is when the ticket was not read, the id is bad or empty, the
+``note`` has no text, the verb is a ``block``, the ``update`` has no state or
+a flag beside the state, or the ``release`` has no holder.
+Such a call stops with a line like
+:literal:`tracker did not answer and the update on ID could not be read back, so check \`ljos show ID\` before you run it again`.
+The line names the verb, the ticket and ``ljos show`` of that ticket.
+
 A sitting checks each seat binary with ``--version`` for 0.4 s.
 It gives the deed store, tracker and claim graph 2 s each, and the
 ballot check ``vissue vote --help`` 2 s.
