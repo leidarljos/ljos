@@ -3827,7 +3827,8 @@ fn separator_facts_inner(words: &[String]) -> SeparatorFacts {
 /// Whether `line` runs as a command.
 /// The process flags come off first, as they do in `run_command`.
 /// Help and version count, since neither is a usage error.
-/// A `claims` line runs only when [`claims_line_runs`] says so.
+/// A `claims` line runs only when [`claims_line_runs`] says so, and not
+/// with both `--mine` and `--json`, which `run_command` refuses.
 fn run_line_runs(line: &[String]) -> bool {
     let raw: Vec<std::ffi::OsString> = line.iter().map(Into::into).collect();
     std::thread::Builder::new()
@@ -3844,13 +3845,16 @@ fn run_line_runs(line: &[String]) -> bool {
                         Cmd::Claims {
                             mine,
                             stale,
+                            json,
                             by,
                             agent,
                             project,
                             args,
                             ..
                         },
-                }) => claims_line_runs(mine, stale, &by, &agent, &project, &args),
+                }) => {
+                    !(mine && json) && claims_line_runs(mine, stale, &by, &agent, &project, &args)
+                }
                 Ok(_) => true,
                 Err(err) => matches!(
                     err.kind(),
@@ -11572,6 +11576,12 @@ mod seat_flag {
             ),
             (&["--", "--stale", "claims"], "ljos claims --stale"),
             (&["--days=3", "--", "claims"], "ljos help claims"),
+            (&["--", "--mine", "--json", "claims"], "ljos help claims"),
+            (&["--mine", "--", "claims", "--json"], "ljos help claims"),
+            (
+                &["--", "--stale", "--json", "claims"],
+                "ljos claims --stale --json",
+            ),
         ] {
             assert_eq!(
                 separator_sentence(&words(typed)),
