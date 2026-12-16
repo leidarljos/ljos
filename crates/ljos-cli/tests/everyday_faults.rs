@@ -1077,6 +1077,15 @@ fn a_real_flag_a_joined_copy_and_an_exact_command_after_the_separator() {
             &["seat", "--", "add", "ada"],
             "ljos: a command goes before --, so run `ljos help seat add`.",
         ),
+        // A mistyped command before the `--` already goes before it.
+        (
+            &["mesh", "upp", "--", "x"],
+            "ljos: no command upp, and the closest is up, so run `ljos help mesh up`.",
+        ),
+        (
+            &["mesh", "--", "upp"],
+            "ljos: a command goes before --, so run `ljos help mesh up`.",
+        ),
         (
             &["--", "mesh", "up"],
             "ljos: a command goes before --, so run `ljos mesh up`.",

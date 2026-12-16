@@ -4418,11 +4418,22 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, typed, &name, &here.at);
-            // A copied `--` makes clap read the command after it as a value.
-            if rewritten.split(' ').any(|word| word == "--") && !line_parses(&rewritten) {
-                return separator_help_sentence(typed, &name, &here);
-            }
             let word = spaced_word(typed);
+            if rewritten.split(' ').any(|word| word == "--") && !line_parses(&rewritten) {
+                // A `--` before the command makes clap read it as a value.
+                if args[..end].iter().any(|arg| arg == "--") {
+                    return separator_help_sentence(typed, &name, &here);
+                }
+                // The command came before the `--`, but its words after it do not run.
+                let help = std::iter::once("ljos help")
+                    .chain(here.at.iter().map(String::as_str))
+                    .chain([name.as_str()])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return format!(
+                    "ljos: no command{word}, and the closest is {name}, so run `{help}`."
+                );
+            }
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
         }
         // A verb with no subcommands under it has no command to mistype.
@@ -12506,6 +12517,29 @@ mod usage_hint {
             assert!(line_parses(shown), "{shown}");
         }
         assert!(!line_parses("ljos -- seat <value>"));
+    }
+
+    /// A mistyped command before a `--` is not told to go before it.
+    /// When the swapped line does not run, the line names the help.
+    /// A swapped line that runs is still named.
+    #[test]
+    fn a_mistyped_command_before_the_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("upp", &words(&["mesh", "upp", "--", "x"])),
+            "ljos: no command upp, and the closest is up, so run `ljos help mesh up`."
+        );
+        assert!(line_parses("ljos help mesh up"));
+        assert_eq!(
+            command_sentence("upp", &words(&["mesh", "--", "upp"])),
+            "ljos: a command goes before --, so run `ljos help mesh up`."
+        );
+        assert_eq!(
+            command_sentence("ad", &words(&["seat", "ad", "--", "x"])),
+            "ljos: no command ad, and the closest is add, so run `ljos seat add -- <value>`."
+        );
+        assert!(line_parses("ljos seat add -- <value>"));
     }
 
     #[test]
