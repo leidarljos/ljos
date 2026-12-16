@@ -2,7 +2,8 @@
 //! one claim. The sitting reads the ticket back, leaves no pending file,
 //! and `ljos finish` does not write a second `Claimed by` line.
 //!
-//! A claim that never writes ends with `tracker did not answer in 4s`
+//! A claim that never writes ends with
+//! `tracker did not answer after 1 retry`
 //! under `LJOS_TRACKER_VERB_WAIT=4`, and leaves the ticket unclaimed.
 
 ljos_test_boot::harness!();
@@ -397,7 +398,10 @@ fn a_claim_that_never_lands_reports_the_tracker_stall() {
         took < Duration::from_secs(45),
         "a claim that never writes waited {took:?}\n{said}"
     );
-    assert!(said.contains("tracker did not answer in 4s"), "{said}");
+    assert!(
+        said.contains("tracker did not answer after 1 retry"),
+        "{said}"
+    );
     let org = board.org();
     assert!(
         !org.contains("CLAIMED_BY"),
@@ -412,6 +416,8 @@ fn a_claim_that_never_lands_reports_the_tracker_stall() {
 /// `STARTED` under `saddle@other` is another conversation. A `vissue claim`
 /// that sleeps and writes nothing is not this sitting's claim, and the
 /// sitting does not print `STARTED under`.
+/// The claim gets one retry, so the bound covers two 15 s waits and the
+/// playbook note.
 #[test]
 fn a_foreign_tag_is_not_read_back_as_this_claim() {
     let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\nexec sleep 60");
@@ -420,7 +426,7 @@ fn a_foreign_tag_is_not_read_back_as_this_claim() {
         board.ljos_env(&["sitting", &board.issue], &[("LJOS_HOLD", "saddle@mine")]);
     let said = text_of(&sitting);
     assert!(
-        took < Duration::from_secs(45),
+        took < Duration::from_secs(55),
         "foreign tag waited {took:?}\n{said}"
     );
     assert!(

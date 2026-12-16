@@ -63597,13 +63597,26 @@ fn tracker_retryable_verb(bin: &str, args: &[impl AsRef<str>]) -> bool {
     )
 }
 
-/// How long a retryable tracker verb keeps trying: twice the shorter of
-/// [`tracker_verb_wait`] and `requested`, the caller's own wait, and never
-/// under 8 s. A caller that asks for a short wait keeps a short budget.
+/// The room [`tracker_retry_budget`] keeps past two waits.
+/// The first 120 ms backoff fits in it.
+/// The other 880 ms covers the stop of the first child and the read-back.
+const TRACKER_RETRY_ROOM: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a retryable tracker verb keeps trying.
+/// The wait it counts is the shorter of [`tracker_verb_wait`] and
+/// `requested`, the caller's own wait.
+/// The budget is two of those waits plus [`TRACKER_RETRY_ROOM`], and never
+/// under 8 s.
+/// So after the first wait, the backoff and another full wait still fit.
+/// Without the room, a wait over about 3.9 s left no retry at all.
+/// A caller that asks for a short wait keeps a short budget.
+/// A retry whose own wait is longer than the counted wait may not fit, and
+/// then the stall ends the call.
 fn tracker_retry_budget(requested: std::time::Duration) -> std::time::Duration {
     tracker_verb_wait()
         .min(requested)
         .saturating_mul(2)
+        .saturating_add(TRACKER_RETRY_ROOM)
         .max(std::time::Duration::from_secs(8))
 }
 
@@ -63616,11 +63629,7 @@ fn tracker_retry_line(retries: usize, args: &[impl AsRef<str>]) -> String {
         format!("{retries} retries")
     };
     let verb = args.first().map(AsRef::as_ref).unwrap_or("");
-    let issue = args
-        .get(1)
-        .map(|word| word.as_ref().trim())
-        .filter(|id| !id.is_empty() && !id.starts_with('-'))
-        .unwrap_or("ID");
+    let issue = retry_issue(args);
     let next = match verb {
         "show" => "nothing was written, so run it again".to_string(),
         "note" => format!(
@@ -63631,6 +63640,26 @@ fn tracker_retry_line(retries: usize, args: &[impl AsRef<str>]) -> String {
         ),
     };
     format!("tracker did not answer after {tries}; {next}")
+}
+
+/// The ticket a tracker line names, or `ID` when the verb has none.
+fn retry_issue(args: &[impl AsRef<str>]) -> &str {
+    args.get(1)
+        .map(|word| word.as_ref().trim())
+        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+        .unwrap_or("ID")
+}
+
+/// The line for a late write whose child may have run, when the ticket
+/// cannot show whether the write landed.
+/// No retry runs, since a second write could apply twice.
+fn tracker_unread_line(args: &[impl AsRef<str>]) -> String {
+    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
+    let issue = retry_issue(args);
+    format!(
+        "tracker did not answer and the {verb} on {issue} could not be read back, \
+         so check `ljos show {issue}` before you run it again"
+    )
 }
 
 /// Whether a timed-out `vissue note` or `vissue claim` is already on the ticket.
@@ -63647,21 +63676,105 @@ fn tracker_write_landed(
     left: std::time::Duration,
 ) -> bool {
     let verb = args.first().map(AsRef::as_ref).unwrap_or("");
-    let issue = args.get(1).map(AsRef::as_ref).unwrap_or("").trim();
-    if issue.is_empty() || !matches!(verb, "note" | "claim") {
-        return false;
+    matches!(verb, "note" | "claim") && tracker_read_back(args, identity, left) == ReadBack::Landed
+}
+
+/// What a read of the ticket shows about a write whose child may have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBack {
+    /// The write is on the ticket.
+    Landed,
+    /// The ticket shows the write did not happen, so a retry writes it once.
+    Missing,
+    /// The ticket was not read, or it cannot show whether the write happened.
+    Unknown,
+}
+
+/// Read the ticket back after a tracker verb whose child was stopped.
+///
+/// `show` writes nothing, so it is `Missing` with no read.
+/// A note matches the newest logbook note.
+/// A claim matches a ticket that is `STARTED` under the same holder.
+/// A release matches once that holder no longer has the ticket `STARTED`.
+/// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
+/// An update matches only when it sets the state with `-s` or `--state`.
+/// Any other update, and a block, read as `Unknown`.
+/// The read stops when `left` runs out.
+/// A ticket that is not read in that time is `Unknown`.
+fn tracker_read_back(
+    args: &[impl AsRef<str>],
+    identity: Option<&str>,
+    left: std::time::Duration,
+) -> ReadBack {
+    enum Want<'a> {
+        Note(&'a str),
+        Claim,
+        Release,
+        Closed,
+        Cancelled,
+        State(String),
     }
-    let Some(card) = tracker_show_within(issue, left) else {
-        return false;
-    };
-    match verb {
+    let verb = args.first().map(AsRef::as_ref).unwrap_or("");
+    if verb == "show" {
+        return ReadBack::Missing;
+    }
+    let issue = args.get(1).map(AsRef::as_ref).unwrap_or("").trim();
+    if issue.is_empty() || issue.starts_with('-') {
+        return ReadBack::Unknown;
+    }
+    let holder = identity.unwrap_or("");
+    let want = match verb {
         "note" => {
             let text = args.get(2).map(AsRef::as_ref).unwrap_or("");
-            !text.trim().is_empty() && note_on_card(&card, text)
+            if text.trim().is_empty() {
+                return ReadBack::Unknown;
+            }
+            Want::Note(text)
         }
-        "claim" => claim_on_card(&card, identity.unwrap_or("")),
-        _ => false,
+        "claim" => Want::Claim,
+        "release" if !holder.trim().is_empty() => Want::Release,
+        "close" => Want::Closed,
+        "cancel" => Want::Cancelled,
+        "update" => match update_state_arg(args) {
+            Some(state) => Want::State(state),
+            None => return ReadBack::Unknown,
+        },
+        _ => return ReadBack::Unknown,
+    };
+    let Some(card) = tracker_show_within(issue, left) else {
+        return ReadBack::Unknown;
+    };
+    let state = card["state"].as_str().unwrap_or("").trim();
+    let landed = match want {
+        Want::Note(text) => note_on_card(&card, text),
+        Want::Claim => claim_on_card(&card, holder),
+        Want::Release => !claim_on_card(&card, holder),
+        Want::Closed => matches!(state, "DONE" | "CANCELLED"),
+        Want::Cancelled => state == "CANCELLED",
+        Want::State(set) => state.eq_ignore_ascii_case(&set),
+    };
+    if landed {
+        ReadBack::Landed
+    } else {
+        ReadBack::Missing
     }
+}
+
+/// The state an `update` sets with `-s`, `--state` or `--state=`, if any.
+fn update_state_arg(args: &[impl AsRef<str>]) -> Option<String> {
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    words
+        .iter()
+        .enumerate()
+        .find_map(|(at, word)| {
+            if matches!(*word, "-s" | "--state") {
+                words.get(at + 1).copied()
+            } else {
+                word.strip_prefix("--state=")
+            }
+        })
+        .map(|state| state.trim().to_string())
+        .filter(|state| !state.is_empty())
 }
 
 fn note_on_card(card: &Value, text: &str) -> bool {
@@ -64806,17 +64919,33 @@ fn capture_child(
                 }
                 // A killed child was past its stop check. A helper thread that
                 // runs late can leave it running after exec long enough to write,
-                // so read the ticket back as a stall after the spawn does.
+                // so read the ticket back before any retry.
+                // A write the card cannot show gets no retry, since an update could apply
+                // twice.
                 if killed && retryable {
                     let left = retry_budget.saturating_sub(retry_start.elapsed());
                     let read_for = tool_bound::remaining()
                         .map(|tool| left.min(tool))
                         .unwrap_or(left);
-                    if tracker_write_landed(args, who.as_deref(), read_for) {
-                        return Capture::Ready(Said {
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        });
+                    match tracker_read_back(args, who.as_deref(), read_for) {
+                        ReadBack::Landed => {
+                            return Capture::Ready(Said {
+                                stdout: String::new(),
+                                stderr: String::new(),
+                            });
+                        }
+                        ReadBack::Unknown => {
+                            let line = tracker_unread_line(args);
+                            let tool_spent = tool_bound_is_spent();
+                            let clock = if tool_spent {
+                                FiredClock::Spent
+                            } else {
+                                limit.clock
+                            };
+                            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+                            return settle_stall(ChildStall { line, clock }, tool_spent, exit_cli);
+                        }
+                        ReadBack::Missing => {}
                     }
                 }
                 // The retry rule is the one a stall after the spawn uses.
@@ -66262,6 +66391,11 @@ mod tests {
         assert_eq!(
             super::tracker_retry_line(2, &["close"]),
             "tracker did not answer after 2 retries; ID may not have changed, so check `ljos show ID` before you run it again"
+        );
+        assert_eq!(
+            super::tracker_unread_line(&["update", "demo-n", "-t", "bug"]),
+            "tracker did not answer and the update on demo-n could not be read back, \
+             so check `ljos show demo-n` before you run it again"
         );
     }
 
@@ -70391,8 +70525,9 @@ mod tests {
     }
 
     /// The retry budget is twice the shorter of the verb wait and the
-    /// caller's own wait, and at least 8 s, so a short ask keeps a short
-    /// budget and the 180 s capture default keeps twice the verb wait.
+    /// caller's own wait, plus 1 s of retry room, and at least 8 s.
+    /// A short ask keeps a short budget, and the 180 s capture default keeps
+    /// twice the verb wait plus the room.
     #[test]
     fn a_tracker_retry_budget_stops_at_the_callers_wait() {
         let _env_read = crate::test_env_read_lock();
@@ -70407,9 +70542,16 @@ mod tests {
             std::env::remove_var(var);
         }
         let ms = std::time::Duration::from_millis;
-        assert_eq!(tracker_retry_budget(ms(4200)), ms(8400));
+        assert_eq!(tracker_retry_budget(ms(4200)), ms(9400));
         assert_eq!(tracker_retry_budget(ms(400)), ms(8000));
-        assert_eq!(tracker_retry_budget(CAPTURE_DEADLINE), ms(30_000));
+        assert_eq!(tracker_retry_budget(CAPTURE_DEADLINE), ms(31_000));
+        // After the first wait, the backoff and another full wait still fit.
+        for wait in [ms(3900), ms(4000), ms(4200), ms(6000)] {
+            assert!(
+                tracker_retry_budget(wait) >= wait + ms(120) + wait,
+                "{wait:?}"
+            );
+        }
     }
 
     /// A sitting lock wait names the armed wall budget. A shorter tool
