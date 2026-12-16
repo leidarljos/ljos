@@ -155,9 +155,181 @@ pub fn shown_word(word: &str) -> Option<&str> {
     let plain = !word.is_empty()
         && word.len() <= SHOWN_WORD_MAX
         && word.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '-');
-    let one_case = word.bytes().all(|b| !b.is_ascii_lowercase())
-        || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase());
-    (plain && one_case && !refuses(word, &Screen::default())).then_some(word)
+    (plain && single_case(word) && !refuses(word, &Screen::default())).then_some(word)
+}
+
+/// Whether `word` is one case.
+/// All lower, all upper, or one capital and then lower.
+fn single_case(word: &str) -> bool {
+    word.bytes().all(|b| !b.is_ascii_lowercase())
+        || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+}
+
+/// The longest id a usage line names back.
+pub const SHOWN_IDENT_MAX: usize = 32;
+
+/// A seat, group, ticket or message id safe to repeat.
+/// ASCII letters, digits and `-`, at most [`SHOWN_IDENT_MAX`] bytes.
+/// It is in one case, as [`shown_word`] is.
+/// [`Screen::default`] must not refuse it.
+#[must_use]
+pub fn shown_ident(word: &str) -> Option<&str> {
+    let plain = !word.is_empty()
+        && word.len() <= SHOWN_IDENT_MAX
+        && word
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+    (plain && single_case(word) && !refuses(word, &Screen::default())).then_some(word)
+}
+
+/// The longest failure count a line names back.
+pub const SHOWN_COUNT_MAX: usize = 20;
+
+/// A count of ASCII digits safe to repeat.
+/// At most [`SHOWN_COUNT_MAX`] bytes, and no other byte.
+#[must_use]
+pub fn shown_count(word: &str) -> Option<&str> {
+    (!word.is_empty() && word.len() <= SHOWN_COUNT_MAX && word.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(word)
+}
+
+/// A short span such as `6h` that is safe to repeat.
+/// One to nine ASCII digits, then at most one ASCII letter.
+#[must_use]
+pub fn shown_span(word: &str) -> Option<&str> {
+    let bytes = word.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &bytes[digits..];
+    ((1..=9).contains(&digits) && rest.len() <= 1 && rest.iter().all(|b| b.is_ascii_alphabetic()))
+        .then_some(word)
+}
+
+/// A typed word a usage line adds after a name.
+/// A space and the word, or nothing.
+/// The word is named only when [`shown_word`] takes it.
+#[must_use]
+pub fn spaced_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(" {word}"))
+}
+
+/// A typed word in quotes after a name, as in `--as-of "bogus"`.
+/// Nothing when [`shown_word`] does not take it.
+#[must_use]
+pub fn quoted_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(" {word:?}"))
+}
+
+/// The `, not WORD` tail of a value a flag does not take.
+/// Nothing when [`shown_word`] does not take the word.
+#[must_use]
+pub fn not_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(", not {word}"))
+}
+
+/// The `send` run text for an empty message.
+/// A seat or a group is kept only when [`shown_ident`] takes it.
+#[must_use]
+pub fn send_run(group: Option<&str>, seat: Option<&str>) -> String {
+    let keep = |word: &str, fallback: &str| -> String {
+        shown_ident(word).unwrap_or(fallback).to_string()
+    };
+    if let Some(name) = group {
+        return format!("send --group {}", keep(name, "GROUP"));
+    }
+    match seat {
+        Some(seat) if !seat.trim().is_empty() => format!("send {}", keep(seat, "SEAT")),
+        _ => "send SEAT".to_string(),
+    }
+}
+
+/// The `reply` run text for an empty message.
+/// The id is kept only when [`shown_ident`] takes it.
+#[must_use]
+pub fn reply_run(id: &str) -> String {
+    format!("reply {}", shown_ident(id).unwrap_or("ID"))
+}
+
+/// The id an empty `note` prints in its run line.
+/// The id is kept only when [`shown_ident`] takes it.
+#[must_use]
+pub fn note_id(id: &str) -> String {
+    shown_ident(id).unwrap_or("ID").to_string()
+}
+
+/// The mail line for a word that is not a name.
+/// A blank, a space, a comma or a colon never passes [`shown_ident`].
+/// The line then says `that` and does not name the word.
+#[must_use]
+pub fn name_refusal(kind: &str, name: &str) -> String {
+    match shown_ident(name) {
+        Some(word) => format!("{kind}: {word:?} is not a name"),
+        None => format!("{kind}: that is not a name"),
+    }
+}
+
+/// The note line for a first word that holds a line break.
+/// The word is free text.
+/// It is named only when [`shown_ident`] takes it.
+#[must_use]
+pub fn note_break_line(first: &str) -> String {
+    match shown_ident(first) {
+        Some(word) => {
+            format!("note: an id argument must be one ticket id, and {word:?} is not one.")
+        }
+        None => "note: an id argument must be one ticket id, and that is not one.".to_string(),
+    }
+}
+
+/// The `finish --status` line.
+/// The status is quoted only when [`quoted_word`] keeps it.
+#[must_use]
+pub fn finish_status_line(status: &str) -> String {
+    let quoted = quoted_word(status);
+    if quoted.is_empty() {
+        "finish: that status is not one of done, failed, cancelled".to_string()
+    } else {
+        format!("finish: status{quoted} is not one of done, failed, cancelled")
+    }
+}
+
+/// An unknown playbook or workflow name.
+/// `tail` is the closed-set sentence after the semicolon.
+/// The name is quoted only when [`shown_word`] takes it.
+#[must_use]
+pub fn unknown_name_line(kind: &str, word: &str, tail: &str) -> String {
+    match shown_word(word) {
+        Some(word) => format!("{kind}: unknown name {word:?}; {tail}"),
+        None => format!("{kind}: that name is unknown; {tail}"),
+    }
+}
+
+/// `runner "word"` when [`shown_word`] takes it, else `that runner`.
+#[must_use]
+pub fn runner_phrase(runner: &str) -> String {
+    match shown_word(runner) {
+        Some(word) => format!("runner {word:?}"),
+        None => "that runner".to_string(),
+    }
+}
+
+/// The `reap --idle` line.
+/// The span is quoted only when [`shown_span`] takes it.
+#[must_use]
+pub fn idle_line(word: &str) -> String {
+    match shown_span(word) {
+        Some(word) => format!("reap: --idle {word:?} wants a number and s, m, h or d"),
+        None => "reap: --idle wants a number and s, m, h or d".to_string(),
+    }
+}
+
+/// The context for one `supervise --failures` word.
+/// A digit count is named only when [`shown_count`] takes it.
+#[must_use]
+pub fn failure_time_line(word: &str) -> String {
+    match shown_count(word) {
+        Some(word) => format!("failure time {word}"),
+        None => "failure time is not a whole number".to_string(),
+    }
 }
 
 /// The first private pattern `text` matches, if any. The caller keeps its
@@ -4659,5 +4831,79 @@ mod tests {
     fn the_detection_copy_drops_invisible_characters() {
         let _env_read = crate::test_env_read_lock();
         assert_eq!(detection_copy("g\u{200b}pt \u{ff0a}"), "gpt *");
+    }
+
+    #[test]
+    fn an_ident_is_named_only_when_it_is_short_plain_and_in_one_case() {
+        let _env_read = crate::test_env_read_lock();
+        for word in ["bob", "crew", "demo-kiln", "1", "Z", "BOB", "hello1"] {
+            assert_eq!(shown_ident(word), Some(word), "{word}");
+        }
+        let long = "a".repeat(SHOWN_IDENT_MAX);
+        assert_eq!(shown_ident(&long), Some(long.as_str()));
+        let refused = concat!("s", "k-live");
+        for word in [
+            "tok_live_secret",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "ShoW",
+            "BaSh",
+            "",
+            "hello world",
+            "bob:",
+            "a,b",
+            "\n",
+            "\u{1}",
+            refused,
+        ] {
+            assert_eq!(shown_ident(word), None, "{word:?}");
+        }
+        let too_long = "a".repeat(SHOWN_IDENT_MAX + 1);
+        assert_eq!(shown_ident(&too_long), None);
+    }
+
+    #[test]
+    fn a_count_is_named_only_when_it_is_digits() {
+        let _env_read = crate::test_env_read_lock();
+        for word in ["90", "0", "6"] {
+            assert_eq!(shown_count(word), Some(word), "{word}");
+        }
+        let long = "9".repeat(SHOWN_COUNT_MAX);
+        assert_eq!(shown_count(&long), Some(long.as_str()));
+        for word in [
+            "tok_live_secret",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "ShoW",
+            "90m",
+            "",
+            " 90",
+            "\n",
+            "\u{1}",
+        ] {
+            assert_eq!(shown_count(word), None, "{word:?}");
+        }
+        let too_long = "9".repeat(SHOWN_COUNT_MAX + 1);
+        assert_eq!(shown_count(&too_long), None);
+    }
+
+    #[test]
+    fn a_span_is_named_only_when_it_is_a_short_count_and_a_letter() {
+        let _env_read = crate::test_env_read_lock();
+        for word in ["6", "6h", "90m", "9x", "123456789", "123456789d"] {
+            assert_eq!(shown_span(word), Some(word), "{word}");
+        }
+        for word in [
+            "tok_live_secret",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "ShoW",
+            "",
+            "h",
+            "6hh",
+            "6-",
+            "1234567890",
+            "\n",
+            "\u{1}",
+        ] {
+            assert_eq!(shown_span(word), None, "{word:?}");
+        }
     }
 }

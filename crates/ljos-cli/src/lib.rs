@@ -28605,7 +28605,8 @@ pub fn persona_atom(p: &Persona, workspace: &str) -> Result<Value> {
             return Err(policy_label::labelled(
                 "persona-owner-warning",
                 format!(
-                    "persona: runner {r:?} is not a [[harness]] in {}; it names {}",
+                    "persona: {} is not a [[harness]] in {}; it names {}",
+                    public_text::runner_phrase(r),
                     harnesses_path().display(),
                     names.join(", ")
                 ),
@@ -29201,6 +29202,18 @@ pub fn shipped_playbooks() -> Vec<Playbook> {
     ]
 }
 
+/// The refusal for a playbook name outside [`PLAYBOOK_NAMES`].
+fn unknown_playbook(name: &str) -> anyhow::Error {
+    policy_label::labelled(
+        "playbook-warning",
+        public_text::unknown_name_line(
+            "playbook",
+            name,
+            &format!("the closed set is {}", PLAYBOOK_NAMES.join(", ")),
+        ),
+    )
+}
+
 /// Refuse a name that is not in [`PLAYBOOK_NAMES`].
 ///
 /// # Errors
@@ -29221,15 +29234,7 @@ pub fn parse_playbook_name(name: &str) -> Result<&'static str> {
         .iter()
         .copied()
         .find(|k| *k == n)
-        .ok_or_else(|| {
-            policy_label::labelled(
-                "playbook-warning",
-                format!(
-                    "playbook: unknown name {n:?}; the closed set is {}",
-                    PLAYBOOK_NAMES.join(", ")
-                ),
-            )
-        })
+        .ok_or_else(|| unknown_playbook(n))
 }
 
 /// The `playbook` atom: kind `playbook`, the recipe as text.
@@ -29402,15 +29407,7 @@ pub fn playbook_among(name: &str, pack: &[Playbook]) -> Result<Playbook> {
     shipped_playbooks()
         .into_iter()
         .find(|p| p.name == name)
-        .ok_or_else(|| {
-            policy_label::labelled(
-                "playbook-warning",
-                format!(
-                    "playbook: unknown name {name:?}; the closed set is {}",
-                    PLAYBOOK_NAMES.join(", ")
-                ),
-            )
-        })
+        .ok_or_else(|| unknown_playbook(name))
 }
 
 /// Look up one playbook by name: pack latest first, shipped seed only when
@@ -29760,8 +29757,12 @@ pub fn parse_workflow_name(name: &str) -> Result<&'static str> {
         .find(|k| *k == n)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "workflow: unknown name {n:?}; the workflows are {}",
-                WORKFLOW_NAMES.join(", ")
+                "{}",
+                public_text::unknown_name_line(
+                    "workflow",
+                    n,
+                    &format!("the workflows are {}", WORKFLOW_NAMES.join(", ")),
+                )
             )
         })
 }
@@ -54051,7 +54052,7 @@ pub fn finish(
     let pending = retry_pending_claim(issue);
     let terminal = ["done", "failed", "cancelled"];
     if !terminal.contains(&status) {
-        bail!("finish: status {status:?} is not one of done, failed, cancelled");
+        bail!("{}", public_text::finish_status_line(status));
     }
     let title = match issue_title(issue) {
         Ok(title) => title,
@@ -82653,6 +82654,13 @@ mod tests {
         assert_eq!(cfg.tie, "revise");
         assert!(parse_workflow_name(&cfg.default).is_ok());
         assert!(parse_workflow_name("overnight").is_err());
+        let token = parse_workflow_name("tok_live_secret")
+            .unwrap_err()
+            .to_string();
+        assert!(token.contains("that name is unknown"), "{token}");
+        assert!(!token.contains("tok_live_secret"), "{token}");
+        let plain = parse_workflow_name("bogus").unwrap_err().to_string();
+        assert!(plain.contains("unknown name \"bogus\""), "{plain}");
     }
 
     #[test]
@@ -92709,6 +92717,15 @@ lesson, due yesterday, seat ada
         };
         let err = persona_atom(&stray, "seat").unwrap_err().to_string();
         assert!(err.contains("grok, shell"), "{err}");
+        assert!(err.contains("runner \"nowhere\""), "{err}");
+        let token = Persona {
+            runner: Some("tok_live_secret".into()),
+            ..stray
+        };
+        let err = persona_atom(&token, "seat").unwrap_err().to_string();
+        assert!(err.contains("that runner"), "{err}");
+        assert!(err.contains("grok, shell"), "{err}");
+        assert!(!err.contains("tok_live_secret"), "{err}");
         // SAFETY: as above.
         unsafe {
             match saved {

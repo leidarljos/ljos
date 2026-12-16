@@ -1054,3 +1054,244 @@ fn invalid_flag_values_on_search_and_remember_exit_2() {
         assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
     }
 }
+
+/// `send`, `reply` and `note` name a plain seat, group or id.
+#[test]
+fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
+    let home = Home::new();
+    let cases: [(&[&str], &str, &str); 6] = [
+        (
+            &["send", "bob"],
+            "send: the text is empty, so run `ljos send bob \"TEXT\"`.",
+            "",
+        ),
+        (
+            &["send", "tok_live_secret"],
+            "send: the text is empty, so run `ljos send SEAT \"TEXT\"`.",
+            "tok_live_secret",
+        ),
+        (
+            &["send", "--group", "crew", ""],
+            "send: the text is empty, so run `ljos send --group crew \"TEXT\"`.",
+            "",
+        ),
+        (
+            &["send", "--group", "tok_live_secret", ""],
+            "send: the text is empty, so run `ljos send --group GROUP \"TEXT\"`.",
+            "tok_live_secret",
+        ),
+        (
+            &["reply", "1", ""],
+            "reply: the text is empty, so run `ljos reply 1 \"TEXT\"`.",
+            "",
+        ),
+        (
+            &["reply", "tok_live_secret", ""],
+            "reply: the text is empty, so run `ljos reply ID \"TEXT\"`.",
+            "tok_live_secret",
+        ),
+    ];
+    for (args, want, hidden) in cases {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        if !hidden.is_empty() {
+            assert!(!said.contains(hidden), "{args:?}\n{said}");
+        }
+    }
+    let note_plain = home.run(&["note", "demo-kiln"], &[("LJOS_SEAT", "alice")]);
+    let said = text(&note_plain);
+    assert_eq!(note_plain.status.code(), Some(2), "{said}");
+    assert!(note_plain.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&note_plain.stderr),
+        "note: the text is empty, so run `ljos note demo-kiln \"TEXT\"`."
+    );
+    let note_token = home.run(&["note", "tok_live-ab12"], &[("LJOS_SEAT", "alice")]);
+    let said = text(&note_token);
+    assert_eq!(note_token.status.code(), Some(2), "{said}");
+    assert!(note_token.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&note_token.stderr),
+        "note: the text is empty, so run `ljos note ID \"TEXT\"`."
+    );
+    assert!(!said.contains("tok_live"), "{said}");
+}
+
+/// A note id with a line break is not printed back.
+#[test]
+fn a_note_id_with_a_line_break_is_not_printed_back() {
+    let home = Home::new();
+    let line = "note: an id argument must be one ticket id, and that is not one.";
+    for word in ["bogus\nmore", "tok_live_secret\nmore"] {
+        let out = home.run(&["note", word], &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{word:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{word:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), line, "{word:?}\n{said}");
+        assert!(!said.contains("bogus"), "{word:?}\n{said}");
+        assert!(!said.contains("tok_live_secret"), "{word:?}\n{said}");
+    }
+}
+
+/// A send or group name with a colon or a comma is not printed back.
+#[test]
+fn a_send_name_that_is_not_a_name_is_not_printed_back() {
+    let home = Home::new();
+    let cases: [(&[&str], &str, &str); 3] = [
+        (
+            &["send", "--group", "bob:", "hello"],
+            "send: that is not a name",
+            "bob:",
+        ),
+        (
+            &["send", "--group", "tok_live_secret:", "hello"],
+            "send: that is not a name",
+            "tok_live_secret",
+        ),
+        (
+            &["group", "tok_live_secret,"],
+            "group: that is not a name",
+            "tok_live_secret",
+        ),
+    ];
+    for (args, want, hidden) in cases {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(!said.contains(hidden), "{args:?}\n{said}");
+    }
+    let plain = home.run(&["send", "bob", "hello"], &[("LJOS_SEAT", "alice")]);
+    let said = text(&plain);
+    assert!(!said.contains("is not a name"), "{said}");
+}
+
+/// `supervise --failures` names a count of digits and no other word.
+#[test]
+fn a_failure_time_is_named_only_when_it_is_digits() {
+    let home = Home::new();
+    let run = |word: &str| {
+        home.run(
+            &[
+                "supervise",
+                "demo",
+                "--harness",
+                "shell",
+                "--exit",
+                "clean",
+                "--at",
+                "1",
+                "--failures",
+                word,
+            ],
+            &[("LJOS_SEAT", "alice")],
+        )
+    };
+    let token = run("tok_live_secret");
+    let said = text(&token);
+    assert_eq!(token.status.code(), Some(1), "{said}");
+    assert!(token.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&token.stderr),
+        "failure time is not a whole number: invalid digit found in string"
+    );
+    assert!(!said.contains("tok_live_secret"), "{said}");
+    let big = "99999999999999999999";
+    let plain = run(big);
+    let said = text(&plain);
+    assert_eq!(plain.status.code(), Some(1), "{said}");
+    assert!(plain.stdout.is_empty(), "{said}");
+    assert!(
+        one_line(&plain.stderr).starts_with(&format!("failure time {big}")),
+        "{said}"
+    );
+    let kept = run("90");
+    let said = text(&kept);
+    assert!(
+        !String::from_utf8_lossy(&kept.stderr).contains("is not a whole number"),
+        "{said}"
+    );
+}
+
+/// `reap --idle` quotes a short span and leaves a token out.
+#[test]
+fn an_idle_span_is_named_only_when_it_is_short() {
+    let home = Home::new();
+    let bad = |word: &str| home.run(&["reap", "--idle", word], &[("LJOS_SEAT", "alice")]);
+    let token = bad("tok_live_secret");
+    let said = text(&token);
+    assert_eq!(token.status.code(), Some(1), "{said}");
+    assert!(token.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&token.stderr),
+        "reap: --idle wants a number and s, m, h or d"
+    );
+    assert!(!said.contains("tok_live_secret"), "{said}");
+    let span = bad("9x");
+    let said = text(&span);
+    assert_eq!(span.status.code(), Some(1), "{said}");
+    assert!(span.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&span.stderr),
+        "reap: --idle \"9x\" wants a number and s, m, h or d"
+    );
+}
+
+/// `finish --status` quotes a plain word.
+#[test]
+fn a_finish_status_is_named_only_when_it_is_plain() {
+    let home = Home::new();
+    let run = |word: &str| {
+        home.run(
+            &["finish", "demo-kiln", "--status", word],
+            &[("LJOS_SEAT", "alice")],
+        )
+    };
+    let plain = run("bogus");
+    let said = text(&plain);
+    assert_eq!(plain.status.code(), Some(1), "{said}");
+    assert!(plain.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&plain.stderr),
+        "finish: status \"bogus\" is not one of done, failed, cancelled"
+    );
+    let token = run("tok_live_secret");
+    let said = text(&token);
+    assert_eq!(token.status.code(), Some(1), "{said}");
+    assert!(token.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&token.stderr),
+        "finish: that status is not one of done, failed, cancelled"
+    );
+    assert!(!said.contains("tok_live_secret"), "{said}");
+}
+
+/// A playbook name is quoted only when it is a plain word.
+/// The line is a policy label on stdout, and the status is 0.
+#[test]
+fn a_playbook_name_is_named_only_when_it_is_plain() {
+    let home = Home::new();
+    let run = |word: &str| home.run(&["playbook", "demo-kiln", word], &[("LJOS_SEAT", "alice")]);
+    let tail = "the closed set is sit, arena, land, company-panel, overnight, feature";
+    let plain = run("bogus");
+    let said = text(&plain);
+    assert_eq!(plain.status.code(), Some(0), "{said}");
+    assert!(plain.stderr.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&plain.stdout),
+        format!("label playbook-warning: playbook: unknown name \"bogus\"; {tail}")
+    );
+    let token = run("tok_live_secret");
+    let said = text(&token);
+    assert_eq!(token.status.code(), Some(0), "{said}");
+    assert!(token.stderr.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&token.stdout),
+        format!("label playbook-warning: playbook: that name is unknown; {tail}")
+    );
+    assert!(!said.contains("tok_live_secret"), "{said}");
+}

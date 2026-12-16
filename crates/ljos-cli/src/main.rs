@@ -7,7 +7,10 @@ mod help_groups;
 mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
-use ljos_cli::public_text::shown_word;
+use ljos_cli::public_text::{
+    failure_time_line, not_word, note_break_line, note_id, quoted_word, reply_run, send_run,
+    shown_word, spaced_word,
+};
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
     compact_sitting_block, complete, conflicts, consensus_steps_for, copy_playbook, due_report,
@@ -5347,27 +5350,6 @@ fn push_value(words: &mut Vec<String>) {
     }
 }
 
-/// A typed word as a usage line adds it after a name: a space and the word,
-/// or nothing.
-/// The word is named only when [`shown_word`] takes it.
-fn spaced_word(typed: &str) -> String {
-    shown_word(typed).map_or(String::new(), |word| format!(" {word}"))
-}
-
-/// A typed word in quotes after a name, as in `--as-of "bogus"`, or
-/// nothing.
-/// The word is named only when [`shown_word`] takes it.
-fn quoted_word(typed: &str) -> String {
-    shown_word(typed).map_or(String::new(), |word| format!(" {word:?}"))
-}
-
-/// The `, not WORD` that ends a line for a value a flag does not take, or
-/// nothing.
-/// The word is named only when [`shown_word`] takes it.
-fn not_word(typed: &str) -> String {
-    shown_word(typed).map_or(String::new(), |word| format!(", not {word}"))
-}
-
 /// The line for a `--runner` of `ljos hook` that names no runner.
 fn no_runner_line(runner: &str) -> String {
     format!(
@@ -5394,16 +5376,12 @@ fn flag_name(typed: &str) -> &str {
 }
 
 /// A flag name to repeat. The name only, never its value.
+/// The body after the dashes is shown when [`shown_word`] takes it.
+/// Otherwise the line prints `<flag>`.
 fn flag_shown(typed: &str) -> String {
     let name = flag_name(typed);
     let body = name.trim_start_matches('-');
-    let plain = !body.is_empty()
-        && body.len() <= 32
-        && body
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
-    let clean = !ljos_cli::public_text::refuses(body, &ljos_cli::public_text::Screen::default());
-    if plain && clean {
+    if shown_word(body).is_some() {
         name.to_string()
     } else {
         "<flag>".to_string()
@@ -5510,10 +5488,7 @@ fn note_target(words: &[String]) -> Result<(String, String, bool)> {
         bail!("{}", ljos_cli::EMPTY_TICKET_ID);
     }
     if rest.is_empty() && first.contains('\n') {
-        bail!(
-            "note: an id argument must be one ticket id, and {:?} is not one.",
-            first
-        );
+        bail!("{}", note_break_line(first));
     }
     if minted_issue_id(first) {
         return explicit_note(first, rest);
@@ -5718,7 +5693,8 @@ fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
     let text = rest.join(" ");
     if text.trim().is_empty() {
         // A usage error, as an empty `remember`, `prefer` or `search` is.
-        ljos_cli::say!("note: the text is empty, so run `ljos note {id} \"TEXT\"`.");
+        let shown = note_id(id);
+        ljos_cli::say!("note: the text is empty, so run `ljos note {shown} \"TEXT\"`.");
         std::process::exit(USAGE_STATUS);
     }
     Ok((id.to_string(), text, false))
@@ -9029,11 +9005,7 @@ fn run_command() -> Result<()> {
                 let seat = words.remove(0);
                 (Some(seat), words.join(" "))
             };
-            let run = match (&group, &seat) {
-                (Some(name), _) => format!("send --group {name}"),
-                (None, Some(seat)) if !seat.trim().is_empty() => format!("send {seat}"),
-                (None, _) => "send SEAT".to_string(),
-            };
+            let run = send_run(group.as_deref(), seat.as_deref());
             exit_on_empty_text("send", &run, &text);
             ljos_cli::tell_raw!(
                 "{}",
@@ -9058,7 +9030,7 @@ fn run_command() -> Result<()> {
         } => {
             let text = text.join(" ");
             if !id.trim().is_empty() {
-                exit_on_empty_text("reply", &format!("reply {}", id.trim()), &text);
+                exit_on_empty_text("reply", &reply_run(id.trim()), &text);
             }
             ljos_cli::tell_raw!("{}", ljos_cli::mail::reply(&id, &text, interrupt)?)
         }
@@ -9570,7 +9542,7 @@ fn run_command() -> Result<()> {
                 .map(|s| {
                     s.trim()
                         .parse::<u64>()
-                        .with_context(|| format!("failure time {s}"))
+                        .with_context(|| failure_time_line(s.trim()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut sup = ljos_cli::plugin::Supervisor {

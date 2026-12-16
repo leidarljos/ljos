@@ -6,4 +6,4 @@ and at most 24 bytes.
 So `tok_live_secret`, `ghp-AbCd...` and a date are no longer repeated.
 A type line says `that word`, and the other lines leave the word out.
 A plain word such as `bogus` or `ba-sh` is still named.
-Flag names and some other value lines still repeat what was typed.
+Some other value lines still repeat what was typed.

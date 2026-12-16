@@ -594,6 +594,42 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         &["--in-repo", "--seat=ada", "claims", "--no-rote"],
         "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos --in-repo --seat=<value> claims --no-route`.\n",
     ),
+    (
+        &["search", "--tok_live_secret"],
+        "ljos: search has no flag <flag>, so run `ljos search --help`.\n",
+    ),
+    (
+        &["search", "--ghp-AbCdEfGhIjKlMnOpQrSt"],
+        "ljos: search has no flag <flag>, so run `ljos search --help`.\n",
+    ),
+    (
+        &["search", "--Tok_Live"],
+        "ljos: search has no flag <flag>, so run `ljos search --help`.\n",
+    ),
+    (
+        &["claims", "--tok_live_secret"],
+        "ljos: claims has no flag <flag>, so run `ljos claims --help`.\n",
+    ),
+    (
+        &["claims", "--ghp-AbCdEfGhIjKlMnOpQrSt"],
+        "ljos: claims has no flag <flag>, so run `ljos claims --help`.\n",
+    ),
+    (
+        &["claims", "--Tok_Live"],
+        "ljos: claims has no flag <flag>, so run `ljos claims --help`.\n",
+    ),
+    (
+        &["memory", "export", "--tok_live_secret"],
+        "ljos: memory export has no flag <flag>, so run `ljos memory export --help`.\n",
+    ),
+    (
+        &["memory", "export", "--ghp-AbCdEfGhIjKlMnOpQrSt"],
+        "ljos: memory export has no flag <flag>, so run `ljos memory export --help`.\n",
+    ),
+    (
+        &["memory", "export", "--Tok_Live"],
+        "ljos: memory export has no flag <flag>, so run `ljos memory export --help`.\n",
+    ),
 ];
 
 #[test]
@@ -610,6 +646,27 @@ fn mistyped_commands_and_flags_print_one_line() {
             "{args:?} printed clap's usage\n{said}"
         );
     }
+}
+
+/// A `=value` on a token-like flag prints `<flag>=<value>`.
+/// The rewritten command names no part of that flag.
+#[test]
+fn a_token_like_flag_value_prints_as_flag_equals_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let word = "tok_live_secret";
+    let out = run(
+        dir.path(),
+        &["search", "--josn", &format!("--{word}=x")],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ljos: search has no flag --josn, and the closest is --json, so run `ljos search --json <flag>=<value>`.\n",
+    );
+    assert!(!said.contains(word), "{said}");
 }
 
 /// No usage line prints back a typed word that looks like a token.
