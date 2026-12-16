@@ -217,6 +217,43 @@ fn an_extra_word_after_the_show_id_is_named_as_extra() {
     assert!(out.stdout.is_empty(), "{said}");
 }
 
+/// Through the binary, a token, a path, a long word and a quoted word each
+/// print as an extra word.
+/// The output never repeats that word.
+#[test]
+fn an_extra_word_that_looks_like_a_value_is_not_repeated() {
+    let home = Home::new();
+    for word in [
+        "tok_live_secret",
+        "/srv/secret",
+        "/",
+        "a/b",
+        "docs/notes",
+        "abcdefghijklmnopqrstuvwxyz",
+        "it's",
+    ] {
+        let out = home.run(&["show", "demo-kiln", word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{word}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: show got an extra word, so run `ljos show --help`.",
+            "{word}"
+        );
+        assert!(!said.contains(word), "{word}\n{said}");
+    }
+    let out = home.run(&["file", "a title", "tok_live_secret"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file got an extra word after its title, so run \
+         `ljos file <value> --body <value>` to make it the body, \
+         or see `ljos file --help`."
+    );
+    assert!(!said.contains("tok_live"), "{said}");
+}
+
 /// A word that names no command keeps its line.
 /// The test checks the top and a verb that has subcommands.
 #[test]

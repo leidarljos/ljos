@@ -3948,11 +3948,15 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
 
 /// The words a usage line uses for an extra word.
 /// It names the word itself only when that word is safe to repeat.
+/// A token such as `tok_live_...` has a `_` in it, so a word with a `_` is
+/// not named.
 fn extra_word_phrase(typed: &str) -> String {
-    shown_word(typed).map_or_else(
-        || "an extra word".to_string(),
-        |word| format!("the extra word {word}"),
-    )
+    shown_word(typed)
+        .filter(|word| !word.contains('_'))
+        .map_or_else(
+            || "an extra word".to_string(),
+            |word| format!("the extra word {word}"),
+        )
 }
 
 /// The line for a word past the last one a verb takes.
@@ -11376,6 +11380,35 @@ mod usage_hint {
             "ljos: show got the extra word show, so run `ljos show --help`."
         );
         file_body_parses(&file_body_run(&["file", "a title", "file"], "file"));
+    }
+
+    /// The extra word is named only when it is short and plain.
+    /// Tokens, paths, long words and quoted words print as `an extra word`.
+    #[test]
+    fn an_extra_word_is_named_only_when_it_is_plain() {
+        let _env_read = crate::test_env_read_lock();
+        for (typed, phrase) in [
+            ("hello", "the extra word hello"),
+            ("re-run", "the extra word re-run"),
+            ("tok_live_secret", "an extra word"),
+            ("/srv/secret", "an extra word"),
+            ("/", "an extra word"),
+            ("a/b", "an extra word"),
+            ("docs/notes", "an extra word"),
+            ("abcdefghijklmnopqrstuvwxyz", "an extra word"),
+            ("it's", "an extra word"),
+            ("\"body\"", "an extra word"),
+        ] {
+            assert_eq!(extra_word_phrase(typed), phrase, "{typed}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence(
+                "tok_live_secret",
+                &words(&["show", "demo-kiln", "tok_live_secret"])
+            ),
+            "ljos: show got an extra word, so run `ljos show --help`."
+        );
     }
 
     #[test]
