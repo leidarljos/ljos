@@ -28,11 +28,11 @@ mod registry;
 #[path = "common/tools.rs"]
 mod tools;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const README_START: &str = "<!-- ljos-quickstart:start -->";
@@ -384,9 +384,28 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Ports already handed to a seat in this process.
+/// A port stays in the set for the life of the process.
+/// A seat's writer may still hold it, and the binary opens fewer than 20 seats.
+static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// Returns a loopback port this process has not already handed to a seat.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    unique_port(&HANDED_OUT)
+}
+
+/// Draws a loopback port and records it when `handed` does not already hold it.
+/// A port is free only until the socket drops, so two seats could otherwise get one number.
+fn unique_port(handed: &Mutex<BTreeSet<u16>>) -> u16 {
+    let mut handed = handed.lock().unwrap_or_else(|err| err.into_inner());
+    for _ in 0..1000 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if handed.insert(port) {
+            return port;
+        }
+    }
+    panic!("no loopback port is left that no seat has taken");
 }
 
 /// Bytes a seat root may take. The deepest socket a seat opens sits about
@@ -473,6 +492,32 @@ fn a_seat_base_sits_outside_the_temporary_roots_and_any_checkout() {
     }
     let long = format!("/{}", "a".repeat(ROOT_ROOM));
     assert!(!usable_seat_base(Path::new(&long)));
+}
+
+/// Eight threads draw 250 ports each, and all 2000 ports are different.
+#[test]
+fn no_two_seats_are_handed_the_same_port() {
+    let handed = Mutex::new(BTreeSet::new());
+    let drawn = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..250 {
+                    let port = unique_port(&handed);
+                    drawn
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(port);
+                }
+            });
+        }
+    });
+    let drawn = drawn.into_inner().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(
+        drawn.iter().copied().collect::<BTreeSet<_>>().len(),
+        2000,
+        "two seats were handed one port"
+    );
 }
 
 #[test]
