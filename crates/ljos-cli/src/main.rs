@@ -3462,14 +3462,33 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
     match err.kind() {
         ErrorKind::InvalidSubcommand => {
             let typed = context_one(err, ContextKind::InvalidSubcommand)?;
-            Some(command_sentence(&typed, &args))
+            // clap calls a dash word on `mesh -- -x` a subcommand.
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else {
+                Some(command_sentence(&typed, &args))
+            }
         }
         ErrorKind::UnknownArgument => {
-            let typed = context_one(err, ContextKind::InvalidArg)?;
-            if typed.starts_with('-') {
+            let Some(typed) = context_one(err, ContextKind::InvalidArg) else {
+                return blank_word_sentence(err, &args);
+            };
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else if typed.starts_with('-') {
                 Some(flag_sentence(&typed, &args))
             } else {
                 Some(command_sentence(&typed, &args))
+            }
+        }
+        // clap calls a dash word after the issue of `notes` a subcommand that
+        // conflicts with the issue, as in `ljos notes proj-1 -- --`.
+        ErrorKind::ArgumentConflict => {
+            let typed = context_one(err, ContextKind::InvalidSubcommand)?;
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else {
+                None
             }
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
@@ -4399,6 +4418,10 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, typed, &name, &here.at);
+            // A copied `--` makes clap read the command after it as a value.
+            if rewritten.split(' ').any(|word| word == "--") && !line_parses(&rewritten) {
+                return separator_help_sentence(typed, &name, &here);
+            }
             let word = spaced_word(typed);
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
         }
@@ -4406,6 +4429,15 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
         // The word is one past the last one the verb takes.
         None if !here.at.is_empty() && here.commands.is_empty() => {
             extra_word_sentence(typed, args, &here)
+        }
+        // `pick_verb` skips a word that is already a command.
+        // A command typed exactly after a `--` is named here.
+        // No command before that `--` keeps the separator line.
+        // A command before the `--` still names the help.
+        None if args.iter().any(|arg| arg == "--")
+            && here.commands.iter().any(|command| command == typed) =>
+        {
+            separator_sentence(args).unwrap_or_else(|| separator_help_sentence(typed, typed, &here))
         }
         None => {
             let help = if here.at.is_empty() {
@@ -4438,7 +4470,11 @@ fn extra_word_phrase(typed: &str) -> String {
 fn extra_word_sentence(typed: &str, args: &[String], here: &UsageWords) -> String {
     let verb = here.at.join(" ");
     let help = format!("ljos {verb} --help");
-    let phrase = extra_word_phrase(typed);
+    let phrase = match typed.trim() {
+        "" => "an empty word".to_string(),
+        "--" => "a second --".to_string(),
+        _ => extra_word_phrase(typed),
+    };
     if verb == "file" && !args.iter().any(|arg| flag_name(arg) == "--body") {
         let line = body_line(args, typed, here);
         if let Some(line) = line.filter(|line| line_parses(line)) {
@@ -4521,6 +4557,102 @@ fn line_parses(line: &str) -> bool {
         .expect("usage hint thread")
         .join()
         .expect("usage hint")
+}
+
+/// Whether `typed` comes after a `--` that follows a command word.
+/// clap reads every word there as a value.
+/// So a word there that starts with a dash is an extra word.
+/// A `--` with no command before it is a different mistake.
+/// The words are the ones clap sees, with `--seat` and its name taken off.
+/// clap names the first copy of a word.
+/// So a copy before the `--` is the word it names.
+/// A joined copy, as in `--bogus=foo`, is a copy of `--bogus`.
+/// A flag the verb takes is no copy, since clap accepts it.
+/// Then the word after the `--` is the extra one.
+fn after_separator(typed: &str, args: &[String]) -> bool {
+    let kept = clap_words(args);
+    let Some(at) = kept.iter().position(|arg| arg == "--") else {
+        return false;
+    };
+    let words = command_words_rest(&kept[..at]);
+    if words.is_empty() || !kept[at + 1..].iter().any(|arg| arg == typed) {
+        return false;
+    }
+    let copy = kept[..at]
+        .iter()
+        .any(|arg| flag_name(arg) == flag_name(typed));
+    !copy
+        || words_at(&words)
+            .flags
+            .iter()
+            .any(|flag| flag == flag_name(typed))
+}
+
+/// The command line as clap reads it, with `--seat` and its name taken off
+/// the way `take_seat_flag` does before parsing.
+fn clap_words(args: &[String]) -> Vec<String> {
+    let raw: Vec<std::ffi::OsString> = std::iter::once("ljos".to_string())
+        .chain(args.iter().cloned())
+        .map(std::ffi::OsString::from)
+        .collect();
+    take_seat_flag(&raw)
+        .1
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The line for a dash word after a `--` that follows a command.
+/// clap reads it as a value, so the verb got an extra word.
+/// The verb is the command words before the `--`.
+/// A verb with commands under it gets this line too.
+fn separator_word_sentence(typed: &str, args: &[String]) -> String {
+    let at = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let here = words_at(&command_words_rest(&args[..at]));
+    extra_word_sentence(typed, args, &here)
+}
+
+/// The line for a mistyped command after a `--`.
+/// It is used when the swapped line keeps that `--` and does not parse.
+/// clap reads every word after the `--` as a value.
+/// So the line names the help for the command.
+/// A typed word that is itself a command names that command.
+fn separator_help_sentence(typed: &str, name: &str, here: &UsageWords) -> String {
+    let name = if here.commands.iter().any(|command| command == typed) {
+        typed
+    } else {
+        name
+    };
+    let mut help = vec!["ljos".to_string(), "help".to_string()];
+    help.extend(here.at.iter().cloned());
+    help.push(name.to_string());
+    format!(
+        "ljos: a command goes before --, so run `{}`.",
+        help.join(" ")
+    )
+}
+
+/// The line for an empty word past the last one a verb takes, as in
+/// `ljos file title ""`.
+/// [`context_one`] drops a word that is empty or only spaces.
+/// Without this line, clap's own error would print.
+/// A verb with commands under it keeps clap's error.
+fn blank_word_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
+    let clap::error::ContextValue::String(typed) = err.get(clap::error::ContextKind::InvalidArg)?
+    else {
+        return None;
+    };
+    if !typed.trim().is_empty() {
+        return None;
+    }
+    let end = args.iter().rposition(|arg| arg == typed)?;
+    let here = words_at(&command_words_rest(&args[..end]));
+    (!here.at.is_empty() && here.commands.is_empty())
+        .then(|| extra_word_sentence(typed, args, &here))
 }
 
 /// Repeats a flag word for a usage line.
@@ -5141,12 +5273,12 @@ fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
     let mut words = Vec::new();
     let mut skip_seat = false;
     for arg in args {
-        if stop.is_some_and(|stop| arg == stop) {
-            break;
-        }
         if skip_seat {
             skip_seat = false;
             continue;
+        }
+        if stop.is_some_and(|stop| arg == stop) {
+            break;
         }
         if arg == "--seat" {
             skip_seat = true;
@@ -5458,7 +5590,10 @@ fn block_usage_line(cmd: &Cmd) -> Option<String> {
             "block: a following id stands in for --on, so drop --on and --off.".to_string(),
         );
     }
-    let word = also.iter().find(|word| !vissue_id(word))?;
+    // A dash word is not taken as an id, though vissue keeps `--x` as one.
+    let word = also
+        .iter()
+        .find(|word| word.starts_with('-') || !vissue_id(word))?;
     if ticket_like(word) {
         return Some(
             "block: that looks like a ticket id, so run `ljos block ISSUE --on ID`.".to_string(),
@@ -12177,6 +12312,200 @@ mod usage_hint {
         let run = file_body_run(&["file", "--", "a title", "extra"], "extra");
         assert_eq!(run, "ljos file --body <value> -- <value>");
         file_body_parses(&run);
+    }
+
+    /// A second `--` after the title of `file` is an extra word, and so is an
+    /// empty one.
+    /// Each line names it and moves it to `--body`.
+    #[test]
+    fn a_second_separator_or_an_empty_word_after_the_title_is_extra() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("--", &words(&["file", "--", "t", "--", "x"])),
+            "ljos: file got a second -- after its title, so run \
+             `ljos file --body <value> -- <value>` to make it the body, or see \
+             `ljos file --help`."
+        );
+        assert_eq!(
+            command_sentence("", &words(&["file", "t", ""])),
+            "ljos: file got an empty word after its title, so run \
+             `ljos file <value> --body <value>` to make it the body, or see \
+             `ljos file --help`."
+        );
+        file_body_parses(&file_body_run(&["file", "--", "t", "--", "x"], "--"));
+        file_body_parses(&file_body_run(&["file", "t", ""], ""));
+    }
+
+    /// A dash word is a value only after a `--` that follows a command.
+    #[test]
+    fn a_dash_word_after_the_separator_of_a_command_is_a_value() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(after_separator(
+            "--",
+            &words(&["file", "--", "t", "--", "x"])
+        ));
+        assert!(after_separator(
+            "-x",
+            &words(&["show", "demo-1", "--", "-x"])
+        ));
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "--bogus", "--", "t"])
+        ));
+        assert!(!after_separator(
+            "--seat",
+            &words(&["--", "--seat", "ada", "claims"])
+        ));
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "t", "--bogus"])
+        ));
+        // clap names the first copy, which comes before the `--`.
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "--bogus", "--", "--bogus"])
+        ));
+        assert!(!after_separator("-x", &words(&["file", "-x", "--", "-x"])));
+        // A seat name is not a copy.
+        assert!(after_separator(
+            "-x",
+            &words(&["--seat", "-x", "show", "demo-1", "--", "-x"])
+        ));
+        // A seat name equal to the word is not the word after the `--`.
+        assert!(!after_separator(
+            "-x",
+            &words(&["--seat", "-x", "file", "--", "t"])
+        ));
+    }
+
+    /// A flag the verb takes is accepted before the `--`, so the same word
+    /// after it is the extra one.
+    /// Every spelling of `file` is covered, short and long.
+    /// A joined copy of an unknown flag is still the copy clap names.
+    /// A seat value that `log` or `mesh pull` keeps is still that copy.
+    #[test]
+    fn a_flag_the_verb_takes_before_the_separator_is_not_the_copy() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args) in [
+            ("--top", &["file", "--top", "t", "--", "--top"][..]),
+            ("--json", &["file", "--json", "t", "--", "--json"]),
+            ("-q", &["file", "-q", "t", "--", "-q"]),
+            ("-p", &["file", "-p", "demo", "t", "--", "-p"]),
+            (
+                "--parent",
+                &["file", "--parent", "demo", "t", "--", "--parent"],
+            ),
+            (
+                "--parent",
+                &["file", "--parent=demo", "t", "--", "--parent"],
+            ),
+            ("--json", &["show", "demo-1", "--json", "--", "--json"]),
+            ("--all", &["show", "demo-1", "--all", "--", "--all"]),
+            ("--verbose", &["file", "--verbose", "t", "--", "--verbose"]),
+            ("-t", &["file", "-t", "bug", "t", "--", "-t"]),
+            ("--type", &["file", "--type", "bug", "t", "--", "--type"]),
+            ("--body", &["file", "t", "--body", "hello", "--", "--body"]),
+            (
+                "--project",
+                &["file", "--project", "demo", "t", "--", "--project"],
+            ),
+            (
+                "--parent",
+                &["file", "t", "--parent", "x", "--", "--parent"],
+            ),
+            ("--seat", &["log", "--seat", "bob", "--", "--seat"]),
+            // `--seat` and its name are taken off before clap reads the line.
+            ("--seat", &["--seat", "ada", "file", "t", "--", "--seat"]),
+            ("--seat", &["file", "--seat", "ada", "t", "--", "--seat"]),
+            // A process `--seat` before `log` is taken off, so its name is not a copy.
+            ("-x", &["--seat", "-x", "log", "--", "-x"]),
+        ] {
+            assert!(after_separator(typed, &words(args)), "{args:?}");
+        }
+        // The same holds for every other spelling `file` accepts.
+        let file_flags = words_at(&words(&["file"]));
+        for flag in &file_flags.flags {
+            let args = vec![
+                "file".to_string(),
+                flag.clone(),
+                "t".to_string(),
+                "--".to_string(),
+                flag.clone(),
+            ];
+            assert!(after_separator(flag, &args), "{flag}");
+        }
+        for (typed, args) in [
+            ("--bogus", &["file", "--bogus=foo", "--", "--bogus"][..]),
+            ("-x", &["file", "-xfoo", "--", "-x"]),
+            ("--bogus", &["file", "t", "--bogus=foo", "--", "--bogus"]),
+            // A command that keeps its own `--seat` leaves the word to clap.
+            ("-x", &["log", "--seat", "-x", "--", "extra"]),
+            ("-x", &["mesh", "pull", "--seat", "-x", "--", "/tmp"]),
+            // That kept value is the copy when the same flag is repeated after `--`.
+            ("-x", &["log", "--seat", "-x", "--", "-x"]),
+            ("-x", &["mesh", "pull", "--seat", "-x", "--", "-x"]),
+        ] {
+            assert!(!after_separator(typed, &words(args)), "{args:?}");
+        }
+    }
+
+    /// The name after `--seat` is not a word of the command line, even when it
+    /// is spelled like the stop word.
+    #[test]
+    fn a_seat_name_spelled_like_the_flag_does_not_end_the_path() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_words(&words(&["--seat", "-x", "file", "-x"]), "-x"),
+            ["file"]
+        );
+        assert_eq!(
+            flag_sentence("-x", &words(&["--seat", "-x", "file", "-x"])),
+            "ljos: file has no flag -x, so run `ljos file --help`."
+        );
+    }
+
+    /// An exact command after a leading `--` keeps the separator line.
+    /// A command before the `--` names the help for the one after it.
+    /// A line that does not run names the help too.
+    #[test]
+    fn a_command_after_a_leading_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args, help) in [
+            ("--seat", &["--", "--seat", "ada", "claims"][..], "seat"),
+            ("seat", &["--", "seat", "word"], "seat"),
+            // A command typed exactly is named too.
+            ("up", &["mesh", "--", "up"], "mesh up"),
+            ("add", &["seat", "--", "add", "ada"], "seat add"),
+        ] {
+            assert_eq!(
+                command_sentence(typed, &words(args)),
+                format!("ljos: a command goes before --, so run `ljos help {help}`."),
+                "{args:?}"
+            );
+            assert!(line_parses(&format!("ljos help {help}")), "{help}");
+        }
+        // `pick_verb` returns none for these exact commands.
+        // The line is the one a leading `--` shows.
+        for (typed, args, shown) in [
+            ("mesh", &["--", "mesh", "up"][..], "ljos mesh up"),
+            // `doctor` has no nearby spelling.
+            ("doctor", &["--", "doctor"], "ljos doctor"),
+        ] {
+            let line = format!("ljos: a command goes before --, so run `{shown}`.");
+            assert_eq!(command_sentence(typed, &words(args)), line, "{args:?}");
+            assert_eq!(
+                separator_sentence(&words(args)).as_deref(),
+                Some(line.as_str()),
+                "{args:?}"
+            );
+            assert!(line_parses(shown), "{shown}");
+        }
+        assert!(!line_parses("ljos -- seat <value>"));
     }
 
     #[test]
