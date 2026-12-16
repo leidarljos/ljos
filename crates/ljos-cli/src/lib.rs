@@ -64268,9 +64268,17 @@ thread_local! {
     /// slow setup before the spawn.
     static SETUP_DELAY: std::cell::Cell<std::time::Duration> =
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// When set, `SPAWN_DELAY` applies to the next child only.
+    static SPAWN_DELAY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Sleep before the stop check, so the wait can end before the child reads
+    /// the stop byte.
+    static STOP_CHECK_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// When set, `STOP_CHECK_DELAY` applies to the next child only.
+    static STOP_CHECK_DELAY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Resets both test delays when dropped.
+/// Resets the test delays when dropped.
 #[cfg(test)]
 pub(crate) struct SpawnDelay;
 
@@ -64279,6 +64287,9 @@ impl Drop for SpawnDelay {
     fn drop(&mut self) {
         SPAWN_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
         SETUP_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+        SPAWN_DELAY_ONCE.with(|cell| cell.set(false));
+        STOP_CHECK_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+        STOP_CHECK_DELAY_ONCE.with(|cell| cell.set(false));
     }
 }
 
@@ -64295,6 +64306,28 @@ pub(crate) fn delay_setup_for_test(by: std::time::Duration) -> SpawnDelay {
 #[cfg(test)]
 pub(crate) fn delay_spawns_for_test(by: std::time::Duration) -> SpawnDelay {
     SPAWN_DELAY.with(|cell| cell.set(by));
+    SpawnDelay
+}
+
+/// Make only the next tool child this thread starts sleep `by` before it
+/// execs.
+/// The next command built after that spawn starts at once.
+#[cfg(test)]
+pub(crate) fn delay_first_spawn_for_test(by: std::time::Duration) -> SpawnDelay {
+    SPAWN_DELAY.with(|cell| cell.set(by));
+    SPAWN_DELAY_ONCE.with(|cell| cell.set(true));
+    SpawnDelay
+}
+
+/// Make only the next child's stop check sleep `by` before it reads the
+/// stop byte.
+/// The wait can end while that child is still in the sleep, so the stop
+/// byte stays in the pipe for the child to find.
+/// The next command built after that one does not sleep there.
+#[cfg(test)]
+pub(crate) fn delay_stop_check_for_test(by: std::time::Duration) -> SpawnDelay {
+    STOP_CHECK_DELAY.with(|cell| cell.set(by));
+    STOP_CHECK_DELAY_ONCE.with(|cell| cell.set(true));
     SpawnDelay
 }
 
@@ -64413,6 +64446,55 @@ fn attempt_limit(requested: std::time::Duration) -> AttemptLimit {
         wait: wait.max(std::time::Duration::from_millis(1)),
         clock,
         tool_spent,
+    }
+}
+
+/// What follows an attempt whose wait ran out, once the read-back found no
+/// write from it.
+#[derive(Debug, PartialEq, Eq)]
+enum NextAttempt {
+    /// Sleep this backoff, then try again.
+    After(std::time::Duration),
+    /// `wall_left` cannot fund the backoff and another try.
+    NoRoom,
+    /// The stall ends the call.
+    Last,
+}
+
+/// Decide whether a stall retries, after the spawn or with the spawn still
+/// blocked.
+///
+/// Only a retryable verb on `FiredClock::Child` retries, at most twice.
+/// The backoff is 120 ms, then 240 ms.
+/// A retry reads `wall_left` again.
+/// When it cannot fund the backoff plus the caller deadline, the stall is
+/// `NoRoom`.
+/// A retry also has to end its own wait inside
+/// `retry_budget`, counted from `retry_start`.
+fn next_attempt(
+    limit: &AttemptLimit,
+    retryable: bool,
+    retries: usize,
+    requested: std::time::Duration,
+    retry_start: std::time::Instant,
+    retry_budget: std::time::Duration,
+) -> NextAttempt {
+    if limit.clock != FiredClock::Child || !retryable || retries >= 2 {
+        return NextAttempt::Last;
+    }
+    let backoff = std::time::Duration::from_millis(120 * (1u64 << retries));
+    if !retry_has_room(requested, backoff) {
+        return NextAttempt::NoRoom;
+    }
+    let next = attempt_limit(requested);
+    let ends = retry_start
+        .elapsed()
+        .saturating_add(backoff)
+        .saturating_add(next.wait);
+    if ends <= retry_budget {
+        NextAttempt::After(backoff)
+    } else {
+        NextAttempt::Last
     }
 }
 
@@ -64537,63 +64619,46 @@ fn capture_child(
             return Capture::Failed(anyhow::Error::from(err).context(format!("{bin} not on PATH")));
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let mut cmd = Command::new(&path);
-    if let Some(seat) = checked_seat() {
-        cmd.env("LJOS_SEAT", &seat);
-    }
     // The same name `vissue claim` stores in `CLAIMED_BY`. The read-back
     // after a timeout compares the ticket to this, not to a later seat.
     let who = identity
         .map(str::to_string)
         .or_else(|| seated().map(|s| s.seat))
         .or_else(checked_seat);
-    if let Some(who) = &who {
-        cmd.env("VISSUE_AGENT", who);
-    }
-    // The configured tracker first, then the layout that holds the id.
-    bind_connection_env(&mut cmd);
-    route_vissue(&mut cmd, bin, args);
-    for a in args {
-        cmd.arg(a.as_ref());
-    }
-    git_hooks::hook_child_env(&mut cmd);
-    if bin == "packset" && args.first().is_some_and(|arg| arg.as_ref() == "ensure") {
-        cmd.current_dir(child_work_dir());
-    }
-    let gate = match SpawnGate::on(&mut cmd) {
-        Ok(gate) => gate,
-        Err(err) => {
-            return Capture::Failed(
-                anyhow::Error::from(err).context(format!("{bin}: could not start")),
-            );
+    // A spawn that is still blocked keeps its command on the helper thread.
+    // A retry after it starts from a new command with its own pid and stop
+    // pipes.
+    let build = || -> std::io::Result<(Command, std::sync::Arc<SpawnGate>)> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let mut cmd = Command::new(&path);
+        if let Some(seat) = checked_seat() {
+            cmd.env("LJOS_SEAT", &seat);
         }
-    };
-    // The child leads its own group. A shell that sleeps in a grandchild
-    // would otherwise keep the pipe open after the deadline, and the
-    // caller would sit there past it. A shielded child also ignores
-    // `SIGINT` and `SIGHUP`, which a terminal sends to a foreground group.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if tool_children_shielded() {
-            // SAFETY: `signal` runs in the forked child before exec and
-            // only changes that process's dispositions.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
+        if let Some(who) = &who {
+            cmd.env("VISSUE_AGENT", who);
         }
-        cmd.process_group(0);
-        #[cfg(test)]
+        // The configured tracker first, then the layout that holds the id.
+        bind_connection_env(&mut cmd);
+        route_vissue(&mut cmd, bin, args);
+        for a in args {
+            cmd.arg(a.as_ref());
+        }
+        git_hooks::hook_child_env(&mut cmd);
+        if bin == "packset" && args.first().is_some_and(|arg| arg.as_ref() == "ensure") {
+            cmd.current_dir(child_work_dir());
+        }
+        // The stop check has to see this sleep before it reads the stop byte.
+        // A hook added later would run after that read.
+        #[cfg(all(unix, test))]
         {
-            let delay = SPAWN_DELAY.with(std::cell::Cell::get);
+            use std::os::unix::process::CommandExt as _;
+            let delay = STOP_CHECK_DELAY.with(std::cell::Cell::get);
+            if STOP_CHECK_DELAY_ONCE.with(std::cell::Cell::get) {
+                STOP_CHECK_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+            }
             if !delay.is_zero() {
                 // SAFETY: the closure runs in the forked child before exec and only
                 // sleeps.
@@ -64605,10 +64670,58 @@ fn capture_child(
                 }
             }
         }
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        let gate = SpawnGate::on(&mut cmd)?;
+        // The child leads its own group.
+        // A shell that sleeps in a grandchild would otherwise keep the pipe open
+        // after the deadline, and the caller would sit there past it.
+        // A shielded child also ignores `SIGINT` and `SIGHUP`, which a terminal
+        // sends to a foreground group.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if tool_children_shielded() {
+                // SAFETY: `signal` runs in the forked child before exec and only changes
+                // that process's dispositions.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::signal(libc::SIGINT, libc::SIG_IGN);
+                        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                        Ok(())
+                    });
+                }
+            }
+            cmd.process_group(0);
+            #[cfg(test)]
+            {
+                let delay = SPAWN_DELAY.with(std::cell::Cell::get);
+                if SPAWN_DELAY_ONCE.with(std::cell::Cell::get) {
+                    SPAWN_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
+                }
+                if !delay.is_zero() {
+                    // SAFETY: the closure runs in the forked child before exec and only
+                    // sleeps.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            std::thread::sleep(delay);
+                            Ok(())
+                        });
+                    }
+                }
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok((cmd, gate))
+    };
+    let (mut cmd, mut gate) = match build() {
+        Ok(built) => built,
+        Err(err) => {
+            return Capture::Failed(
+                anyhow::Error::from(err).context(format!("{bin}: could not start")),
+            );
+        }
+    };
     let retryable = tracker_retryable_verb(bin, args);
     let retry_budget = tracker_retry_budget(requested);
     let retry_start = std::time::Instant::now();
@@ -64659,6 +64772,41 @@ fn capture_child(
                             stderr: String::new(),
                         });
                     }
+                }
+                // The retry rule is the one a stall after the spawn uses.
+                match next_attempt(
+                    &limit,
+                    retryable,
+                    retries,
+                    requested,
+                    retry_start,
+                    retry_budget,
+                ) {
+                    NextAttempt::After(backoff) => {
+                        (cmd, gate) = match build() {
+                            Ok(built) => built,
+                            Err(err) => {
+                                return Capture::Failed(
+                                    anyhow::Error::from(err)
+                                        .context(format!("{bin}: could not start")),
+                                );
+                            }
+                        };
+                        retries += 1;
+                        std::thread::sleep(backoff);
+                        continue 'attempt;
+                    }
+                    NextAttempt::NoRoom => {
+                        return settle_stall(
+                            ChildStall {
+                                line: format!("{bin} timed out"),
+                                clock: FiredClock::Spent,
+                            },
+                            tool_bound_is_spent(),
+                            false,
+                        );
+                    }
+                    NextAttempt::Last => {}
                 }
                 let line = if retries > 0 && retryable {
                     tracker_retry_line(retries, args)
@@ -64748,35 +64896,31 @@ fn capture_child(
                     // the call cap.
                     // For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
                     // The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
-                    if limit.clock == FiredClock::Child && retryable && retries < 2 {
-                        let backoff = std::time::Duration::from_millis(120 * (1u64 << retries));
-                        // The next attempt reads `wall_left` again.
-                        // This attempt is the last one when the backoff plus
-                        // the caller deadline exceeds `wall_left`.
-                        // `tool_bound::mark_failed` runs when
-                        // `tool_bound::remaining` is zero.
-                        if !retry_has_room(requested, backoff) {
-                            let line = format!("{bin} timed out");
+                    match next_attempt(
+                        &limit,
+                        retryable,
+                        retries,
+                        requested,
+                        retry_start,
+                        retry_budget,
+                    ) {
+                        NextAttempt::After(backoff) => {
+                            retries += 1;
+                            std::thread::sleep(backoff);
+                            continue 'attempt;
+                        }
+                        NextAttempt::NoRoom => {
+                            // `tool_bound::mark_failed` runs when `tool_bound::remaining` is zero.
                             return settle_stall(
                                 ChildStall {
-                                    line,
+                                    line: format!("{bin} timed out"),
                                     clock: FiredClock::Spent,
                                 },
                                 tool_bound_is_spent(),
                                 false,
                             );
                         }
-                        let next = attempt_limit(requested);
-                        if retry_start
-                            .elapsed()
-                            .saturating_add(backoff)
-                            .saturating_add(next.wait)
-                            <= retry_budget
-                        {
-                            retries += 1;
-                            std::thread::sleep(backoff);
-                            continue 'attempt;
-                        }
+                        NextAttempt::Last => {}
                     }
                     let line = if retries > 0 && retryable {
                         tracker_retry_line(retries, args)

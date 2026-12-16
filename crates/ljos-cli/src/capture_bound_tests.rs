@@ -1140,3 +1140,265 @@ fn attempt_limit_reads_tool_bound_once_and_keeps_a_close_thread_wall() {
         limit.wait
     );
 }
+
+/// A tracker at `VISSUE_ROOT` with one open ticket, `demo-open`, and a
+/// `vissue` on `PATH` that logs each call to the returned file and answers
+/// at once.
+fn late_spawn_board(root: &Path) -> (std::path::PathBuf, tool_bound::ThreadGuard) {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.join("calls.log");
+    script(
+        &bin,
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\necho ok\nexit 0\n",
+            log.display()
+        ),
+    );
+    let tracker = root.join("tracker");
+    let project = tracker.join("Software/demo");
+    std::fs::create_dir_all(&project).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        project.join("issues.org"),
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#C] Pick a codec
+:PROPERTIES:
+:ID:         demo-open
+:END:
+",
+    )
+    .unwrap();
+    let bound = arm_and_path(&bin);
+    // SAFETY: the caller has taken `env_guard`.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+    }
+    (log, bound)
+}
+
+fn logged_calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A first spawn that is still blocked when its wait runs out is tried
+/// again, as a stall after the spawn is.
+/// Only that first child sleeps before exec, for 12 s.
+/// The wait is 6 s, so that spawn is the late one.
+/// The retry has no pre_exec sleep.
+/// A loaded macOS host has taken about 4 s to start a child, and 6 s covers
+/// that start.
+/// The retry budget is 12 s.
+/// A 4 s setup delay is part of the first wait.
+/// With it, that wait's age, the 120 ms backoff and the next 6 s wait end
+/// near 8.12 s.
+/// An age of 4.95 s, which this module has seen, still ends inside the
+/// budget.
+/// The count waits out the 12 s sleep.
+/// A first child that was not stopped runs the tool after that sleep, and
+/// one call becomes two.
+#[test]
+fn a_late_first_spawn_is_retried() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let wait = Duration::from_secs(6);
+    let first_sleep = Duration::from_secs(12);
+    let setup = Duration::from_secs(4);
+    let _slow = super::delay_first_spawn_for_test(first_sleep);
+    let _setup = super::delay_setup_for_test(setup);
+
+    let started = Instant::now();
+    let said =
+        super::run_captured_within("vissue", &["note", "demo-open", "retried note"], None, wait);
+    assert!(said.is_ok(), "{said:?}");
+    // Setup, a slow fork, the one-shot sleep, then the tool.
+    // A child left running writes its line in that window.
+    let settle = setup + Duration::from_secs(4) + first_sleep + Duration::from_secs(2);
+    if let Some(rest) = settle.checked_sub(started.elapsed()) {
+        std::thread::sleep(rest);
+    }
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains("note demo-open"), "{calls:?}");
+}
+
+/// A late first spawn whose note is already on the ticket is not written
+/// again.
+/// This note is the one a killed child could write after exec.
+/// The read-back runs before any retry, so the retry never starts.
+/// The first child sleeps 12 s before exec, and the wait is 6 s.
+/// A loaded macOS host has taken about 4 s to start a child, and 6 s covers
+/// that start.
+/// The 12 s sleep keeps the wait inside it.
+#[test]
+fn a_late_spawn_whose_note_landed_is_not_written_again() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let tracker = root.path().join("tracker");
+    let layout = vissue_core::Layout::new(tracker.as_path(), "Software");
+    vissue_core::ops::note(&layout, "demo-open", "landed note").unwrap();
+    let _slow = super::delay_first_spawn_for_test(Duration::from_secs(12));
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "landed note"],
+        None,
+        Duration::from_secs(6),
+    );
+    let calls = logged_calls(&log);
+    assert!(said.is_ok(), "{said:?}");
+    assert!(calls.is_empty(), "the note was written again: {calls:?}");
+}
+
+/// A spawn that never starts ends in a stall and writes nothing.
+/// Every child sleeps 10 s before exec and each wait is 3 s.
+/// How many retries fit depends on how late each wait returns on a loaded
+/// host, so [`next_attempt_takes_one_retry_inside_the_budget`] checks the
+/// count.
+#[test]
+fn a_late_spawn_that_never_starts_writes_nothing() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let _slow = super::delay_spawns_for_test(Duration::from_secs(10));
+
+    let err = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "budget note"],
+        None,
+        Duration::from_secs(3),
+    )
+    .expect_err("note");
+    let text = stall_text(&err);
+    assert!(text.contains("tracker did not answer"), "{text}");
+    assert!(logged_calls(&log).is_empty());
+    assert!(
+        tool_bound::failure().is_none(),
+        "{:?}",
+        tool_bound::failure()
+    );
+}
+
+/// A retry is not stopped by the stop byte left for the first child.
+/// That child sleeps before its stop check, so the wait ends first and the
+/// byte stays in the first child's pipe.
+/// The retry builds a new pipe.
+/// It has no sleep there, and 6 s covers a host that takes about 4 s to
+/// start a child.
+/// The budget for a 6 s wait is 12 s.
+/// A 4 s setup delay is part of the first wait, so the retry still fits.
+#[test]
+fn a_late_retry_is_not_stopped_by_the_first_stop_byte() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let _slow = super::delay_stop_check_for_test(Duration::from_secs(12));
+    let _setup = super::delay_setup_for_test(Duration::from_secs(4));
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "stop byte note"],
+        None,
+        Duration::from_secs(6),
+    );
+    let calls = logged_calls(&log);
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains("note demo-open"), "{calls:?}");
+}
+
+/// This test gives the retry clock a fixed age, so no wait has to run.
+/// Each wait is 3 s and the budget is 8 s.
+/// One retry after a 3 s wait ends at 6.12 s and fits.
+/// A second one would end at 9.36 s, so the budget takes one retry and not
+/// two.
+/// Two retries already done is the cap, so a third does not start.
+/// A wall shorter than the backoff funds no retry.
+#[test]
+fn next_attempt_takes_one_retry_inside_the_budget() {
+    use super::{AttemptLimit, FiredClock, NextAttempt};
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    let requested = Duration::from_secs(3);
+    let budget = Duration::from_secs(8);
+    assert_eq!(super::attempt_limit(requested).wait, requested);
+    let limit = |clock: FiredClock| AttemptLimit {
+        wait: requested,
+        clock,
+        tool_spent: false,
+    };
+    let aged = |age: Duration| Instant::now().checked_sub(age).expect("uptime");
+    let ms = Duration::from_millis;
+    for (retryable, clock, retries, age, want) in [
+        (
+            true,
+            FiredClock::Child,
+            0,
+            ms(3000),
+            NextAttempt::After(ms(120)),
+        ),
+        (
+            true,
+            FiredClock::Child,
+            1,
+            ms(1000),
+            NextAttempt::After(ms(240)),
+        ),
+        (true, FiredClock::Child, 1, ms(6120), NextAttempt::Last),
+        (true, FiredClock::Child, 0, ms(5500), NextAttempt::Last),
+        (true, FiredClock::Child, 2, ms(0), NextAttempt::Last),
+        (false, FiredClock::Child, 0, ms(0), NextAttempt::Last),
+        (true, FiredClock::Spent, 0, ms(0), NextAttempt::Last),
+    ] {
+        let got = super::next_attempt(
+            &limit(clock),
+            retryable,
+            retries,
+            requested,
+            aged(age),
+            budget,
+        );
+        assert_eq!(got, want, "{retryable} {clock:?} {retries} {age:?}");
+    }
+    let _short = super::arm_wall_budget_for(Duration::from_millis(50), "retry room");
+    let left = super::wall_left().expect("wall");
+    assert!(left < Duration::from_millis(120), "{left:?}");
+    let got = super::next_attempt(
+        &limit(FiredClock::Child),
+        true,
+        0,
+        requested,
+        aged(Duration::ZERO),
+        budget,
+    );
+    assert_eq!(got, NextAttempt::NoRoom, "wall {left:?}");
+}
