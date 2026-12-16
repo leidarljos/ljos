@@ -55957,10 +55957,12 @@ fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
 /// The line is the seat, with no `:Seat:` property. A file that does not
 /// hold the issue is left alone.
 ///
-/// vissue's own writers hold the file's issues lock and replace the file
-/// whole, and so does this. Rewritten in place, the stamp could drop a
-/// ballot another seat wrote between the read and the write, and a `git
-/// add` hashing the file meanwhile dies on unstable object data.
+/// vissue's own writers hold the file's issues lock and replace the file whole, and so does this.
+/// A `git add` that hashed the file keeps reading the old inode.
+/// The stamp therefore renames a new inode over the path.
+/// A note appended to the old inode between the read and that rename is missing from the new file.
+/// The logbook stamp is still present.
+/// The stamp copies that appended text onto the new file, in write order.
 ///
 /// A board split into per-issue files gets the line as one appended log
 /// record in that issue's file, under the board's issues lock.
@@ -55994,14 +55996,108 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
         .unwrap_or(false);
     }
     with_wall_bounded_issues_lock(path, || {
-        let text = std::fs::read_to_string(path)?;
+        let mut pinned = std::fs::File::open(path)?;
+        let text = read_fd_to_string(&mut pinned)?;
         let Some(next) = insert_logbook_line(&text, issue, &entry) else {
             return Ok(false);
         };
-        tracker_tmp::replace_file(path, &next)?;
+        replace_keeping_appended(path, next, pinned, text.len())?;
         Ok(true)
     })
     .unwrap_or(false)
+}
+
+/// Bytes of `file` after the first `from` bytes.
+///
+/// `from` is a previous read of this same inode, so it lands on a character boundary.
+/// A file that shrank yields an empty tail.
+fn read_tail(file: &mut std::fs::File, from: usize) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let end = file.seek(SeekFrom::End(0))?;
+    let from = from as u64;
+    if end <= from {
+        return Ok(String::new());
+    }
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = String::new();
+    file.read_to_string(&mut tail)?;
+    Ok(tail)
+}
+
+/// The whole inode, from the start.
+fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Publish `body` over `path` and keep every byte appended after `seen`.
+///
+/// `pinned` is the inode `body` was built from, already read through `seen` bytes.
+/// The rename that publishes `body` drops an append that landed on that inode after the read.
+/// This copies that tail onto `body` and publishes again.
+/// An append that opens the path after the rename lands on the new inode.
+/// That append is copied onto the new file the same way.
+/// The loop stops when a published read matches `body`.
+/// It also stops after a writer that never pauses.
+fn replace_keeping_appended(
+    path: &Path,
+    mut body: String,
+    mut pinned: std::fs::File,
+    mut seen: usize,
+) -> std::io::Result<()> {
+    for _ in 0..32 {
+        let tail = read_tail(&mut pinned, seen)?;
+        if !tail.is_empty() {
+            body.push_str(&tail);
+            seen += tail.len();
+            continue;
+        }
+        tracker_tmp::replace_file(path, &body)?;
+        let tail = read_tail(&mut pinned, seen)?;
+        if !tail.is_empty() {
+            body.push_str(&tail);
+            seen += tail.len();
+            continue;
+        }
+        let published = std::fs::read_to_string(path)?;
+        if published == body {
+            return Ok(());
+        }
+        if let Some(more) = published.strip_prefix(&body) {
+            body.push_str(more);
+            pinned = std::fs::File::open(path)?;
+            seen = body.len();
+            continue;
+        }
+        pinned = std::fs::File::open(path)?;
+        let on_disk = read_fd_to_string(&mut pinned)?;
+        if let Some(more) = on_disk.strip_prefix(&body) {
+            body.push_str(more);
+            seen = body.len();
+            continue;
+        }
+        push_missing_lines(&mut body, &on_disk);
+        seen = on_disk.len();
+    }
+    tracker_tmp::replace_file(path, &body)
+}
+
+/// Append each non-empty line of `extra` that `body` does not already hold.
+/// Keep the order `extra` has.
+fn push_missing_lines(body: &mut String, extra: &str) {
+    for line in extra.lines() {
+        if line.is_empty() || body.lines().any(|have| have == line) {
+            continue;
+        }
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
 }
 
 /// The board whose per-issue files hold the tracker file at `path`: `path`
@@ -79019,6 +79115,43 @@ mod tests {
             before,
             "a git add hashing the old file keeps reading the old file"
         );
+    }
+
+    /// A note appended on the inode the stamp is about to replace stays on the board.
+    /// It stays after the lines that were already there.
+    #[test]
+    fn a_stamp_keeps_a_note_appended_on_the_inode_it_replaces() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        {
+            use std::io::Write;
+            let mut appended = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            appended.write_all(b"- paper one\n- paper two\n").unwrap();
+        }
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        super::replace_keeping_appended(&path, next, pinned, seen.len()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let one = text.find("- paper one").expect(&text);
+        let two = text.find("- paper two").expect(&text);
+        assert!(one < two, "{text}");
+        assert!(text.find("- Noted by ada [").unwrap() < one, "{text}");
     }
 
     #[test]
