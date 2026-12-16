@@ -69268,8 +69268,7 @@ mod tests {
     /// ready for the next drain.
     /// The `ls-remote` stall returns before the push and writes no refusal
     /// log; the `fetch` stall writes one.
-    /// The attributes commit is made before the stall, not inside its
-    /// budget.
+    /// The attributes commit is made before the call timeout is set.
     #[test]
     fn a_live_git_stall_during_drain_stops_cleanly_without_exiting() {
         /// Seconds the drain may run before a stalled git call is stopped.
@@ -69335,6 +69334,22 @@ mod tests {
         std::fs::write(&issues, noted).unwrap();
         git(&root, &["add", "Software/probe/issues.org"]);
         git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // Commit `.gitattributes` before `LJOS_CALL_TIMEOUT` is set.
+        // Inside a drain this commit shares the call timeout with the stall.
+        // Under that timeout with no wall armed, a slow git call exits the
+        // test process.
+        super::tracker_push::prepare_tracker(&root, false, true).unwrap();
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "2",
+            "the note and the attributes commit are both queued"
+        );
         let slow = dir.path().join("slow-upload-pack.sh");
         crate::exe_publish::publish(
             &slow,
@@ -69362,25 +69377,9 @@ mod tests {
         );
         assert_eq!(
             stalled_ls,
-            "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n"
         );
         git(&root, &["remote", "set-head", "origin", "main"]);
-        // Commit `.gitattributes` here, with no push deadline.
-        // Inside the drain it races the call timeout.
-        // A slow runner spent the timeout first.
-        // That left the commit for the last drain.
-        super::tracker_push::prepare_tracker(&root, false, true).unwrap();
-        let queued = git_cmd()
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-list", "--count", "origin/main..HEAD"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&queued.stdout).trim(),
-            "2",
-            "the note and the attributes commit are both queued"
-        );
         let started = std::time::Instant::now();
         let stalled = super::drain_tracker_pushes();
         let took = started.elapsed();
@@ -69414,7 +69413,7 @@ mod tests {
         git(&root, &["config", "--unset", "remote.origin.uploadpack"]);
         unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
         let drained = super::drain_tracker_pushes();
-        // The warm-up committed `.gitattributes`, so it and the note both push.
+        // The setup committed `.gitattributes`, so it and the note both push.
         assert_eq!(drained, "tracker git: pushed 2 queued\n");
         let shown = git_cmd()
             .arg("--git-dir")
