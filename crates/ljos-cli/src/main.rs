@@ -7,6 +7,7 @@ mod help_groups;
 mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
+use ljos_cli::public_text::shown_word;
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
     compact_sitting_block, complete, conflicts, consensus_steps_for, copy_playbook, due_report,
@@ -4021,12 +4022,13 @@ fn recall_words_sentence(args: &[String]) -> String {
     }
 }
 
-/// The three verbs for a lessons word, each as a line that runs.
+/// The three verbs for a lessons word.
 ///
 /// The words after it are not repeated, since they may be private.
 fn lessons_sentence(typed: &str) -> String {
+    let word = spaced_word(typed);
     format!(
-        "ljos: no command {typed}. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`."
+        "ljos: no command{word}. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`."
     )
 }
 
@@ -4106,7 +4108,8 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
         "issues" | "tickets" | "todo" | "board" => Some(format!(
-            "ljos: no command {typed}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held."
+            "ljos: no command{}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.",
+            spaced_word(typed)
         )),
         _ => None,
     }
@@ -4396,7 +4399,7 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, typed, &name, &here.at);
-            let word = shown_word(typed).map_or(String::new(), |word| format!(" {word}"));
+            let word = spaced_word(typed);
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
         }
         // A verb with no subcommands under it has no command to mistype.
@@ -4416,21 +4419,12 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
 }
 
 /// The words a usage line uses for an extra word.
-/// It names the word itself only when that word is safe to repeat.
-/// A token such as `tok_live_...` or `ghp-AbCd...` has a `_` or mixed case,
-/// so a word is named only with no `_` and in one case: all lower, all
-/// upper, or a capital and then lower.
+/// It names the word itself only when [`shown_word`] takes it.
 fn extra_word_phrase(typed: &str) -> String {
-    let one_case = |word: &str| {
-        word.bytes().all(|b| !b.is_ascii_lowercase())
-            || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase())
-    };
-    shown_word(typed)
-        .filter(|word| !word.contains('_') && one_case(word))
-        .map_or_else(
-            || "an extra word".to_string(),
-            |word| format!("the extra word {word}"),
-        )
+    shown_word(typed).map_or_else(
+        || "an extra word".to_string(),
+        |word| format!("the extra word {word}"),
+    )
 }
 
 /// The line for a word past the last one a verb takes.
@@ -4666,7 +4660,7 @@ fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
     let line = match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, &typed, &name, &path);
-            let word = shown_word(&typed).map_or(String::new(), |word| format!(" {word}"));
+            let word = spaced_word(&typed);
             format!("ljos: no shell{word}, and the closest is {name}, so run `{rewritten}`.")
         }
         None => {
@@ -5210,16 +5204,34 @@ fn push_value(words: &mut Vec<String>) {
     }
 }
 
-/// A word of the person's that is safe to repeat: letters only, short, and
-/// nothing the public-text screen refuses. A value is never one.
-fn shown_word(word: &str) -> Option<&str> {
-    let plain = !word.is_empty()
-        && word.len() <= 24
-        && word
-            .chars()
-            .all(|ch| ch.is_ascii_alphabetic() || matches!(ch, '-' | '_'));
-    (plain && !ljos_cli::public_text::refuses(word, &ljos_cli::public_text::Screen::default()))
-        .then_some(word)
+/// A typed word as a usage line adds it after a name: a space and the word,
+/// or nothing.
+/// The word is named only when [`shown_word`] takes it.
+fn spaced_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(" {word}"))
+}
+
+/// A typed word in quotes after a name, as in `--as-of "bogus"`, or
+/// nothing.
+/// The word is named only when [`shown_word`] takes it.
+fn quoted_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(" {word:?}"))
+}
+
+/// The `, not WORD` that ends a line for a value a flag does not take, or
+/// nothing.
+/// The word is named only when [`shown_word`] takes it.
+fn not_word(typed: &str) -> String {
+    shown_word(typed).map_or(String::new(), |word| format!(", not {word}"))
+}
+
+/// The line for a `--runner` of `ljos hook` that names no runner.
+fn no_runner_line(runner: &str) -> String {
+    format!(
+        "hook: no runner{}; --runner takes {}",
+        quoted_word(runner),
+        ljos_cli::runner_hooks::RUNNERS.join(", ")
+    )
 }
 
 /// The flag without any `=value` or glued short value.
@@ -6037,7 +6049,7 @@ fn show_help(all: bool, topic: &[String]) -> Result<()> {
             Some(real) => {
                 let mut fixed: Vec<&str> = topic[..i].iter().map(String::as_str).collect();
                 fixed.push(&real);
-                let word = shown_word(name).map_or(String::new(), |word| format!(" {word}"));
+                let word = spaced_word(name);
                 format!(
                     "ljos: no command{word}, and the closest is {real}, so run `ljos help {}`.",
                     fixed.join(" ")
@@ -6466,10 +6478,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if let Some(runner) = runner.as_deref() {
         ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
         if !ljos_cli::runner_hooks::is_runner(runner) {
-            anyhow::bail!(
-                "hook: no runner {runner:?}; --runner takes {}",
-                ljos_cli::runner_hooks::RUNNERS.join(", ")
-            );
+            anyhow::bail!("{}", no_runner_line(runner));
         }
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ljos_cli::runner_hooks::relay(runner, &input, limit, event.as_deref())
@@ -7739,12 +7748,12 @@ fn run_command() -> Result<()> {
                 let trimmed = raw.trim();
                 if !ljos_cli::admit::is_valid_status(trimmed) {
                     let bad = if trimmed.is_empty() {
-                        "an empty value"
+                        ", not an empty value".to_string()
                     } else {
-                        trimmed
+                        not_word(trimmed)
                     };
                     ljos_cli::say!(
-                        "proposals: --status takes {}, not {bad}.",
+                        "proposals: --status takes {}{bad}.",
                         ljos_cli::admit::proposal_status_list()
                     );
                     std::process::exit(USAGE_STATUS);
@@ -7999,7 +8008,8 @@ fn run_command() -> Result<()> {
             if let Some(at) = as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !ljos_cli::valid_as_of(at) {
                     ljos_cli::say!(
-                        "search: --as-of {at:?} is not a date; write YYYY-MM-DD or RFC 3339."
+                        "search: --as-of{} is not a date; write YYYY-MM-DD or RFC 3339.",
+                        quoted_word(at)
                     );
                     std::process::exit(USAGE_STATUS);
                 }
@@ -8008,7 +8018,10 @@ fn run_command() -> Result<()> {
                 Some("any") => None,
                 Some(d) => {
                     if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
-                        ljos_cli::say!("search: --valid-at takes YYYY-MM-DD or any, not {d}.");
+                        ljos_cli::say!(
+                            "search: --valid-at takes YYYY-MM-DD or any{}.",
+                            not_word(d)
+                        );
                         std::process::exit(USAGE_STATUS);
                     }
                     Some(d.to_string())
@@ -9394,10 +9407,16 @@ fn run_command() -> Result<()> {
             script,
         } => {
             let restart = ljos_cli::plugin::Restart::parse(&restart).with_context(|| {
-                format!("restart {restart}: permanent, transient, or temporary")
+                format!(
+                    "restart{}: permanent, transient, or temporary",
+                    spaced_word(restart.trim())
+                )
             })?;
             let exit = ljos_cli::plugin::ExitKind::parse(&exit).ok_or_else(|| {
-                anyhow::anyhow!("supervise: --exit takes clean or crash, not {exit}.")
+                anyhow::anyhow!(
+                    "supervise: --exit takes clean or crash{}.",
+                    not_word(exit.trim())
+                )
             })?;
             let failures = failures
                 .split(',')
@@ -10611,8 +10630,11 @@ fn run_command() -> Result<()> {
             let rows = match method.trim().to_ascii_lowercase().as_str() {
                 "ds" | "dawid-skene" => calibrate(&project, rounds)?,
                 "dmi" => ljos_cli::sota::calibrate_dmi(&project, splits)?,
-                other => {
-                    ljos_cli::say!("calibrate: --method takes ds or dmi, not {other}.");
+                _ => {
+                    ljos_cli::say!(
+                        "calibrate: --method takes ds or dmi{}.",
+                        not_word(method.trim())
+                    );
                     std::process::exit(USAGE_STATUS);
                 }
             };
@@ -12382,6 +12404,8 @@ mod usage_hint {
         for (typed, phrase) in [
             ("hello", "the extra word hello"),
             ("re-run", "the extra word re-run"),
+            ("Re-Run", "an extra word"),
+            ("RE-run", "an extra word"),
             ("Hello", "the extra word Hello"),
             ("FILE", "the extra word FILE"),
             ("tok_live_secret", "an extra word"),
@@ -12407,6 +12431,134 @@ mod usage_hint {
             ),
             "ljos: show got an extra word, so run `ljos show --help`."
         );
+    }
+
+    /// Every line that names a typed word back takes it from [`shown_word`].
+    /// A word is named only when it is short, plain and in one case.
+    #[test]
+    fn a_typed_word_is_named_only_when_short_plain_and_in_one_case() {
+        let _env_read = crate::test_env_read_lock();
+        for word in [
+            "hello",
+            "re-run",
+            "Hello",
+            "FILE",
+            "search-search-search-abc",
+            "ba-sh",
+            "Re-run",
+            "RE-RUN",
+        ] {
+            assert_eq!(shown_word(word), Some(word), "{word}");
+        }
+        for word in [
+            "tok_live_secret",
+            "note_add",
+            "ba_sh",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "ShoW",
+            "BaSh",
+            "hELLO",
+            "RE-run",
+            "Re-Run",
+            "search-search-search-abcd",
+            "abcdefghijklmnopqrstuvwxyz",
+            "",
+            "hello.",
+            "re.run",
+            "end.of",
+            "a.b",
+            "hello world",
+            "hello1",
+        ] {
+            assert_eq!(shown_word(word), None, "{word}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args, start) in [
+            (
+                "ShoW",
+                &["ShoW", "demo-1"][..],
+                "ljos: no command, and the closest is show,",
+            ),
+            (
+                "note_add",
+                &["note_add", "x"],
+                "ljos: no command, and the closest is note,",
+            ),
+        ] {
+            let line = command_sentence(typed, &words(args));
+            assert!(line.starts_with(start), "{line}");
+            assert!(!line.contains(typed), "{line}");
+        }
+    }
+
+    /// `lessons_sentence` and `listing_sentence` fold the case of a word to
+    /// find it in a list, and then name the word as typed only through
+    /// [`shown_word`].
+    #[test]
+    fn a_lessons_or_listing_word_is_named_only_through_shown_word() {
+        let _env_read = crate::test_env_read_lock();
+        let lessons = "To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.";
+        let listing =
+            "and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.";
+        for (typed, named) in [
+            ("lessons", " lessons"),
+            ("Lessons", " Lessons"),
+            ("LESSONS", " LESSONS"),
+            ("lore", " lore"),
+            ("LeSsOnS", ""),
+            ("lEsSoNs", ""),
+            ("leSSOns", ""),
+            ("LeArNiNgS", ""),
+            ("LoRe", ""),
+        ] {
+            assert_eq!(
+                lessons_sentence(typed),
+                format!("ljos: no command{named}. {lessons}"),
+                "{typed}"
+            );
+        }
+        for (typed, named) in [
+            ("issues", " issues"),
+            ("ISSUES", " ISSUES"),
+            ("Todo", " Todo"),
+            ("IsSuEs", ""),
+            ("iSsues", ""),
+            ("ToDo", ""),
+            ("bOaRd", ""),
+        ] {
+            assert_eq!(
+                listing_sentence(typed),
+                Some(format!("ljos: no command{named}, {listing}")),
+                "{typed}"
+            );
+        }
+        assert_eq!(listing_sentence("show"), None);
+    }
+
+    /// A line for a flag value names the word only through [`shown_word`].
+    #[test]
+    fn a_value_line_names_a_word_only_through_shown_word() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(spaced_word("show"), " show");
+        assert_eq!(spaced_word("ShoW"), "");
+        assert_eq!(quoted_word("bogus"), " \"bogus\"");
+        assert_eq!(quoted_word("tok_live_secret"), "");
+        assert_eq!(quoted_word("ghp-AbCdEfGhIjKlMnOpQrSt"), "");
+        assert_eq!(not_word("bogus"), ", not bogus");
+        assert_eq!(not_word("tok_live_secret"), "");
+        assert_eq!(not_word("2026-02-31"), "");
+        let runners = ljos_cli::runner_hooks::RUNNERS.join(", ");
+        assert_eq!(
+            no_runner_line("bogus"),
+            format!("hook: no runner \"bogus\"; --runner takes {runners}")
+        );
+        for typed in ["tok_live_secret", "ghp-AbCdEfGhIjKlMnOpQrSt", "ShoW"] {
+            assert_eq!(
+                no_runner_line(typed),
+                format!("hook: no runner; --runner takes {runners}"),
+                "{typed}"
+            );
+        }
     }
 
     #[test]

@@ -138,6 +138,28 @@ pub fn refuses(text: &str, screen: &Screen) -> bool {
     classify(text, screen).is_some()
 }
 
+/// The longest typed word a usage line names back.
+/// A longer word is most often a value, so the line does not repeat it.
+pub const SHOWN_WORD_MAX: usize = 24;
+
+/// A word of the person's that is safe to repeat.
+/// Every usage line that names a typed word back asks this first.
+/// The word is letters and `-` only, at most [`SHOWN_WORD_MAX`] bytes.
+/// It is in one case: all lower, all upper, or a capital and then lower.
+/// A token such as `tok_live_...` has a `_`, so it is not named.
+/// Nor is `ghp-AbCd...`, which is in mixed case.
+/// The public-text screen must not refuse it either.
+/// A value is never one.
+#[must_use]
+pub fn shown_word(word: &str) -> Option<&str> {
+    let plain = !word.is_empty()
+        && word.len() <= SHOWN_WORD_MAX
+        && word.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '-');
+    let one_case = word.bytes().all(|b| !b.is_ascii_lowercase())
+        || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    (plain && one_case && !refuses(word, &Screen::default())).then_some(word)
+}
+
 /// The first private pattern `text` matches, if any. The caller keeps its
 /// original string: only a detection copy is normalized. The text is cut
 /// into lines at `\n` only; [`scan`] reads every other line break.

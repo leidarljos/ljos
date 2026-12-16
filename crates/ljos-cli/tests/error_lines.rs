@@ -769,15 +769,15 @@ fn search_with_packset_url_off_reports_packs_turned_off() {
 #[test]
 fn unknown_proposals_status_names_valid_values_and_exits_2() {
     let home = Home::new();
-    for bad in ["bogus", ""] {
+    for bad in ["bogus", "", "tok_live_secret", "ShoW"] {
         let out = home.run(&["proposals", "--status", bad], &[("LJOS_SEAT", "alice")]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(2), "{bad:?}\n{said}");
         assert!(out.stdout.is_empty(), "{bad:?}\n{said}");
-        let want = if bad.is_empty() {
-            "proposals: --status takes open, proposed, accepted, refused, already-in-pack, in-pack, or already in pack, not an empty value."
-        } else {
-            "proposals: --status takes open, proposed, accepted, refused, already-in-pack, in-pack, or already in pack, not bogus."
+        let want = match bad {
+            "" => "proposals: --status takes open, proposed, accepted, refused, already-in-pack, in-pack, or already in pack, not an empty value.",
+            "bogus" => "proposals: --status takes open, proposed, accepted, refused, already-in-pack, in-pack, or already in pack, not bogus.",
+            _ => "proposals: --status takes open, proposed, accepted, refused, already-in-pack, in-pack, or already in pack.",
         };
         assert_eq!(one_line(&out.stderr), want, "{bad:?}\n{said}");
     }
@@ -790,6 +790,148 @@ fn unknown_proposals_status_names_valid_values_and_exits_2() {
             "no proposals\n",
             "{good}\n{said}"
         );
+    }
+}
+
+/// A flag value that is not a plain word is not printed back.
+/// A plain word still is.
+#[test]
+fn a_flag_value_that_is_not_a_plain_word_is_not_printed_back() {
+    let home = Home::new();
+    let cases: [(&[&str], &str); 11] = [
+        (
+            &["search", "kiln", "--as-of", "tok_live_secret"],
+            "search: --as-of is not a date; write YYYY-MM-DD or RFC 3339.",
+        ),
+        (
+            &["search", "kiln", "--as-of", "ghp-AbCdEfGhIjKlMnOpQrSt"],
+            "search: --as-of is not a date; write YYYY-MM-DD or RFC 3339.",
+        ),
+        (
+            &["search", "kiln", "--valid-at", "tok_live_secret"],
+            "search: --valid-at takes YYYY-MM-DD or any.",
+        ),
+        (
+            &["search", "kiln", "--valid-at", "2026-02-31"],
+            "search: --valid-at takes YYYY-MM-DD or any.",
+        ),
+        (
+            &[
+                "calibrate",
+                "--project",
+                "demo",
+                "--method",
+                "tok_live_secret",
+            ],
+            "calibrate: --method takes ds or dmi.",
+        ),
+        (
+            &[
+                "calibrate",
+                "--project",
+                "demo",
+                "--method",
+                "ghp-AbCdEfGhIjKlMnOpQrSt",
+            ],
+            "calibrate: --method takes ds or dmi.",
+        ),
+        (
+            &["calibrate", "--project", "demo", "--method", "Bogus"],
+            "calibrate: --method takes ds or dmi, not Bogus.",
+        ),
+        (
+            &["calibrate", "--project", "demo", "--method", "bogus"],
+            "calibrate: --method takes ds or dmi, not bogus.",
+        ),
+        (
+            &[
+                "supervise",
+                "demo",
+                "--harness",
+                "shell",
+                "--exit",
+                "tok_live_secret",
+                "--at",
+                "1",
+            ],
+            "supervise: --exit takes clean or crash.",
+        ),
+        (
+            &[
+                "supervise",
+                "demo",
+                "--harness",
+                "shell",
+                "--exit",
+                "ShoW",
+                "--at",
+                "1",
+            ],
+            "supervise: --exit takes clean or crash.",
+        ),
+        (
+            &[
+                "supervise",
+                "demo",
+                "--harness",
+                "shell",
+                "--exit",
+                "banana",
+                "--at",
+                "1",
+            ],
+            "supervise: --exit takes clean or crash, not banana.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+    }
+}
+
+/// A bad `--restart` names the word only when it is a plain word.
+#[test]
+fn a_restart_word_is_named_only_when_it_is_a_plain_word() {
+    let home = Home::new();
+    for (word, named) in [
+        ("tok_live_secret", false),
+        ("ghp-AbCdEfGhIjKlMnOpQrSt", false),
+        ("sometimes", true),
+    ] {
+        let out = home.run(
+            &[
+                "supervise",
+                "demo",
+                "--harness",
+                "shell",
+                "--restart",
+                word,
+                "--exit",
+                "clean",
+                "--at",
+                "1",
+            ],
+            &[("LJOS_SEAT", "alice")],
+        );
+        let said = text(&out);
+        assert!(!out.status.success(), "{word}\n{said}");
+        if named {
+            assert!(
+                said.contains(&format!(
+                    "restart {word}: permanent, transient, or temporary"
+                )),
+                "{word}\n{said}"
+            );
+        } else {
+            assert!(
+                said.contains("restart: permanent, transient, or temporary"),
+                "{word}\n{said}"
+            );
+            assert!(!said.contains(word), "{word}\n{said}");
+        }
     }
 }
 
@@ -813,7 +955,7 @@ fn impossible_as_of_dates_exit_2() {
         assert!(out.stdout.is_empty(), "{value}\n{said}");
         assert_eq!(
             one_line(&out.stderr),
-            format!("search: --as-of \"{value}\" is not a date; write YYYY-MM-DD or RFC 3339."),
+            "search: --as-of is not a date; write YYYY-MM-DD or RFC 3339.",
             "{value}\n{said}"
         );
     }

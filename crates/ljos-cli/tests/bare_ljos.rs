@@ -350,6 +350,70 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         "ljos: no command learnings. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
     ),
     (
+        &["LeSsOnS"],
+        "ljos: no command. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
+    ),
+    (
+        &["leSSOns"],
+        "ljos: no command. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
+    ),
+    (
+        &["LeArNiNgS"],
+        "ljos: no command. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
+    ),
+    (
+        &["help", "LeSsOnS"],
+        "ljos: no command. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
+    ),
+    (
+        &["LESSONS"],
+        "ljos: no command LESSONS. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
+    ),
+    (
+        &["IsSuEs"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["help", "IsSuEs"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["ToDo"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["iSsues"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["help", "iSsues"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["help", "ToDo"],
+        "ljos: no command, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.\n",
+    ),
+    (
+        &["file", "t", "Re-Run"],
+        "ljos: file got an extra word after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`.\n",
+    ),
+    (
+        &["file", "t", "RE-run"],
+        "ljos: file got an extra word after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`.\n",
+    ),
+    (
+        &["file", "t", "re-run"],
+        "ljos: file got the extra word re-run after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`.\n",
+    ),
+    (
+        &["help", "search-lessons"],
+        "ljos: no command search-lessons, and the closest is search, so run `ljos help search`.\n",
+    ),
+    (
+        &["completions", "ba-sh"],
+        "ljos: no shell ba-sh, and the closest is bash, so run `ljos completions bash`.\n",
+    ),
+    (
         &["Lessons"],
         "ljos: no command Lessons. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.\n",
     ),
@@ -387,7 +451,23 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
     ),
     (
         &["note_add", "the door sticks"],
-        "ljos: no command note_add, and the closest is note, so run `ljos note <value>`.\n",
+        "ljos: no command, and the closest is note, so run `ljos note <value>`.\n",
+    ),
+    (
+        &["ShoW", "demo-1"],
+        "ljos: no command, and the closest is show, so run `ljos show <value>`.\n",
+    ),
+    (
+        &["completions", "ba_sh"],
+        "ljos: no shell, and the closest is bash, so run `ljos completions bash`.\n",
+    ),
+    (
+        &["completions", "BaSh"],
+        "ljos: no shell, and the closest is bash, so run `ljos completions bash`.\n",
+    ),
+    (
+        &["help", "sho_w"],
+        "ljos: no command, and the closest is show, so run `ljos help show`.\n",
     ),
     (
         &["memorize", "cold metal"],
@@ -532,6 +612,25 @@ fn mistyped_commands_and_flags_print_one_line() {
     }
 }
 
+/// No usage line prints back a typed word that looks like a token.
+#[test]
+fn a_token_like_typed_word_is_never_printed_back() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, word) in [
+        (&["tok_live_secret"][..], "tok_live_secret"),
+        (&["ghp-AbCdEfGhIjKlMnOpQrSt"], "ghp-AbCdEfGhIjKlMnOpQrSt"),
+        (&["completions", "ba_sh"], "ba_sh"),
+        (&["help", "tok_live_secret"], "tok_live_secret"),
+        (&["help", "ShoW"], "ShoW"),
+        (&["searchsearchsearchsearchs"], "searchsearchsearchsearchs"),
+    ] {
+        let out = run(dir.path(), args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(!said.contains(word), "{args:?}\n{said}");
+    }
+}
+
 /// A `--since` the digest cannot read names the forms it takes and exits 2.
 #[test]
 fn a_since_the_digest_cannot_read_names_the_forms() {
@@ -585,6 +684,30 @@ fn file_refuses_a_type_it_does_not_know() {
         let out = run(dir.path(), &["file", "-t", kind, "Pick a codec"], &tracker);
         let said = text(&out);
         assert!(!said.contains("is not a type"), "{kind}: {said}");
+    }
+}
+
+/// A type that is not a plain word is refused without printing it back.
+#[test]
+fn file_does_not_print_a_type_that_is_not_a_plain_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("no-tracker");
+    let tracker = [
+        ("VISSUE_ROOT", empty.to_str().unwrap()),
+        ("VISSUE_NO_ROUTE", "1"),
+    ];
+    for (flag, kind) in [
+        ("-t", "tok_live_secret"),
+        ("--type", "ghp-AbCdEfGhIjKlMnOpQrSt"),
+        ("-t", "search-search-search-abcd"),
+    ] {
+        let out = run(dir.path(), &["file", flag, kind, "Pick a codec"], &tracker);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{kind}\n{said}");
+        assert!(out.stdout.is_empty(), "{kind}\n{said}");
+        let line = String::from_utf8_lossy(&out.stderr);
+        assert!(line.starts_with("file: that word is not a type"), "{said}");
+        assert!(!said.contains(kind), "{said}");
     }
 }
 
