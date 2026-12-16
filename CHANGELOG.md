@@ -10,6 +10,66 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.2.2 (2026-12-16)
+
+### Fixes
+
+- Offload blocking `ljos-mcp` tool handlers onto `tool_bound::blocking`
+  while preserving call seat, conversation, and session bindings, key MCP
+  call ordering per seat/session lane so distinct seats do not serialize
+  behind one another, reuse pooled `packsetd` HTTP keep-alive connections
+  with a half-open circuit breaker, add exponential retry backoff for
+  deterministic note-queue mismatches, and memoize habitat binary version
+  probes by `(mtime, size, ino)`.
+- A tracker command that started and then stalled past its wait now has
+  its ticket read back before the retry.
+  A `release`, `update`, `close` or `cancel` that already landed does
+  not run a second time.
+  When the ticket cannot show whether the write landed, ljos stops and
+  says to check `ljos show ID` instead of running it again.
+- The lines for a mistyped command, a `help` topic, a shell, a lessons
+  or issues word, a file type, a hook runner, a proposals status, a
+  search date, a calibrate method and a supervise restart or exit kind
+  now name a typed word only when it is letters and `-`, in one case,
+  and at most 24 bytes.
+  So `tok_live_secret`, `ghp-AbCd...` and a date are no longer repeated.
+  A type line says `that word`, and the other lines leave the word out.
+  A plain word such as `bogus` or `ba-sh` is still named.
+  Some other value lines still repeat what was typed.
+- The lines for a mistyped flag name, `supervise --failures`,
+  `reap --idle`, the seat, group or id of `send`, `reply` and `note`,
+  `finish --status`, a playbook, workflow or persona runner name now
+  name a typed word only when it is plain.
+  So `ljos search --tok_live_secret` no longer repeats the flag.
+  A plain word such as `--josn`, `6h` or `bob` is still named.
+  Other value lines still repeat what was typed.
+- `ljos file t ""` and `ljos file -- t -- x` now name the extra word and
+  a line that moves it to `--body`.
+  The first used to print clap's raw error.
+  The second named a flag that was never typed.
+  `block` no longer takes a dash word after `--` as a ticket id.
+  `ljos mesh upp -- x` names `ljos help mesh up` in place of a line that
+  does not run.
+
+### Documentation
+
+- ljos reads the ticket back before it tries a stalled tracker write
+  again.
+  The troubleshooting guide now says so, and says what a write that
+  cannot be read back does.
+
+### Miscellaneous
+
+- Six timing tests now allow a slow runner more time over the wait.
+  They still fail if the wait runs to its longer fallback.
+- Tests now check that a typed word or id with a letter or digit outside
+  ASCII is never named back.
+  `ljos search --café` and a flag with a Cyrillic letter print `<flag>`.
+- Tests now check whether each late tracker stop killed its child.
+  They also check that a late claim already on the ticket is not run
+  again, and that a retry ending right at its budget still runs.
+
+
 ## 1.2.1 (2026-12-16)
 
 ### Fixes

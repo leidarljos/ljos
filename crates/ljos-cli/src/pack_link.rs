@@ -8,10 +8,10 @@
 //! refusals and the call that carries the token are three sockets in a row;
 //! the proof is not kept for a later call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use packset_client::{Error, Hit};
@@ -123,22 +123,235 @@ fn note_carried(addr: SocketAddr, carried: bool) {
     });
 }
 
-fn slots() -> &'static Mutex<HashMap<SocketAddr, Arc<Mutex<Slot>>>> {
-    static SLOTS: OnceLock<Mutex<HashMap<SocketAddr, Arc<Mutex<Slot>>>>> = OnceLock::new();
+const MAX_IDLE_SLOTS_PER_ADDR: usize = 8;
+const PROOF_TTL: Duration = Duration::from_secs(60);
+const CIRCUIT_THRESHOLD: u32 = 3;
+const CIRCUIT_OPEN_FOR: Duration = Duration::from_secs(2);
+
+fn slot_pool() -> &'static Mutex<HashMap<SocketAddr, VecDeque<Slot>>> {
+    static SLOTS: OnceLock<Mutex<HashMap<SocketAddr, VecDeque<Slot>>>> = OnceLock::new();
     SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn slot_for(addr: SocketAddr) -> Arc<Mutex<Slot>> {
-    let mut map = slots().lock().unwrap_or_else(|p| p.into_inner());
-    map.entry(addr)
-        .or_insert_with(|| {
-            Arc::new(Mutex::new(Slot {
+struct SlotLease {
+    addr: SocketAddr,
+    slot: Option<Slot>,
+}
+
+impl SlotLease {
+    fn checkout(addr: SocketAddr) -> Self {
+        let slot = slot_pool()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&addr)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(Slot {
                 stream: None,
                 proven: false,
                 token_tag: 0,
-            }))
-        })
-        .clone()
+            });
+        Self {
+            addr,
+            slot: Some(slot),
+        }
+    }
+}
+
+impl std::ops::Deref for SlotLease {
+    type Target = Slot;
+
+    fn deref(&self) -> &Self::Target {
+        self.slot.as_ref().expect("slot lease held")
+    }
+}
+
+impl std::ops::DerefMut for SlotLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.slot.as_mut().expect("slot lease held")
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        if slot.stream.is_none() {
+            return;
+        }
+        let mut pools = slot_pool().lock().unwrap_or_else(|p| p.into_inner());
+        let idle = pools.entry(self.addr).or_default();
+        if idle.len() < MAX_IDLE_SLOTS_PER_ADDR {
+            idle.push_back(slot);
+        }
+    }
+}
+
+type ProvenCache = HashMap<(SocketAddr, u64), (Instant, u64)>;
+
+fn proven_cache() -> &'static Mutex<ProvenCache> {
+    static PROVEN: OnceLock<Mutex<ProvenCache>> = OnceLock::new();
+    PROVEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn listen_inode(addr: SocketAddr) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    let me = std::fs::metadata("/proc/self").ok()?.uid();
+    let port = addr.port();
+    let tables = if addr.is_ipv6() {
+        ["/proc/net/tcp6", "/proc/net/tcp"]
+    } else {
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+    };
+    let mut found: Option<u64> = None;
+    for table in tables {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let Some(local) = fields.nth(1) else {
+                continue;
+            };
+            let Some(state) = fields.nth(1) else {
+                continue;
+            };
+            if state != "0A" {
+                continue;
+            }
+            let Some(hex) = local.rsplit(':').next() else {
+                continue;
+            };
+            if u16::from_str_radix(hex, 16).ok() != Some(port) {
+                continue;
+            }
+            let uid = fields.nth(3).and_then(|v| v.parse::<u32>().ok())?;
+            let inode = fields.nth(1).and_then(|v| v.parse::<u64>().ok())?;
+            if uid != me || inode == 0 {
+                return None;
+            }
+            if let Some(prev) = found {
+                if prev != inode {
+                    return None;
+                }
+            } else {
+                found = Some(inode);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listen_inode(_addr: SocketAddr) -> Option<u64> {
+    None
+}
+
+fn proof_cached(addr: SocketAddr, tag: u64) -> bool {
+    let cached = {
+        let mut map = proven_cache().lock().unwrap_or_else(|p| p.into_inner());
+        match map.get(&(addr, tag)).copied() {
+            Some((proven_at, inode)) if proven_at.elapsed() < PROOF_TTL => Some(inode),
+            Some(_) => {
+                map.remove(&(addr, tag));
+                None
+            }
+            None => None,
+        }
+    };
+    let Some(expected_inode) = cached else {
+        return false;
+    };
+    if listen_inode(addr) == Some(expected_inode) {
+        true
+    } else {
+        invalidate_proof(addr);
+        false
+    }
+}
+
+fn record_proof(addr: SocketAddr, tag: u64) {
+    let Some(inode) = listen_inode(addr) else {
+        return;
+    };
+    proven_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((addr, tag), (Instant::now(), inode));
+}
+
+fn invalidate_proof(addr: SocketAddr) {
+    proven_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(key_addr, _), _| *key_addr != addr);
+}
+
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    last_kind: std::io::ErrorKind,
+}
+
+fn circuits() -> &'static Mutex<HashMap<SocketAddr, CircuitState>> {
+    static CIRCUITS: OnceLock<Mutex<HashMap<SocketAddr, CircuitState>>> = OnceLock::new();
+    CIRCUITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn reset_circuits() {
+    circuits().lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+fn circuit_open_error(addr: SocketAddr) -> Option<std::io::Error> {
+    let mut map = circuits().lock().unwrap_or_else(|p| p.into_inner());
+    let state = map.get_mut(&addr)?;
+    let until = state.open_until?;
+    if Instant::now() < until {
+        return Some(match state.last_kind {
+            std::io::ErrorKind::ConnectionRefused => std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused (pack circuit open)",
+            ),
+            _ => std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out"),
+        });
+    }
+    state.open_until = None;
+    None
+}
+
+fn circuit_record_failure(addr: SocketAddr, err: &std::io::Error) {
+    let kind = err.kind();
+    if !matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return;
+    }
+    let mut map = circuits().lock().unwrap_or_else(|p| p.into_inner());
+    let state = map.entry(addr).or_insert(CircuitState {
+        consecutive_failures: 0,
+        open_until: None,
+        last_kind: kind,
+    });
+    state.last_kind = kind;
+    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+    if state.consecutive_failures >= CIRCUIT_THRESHOLD {
+        state.open_until = Some(Instant::now() + CIRCUIT_OPEN_FOR);
+    }
+}
+
+fn circuit_record_success(addr: SocketAddr) {
+    let mut map = circuits().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(state) = map.get_mut(&addr) {
+        state.consecutive_failures = 0;
+        state.open_until = None;
+    }
 }
 
 fn load_token() -> Option<String> {
@@ -167,32 +380,40 @@ fn nonce() -> Option<String> {
 }
 
 fn pin(url: &Url) -> Option<SocketAddr> {
-    let host = url.host_str()?;
     let port = url.port_or_known_default()?;
-    if !crate::tool_bound::armed() {
-        return (host, port).to_socket_addrs().ok()?.next();
-    }
-    let left = crate::wall_left().unwrap_or(Duration::from_millis(1));
-    if left.is_zero() {
-        crate::tool_bound::note("packsetd");
-        crate::tool_bound::mark_failed("packsetd timed out");
-        return None;
-    }
-    let host = host.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let found = (host.as_str(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next());
-        let _ = tx.send(found);
-    });
-    match rx.recv_timeout(left) {
-        Ok(addr) => addr,
-        Err(_) => {
-            crate::tool_bound::note("packsetd");
-            crate::tool_bound::mark_failed("packsetd timed out");
-            None
+    match url.host()? {
+        url::Host::Ipv4(ip) => Some(SocketAddr::from((ip, port))),
+        url::Host::Ipv6(ip) => Some(SocketAddr::from((ip, port))),
+        url::Host::Domain(host) => {
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                return Some(SocketAddr::from((ip, port)));
+            }
+            if !crate::tool_bound::armed() {
+                return (host, port).to_socket_addrs().ok()?.next();
+            }
+            let left = crate::wall_left().unwrap_or(Duration::from_millis(1));
+            if left.is_zero() {
+                crate::tool_bound::note("packsetd");
+                crate::tool_bound::mark_failed("packsetd timed out");
+                return None;
+            }
+            let host = host.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let found = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut addrs| addrs.next());
+                let _ = tx.send(found);
+            });
+            match rx.recv_timeout(left) {
+                Ok(addr) => addr,
+                Err(_) => {
+                    crate::tool_bound::note("packsetd");
+                    crate::tool_bound::mark_failed("packsetd timed out");
+                    None
+                }
+            }
         }
     }
 }
@@ -1154,6 +1375,11 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
         return Err(budget_spent());
     }
     let was_spent = clock_already_spent();
+    if !was_spent {
+        if let Some(err) = circuit_open_error(addr) {
+            return Err(err);
+        }
+    }
     let started = Instant::now();
     let result = connect_once(addr, timeout);
     // A connect that returns a socket is the pack accepting. Time spent
@@ -1161,6 +1387,9 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     // A connect that never finishes is remembered, so the next read does
     // not wait the budget out again.
     if let Err(err) = &result {
+        if !was_spent {
+            circuit_record_failure(addr, err);
+        }
         // A short connect cap used to mark the pack quiet while the call
         // still had time, so the write behind a listing never opened a
         // socket. Quiet starts once this clock is spent.
@@ -1903,8 +2132,7 @@ impl PacksetClient {
         // interactive command under 5s across every socket of the call.
         // A restart does not start the budget over.
         let _budget = PackClock::enter(timeout);
-        let slot = slot_for(addr);
-        let mut live = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut live = SlotLease::checkout(addr);
         // One dead socket is not a down writer. packsetd restarts on the
         // same port, and the next bytes on the old socket fail. Open a new
         // one and send the call again, inside the same budget.
@@ -1939,6 +2167,7 @@ impl PacksetClient {
                     Ok(stream) => live.stream = Some(stream),
                     Err(err) => {
                         live.proven = false;
+                        invalidate_proof(addr);
                         note_carried(addr, false);
                         return Err(Error::Io(err));
                     }
@@ -1963,6 +2192,7 @@ impl PacksetClient {
                     let stale = had && !revived && !io_is_quiet(&err);
                     live.stream = None;
                     live.proven = false;
+                    invalidate_proof(addr);
                     note_carried(addr, false);
                     if stale {
                         revived = true;
@@ -1971,7 +2201,11 @@ impl PacksetClient {
                     return Err(Error::Io(err));
                 }
             };
+            circuit_record_success(addr);
             let trusted = carried.is_some();
+            if trusted && matches!(raw.status, 401 | 403) {
+                invalidate_proof(addr);
+            }
             note_carried(addr, trusted);
             if trusted && live.stream.is_some() {
                 live.proven = true;
@@ -1993,6 +2227,9 @@ impl PacksetClient {
         if live.proven && live.stream.is_some() {
             return Ok(Gate::Send);
         }
+        if proof_cached(addr, live.token_tag) {
+            return Ok(Gate::Send);
+        }
         live.proven = false;
         let (Some(id), Some(bogus)) = (nonce(), nonce()) else {
             return Err(Error::Io(std::io::Error::other(
@@ -2006,7 +2243,10 @@ impl PacksetClient {
         let mut restarts = 0u8;
         loop {
             if live.stream.is_none() {
-                live.stream = Some(connect(addr, timeout).map_err(Error::Io)?);
+                live.stream = Some(connect(addr, timeout).map_err(|err| {
+                    invalidate_proof(addr);
+                    Error::Io(err)
+                })?);
                 live.proven = false;
             }
             let shown = if stage == 0 {
@@ -2030,6 +2270,7 @@ impl PacksetClient {
                 Err(err) => {
                     live.stream = None;
                     live.proven = false;
+                    invalidate_proof(addr);
                     // A silent writer is the answer. Another socket would
                     // wait the budget out again, and three of those is a
                     // minute and a half. A closed socket may be tried
@@ -2046,17 +2287,20 @@ impl PacksetClient {
                     continue;
                 }
             };
+            circuit_record_success(addr);
             // A shed or a passed deadline is the answer. The call is not sent.
             if raw.status == 503 || raw.status == 408 {
                 return Ok(Gate::Busy(raw));
             }
             if raw.status != 401 {
+                invalidate_proof(addr);
                 return Ok(Gate::Bare);
             }
             if stage == 0 {
                 stage = 1;
                 continue;
             }
+            record_proof(addr, live.token_tag);
             return Ok(Gate::Send);
         }
     }

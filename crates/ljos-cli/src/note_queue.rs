@@ -75,10 +75,40 @@ pub struct Queued {
     /// before this field. The drain posts this body when it is an object.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub body: Value,
+    /// Earliest unix second when a deterministic-mismatch wait should be
+    /// tried again. Absent on lines written before this field and on rows
+    /// that have not hit a deterministic mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<u64>,
+    /// Number of deterministic-mismatch waits recorded for this row.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wait_count: u32,
 }
 
 fn is_false(flag: &bool) -> bool {
     !*flag
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// Cooldown in seconds before re-posting a queued row whose previous send
+/// returned a different atom than the queued row.
+const DETERMINISTIC_WAIT_COOLDOWN_SECS: u64 = 300;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether `reason` is a deterministic mismatch where the pack already
+/// holds a different atom for the same key and immediate retries repeat
+/// the same answer.
+#[must_use]
+pub(crate) fn is_deterministic_mismatch(reason: &str) -> bool {
+    reason.contains("not this queued lesson")
 }
 
 impl Queued {
@@ -414,8 +444,20 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
         return Ok(done);
     }
     drop(held);
+    let now = now_unix_secs();
     let mut finished = Vec::with_capacity(notes.len());
+    let mut backoff_updates: Vec<(&Queued, u32, u64)> = Vec::new();
+    let mut skipped_cooldown = false;
     for note in &notes {
+        if note.next_retry_at.is_some_and(|until| until > now) {
+            skipped_cooldown = true;
+            if done.waiting_on.is_none() {
+                done.waiting_on = Some(
+                    "waiting for cooldown after atom mismatch (not this queued lesson)".into(),
+                );
+            }
+            continue;
+        }
         match send(note) {
             Sent::Kept(id) => {
                 done.kept.push((note.issue.clone(), id));
@@ -426,17 +468,32 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
                 finished.push(note);
             }
             Sent::Wait(why) => {
+                if is_deterministic_mismatch(&why) {
+                    let count = note.wait_count.saturating_add(1);
+                    let until = now.saturating_add(DETERMINISTIC_WAIT_COOLDOWN_SECS);
+                    backoff_updates.push((note, count, until));
+                }
                 if done.waiting_on.is_none() {
                     done.waiting_on = Some(why);
                 }
             }
         }
     }
+    if skipped_cooldown && finished.is_empty() && backoff_updates.is_empty() && unread.is_empty() {
+        done.left = notes.len();
+        return Ok(done);
+    }
     let _held = lock(dir);
     let (mut rest, unread) = read_split(dir);
     for note in finished {
         if let Some(at) = rest.iter().position(|row| row.same(note)) {
             rest.remove(at);
+        }
+    }
+    for (note, count, until) in backoff_updates {
+        if let Some(row) = rest.iter_mut().find(|row| row.same(note)) {
+            row.wait_count = count;
+            row.next_retry_at = Some(until);
         }
     }
     done.left = rest.len();
@@ -505,6 +562,8 @@ mod tests {
             valid_from: String::new(),
             valid_to: String::new(),
             body: Value::Null,
+            next_retry_at: None,
+            wait_count: 0,
         }
     }
 
@@ -923,5 +982,39 @@ mod tests {
         .unwrap();
         assert_eq!(done.kept, [("p-1".to_string(), "id".to_string())]);
         assert!(pending_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn deterministic_mismatch_cools_down_without_re_sending() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = dir("mismatch-cooldown");
+        push_in(&dir, note("p-1", "different row")).unwrap();
+        let mut calls = 0usize;
+        let first = drain_in(&dir, |_| {
+            calls += 1;
+            Sent::Wait(
+                "memory: the pack returned a1, and that atom is not this queued lesson, so the row stays queued."
+                    .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first.left, 1);
+        let rows = pending_in(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].wait_count, 1);
+        assert!(rows[0].next_retry_at.is_some());
+
+        let second = drain_in(&dir, |_| {
+            calls += 1;
+            Sent::Kept("should-not-run".into())
+        })
+        .unwrap();
+        assert_eq!(calls, 1, "second drain inside cooldown must skip send");
+        assert_eq!(second.left, 1);
+        assert!(second
+            .waiting_on
+            .as_deref()
+            .is_some_and(|w| w.contains("not this queued lesson")));
     }
 }

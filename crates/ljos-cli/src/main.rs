@@ -4289,8 +4289,8 @@ fn claims_command_end(typed: &[String]) -> usize {
 
 /// The line for `--mine` or `--stale` given with a word that goes to
 /// `vissue claims`. It names the first word of `typed` after the `claims`
-/// command that is not a flag of ljos's own: `--agent` as typed, a flag vissue
-/// takes as one passed to vissue, and anything else as the words passed.
+/// command that is not a flag of ljos's own: `--agent` as typed, a flag
+/// vissue takes as one passed to vissue, and anything else as the words passed.
 /// A `--` in the place of the value of `--days` ends the scan, as it
 /// does in the scan of `claims_flag_sentence`.
 fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
@@ -6257,6 +6257,9 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Mcp { .. }
             | Cmd::Completions { .. }
             | Cmd::Doctor { .. }
+            | Cmd::Seat { .. }
+            | Cmd::Ready(_)
+            | Cmd::List(_)
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
             | Cmd::Init { .. }

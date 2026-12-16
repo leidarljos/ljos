@@ -2656,161 +2656,168 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<Json<SearchPage>, McpError> {
-        let min_score = match args.min_score {
-            None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
-            Some(score) if score.is_finite() && score >= 0.0 => score,
-            Some(_) => {
-                return Err(refused(anyhow::anyhow!(
-                    "search: min_score takes a number from 0 up."
-                )));
-            }
-        };
-        let project = match args
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            Some(name) => Some(ljos_cli::require_known_project(name).map_err(refused)?),
-            None => None,
-        };
-        let fetch = if project.is_some() {
-            ljos_cli::valid_fetch(10)
-        } else {
-            10
-        };
-        // The same line `ljos search` appends, under the seat this call
-        // already resolved.
-        ljos_cli::log_recall("search", &args.query);
-        // The busy wait already ran inside the search. A pack that stays
-        // busy falls back to words, and the reading is one line that names
-        // this query. A pack that is still starting keeps its own line.
-        let again = search_command(&args.query);
-        let mut busy_fallback = false;
-        let (mut hits, fault) = if args
-            .as_of
-            .as_deref()
-            .is_some_and(|at| !at.trim().is_empty())
-        {
-            match packset_search_as_of(&args.query, fetch, args.as_of.as_deref(), false) {
-                Ok(hits) => (hits, None),
-                Err(err) if ljos_cli::is_memory_starting(&err) => return Err(refused(err)),
-                Err(err) if ljos_cli::is_reported_busy(&err) || search_can_wait(&err) => {
-                    busy_fallback = true;
-                    (Vec::new(), None)
+        let server = self.clone();
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<SearchPage>, McpError> {
+            let min_score = match args.min_score {
+                None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
+                Some(score) if score.is_finite() && score >= 0.0 => score,
+                Some(_) => {
+                    return Err(refused(anyhow::anyhow!(
+                        "search: min_score takes a number from 0 up."
+                    )));
                 }
-                Err(err) => return Err(refused(err)),
+            };
+            let project = match args
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => Some(ljos_cli::require_known_project(name).map_err(refused)?),
+                None => None,
+            };
+            let fetch = if project.is_some() {
+                ljos_cli::valid_fetch(10)
+            } else {
+                10
+            };
+            // The same line `ljos search` appends, under the seat this call
+            // already resolved.
+            ljos_cli::log_recall("search", &args.query);
+            // The busy wait already ran inside the search. A pack that stays
+            // busy falls back to words, and the reading is one line that names
+            // this query. A pack that is still starting keeps its own line.
+            let again = search_command(&args.query);
+            let mut busy_fallback = false;
+            let (mut hits, fault) = if args
+                .as_of
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty())
+            {
+                match packset_search_as_of(&args.query, fetch, args.as_of.as_deref(), false) {
+                    Ok(hits) => (hits, None),
+                    Err(err) if ljos_cli::is_memory_starting(&err) => return Err(refused(err)),
+                    Err(err) if ljos_cli::is_reported_busy(&err) || search_can_wait(&err) => {
+                        busy_fallback = true;
+                        (Vec::new(), None)
+                    }
+                    Err(err) => return Err(refused(err)),
+                }
+            } else {
+                match search_ranked(&args.query, fetch) {
+                    Ok(hits) => (hits, None),
+                    Err(err) => {
+                        // A writer that is not running keeps its own refusal: it
+                        // names the command that starts it.
+                        let state = ljos_cli::degraded::of_error(&err)
+                            .filter(|state| *state != ljos_cli::degraded::State::Down)
+                            .or_else(|| {
+                                search_can_wait(&err).then_some(ljos_cli::degraded::State::Busy)
+                            });
+                        match state {
+                            Some(state) => (
+                                ljos_cli::search_by_words(&args.query, fetch),
+                                Some(state.line().to_string()),
+                            ),
+                            None => return Err(refused(err)),
+                        }
+                    }
+                }
+            };
+            let lexical = !ljos_cli::carries_cosine(&hits);
+            // The pack's fused order stands, with or without a cosine. A
+            // dated read is the pack as it stood and is not filtered again.
+            if args.as_of.as_deref().is_none_or(|at| at.trim().is_empty()) {
+                refine_default_hits(&mut hits, &args.query, false);
             }
-        } else {
-            match search_ranked(&args.query, fetch) {
-                Ok(hits) => (hits, None),
-                Err(err) => {
-                    // A writer that is not running keeps its own refusal: it
-                    // names the command that starts it.
-                    let state = ljos_cli::degraded::of_error(&err)
-                        .filter(|state| *state != ljos_cli::degraded::State::Down)
-                        .or_else(|| {
-                            search_can_wait(&err).then_some(ljos_cli::degraded::State::Busy)
-                        });
-                    match state {
-                        Some(state) => (
-                            ljos_cli::search_by_words(&args.query, fetch),
-                            Some(state.line().to_string()),
-                        ),
-                        None => return Err(refused(err)),
+            let unrelated = if lexical {
+                false
+            } else {
+                ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
+            };
+            let dated = args
+                .as_of
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty());
+            let mut reordered = false;
+            if project.is_some() && !dated {
+                reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
+            }
+            ljos_cli::conceal_search_noise(&mut hits, false);
+            if let Some(name) = project.as_deref() {
+                ljos_cli::keep_project(&mut hits, name);
+            }
+            let emptied =
+                ljos_cli::word_rank::apply_relevance_floor(&mut hits, &args.query, min_score);
+            if project.is_some() {
+                hits.truncate(10);
+            }
+            note_lookups(&hits);
+            let id_space = ljos_cli::search_id_space(&hits);
+            let id_refs: Vec<&str> = id_space.iter().map(String::as_str).collect();
+            let now = args.as_of.clone().unwrap_or_else(now_utc);
+            let mine = seat_name();
+            let waiting = fault.is_some() || busy_fallback;
+            let mut reading = if busy_fallback {
+                busy_reading()
+            } else if let Some(line) = fault {
+                line
+            } else if emptied {
+                ljos_cli::word_rank::no_relevant_line(&args.query)
+            } else if hits.is_empty() && unrelated {
+                ljos_cli::NOTHING_RELEVANT.trim().to_string()
+            } else if hits.is_empty() && ljos_cli::nothing_stored() {
+                empty_store_concrete(&args.query)
+            } else if hits.is_empty() {
+                ljos_cli::scan::nothing_matched_line(&args.query)
+            } else {
+                mcp_search_reading(
+                    hits.len(),
+                    mcp_seat_ahead(project.is_some(), dated, reordered),
+                )
+                .to_string()
+            };
+            if !busy_fallback {
+                if let Some(ranking) = ljos_cli::ranking_now() {
+                    let line = ljos_cli::search_rank_for_person(&ljos_cli::search_rank_line(
+                        &ranking, &hits,
+                    ));
+                    let note = server.search_rank_note(&line);
+                    if note.contains("encoder not installed") && !reading.contains(note.as_str()) {
+                        reading = format!("{note}\n{reading}");
                     }
                 }
             }
-        };
-        let lexical = !ljos_cli::carries_cosine(&hits);
-        // The pack's fused order stands, with or without a cosine. A
-        // dated read is the pack as it stood and is not filtered again.
-        if args.as_of.as_deref().is_none_or(|at| at.trim().is_empty()) {
-            refine_default_hits(&mut hits, &args.query, false);
-        }
-        let unrelated = if lexical {
-            false
-        } else {
-            ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
-        };
-        let dated = args
-            .as_of
-            .as_deref()
-            .is_some_and(|at| !at.trim().is_empty());
-        let mut reordered = false;
-        if project.is_some() && !dated {
-            reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
-        }
-        ljos_cli::conceal_search_noise(&mut hits, false);
-        if let Some(name) = project.as_deref() {
-            ljos_cli::keep_project(&mut hits, name);
-        }
-        let emptied = ljos_cli::word_rank::apply_relevance_floor(&mut hits, &args.query, min_score);
-        if project.is_some() {
-            hits.truncate(10);
-        }
-        note_lookups(&hits);
-        let id_space = ljos_cli::search_id_space(&hits);
-        let id_refs: Vec<&str> = id_space.iter().map(String::as_str).collect();
-        let now = args.as_of.clone().unwrap_or_else(now_utc);
-        let mine = seat_name();
-        let waiting = fault.is_some() || busy_fallback;
-        let mut reading = if busy_fallback {
-            busy_reading()
-        } else if let Some(line) = fault {
-            line
-        } else if emptied {
-            ljos_cli::word_rank::no_relevant_line(&args.query)
-        } else if hits.is_empty() && unrelated {
-            ljos_cli::NOTHING_RELEVANT.trim().to_string()
-        } else if hits.is_empty() && ljos_cli::nothing_stored() {
-            empty_store_concrete(&args.query)
-        } else if hits.is_empty() {
-            ljos_cli::scan::nothing_matched_line(&args.query)
-        } else {
-            mcp_search_reading(
-                hits.len(),
-                mcp_seat_ahead(project.is_some(), dated, reordered),
-            )
-            .to_string()
-        };
-        if !busy_fallback {
-            if let Some(ranking) = ljos_cli::ranking_now() {
-                let line =
-                    ljos_cli::search_rank_for_person(&ljos_cli::search_rank_line(&ranking, &hits));
-                let note = self.search_rank_note(&line);
-                if note.contains("encoder not installed") && !reading.contains(note.as_str()) {
-                    reading = format!("{note}\n{reading}");
+            if !waiting {
+                if let Some(note) = ljos_cli::search_token_note() {
+                    reading.push('\n');
+                    reading.push_str(note);
                 }
             }
-        }
-        if !waiting {
-            if let Some(note) = ljos_cli::search_token_note() {
-                reading.push('\n');
-                reading.push_str(note);
+            let mut cut = false;
+            let rows: Vec<HitRow> = hits
+                .into_iter()
+                .map(|h| HitRow {
+                    label: kind_label(&h),
+                    id: ljos_cli::search_hit_id(&h.kind, h.id.as_deref(), &id_refs),
+                    kind: h.kind,
+                    text: capped_row(&h.text, &mut cut),
+                    score: ljos_cli::word_rank::printed_score(h.score),
+                    age: age_of(h.ts.as_deref(), &now),
+                    from: other_seat(&h.entities, &mine),
+                    ts: h.ts,
+                })
+                .collect();
+            if cut && !waiting {
+                if !reading.is_empty() {
+                    reading.push(' ');
+                }
+                reading.push_str(&format!("A row was cut, so run `{again}`."));
             }
-        }
-        let mut cut = false;
-        let rows: Vec<HitRow> = hits
-            .into_iter()
-            .map(|h| HitRow {
-                label: kind_label(&h),
-                id: ljos_cli::search_hit_id(&h.kind, h.id.as_deref(), &id_refs),
-                kind: h.kind,
-                text: capped_row(&h.text, &mut cut),
-                score: ljos_cli::word_rank::printed_score(h.score),
-                age: age_of(h.ts.as_deref(), &now),
-                from: other_seat(&h.entities, &mine),
-                ts: h.ts,
-            })
-            .collect();
-        if cut && !waiting {
-            if !reading.is_empty() {
-                reading.push(' ');
-            }
-            reading.push_str(&format!("A row was cut, so run `{again}`."));
-        }
-        Ok(Json(SearchPage { reading, rows }))
+            Ok(Json(SearchPage { reading, rows }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("search: {e}"), None))?
     }
 
     #[tool(
@@ -3198,8 +3205,12 @@ impl LjosServer {
                     argv.push(v.into());
                 }
             }
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            return habitat("ljos", &refs);
+            return ljos_cli::tool_bound::blocking(move || {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                habitat("ljos", &refs)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?;
         }
         let raw_issue = args.issue.clone();
         let note = args.text.clone();
@@ -3226,19 +3237,24 @@ impl LjosServer {
         match issue {
             // Past a tracker note's caps the text goes on stdin, which has
             // no per-argument limit, and is kept whole as a long note.
-            Some(issue) => match ljos_cli::note_overflow(&note) {
-                Some(why) => {
-                    let out = ljos_cli::run_fed("ljos", &["note", &issue, "--file", "-"], &note)
-                        .map_err(refused)?;
-                    let Json(mut kept) = said(out);
-                    kept.text = format!(
-                        "note: {why}, so it is kept as a long note beside the ticket\n{}",
-                        kept.text
-                    );
-                    Ok(Json(kept))
-                }
-                None => habitat("ljos", &["note", &issue, &note]),
-            },
+            Some(issue) => {
+                ljos_cli::tool_bound::blocking(move || match ljos_cli::note_overflow(&note) {
+                    Some(why) => {
+                        let out =
+                            ljos_cli::run_fed("ljos", &["note", &issue, "--file", "-"], &note)
+                                .map_err(refused)?;
+                        let Json(mut kept) = said(out);
+                        kept.text = format!(
+                            "note: {why}, so it is kept as a long note beside the ticket\n{}",
+                            kept.text
+                        );
+                        Ok(Json(kept))
+                    }
+                    None => habitat("ljos", &["note", &issue, &note]),
+                })
+                .await
+                .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?
+            }
             None => Ok(Json(Said {
                 text: format!("label unattached-note: {}\n", ljos_cli::NOTE_WITHOUT_TICKET),
                 aside: None,
@@ -3297,20 +3313,24 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<IssueArgs>,
     ) -> Result<Json<Said>, McpError> {
-        ljos_cli::log_recall("recall", &args.issue);
-        // The same answer as `ljos recall`: the tracker's working set, then
-        // the memories on the issue, then code context when a graphify
-        // graph is present. `LJOS_GRAPHIFY=off` leaves that section out.
-        let mut said = ljos_cli::tracker_recall(&args.issue, TOOL_WIDTH)
-            .map(said)
-            .map_err(refused)?;
-        said.0
-            .text
-            .push_str(&ljos_cli::recall_for_command(&args.issue, TOOL_WIDTH).map_err(refused)?);
-        said.0
-            .text
-            .push_str(&ljos_cli::graphify::recall_section(&args.issue, TOOL_WIDTH));
-        Ok(said)
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            ljos_cli::log_recall("recall", &args.issue);
+            // The same answer as `ljos recall`: the tracker's working set, then
+            // the memories on the issue, then code context when a graphify
+            // graph is present. `LJOS_GRAPHIFY=off` leaves that section out.
+            let mut said = ljos_cli::tracker_recall(&args.issue, TOOL_WIDTH)
+                .map(said)
+                .map_err(refused)?;
+            said.0
+                .text
+                .push_str(&ljos_cli::recall_for_command(&args.issue, TOOL_WIDTH).map_err(refused)?);
+            said.0
+                .text
+                .push_str(&ljos_cli::graphify::recall_section(&args.issue, TOOL_WIDTH));
+            Ok(said)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("recall: {e}"), None))?
     }
 
     #[tool(
@@ -3325,9 +3345,13 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ShowArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let text = ljos_cli::show_issue(&args.issue, args.all.unwrap_or(false), TOOL_WIDTH)
-            .map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let text = ljos_cli::show_issue(&args.issue, args.all.unwrap_or(false), TOOL_WIDTH)
+                .map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("show: {e}"), None))?
     }
 
     #[tool(
@@ -3342,16 +3366,20 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ReadyArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let all = args.all.unwrap_or(false);
-        if all && args.limit.is_some() {
-            return Err(refused(anyhow::anyhow!(
-                "ready: pass limit or all, not both"
-            )));
-        }
-        let text =
-            ljos_cli::ready_view(args.project.as_deref(), false, args.limit, all, TOOL_WIDTH)
-                .map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let all = args.all.unwrap_or(false);
+            if all && args.limit.is_some() {
+                return Err(refused(anyhow::anyhow!(
+                    "ready: pass limit or all, not both"
+                )));
+            }
+            let text =
+                ljos_cli::ready_view(args.project.as_deref(), false, args.limit, all, TOOL_WIDTH)
+                    .map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("ready: {e}"), None))?
     }
 
     #[tool(
@@ -3366,9 +3394,13 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<IssueArgs>,
     ) -> Result<Json<Said>, McpError> {
-        ljos_cli::panel_gate::note_tracker_read(&args.issue);
-        let text = timeline(&args.issue, 60, TOOL_WIDTH).map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            ljos_cli::panel_gate::note_tracker_read(&args.issue);
+            let text = timeline(&args.issue, 60, TOOL_WIDTH).map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("timeline: {e}"), None))?
     }
 
     #[tool(
@@ -3532,51 +3564,60 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<StartArgs>,
     ) -> Result<Json<Said>, McpError> {
-        if !args.options.is_empty() {
-            ljos_cli::options_line(&args.options).map_err(refused)?;
-        }
-        if !args.items.is_empty() {
-            let opened = match args.issue.as_deref() {
-                Some(issue) => ljos_cli::plan::add_items(issue, &args.items),
-                None => ljos_cli::plan::open_plan(None, &args.task, &args.items, false),
-            }
-            .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            ljos_cli::bookkeep::remember_issue(&opened.parent);
-            let assignee = call_assignee("start", None)?;
-            let claimed =
-                claim(&opened.parent, &assignee).unwrap_or_else(|err| format!("claim: {err:#}\n"));
-            let mut text = format!("{}{claimed}", opened.text);
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
             if !args.options.is_empty() {
-                let extra = ljos_cli::append_issue_options(&opened.parent, &args.options)
-                    .map_err(|e| refused(anyhow::anyhow!("options on {}: {e:#}", opened.parent)))?;
-                text.push_str(&extra);
+                ljos_cli::options_line(&args.options).map_err(refused)?;
             }
-            return Ok(Json(Said {
+            if !args.items.is_empty() {
+                let opened = match args.issue.as_deref() {
+                    Some(issue) => ljos_cli::plan::add_items(issue, &args.items),
+                    None => ljos_cli::plan::open_plan(None, &args.task, &args.items, false),
+                }
+                .map_err(|e| refused(anyhow::anyhow!(e)))?;
+                ljos_cli::bookkeep::remember_issue(&opened.parent);
+                let assignee = call_assignee("start", None)?;
+                let claimed = claim(&opened.parent, &assignee)
+                    .unwrap_or_else(|err| format!("claim: {err:#}\n"));
+                let mut text = format!("{}{claimed}", opened.text);
+                if !args.options.is_empty() {
+                    let extra = ljos_cli::append_issue_options(&opened.parent, &args.options)
+                        .map_err(|e| {
+                            refused(anyhow::anyhow!("options on {}: {e:#}", opened.parent))
+                        })?;
+                    text.push_str(&extra);
+                }
+                return Ok(Json(Said {
+                    text: with_brief_rules(&args.task, &args.items, text),
+                    aside: None,
+                }));
+            }
+            let mut text = ljos_cli::bookkeep::start_work(
+                args.issue.as_deref(),
+                args.repo.as_deref(),
+                &args.task,
+            )
+            .map_err(|e| refused(anyhow::anyhow!(e)))?;
+            if !args.options.is_empty() {
+                if let Some(id) = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("claimed "))
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    let id = id.to_string();
+                    let extra = ljos_cli::append_issue_options(&id, &args.options)
+                        .map_err(|e| refused(anyhow::anyhow!("options on {id}: {e:#}")))?;
+                    text.push_str(&extra);
+                }
+            }
+            Ok(Json(Said {
                 text: with_brief_rules(&args.task, &args.items, text),
                 aside: None,
-            }));
-        }
-        let mut text =
-            ljos_cli::bookkeep::start_work(args.issue.as_deref(), args.repo.as_deref(), &args.task)
-                .map_err(|e| refused(anyhow::anyhow!(e)))?;
-        if !args.options.is_empty() {
-            if let Some(id) = text
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("claimed "))
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
-                let id = id.to_string();
-                let extra = ljos_cli::append_issue_options(&id, &args.options)
-                    .map_err(|e| refused(anyhow::anyhow!("options on {id}: {e:#}")))?;
-                text.push_str(&extra);
-            }
-        }
-        Ok(Json(Said {
-            text: with_brief_rules(&args.task, &args.items, text),
-            aside: None,
-        }))
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("start: {e}"), None))?
     }
 
     #[tool(
@@ -3591,13 +3632,17 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<GuardArgs>,
     ) -> Result<Json<GuardSaid>, McpError> {
-        let text = ljos_cli::guard_report_in(&args.command, args.cwd.as_deref().map(Path::new))
-            .map_err(refused)?;
-        Ok(Json(GuardSaid {
-            text,
-            verdict: "allow".into(),
-            aside: None,
-        }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<GuardSaid>, McpError> {
+            let text = ljos_cli::guard_report_in(&args.command, args.cwd.as_deref().map(Path::new))
+                .map_err(refused)?;
+            Ok(Json(GuardSaid {
+                text,
+                verdict: "allow".into(),
+                aside: None,
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("guard_check: {e}"), None))?
     }
 
     #[tool(
@@ -3614,20 +3659,24 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ClaimNodeArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let assignee = call_assignee("claim", args.assignee.as_deref())?;
-        let node = ljos_cli::on_disk(&args.node);
-        if let Some(line) = ljos_cli::ticket_node_refusal(&node) {
-            return Err(refused(anyhow::anyhow!(line)));
-        }
-        ljos_cli::require_ticket_to_claim(&node).map_err(refused)?;
-        let text = if args.takeover {
-            ljos_cli::takeover::claim_takeover(&node, &assignee)
-        } else {
-            claim(&node, &assignee)
-        }
-        .map_err(refused)?;
-        ljos_cli::bookkeep::remember_issue(&node);
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let assignee = call_assignee("claim", args.assignee.as_deref())?;
+            let node = ljos_cli::on_disk(&args.node);
+            if let Some(line) = ljos_cli::ticket_node_refusal(&node) {
+                return Err(refused(anyhow::anyhow!(line)));
+            }
+            ljos_cli::require_ticket_to_claim(&node).map_err(refused)?;
+            let text = if args.takeover {
+                ljos_cli::takeover::claim_takeover(&node, &assignee)
+            } else {
+                claim(&node, &assignee)
+            }
+            .map_err(refused)?;
+            ljos_cli::bookkeep::remember_issue(&node);
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("claim: {e}"), None))?
     }
 
     #[tool(
@@ -3644,39 +3693,46 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SittingArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let (issue, preface) = if args.items.is_empty() {
-            let issue = args.issue.clone().ok_or_else(|| {
-                refused(anyhow::anyhow!(
-                    "ljos_sitting: pass the issue, or plan and items"
-                ))
-            })?;
-            (issue, String::new())
-        } else {
-            let opened = match (args.plan.as_deref(), args.issue.as_deref()) {
-                (_, Some(issue)) => ljos_cli::plan::add_items(issue, &args.items),
-                (Some(title), None) => ljos_cli::plan::open_plan(None, title, &args.items, false),
-                (None, None) => {
-                    return Err(refused(anyhow::anyhow!(
-                        "ljos_sitting: pass plan and items, or an issue"
-                    )))
+        let cards_dir = self.cards_dir.clone();
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let (issue, preface) = if args.items.is_empty() {
+                let issue = args.issue.clone().ok_or_else(|| {
+                    refused(anyhow::anyhow!(
+                        "ljos_sitting: pass the issue, or plan and items"
+                    ))
+                })?;
+                (issue, String::new())
+            } else {
+                let opened = match (args.plan.as_deref(), args.issue.as_deref()) {
+                    (_, Some(issue)) => ljos_cli::plan::add_items(issue, &args.items),
+                    (Some(title), None) => {
+                        ljos_cli::plan::open_plan(None, title, &args.items, false)
+                    }
+                    (None, None) => {
+                        return Err(refused(anyhow::anyhow!(
+                            "ljos_sitting: pass plan and items, or an issue"
+                        )))
+                    }
                 }
-            }
-            .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            (opened.parent, opened.text)
-        };
-        let sat = sitting_gated(
-            &issue,
-            &call_assignee("sitting", args.assignee.as_deref())?,
-            &self.cards_dir,
-            args.anyway,
-            args.playbook.as_deref(),
-        )
-        .map_err(refused)?;
-        ljos_cli::bookkeep::remember_issue(&issue);
-        Ok(Json(Said {
-            text: format!("{preface}{sat}"),
-            aside: ljos_cli::tool_bound::degraded_line(),
-        }))
+                .map_err(|e| refused(anyhow::anyhow!(e)))?;
+                (opened.parent, opened.text)
+            };
+            let sat = sitting_gated(
+                &issue,
+                &call_assignee("sitting", args.assignee.as_deref())?,
+                &cards_dir,
+                args.anyway,
+                args.playbook.as_deref(),
+            )
+            .map_err(refused)?;
+            ljos_cli::bookkeep::remember_issue(&issue);
+            Ok(Json(Said {
+                text: format!("{preface}{sat}"),
+                aside: ljos_cli::tool_bound::degraded_line(),
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("sitting: {e}"), None))?
     }
 
     #[tool(
@@ -3693,40 +3749,47 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FinishSittingArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let issue =
-            ljos_cli::bookkeep::canonical_issue(args.issue.as_deref(), None).ok_or_else(|| {
-                refused(anyhow::anyhow!(
-                    "ljos_finish: pass the issue, or call ljos_start first"
-                ))
-            })?;
-        let assignee = call_assignee("finish", args.assignee.as_deref())?;
-        let mut text = match finish(
-            &issue,
-            args.status.as_deref().unwrap_or("done"),
-            args.lesson.as_deref(),
-            args.outcome.as_deref(),
-            args.new_option,
-            LEARN_BETA,
-            &assignee,
-            args.gen,
-            false,
-            false,
-            TOOL_WIDTH,
-        ) {
-            Ok(text) => text,
-            Err(err) => {
-                let mut text = format!("{err:#}");
-                if !text.ends_with('\n') {
-                    text.push('\n');
+        // MCP `ljos_finish` keeps its per-call `tool_bound` deadline and
+        // deliberately leaves the CLI-only process-global `call_deadline::mark_finish`
+        // unset (see `call_deadline.rs` and `tool_bound.rs`).
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let issue = ljos_cli::bookkeep::canonical_issue(args.issue.as_deref(), None)
+                .ok_or_else(|| {
+                    refused(anyhow::anyhow!(
+                        "ljos_finish: pass the issue, or call ljos_start first"
+                    ))
+                })?;
+            let assignee = call_assignee("finish", args.assignee.as_deref())?;
+            let mut text = match finish(
+                &issue,
+                args.status.as_deref().unwrap_or("done"),
+                args.lesson.as_deref(),
+                args.outcome.as_deref(),
+                args.new_option,
+                LEARN_BETA,
+                &assignee,
+                args.gen,
+                false,
+                false,
+                TOOL_WIDTH,
+            ) {
+                Ok(text) => text,
+                Err(err) => {
+                    let mut text = format!("{err:#}");
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&finish_close_line(&issue, &text));
+                    let text = text.trim_end().to_string();
+                    return Err(refused(anyhow::anyhow!(text)));
                 }
-                text.push_str(&finish_close_line(&issue, &text));
-                let text = text.trim_end().to_string();
-                return Err(refused(anyhow::anyhow!(text)));
-            }
-        };
-        text.push_str(&finish_close_line(&issue, &text));
-        ljos_cli::bookkeep::note_finished(&issue);
-        Ok(Json(Said { text, aside: None }))
+            };
+            text.push_str(&finish_close_line(&issue, &text));
+            ljos_cli::bookkeep::note_finished(&issue);
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("finish: {e}"), None))?
     }
 
     #[tool(
@@ -4167,17 +4230,21 @@ impl LjosServer {
         annotations(title = "Doctor", read_only_hint = true, open_world_hint = false)
     )]
     async fn ljos_doctor(&self) -> Result<Json<Rows<HabitatRow>>, McpError> {
-        Ok(as_rows(
-            doctor()
-                .into_iter()
-                .map(|h| HabitatRow {
-                    name: h.name.to_string(),
-                    optional: doctor_word(&h) == "info",
-                    state: mcp_doctor_state(h.name, h.state),
-                    ok: h.ok,
-                })
-                .collect(),
-        ))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Rows<HabitatRow>>, McpError> {
+            Ok(as_rows(
+                doctor()
+                    .into_iter()
+                    .map(|h| HabitatRow {
+                        name: h.name.to_string(),
+                        optional: doctor_word(&h) == "info",
+                        state: mcp_doctor_state(h.name, h.state),
+                        ok: h.ok,
+                    })
+                    .collect(),
+            ))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("doctor: {e}"), None))?
     }
 
     #[tool(
@@ -4946,6 +5013,10 @@ struct QueuedCall {
     /// JSON-RPC id the stdio order tests print. HTTP keys on `key`.
     #[cfg_attr(not(test), allow(dead_code))]
     id: RequestId,
+    /// Seat or session lane for this call. Calls on distinct named lanes do
+    /// not serialize against each other; `None` is the shared fallback lane
+    /// for unnamed calls.
+    lane: Option<String>,
     kind: Order,
     /// Permits that still keep this place. It leaves when the last one drops.
     holders: u32,
@@ -5030,7 +5101,46 @@ fn call_queue() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Que
     CALL_QUEUE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn ensure_queued(key: OrderKey, id: RequestId, order: Order) {
+fn order_lane_from_parts(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    if let Some(seat) = arguments
+        .and_then(|args| args.get("seat"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|seat| !seat.is_empty())
+    {
+        return Some(format!("seat:{}", ljos_cli::seat_slug(seat)));
+    }
+    if let Some(meta) = meta {
+        if let Some(session) = session_in_meta(meta).or_else(|| thread_in_meta(meta)) {
+            let trimmed = session.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("sess:{trimmed}"));
+            }
+        }
+    }
+    None
+}
+
+fn order_lane_from_value(value: &serde_json::Value) -> Option<String> {
+    let params = value.get("params")?.as_object()?;
+    let arguments = params
+        .get("arguments")
+        .and_then(serde_json::Value::as_object);
+    let meta = params.get("_meta").and_then(serde_json::Value::as_object);
+    order_lane_from_parts(arguments, meta)
+}
+
+fn lanes_conflict(earlier: Option<&str>, current: Option<&str>) -> bool {
+    match (earlier, current) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn ensure_queued(key: OrderKey, id: RequestId, order: Order, lane: Option<String>) {
     let mut queue = call_queue();
     if queue.iter().any(|call| call.key == key) {
         return;
@@ -5038,6 +5148,7 @@ fn ensure_queued(key: OrderKey, id: RequestId, order: Order) {
     queue.push_back(QueuedCall {
         key,
         id,
+        lane,
         kind: order,
         holders: 0,
     });
@@ -5089,9 +5200,16 @@ fn call_may_run(key: &OrderKey, order: Order) -> bool {
     let Some(pos) = queue.iter().position(|call| &call.key == key) else {
         return false;
     };
+    let lane = queue[pos].lane.as_deref();
     match order {
-        Order::Write => pos == 0,
-        Order::Read => queue.iter().take(pos).all(|call| call.kind == Order::Read),
+        Order::Write => queue
+            .iter()
+            .take(pos)
+            .all(|call| !lanes_conflict(call.lane.as_deref(), lane)),
+        Order::Read => queue
+            .iter()
+            .take(pos)
+            .all(|call| call.kind == Order::Read || !lanes_conflict(call.lane.as_deref(), lane)),
         Order::Free => true,
     }
 }
@@ -5102,12 +5220,18 @@ fn slot_is_queued(slot: u64) -> bool {
 }
 
 /// [`Order::Free`] returns at once. A write or a read waits until
-/// [`call_may_run`] lets it run: a write runs when it reaches the front of
-/// the queue, and a read runs once every call ahead of it is a read. A free
-/// tool does not queue. Dropping the permit releases this holder, and the
-/// row leaves the queue when its last holder drops.
+/// [`call_may_run`] lets it run: a write runs once no earlier conflicting
+/// lane call is ahead of it, and a read runs once every conflicting earlier
+/// call is a read. Distinct named seats/sessions do not block each other.
+/// A free tool does not queue. Dropping the permit releases this holder,
+/// and the row leaves the queue when its last holder drops.
 /// `note_id` records stdio answer order.
-async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) -> OrderPermit {
+async fn acquire_keyed(
+    order: Order,
+    key: OrderKey,
+    note_id: Option<RequestId>,
+    lane: Option<String>,
+) -> OrderPermit {
     if order == Order::Free {
         return OrderPermit { key: None };
     }
@@ -5115,7 +5239,7 @@ async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) 
         OrderKey::Rpc(id) => id.clone(),
         OrderKey::Slot(_) => RequestId::Number(0),
     });
-    ensure_queued(key.clone(), queued_id, order);
+    ensure_queued(key.clone(), queued_id, order, lane);
     if let Some(id) = note_id.as_ref() {
         // The answer has to leave in this same order. The handler lock drops
         // before rmcp writes the bytes, and a fast refusal would otherwise
@@ -5135,12 +5259,12 @@ async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) 
 }
 
 /// The call waits until [`call_may_run`] lets it run, as [`acquire_keyed`]
-/// does: a write runs when it reaches the front of the queue, and a read
-/// runs once every call ahead of it is a read. The stdio order tests call
-/// this directly.
+/// does: a write runs when it reaches the front of its lane, and a read
+/// runs once every conflicting call ahead of it is a read. The stdio order
+/// tests call this directly.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
-    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone())).await
+    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone()), None).await
 }
 
 /// The integer a JSON number stands for. `1.0` is an integer written as a
@@ -5192,6 +5316,7 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
         return None;
     }
     let id = json_rpc_id(value.get("id")?)?;
+    let lane = order_lane_from_value(&value);
     let slot = NEXT_ORDER.fetch_add(1, Ordering::Relaxed);
     let params = value.get_mut("params")?.as_object_mut()?;
     let meta = params
@@ -5204,7 +5329,7 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
         .insert(ORDER_META.to_string(), serde_json::Value::from(slot));
     let rewritten = serde_json::to_vec(&value).ok()?;
     let key = OrderKey::Slot(slot);
-    ensure_queued(key.clone(), id, order);
+    ensure_queued(key.clone(), id, order, lane);
     Some((rewritten, hold(key)))
 }
 
@@ -5241,7 +5366,8 @@ fn register_inbound_line(line: &[u8]) {
     crate::lifetime::call_read(&id);
     let order = call_order(&call.params.name);
     if order != Order::Free {
-        ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order);
+        let lane = order_lane_from_value(&value);
+        ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order, lane);
         note_ordered_response(&id);
     }
 }
@@ -5788,18 +5914,42 @@ impl ServerHandler for LjosService {
             Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
             _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),
         };
+        let lane = order_lane_from_parts(request.arguments.as_ref(), Some(&context.meta.0));
         let order = call_order(&tool);
         let mut cancel_guard =
             OrderedCancelGuard::new((order != Order::Free).then(|| note_id.clone()).flatten());
+        // `ljos_finish` runs on `spawn_blocking` so it cannot block the Tokio
+        // runtime, while its quiet-graph and ballot-read handlers intentionally
+        // clear a `tool_bound` timeout right at `budget` and perform a short
+        // local wrap-up (unstamping the heading, recording the local-claim line,
+        // or detaching a hanging push). Keep the queue-wait strictly within
+        // `budget`, let every child inside `finish()` enforce the exact
+        // `tool_bound` deadline, and give the outer handler timeout a brief
+        // wrap-up window so that local wrap-up returns instead of being
+        // preempted at `budget + 0ms`.
+        const FINISH_WRAPUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
         let outcome = ljos_cli::tool_bound::scope(&name, async move {
             let budget =
                 ljos_cli::tool_bound::remaining().unwrap_or_else(ljos_cli::tool_bound::budget);
-            let run = async move {
-                let _in_flight = crate::lifetime::call_in_flight(&id);
-                let _order = acquire_keyed(order, key, note_id).await;
-                ServerHandler::call_tool(inner, request, context).await
+            let _in_flight = crate::lifetime::call_in_flight(&id);
+            let Ok(_order) =
+                tokio::time::timeout(budget, acquire_keyed(order, key, note_id, lane)).await
+            else {
+                return Ok(bound_call_error(
+                    &tool,
+                    ljos_cli::tool_bound::timeout_line(),
+                ));
             };
-            match tokio::time::timeout(budget, run).await {
+            let run_budget = ljos_cli::tool_bound::remaining().unwrap_or(std::time::Duration::ZERO);
+            let run_limit = if tool == "ljos_finish" {
+                run_budget.saturating_add(FINISH_WRAPUP_GRACE)
+            } else {
+                run_budget
+            };
+            match tokio::time::timeout(run_limit, ServerHandler::call_tool(inner, request, context))
+                .await
+            {
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(err)) => match ljos_cli::tool_bound::failure() {
                     Some(line) => Ok(bound_call_error(&tool, line)),
@@ -7521,6 +7671,52 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
                 "recall did not follow the note"
             );
         });
+        clear_call_queue();
+    }
+
+    #[test]
+    fn distinct_seats_do_not_block_each_other_on_call_queue() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+
+        let ada_write = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"ada","text":"one"}}}"#;
+        let bob_read = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"seat":"bob"}}}"#;
+        let bob_write = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"bob","text":"two"}}}"#;
+        let ada_read = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"seat":"ada"}}}"#;
+
+        let p_ada_write = prepare_ordered_body(ada_write).expect("ada write");
+        let p_bob_read = prepare_ordered_body(bob_read).expect("bob read");
+        let p_bob_write = prepare_ordered_body(bob_write).expect("bob write");
+        let p_ada_read = prepare_ordered_body(ada_read).expect("ada read");
+
+        let key_of = |p: &(Vec<u8>, OrderPermit)| p.1.key.clone().expect("slot key");
+        assert!(call_may_run(&key_of(&p_ada_write), Order::Write));
+        assert!(
+            call_may_run(&key_of(&p_bob_read), Order::Read),
+            "bob read must not wait on ada write"
+        );
+        assert!(
+            !call_may_run(&key_of(&p_bob_write), Order::Write),
+            "bob write waits behind bob read"
+        );
+        assert!(
+            !call_may_run(&key_of(&p_ada_read), Order::Read),
+            "ada read waits behind ada write"
+        );
+
+        drop(p_bob_read);
+        assert!(
+            call_may_run(&key_of(&p_bob_write), Order::Write),
+            "bob write runs once bob read clears, even while ada write is active"
+        );
+
+        drop(p_ada_write);
+        assert!(call_may_run(&key_of(&p_ada_read), Order::Read));
+        drop(p_bob_write);
+        drop(p_ada_read);
         clear_call_queue();
     }
 
