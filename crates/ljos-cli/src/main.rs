@@ -3838,7 +3838,8 @@ fn run_line_runs(line: &[String]) -> bool {
 
 /// Whether a parsed `ljos claims` runs.
 /// Each forwarded word is a `vissue claims` flag or the value of one, since
-/// vissue takes no other word.
+/// vissue takes no other word, and [`claims_forward_refused`] passes it.
+/// Every flag that takes a value has one.
 /// The line mixes no `--mine` or `--stale` with a forward, as
 /// [`claims_usage_line`] requires.
 fn claims_line_runs(
@@ -3849,11 +3850,11 @@ fn claims_line_runs(
     project: &Option<String>,
     args: &[String],
 ) -> bool {
+    if claims_forward_refused(args) {
+        return false;
+    }
     let mut words = args.iter();
     while let Some(word) = words.next() {
-        if word == "--" || !word.starts_with('-') || !vissue_claims_flag(word) {
-            return false;
-        }
         if claims_flag_takes_value(word) && words.next().is_none() {
             return false;
         }
@@ -11674,6 +11675,29 @@ mod seat_flag {
         ] {
             assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
         }
+    }
+
+    /// vissue reads a dash word after `--root` or `--prefix` as a flag, and
+    /// refuses `=` on `--no-route`.
+    /// Neither line is named, so the dash word is not repeated.
+    #[test]
+    fn claims_hint_vissue_refuses_a_dash_flag_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--root", "--foo", "claims"][..],
+            &["--", "--prefix", "--x", "claims"],
+            &["--", "--root", "-hunter2", "claims"],
+            &["--", "--root", "--no-route", "claims"],
+            &["--", "--prefix", "--", "claims"],
+            &["--", "--no-route=true", "claims"],
+            &["--", "--no-route=1", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+        assert_eq!(
+            separator_sentence(&words(&["--no-route=true", "--", "claims"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos help claims`.")
+        );
     }
 
     /// `--in-repo=1` and `--in-repo=true` go in front as `--in-repo`.
