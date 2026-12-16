@@ -45265,10 +45265,13 @@ pub fn file_issue_with_encryption(
             argv.push(v.to_string());
         }
     }
-    argv.push(title.to_string());
+    // `-q` is a flag, so it stays ahead of `--`.
     if quiet {
         argv.push("-q".into());
     }
+    // The word after `--` is the title, even when that word starts with a dash.
+    argv.push("--".into());
+    argv.push(title.to_string());
     let said = match run_captured_within("vissue", &argv, Some(agent), tracker_verb_wait()) {
         Ok(said) => said,
         Err(err)

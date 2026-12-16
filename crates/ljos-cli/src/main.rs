@@ -3486,8 +3486,13 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
         }
         // clap calls a dash word after the issue of `notes` a subcommand that
         // conflicts with the issue, as in `ljos notes proj-1 -- --`.
+        // A verb that takes a title reads a word after the `--` as a value that
+        // conflicts with a flag before it, as in
+        // `ljos file --from rows.jsonl -- --from`.
         ErrorKind::ArgumentConflict => {
-            let typed = context_one(err, ContextKind::InvalidSubcommand)?;
+            let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
+                return conflict_word_sentence(&args);
+            };
             if typed.starts_with('-') && after_separator(&typed, &args) {
                 Some(separator_word_sentence(&typed, &args))
             } else {
@@ -4572,6 +4577,11 @@ fn line_parses(line: &str) -> bool {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    words_parse(words)
+}
+
+/// Whether clap takes `words`, with `ljos` first.
+fn words_parse(words: Vec<String>) -> bool {
     std::thread::Builder::new()
         .name("ljos-usage".into())
         .stack_size(8 * 1024 * 1024)
@@ -4623,6 +4633,24 @@ fn clap_words(args: &[String]) -> Vec<String> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The line for a dash word that comes first after a `--` and conflicts with
+/// a flag before it, as in `ljos file --from rows.jsonl -- --from`.
+/// clap reads the word as the title, and `--from` conflicts with the title.
+/// The words before the `--` must run alone, so that word is the whole
+/// conflict. Any other conflict keeps clap's error.
+fn conflict_word_sentence(args: &[String]) -> Option<String> {
+    let kept = clap_words(args);
+    let at = kept.iter().position(|arg| arg == "--")?;
+    let typed = kept.get(at + 1)?;
+    if !typed.starts_with('-') || !after_separator(typed, args) {
+        return None;
+    }
+    let before: Vec<String> = std::iter::once("ljos".to_string())
+        .chain(kept[..at].iter().cloned())
+        .collect();
+    words_parse(before).then(|| separator_word_sentence(typed, args))
 }
 
 /// The line for a dash word after a `--` that follows a command.

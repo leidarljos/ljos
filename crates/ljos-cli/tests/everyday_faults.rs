@@ -1165,3 +1165,30 @@ fn a_real_flag_a_joined_copy_and_an_exact_command_after_the_separator() {
     assert!(said.contains("cannot be used with"), "{said}");
     assert!(!said.contains("ljos: notes"), "{said}");
 }
+
+/// A title after `--` that reads like `--from` conflicts with the `--from`
+/// before it. clap reports a conflict, not an extra word, so the line used
+/// to be clap's own error. It is the extra-word line now, exit 2.
+/// A conflict between flags before the `--` keeps clap's error.
+#[test]
+fn a_from_copy_after_the_separator_is_extra_and_other_conflicts_keep_clap() {
+    let home = Home::new();
+    let out = home.run(&["file", "--from", "rows.jsonl", "--", "--from"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file got the extra word --from, so run `ljos file --help`.",
+        "{said}"
+    );
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(!said.contains("cannot be used with"), "{said}");
+    let out = home.run(
+        &["file", "--from", "rows.jsonl", "--json", "--", "--x"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(!said.contains("ljos: file got"), "{said}");
+}

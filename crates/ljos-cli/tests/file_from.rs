@@ -539,3 +539,18 @@ fn a_row_in_a_projected_project_is_named_by_its_line() {
     }
     assert_eq!(world.commits(), before);
 }
+
+/// A title after `--` that reads like `--from` is a title when no `--from`
+/// comes before it.
+#[test]
+fn a_title_after_the_separator_that_reads_like_from_is_filed() {
+    let world = World::new();
+    let before = world.commits();
+    let headed = headings(&world);
+    let filed = world.ljos(&["file", "-p", "demo", "--", "--from"]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert_eq!(world.commits(), before + 1, "{}", said(&filed));
+    assert_eq!(headings(&world), headed + 1, "{}", said(&filed));
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(org.contains("] --from\n"), "{org}");
+}
