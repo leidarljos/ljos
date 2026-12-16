@@ -64279,6 +64279,9 @@ thread_local! {
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
     /// When set, `STOP_CHECK_DELAY` applies to the next child only.
     static STOP_CHECK_DELAY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A file the next child creates once it is past its stop check.
+    static PAST_GATE_MARK: std::cell::Cell<Option<std::ffi::CString>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Resets the test delays when dropped.
@@ -64293,6 +64296,7 @@ impl Drop for SpawnDelay {
         SPAWN_DELAY_ONCE.with(|cell| cell.set(false));
         STOP_CHECK_DELAY.with(|cell| cell.set(std::time::Duration::ZERO));
         STOP_CHECK_DELAY_ONCE.with(|cell| cell.set(false));
+        PAST_GATE_MARK.with(|cell| cell.set(None));
     }
 }
 
@@ -64331,6 +64335,19 @@ pub(crate) fn delay_first_spawn_for_test(by: std::time::Duration) -> SpawnDelay 
 pub(crate) fn delay_stop_check_for_test(by: std::time::Duration) -> SpawnDelay {
     STOP_CHECK_DELAY.with(|cell| cell.set(by));
     STOP_CHECK_DELAY_ONCE.with(|cell| cell.set(true));
+    SpawnDelay
+}
+
+/// Make only the next tool child this thread starts create `mark` once it
+/// is past its stop check.
+/// The helper thread kills a late child as soon as its spawn returns, often
+/// before the tool writes anything, so the mark is what shows that the
+/// child got past the check.
+#[cfg(all(unix, test))]
+pub(crate) fn mark_past_gate_for_test(mark: &std::path::Path) -> SpawnDelay {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(mark.as_os_str().as_bytes()).expect("no NUL in the path");
+    PAST_GATE_MARK.with(|cell| cell.set(Some(path)));
     SpawnDelay
 }
 
@@ -64674,6 +64691,25 @@ fn capture_child(
             }
         }
         let gate = SpawnGate::on(&mut cmd)?;
+        #[cfg(all(unix, test))]
+        if let Some(mark) = PAST_GATE_MARK.with(std::cell::Cell::take) {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: the closure runs in the forked child before exec.
+            // It calls only open and close, on a path built before the fork.
+            unsafe {
+                cmd.pre_exec(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a test child creates a file that is not a git hook"
+                    )]
+                    let fd = libc::open(mark.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600);
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                    Ok(())
+                });
+            }
+        }
         // The child leads its own group.
         // A shell that sleeps in a grandchild would otherwise keep the pipe open
         // after the deadline, and the caller would sit there past it.
