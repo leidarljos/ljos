@@ -1586,6 +1586,7 @@ fn board_ticket(root: &Path, heading: &str) {
 /// unknown.
 /// An update that sets the state and another flag is unknown too.
 /// A release with no holder is unknown too.
+/// A `CANCELLED` ticket shows a close and a cancel as landed.
 #[test]
 fn a_read_back_says_landed_missing_or_unknown() {
     use super::ReadBack::{Landed, Missing, Unknown};
@@ -1608,8 +1609,14 @@ fn a_read_back_says_landed_missing_or_unknown() {
         (&["cancel", "demo-open"], None, Missing),
         (&["update", "demo-open", "-s", "DONE"], None, Missing),
         (&["update", "demo-open", "-t", "bug"], None, Unknown),
+        (&["update", "demo-open"], None, Unknown),
         (
             &["update", "demo-open", "-s", "DONE", "-t", "bug"],
+            None,
+            Unknown,
+        ),
+        (
+            &["update", "demo-open", "-s", "DONE", "--block", "demo-two"],
             None,
             Unknown,
         ),
@@ -1639,9 +1646,18 @@ fn a_read_back_says_landed_missing_or_unknown() {
     ] {
         assert_eq!(read(args, None), want, "{args:?}");
     }
+    drop(done_board);
+    let cancelled = "* CANCELLED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n";
+    let cancelled_board = board(cancelled);
+    for (args, want) in [
+        (&["close", "demo-open"][..], Landed),
+        (&["cancel", "demo-open"], Landed),
+    ] {
+        assert_eq!(read(args, None), want, "{args:?}");
+    }
     let held = "* STARTED [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n\
                 :CLAIMED_BY: ada\n:END:\n";
-    drop(done_board);
+    drop(cancelled_board);
     let _held_board = board(held);
     assert_eq!(read(&["claim", "demo-open"], Some("ada")), Landed);
     assert_eq!(read(&["release", "demo-open"], Some("ada")), Missing);
@@ -1764,7 +1780,7 @@ fn stalling_vissue(dir: &Path, log: &Path, writes: bool) {
 /// A stalled `update` already at that state is not run again.
 /// The first call sleeps past a 2 s wait.
 /// The ticket is `DONE`, so the read says the write landed.
-/// The log holds that one call.
+/// The call returns empty output, and the log holds that one call.
 #[test]
 fn a_stalled_update_that_landed_is_not_run_again() {
     let _env_read = crate::test_env_read_lock();
@@ -1782,10 +1798,32 @@ fn a_stalled_update_that_landed_is_not_run_again() {
         &["update", "demo-open", "-s", "DONE"],
         None,
         Duration::from_secs(2),
-    );
-    assert!(said.is_ok(), "{said:?}");
+    )
+    .expect("landed");
+    assert_eq!(said.stdout, "");
+    assert_eq!(said.stderr, "");
     let calls = logged_calls(&log);
     assert_eq!(calls.len(), 1, "{calls:?}");
+}
+
+/// A stalled write the ticket never shows is tried again twice, no more.
+/// Every call sleeps past a 2 s wait, and the ticket stays `TODO`.
+/// The 8 s budget funds both retries, so the log holds three calls.
+/// The error is the line for two retries.
+#[test]
+fn a_stalled_write_that_stays_missing_is_retried_twice() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    sleeping_vissue(&root.path().join("bin"), &log);
+    let args = ["update", "demo-open", "-s", "DONE"];
+
+    let err = super::run_captured_within("vissue", &args, None, Duration::from_secs(2))
+        .expect_err("no write landed");
+    assert_eq!(stall_text(&err), super::tracker_retry_line(2, &args));
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 3, "{calls:?}");
 }
 
 /// A stalled write the ticket does not show is tried once more.
