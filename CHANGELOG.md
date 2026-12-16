@@ -10,6 +10,87 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.2.2 (2026-12-16)
+
+### Fixes
+
+- A git hook ljos does nothing for, such as `reference-transaction` or
+  `post-index-change`, exits at once and prints nothing.
+  A git hook does not send the note queue or report what it still holds.
+  One commit ran about ten hooks at 3 to 4 seconds each and printed 2 to
+  3 lines per hook.
+- A queued lesson the pack answers with a different atom stays queued,
+  and that warning is printed once.
+  Git hooks and later drains do not post the row again until the hold
+  on it ends.
+  A pack that is down is still tried on the next drain.
+  A later lesson, and a row queued while the pack is being asked, are
+  not held and are not dropped.
+- A runner in a child cgroup of a recorded tool call is treated as that
+  call.
+  A runner reparented to init or a subreaper, or one whose ancestor walk
+  stopped before pid 1, is refused when it is not older than the mark.
+  A later human pane in a shared terminal cgroup is still allowed.
+- A seat grant ticket id may use `.` and `/` as separators, as well as
+  `-` and `_`.
+  `haozeke.github.io-44pt` and `conda-forge/eon-opal` are accepted.
+  A doubled separator is still refused.
+- A shared tracker file lock is released when the command exits.
+  A later command is not left waiting on a lock the finished command
+  still held.
+- A tracker command that started and then stalled past its wait now has
+  its ticket read back before the retry.
+  A `release`, `update`, `close` or `cancel` that already landed does
+  not run a second time.
+  When the ticket cannot show whether the write landed, ljos stops and
+  says to check `ljos show ID` instead of running it again.
+- Sourcing the sibling tool installer returns the installation error
+  when a pinned tool cannot be installed.
+- The lines for a mistyped command, a `help` topic, a shell, a lessons
+  or issues word, a file type, a hook runner, a proposals status, a
+  search date, a calibrate method and a supervise restart or exit kind
+  now name a typed word only when it is letters and `-`, in one case,
+  and at most 24 bytes.
+  So `tok_live_secret`, `ghp-AbCd...` and a date are no longer repeated.
+  A type line says `that word`, and the other lines leave the word out.
+  A plain word such as `bogus` or `ba-sh` is still named.
+  Some other value lines still repeat what was typed.
+- The lines for a mistyped flag name, `supervise --failures`,
+  `reap --idle`, the seat, group or id of `send`, `reply` and `note`,
+  `finish --status`, a playbook, workflow or persona runner name now
+  name a typed word only when it is plain.
+  So `ljos search --tok_live_secret` no longer repeats the flag.
+  A plain word such as `--josn`, `6h` or `bob` is still named.
+  Other value lines still repeat what was typed.
+- `ljos file t ""` and `ljos file -- t -- x` now name the extra word and
+  a line that moves it to `--body`.
+  The first used to print clap's raw error.
+  The second named a flag that was never typed.
+  `block` no longer takes a dash word after `--` as a ticket id.
+  `ljos mesh upp -- x` names `ljos help mesh up` in place of a line that
+  does not run.
+- `ljos git-hook pre-push` falls back to `local_sha --not --remotes`
+  when `remote_sha` is not yet fetched locally.
+  A push whose remote tip is still missing no longer fails with
+  `Invalid revision range`.
+
+### Documentation
+
+- The published docs include robots.txt, llms.txt, llms-full.txt, and a
+  sitemap URL scheme.
+
+### Miscellaneous
+
+- Six timing tests now allow a slow runner more time over the wait.
+  They still fail if the wait runs to its longer fallback.
+- Tests now check that a typed word or id with a letter or digit outside
+  ASCII is never named back.
+  `ljos search --café` and a flag with a Cyrillic letter print `<flag>`.
+- Tests now check whether each late tracker stop killed its child.
+  They also check that a late claim already on the ticket is not run
+  again, and that a retry ending right at its budget still runs.
+
+
 ## 1.2.1 (2026-12-16)
 
 ### Fixes
