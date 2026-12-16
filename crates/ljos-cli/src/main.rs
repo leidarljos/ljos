@@ -11327,11 +11327,7 @@ mod usage_hint {
                 .expect("spawn")
                 .join()
                 .expect("the parse panicked");
-            assert!(
-                ran.is_ok(),
-                "{args:?}: {line}
-{ran:?}"
-            );
+            assert!(ran.is_ok(), "{args:?}: {line}\n{ran:?}");
         }
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(
