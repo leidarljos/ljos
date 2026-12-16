@@ -188,11 +188,11 @@ A child stopped at that check, before it ran, is not read back.
 The read waits for what is left of the retry budget, and an armed tool
 budget caps that wait.
 A =claim=, =close= or =cancel= that the ticket shows counts as done.
+So does an =update= that sets only the state, when the ticket shows that
+state.
 A =note= counts as done when its text is the newest note in the logbook.
 A =release= is done once the ticket is no longer started under
 the seat that ran it.
-So does an =update= that sets only the state, when the ticket shows that
-state.
 The call then ends with no output and no second run.
 A write that the read does not find is tried again, up to twice, only
 when that try ends inside the same retry budget.
