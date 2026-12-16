@@ -11653,6 +11653,18 @@ mod seat_flag {
             separator_sentence(&words(&["--", "--not-a-flag", "claims"])),
             None
         );
+        // A `--days` beside it, in either spelling, is a claims flag of ljos,
+        // so the line names the help.
+        for typed in [
+            &["--", "--not-a-flag", "--days", "3", "claims"][..],
+            &["--", "--not-a-flag", "--days=3", "claims"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line("ljos help claims")),
+                "{typed:?}"
+            );
+        }
     }
 
     /// Shape 4: a dash value after `--` is not a claims line.
