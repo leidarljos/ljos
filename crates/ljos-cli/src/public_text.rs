@@ -4906,4 +4906,23 @@ mod tests {
             assert_eq!(shown_span(word), None, "{word:?}");
         }
     }
+
+    #[test]
+    fn a_word_or_ident_with_a_non_ascii_character_is_not_named() {
+        let _env_read = crate::test_env_read_lock();
+        for word in [
+            "caf\u{e9}",
+            "CAF\u{c9}",
+            "b\u{43e}b",
+            "\u{ff42}\u{ff4f}\u{ff42}",
+            "bob\u{200b}",
+            "re\u{2010}run",
+        ] {
+            assert_eq!(shown_word(word), None, "{word:?}");
+            assert_eq!(shown_ident(word), None, "{word:?}");
+        }
+        for word in ["bob\u{661}", "\u{661}\u{662}", "\u{ff11}"] {
+            assert_eq!(shown_ident(word), None, "{word:?}");
+        }
+    }
 }

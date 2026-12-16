@@ -630,6 +630,14 @@ const TYPO_LINES: &[(&[&str], &str)] = &[
         &["memory", "export", "--Tok_Live"],
         "ljos: memory export has no flag <flag>, so run `ljos memory export --help`.\n",
     ),
+    (
+        &["search", "--caf\u{e9}"],
+        "ljos: search has no flag <flag>, so run `ljos search --help`.\n",
+    ),
+    (
+        &["search", "--js\u{43e}n"],
+        "ljos: search has no flag <flag>, and the closest is --json, so run `ljos search --json`.\n",
+    ),
 ];
 
 #[test]
