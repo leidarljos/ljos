@@ -69268,9 +69268,16 @@ mod tests {
     /// ready for the next drain.
     /// The `ls-remote` stall returns before the push and writes no refusal
     /// log; the `fetch` stall writes one.
+    /// The attributes commit is made before the stall, not inside its
+    /// budget.
     #[test]
     fn a_live_git_stall_during_drain_stops_cleanly_without_exiting() {
+        /// Seconds the drain may run before a stalled git call is stopped.
+        const STALL_SECS: u64 = 3;
         let _env_read = crate::test_env_read_lock();
+        /// Slack a slow runner gets over `STALL_SECS`.
+        /// The stub upload-pack sleeps 10 s, and the bound stays under that.
+        const STALL_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
         let _env = env_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work");
@@ -69344,13 +69351,13 @@ mod tests {
             std::env::remove_var("ISSUE_ROOT");
             std::env::set_var("LJOS_TRACKER_GIT", "push");
             std::env::set_var("XDG_RUNTIME_DIR", &run);
-            std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+            std::env::set_var("LJOS_CALL_TIMEOUT", STALL_SECS.to_string());
         }
         let started = std::time::Instant::now();
         let stalled_ls = super::drain_tracker_pushes();
         let took_ls = started.elapsed();
         assert!(
-            took_ls < std::time::Duration::from_secs(6),
+            took_ls < std::time::Duration::from_secs(STALL_SECS) + STALL_SLACK,
             "live ls-remote stall took {took_ls:?}: {stalled_ls}"
         );
         assert_eq!(
@@ -69358,16 +69365,32 @@ mod tests {
             "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
         );
         git(&root, &["remote", "set-head", "origin", "main"]);
+        // Commit `.gitattributes` here, with no push deadline.
+        // Inside the drain it races the call timeout.
+        // A slow runner spent the timeout first.
+        // That left the commit for the last drain.
+        super::tracker_push::prepare_tracker(&root, false, true).unwrap();
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "2",
+            "the note and the attributes commit are both queued"
+        );
         let started = std::time::Instant::now();
         let stalled = super::drain_tracker_pushes();
         let took = started.elapsed();
         assert!(
-            took < std::time::Duration::from_secs(6),
+            took < std::time::Duration::from_secs(STALL_SECS) + STALL_SLACK,
             "live fetch stall took {took:?}: {stalled}"
         );
         assert_eq!(
             stalled,
-            "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n"
         );
         let mut logs = Vec::new();
         for base in [run.clone(), run.join("ljos")] {
@@ -69391,7 +69414,7 @@ mod tests {
         git(&root, &["config", "--unset", "remote.origin.uploadpack"]);
         unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
         let drained = super::drain_tracker_pushes();
-        // `prepare_for_push` committed `.gitattributes` before `git fetch` stalled.
+        // The warm-up committed `.gitattributes`, so it and the note both push.
         assert_eq!(drained, "tracker git: pushed 2 queued\n");
         let shown = git_cmd()
             .arg("--git-dir")
