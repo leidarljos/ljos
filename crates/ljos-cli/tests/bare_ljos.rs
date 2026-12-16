@@ -1473,6 +1473,23 @@ fn mail_words_point_at_inbox_and_send() {
             "{word}\n{said}"
         );
     }
+    for (typed, real) in [("INBOX", "inbox"), ("Send", "send")] {
+        let out = run(dir.path(), &[typed], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{typed}\n{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("ljos: no command {typed}, and the closest is {real}, so run `ljos {real}`.\n"),
+            "{typed}"
+        );
+    }
+    let mails = run(dir.path(), &["mails"], &[]);
+    let said = text(&mails);
+    assert_eq!(mails.status.code(), Some(2), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&mails.stderr),
+        "ljos: that is not a command, so run `ljos help`.\n"
+    );
 }
 
 #[test]

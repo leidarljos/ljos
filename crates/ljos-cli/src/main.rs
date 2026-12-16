@@ -13301,7 +13301,8 @@ mod usage_hint {
     }
 
     /// The mail words are not commands, and the line names inbox and send.
-    /// `MaIl` is the same line with no word after `no command`.
+    /// `MaIl` is the same line with no word after `no command`. A word that
+    /// only starts with mail, and inbox and send in any case, get no line.
     #[test]
     fn mail_words_name_inbox_and_send_and_both_are_commands() {
         let _env_read = crate::test_env_read_lock();
@@ -13334,5 +13335,10 @@ mod usage_hint {
         assert!(mixed.contains("`ljos send <seat> <words>`"), "{mixed}");
         assert_eq!(mixed, format!("ljos: no command. {tail}"));
         assert!(!mixed.contains("MaIl"), "{mixed}");
+        for word in [
+            "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
+        ] {
+            assert_eq!(listing_sentence(word), None, "{word}");
+        }
     }
 }
