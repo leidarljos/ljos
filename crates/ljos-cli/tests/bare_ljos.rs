@@ -769,7 +769,8 @@ fn claims_ends_the_flag_check_at_the_separator() {
 /// before any command runs, `mcp` included.
 /// A command after a leading `--` gets a line that moves it in front.
 /// The line runs, or it names the help for that command.
-/// A claims forward that vissue refuses names `ljos help`.
+/// A claims forward that vissue refuses names `ljos help`, or
+/// `ljos help claims` when `claims` comes first after the `--`.
 #[test]
 fn a_dash_seat_value_and_a_command_after_the_separator_exit_2() {
     let dir = tempfile::tempdir().unwrap();
@@ -829,6 +830,10 @@ fn a_dash_seat_value_and_a_command_after_the_separator_exit_2() {
         (
             &["--", "help", "--all"],
             "ljos: a command goes before --, so run `ljos help --all`.",
+        ),
+        (
+            &["--", "claims", "--foo;id"],
+            "ljos: a command goes before --, so run `ljos help claims`.",
         ),
     ] {
         let out = run(dir.path(), args, &[]);

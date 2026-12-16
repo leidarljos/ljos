@@ -3591,8 +3591,11 @@ fn separator_sentence(args: &[String]) -> Option<String> {
         return Some(say(&second.shown));
     }
     // vissue refuses this forward, and no claims flag of ljos explains it.
-    // The hint names nothing.
+    // The hint names nothing when a flag comes first after `--`.
+    // With `claims` first, clap reports `claims` itself, and the next line
+    // would offer the neighbor `claim`, so that order names the help.
     if claim
+        && found != 0
         && claims_forward_refused(&others)
         && !claims_words_own(pre)
         && !claims_words_own(&others)
@@ -11658,7 +11661,6 @@ mod seat_flag {
         for typed in [
             &["--", "--json=true", "claims"][..],
             &["--", "--json=<value>", "claims"],
-            &["--", "claims", "--json=true"],
         ] {
             assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
         }
@@ -11671,9 +11673,32 @@ mod seat_flag {
         for typed in [
             &["--", "--not-a-flag", "claims"][..],
             &["--", "--foo", "claims"],
-            &["--", "claims", "x"],
         ] {
             assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// With `claims` first after `--`, a word vissue refuses names the help
+    /// for `claims`.
+    /// clap reports `claims` itself there, and the closest command to it is
+    /// `claim`, so no line would otherwise name a command that parses.
+    #[test]
+    fn claims_first_after_the_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let help = "ljos: a command goes before --, so run `ljos help claims`.";
+        for typed in [
+            &["--", "claims", "x"][..],
+            &["--", "claims", "--json=true"],
+            &["--", "claims", "--not-a-flag"],
+            &["--", "claims", "--foo;id"],
+            &["--", "claims", "--root", "-hunter2"],
+            &["--", "claims", "--no-route=true"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)).as_deref(),
+                Some(help),
+                "{typed:?}"
+            );
         }
     }
 
