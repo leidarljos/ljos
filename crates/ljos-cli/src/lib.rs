@@ -64118,7 +64118,10 @@ struct SpawnGate {
 
 impl SpawnGate {
     /// Add the stop check to every spawn of `cmd`.
-    /// Call it once for each command, as a retry spawns the same one.
+    /// Call it once for each command.
+    /// A retry after a spawn that returned runs the same command and gate
+    /// again, and a retry after a late spawn builds a new command and calls
+    /// this for it.
     /// The pre_exec hook it adds runs before any hook added after it.
     fn on(cmd: &mut std::process::Command) -> std::io::Result<std::sync::Arc<Self>> {
         #[cfg(unix)]
