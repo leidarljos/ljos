@@ -19,6 +19,8 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
 #[path = "common/pty.rs"]
 mod pty;
 #[path = "common/registry.rs"]
@@ -1108,7 +1110,8 @@ fn the_getting_started_doctor_sample_names_the_missing_encoder() {
     }
     let readme = repo_file("../../README.md");
     assert!(
-        readme.contains(
+        doc_text::has_sentence(
+            &readme,
             "an `encoder` row follows and names the install command this machine can run"
         ),
         "README dropped the encoder row"

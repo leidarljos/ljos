@@ -306,7 +306,27 @@ fn a_mistyped_ticket_id_names_the_closest_ticket_on_show_note_and_finish() {
 #[test]
 fn missing_arguments_on_nested_commands_and_empty_prefer_or_policy_name_their_help() {
     let home = Home::new();
-    let cases: [(&[&str], &str); 11] = [
+    let cases: [(&[&str], &str); 16] = [
+        (
+            &["note"],
+            "note needs <WORDS>. `ljos note --help` lists what to pass.",
+        ),
+        (
+            &["send"],
+            "send needs <WORDS>. `ljos send --help` lists what to pass.",
+        ),
+        (
+            &["reply"],
+            "reply needs <ID>, <TEXT>. `ljos reply --help` lists what to pass.",
+        ),
+        (
+            &["accept"],
+            "accept needs <IDS>. `ljos accept --help` lists what to pass.",
+        ),
+        (
+            &["evidence"],
+            "evidence needs <ARGS>. `ljos evidence --help` lists what to pass.",
+        ),
         (
             &["seat", "add"],
             "seat add needs <NAME>. `ljos seat add --help` lists what to pass.",
@@ -369,6 +389,56 @@ fn a_note_with_no_sitting_names_sit() {
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(out.stdout.is_empty(), "{said}");
     assert_eq!(one_line(&out.stderr), ljos_cli::NO_OPEN_SITTING);
+}
+
+/// An id with no text, or only spaces, names the command to run and exits
+/// 2, as an empty `remember` does. The id is a default mint, so no tracker
+/// is asked.
+#[test]
+fn a_note_with_an_id_and_no_text_names_the_command() {
+    let home = Home::new();
+    for args in [
+        &["note", "demo-kiln"][..],
+        &["note", "demo-kiln", ""][..],
+        &["note", "demo-kiln", "", ""][..],
+        &["note", "demo-kiln", " \t "][..],
+    ] {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "note: the text is empty, so run `ljos note demo-kiln \"TEXT\"`.",
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// A seat or a message id with no text, or only spaces, names the command
+/// to run and exits 2, as an empty note does.
+#[test]
+fn a_send_or_reply_with_no_text_names_the_command() {
+    let home = Home::new();
+    let send = "send: the text is empty, so run `ljos send bob \"TEXT\"`.";
+    let group = "send: the text is empty, so run `ljos send --group crew \"TEXT\"`.";
+    let reply = "reply: the text is empty, so run `ljos reply 1 \"TEXT\"`.";
+    for (args, line) in [
+        (&["send", "bob"][..], send),
+        (&["send", "bob", ""][..], send),
+        (&["send", "bob", "", ""][..], send),
+        (&["send", "bob", " \t "][..], send),
+        (&["send", "--group", "crew", ""][..], group),
+        (&["send", "--group", "crew", " "][..], group),
+        (&["reply", "1", ""][..], reply),
+        (&["reply", "1", " \t "][..], reply),
+    ] {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), line, "{args:?}\n{said}");
+    }
 }
 
 #[test]

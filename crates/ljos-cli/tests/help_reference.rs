@@ -7,6 +7,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -198,21 +201,64 @@ fn marked(text: &str, begin: &str, end: &str) -> String {
 
 fn write_marked(path: &std::path::Path, begin: &str, end: &str, body: &str) {
     let text = std::fs::read_to_string(path).unwrap();
-    let start = text.find(begin).unwrap() + begin.len();
-    let stop = text[start..].find(end).unwrap() + start;
-    let mut next = String::new();
-    next.push_str(&text[..start]);
-    next.push('\n');
-    next.push_str(body);
-    if !body.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str(&text[stop..]);
+    let next = splice_marked(&text, begin, end, body);
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(path, next).unwrap();
+}
+
+/// `text` with the lines between `begin` and `end` replaced by `body`.
+fn splice_marked(text: &str, begin: &str, end: &str, body: &str) -> String {
+    let start = text.find(begin).unwrap() + begin.len();
+    let stop = text[start..].find(end).unwrap() + start;
+    // docutils needs a blank line between a reStructuredText comment and the
+    // text next to it.
+    // It warns when the begin marker lacks one.
+    // An end marker that lacks one joins the last flag line as page text.
+    let rst = begin.starts_with("..");
+    let mut next = String::new();
+    next.push_str(&text[..start]);
+    next.push('\n');
+    if rst {
+        next.push('\n');
+    }
+    next.push_str(body);
+    if !body.ends_with('\n') {
+        next.push('\n');
+    }
+    if rst {
+        next.push('\n');
+    }
+    next.push_str(&text[stop..]);
+    next
+}
+
+/// A refresh keeps the Org list as is.
+/// It puts a blank line on each side of the reStructuredText flag list.
+#[test]
+fn a_refresh_keeps_the_rst_markers_off_the_flag_list() {
+    let page = "Flags.\n\n.. BEGIN ljos-help-flags\nold\n.. END ljos-help-flags\n\nMore.\n";
+    assert_eq!(
+        splice_marked(
+            page,
+            ".. BEGIN ljos-help-flags",
+            ".. END ljos-help-flags",
+            "ask\nwake --clear",
+        ),
+        "Flags.\n\n.. BEGIN ljos-help-flags\n\nask\nwake --clear\n\n.. END ljos-help-flags\n\nMore.\n"
+    );
+    let org = "# BEGIN ljos-help-flags\nold\n# END ljos-help-flags\n";
+    assert_eq!(
+        splice_marked(
+            org,
+            "# BEGIN ljos-help-flags",
+            "# END ljos-help-flags",
+            "ask"
+        ),
+        "# BEGIN ljos-help-flags\nask\n# END ljos-help-flags\n"
+    );
 }
 
 fn mentioned_flags(
@@ -363,6 +409,13 @@ fn help_and_the_reference_list_the_same_flags() {
     let rst = std::fs::read_to_string(&rst_path).unwrap();
     let org_index = marked(&org, "# BEGIN ljos-help-flags", "# END ljos-help-flags");
     let rst_index = marked(&rst, ".. BEGIN ljos-help-flags", ".. END ljos-help-flags");
+    for marker in [".. BEGIN ljos-help-flags\n\n", "\n\n.. END ljos-help-flags"] {
+        assert!(
+            rst.contains(marker),
+            "docs/source/reference-commands.rst needs a blank line between {:?} and the flag list",
+            marker.trim()
+        );
+    }
     assert_eq!(
         org_index, rendered,
         "docs/orgmode/reference-commands.org drifted from ljos --help"
@@ -398,7 +451,8 @@ fn help_and_the_reference_list_the_same_flags() {
         .collect();
     let mut invented = Vec::new();
     for name in long_names(prose) {
-        // `--help` is clap's. `--by` is a flag `ljos claims` passes to `vissue claims`.
+        // `--help` is clap's.
+        // `--by` is a flag `ljos claims` passes to `vissue claims`.
         if name == "help" || name == "version" || name == "by" {
             continue;
         }
@@ -442,6 +496,8 @@ fn help_and_the_reference_list_the_same_flags() {
         ("remember", "An empty text exits 2"),
         ("remember", "A text past 1000 characters exits 2"),
         ("show", "An unknown id exits 1"),
+        ("send", "An empty message exits 2"),
+        ("reply", "An empty reply exits 2"),
         ("recall", "exits 75 when the line names `packset ensure`"),
         ("recall", "exits 1 when packset is not on PATH"),
         ("memory export", "exits 1"),
@@ -470,5 +526,226 @@ fn help_and_the_reference_list_the_same_flags() {
                     .contains(&needle.to_ascii_lowercase()),
             "the command reference does not say {needle:?} for {path}"
         );
+    }
+}
+
+fn reference_texts() -> (String, String) {
+    let root_dir = repo_root();
+    let org =
+        std::fs::read_to_string(root_dir.join("docs/orgmode/reference-commands.org")).unwrap();
+    let rst = std::fs::read_to_string(root_dir.join("docs/source/reference-commands.rst")).unwrap();
+    (org, rst)
+}
+
+/// The Org entry line and the RST definition line for one synopsis.
+fn reference_entry<'a>(org: &'a str, rst: &'a str, synopsis: &str) -> (&'a str, &'a str) {
+    let org_entry = org
+        .lines()
+        .find(|line| line.starts_with(&format!("- ={synopsis}")))
+        .unwrap_or_else(|| panic!("no Org entry for {synopsis}"));
+    let mut lines = rst.lines();
+    let rst_entry = lines
+        .by_ref()
+        .find(|line| line.starts_with(&format!("``{synopsis}")))
+        .and_then(|_| lines.next())
+        .unwrap_or_else(|| panic!("no RST entry for {synopsis}"));
+    (org_entry, rst_entry)
+}
+
+/// The Org and RST `memory export` entries keep the port,
+/// `LJOS_EXPORT_WAIT=0` and limit sentences. The port and
+/// `LJOS_EXPORT_WAIT=0` sentences are also in
+/// `ljos memory export --help`.
+#[test]
+fn the_memory_export_entry_keeps_its_merged_sentences() {
+    let port = "A pack port refused because another user listens on it counts as a missed probe.";
+    let one_pass = "is one pass, a 200 ms status probe, and a listing on the pack's own budget";
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "memory export --out ");
+    for needle in [
+        port,
+        one_pass,
+        "When an earlier command deadline ends sooner than ",
+        ", the line names that limit. A whole number of seconds prints as ",
+        "for a deadline that has already passed, and any other limit prints as ",
+    ] {
+        assert!(
+            org_entry.contains(needle),
+            "Org `memory export` lacks {needle:?}"
+        );
+        assert!(
+            rst_entry.contains(needle),
+            "RST `memory export` lacks {needle:?}"
+        );
+    }
+    let help = ljos(&["memory", "export", "--help"]);
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [port, one_pass] {
+        assert!(
+            help.contains(needle),
+            "`ljos memory export --help` lacks {needle:?}\n{help}"
+        );
+    }
+}
+
+/// The Org and RST `memory export` entries and `LJOS_EXPORT_WAIT` rows
+/// name every value that gives the 10 s default, and say a padded or
+/// `+` value is read as that number.
+#[test]
+fn the_export_wait_default_names_whole_seconds() {
+    let default = "10 when unset, not a whole number of seconds, \
+                   or above 18446744073709551615";
+    let org_plus = "whitespace around the number and one leading =+= \
+                    are ignored, so =+7= gives 7 s";
+    let rst_plus = "whitespace around the number and one leading ``+`` \
+                    are ignored, so ``+7`` gives 7 s";
+    let (org, rst) = reference_texts();
+    let synopsis = "memory export --out ";
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, synopsis);
+    let docs = repo_root().join("docs");
+    let org_path = docs.join("orgmode/reference-environment.org");
+    let rst_path = docs.join("source/reference-environment.rst");
+    let env_org = std::fs::read_to_string(org_path).unwrap();
+    let env_rst = std::fs::read_to_string(rst_path).unwrap();
+    let org_row = env_org
+        .lines()
+        .find(|line| line.starts_with("| =LJOS_EXPORT_WAIT= |"))
+        .expect("Org LJOS_EXPORT_WAIT row");
+    let rst_row = env_rst
+        .lines()
+        .find(|line| line.starts_with("``LJOS_EXPORT_WAIT``"))
+        .expect("RST LJOS_EXPORT_WAIT row");
+    for (what, text, plus) in [
+        ("Org `memory export`", org_entry, org_plus),
+        ("RST `memory export`", rst_entry, rst_plus),
+        ("Org LJOS_EXPORT_WAIT row", org_row, org_plus),
+        ("RST LJOS_EXPORT_WAIT row", rst_row, rst_plus),
+    ] {
+        assert!(text.contains(default), "{what} lacks {default:?}");
+        assert!(text.contains(plus), "{what} lacks {plus:?}");
+    }
+}
+
+fn howto_texts() -> (String, String) {
+    let root_dir = repo_root();
+    let org = std::fs::read_to_string(root_dir.join("docs/orgmode/howto-mesh.org")).unwrap();
+    let rst = std::fs::read_to_string(root_dir.join("docs/source/howto-mesh.rst")).unwrap();
+    (org, rst)
+}
+
+/// The two limit sentences of `mesh push`, Org form first and RST second.
+const PUSH_LIMIT: [(&str, &str); 2] = [
+    (
+        "When an earlier command deadline ends sooner than =LJOS_EXPORT_WAIT=, STATE names that limit.",
+        "When an earlier command deadline ends sooner than ``LJOS_EXPORT_WAIT``, STATE names that limit.",
+    ),
+    (
+        "A whole number of seconds prints as =in N s=, including =in 0 s= for a deadline that has already passed, and any other limit prints as =in N ms=, rounded up.",
+        "A whole number of seconds prints as ``in N s``, including ``in 0 s`` for a deadline that has already passed, and any other limit prints as ``in N ms``, rounded up.",
+    ),
+];
+
+/// Both `mesh push` entries keep the two limit sentences whole, and so does
+/// the mesh how-to, however it is wrapped.
+#[test]
+fn the_mesh_push_entry_names_the_millisecond_limit() {
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "mesh push --seat ");
+    let (org_howto, rst_howto) = howto_texts();
+    for (org_sentence, rst_sentence) in PUSH_LIMIT {
+        assert!(
+            org_entry.contains(org_sentence),
+            "Org `mesh push` lacks {org_sentence:?}"
+        );
+        assert!(
+            rst_entry.contains(rst_sentence),
+            "RST `mesh push` lacks {rst_sentence:?}"
+        );
+        assert!(
+            doc_text::has_whole_sentence(&org_howto, org_sentence),
+            "Org mesh how-to lacks {org_sentence:?}"
+        );
+        assert!(
+            doc_text::has_whole_sentence(&rst_howto, rst_sentence),
+            "RST mesh how-to lacks {rst_sentence:?}"
+        );
+    }
+}
+
+/// The sentence on how the `mesh pull` stop command quotes a seat or a
+/// directory, Org form first and RST second.
+const PULL_QUOTE: (&str, &str) = (
+    "The command in the line puts a seat or directory in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.",
+    "The command in the line puts a seat or directory in single quotes when it is empty, starts with ``-``, or has a character other than an ASCII letter, a digit, an equals sign, or one of ``_ @ % + : , . / -``.",
+);
+
+/// Both `mesh pull` entries and the mesh how-to keep the quote sentence.
+#[test]
+fn the_mesh_pull_entry_names_the_quoted_stop_command() {
+    let (org, rst) = reference_texts();
+    let (org_entry, rst_entry) = reference_entry(&org, &rst, "mesh pull --seat ");
+    let (org_howto, rst_howto) = howto_texts();
+    let (org_sentence, rst_sentence) = PULL_QUOTE;
+    assert!(
+        org_entry.contains(org_sentence),
+        "Org `mesh pull` lacks {org_sentence:?}"
+    );
+    assert!(
+        rst_entry.contains(rst_sentence),
+        "RST `mesh pull` lacks {rst_sentence:?}"
+    );
+    assert!(
+        doc_text::has_whole_sentence(&org_howto, org_sentence),
+        "Org mesh how-to lacks {org_sentence:?}"
+    );
+    assert!(
+        doc_text::has_whole_sentence(&rst_howto, rst_sentence),
+        "RST mesh how-to lacks {rst_sentence:?}"
+    );
+}
+
+/// The lane-file sentences of the mesh how-to, Org form first and RST
+/// second, and the same rule in `docs/mesh.md`.
+const PULL_LANES: [(&str, &str, &str); 4] = [
+    (
+        "Each regular =*.jsonl= file is one lane, and the lane name is the file name with =.jsonl= removed and whitespace at either end trimmed.",
+        "Each regular ``*.jsonl`` file is one lane, and the lane name is the file name with ``.jsonl`` removed and whitespace at either end trimmed.",
+        "The lane is the file name without `.jsonl`, with whitespace at either end trimmed.",
+    ),
+    (
+        "=pull= skips a name that starts with a dot, and a name that ends in =.seed.jsonl=, a seed already written for a seat.",
+        "``pull`` skips a name that starts with a dot, and a name that ends in ``.seed.jsonl``, a seed already written for a seat.",
+        "A pull skips a name that starts with a dot or ends in `.seed.jsonl`.",
+    ),
+    (
+        "It reads only regular files and skips a symlink, a directory such as =folder.jsonl=, or any other entry.",
+        "It reads only regular files and skips a symlink, a directory such as ``folder.jsonl``, or any other entry.",
+        "It reads only regular files and skips a symlink, a directory such as `folder.jsonl`, or any other entry.",
+    ),
+    (
+        "It also skips a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a slash, a backslash or a control character.",
+        "It also skips a name that is not valid UTF-8, and a lane name that is empty, ``.`` or ``..``, or has a slash, a backslash or a control character.",
+        "It also skips a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a slash, a backslash or a control character.",
+    ),
+];
+
+/// The mesh how-to and `docs/mesh.md` name the handoff files a pull
+/// reads as lanes, each sentence whole however the page is wrapped.
+#[test]
+fn the_mesh_howto_names_the_lane_files_a_pull_reads() {
+    let (org_howto, rst_howto) = howto_texts();
+    let md_path = repo_root().join("docs/mesh.md");
+    let mesh_md = std::fs::read_to_string(md_path).unwrap();
+    for (org, rst, md) in PULL_LANES {
+        for (what, text, line) in [
+            ("Org mesh how-to", &org_howto, org),
+            ("RST mesh how-to", &rst_howto, rst),
+            ("docs/mesh.md", &mesh_md, md),
+        ] {
+            assert!(
+                doc_text::has_whole_sentence(text, line),
+                "{what} lacks {line:?}"
+            );
+        }
     }
 }

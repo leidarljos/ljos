@@ -291,7 +291,10 @@ pub fn run_finish_job(path: &std::path::Path) -> anyhow::Result<()> {
     let session = job["session"].as_str().map(str::to_string);
     let _ = crate::session_end(session.as_deref());
     let lines = write_notes(&input, session.as_deref());
-    let _ = crate::drain_tracker_pushes();
+    let drained = crate::drain_tracker_pushes();
+    if !drained.is_empty() {
+        say_raw!("{drained}");
+    }
     mark_done(&lines);
     Ok(())
 }

@@ -3,8 +3,14 @@
 `ljos mesh up` joins this machine to the Headscale mesh at <https://hs.grund.rgoswami.me>.
 `ljos mesh down` leaves it.
 `ljos mesh acl` prints the access control list policy.
-It reads `mesh.toml`.
-`up` and `down` do not.
+`ljos mesh acl` reads the policy fields in `mesh.toml`.
+`ljos mesh up` takes `ports.socks` and `shields_up` from a `mesh.toml` with every required field, no unknown field, and a swarm id of 1 to 53 lowercase letters, digits and inner dashes, and only when no flag or environment variable supplies that field.
+A `mesh.toml` that `ljos mesh acl` cannot read leaves `up` on its built-in default for a field that no flag or environment variable supplies.
+`ljos mesh down` reads nothing in that file.
+When `--socks-port` is omitted or `0`, a zero or unparseable `LJOS_MESH_SOCKS_PORT`, after surrounding whitespace is removed, falls through to the file, and a padded positive port is kept.
+When `--shields-up` is omitted, `LJOS_MESH_SHIELDS_UP` is true only for `1`, `true`, `yes` and `on` after trimming and lowercasing.
+Any other non-empty value means false and leaves the file unread.
+A value that is blank after trimming falls through to the file.
 
 ## `ljos mesh up`
 
@@ -17,7 +23,7 @@ The login server is `--login-server`, or `LJOS_MESH_LOGIN_SERVER` when the flag 
 When both are unset the server is `https://hs.grund.rgoswami.me`.
 The hostname is `--hostname`.
 When that flag is omitted, ljos uses the system hostname.
-`--shields-up` (or `LJOS_MESH_SHIELDS_UP=1`, or `shields_up = true` in `mesh.toml`) adds `--shields-up=true` so no peer can open an incoming connection to this node.
+`--shields-up`, or `LJOS_MESH_SHIELDS_UP` set to `1`, `true`, `yes` or `on`, or `shields_up = true` in `mesh.toml` when no flag or environment variable supplies it, adds `--shields-up=true` so no peer can open an incoming connection to this node.
 
 The join runs `tailscale up` with these flags (plus `--shields-up=true` when requested):
 
@@ -49,7 +55,7 @@ The downloaded binaries stay after `mesh down`, so the next join does not downlo
 When `/dev/net/tun` is missing, cannot be opened, or this process lacks `CAP_NET_ADMIN`, tailscaled runs with `--tun=userspace-networking --socks5-server=localhost:PORT --port=0` and `TS_DEBUG_DISABLE_PORTMAP=true`.
 Opening the device node is not enough to create an interface.
 `LJOS_MESH_TUN` names a different device node.
-`PORT` comes from `--socks-port`, `LJOS_MESH_SOCKS_PORT`, `ports.socks` in `mesh.toml`, or `1055` when none are set.
+`PORT` comes from a positive `--socks-port`, a positive `LJOS_MESH_SOCKS_PORT`, a positive `ports.socks` in a `mesh.toml` with every required field, no unknown field, and a swarm id of 1 to 53 lowercase letters, digits and inner dashes, or `1055`.
 The proxy listens on localhost only.
 Otherwise tailscaled uses a kernel TUN device.
 A machine with no `/proc` to read the capability from, such as macOS, takes userspace mode.
@@ -102,7 +108,10 @@ No user owns a tag, so a node cannot tag itself into another swarm.
 ## Lane memory
 
 `ljos mesh pull --seat S --from DIR` reads the lane `.jsonl` files in `DIR` into seat `S` and writes a seed at `<tracker>/.ljos/memory/mesh/<seat>/seed.jsonl`.
-The lane is the file name without `.jsonl`.
+The lane is the file name without `.jsonl`, with whitespace at either end trimmed.
+A pull skips a name that starts with a dot or ends in `.seed.jsonl`.
+It reads only regular files and skips a symlink, a directory such as `folder.jsonl`, or any other entry.
+It also skips a name that is not UTF-8, and a lane name that is empty, `.` or `..`, or has a slash, a backslash or a control character.
 A row already in the pack stays unchanged and is not imported again. The match is the text SHA-256, or that lane plus the row id (`atom_id`, `row_id` or `id`).
 The printed lines are `imported N, unchanged U, skipped M duplicates` and `exports skipped S, imported I`.
 `N` is new texts. `U` is texts or row ids already held. `M` is a repeated text in this pull.

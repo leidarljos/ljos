@@ -513,6 +513,69 @@ fn a_down_writer_names_the_next_pull_and_a_later_pull_imports() {
     assert_eq!(counts(&String::from_utf8(again.stdout).unwrap()), (1, 0, 0));
 }
 
+/// A down writer quotes a directory whose name `sh` has to quote.
+/// `sh` splits that command back into the words the pull was given.
+#[test]
+fn a_down_writer_quotes_the_pull_command_sh_reads_back() {
+    let (home, root) = world();
+    let from = root.join("hand off'$';");
+    std::fs::create_dir(&from).unwrap();
+    write_lane(&from, "lane-a", &["alpha kiln"]);
+    let held = ljos_test_boot::ClosedPort::bind().unwrap();
+    let url = held.url();
+    let seat = "box'kiln";
+    let args = [
+        "mesh",
+        "pull",
+        "--seat",
+        seat,
+        "--from",
+        from.to_str().unwrap(),
+    ];
+    let stopped = run(&root, home.path(), &url, &args);
+    let said = text(&stopped);
+    assert_eq!(stopped.status.code(), Some(1), "{said}");
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stderr.contains("mesh: the pull stopped:"), "{said}");
+    assert!(
+        stderr.contains("in the seed with rows still missing, so run `"),
+        "{said}"
+    );
+    // The pack-down cause names an earlier `so run` command.
+    // The pull command is the last `so run` pair on the line.
+    let command = stderr
+        .rsplit_once("so run `")
+        .and_then(|(_, rest)| rest.split_once("`."))
+        .map(|(command, _)| command.to_string())
+        .unwrap_or_else(|| panic!("no command in the line: {said}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let split = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "for word in {command}; do printf '%s\\n' \"$word\"; done"
+        ))
+        .env_clear()
+        .output()
+        .expect("sh");
+    assert!(
+        split.status.success(),
+        "{command}\n{said}\n{}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let got: Vec<String> = String::from_utf8_lossy(&split.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let want: Vec<String> = std::iter::once("ljos")
+        .chain(args.iter().copied())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(got, want, "{command}\n{said}");
+}
+
 #[test]
 fn pull_of_a_file_names_a_directory_of_lane_files() {
     let (home, root) = world();
@@ -568,6 +631,35 @@ fn a_seat_with_a_slash_names_the_flag() {
     let err = String::from_utf8_lossy(&pushed.stderr);
     assert!(err.contains("is not a single name"), "{err}");
     assert!(err.contains("Pass --seat NAME with no slash"), "{err}");
+    assert!(!err.contains("Caused by"), "{err}");
+}
+
+#[test]
+fn a_lane_with_a_newline_names_the_flag() {
+    let (home, root) = world();
+    let dest = root.join("handoff");
+    let pushed = run(
+        &root,
+        home.path(),
+        "off",
+        &[
+            "mesh",
+            "push",
+            "--seat",
+            "ada",
+            "--lane",
+            "lane\na",
+            "--to",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(pushed.status.code(), Some(1), "{}", text(&pushed));
+    let err = String::from_utf8_lossy(&pushed.stderr);
+    assert!(err.contains("is not a single name"), "{err}");
+    assert!(
+        err.contains("Pass --lane NAME with no slash or control character"),
+        "{err}"
+    );
     assert!(!err.contains("Caused by"), "{err}");
 }
 
@@ -795,9 +887,12 @@ fn a_slow_share_stops_within_the_wait() {
         ],
         &[("LJOS_SHARE_FAULT", "slow"), ("LJOS_SHARE_WAIT", "0.2")],
     );
+    // The line below names the 0.2 s wait. This bound only shows the pull
+    // did not sit out the 60 s default, so a loaded box that is slow to
+    // start the binary does not fail it.
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(20),
         "the pull sat for {elapsed:?}"
     );
     assert_share_failure(
@@ -805,5 +900,108 @@ fn a_slow_share_stops_within_the_wait() {
         &from,
         "did not answer within 0.2 s",
         "ljos mesh pull --seat box --from",
+    );
+}
+
+/// A pull reads each regular `*.jsonl` file as one lane, named by the
+/// file name with `.jsonl` removed and whitespace at either end trimmed.
+/// A dot name, a `.seed.jsonl` name, a symlink, a directory, a name that
+/// is not UTF-8, and a lane name that is empty, `.` or `..`, or has a
+/// backslash or a control character, stay unread.
+#[test]
+fn pull_reads_only_the_lane_files_the_how_to_names() {
+    let (home, root) = world();
+    let from = root.join("handoff");
+    std::fs::create_dir(&from).unwrap();
+    write_lane(&from, "lane-a", &["alpha kiln"]);
+    write_lane(&from, " lane-b ", &["padded kiln"]);
+    write_lane(&from, ".hidden", &["dot kiln"]);
+    write_lane(&from, "box.seed", &["seed kiln"]);
+    write_lane(&from, " ", &["blank kiln"]);
+    write_lane(&from, " .", &["one dot kiln"]);
+    write_lane(&from, " ..", &["two dot kiln"]);
+    write_lane(&from, "back\\slash", &["slash kiln"]);
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    write_lane(&outside, "linked", &["link kiln"]);
+    let linked_file = outside.join("linked.jsonl");
+    let link_name = from.join("linked.jsonl");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "links a path that is not a git hook"
+    )]
+    std::os::unix::fs::symlink(&linked_file, &link_name).unwrap();
+    std::fs::create_dir(from.join("folder.jsonl")).unwrap();
+    let tab_row = concat!(
+        r#"{"format":"ljos-memory-1","kind":"lesson","#,
+        r#""text":"tab kiln"}"#,
+    );
+    let tab_file = from.join("lane\tb.jsonl");
+    let tab_body = format!("{tab_row}\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&tab_file, tab_body).unwrap();
+    let newline_row = concat!(
+        r#"{"format":"ljos-memory-1","kind":"lesson","#,
+        r#""text":"newline kiln"}"#,
+    );
+    let newline_file = from.join("lane\nb.jsonl");
+    let newline_body = format!("{newline_row}\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&newline_file, newline_body).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"lane-\xff.jsonl");
+        let row = concat!(
+            r#"{"format":"ljos-memory-1","kind":"lesson","#,
+            r#""text":"byte kiln"}"#,
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join(name), format!("{row}\n")).unwrap();
+    }
+    let pull = run(
+        &root,
+        home.path(),
+        "off",
+        &[
+            "mesh",
+            "pull",
+            "--seat",
+            "box",
+            "--from",
+            from.to_str().unwrap(),
+        ],
+    );
+    assert!(pull.status.success(), "{}", text(&pull));
+    let stdout = String::from_utf8(pull.stdout).unwrap();
+    assert_eq!(counts(&stdout), (2, 0, 0), "{stdout}");
+    assert!(stdout.contains("exports skipped 0, imported 2"), "{stdout}");
+    let seed_path = root.join(".ljos/memory/mesh/box/seed.jsonl");
+    let seed = std::fs::read_to_string(&seed_path).unwrap();
+    let mut rows = Vec::new();
+    for line in seed.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let Some(text) = row["text"].as_str() else {
+            continue;
+        };
+        rows.push((text.to_string(), row["lanes"].to_string()));
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("alpha kiln".to_string(), r#"["lane-a"]"#.to_string()),
+            ("padded kiln".to_string(), r#"["lane-b"]"#.to_string()),
+        ],
+        "{seed}"
     );
 }

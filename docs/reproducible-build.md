@@ -1,11 +1,12 @@
 # Reproducible Release Build Recipe
 
-To build byte-identical `ljos`, `ljos-mcp`, and `ljos-hud` binaries across
-different checkout directories (whether under `/tmp` or inside `$HOME`), place
-`--remap-path-prefix=${SRCDIR}=/build/ljos` **after**
-`--remap-path-prefix=${HOME}=/home/build` in `RUSTFLAGS`. Because `rustc`
-applies the last matching `--remap-path-prefix`, a checkout inside `$HOME`
-remaps its source paths to `/build/ljos` rather than `/home/build/...`:
+To build byte-identical `ljos`, `ljos-mcp`, and `ljos-hud` binaries
+across different checkout directories (whether under `/tmp` or inside
+`$HOME`), place `--remap-path-prefix=${SRCDIR}=/build/ljos` **after**
+`--remap-path-prefix=${HOME}=/home/build` in `RUSTFLAGS`.
+Because `rustc` applies the last matching `--remap-path-prefix`, a
+checkout inside `$HOME` remaps its source paths to `/build/ljos` rather
+than `/home/build/...`:
 
 ```bash
 cd "$SRCDIR"

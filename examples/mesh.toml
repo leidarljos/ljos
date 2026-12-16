@@ -1,6 +1,25 @@
-# The policy `ljos mesh acl` prints. `ljos mesh up` and `ljos mesh down` do
-# not read this file: the join key, the login server and the hostname come
-# from flags. Copy it to $XDG_CONFIG_HOME/ljos/mesh.toml, or
+# The policy `ljos mesh acl` prints. `ljos mesh acl` reads `swarm` and the
+# four box ports `api`, `store-ro`, `docs-ro` and `drop`. `ljos mesh up`
+# takes `ports.socks` and `shields_up` from this file only when no flag or
+# environment variable supplies that field, and only when the file has every
+# required field, no unknown field, and a swarm id of 1 to 53 lowercase
+# letters, digits and inner dashes. A `mesh.toml` that `ljos mesh acl` cannot
+# read leaves `up` on its built-in default for a field that no flag or
+# environment variable supplies. `ljos mesh down` reads nothing in this file.
+# `up` ignores `login_server`, `key_env`, `swarm`, `api`, `store-ro`,
+# `docs-ro` and `drop`.
+# The join key is `--key-file` or `LJOS_MESH_KEY_FILE`.
+# The login server is `--login-server` or `LJOS_MESH_LOGIN_SERVER`, or
+# `https://hs.grund.rgoswami.me` when both are unset.
+# The hostname is `--hostname`, or the system hostname.
+# When `--socks-port` is omitted or `0`, a zero or unparseable
+# `LJOS_MESH_SOCKS_PORT`, after surrounding whitespace is removed, falls
+# through to the file, and a padded positive port is kept.
+# When `--shields-up` is omitted, `LJOS_MESH_SHIELDS_UP` is true only for
+# `1`, `true`, `yes` and `on` after trimming and lowercasing. Any other
+# non-empty value means false and leaves the file unread. A value that is
+# blank after trimming falls through to the file.
+# Copy it to $XDG_CONFIG_HOME/ljos/mesh.toml, or
 # ~/.config/ljos/mesh.toml when XDG_CONFIG_HOME is unset.
 # Every box port the policy names is written here and nowhere else.
 
@@ -17,6 +36,9 @@ key_env = "LJOS_MESH_AUTHKEY"
 # node name built from it stays one DNS label (RFC 1035).
 swarm = "example"
 
+# Optional. `true` blocks incoming connections. A missing key is false.
+shields_up = false
+
 [ports]
 # The four services on the box, each by the port it listens on. These values
 # are placeholders: set your own. `ljos mesh acl` opens these four ports to
@@ -27,6 +49,6 @@ docs-ro = 8402
 drop = 8403
 
 # Not a box port, and the policy does not name it. `mesh up` uses this
-# localhost SOCKS5 port in userspace mode unless `--socks-port` or
-# `LJOS_MESH_SOCKS_PORT` overrides it.
+# localhost SOCKS5 port in userspace mode unless a positive `--socks-port`
+# or a positive `LJOS_MESH_SOCKS_PORT` overrides it.
 socks = 1055

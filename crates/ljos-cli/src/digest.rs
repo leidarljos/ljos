@@ -212,6 +212,19 @@ fn show(
     }
 }
 
+/// The line for a `--since` that [`since_reads`] refuses.
+pub const SINCE_LINE: &str = concat!(
+    "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM in UTC, ",
+    "or RFC 3339) or last, so run `ljos digest --since last`."
+);
+
+/// Whether the digest reads this `--since`: empty, `last`, a day or a time.
+#[must_use]
+pub fn since_reads(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.is_empty() || raw == "last" || since_unix(raw).is_some()
+}
+
 fn parse_since(since: Option<&str>) -> Result<(Window, Option<String>, String)> {
     let Some(raw) = since.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((
@@ -245,7 +258,7 @@ fn parse_since(since: Option<&str>) -> Result<(Window, Option<String>, String)> 
         ));
     }
     let Some(start) = since_unix(raw) else {
-        bail!("digest: since is a day (YYYY-MM-DD), a time, or last");
+        bail!("{SINCE_LINE}");
     };
     Ok((
         Window {
@@ -838,13 +851,17 @@ fn collect_deeds(accessions: &[String], window: &Window, rows: &mut Vec<Row>) ->
         if !seen.insert(accession.clone()) {
             continue;
         }
-        let Ok(said) = crate::run_captured_within(
+        let said = match crate::capture_child(
             "deedar",
             &["evidence", accession.as_str()],
             None,
             DEED_READ,
-        ) else {
-            continue;
+        ) {
+            crate::Capture::Ready(said) => said,
+            crate::Capture::Stall(stall) => return format!("{}\n", stall.line),
+            // The digest moves on to the next deed when `deedar evidence` refuses.
+            // The other rows stay.
+            crate::Capture::Failed(_) => continue,
         };
         let Some(ev) = crate::deed_event(accession, &said.stdout, crate::local_offset) else {
             continue;
@@ -1546,6 +1563,32 @@ pub(crate) fn note_policyd_line(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_reads_a_day_a_time_and_last() {
+        let _env_read = crate::test_env_read_lock();
+        for raw in [
+            "",
+            " ",
+            "last",
+            " last ",
+            "2026-12-13",
+            "2026-12-13T09:00",
+            "2026-12-13T09:00:00Z",
+        ] {
+            assert!(since_reads(raw), "{raw:?}");
+        }
+        for raw in [
+            "banana",
+            "yesterday",
+            "Last",
+            "2026-13-40",
+            "12/13/2026",
+            "2026-12-13T",
+        ] {
+            assert!(!since_reads(raw), "{raw:?}");
+        }
+    }
 
     #[test]
     fn a_digest_ticket_line_keeps_the_title() {

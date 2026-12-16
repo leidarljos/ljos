@@ -1,6 +1,7 @@
 # CI runs `cargo deny check`: advisories, bans, licenses and sources.
 
 [advisories]
+yanked = "deny"
 # Each ignore names one advisory and the crates that bring it in.
 ignore = [
     # Unmaintained, with no release to move to. Each arrives through
@@ -55,3 +56,9 @@ exceptions = [
     # ksni is ljos-hud's StatusNotifier tray.
     { crate = "ksni", allow = ["Unlicense"] },
 ]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

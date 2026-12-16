@@ -56,7 +56,7 @@ const ENCODER_SONAME: &str = "libonnxruntime.so.1";
 pub const CLOUD_AGE_SECRET: &str = "LJOS_CLOUD_AGE_SECRET";
 
 /// An identity file longer than this is refused. `age-keygen` writes a
-/// few hundred bytes.
+/// few hundred bytes, and about 2 KB for a post-quantum key.
 const CLOUD_AGE_MAX: usize = 8192;
 
 /// Install binaries, point the harness at them, and clone the shared tracker.

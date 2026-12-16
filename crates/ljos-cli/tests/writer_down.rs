@@ -992,12 +992,14 @@ fn mesh_push_names_a_queued_lesson_instead_of_zero_memories() {
         ],
     );
     cmd.env("LJOS_OFF", "1");
+    cmd.env("LJOS_EXPORT_WAIT", "0");
     let out = cmd.output().unwrap();
     let said = text_of(&out);
-    assert!(out.status.success(), "{said}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("1 lesson queued, not pushed"), "{said}");
-    assert!(!stdout.contains("pushed 0 memories"), "{said}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(stderr.contains("1 lesson"), "{said}");
+    assert!(!said.contains("pushed 0 memories"), "{said}");
+    assert!(!dest.exists(), "{said}");
 }
 
 impl Case {

@@ -392,7 +392,11 @@ pub fn note_issue(raw: Option<&str>) -> Result<String, String> {
     if let Some(id) = canonical_issue(raw, None) {
         return Ok(id);
     }
-    super::held_issue().ok_or_else(|| "ljos_note: pass an issue id".into())
+    match super::held_issue_read() {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err("ljos_note: pass an issue id".into()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// No claims to list.

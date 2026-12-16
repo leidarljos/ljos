@@ -14,6 +14,11 @@ use vissue_core::LogEntry;
 
 use anyhow::{bail, Context, Result};
 
+/// The line when the claim graph gives no list to read. Nothing was handed
+/// back, so the same command is the retry.
+const GRAPH_UNLISTED: &str =
+    "release: the claim graph did not list the claims, so no claim was handed back; run `ljos release --stale` again";
+
 /// Quiet claims a sitting or an inbox prints before the `+N more` line.
 ///
 /// A sitting already ends on the claim it just took. Three forgotten
@@ -148,7 +153,9 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
-                out.push_str(&crate::persist_tracker(&row.id, "released"));
+                if crate::release_persists_tracker(&said) {
+                    out.push_str(&crate::persist_tracker(&row.id, "released"));
+                }
                 released += 1;
             }
             Err(err) => {
@@ -537,11 +544,11 @@ pub fn release_quiet(
                     )
                 );
             }
-            bail!("release: the claim graph did not answer");
+            bail!("{GRAPH_UNLISTED}");
         }
     };
-    let rows: Vec<serde_json::Value> = serde_json::from_str(listed.trim())
-        .map_err(|_| anyhow::anyhow!("release: the claim graph did not answer"))?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(listed.trim()).map_err(|_| anyhow::anyhow!("{GRAPH_UNLISTED}"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

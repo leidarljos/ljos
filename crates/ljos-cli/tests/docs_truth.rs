@@ -6,6 +6,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
+
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -57,9 +60,12 @@ fn environment_docs_name_packset_off_install_output() {
         ),
     ] {
         let text = page(rel);
-        assert!(text.contains(off), "{rel} does not name the off output");
         assert!(
-            text.contains(address),
+            doc_text::has_sentence(&text, off),
+            "{rel} does not name the off output"
+        );
+        assert!(
+            doc_text::has_sentence(&text, address),
             "{rel} does not name the writer output"
         );
     }

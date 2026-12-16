@@ -137,7 +137,9 @@ pub fn no_close_line_with(query: &str, cmd: Option<&str>) -> String {
     }
 }
 
-/// Lowest score kept for a row that does not name a subject word.
+/// Default score floor. One row this floor leaves out is this seat's lesson
+/// that shares no query term and carries no cosine when its score is under
+/// this floor.
 ///
 /// Two words of a six-word query is 0.33, which is the unrelated lesson a
 /// local snapshot returned for `ridley-core landing order rebase review`.

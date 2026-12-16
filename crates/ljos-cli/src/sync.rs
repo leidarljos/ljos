@@ -226,8 +226,10 @@ pub fn cloud_identity_path() -> PathBuf {
 const AGE_BECH32: &[u8] = b"QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
 
 /// Whether `text` is an age identity file: comments, blank lines, and one
-/// or more `AGE-SECRET-KEY-1` lines. The payload length is the X25519
-/// identity `age` writes today.
+/// or more identity lines. A line is `AGE-SECRET-KEY-1` (X25519) or
+/// `AGE-SECRET-KEY-PQ-1` (the post-quantum hybrid key that `age-keygen`
+/// writes by default from age 1.4.0), then a payload of the length `age`
+/// writes today. Both payloads are a 32-byte secret.
 #[must_use]
 pub(crate) fn age_identity(text: &str) -> bool {
     if text.len() > 8192 || text.contains('\0') {
@@ -239,7 +241,10 @@ pub(crate) fn age_identity(text: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(rest) = line.strip_prefix("AGE-SECRET-KEY-1") else {
+        let Some(rest) = line
+            .strip_prefix("AGE-SECRET-KEY-PQ-1")
+            .or_else(|| line.strip_prefix("AGE-SECRET-KEY-1"))
+        else {
             return false;
         };
         if !(58..=96).contains(&rest.len()) || !rest.bytes().all(|b| AGE_BECH32.contains(&b)) {
@@ -7713,7 +7718,14 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let out = git(root, &["commit", "-q", "-m", message, "--", rel]).unwrap();
+        // An exported commit date would date this commit, and an old one
+        // makes the log look quiet to the adopt check. git dates it now.
+        let mut cmd = crate::git_at(root);
+        cmd.args(["commit", "-q", "-m", message, "--", rel])
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE");
+        crate::seat_git_child(&mut cmd).unwrap();
+        let out = crate::bounded_output(&mut cmd).unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -8678,6 +8690,17 @@ mod tests {
         assert!(!age_identity("# only a comment\n"));
         assert!(!age_identity(&format!("{line}\nnot a key\n")));
         assert!(!age_identity(&format!("{line}\0\n")));
+        let pq = format!("AGE-SECRET-KEY-PQ-1{}", "Q".repeat(58));
+        assert!(age_identity(&format!(
+            "# created: 2026-12-01T14:22:00Z\n# public key: age1pq1example\n{pq}\n"
+        )));
+        assert!(age_identity(&format!("{line}\n{pq}\n")));
+        assert!(!age_identity(&pq.to_lowercase()));
+        assert!(!age_identity("AGE-SECRET-KEY-PQ-1\n"));
+        assert!(!age_identity(&format!(
+            "AGE-SECRET-KEY-PQ-{}\n",
+            "Q".repeat(58)
+        )));
     }
 
     #[test]
@@ -9853,11 +9876,15 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // With no date given, git dates the commit now, not with an
+        // exported commit date that could make a young log look quiet.
         let mut cmd = crate::git_cmd();
         cmd.arg("-C")
             .arg(root)
             .args(["commit", "-q", "-m", message, "--"])
-            .args(rels);
+            .args(rels)
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE");
         if let Some(date) = date {
             cmd.env("GIT_AUTHOR_DATE", date);
             cmd.env("GIT_COMMITTER_DATE", date);
@@ -12881,11 +12908,16 @@ mod tests {
     }
 
     fn git_ok(cwd: &Path, args: &[&str]) {
+        // An exported commit date would date the peer's commits, and an old
+        // one puts every one of them behind a `--shallow-since` cut. git
+        // dates them now. A test that wants a date sets it on its own call.
         let out = crate::git_cmd()
             .arg("-C")
             .arg(cwd)
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_DATE")
             .output()
             .unwrap();
         assert!(

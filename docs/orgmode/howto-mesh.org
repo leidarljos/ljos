@@ -21,10 +21,12 @@ file prints
 =Error: mesh: PATH is not a directory. Pass a directory of <lane>.jsonl files=
 and exits 1. An empty directory prints
 =imported 0, unchanged 0, skipped 0 duplicates= and
-=exports skipped 0, imported 0=. Each =*.jsonl= file is one lane, and the
-lane name is the file name with =.jsonl= removed. A file whose name ends in
-=.seed.jsonl= is a seed already written for a seat, and =pull= leaves it
-unread. A line that is a header, or a line that is not a lesson, is left
+=exports skipped 0, imported 0=.
+Each regular =*.jsonl= file is one lane, and the lane name is the file name with =.jsonl= removed and whitespace at either end trimmed.
+=pull= skips a name that starts with a dot, and a name that ends in =.seed.jsonl=, a seed already written for a seat.
+It reads only regular files and skips a symlink, a directory such as =folder.jsonl=, or any other entry.
+It also skips a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a slash, a backslash or a control character.
+A line that is a header, or a line that is not a lesson, is left
 unread as well.
 
 The text's SHA-256 is the identity of a lesson. So is the lane plus the row
@@ -93,6 +95,7 @@ that reason names =cargo install --locked packset= or =packset ensure=.
 Exports already stored stay in the seed.
 The export in progress is left out, and the next pull reads it again.
 A row the writer did not take is one of the rows in that export.
+The command in the line puts a seat or directory in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.
 
 * Push a seat to the handoff
 
@@ -110,6 +113,17 @@ writes the same bytes.
 
 =push= takes the same pair of locks. A pull that is reading the directory
 waits until the file is in place.
+
+The pack is read until =LJOS_EXPORT_WAIT= seconds pass.
+When that wait ends, the command exits 1 and the lane file stays as it was.
+The line is =Error: mesh: the push stopped: STATE, and DIR/LANE.jsonl stays as it was, so run `ljos mesh push --seat SEAT --to DIR --lane LANE`.=
+STATE is =the pack gave no answer in N s=, =the pack listing failed in N s=, or =the pack port was refused in N s: TEXT=.
+TEXT is the error that names the port.
+When an earlier command deadline ends sooner than =LJOS_EXPORT_WAIT=, STATE names that limit.
+A whole number of seconds prints as =in N s=, including =in 0 s= for a deadline that has already passed, and any other limit prints as =in N ms=, rounded up.
+The line names =PACKSET_URL=off= as the way to push the tracker rows alone.
+When lessons wait in the note queue, the line ends with =N lessons queued.=, or =1 lesson queued.= for one.
+The command in the line puts a seat, directory or lane in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.
 
 * A folder that has gone away
 

@@ -167,16 +167,116 @@ fn an_extra_ticket_id_names_the_form_and_exits_2() {
 }
 
 #[test]
-fn a_word_after_block_that_is_not_an_id_is_still_no_command() {
+fn a_word_after_block_that_is_not_an_id_is_named_as_extra() {
     let home = Home::new();
     let out = home.run(&["block", "demo-kiln", "hello"], &[]);
     let said = text(&out);
     assert_eq!(out.status.code(), Some(2), "{said}");
     assert_eq!(
         one_line(&out.stderr),
-        "ljos: that is not a command, so run `ljos block --help`."
+        "ljos: block got the extra word hello, which is not a ticket id, so run `ljos block --help`."
     );
     assert!(out.stdout.is_empty(), "{said}");
+}
+
+/// A second word after the title of `file` is extra.
+/// The line moves it to `--body` and repeats none of the text typed.
+#[test]
+fn an_extra_word_after_the_file_title_names_body() {
+    let home = Home::new();
+    let out = home.run(
+        &["file", "--parent", "demo-kiln", "a title", "body text"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file got an extra word after its title, so run \
+         `ljos file --parent <value> <value> --body <value>` to make it the body, \
+         or see `ljos file --help`."
+    );
+    assert!(!said.contains("body text"), "{said}");
+    assert!(!said.contains("not a command"), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+}
+
+/// `show` takes one id.
+/// The line names a word after it as extra, with the help of `show` and no
+/// `--body` line.
+#[test]
+fn an_extra_word_after_the_show_id_is_named_as_extra() {
+    let home = Home::new();
+    let out = home.run(&["show", "demo-kiln", "hello"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: show got the extra word hello, so run `ljos show --help`."
+    );
+    assert!(out.stdout.is_empty(), "{said}");
+}
+
+/// Through the binary, a token, a path, a long word and a quoted word each
+/// print as an extra word.
+/// The output never repeats that word.
+#[test]
+fn an_extra_word_that_looks_like_a_value_is_not_repeated() {
+    let home = Home::new();
+    for word in [
+        "tok_live_secret",
+        "ghp-AbCdEfGhIjKlMnOpQrSt",
+        "QwErTyUiOpAsDfGhJkLzXcVb",
+        "/srv/secret",
+        "/",
+        "a/b",
+        "docs/notes",
+        "abcdefghijklmnopqrstuvwxyz",
+        "it's",
+    ] {
+        let out = home.run(&["show", "demo-kiln", word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{word}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: show got an extra word, so run `ljos show --help`.",
+            "{word}"
+        );
+        assert!(!said.contains(word), "{word}\n{said}");
+    }
+    let out = home.run(&["file", "a title", "tok_live_secret"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file got an extra word after its title, so run \
+         `ljos file <value> --body <value>` to make it the body, \
+         or see `ljos file --help`."
+    );
+    assert!(!said.contains("tok_live"), "{said}");
+}
+
+/// A word that names no command keeps its line.
+/// The test checks the top and a verb that has subcommands.
+#[test]
+fn a_word_that_names_no_command_keeps_its_line() {
+    let home = Home::new();
+    let cases = [
+        (
+            &["xyzzy"][..],
+            "ljos: that is not a command, so run `ljos help`.",
+        ),
+        (
+            &["mesh", "xyzzy"][..],
+            "ljos: that is not a command, so run `ljos mesh --help`.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+    }
 }
 
 #[test]

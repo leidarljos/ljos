@@ -56,6 +56,17 @@ enum MemoryCmd {
     /// When the lessons already in the file are the same, the file is left
     /// in place. The seed is the file this command writes.
     /// The line is `seed unchanged: N memories`.
+    /// The pack is this seat's memory store.
+    /// When `--out` has no earlier export, a pack that misses its status
+    /// read is read again until `LJOS_EXPORT_WAIT` seconds pass.
+    /// When that wait ends and `--out` has no earlier export, the command
+    /// exits 1 and `--out` stays as it was.
+    /// `LJOS_EXPORT_WAIT=0` is one pass, a 200 ms status probe, and a listing on the pack's own budget.
+    /// When `--out` already has an export, a missed probe or a failed listing
+    /// keeps that file's rows and the command exits 0.
+    /// A pack port refused because another user listens on it counts as a missed probe.
+    /// `--tracker-only` writes the tracker rows and skips the pack.
+    /// That file leaves out lessons stored only in the pack.
     ///
     /// Example: `ljos memory export --out memories.json`
     Export {
@@ -66,8 +77,12 @@ enum MemoryCmd {
         #[arg(long)]
         machine: Option<String>,
         /// Print `memories`, `unchanged` and `path` as JSON.
+        /// `tracker_only` is the key printed when `--tracker-only` is set.
         #[arg(long)]
         json: bool,
+        /// Write the tracker rows alone. The file leaves out lessons stored only in the pack.
+        #[arg(long)]
+        tracker_only: bool,
     },
     /// Read a portable memory file into this seat's import slot.
     ///
@@ -371,8 +386,13 @@ impl MemFilter {
     }
 }
 
-fn export_memories(out: &std::path::Path, machine: Option<&str>, json: bool) -> Result<()> {
-    let said = ljos_cli::memory_port::export_cmd(out, machine, json)?;
+fn export_memories(
+    out: &std::path::Path,
+    machine: Option<&str>,
+    json: bool,
+    tracker_only: bool,
+) -> Result<()> {
+    let said = ljos_cli::memory_port::export_cmd(out, machine, json, tracker_only)?;
     if out == std::path::Path::new("-") {
         ljos_cli::say_raw!("{said}");
     } else {
@@ -383,9 +403,12 @@ fn export_memories(out: &std::path::Path, machine: Option<&str>, json: bool) -> 
 
 fn memory_cmd(cmd: MemoryCmd) -> Result<()> {
     match cmd {
-        MemoryCmd::Export { out, machine, json } => {
-            export_memories(&out, machine.as_deref(), json)?
-        }
+        MemoryCmd::Export {
+            out,
+            machine,
+            json,
+            tracker_only,
+        } => export_memories(&out, machine.as_deref(), json, tracker_only)?,
         MemoryCmd::Import {
             path,
             source_machine,
@@ -631,6 +654,10 @@ enum MeshCmd {
     },
     /// Write a seat's memories into a handoff directory as one lane file.
     ///
+    /// The pack is read until `LJOS_EXPORT_WAIT` seconds pass.
+    /// When that wait ends, the command exits 1 and `<lane>.jsonl` stays as it was.
+    /// `PACKSET_URL=off` pushes the tracker rows alone.
+    ///
     /// Example: `ljos mesh push --seat alice --to handoff`
     Push {
         /// Seat whose memories are written.
@@ -804,7 +831,6 @@ struct ReadyArgs {
     #[arg(long, conflicts_with = "mine")]
     json: bool,
     /// The next unfinished item of each plan this seat holds.
-    /// The sitting is the ticket this seat has open.
     /// That ticket is named when it is not a plan.
     #[arg(long, conflicts_with = "json")]
     mine: bool,
@@ -881,6 +907,7 @@ enum Cmd {
     ///
     /// `-p PROJECT` records that project on the lesson. An unknown name exits 1 and names the projects.
     ///
+    /// The pack is this seat's memory store.
     /// One or two sentences are one lesson. The sentence break is the pack's,
     /// so an abbreviation is not a second lesson. A longer text is stored as
     /// one claim per pair of sentences. The command says it was split and
@@ -901,7 +928,6 @@ enum Cmd {
     /// The pack is starting when `/health` is `not-ready` or `not ready`, or the JSON says `ready` is false or `code` is `starting`.
     /// Words in the lesson are not that signal.
     /// When that budget runs out the line is `` Memory is starting, so try again in a few seconds. If this persists, run `ljos doctor`. `` and the command exits non-zero.
-    /// The pack is this seat's memory store.
     /// Turned off on purpose, the command exits 1.
     #[command(after_help = "Example: `ljos remember \"The lexical default is BM25+.\"`")]
     Remember {
@@ -1010,6 +1036,8 @@ enum Cmd {
     },
     /// Write this seat's memories to a file. The same as `ljos memory export`.
     ///
+    /// The pack is this seat's memory store.
+    ///
     /// Example: `ljos export --out memories.json`
     Export {
         /// Where the file is written. `-` writes the file to stdout.
@@ -1019,8 +1047,12 @@ enum Cmd {
         #[arg(long)]
         machine: Option<String>,
         /// Print `memories`, `unchanged` and `path` as JSON.
+        /// `tracker_only` is the key printed when `--tracker-only` is set.
         #[arg(long)]
         json: bool,
+        /// Write the tracker rows alone. The file leaves out lessons stored only in the pack.
+        #[arg(long)]
+        tracker_only: bool,
     },
     /// Copy memories to a file, or bring a file from another machine into this seat.
     ///
@@ -1184,8 +1216,8 @@ enum Cmd {
     /// spelled `go` does not count as that alias. It is the encoder's first
     /// hit at cosine 0.66 or more and shares a query term such as `0.13.8`,
     /// `ox`, `pr`, `ci`, `go`, `test`, or `error`. It shares only a weak topic
-    /// word, such as `file` or
-    /// `note`, with a query that also names a distinctive term, at cosine 0.80
+    /// word, such as `file`, `note`, or `review`, with a query that also
+    /// names a distinctive term, at cosine 0.80
     /// or more. It shares no query word and is the encoder's first hit at
     /// cosine 0.80 or more, or it shares an alias at that cosine on any rank.
     /// On a query made only of weak words, this seat's covered topic-word row
@@ -1230,12 +1262,14 @@ enum Cmd {
     /// too, and the line names `ljos remember "LESSON"`.
     /// `--json` adds `suggestion`
     /// with the command the line names, and leaves the other fields as they
-    /// are. A row that does not name a subject word is left out when its
-    /// score is under `--min-score`. A score runs from 0 to 100. On a search
+    /// are. On a search of now or a dated `--as-of` search, with `--min-score`
+    /// above 0, one row that stays out is this seat's lesson that shares no
+    /// query term, carries no cosine, and scores under `--min-score`. A score
+    /// runs from 0 to 100. On a search
     /// of now, at the default floor, a row that shares only a stopword is
     /// left out. At that floor, when the query also names a distinctive
     /// term,
-    /// a row that shares only a weak topic word, such as `file` or `note`,
+    /// a row that shares only a weak topic word, such as `file`, `note`, or `review`,
     /// stays off under cosine 0.66 for this seat and under 0.80 for another
     /// seat. On a query
     /// made only of weak words, this seat's covered topic-word row stays
@@ -1251,12 +1285,11 @@ enum Cmd {
     /// cosine 0.66 even at
     /// `--min-score 0`. It stays when its text shares a topic word and it is
     /// filed on the current ticket's project or a project the query names.
-    /// `drop_weak_cross_seat` still applies. On a
-    /// meaning ranking, a dated `--as-of` search does
-    /// not read the cosine, so that line does not keep such a row. A word
-    /// ranking skips `drop_weak_cross_seat`. When that floor removes every
-    /// row, the line is `No relevant matches for "QUERY".` and it names
-    /// `--min-score 0`.
+    /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
+    /// `--as-of` search carries no cosine, so that line does not keep such
+    /// a row. A word ranking skips `drop_weak_cross_seat`. When that floor
+    /// removes every row, the line is `No relevant matches for "QUERY".`
+    /// and it names `--min-score 0`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
     /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
     /// When it answers, the rows are ranked by meaning. When it stays
@@ -1270,7 +1303,8 @@ enum Cmd {
     /// and `ljos sitting` say the same line, once. While the encoder is
     /// still loading, a remaining time that fits in `LJOS_SEARCH_WARMUP_WAIT`
     /// seconds (5 when unset, `0` does not wait) is waited out, inside
-    /// `LJOS_CALL_TIMEOUT`, and the search then ranks by meaning. The pack
+    /// `LJOS_CALL_TIMEOUT`, and the search then ranks by meaning.
+    /// The pack is this seat's memory store. The pack
     /// is starting when `/health` is `not-ready` or `not ready`, or the JSON
     /// says `ready` is false or `code` is `starting`. Words in the query are
     /// not that signal. That same budget is waited out once, however many
@@ -1293,7 +1327,6 @@ enum Cmd {
     /// prints the `not running` line, and exits 0. A pack that stays busy
     /// ranks by words and prints the `busy` line. When no words match on a
     /// busy pack, the command exits 1.
-    /// The pack is this seat's memory store.
     #[command(after_help = "Example: `ljos search \"lexical default\"`")]
     Search {
         /// Words to look for.
@@ -1307,7 +1340,7 @@ enum Cmd {
         /// Read the memory store as it stood at this time (YYYY-MM-DD or RFC 3339): what the seat knew then, withdrawn memories included, later ones left out.
         #[arg(long, value_name = "TIME")]
         as_of: Option<String>,
-        /// What held in the world on this day (YYYY-MM-DD): claims whose validity window excludes it are left out. Without it, today; `--valid-at any` keeps every window.
+        /// What was true in the world on this day (YYYY-MM-DD): claims whose validity window excludes it are left out. Without it, today; `--valid-at any` keeps every window.
         #[arg(long, value_name = "DATE")]
         valid_at: Option<String>,
         /// Open with how the rows are ordered and what the checks mean.
@@ -1335,8 +1368,8 @@ enum Cmd {
         /// seat's row that does not name the subject stays off under cosine
         /// 0.66 even at 0. It stays when its text shares a topic word and it is
         /// filed on the current ticket's project or a project the query names.
-        /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
-        /// `--as-of` search does not read the cosine, so that line does not
+        /// `drop_weak_cross_seat` still applies. On a meaning ranking, a
+        /// dated `--as-of` search carries no cosine, so that line does not
         /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
         #[arg(long, value_name = "SCORE", default_value = "34")]
         min_score: f64,
@@ -1484,8 +1517,10 @@ enum Cmd {
     ///
     /// The id names that stored file. `at=` is the produced time in ISO 8601
     /// with this machine's offset. `record -- COMMAND` runs the repo's test
-    /// command and stores a passing record for the current tip, which
-    /// `git push` requires.
+    /// command and stores a passing record for the current tip in
+    /// `.git/ljos-evidence`. With `test` set in `.ljos/gates.toml`, a push
+    /// whose tip has no passing run of that command warns, and still runs. A
+    /// force, delete or dry-run push does not add that warning.
     ///
     /// Example: `ljos evidence ACCESSION`
     Evidence {
@@ -1632,9 +1667,15 @@ enum Cmd {
         /// held issue's files at its top level.
         #[arg(short, long)]
         project: Option<String>,
-        /// The type tag: bug, task, feature, decision.
+        /// The type tag: bug, feature, task, chore, plan, decision, or a type a ticket on the
+        /// tracker already carries. Case is ignored and the type is filed in lowercase. Any
+        /// other word exits 2.
         #[arg(short = 't', long = "type")]
         kind: Option<String>,
+        /// The type was checked by `ljos-mcp` before it started this command,
+        /// so the tracker is not read for it again.
+        #[arg(long = "type-checked", hide = true, requires = "kind")]
+        type_checked: bool,
         /// Comma-separated tags.
         #[arg(long)]
         tags: Option<String>,
@@ -1707,7 +1748,7 @@ enum Cmd {
     ///
     /// `ljos note TEXT...` notes on the issue this conversation holds.
     /// With none open, it exits 1 and names `ljos sitting ISSUE`.
-    /// An empty id exits 1 and writes nothing.
+    /// An empty id exits 1 and writes nothing. An empty text exits 2.
     /// `ljos note ID TEXT...` notes on ID. When ID is not that issue, the
     /// note is still written and stderr names both. `--quiet` leaves that
     /// line off. A first word that is an id `vissue create` mints is the
@@ -1829,6 +1870,8 @@ enum Cmd {
     },
     /// Write to one seat (`SEAT TEXT...`), or to a group with `--group NAME`.
     ///
+    /// An empty message exits 2.
+    ///
     /// Example: `ljos send bob "the codec is chosen"`
     Send {
         /// The seat and the message, or with `--group` the message alone.
@@ -1854,8 +1897,11 @@ enum Cmd {
     /// `ljos inbox --all` shows mail already read. `ljos reply` still
     /// answers it. `ljos hook --prompt` writes a receipt for each message
     /// it shows. A memory store that does not answer is an error and the exit is
-    /// non-zero. A memory store that runs out of time prints `pack busy, try again`
-    /// and exits 75. The pack is this seat's memory store.
+    /// non-zero. The pack is this seat's memory store. A pack that does not
+    /// answer before the command writes says nothing was written and to run
+    /// the command again; after `--sync` it says the pack did not answer
+    /// after the tracker fetch. A memory store that runs
+    /// out of time prints `pack busy, try again` and exits 75.
     ///
     /// Example: `ljos inbox`
     Inbox {
@@ -1884,6 +1930,8 @@ enum Cmd {
         id: String,
     },
     /// Answer a message. The reply goes to its sender and keeps its issue.
+    ///
+    /// An empty reply exits 2.
     ///
     /// Example: `ljos reply 1 agreed`
     Reply {
@@ -2045,6 +2093,7 @@ enum Cmd {
     /// A page that shows every ticket prints no such line.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
+    /// The sitting is the ticket this seat has open.
     /// When the open sitting's ticket is not a plan, the line names that ticket and says it has no plan items.
     /// `ljos list` and `ljos ls` are the same command.
     ///
@@ -2059,6 +2108,7 @@ enum Cmd {
     /// `-p PROJECT` keeps one project.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
+    /// The sitting is the ticket this seat has open.
     /// When the open sitting's ticket is not a plan, the line names that ticket and says it has no plan items.
     /// `ls` is the short spelling.
     ///
@@ -2110,8 +2160,8 @@ enum Cmd {
     /// Several unquoted words exit 2 and print `ljos search "WORDS"`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
     /// The pause grows. A `Retry-After` in whole seconds, or a JSON `retry_ms` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound.
-    /// When it stays busy, the rows are ranked by words and one line says the memory pack was busy.
     /// The pack is this seat's memory store.
+    /// When it stays busy, the rows are ranked by words and one line says the memory pack was busy.
     /// When nothing is storing memories, the command exits 75 when the line names `packset ensure`, and exits 1 when packset is not on PATH.
     Recall {
         /// The ticket id.
@@ -2770,7 +2820,9 @@ enum Cmd {
     /// interactively when you want to check published versions on
     /// `https://index.crates.io/`; do not pass it indiscriminately in scripts,
     /// loops, CI, or ephemeral hosts.
-    #[command(after_help = "Example: `ljos doctor`")]
+    ///
+    /// `ljos status` runs this same check.
+    #[command(visible_alias = "status", after_help = "Example: `ljos doctor`")]
     Doctor {
         /// Print every row, the ones that answer included.
         #[arg(long, visible_alias = "verbose")]
@@ -3398,6 +3450,14 @@ fn statusline_tty_hint() -> &'static str {
 fn usage_sentence(err: &clap::Error) -> Option<String> {
     use clap::error::{ContextKind, ErrorKind};
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        err.kind(),
+        ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+    ) {
+        if let Some(line) = separator_sentence(&args) {
+            return Some(line);
+        }
+    }
     match err.kind() {
         ErrorKind::InvalidSubcommand => {
             let typed = context_one(err, ContextKind::InvalidSubcommand)?;
@@ -3419,6 +3479,468 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The line for a command typed after a leading `--`, or `None` when a
+/// command comes before it.
+///
+/// `--` ends the ljos flags, so clap reads the first word after it as the
+/// command, and a flag there names no command.
+/// A word right after a flag before `--` is that flag's value, unless it
+/// names a command.
+/// The run line moves the first word that names a command in front of the
+/// `--`.
+/// The search skips the word right after `--seat` or after a flag that
+/// takes a value in every command.
+/// It also skips the word after a `vissue claims` flag that takes a value,
+/// such as `--root`, which no ljos command names.
+/// The command may forward the other words.
+/// A word ljos does not keep stays after the `--` when the line runs, as
+/// `ljos claims -- --root <value>` does.
+/// `--seat` and `--in-repo` go in front of the command.
+/// A flag of the command, such as `--mine` or `--json`, goes right after
+/// it.
+/// The tracker rejects those words after `--`.
+/// When neither line runs, the line names the help for that command.
+/// A claims forward that vissue refuses is not named.
+/// Values print as `<value>`, and the check reads the words as typed.
+fn separator_sentence(args: &[String]) -> Option<String> {
+    let at = args.iter().position(|arg| arg == "--")?;
+    let commands = words_at(&[]).commands;
+    let is_command = |word: &str| commands.iter().any(|name| name == word);
+    let mut seat_name = false;
+    let mut after_flag = false;
+    for word in &args[..at] {
+        if seat_name {
+            seat_name = false;
+        } else if word == "--seat" {
+            seat_name = true;
+        } else if !word.starts_with('-') && (!after_flag || is_command(word)) {
+            return None;
+        }
+        after_flag = word.starts_with('-') && !word.contains('=');
+    }
+    let say = |line: &[String]| {
+        format!(
+            "ljos: a command goes before --, so run `{}`.",
+            line.join(" ")
+        )
+    };
+    let rest = &args[at + 1..];
+    let value_flags = value_flags_everywhere();
+    let found = (0..rest.len()).find(|&index| {
+        is_command(&rest[index])
+            && (index == 0
+                || !(value_flags.contains(&rest[index - 1])
+                    || claims_flag_takes_value(&rest[index - 1])))
+    });
+    let Some(found) = found else {
+        return Some("ljos: a command goes before --, so run `ljos help`.".to_string());
+    };
+    let facts = separator_facts(rest[found..].to_vec());
+    let pre = &args[..at];
+    let others: Vec<String> = rest[..found]
+        .iter()
+        .chain(&rest[found + facts.path.len()..])
+        .cloned()
+        .collect();
+    let mut first = RunLine::start();
+    first.extend(pre);
+    first.path(&facts.path);
+    if !others.is_empty() {
+        first.push("--".to_string(), "--");
+        first.extend(&others);
+    }
+    // clap accepts a forwarded `--seat`, `--mine` or `--json`.
+    // vissue rejects the first two after `--`, and ljos reads `--json`.
+    // Those words stay off the trailing `--`.
+    let claim = facts.path.len() == 1 && facts.path[0] == "claims";
+    let kept = others
+        .iter()
+        .any(|word| ljos_keeps(word) || facts.takes(word).is_some() || facts.glued(word).is_some());
+    if !kept && (others.is_empty() || facts.forwards) && run_line_runs(&first.typed) {
+        return Some(say(&first.shown));
+    }
+    let mut front = RunLine::start();
+    let mut moved = RunLine::default();
+    let mut tail = RunLine::default();
+    // `--in-repo` takes no value, so the bare switch stands in only for a
+    // value that turns it on.
+    // `--in-repo=false` or `--in-repo=0` names no run line.
+    let mut in_repo_off = false;
+    let mut words = pre.iter().chain(&others);
+    while let Some(word) = words.next() {
+        let name = word.split('=').next().unwrap_or(word);
+        let bare = name.len() == word.len();
+        if name == "--seat" {
+            front.push(separator_word(word), word);
+            if let Some(value) = bare.then(|| words.next()).flatten() {
+                front.push("<value>".to_string(), value);
+            }
+        } else if name == "--in-repo" {
+            if bare || matches!(&word[name.len() + 1..], "1" | "true") {
+                front.push(name.to_string(), name);
+            } else {
+                in_repo_off = true;
+            }
+        } else if let Some(short) = facts.glued(word) {
+            moved.push(format!("{short}<value>"), word);
+        } else if let Some(takes) = facts.takes(word) {
+            moved.push(separator_word(word), word);
+            if let Some(value) = (takes && bare).then(|| words.next()).flatten() {
+                moved.push("<value>".to_string(), value);
+            }
+        } else {
+            tail.push(separator_word(word), word);
+        }
+    }
+    let forwarded = !tail.typed.is_empty();
+    let mut second = front;
+    second.path(&facts.path);
+    second.append(moved);
+    if forwarded {
+        second.push("--".to_string(), "--");
+        second.append(tail);
+    }
+    if !in_repo_off && (!forwarded || facts.forwards) && run_line_runs(&second.typed) {
+        return Some(say(&second.shown));
+    }
+    // vissue refuses this forward, and no claims flag of ljos explains it.
+    // The hint names nothing when a flag comes first after `--`.
+    // With `claims` first, clap reports `claims` itself, and the next line
+    // would offer the neighbor `claim`, so that order names the help.
+    if claim
+        && found != 0
+        && claims_forward_refused(&others)
+        && !claims_words_own(pre)
+        && !claims_words_own(&others)
+    {
+        return None;
+    }
+    let mut help = vec!["ljos".to_string(), "help".to_string()];
+    help.extend(facts.path.iter().cloned());
+    Some(say(&help))
+}
+
+/// A run line as it prints, beside the same line as typed.
+/// The check parses the typed words, so `--days=3` is a day count there.
+#[derive(Default)]
+struct RunLine {
+    shown: Vec<String>,
+    typed: Vec<String>,
+}
+
+impl RunLine {
+    fn start() -> Self {
+        RunLine {
+            shown: vec!["ljos".to_string()],
+            typed: vec!["ljos".to_string()],
+        }
+    }
+
+    /// One word that prints as `shown`.
+    fn push(&mut self, shown: String, typed: &str) {
+        self.shown.push(shown);
+        self.typed.push(typed.to_string());
+    }
+
+    /// Words that print as [`separator_words`] shows them.
+    fn extend(&mut self, words: &[String]) {
+        self.shown.extend(separator_words(words));
+        self.typed.extend_from_slice(words);
+    }
+
+    /// The command path, which prints as typed.
+    fn path(&mut self, words: &[String]) {
+        self.shown.extend_from_slice(words);
+        self.typed.extend_from_slice(words);
+    }
+
+    fn append(&mut self, other: RunLine) {
+        self.shown.extend(other.shown);
+        self.typed.extend(other.typed);
+    }
+}
+
+/// The flag spellings that take a value in every command that has them, and
+/// `--seat`.
+/// The separator line skips the word after one of them when it looks for
+/// the command, so `ljos -- --seat file claims` names `claims`.
+/// A flag that takes no value somewhere, as `--json` does, is left out.
+fn value_flags_everywhere() -> Vec<String> {
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut cmd = Cli::command();
+            cmd.build();
+            let mut takes = std::collections::BTreeMap::<String, bool>::new();
+            let mut stack = vec![cmd];
+            while let Some(cmd) = stack.pop() {
+                let values = value_flag_spellings(&cmd);
+                for name in flag_spellings(&cmd) {
+                    let value = values.contains(&name);
+                    *takes.entry(name).or_insert(value) &= value;
+                }
+                stack.extend(cmd.get_subcommands().cloned());
+            }
+            let mut names: Vec<String> = takes
+                .into_iter()
+                .filter_map(|(name, value)| value.then_some(name))
+                .collect();
+            names.push("--seat".to_string());
+            names
+        })
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Whether ljos keeps `word`, so the hint must not place it after `--`.
+///
+/// `--seat` and `--in-repo` are process flags.
+/// `--mine`, `--stale` and `--days` stay in ljos and never go to vissue.
+/// vissue rejects them.
+fn ljos_keeps(word: &str) -> bool {
+    let name = word.split('=').next().unwrap_or(word);
+    name == "--seat" || name == "--in-repo" || CLAIMS_OWN_FLAGS.contains(&name)
+}
+
+/// The words of a run line as the line prints them.
+/// The word after `--seat` is a seat name, so it prints as `<value>`.
+fn separator_words(words: &[String]) -> Vec<String> {
+    let mut seat_name = false;
+    words
+        .iter()
+        .map(|word| {
+            if std::mem::take(&mut seat_name) {
+                return "<value>".to_string();
+            }
+            seat_name = word == "--seat";
+            separator_word(word)
+        })
+        .collect()
+}
+
+/// One word of a run line as the line prints it.
+///
+/// A flag prints when its name is at most 24 letters, digits and dashes, as
+/// `--mine` and `-hunter2` are.
+/// The value after its `=` prints as `<value>`, and so does every other
+/// word.
+/// The line never repeats a path, a long token or a word with a quote.
+fn separator_word(word: &str) -> String {
+    let name = word.split('=').next().unwrap_or(word);
+    let plain = name.starts_with('-')
+        && name.len() <= 24
+        && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
+    if !plain {
+        "<value>".to_string()
+    } else if name.len() < word.len() {
+        format!("{name}=<value>")
+    } else {
+        name.to_string()
+    }
+}
+
+/// What the separator line reads from the command tree.
+struct SeparatorFacts {
+    /// The command and the subcommand names right after it.
+    path: Vec<String>,
+    /// That command's flag spellings, each with whether it takes a value.
+    flags: Vec<(String, bool)>,
+    /// Whether that command takes dash-led words after `--`, as `claims` does
+    /// for `vissue claims`.
+    forwards: bool,
+}
+
+impl SeparatorFacts {
+    /// Whether the flag of the command that `word` names takes a value.
+    /// `None` when the command has no such flag.
+    fn takes(&self, word: &str) -> Option<bool> {
+        let name = word.split('=').next().unwrap_or(word);
+        self.flags
+            .iter()
+            .find(|(flag, _)| flag.as_str() == name)
+            .map(|&(_, takes)| takes)
+    }
+
+    /// The short flag of the command that `word` names with its value glued
+    /// on, as `-pdemo` names `-p`.
+    /// `None` unless that flag takes a value, so `-hunter2` stays one word.
+    fn glued<'a>(&self, word: &'a str) -> Option<&'a str> {
+        let name = flag_name(word);
+        let glued = !word.starts_with("--") && !word.contains('=') && name.len() < word.len();
+        (glued && self.takes(name) == Some(true)).then_some(name)
+    }
+}
+
+/// The facts for the command `words` start with.
+/// The tree is built on the 8 MiB thread [`words_at`] uses.
+fn separator_facts(words: Vec<String>) -> SeparatorFacts {
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || separator_facts_inner(&words))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+fn separator_facts_inner(words: &[String]) -> SeparatorFacts {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut path = Vec::new();
+    for word in words {
+        let Some(sub) = cmd.find_subcommand(word).cloned() else {
+            break;
+        };
+        path.push(word.clone());
+        cmd = sub;
+    }
+    let mut flags = Vec::new();
+    for arg in cmd.get_arguments() {
+        let takes = arg.get_action().takes_values();
+        let longs = arg
+            .get_long()
+            .into_iter()
+            .chain(arg.get_all_aliases().unwrap_or_default());
+        flags.extend(longs.map(|long| (format!("--{long}"), takes)));
+        let shorts = arg
+            .get_short()
+            .into_iter()
+            .chain(arg.get_all_short_aliases().unwrap_or_default());
+        flags.extend(shorts.map(|short| (format!("-{short}"), takes)));
+    }
+    let forwards = cmd
+        .get_arguments()
+        .any(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+    SeparatorFacts {
+        path,
+        flags,
+        forwards,
+    }
+}
+
+/// Whether `line` runs as a command.
+/// The process flags come off first, as they do in `run_command`.
+/// Help and version count, since neither is a usage error.
+/// A `claims` line runs only when [`claims_line_runs`] says so, and not
+/// with both `--mine` and `--json`, which `run_command` refuses.
+fn run_line_runs(line: &[String]) -> bool {
+    let raw: Vec<std::ffi::OsString> = line.iter().map(Into::into).collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let (_, _, args) = take_process_flags(&raw);
+            match Cli::command()
+                .try_get_matches_from(args)
+                .and_then(|matches| Cli::from_arg_matches(&matches))
+            {
+                Ok(Cli {
+                    cmd:
+                        Cmd::Claims {
+                            mine,
+                            stale,
+                            json,
+                            by,
+                            agent,
+                            project,
+                            args,
+                            ..
+                        },
+                }) => {
+                    !(mine && json) && claims_line_runs(mine, stale, &by, &agent, &project, &args)
+                }
+                Ok(_) => true,
+                Err(err) => matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ),
+            }
+        })
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Whether a parsed `ljos claims` runs.
+/// Each forwarded word is a `vissue claims` flag or the value of one, since
+/// vissue takes no other word, and [`claims_forward_refused`] passes it.
+/// Every flag that takes a value has one.
+/// The line mixes no `--mine` or `--stale` with a forward, as
+/// [`claims_usage_line`] requires.
+fn claims_line_runs(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> bool {
+    if claims_forward_refused(args) {
+        return false;
+    }
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if claims_flag_takes_value(word) && words.next().is_none() {
+            return false;
+        }
+    }
+    !claims_mixed(mine, stale, by, agent, project, args)
+}
+
+/// Whether `words` are a claims forward that vissue 0.25.0 refuses.
+///
+/// A bare value is refused, and so is a flag vissue does not take.
+/// So is `=` on a flag that takes no value, as `--json=true` does.
+/// `--in-repo=1` is refused here; the line parks the name in front.
+fn claims_forward_refused(words: &[String]) -> bool {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--" || !word.starts_with('-') || !vissue_claims_flag(word) {
+            return true;
+        }
+        let takes = matches!(
+            flag_name(word),
+            "--by" | "--agent" | "-p" | "-P" | "--project" | "--root" | "--prefix"
+        );
+        if word.contains('=') {
+            if !takes {
+                return true;
+            }
+        } else if claims_flag_takes_value(word) {
+            match words.next() {
+                Some(value) if value != "--" && !value.starts_with('-') => {}
+                Some(_) => return true,
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `words` name `--mine`, `--stale` or `--days`.
+fn claims_words_own(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|word| CLAIMS_OWN_FLAGS.contains(&flag_name(word)))
+}
+
+/// Whether a claims line mixes `--mine` or `--stale` with a forward.
+fn claims_mixed(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> bool {
+    let forwarded = by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
+    (mine || stale) && forwarded
 }
 
 /// The page `ljos ready` and `ljos list` print.
@@ -3459,11 +3981,13 @@ fn root_synonym(typed: &str) -> Option<&'static str> {
         "close" => Some("finish"),
         "create" | "new" => Some("file"),
         "delete" | "rm" | "remove" => Some("forget"),
-        "status" => Some("doctor"),
+        "stat" | "status" => Some("doctor"),
         "stats" => Some("digest"),
         "edit" => Some("memories"),
         "memorize" | "memorise" => Some("remember"),
         "review" => Some("proposals"),
+        "view" | "info" | "get" | "details" | "describe" | "children" => Some("show"),
+        "unclaim" | "unassign" => Some("release"),
         _ => None,
     }
 }
@@ -3574,22 +4098,272 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
     found.next().is_none().then_some(first.as_str())
 }
 
-/// `issues`, `tickets` and `todo` are not commands.
+/// `issues`, `tickets`, `todo` and `board` are not commands.
 ///
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
-        "issues" | "tickets" | "todo" => Some(format!(
+        "issues" | "tickets" | "todo" | "board" => Some(format!(
             "ljos: no command {typed}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held."
         )),
         _ => None,
     }
 }
 
+/// Whether `vissue claims` takes this flag. `ljos claims` forwards the
+/// words after its own flags, and maps `--agent` to `--by` on the way.
+/// The list is the pinned vissue's, with `-P`, the hidden short alias of
+/// `--project`: vissue takes it, and its help does not print it. A
+/// `bare_ljos` test checks that the pinned vissue takes `-P`.
+fn vissue_claims_flag(arg: &str) -> bool {
+    matches!(
+        flag_name(arg),
+        "--" | "--by"
+            | "--agent"
+            | "-p"
+            | "-P"
+            | "--project"
+            | "--root"
+            | "--prefix"
+            | "--json"
+            | "--no-route"
+            | "-h"
+            | "--help"
+    )
+}
+
+/// Whether this `vissue claims` flag takes the next word as its value.
+/// A value joined to it, as in `--root=/x` or `-pdemo`, is not the next word.
+fn claims_flag_takes_value(arg: &str) -> bool {
+    let name = flag_name(arg);
+    name.len() == arg.len()
+        && matches!(
+            name,
+            "--by" | "--agent" | "-p" | "-P" | "--project" | "--root" | "--prefix"
+        )
+}
+
+/// The first word of `args` that `vissue claims` would refuse as a flag.
+/// The words after `--` are not flags, and neither is the value after a
+/// flag that takes one, so the check lets `--prefix -x` through. A `--`
+/// in the place of that value still ends the scan, as vissue's parser
+/// reads it as the separator and not as the value.
+fn unknown_claims_flag(args: &[String]) -> Option<&String> {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            continue;
+        }
+        if !vissue_claims_flag(arg) {
+            return Some(arg);
+        }
+        if claims_flag_takes_value(arg) && words.next().is_some_and(|value| value == "--") {
+            return None;
+        }
+    }
+    None
+}
+
+/// The words the `ljos claims` flag check reads: the forwarded words, with
+/// the `--` clap drops put back. clap keeps a `--` once the trailing words
+/// have started, but drops one that comes before them, as in
+/// `ljos claims -- --bogus`. When the command line `typed` ends with `args`
+/// and the word before them is `--`, that `--` goes back in front. Only the
+/// check reads it: `vissue claims` takes options only and refuses any word
+/// after a leading `--`, so the forward sends clap's words.
+fn claims_words(args: &[String], typed: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    let before = typed.len().checked_sub(args.len() + 1);
+    if let Some(at) = before {
+        if !args.is_empty() && typed[at] == "--" && typed[at + 1..] == *args {
+            words.push("--".to_string());
+        }
+    }
+    words.extend_from_slice(args);
+    words
+}
+
+/// The flags of `ljos claims` that stay in ljos and never go to vissue.
+const CLAIMS_OWN_FLAGS: [&str; 3] = ["--mine", "--stale", "--days"];
+
+/// The flags `vissue claims` takes that `ljos claims` does not name itself.
+const VISSUE_CLAIMS_ONLY: [&str; 3] = ["--root", "--prefix", "--no-route"];
+
+/// The flags of [`VISSUE_CLAIMS_ONLY`] that take no value.
+const VISSUE_CLAIMS_BARE: [&str; 1] = ["--no-route"];
+
+/// The line for a word of `words` that `vissue claims` would refuse.
+///
+/// clap passes every word from the first one it does not know on to
+/// vissue, so `--mine`, `--stale` or `--days` after a vissue flag lands
+/// there. That flag is ljos's own, so the line says it does not go with
+/// the vissue flag rather than that claims has no such flag. It skips
+/// `--agent` and the value after it, as the forward sends `--agent` to
+/// vissue as `--by`, and it stops at `--`, even a `--` in the place of
+/// that value, as vissue reads it as the separator. Any other word gets
+/// the mistyped-flag line, which picks the closest from the flags of
+/// claims and the ones only vissue takes.
+fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) -> String {
+    if CLAIMS_OWN_FLAGS.contains(&flag_name(typed)) {
+        let own = flag_shown(typed);
+        let mut rest = words.iter();
+        let mut passed = None;
+        while let Some(word) = rest.next() {
+            if word == "--" {
+                break;
+            }
+            if !word.starts_with('-') || !vissue_claims_flag(word) {
+                continue;
+            }
+            if flag_name(word) != "--agent" {
+                passed = Some(word);
+                break;
+            }
+            if claims_flag_takes_value(word) {
+                match rest.next() {
+                    Some(value) if value != "--" => {}
+                    _ => break,
+                }
+            }
+        }
+        return match passed {
+            Some(word) => format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            ),
+            None => format!(
+                "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+            ),
+        };
+    }
+    flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY, &VISSUE_CLAIMS_BARE)
+}
+
+/// Where the words after the `claims` command start in `typed`, the
+/// command line after the program name. The command is the first word
+/// that is not a flag or the name after `--seat`, so a seat named
+/// `claims` does not move the scan.
+fn claims_command_end(typed: &[String]) -> usize {
+    let mut seat_name = false;
+    for (at, word) in typed.iter().enumerate() {
+        if seat_name {
+            seat_name = false;
+        } else if word == "--seat" {
+            seat_name = true;
+        } else if !word.starts_with('-') {
+            return at + 1;
+        }
+    }
+    0
+}
+
+/// The line for `--mine` or `--stale` given with a word that goes to
+/// `vissue claims`. It names the first word of `typed` after the `claims`
+/// command that is not a flag of ljos's own: `--agent` as typed, a flag vissue
+/// takes as one passed to vissue, and anything else as the words passed.
+/// A `--` in the place of the value of `--days` ends the scan, as it
+/// does in the scan of `claims_flag_sentence`.
+fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
+    let mut words = typed[claims_command_end(typed)..].iter();
+    let mut first = None;
+    while let Some(word) = words.next() {
+        let name = flag_name(word);
+        if name == "--days" && name.len() == word.len() {
+            match words.next() {
+                Some(value) if value != "--" => continue,
+                _ => break,
+            }
+        }
+        if CLAIMS_OWN_FLAGS.contains(&name) || name == "--json" {
+            continue;
+        }
+        first = Some(word);
+        break;
+    }
+    match first {
+        Some(word) if flag_name(word) == "--agent" => {
+            format!("ljos: claims {own} does not go with --agent, so drop one of them.")
+        }
+        Some(word) if word != "--" && word.starts_with('-') && vissue_claims_flag(word) => {
+            format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            )
+        }
+        _ => format!(
+            "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+        ),
+    }
+}
+
+/// The usage line for a `claims` mix, or `None` when the command may run.
+///
+/// The missing-tracker line comes later, so in a checkout that has no
+/// tracker, `claims --mine --in-repo --root` names `--root`.
+/// The run line for a mistyped flag reads the line as typed, so it keeps
+/// `--seat NAME` and `--in-repo` in their places.
+fn claims_usage_line(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> Option<String> {
+    let typed_args = parsed_command_line();
+    let words = claims_words(args, &typed_args);
+    if let Some(typed) = unknown_claims_flag(&words) {
+        return Some(claims_flag_sentence(typed, &words, &typed_command_line()));
+    }
+    if claims_mixed(mine, stale, by, agent, project, args) {
+        let own = if mine { "--mine" } else { "--stale" };
+        return Some(claims_mix_sentence(own, &typed_args));
+    }
+    None
+}
+
+/// The words `ljos claims` sends to `vissue claims`, with ljos's `--agent`
+/// spelled `--by`. A flag's value and every word after `--` go as typed.
+fn claims_forward_words(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut value = false;
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            out.push(arg.clone());
+        } else if arg == "--" {
+            literal = true;
+            value = false;
+            out.push(arg.clone());
+        } else if value {
+            value = false;
+            out.push(arg.clone());
+        } else {
+            value = arg.starts_with('-') && claims_flag_takes_value(arg);
+            out.push(match arg.as_str() {
+                "--agent" => "--by".to_string(),
+                a => a
+                    .strip_prefix("--agent=")
+                    .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
+            });
+        }
+    }
+    out
+}
+
 fn command_sentence(typed: &str, args: &[String]) -> String {
-    let path = command_words(args, typed);
+    // An earlier copy of the word can be the verb, as in
+    // `ljos file title file`, so the path ends at the last copy.
+    let end = args
+        .iter()
+        .rposition(|arg| arg == typed)
+        .unwrap_or(args.len());
+    let path = command_words_rest(&args[..end]);
     let here = words_at(&path);
     if here.at == ["recall"] && here.commands.is_empty() {
         return recall_words_sentence(args);
@@ -3608,12 +4382,27 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     } else {
         None
     };
-    let picked = picked.or_else(|| pick_verb(typed, &here.commands));
+    // A word already in the path is not a mistyped command.
+    // Matching it would rewrite the verb, as in `ljos mesh mesh`.
+    // `pick_verb` ignores case, so this check does too.
+    let in_path = here.at.iter().any(|word| word.eq_ignore_ascii_case(typed));
+    let picked = picked.or_else(|| {
+        if in_path {
+            None
+        } else {
+            pick_verb(typed, &here.commands)
+        }
+    });
     match picked {
         Some(name) => {
             let rewritten = rewrite_arg(args, typed, &name, &here.at);
             let word = shown_word(typed).map_or(String::new(), |word| format!(" {word}"));
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
+        }
+        // A verb with no subcommands under it has no command to mistype.
+        // The word is one past the last one the verb takes.
+        None if !here.at.is_empty() && here.commands.is_empty() => {
+            extra_word_sentence(typed, args, &here)
         }
         None => {
             let help = if here.at.is_empty() {
@@ -3626,11 +4415,178 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     }
 }
 
+/// The words a usage line uses for an extra word.
+/// It names the word itself only when that word is safe to repeat.
+/// A token such as `tok_live_...` or `ghp-AbCd...` has a `_` or mixed case,
+/// so a word is named only with no `_` and in one case: all lower, all
+/// upper, or a capital and then lower.
+fn extra_word_phrase(typed: &str) -> String {
+    let one_case = |word: &str| {
+        word.bytes().all(|b| !b.is_ascii_lowercase())
+            || !word.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+    };
+    shown_word(typed)
+        .filter(|word| !word.contains('_') && one_case(word))
+        .map_or_else(
+            || "an extra word".to_string(),
+            |word| format!("the extra word {word}"),
+        )
+}
+
+/// The line for a word past the last one a verb takes.
+///
+/// clap reports that word as an unknown argument.
+/// A mistyped command is a different kind, and both reach
+/// [`command_sentence`].
+/// Here the verb is right and the word is extra.
+/// A word after the title of `file` is most often the body, so that line
+/// moves it to `--body`.
+fn extra_word_sentence(typed: &str, args: &[String], here: &UsageWords) -> String {
+    let verb = here.at.join(" ");
+    let help = format!("ljos {verb} --help");
+    let phrase = extra_word_phrase(typed);
+    if verb == "file" && !args.iter().any(|arg| flag_name(arg) == "--body") {
+        let line = body_line(args, typed, here);
+        if let Some(line) = line.filter(|line| line_parses(line)) {
+            return format!(
+                "ljos: file got {phrase} after its title, so run `{line}` to make it the body, or see `{help}`."
+            );
+        }
+    }
+    format!("ljos: {verb} got {phrase}, so run `{help}`.")
+}
+
+/// The command, with the extra word `typed` moved to `--body`.
+/// It is `None` when the line cannot be read well enough to print a command
+/// that runs.
+///
+/// The extra word is found by its place: the first word past the command
+/// words and the ones the verb takes.
+/// A flag value equal to it stays where it is.
+/// A command word stays at its own place and nowhere else.
+/// Flag names stay too.
+/// Every other word is `<value>`, so no typed text is repeated.
+/// `--body` goes before a `--`, where it is still a flag.
+/// A word past the extra one is dropped, since `--body` takes one value.
+fn body_line(args: &[String], typed: &str, here: &UsageWords) -> Option<String> {
+    let mut words = vec!["ljos".to_string()];
+    let mut taken = 0;
+    let mut value_next = false;
+    let mut separator = None;
+    let mut body_at = None;
+    for arg in args {
+        if value_next {
+            value_next = false;
+            words.push("<value>".to_string());
+        } else if separator.is_none() && arg == "--" {
+            separator = Some(words.len());
+            words.push(arg.clone());
+        } else if separator.is_none() && arg.len() > 1 && arg.starts_with('-') {
+            let (shown, takes_next) = flag_word(arg, here)?;
+            value_next = takes_next;
+            words.push(shown);
+        } else {
+            taken += 1;
+            if taken <= here.at.len() {
+                if *arg != here.at[taken - 1] {
+                    return None;
+                }
+                words.push(arg.clone());
+            } else if taken == here.at.len() + here.slots + 1 {
+                if arg != typed {
+                    return None;
+                }
+                body_at = Some(separator.unwrap_or(words.len()));
+            } else if taken <= here.at.len() + here.slots {
+                words.push("<value>".to_string());
+            }
+        }
+    }
+    words.insert(body_at?, "--body <value>".to_string());
+    Some(words.join(" "))
+}
+
+/// Whether clap takes `line`, a whole command, with each `<value>` filled
+/// in.
+/// `--from` conflicts with the title and `--body`.
+/// A line that keeps it would not run, so it is not printed.
+///
+/// Each value is filled with a word.
+/// A number would pass `--quorum`, so a line with it would be printed and
+/// then refused once a word went in.
+fn line_parses(line: &str) -> bool {
+    let words: Vec<String> = line
+        .replace("<value>", "V")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || Cli::try_parse_from(words).is_ok())
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Repeats a flag word for a usage line.
+/// The bool is true when the next word is the flag's value.
+/// A flag the verb does not take gives `None`.
+///
+/// A value in the same word prints as `<value>`: `--parent=<value>`, and
+/// `-p<value>` for a short flag with its value joined on.
+/// One short word can hold more than one flag, as in `-qp`.
+fn flag_word(arg: &str, here: &UsageWords) -> Option<(String, bool)> {
+    let known = |name: &str| here.flags.iter().any(|flag| flag.as_str() == name);
+    let takes = |name: &str| here.value_flags.iter().any(|flag| flag.as_str() == name);
+    if arg.starts_with("--") {
+        let name = flag_name(arg);
+        if !known(name) {
+            return None;
+        }
+        if arg.len() > name.len() {
+            return Some((format!("{name}=<value>"), false));
+        }
+        return Some((name.to_string(), takes(name)));
+    }
+    let mut shown = "-".to_string();
+    for (at, letter) in arg.char_indices().skip(1) {
+        let name = format!("-{letter}");
+        if !known(name.as_str()) {
+            return None;
+        }
+        shown.push(letter);
+        if takes(name.as_str()) {
+            let rest = &arg[at + letter.len_utf8()..];
+            if rest.is_empty() {
+                return Some((shown, true));
+            }
+            let joined = if rest.starts_with('=') {
+                "=<value>"
+            } else {
+                "<value>"
+            };
+            return Some((format!("{shown}{joined}"), false));
+        }
+    }
+    Some((shown, false))
+}
+
 fn flag_sentence(typed: &str, args: &[String]) -> String {
+    flag_sentence_with(typed, args, &[], &[])
+}
+
+/// [`flag_sentence`], with `more` added to the flags the closest one is
+/// picked from. `ljos claims` adds the flags only `vissue claims` takes.
+/// A closest flag in `bare` takes no value, so the line drops a `=value`
+/// typed with the mistyped flag.
+fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
-    let bare = flag_name(typed).trim_start_matches('-').to_string();
-    let names = flag_names(&here.flags);
+    let stem = flag_name(typed).trim_start_matches('-').to_string();
+    let mut flags = here.flags.clone();
+    flags.extend(more.iter().map(|flag| (*flag).to_string()));
+    let names = flag_names(&flags);
     let where_ = if here.at.is_empty() {
         "ljos".to_string()
     } else {
@@ -3650,10 +4606,24 @@ fn flag_sentence(typed: &str, args: &[String]) -> String {
         }
     }
     let shown = flag_shown(typed);
-    match closest(&bare, &names) {
+    match closest(&stem, &names) {
         Some(name) => {
-            let flag = flag_text(typed, name, &here.flags);
-            let rewritten = rewrite_arg(args, typed, flag, &here.at);
+            let flag = flag_text(typed, name, &flags);
+            let rewritten = if bare.contains(&flag) {
+                let plain: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        if arg == typed {
+                            flag_name(arg).to_string()
+                        } else {
+                            arg.clone()
+                        }
+                    })
+                    .collect();
+                rewrite_arg(&plain, flag_name(typed), flag, &here.at)
+            } else {
+                rewrite_arg(args, typed, flag, &here.at)
+            };
             format!(
                 "ljos: {where_} has no flag {shown}, and the closest is {flag}, so run `{rewritten}`."
             )
@@ -3748,9 +4718,18 @@ fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     {
         return Some(sitting_project_line());
     }
+    let missing = drop_repeat_marker(&missing);
     Some(format!(
         "{cmd} needs {missing}. `{help}` lists what to pass."
     ))
+}
+
+/// clap marks a repeated value as `<WORDS>...`. The missing-argument line
+/// ends in a period, so the marker would print four dots. Only the marker
+/// right after a closing `>` goes, wherever it sits in the list; `...`
+/// inside a name stays.
+fn drop_repeat_marker(missing: &str) -> String {
+    missing.replace(">...", ">")
 }
 
 /// `-p` on `sitting` files a plan. Without `--plan` the line says so and
@@ -3852,6 +4831,10 @@ struct UsageWords {
     at: Vec<String>,
     commands: Vec<String>,
     flags: Vec<String>,
+    /// The flag spellings that take a value, as `--parent` or `-p`.
+    value_flags: Vec<String>,
+    /// How many words the verb takes by place.
+    slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
     form: Option<(String, String)>,
     /// Verbs whose short flag `-p` names a project, in name order.
@@ -3885,6 +4868,8 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         at,
         commands: child_names(&cmd),
         flags: flag_spellings(&cmd),
+        value_flags: value_flag_spellings(&cmd),
+        slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
     }
@@ -4000,8 +4985,17 @@ fn child_names(cmd: &clap::Command) -> Vec<String> {
 }
 
 fn flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |_| true)
+}
+
+/// The spellings of the flags that take a value.
+fn value_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| arg.get_action().takes_values())
+}
+
+fn spellings_where(cmd: &clap::Command, keep: impl Fn(&clap::Arg) -> bool) -> Vec<String> {
     let mut names = Vec::new();
-    for arg in cmd.get_arguments() {
+    for arg in cmd.get_arguments().filter(|arg| keep(arg)) {
         if let Some(long) = arg.get_long() {
             names.push(format!("--{long}"));
         }
@@ -4437,10 +5431,12 @@ fn warn_other_sitting(wrote: &str, quiet: bool, inferred: bool, finish: bool) {
     }
 }
 
-/// A `block` line that names the edge twice, or names a word that is not an id.
+/// A `block` line that names the edge twice, or names a word that is not an
+/// id.
 ///
-/// Following ids are `--on`. `--on` or `--off` on the same line is the other
-/// way to name that edge. A word that is not an id is still not a command.
+/// Following ids are `--on`.
+/// `--on` or `--off` on the same line is the other way to name that edge.
+/// A word that is not an id and does not look like one is named as extra.
 fn block_usage_line(cmd: &Cmd) -> Option<String> {
     let Cmd::Block { also, on, off, .. } = cmd else {
         return None;
@@ -4456,7 +5452,10 @@ fn block_usage_line(cmd: &Cmd) -> Option<String> {
             "block: that looks like a ticket id, so run `ljos block ISSUE --on ID`.".to_string(),
         );
     }
-    Some("ljos: that is not a command, so run `ljos block --help`.".to_string())
+    Some(format!(
+        "ljos: block got {}, which is not a ticket id, so run `ljos block --help`.",
+        extra_word_phrase(word)
+    ))
 }
 
 /// `ljos sitting TITLE` without `--plan`, when TITLE is not a ticket id.
@@ -4498,10 +5497,71 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
     blank.then_some(ljos_cli::EMPTY_TICKET_ID)
 }
 
+/// An empty `send` or `reply` text is a usage error, as an empty note is:
+/// print the command to run and exit [`USAGE_STATUS`]. `run` is that command
+/// without `ljos` and the text.
+fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
+    if text.trim().is_empty() {
+        ljos_cli::say!("{verb}: the text is empty, so run `ljos {run} \"TEXT\"`.");
+        std::process::exit(USAGE_STATUS);
+    }
+}
+
+/// For `ljos file -t WORD`: a known type is put in the spelling it is filed
+/// under, and a word that is neither built in nor in use on the tracker gets
+/// the refusal line. `None` when this command is not `file`, the type is
+/// absent or known, or `ljos-mcp` checked it already (`--type-checked`).
+/// A checked type is still filed in lowercase, since the flag can be typed.
+fn settle_file_type(cmd: &mut Cmd, types: &mut ljos_cli::file_type::Settler) -> Option<String> {
+    let Cmd::File {
+        kind: Some(kind),
+        type_checked,
+        ..
+    } = cmd
+    else {
+        return None;
+    };
+    if *type_checked {
+        *kind = kind.trim().to_lowercase();
+        return None;
+    }
+    match types.settle(kind) {
+        Ok(spelling) => {
+            *kind = spelling;
+            None
+        }
+        Err(refusal) => Some(refusal.cli_line()),
+    }
+}
+
+/// Settle every `--from` row type before the seat notice or any write.
+///
+/// A known type is replaced by the spelling it is filed under. Any other
+/// type prints the row line and exits [`USAGE_STATUS`].
+fn settle_from_rows(
+    rows: &mut [ljos_cli::bulk_file::Row],
+    types: &mut ljos_cli::file_type::Settler,
+) {
+    for row in rows.iter_mut() {
+        let Some(kind) = row.kind.as_mut() else {
+            continue;
+        };
+        match types.settle(kind) {
+            Ok(spelling) => *kind = spelling,
+            Err(refusal) => {
+                ljos_cli::say!("{}", refusal.row_line(row.line));
+                std::process::exit(USAGE_STATUS);
+            }
+        }
+    }
+}
+
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
     let text = rest.join(" ");
-    if text.is_empty() {
-        bail!("ljos note: pass the note after {id}");
+    if text.trim().is_empty() {
+        // A usage error, as an empty `remember`, `prefer` or `search` is.
+        ljos_cli::say!("note: the text is empty, so run `ljos note {id} \"TEXT\"`.");
+        std::process::exit(USAGE_STATUS);
     }
     Ok((id.to_string(), text, false))
 }
@@ -4685,6 +5745,12 @@ fn main() {
     ljos_cli::output::set_output_kind(output_kind(&argv));
     ljos_cli::output::install_panic_hook();
     ljos_cli::hook_trace::start();
+    // A dash `--seat` value names no seat, so it stops the run before `hookd`,
+    // the tool server or any command reads the line.
+    if let Some(line) = dash_seat_line(&argv) {
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
     // Both run before the seat's environment, the tracker or the pack is
     // read: the server stays small, and a hook call waits its turn before
     // it costs anything.
@@ -4760,11 +5826,13 @@ fn main() {
         }
         if let Some(line) = ljos_cli::plain_server_fault(e) {
             ljos_cli::say_fault(&line);
-            std::process::exit(if ljos_cli::writer_retries(&line) {
-                ljos_cli::PACK_BUSY_EXIT
-            } else {
-                1
-            });
+            std::process::exit(
+                if ljos_cli::writer_retries(&line) || ljos_cli::quiet_mail_retries(e) {
+                    ljos_cli::PACK_BUSY_EXIT
+                } else {
+                    1
+                },
+            );
         }
         // A gate whose hook fails answers allow in the runner's JSON with
         // the note that says why, and exits 0: a broken ljos blocks nothing.
@@ -5116,10 +6184,18 @@ fn mcp_serve_args() -> Option<Vec<std::ffi::OsString>> {
 /// Pull `--seat NAME` off the command line. It names this process, and
 /// it wins over `LJOS_SEAT`. `log`, `memories` and `proposals` keep a
 /// `--seat` that comes after the command, because there it filters.
+/// The command is the first word that is not a flag or the name after
+/// `--seat`, so `ljos --seat ada log --seat bob` keeps `--seat bob`.
+/// Flags end at `--`, so a `--seat` after it stays.
 fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi::OsString>) {
     let mut command_at = None;
+    let mut seat_name = false;
     for (index, arg) in args.iter().enumerate().skip(1) {
-        if !arg.to_string_lossy().starts_with('-') {
+        if seat_name {
+            seat_name = false;
+        } else if arg == "--seat" {
+            seat_name = true;
+        } else if !arg.to_string_lossy().starts_with('-') {
             command_at = Some(index);
             break;
         }
@@ -5140,6 +6216,10 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
     let mut index = 1;
     while index < args.len() {
         let arg = args[index].to_string_lossy();
+        if arg == "--" {
+            kept.extend_from_slice(&args[index..]);
+            break;
+        }
         let after = command_at.is_some_and(|at| index > at);
         let steal = !(keep_later && after) && (arg == "--seat" || arg.starts_with("--seat="));
         if steal {
@@ -5158,6 +6238,65 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
         index += 1;
     }
     (seat, kept)
+}
+
+/// The line for a `--seat` whose value starts with a dash, or `None` for a
+/// seat name.
+///
+/// A flag or a `--` after `--seat` is not a seat name.
+/// Taking it would drop that word from the command and set a seat no one
+/// meant.
+/// The value is repeated only when it is short and plain, as a flag is.
+fn seat_value_line(value: &str) -> Option<String> {
+    if !value.starts_with('-') {
+        return None;
+    }
+    let plain = value.len() <= 24
+        && value
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
+    let shown = if plain { value } else { "a word" };
+    Some(format!(
+        "ljos: --seat got {shown}, which starts with a dash, so put a seat name right after --seat."
+    ))
+}
+
+/// The line for a `--seat` value that starts with a dash on `argv`.
+/// `main` reads it before `ljos hookd` and `ljos mcp` start, since neither
+/// reads the seat later.
+fn dash_seat_line(argv: &[std::ffi::OsString]) -> Option<String> {
+    let (seat, _, _) = take_process_flags(argv);
+    seat.as_deref().and_then(seat_value_line)
+}
+
+/// Take `--seat NAME` and then `--in-repo` off the command line.
+/// `main` parses what this leaves, and the claims scan reads the same.
+fn take_process_flags(
+    args: &[std::ffi::OsString],
+) -> (Option<String>, bool, Vec<std::ffi::OsString>) {
+    let (seat, args) = take_seat_flag(args);
+    let (in_repo, args) = take_in_repo_flag(&args);
+    (seat, in_repo, args)
+}
+
+/// The words after the program name as the parser reads them.
+/// The flags [`take_process_flags`] takes are already gone.
+fn parsed_command_line() -> Vec<String> {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let (_, _, args) = take_process_flags(&raw);
+    args.iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The words after the program name as typed, with `--seat NAME` and
+/// `--in-repo` still in them.
+fn typed_command_line() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Pull `--in-repo` off the command line so any tracker verb can explicitly
@@ -5875,7 +7014,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             if call.event == "UserPromptSubmit" {
                 if let Some(line) = ljos_cli::prompt_writer_line() {
-                    ctx = line;
+                    ctx = ljos_cli::with_writer_line(&ctx, line);
                 }
             }
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)
@@ -6031,8 +7170,7 @@ fn run_command() -> Result<()> {
         return Ok(());
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let (seat_flag, args) = take_seat_flag(&raw);
-    let (in_repo_flag, args) = take_in_repo_flag(&args);
+    let (seat_flag, in_repo_flag, args) = take_process_flags(&raw);
     if in_repo_flag {
         std::env::set_var("LJOS_IN_REPO", "1");
         std::env::set_var("VISSUE_IN_REPO", "1");
@@ -6056,7 +7194,7 @@ fn run_command() -> Result<()> {
     let parsed = Cli::command()
         .try_get_matches_from(args)
         .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
-    let cmd = match parsed {
+    let mut cmd = match parsed {
         Ok((cli, _)) => cli.cmd,
         Err(err) => {
             let shown = matches!(
@@ -6079,6 +7217,25 @@ fn run_command() -> Result<()> {
             std::process::exit(err.exit_code());
         }
     };
+    // A claims mix is a bad invocation.
+    // Name it before a missing in-repo tracker is required, so
+    // `claims --mine --in-repo --root` names `--root` in a checkout that has
+    // no tracker.
+    if let Cmd::Claims {
+        mine,
+        stale,
+        by,
+        agent,
+        project,
+        args,
+        ..
+    } = &cmd
+    {
+        if let Some(line) = claims_usage_line(*mine, *stale, by, agent, project, args) {
+            ljos_cli::say!("{line}");
+            std::process::exit(USAGE_STATUS);
+        }
+    }
     if in_repo_flag
         && !matches!(
             cmd,
@@ -6114,6 +7271,27 @@ fn run_command() -> Result<()> {
         ljos_cli::say!("{line}");
         std::process::exit(USAGE_STATUS);
     }
+    // A type the tracker does not know is refused before the seat notice,
+    // a `--from` read, or any tracker call. vissue took any word and filed
+    // it as the type.
+    // One read of the tracker serves `-t` and every `--from` row's type.
+    let mut file_types = ljos_cli::file_type::Settler::default();
+    if let Some(line) = settle_file_type(&mut cmd, &mut file_types) {
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
+    // A `--from` row is settled here too, before `prepare`, the refresh
+    // stamps and the seat notice. The settled rows are what the File arm
+    // files, so the file is not read again.
+    let mut from_rows = None;
+    if let Cmd::File {
+        from: Some(path), ..
+    } = &cmd
+    {
+        let mut rows = ljos_cli::bulk_file::read_rows(path)?;
+        settle_from_rows(&mut rows, &mut file_types);
+        from_rows = Some(rows);
+    }
     ljos_cli::seat_resolve::prepare(seat_flag, seat_kind(&cmd));
     // A lesson left while the pack was busy goes out on the next call
     // that writes. A read, a dry run, onboard, offboard, uninstall and
@@ -6123,6 +7301,12 @@ fn run_command() -> Result<()> {
     if queued_lesson_may_go(&cmd) {
         ljos_cli::flush_queued_lessons();
     }
+    // The claim wall nests inside this one. After the claim, a cold listing
+    // reads the time `LJOS_MCP_TIMEOUT_MS` or `LJOS_MCP_TIMEOUT` still has.
+    let _sitting_outer = match &cmd {
+        Cmd::Sitting { .. } => ljos_cli::sitting_outer_wall(),
+        _ => None,
+    };
     let mut sitting_budget = match &cmd {
         Cmd::Sitting {
             issue,
@@ -6593,7 +7777,12 @@ fn run_command() -> Result<()> {
             let yes = ljos_cli::quoted_yes::read(quote.as_deref(), at.as_deref(), via.as_deref())?;
             ljos_cli::tell_raw!("{}", ljos_cli::admit::accept_ids(&ids, yes.as_ref()));
         }
-        Cmd::Export { out, machine, json } => export_memories(&out, machine.as_deref(), json)?,
+        Cmd::Export {
+            out,
+            machine,
+            json,
+            tracker_only,
+        } => export_memories(&out, machine.as_deref(), json, tracker_only)?,
         Cmd::Memory { cmd } => memory_cmd(cmd)?,
         Cmd::Memories { cmd } => memories_cmd(cmd)?,
         Cmd::Handbook {
@@ -6697,7 +7886,15 @@ fn run_command() -> Result<()> {
             MeshCmd::Push { seat, to, lane } => {
                 let store = ljos_cli::mesh_lane::SeatStore::open(&seat)?;
                 let lane = lane.unwrap_or_else(ljos_cli::memory_port::export_host);
-                ljos_cli::tell_raw!("{}", ljos_cli::mesh_lane::push(&store, &to, &lane)?);
+                // Print the line here, the way `MeshCmd::Pull` does, so the
+                // shared fault path leaves this line as the push wrote it.
+                match ljos_cli::mesh_lane::push(&store, &to, &lane) {
+                    Ok(line) => ljos_cli::tell_raw!("{line}"),
+                    Err(err) => {
+                        ljos_cli::say!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
             }
         },
         Cmd::Sync {
@@ -7119,14 +8316,39 @@ fn run_command() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Evidence { args } => {
-            if args.len() == 1 {
-                let said = run_captured("deedar", &["evidence", &args[0]])?;
-                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
-            } else {
-                bail!("evidence: pass one deed accession");
+        Cmd::Evidence { args } => match args.split_first() {
+            Some((verb, rest)) if verb == "record" => {
+                // The `--` in front of the command can reach this list.
+                let argv = match rest {
+                    [dash, command @ ..] if dash == "--" => command,
+                    _ => rest,
+                };
+                let cwd = ljos_cli::process_cwd()
+                    .context("evidence record: the working directory is not readable")?;
+                let run =
+                    ljos_cli::gates::record_evidence(argv, &cwd).map_err(anyhow::Error::msg)?;
+                match &run.path {
+                    Some(path) => ljos_cli::tell!(
+                        "evidence: recorded a passing run on {} in {}",
+                        run.sha,
+                        path.display()
+                    ),
+                    None => {
+                        ljos_cli::say!(
+                            "evidence: the command exited {}, so no run was recorded on {}",
+                            run.exit,
+                            run.sha
+                        );
+                        std::process::exit(if run.exit > 0 { run.exit } else { 1 });
+                    }
+                }
             }
-        }
+            Some((accession, [])) => {
+                let said = run_captured("deedar", &["evidence", accession])?;
+                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
+            }
+            _ => bail!("evidence: pass one deed accession, or `record -- COMMAND`"),
+        },
         Cmd::Record { cmd } => match cmd {
             RecordCmd::Check {
                 tracker: Some(root),
@@ -7292,6 +8514,7 @@ fn run_command() -> Result<()> {
             top,
             project,
             kind,
+            type_checked: _,
             tags,
             priority,
             body,
@@ -7306,10 +8529,13 @@ fn run_command() -> Result<()> {
         } => {
             // The same seat line `ljos remember` prints. A seat taken from
             // the most recent write that is still the fallback, and the
-            // commit line alone does not say to name one.
+            // commit line alone does not say to name one. Row types were
+            // settled before this, so a refusal never reaches it.
             ljos_cli::seat_resolve::announce_named_unknown(&ljos_cli::whoami());
-            if let Some(from) = from {
-                let rows = ljos_cli::bulk_file::read_rows(&from)?;
+            if let Some(_from) = from {
+                let rows = from_rows
+                    .take()
+                    .expect("file --from rows are read before the seat notice");
                 if let Some(parent) = parent.as_deref() {
                     stop_ticket(parent);
                 }
@@ -7614,6 +8840,14 @@ fn run_command() -> Result<()> {
         Cmd::Log { seat } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_log(Some(&seat))?),
         Cmd::Usage { since } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_usage(&since)?),
         Cmd::Digest { since, json, mark } => {
+            // A value the digest cannot read is a usage error: one line, exit 2.
+            if since
+                .as_deref()
+                .is_some_and(|raw| !ljos_cli::digest::since_reads(raw))
+            {
+                ljos_cli::say!("{}", ljos_cli::digest::SINCE_LINE);
+                std::process::exit(USAGE_STATUS);
+            }
             ljos_cli::emit_raw!(
                 "{}",
                 ljos_cli::digest::digest_cli(since.as_deref(), json, mark, Width::stdout())?
@@ -7630,12 +8864,18 @@ fn run_command() -> Result<()> {
                 (None, words.join(" "))
             } else {
                 let mut words = words;
-                if words.len() < 2 {
+                if words.is_empty() {
                     bail!("send: name a seat and the message");
                 }
                 let seat = words.remove(0);
                 (Some(seat), words.join(" "))
             };
+            let run = match (&group, &seat) {
+                (Some(name), _) => format!("send --group {name}"),
+                (None, Some(seat)) if !seat.trim().is_empty() => format!("send {seat}"),
+                (None, _) => "send SEAT".to_string(),
+            };
+            exit_on_empty_text("send", &run, &text);
             ljos_cli::tell_raw!(
                 "{}",
                 ljos_cli::mail::send(&ljos_cli::mail::Send {
@@ -7656,10 +8896,13 @@ fn run_command() -> Result<()> {
             id,
             text,
             interrupt,
-        } => ljos_cli::tell_raw!(
-            "{}",
-            ljos_cli::mail::reply(&id, &text.join(" "), interrupt)?
-        ),
+        } => {
+            let text = text.join(" ");
+            if !id.trim().is_empty() {
+                exit_on_empty_text("reply", &format!("reply {}", id.trim()), &text);
+            }
+            ljos_cli::tell_raw!("{}", ljos_cli::mail::reply(&id, &text, interrupt)?)
+        }
         Cmd::Group { name, add, remove } => {
             ljos_cli::tell_raw!("{}", ljos_cli::mail::group(&name, &add, &remove)?)
         }
@@ -7802,13 +9045,10 @@ fn run_command() -> Result<()> {
             project,
             args,
         } => {
-            let forwarded =
-                by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
-            if (mine || stale) && forwarded {
-                bail!(
-                    "claims: --by and -p belong to `vissue claims`, so drop them with --mine and --stale"
-                );
-            }
+            // The words after the known flags go to `vissue claims`.
+            // `claims_usage_line` checked them before this match, ahead of the
+            // missing-tracker exit.
+            // The forward below sends `args`.
             if mine {
                 if json {
                     bail!("claims: --json is for --stale");
@@ -7834,15 +9074,7 @@ fn run_command() -> Result<()> {
                 return Ok(());
             }
             // vissue names the holder filter `--by`; `--agent` is ljos's word.
-            let mapped: Vec<String> = args
-                .iter()
-                .map(|a| match a.as_str() {
-                    "--agent" => "--by".to_string(),
-                    a => a
-                        .strip_prefix("--agent=")
-                        .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
-                })
-                .collect();
+            let mapped = claims_forward_words(&args);
             let mut argv = vec!["claims".to_string()];
             if json {
                 argv.push("--json".to_string());
@@ -8342,7 +9574,7 @@ fn run_command() -> Result<()> {
                 stop_ticket_node(&node);
                 let said = release(&node, &assignee)?;
                 ljos_cli::tell_raw!("{said}");
-                if !said.is_empty() {
+                if ljos_cli::release_persists_tracker(&said) {
                     ljos_cli::tell_raw!("{}", ljos_cli::persist_tracker(&node, "released"));
                 }
             } else {
@@ -10150,6 +11382,588 @@ fn prompt_as_text(limit: usize, budget_tokens: Option<usize>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod seat_flag {
+    use super::*;
+
+    fn take(args: &[&str]) -> (Option<String>, Vec<String>) {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let (seat, kept) = take_seat_flag(&raw);
+        let kept = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        (seat, kept)
+    }
+
+    #[test]
+    fn the_name_after_seat_is_not_the_command() {
+        let _env_read = crate::test_env_read_lock();
+        // `log` filters by its own `--seat`, so that one stays.
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos", "log", "--seat", "bob"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            take(&["ljos", "--seat=ada", "log", "--seat", "bob"]),
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"])
+        );
+        // A seat named `log` does not keep a later `--seat` for `claims`.
+        assert_eq!(
+            take(&["ljos", "--seat", "log", "claims", "--seat", "ada"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos".to_string(), "claims".to_string()]
+            )
+        );
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn a_seat_after_the_separator_stays() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            take(&["ljos", "claims", "--", "--seat", "ada"]),
+            (None, words(&["ljos", "claims", "--", "--seat", "ada"]))
+        );
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "claims", "--", "--seat=bob"]),
+            (
+                Some("ada".to_string()),
+                words(&["ljos", "claims", "--", "--seat=bob"])
+            )
+        );
+    }
+
+    #[test]
+    fn a_seat_value_that_starts_with_a_dash_is_refused() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| {
+            format!(
+                "ljos: --seat got {shown}, which starts with a dash, so put a seat name right after --seat."
+            )
+        };
+        assert_eq!(seat_value_line("--").as_deref(), Some(line("--").as_str()));
+        assert_eq!(
+            seat_value_line("--no-rote").as_deref(),
+            Some(line("--no-rote").as_str())
+        );
+        assert_eq!(
+            seat_value_line("-x=/srv/secret").as_deref(),
+            Some(line("a word").as_str())
+        );
+        assert_eq!(seat_value_line("ada"), None);
+        assert_eq!(seat_value_line("ada-2"), None);
+        // The value is still taken off the line, so nothing else reads it.
+        assert_eq!(
+            take(&["ljos", "claims", "--seat", "--no-rote", "--no-rote"]),
+            (
+                Some("--no-rote".to_string()),
+                words(&["ljos", "claims", "--no-rote"])
+            )
+        );
+    }
+
+    #[test]
+    fn a_command_after_a_leading_separator_moves_in_front() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            separator_sentence(&words(&["--", "--seat", "ada", "claims"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos --seat <value> claims`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["--seat", "ada", "--", "claims", "--mine"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos --seat <value> claims --mine`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["--", "--seat=ada", "nonsense"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos help`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["claims", "--", "--seat", "ada"])),
+            None
+        );
+        assert_eq!(separator_sentence(&words(&["claims", "--mine"])), None);
+    }
+
+    /// A dash word after the separator prints only as a short plain flag name.
+    /// A path, a long token, a space or a quote prints as `<value>`.
+    /// So does a seat name that starts with a dash.
+    /// `evidence` forwards any word, so its rows show what prints.
+    #[test]
+    fn the_separator_line_repeats_no_value() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--", "--foo;id", "evidence"][..],
+                "ljos evidence -- <value>",
+            ),
+            (
+                &["--", "--token-abcdefghijklmnopqrstuvwxyzX", "evidence"],
+                "ljos evidence -- <value>",
+            ),
+            (
+                &["--", "--seat", "--file/srv/secret", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (
+                &["--", "--token secret", "evidence"],
+                "ljos evidence -- <value>",
+            ),
+            (&["--", "--tok'en", "evidence"], "ljos evidence -- <value>"),
+            (
+                &["--", "--seat", "-hunter2", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (
+                &["--seat", "-hunter2", "--", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (&["--", "-hunter2", "evidence"], "ljos evidence -- -hunter2"),
+            (&["--", "-pdemo", "claims"], "ljos claims -p<value>"),
+            (&["--", "claims", "-Pdemo"], "ljos claims -P<value>"),
+            (&["-pdemo", "--", "claims"], "ljos claims -p<value>"),
+            (
+                &["--", "--root", "/srv/secret", "claims"],
+                "ljos claims -- --root <value>",
+            ),
+            (
+                &["--", "--root=/srv/secret", "claims"],
+                "ljos claims -- --root=<value>",
+            ),
+            (&["--", "--seat", "ada", "mcp"], "ljos --seat <value> mcp"),
+            (&["--", "x", "help"], "ljos help help"),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// The command the separator line names parses.
+    /// A flag of that command moves after it, and a command that forwards
+    /// nothing after `--` gets no `--`.
+    /// When no line parses, the line names the help for that command.
+    #[test]
+    fn the_separator_line_names_a_command_that_parses() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--mine", "--", "claims"][..], "ljos claims --mine"),
+            (
+                &["--project=demo", "--", "claims"],
+                "ljos claims --project=<value>",
+            ),
+            (&["--", "help", "--all"], "ljos help --all"),
+            (
+                &["--seat", "ada", "--mine", "--", "claims"],
+                "ljos --seat <value> claims --mine",
+            ),
+            (
+                &["--seat", "ada", "--", "claims", "--mine"],
+                "ljos --seat <value> claims --mine",
+            ),
+            (&["--", "--stale", "claims"], "ljos claims --stale"),
+            (&["--days=3", "--", "claims"], "ljos help claims"),
+            (&["--", "--mine", "--json", "claims"], "ljos help claims"),
+            (&["--mine", "--", "claims", "--json"], "ljos help claims"),
+            (
+                &["--", "--stale", "--json", "claims"],
+                "ljos claims --stale --json",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// A `--` with no command before it still ends the flags, so the `--seat`
+    /// after it stays.
+    /// `--in-repo` after a `--` stays too, and `--seat` comes off before
+    /// `--in-repo` is looked for.
+    #[test]
+    fn the_separator_holds_with_no_command_before_it() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            take(&["ljos", "--", "--seat", "ada"]),
+            (None, words(&["ljos", "--", "--seat", "ada"]))
+        );
+        let raw: Vec<std::ffi::OsString> = ["ljos", "claims", "--", "--in-repo"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let (in_repo, kept) = take_in_repo_flag(&raw);
+        assert!(!in_repo);
+        assert_eq!(kept.len(), 4);
+        let raw: Vec<std::ffi::OsString> = ["ljos", "--seat", "--in-repo", "claims"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let (seat, in_repo, kept) = take_process_flags(&raw);
+        assert_eq!(seat.as_deref(), Some("--in-repo"));
+        assert!(!in_repo);
+        assert_eq!(
+            kept,
+            vec![std::ffi::OsString::from("ljos"), "claims".into()]
+        );
+    }
+
+    /// A claims flag ljos reads goes before `--`, and `--in-repo` goes in
+    /// front.
+    /// Every other word after `--` is a `vissue claims` flag or its value, or
+    /// the line names the help.
+    /// So does a forward mixed with `--mine` or `--stale`.
+    /// A word vissue refuses names nothing.
+    #[test]
+    fn claims_words_after_the_separator_are_ones_vissue_takes() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--", "claims", "--json"][..], "ljos claims --json"),
+            (&["--", "--json", "claims"], "ljos claims --json"),
+            (&["--", "claims", "-p", "demo"], "ljos claims -p <value>"),
+            (&["--", "--in-repo=1", "claims"], "ljos --in-repo claims"),
+            (&["--", "claims", "--root"], "ljos help claims"),
+            (
+                &["--", "claims", "--prefix", "x", "--no-route"],
+                "ljos claims -- --prefix <value> --no-route",
+            ),
+            (&["--mine", "--", "claims", "--root"], "ljos help claims"),
+            (
+                &["--mine", "--", "claims", "--no-route"],
+                "ljos help claims",
+            ),
+            (
+                &["--", "--stale", "claims", "--prefix=x"],
+                "ljos help claims",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+        // vissue refuses this word, so the hint names nothing.
+        assert_eq!(
+            separator_sentence(&words(&["--", "--not-a-flag", "claims"])),
+            None
+        );
+        // A `--days` beside it, in either spelling, is a claims flag of ljos,
+        // so the line names the help.
+        for typed in [
+            &["--", "--not-a-flag", "--days", "3", "claims"][..],
+            &["--", "--not-a-flag", "--days=3", "claims"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line("ljos help claims")),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// Shape 4: a dash value after `--` is not a claims line.
+    #[test]
+    fn claims_hint_vissue_refuses_a_dash_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--foo;id", "claims"][..],
+            &["--", "--/srv/secret", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// Shape 5: a long token after `--` is not a claims line.
+    #[test]
+    fn claims_hint_vissue_refuses_a_long_token() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            separator_sentence(&words(&[
+                "--",
+                "--token-abcdefghijklmnopqrstuvwxyz",
+                "claims"
+            ])),
+            None
+        );
+    }
+
+    /// `--json=true` is a value on a flag that takes none.
+    #[test]
+    fn claims_hint_vissue_refuses_a_json_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--json=true", "claims"][..],
+            &["--", "--json=<value>", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// An unknown flag, and a bare value, are not claims lines.
+    #[test]
+    fn claims_hint_vissue_refuses_an_unknown_flag() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--not-a-flag", "claims"][..],
+            &["--", "--foo", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// With `claims` first after `--`, a word vissue refuses names the help
+    /// for `claims`.
+    /// clap reports `claims` itself there, and the closest command to it is
+    /// `claim`, so no line would otherwise name a command that parses.
+    #[test]
+    fn claims_first_after_the_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let help = "ljos: a command goes before --, so run `ljos help claims`.";
+        for typed in [
+            &["--", "claims", "x"][..],
+            &["--", "claims", "--json=true"],
+            &["--", "claims", "--not-a-flag"],
+            &["--", "claims", "--foo;id"],
+            &["--", "claims", "--root", "-hunter2"],
+            &["--", "claims", "--no-route=true"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)).as_deref(),
+                Some(help),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// vissue reads a dash word after `--root` or `--prefix` as a flag, and
+    /// refuses `=` on `--no-route`.
+    /// Neither line is named, so the dash word is not repeated.
+    #[test]
+    fn claims_hint_vissue_refuses_a_dash_flag_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--root", "--foo", "claims"][..],
+            &["--", "--prefix", "--x", "claims"],
+            &["--", "--root", "-hunter2", "claims"],
+            &["--", "--root", "--no-route", "claims"],
+            &["--", "--prefix", "--", "claims"],
+            &["--", "--no-route=true", "claims"],
+            &["--", "--no-route=1", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+        assert_eq!(
+            separator_sentence(&words(&["--no-route=true", "--", "claims"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos help claims`.")
+        );
+    }
+
+    /// `--in-repo=1` and `--in-repo=true` go in front as `--in-repo`.
+    #[test]
+    fn claims_hint_vissue_refuses_in_repo_equals() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for typed in [
+            &["--", "--in-repo=1", "claims"][..],
+            &["--", "--in-repo=true", "claims"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line("ljos --in-repo claims")),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// `--in-repo=0` and `--in-repo=false` mean the switch is off, so no line
+    /// names the bare `--in-repo`.
+    #[test]
+    fn an_in_repo_value_that_turns_it_off_names_no_run_line() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--", "--in-repo=0", "claims"][..], None),
+            (&["--", "--in-repo=false", "claims"], None),
+            (
+                &["--in-repo=false", "--", "claims"],
+                Some("ljos help claims"),
+            ),
+            (&["--", "claims", "--in-repo=0"], Some("ljos help claims")),
+            (
+                &["--", "--in-repo=false", "evidence"],
+                Some("ljos help evidence"),
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                shown.map(line),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// A word right after a flag before `--` is that flag's value, unless it
+    /// names a command.
+    /// After `--`, a word right after `--seat` or a flag that always takes a
+    /// value names no command, and neither does one after `--root` or
+    /// `--prefix`.
+    #[test]
+    fn a_flag_value_names_no_command() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--project", "demo", "--", "claims"][..],
+                Some("ljos claims --project <value>"),
+            ),
+            (
+                &["-p", "demo", "--", "claims"],
+                Some("ljos claims -p <value>"),
+            ),
+            (
+                &["--by", "ada", "--", "claims"],
+                Some("ljos claims --by <value>"),
+            ),
+            (
+                &["--agent", "ada", "--", "claims"],
+                Some("ljos claims --agent <value>"),
+            ),
+            (
+                &["--stale", "--days", "3", "--", "claims"],
+                Some("ljos claims --stale --days <value>"),
+            ),
+            (
+                &["--", "--seat", "file", "claims"],
+                Some("ljos --seat <value> claims"),
+            ),
+            (
+                &["--", "--project", "file", "claims"],
+                Some("ljos claims --project <value>"),
+            ),
+            (
+                &["--", "--root", "file", "claims"],
+                Some("ljos claims -- --root <value>"),
+            ),
+            (
+                &["--", "--prefix", "list", "claims"],
+                Some("ljos claims -- --prefix <value>"),
+            ),
+            (
+                &["--", "--prefix", "help", "claims"],
+                Some("ljos claims -- --prefix <value>"),
+            ),
+            (&["--by", "list", "--", "claims"], None),
+            (&["demo", "--", "claims"], None),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                shown.map(line),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// The check parses the words as typed, so a day count parses.
+    /// The line still prints `<value>` for it.
+    #[test]
+    fn the_separator_check_reads_the_typed_values() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--stale", "--days=3", "--", "claims"][..],
+                "ljos claims --stale --days=<value>",
+            ),
+            (
+                &["--", "claims", "--stale", "--days=3"],
+                "ljos claims --stale --days=<value>",
+            ),
+            (
+                &["--stale", "--days=soon", "--", "claims"],
+                "ljos help claims",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// `main` reads a dash seat value off the whole line, so `hookd` and `mcp`
+    /// never start with one.
+    #[test]
+    fn a_dash_seat_value_is_read_before_any_command() {
+        let _env_read = crate::test_env_read_lock();
+        let line =
+            "ljos: --seat got --, which starts with a dash, so put a seat name right after --seat.";
+        let raw =
+            |typed: &[&str]| -> Vec<std::ffi::OsString> { typed.iter().map(Into::into).collect() };
+        for typed in [
+            &["ljos", "hookd", "--seat", "--"][..],
+            &["ljos", "--seat", "--", "mcp"],
+            &["ljos", "mcp", "--seat", "--"],
+        ] {
+            assert_eq!(
+                dash_seat_line(&raw(typed)).as_deref(),
+                Some(line),
+                "{typed:?}"
+            );
+        }
+        assert_eq!(
+            dash_seat_line(&raw(&["ljos", "mcp", "--seat", "ada"])),
+            None
+        );
+        assert_eq!(dash_seat_line(&raw(&["ljos", "hookd"])), None);
+    }
+
+    #[test]
+    fn the_process_flags_come_off_after_the_command_too() {
+        let _env_read = crate::test_env_read_lock();
+        let typed = [
+            "ljos",
+            "claims",
+            "--mine",
+            "--seat",
+            "ada",
+            "--in-repo",
+            "--root",
+        ];
+        let raw: Vec<std::ffi::OsString> = typed.iter().map(Into::into).collect();
+        let (seat, in_repo, kept) = take_process_flags(&raw);
+        let kept: Vec<String> = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            (seat, in_repo, kept),
+            (
+                Some("ada".to_string()),
+                true,
+                words(&["ljos", "claims", "--mine", "--root"])
+            )
+        );
+    }
+}
+
+#[cfg(test)]
 mod help_list {
     use super::*;
 
@@ -10219,6 +12033,20 @@ mod help_list {
             );
         }
         assert!(short.contains("`ljos help --all` lists every command."));
+        // A command's other names are on its row, and only on its row, on
+        // the short list and under `help --all` alike.
+        for page in [&short, &all] {
+            let row = |name: &str| {
+                page.lines()
+                    .find(|line| line.split_whitespace().next() == Some(name))
+                    .unwrap_or_else(|| panic!("{name} has no row\n{page}"))
+                    .to_string()
+            };
+            assert!(row("doctor").ends_with(" [alias: status]"), "{page}");
+            assert!(row("list").ends_with(" [alias: ls]"), "{page}");
+            assert!(!row("ready").contains("[alias"), "{page}");
+            assert_eq!(page.matches("[alias").count(), 2, "{page}");
+        }
         assert_eq!(
             cmd.get_about().map(|text| text.to_string()).as_deref(),
             Some(ABOUT_LINE)
@@ -10227,8 +12055,630 @@ mod help_list {
 }
 
 #[cfg(test)]
+mod file_type_flag {
+    use super::*;
+
+    #[test]
+    fn a_known_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        // Parsing builds the whole command tree, which needs more than a
+        // test thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from(["ljos", "file", "-t", "Bug", "Pick a codec"])
+                    .expect("parse")
+                    .cmd;
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("bug"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+
+    #[test]
+    fn a_checked_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from([
+                    "ljos",
+                    "file",
+                    "-t",
+                    "Relic",
+                    "--type-checked",
+                    "Pick a codec",
+                ])
+                .expect("parse")
+                .cmd;
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("relic"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+}
+
+#[cfg(test)]
 mod usage_hint {
     use super::*;
+
+    /// The run line in the extra-word line for `args`, the words after `ljos`,
+    /// when clap names `typed` as the extra word.
+    fn file_body_run(args: &[&str], typed: &str) -> String {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let line = command_sentence(typed, &args);
+        let run = line
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(run, _)| run.to_string());
+        run.unwrap_or_else(|| panic!("no run line: {line}"))
+    }
+
+    /// The run line, with each `<value>` filled in, parses as `file`.
+    /// `--body` gets `BODY` and every other value gets `V`, so the title must
+    /// be `V`.
+    fn file_body_parses(run: &str) {
+        let filled = run
+            .replace("--body <value>", "--body BODY")
+            .replace("<value>", "V");
+        let words: Vec<String> = filled.split_whitespace().map(str::to_string).collect();
+        // Parsing builds the whole command tree, which needs more than a test
+        // thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let cli =
+                    Cli::try_parse_from(words).unwrap_or_else(|err| panic!("{filled}: {err}"));
+                let Cmd::File { title, body, .. } = cli.cmd else {
+                    panic!("{filled}: not file");
+                };
+                assert_eq!(title.as_deref(), Some("V"), "{filled}");
+                assert_eq!(body.as_deref(), Some("BODY"), "{filled}");
+            })
+            .expect("spawn");
+        ran.join().expect("the run line did not parse");
+    }
+
+    #[test]
+    fn a_body_line_after_the_separator_runs() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "--", "a title", "extra"], "extra");
+        assert_eq!(run, "ljos file --body <value> -- <value>");
+        file_body_parses(&run);
+    }
+
+    #[test]
+    fn a_body_line_keeps_a_joined_short_value() {
+        let _env_read = crate::test_env_read_lock();
+        for (flag, shown) in [
+            ("-pdemo", "-p<value>"),
+            ("-tbug", "-t<value>"),
+            ("-p=demo", "-p=<value>"),
+        ] {
+            let run = file_body_run(&["file", flag, "a title", "extra"], "extra");
+            assert_eq!(run, format!("ljos file {shown} <value> --body <value>"));
+            file_body_parses(&run);
+        }
+    }
+
+    /// Each case runs the extra-word line and parses the run line it prints.
+    fn file_body_cases(cases: &[(&[&str], &str, &str)]) {
+        for (args, typed, want) in cases {
+            let run = file_body_run(args, typed);
+            assert_eq!(run, *want, "{args:?}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_moves_the_extra_word_by_place() {
+        let _env_read = crate::test_env_read_lock();
+        // A flag value equal to the extra word is a value, wherever it is.
+        file_body_cases(&[
+            (
+                &["file", "a title", "notes", "--parent", "notes"][..],
+                "notes",
+                "ljos file <value> --body <value> --parent <value>",
+            ),
+            (
+                &["file", "a title", "extra", "--project", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value> --project <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_spelled_like_the_verb_is_a_value() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent", "file", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent <value> <value> --body <value>",
+            ),
+            (
+                &["file", "file", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn every_value_flag_of_file_skips_its_value() {
+        let _env_read = crate::test_env_read_lock();
+        let plain = "ljos: file got the extra word extra, so run `ljos file --help`.";
+        // Each of these conflicts with the title or needs another flag.
+        // The body line would not run with it.
+        let refused = ["--from", "--quorum", "--deadline"];
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // A number is a valid quorum, and `--deadline` needs `--quorum`.
+        // A word in place of the quorum would not run.
+        let pair = [
+            "file",
+            "--quorum",
+            "2",
+            "--deadline",
+            "2026-01-01T00:00:00Z",
+            "a title",
+            "extra",
+        ];
+        assert_eq!(command_sentence("extra", &words(&pair)), plain);
+        let here = words_at(&["file".to_string()]);
+        for flag in here.value_flags.iter().filter(|flag| *flag != "--body") {
+            let typed = ["file", flag.as_str(), "1", "a title", "extra"];
+            let args: Vec<String> = typed.iter().map(|arg| arg.to_string()).collect();
+            if refused.contains(&flag.as_str()) {
+                assert_eq!(command_sentence("extra", &args), plain, "{flag}");
+                continue;
+            }
+            let run = file_body_run(&typed, "extra");
+            let want = format!("ljos file {flag} <value> <value> --body <value>");
+            assert_eq!(run, want, "{flag}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_keeps_long_values_and_short_clusters() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "--project=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --project=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "-qpdemo", "a title", "extra"][..],
+                "extra",
+                "ljos file -qp<value> <value> --body <value>",
+            ),
+        ]);
+    }
+
+    /// The word at the extra place must be the word clap named.
+    /// Any other word gives the plain line.
+    #[test]
+    fn a_body_line_needs_the_named_word_at_the_extra_place() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("other", &words(&["file", "a title", "extra"])),
+            "ljos: file got the extra word other, so run `ljos file --help`."
+        );
+    }
+
+    /// Each suggested command parses, or asks for help, so following it cannot
+    /// lead back to the line that printed it.
+    #[test]
+    fn a_suggested_line_parses_so_it_cannot_loop() {
+        let _env_read = crate::test_env_read_lock();
+        for (args, typed) in [
+            (&["mesh", "mesh"][..], "mesh"),
+            (&["mesh", "xyzzy"][..], "xyzzy"),
+            (&["mesh", "pull", "pull"][..], "pull"),
+            (&["shwo", "demo-kiln"][..], "shwo"),
+            (&["file", "a title", "file"][..], "file"),
+            (&["show", "demo-kiln", "show"][..], "show"),
+        ] {
+            let list: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let line = command_sentence(typed, &list);
+            let run = file_body_run(args, typed);
+            let words: Vec<String> = run
+                .replace("<value>", "V")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let ran = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || match Cli::try_parse_from(words) {
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            clap::error::ErrorKind::DisplayHelp
+                                | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                })
+                .expect("spawn")
+                .join()
+                .expect("the parse panicked");
+            assert!(ran.is_ok(), "{args:?}: {line}\n{ran:?}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("mesh", &words(&["mesh", "mesh"])),
+            "ljos: that is not a command, so run `ljos mesh --help`."
+        );
+    }
+
+    /// A repeated verb in another case is still the verb, not a command
+    /// near it.
+    #[test]
+    fn a_repeated_verb_in_another_case_is_not_matched() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for typed in ["MESH", "Mesh"] {
+            assert_eq!(
+                command_sentence(typed, &words(&["mesh", typed])),
+                "ljos: that is not a command, so run `ljos mesh --help`.",
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            command_sentence("FILE", &words(&["file", "a title", "FILE"])),
+            "ljos: file got the extra word FILE after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
+        );
+    }
+
+    #[test]
+    fn a_body_line_drops_a_second_extra_word() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "a title", "one", "two"], "one");
+        assert_eq!(run, "ljos file <value> --body <value>");
+        file_body_parses(&run);
+    }
+
+    #[test]
+    fn an_extra_word_equal_to_the_verb_is_named_as_extra() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("file", &words(&["file", "a title", "file"])),
+            "ljos: file got the extra word file after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
+        );
+        assert_eq!(
+            command_sentence("show", &words(&["show", "demo-kiln", "show"])),
+            "ljos: show got the extra word show, so run `ljos show --help`."
+        );
+        file_body_parses(&file_body_run(&["file", "a title", "file"], "file"));
+    }
+
+    /// The extra word is named only when it is short and plain.
+    /// Tokens, paths, long words and quoted words print as `an extra word`.
+    #[test]
+    fn an_extra_word_is_named_only_when_it_is_plain() {
+        let _env_read = crate::test_env_read_lock();
+        for (typed, phrase) in [
+            ("hello", "the extra word hello"),
+            ("re-run", "the extra word re-run"),
+            ("Hello", "the extra word Hello"),
+            ("FILE", "the extra word FILE"),
+            ("tok_live_secret", "an extra word"),
+            ("ghp-AbCdEfGhIjKlMnOpQrSt", "an extra word"),
+            ("pk-live-Abcdefghi", "an extra word"),
+            ("QwErTyUiOpAsDfGhJkLzXcVb", "an extra word"),
+            ("hELLO", "an extra word"),
+            ("/srv/secret", "an extra word"),
+            ("/", "an extra word"),
+            ("a/b", "an extra word"),
+            ("docs/notes", "an extra word"),
+            ("abcdefghijklmnopqrstuvwxyz", "an extra word"),
+            ("it's", "an extra word"),
+            ("\"body\"", "an extra word"),
+        ] {
+            assert_eq!(extra_word_phrase(typed), phrase, "{typed}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence(
+                "tok_live_secret",
+                &words(&["show", "demo-kiln", "tok_live_secret"])
+            ),
+            "ljos: show got an extra word, so run `ljos show --help`."
+        );
+    }
+
+    #[test]
+    fn only_the_repeat_marker_after_a_name_is_dropped() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(drop_repeat_marker("<WORDS>..."), "<WORDS>");
+        assert_eq!(drop_repeat_marker("<ID>, <TEXT>..."), "<ID>, <TEXT>");
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --out <OUT>"),
+            "<IDS>, --out <OUT>"
+        );
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --tag <TAG>..."),
+            "<IDS>, --tag <TAG>"
+        );
+        assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
+        assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
+
+    #[test]
+    fn claims_forwards_only_the_flags_vissue_claims_takes() {
+        let _env_read = crate::test_env_read_lock();
+        for arg in [
+            "--root",
+            "--root=/srv/tracker",
+            "--prefix",
+            "--no-route",
+            "--json",
+            "--by=ada",
+            "--agent",
+            "-p",
+            "-pdemo",
+            "-P",
+            "-Pdemo",
+            "--project=demo",
+            "--",
+            "-h",
+            "--help",
+        ] {
+            assert!(vissue_claims_flag(arg), "{arg}");
+        }
+        for arg in ["--bogus", "--stal", "--roots", "--mine", "-x"] {
+            assert!(!vissue_claims_flag(arg), "{arg}");
+        }
+    }
+
+    #[test]
+    fn claims_skips_option_values_and_the_words_after_the_separator() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let first = |list: &[&str]| unknown_claims_flag(&words(list)).cloned();
+        for passes in [
+            &["--prefix", "-x"][..],
+            &["--root", "-r", "--by", "-ada", "--json"],
+            &["-P", "demo"],
+            &["-p", "-q"],
+            &["--", "--bogus"],
+            &["--json", "--", "-x"],
+            &["--prefix", "--", "--bogus"],
+            &["--agent", "-x"],
+            &["-P", "-q"],
+            &["--project", "-q"],
+        ] {
+            assert_eq!(first(passes), None, "{passes:?}");
+        }
+        assert_eq!(first(&["-", "--bogus"]).as_deref(), Some("-"));
+        assert_eq!(first(&["--prefix=-x", "-x"]).as_deref(), Some("-x"));
+        assert_eq!(first(&["-pdemo", "--bogus"]).as_deref(), Some("--bogus"));
+        assert_eq!(
+            first(&["--prefix", "-x", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--no-route", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--json", "--bogus", "--", "-y"]).as_deref(),
+            Some("--bogus")
+        );
+    }
+
+    #[test]
+    fn claims_names_its_own_flags_and_the_closest_vissue_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        assert_eq!(
+            line("--mine", &["--root", "/x", "--mine"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["--prefix", "p-", "--stale"]),
+            "ljos: claims --stale does not go with --prefix, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--days", &["--no-route", "--days", "3"]),
+            "ljos: claims --days does not go with --no-route, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--mine", &["demo", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The forward sends `--agent` as `--by`, so the line never names it.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["demo", "--agent=ada", "--root", "/x", "--stale"]),
+            "ljos: claims --stale does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        for (typed, flag) in [
+            ("--rot", "--root"),
+            ("--prefx", "--prefix"),
+            ("--no-rote", "--no-route"),
+        ] {
+            let said = line(typed, &[typed, "x"]);
+            assert!(
+                said.contains(&format!(
+                    "the closest is {flag}, so run `ljos claims {flag}"
+                )),
+                "{typed}: {said}"
+            );
+        }
+        assert_eq!(
+            line("--bogus", &["--bogus"]),
+            "ljos: claims has no flag --bogus, so run `ljos claims --help`."
+        );
+        // Only claims picks from the vissue flags.
+        let ready = flag_sentence("--rot", &words(&["ready", "--rot"]));
+        assert!(!ready.contains("--root"), "{ready}");
+    }
+
+    #[test]
+    fn claims_lines_skip_values_and_name_what_was_typed() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        let passed =
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.";
+        // The word after `--agent` is its value.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "--json", "--mine"]),
+            passed
+        );
+        assert_eq!(line("--mine", &["demo", "--agent=ada", "--mine"]), passed);
+        // `--by` goes to vissue as typed, so the line names it.
+        assert_eq!(
+            line("--mine", &["demo", "--by", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --by, which is passed to vissue claims, so drop one of them."
+        );
+        // The scan stops at `--`.
+        assert_eq!(line("--mine", &["demo", "--mine", "--", "--root"]), passed);
+        // A `--` where the value of `--agent` goes is the separator, not
+        // the value, so the scan stops there too.
+        assert_eq!(
+            line("--mine", &["demo", "--mine", "--agent", "--", "--root"]),
+            passed
+        );
+        assert_eq!(
+            line(
+                "--mine",
+                &["demo", "--mine", "--agent", "ada", "--", "--root"]
+            ),
+            passed
+        );
+
+        let mix = |own: &str, typed: &[&str]| claims_mix_sentence(own, &words(typed));
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --agent, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "3", "-p", "demo"]),
+            "ljos: claims --stale does not go with -p, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "--", "--root"]),
+            "ljos: claims --stale does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "demo"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The command is found by its place, so a seat named claims does
+        // not move the scan.
+        assert_eq!(
+            mix("--mine", &["--seat", "claims", "claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        // `--seat=NAME` and `--in-repo` take no next word.
+        // `--json` is ljos's own, in either spelling, so each line names `--root`.
+        for typed in [
+            &["claims", "--mine", "--json=true", "--root"][..],
+            &["--seat=claims", "claims", "--mine", "--root"],
+            &["--in-repo", "claims", "--mine", "--root"],
+            &["claims", "--mine", "--json", "--root"],
+        ] {
+            assert_eq!(
+                mix("--mine", typed),
+                "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.",
+                "{typed:?}"
+            );
+        }
+
+        let sent = |args: &[&str]| claims_forward_words(&words(args));
+        assert_eq!(sent(&["--agent", "ada"]), words(&["--by", "ada"]));
+        assert_eq!(
+            sent(&["--agent=ada", "--json"]),
+            words(&["--by=ada", "--json"])
+        );
+        assert_eq!(
+            sent(&["--prefix", "--agent"]),
+            words(&["--prefix", "--agent"])
+        );
+        assert_eq!(
+            sent(&["--root", "/x", "--", "--agent"]),
+            words(&["--root", "/x", "--", "--agent"])
+        );
+
+        assert_eq!(
+            line("--no-rote=/x", &["--no-rote=/x"]),
+            "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`."
+        );
+    }
+
+    #[test]
+    fn claims_puts_back_the_separator_clap_drops() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let back = |args: &[&str], typed: &[&str]| claims_words(&words(args), &words(typed));
+        assert_eq!(
+            back(&["--bogus"], &["claims", "--", "--bogus"]),
+            words(&["--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["-x"], &["claims", "--json", "--", "-x"]),
+            words(&["--", "-x"])
+        );
+        assert_eq!(
+            back(
+                &["--prefix", "--", "--bogus"],
+                &["claims", "--prefix", "--", "--bogus"]
+            ),
+            words(&["--prefix", "--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["--root", "/x"], &["claims", "--json", "--root", "/x"]),
+            words(&["--root", "/x"])
+        );
+        assert!(back(&[], &["claims", "--"]).is_empty());
+        // Only the word right before the forwarded words is clap's dropped
+        // `--`, and only when the command line ends with those words.
+        assert_eq!(
+            back(&["-x"], &["claims", "--", "--json", "-x"]),
+            words(&["-x"])
+        );
+        assert_eq!(back(&["-x"], &["claims", "--", "-y"]), words(&["-x"]));
+    }
 
     #[test]
     fn statusline_at_a_terminal_names_the_pipe() {
@@ -10264,27 +12714,55 @@ mod usage_hint {
     }
 
     #[test]
-    fn find_add_and_note_add_name_real_commands() {
+    fn every_synonym_names_its_own_real_command() {
         let _env_read = crate::test_env_read_lock();
-        assert_eq!(root_synonym("find"), Some("search"));
-        assert_eq!(root_synonym("FIND"), Some("search"));
-        assert_eq!(root_synonym("add"), Some("remember"));
-        assert_eq!(root_synonym("save"), Some("remember"));
-        assert_eq!(root_synonym("store"), Some("remember"));
-        assert_eq!(root_synonym("note-add"), Some("note"));
-        assert_eq!(root_synonym("add-note"), Some("note"));
         assert!(root_synonym("serch").is_none());
         assert!(root_synonym("finsh").is_none());
         let here = words_at(&[]);
-        for word in [
-            "find", "query", "lookup", "add", "save", "store", "note-add", "add-note",
+        // Each word names the one command it stands for, so a row moved onto
+        // another real command fails here and not only in the hint text.
+        for (word, want) in [
+            ("find", "search"),
+            ("query", "search"),
+            ("lookup", "search"),
+            ("add", "remember"),
+            ("save", "remember"),
+            ("store", "remember"),
+            ("note-add", "note"),
+            ("add-note", "note"),
+            ("close", "finish"),
+            ("create", "file"),
+            ("new", "file"),
+            ("delete", "forget"),
+            ("rm", "forget"),
+            ("remove", "forget"),
+            ("stat", "doctor"),
+            ("status", "doctor"),
+            ("stats", "digest"),
+            ("edit", "memories"),
+            ("memorize", "remember"),
+            ("memorise", "remember"),
+            ("review", "proposals"),
+            ("view", "show"),
+            ("info", "show"),
+            ("get", "show"),
+            ("details", "show"),
+            ("describe", "show"),
+            ("children", "show"),
+            ("unclaim", "release"),
+            ("unassign", "release"),
         ] {
-            let real = root_synonym(word).unwrap();
+            let Some(real) = root_synonym(word) else {
+                panic!("{word} is no longer a synonym, and it should name {want}");
+            };
+            assert_eq!(real, want, "{word} names {real}, not {want}");
             assert!(
                 here.commands.iter().any(|name| name == real),
                 "{word} -> {real} is not a command"
             );
         }
+        // After the loop, so a dropped find fails there with its name.
+        assert_eq!(root_synonym("FIND"), Some("search"));
         assert_eq!(closest("finsh", &here.commands), Some("finish"));
         assert_eq!(closest("serch", &here.commands), Some("search"));
         let search = words_at(&["search".to_string()]);

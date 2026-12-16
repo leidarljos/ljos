@@ -177,9 +177,12 @@ fn require_name(name: &str, what: &str) -> Result<String> {
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
-        || name.contains('\0')
+        || name.chars().any(char::is_control)
     {
-        bail!("mesh: {what} {name:?} is not a single name. Pass --{what} NAME with no slash");
+        bail!(
+            "mesh: {what} {name:?} is not a single name. \
+             Pass --{what} NAME with no slash or control character"
+        );
     }
     Ok(name.to_string())
 }
@@ -232,19 +235,9 @@ fn row_key(lane: &str, id: &str) -> String {
     format!("{lane}\t{id}")
 }
 
+/// A lane name read on a pull, under the rule `require_name` gives a push.
 fn clean_lane(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        None
-    } else {
-        Some(name.to_string())
-    }
+    require_name(name, "lane").ok()
 }
 
 fn lane_of(path: &Path) -> Option<String> {
@@ -1113,6 +1106,7 @@ pub fn pull(store: &SeatStore, from: &Path) -> Result<Summary> {
 /// One line when a post stops the pull. The source error is dropped so the
 /// line is not replaced by a bare connection failure, and so it does not
 /// grow a cause chain.
+/// The `seat` and `from` in the command go through [`crate::tools::sh_word`].
 fn pull_stopped(seat: &str, from: &Path, err: anyhow::Error) -> anyhow::Error {
     if !stop_for_admission(&err) {
         return err;
@@ -1125,8 +1119,10 @@ fn pull_stopped(seat: &str, from: &Path, err: anyhow::Error) -> anyhow::Error {
         crate::pack_down_line()
     };
     anyhow::anyhow!(
-        "mesh: the pull stopped: {cause}, and lessons already stored stay in the seed with rows still missing, so run `ljos mesh pull --seat {seat} --from {}`.",
-        from.display()
+        "mesh: the pull stopped: {cause}, and lessons already stored stay in the seed \
+         with rows still missing, so run `ljos mesh pull --seat {} --from {}`.",
+        crate::tools::sh_word(seat),
+        crate::tools::sh_word(&from.display().to_string())
     )
 }
 
@@ -1183,13 +1179,61 @@ fn push_summary(rows: usize, dest: &Path, queued: usize) -> String {
 
 /// Write this seat's seed and its stored lessons to `to` as `<lane>.jsonl`.
 ///
+/// The seat and `lane` are checked as single names before the pack read.
+/// The pack is read until `LJOS_EXPORT_WAIT` seconds pass.
+/// When that wait ends, this returns the stop line and `<lane>.jsonl` stays as it was.
+/// `PACKSET_URL=off` pushes the tracker rows.
+///
 /// # Errors
 ///
-/// `lane` is not a file name, or the directory did not take the file.
+/// `lane` is not a file name, the directory did not take the file, or the pack missed its read.
 pub fn push(store: &SeatStore, to: &Path, lane: &str) -> Result<String> {
+    require_name(&store.seat, "seat")?;
+    let lane = require_name(lane, "lane")?;
     let place = crate::memory_port::Place::for_seat(&store.seat);
-    let extra = crate::memory_port::portable_rows(&place);
-    push_with(store, to, lane, &extra)
+    let extra = match crate::memory_port::portable_rows(&place) {
+        Ok(rows) => rows,
+        Err(err) => {
+            if let Some(miss) = err.downcast_ref::<crate::memory_port::PackWaitMiss>() {
+                return Err(push_stopped(&store.seat, to, &lane, miss));
+            }
+            return Err(err);
+        }
+    };
+    push_with(store, to, &lane, &extra)
+}
+
+/// One line when the pack read stops the push.
+/// The line carries the pack state and the queued lesson count.
+/// The `seat`, `to` and `lane` in the command go through
+/// [`crate::tools::sh_word`].
+/// `sh` reads that command back as the words the push was given.
+fn push_stopped(
+    seat: &str,
+    to: &Path,
+    lane: &str,
+    miss: &crate::memory_port::PackWaitMiss,
+) -> anyhow::Error {
+    let dest = to.join(format!("{lane}.jsonl"));
+    let state = miss.state();
+    let queued = crate::note_queue::pending_in(&crate::note_queue::state_dir())
+        .iter()
+        .filter(|note| note.kind == "lesson")
+        .count();
+    let mut line = format!(
+        "mesh: the push stopped: {state}, and {} stays as it was, so run `\
+         ljos mesh push --seat {} --to {} --lane {}`. \
+         `PACKSET_URL=off` pushes the tracker rows alone.",
+        dest.display(),
+        crate::tools::sh_word(seat),
+        crate::tools::sh_word(&to.display().to_string()),
+        crate::tools::sh_word(lane)
+    );
+    if queued > 0 {
+        let word = if queued == 1 { "lesson" } else { "lessons" };
+        line.push_str(&format!(" {queued} {word} queued."));
+    }
+    anyhow::anyhow!("{line}")
 }
 
 #[cfg(test)]
@@ -1243,6 +1287,206 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter_map(|value| value["text"].as_str().map(str::to_string))
             .collect()
+    }
+
+    #[test]
+    fn a_name_with_a_control_character_is_not_a_single_name() {
+        let _env_read = crate::test_env_read_lock();
+        for name in [
+            "a\nb", "a\tb", "a\rb", "a\u{7f}b", "a\0b", "a\u{1b}b", "a\u{1f}b", "a\u{80}b",
+            "a\u{81}b", "a\u{85}b", "a\u{9f}b",
+        ] {
+            let err = require_name(name, "lane").unwrap_err().to_string();
+            assert!(err.contains("is not a single name"), "{name:?}: {err}");
+            assert!(err.contains("or control character"), "{name:?}: {err}");
+        }
+        assert_eq!(require_name(" lane-a\n", "lane").unwrap(), "lane-a");
+        assert_eq!(require_name("a b", "lane").unwrap(), "a b");
+        assert_eq!(require_name("a\u{ad}b", "lane").unwrap(), "a\u{ad}b");
+    }
+
+    #[test]
+    fn every_control_character_is_refused_by_lane_of_and_kept_from_line() {
+        let _env_read = crate::test_env_read_lock();
+        let controls: Vec<char> = ('\u{0}'..='\u{1f}')
+            .chain(std::iter::once('\u{7f}'))
+            .chain('\u{80}'..='\u{9f}')
+            .collect();
+        let every: Vec<char> = (0..=0x10_ffff_u32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_control())
+            .collect();
+        assert_eq!(controls, every);
+        assert_eq!(controls.len(), 65);
+        let file_only = BTreeSet::from(["lane-a".to_string()]);
+        for c in controls {
+            let name = format!("lane{c}b");
+            assert_eq!(lane_of(Path::new(&format!("{name}.jsonl"))), None, "{c:?}");
+            let row = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "lanes": [name],
+            });
+            let kept = kept_from_line(&row, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept_from_line(&row, &name).is_none(), "{c:?}");
+            let field = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "lane": name,
+            });
+            let kept = kept_from_line(&field, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept_from_line(&field, "").is_none(), "{c:?}");
+            let tagged = json!({
+                "format": FORMAT,
+                "kind": "lesson",
+                "text": "kiln",
+                "entities": [format!("lane:{name}")],
+            });
+            let kept = kept_from_line(&tagged, "lane-a").unwrap();
+            assert_eq!(kept.lanes, file_only, "{c:?}");
+            assert!(kept.entities.is_empty(), "{c:?}");
+            assert!(kept_from_line(&tagged, "").is_none(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_lanes_arm_trims_and_refuses_what_a_push_refuses() {
+        let _env_read = crate::test_env_read_lock();
+        let row = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lanes": [
+                "lane\tb", "lane\nb", "lane\rb", "lane\0b", "lane\u{1b}b", "lane\u{7f}b",
+                "", "  ", ".", " .. ", "/", "a/b", "\\", "a\\b", " lane-b\n",
+                "lane\u{ad}c", "lane\u{200b}d",
+            ],
+        });
+        let kept = kept_from_line(&row, "lane-a").unwrap();
+        let want: BTreeSet<String> = ["lane-a", "lane-b", "lane\u{ad}c", "lane\u{200b}d"]
+            .map(str::to_string)
+            .into();
+        assert_eq!(kept.lanes, want);
+        let carried = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lane": "kiln",
+        });
+        let kept = kept_from_line(&carried, "lane\u{81}b").unwrap();
+        assert_eq!(kept.lanes, BTreeSet::from(["kiln".to_string()]));
+        let kept = kept_from_line(&carried, " lane-b ").unwrap();
+        assert_eq!(
+            kept.lanes,
+            BTreeSet::from(["kiln".to_string(), "lane-b".to_string()])
+        );
+        let format_chars = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "kiln",
+            "lane": "lane\u{ad}c",
+            "entities": ["lane:lane\u{200b}d"],
+        });
+        let kept = kept_from_line(&format_chars, "").unwrap();
+        assert_eq!(
+            kept.lanes,
+            BTreeSet::from(["lane\u{ad}c".to_string(), "lane\u{200b}d".to_string()])
+        );
+        assert_eq!(
+            lane_of(Path::new("lane\u{ad}c.jsonl")),
+            Some("lane\u{ad}c".to_string())
+        );
+    }
+
+    #[test]
+    fn pull_skips_a_lane_with_a_control_character() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, store) = handoff(dir.path());
+        write_lane(&from, "lane\tb", &["tab kiln"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane\u{85}b.jsonl"), "").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane\u{80}b.jsonl"), "").unwrap();
+        let tab_path = from.join("lane\tb.jsonl");
+        let mut tab_body = std::fs::read(&tab_path).unwrap();
+        let carried = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "own kiln",
+            "lane": "kiln",
+        });
+        tab_body.extend_from_slice(format!("{carried}\n").as_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&tab_path, tab_body).unwrap();
+        let mut body = lane_body("lane-a", &["alpha kiln"]);
+        let tagged = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "tagged kiln",
+            "lane": "lane\nc",
+            "lanes": ["lane\u{85}d"],
+            "entities": ["lane:lane\re"],
+        });
+        body.extend_from_slice(format!("{tagged}\n").as_bytes());
+        let c1 = json!({
+            "format": FORMAT,
+            "kind": "lesson",
+            "text": "c1 kiln",
+            "lane": "lane\u{80}c",
+            "lanes": ["lane\u{80}d"],
+            "entities": ["lane:lane\u{80}e"],
+        });
+        body.extend_from_slice(format!("{c1}\n").as_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(from.join("lane-a.jsonl"), body).unwrap();
+        let summary = pull_with(
+            &store,
+            &from,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut texts = texts_of(dir.path());
+        texts.sort();
+        assert_eq!(texts, ["alpha kiln", "c1 kiln", "tagged kiln"]);
+        assert!(
+            !texts.iter().any(|text| text == "own kiln"),
+            "a clean lane tag in the tab file was imported: {texts:?}"
+        );
+        let seed = std::fs::read_to_string(store.seed_path()).unwrap();
+        for line in seed.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["text"].as_str().is_none() {
+                continue;
+            }
+            let lanes: Vec<String> = string_list(&row["entities"])
+                .into_iter()
+                .filter(|tag| tag.starts_with("lane:"))
+                .collect();
+            assert_eq!(lanes, ["lane:lane-a"], "{row}");
+        }
+        assert_eq!(summary.exports_imported, 1, "{summary:?}");
+        let mark_bytes = std::fs::read(marks_path(&store)).unwrap();
+        let marks = load_marks(&mark_bytes);
+        assert!(!marks.contains_key("lane\tb.jsonl"), "{marks:?}");
     }
 
     #[test]
@@ -1906,5 +2150,49 @@ mod tests {
             "second pull called packset"
         );
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    /// `ShareRead::meta` answers `None` for a lane path that is not a
+    /// regular file. `list_files` drops these kinds first, so a pull
+    /// reaches this check with one only when the path changes kind between
+    /// the listing and this stat. `quiet_pull` takes no lock, so nothing
+    /// closes that window, and this test pins the check on its own.
+    #[test]
+    fn share_meta_skips_a_lane_path_that_is_not_a_regular_file() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, _store) = handoff(dir.path());
+        write_lane(&from, "lane-a", &["kept"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(from.join("lane-a.jsonl"), from.join("linked.jsonl")).unwrap();
+        std::fs::create_dir(from.join("folder.jsonl")).unwrap();
+        let skipped = [from.join("linked.jsonl"), from.join("folder.jsonl")];
+        // Linux adds a fifo and a socket. The listener lives to the end of
+        // the test, so the socket stays bound while it is checked.
+        #[cfg(target_os = "linux")]
+        let (skipped, _listener) = {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = from.join("pipe.jsonl");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a NUL-terminated path that lives until
+            // `mkfifo` returns.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+            let socket = from.join("sock.jsonl");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let mut all = Vec::from(skipped);
+            all.extend([fifo, socket]);
+            (all, listener)
+        };
+        let share = Share::mesh_pull("box", &from);
+        let source = ShareRead { share: &share };
+        let kept = source.meta(&from.join("lane-a.jsonl")).unwrap().unwrap();
+        assert_eq!(kept.size, lane_body("lane-a", &["kept"]).len() as u64);
+        for path in skipped {
+            assert!(source.meta(&path).unwrap().is_none(), "{}", path.display());
+        }
     }
 }

@@ -147,37 +147,62 @@ fn command_mentions(text: &str) -> Vec<(usize, usize)> {
     hits
 }
 
-fn sentences(text: &str) -> Vec<String> {
-    let flat: String = text
-        .chars()
-        .map(|ch| if ch == '\n' { ' ' } else { ch })
-        .collect();
-    let chars: Vec<char> = flat.chars().collect();
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for (i, ch) in chars.iter().enumerate() {
-        cur.push(*ch);
-        if matches!(ch, '.' | '!' | '?') {
-            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
-            let next_digit = chars.get(i + 1).is_some_and(|next| next.is_ascii_digit());
-            if prev_digit && next_digit {
-                continue;
-            }
-            let boundary = chars.get(i + 1).is_none_or(|next| next.is_whitespace());
-            if boundary {
-                let sentence = cur.trim().to_string();
-                if !sentence.is_empty() {
-                    out.push(sentence);
-                }
-                cur.clear();
-            }
+fn trimmed_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let slice = &text[start..end];
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lead = slice.len() - slice.trim_start().len();
+    let from = start + lead;
+    Some((from, from + trimmed.len()))
+}
+
+/// Byte ranges of the sentences in `text`, trimmed.
+/// A newline counts as a space.
+fn sentence_spans(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (i, &(at, ch)) in chars.iter().enumerate() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
         }
+        let prev_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
+        let next_digit = chars
+            .get(i + 1)
+            .is_some_and(|(_, next)| next.is_ascii_digit());
+        if prev_digit && next_digit {
+            continue;
+        }
+        let boundary = chars
+            .get(i + 1)
+            .is_none_or(|(_, next)| next.is_whitespace());
+        if !boundary {
+            continue;
+        }
+        let end = at + ch.len_utf8();
+        if let Some(span) = trimmed_span(text, start, end) {
+            spans.push(span);
+        }
+        start = end;
     }
-    let tail = cur.trim().to_string();
-    if !tail.is_empty() {
-        out.push(tail);
+    if let Some(span) = trimmed_span(text, start, text.len()) {
+        spans.push(span);
     }
-    out
+    spans
+}
+
+fn sentences(text: &str) -> Vec<String> {
+    sentence_spans(text)
+        .into_iter()
+        .map(|(start, end)| {
+            text[start..end]
+                .chars()
+                .map(|ch| if ch == '\n' { ' ' } else { ch })
+                .collect()
+        })
+        .collect()
 }
 
 fn word_bare(word: &str) -> String {
@@ -204,13 +229,6 @@ fn is_definition(sentence: &str, word: &str) -> bool {
     parts.iter().any(|part| part.eq_ignore_ascii_case("is"))
 }
 
-fn definitions(text: &str, word: &str) -> Vec<String> {
-    sentences(text)
-        .into_iter()
-        .filter(|sentence| is_definition(sentence, word))
-        .collect()
-}
-
 fn first_paragraph(text: &str) -> &str {
     text.split_once("\n\n")
         .map(|(head, _)| head)
@@ -235,7 +253,12 @@ fn unexplained(help: &str) -> Vec<String> {
                 "the one-line description uses `{word}` before it is defined"
             ));
         }
-        let defs = definitions(help, word);
+        let defs: Vec<(usize, usize)> = sentence_spans(help)
+            .into_iter()
+            .zip(sentences(help))
+            .filter(|(_, sentence)| is_definition(sentence, word))
+            .map(|(span, _)| span)
+            .collect();
         if defs.len() > 1 {
             problems.push(format!("`{word}` is defined {} times", defs.len()));
         }
@@ -255,6 +278,16 @@ fn unexplained(help: &str) -> Vec<String> {
             problems.push(format!(
                 "`{word}` is used ({sample}) with no one-sentence definition"
             ));
+            continue;
+        }
+        let (def_start, _) = defs[0];
+        // A use in the one-line description already has its own problem line.
+        if let Some((start, end, _)) = body_hits
+            .iter()
+            .find(|(start, _, _)| *start >= about.len() && *start < def_start)
+        {
+            let sample = &help[*start..*end];
+            problems.push(format!("`{word}` is used ({sample}) before its definition"));
         }
     }
     problems
@@ -390,5 +423,31 @@ fn every_subcommand_help_has_an_example_and_no_unexplained_terms() {
         problems.is_empty(),
         "help is not plain:\n{}",
         problems.join("\n")
+    );
+}
+
+/// A page that uses a term before its one definition gets one problem line.
+/// A page that defines the term first gets none.
+#[test]
+fn a_term_used_before_its_definition_is_flagged() {
+    let late =
+        "Write the file.\n\nA busy pack is asked again.\nThe pack is this seat's memory store.\n";
+    let early =
+        "Write the file.\n\nThe pack is this seat's memory store.\nA busy pack is asked again.\n";
+    let wide = "Write the file.\n\nWidth ΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩ stays.\nA busy pack is asked again.\nThe pack is this seat's memory store.\n";
+    let about = "Read the pack.\n\nThe pack is this seat's memory store.\n";
+    let mention = "Show the plan.\n\nRun `ljos sitting` to claim it.\nA sitting is one conversation's claim on an issue.\n";
+    let flagged = vec!["`pack` is used (pack) before its definition".to_string()];
+    assert_eq!(unexplained(late), flagged);
+    assert_eq!(unexplained(wide), flagged);
+    assert!(unexplained(early).is_empty(), "{:?}", unexplained(early));
+    assert_eq!(
+        unexplained(about),
+        vec!["the one-line description uses `pack` before it is defined".to_string()]
+    );
+    assert!(
+        unexplained(mention).is_empty(),
+        "{:?}",
+        unexplained(mention)
     );
 }

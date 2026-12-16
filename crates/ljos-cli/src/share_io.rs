@@ -417,10 +417,12 @@ fn io<T: Send + 'static>(
         .name("ljos-share".to_string())
         .spawn(move || {
             let result = if fault_is_slow(fault) {
-                // The caller stops at `bound`. This thread must not write
-                // the file after that, or a reported failure would still land.
-                std::thread::sleep(bound + Duration::from_millis(250));
-                Err(IoError::new(std::io::ErrorKind::TimedOut, "slow"))
+                // The caller stops at `bound` and names its own wait.
+                // This thread never answers and never writes the file, so a
+                // stall before `recv_timeout` cannot swap that line for another.
+                loop {
+                    std::thread::park();
+                }
             } else {
                 work()
             };
@@ -551,5 +553,61 @@ mod tests {
         drop(_fault);
         assert!(err.to_string().contains(&os_words(libc::ENOTCONN)), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"old\n");
+    }
+
+    /// `list_files` keeps only a regular `*.jsonl` file. A pull checks
+    /// the symlink, the directory and the UTF-8 name again later, so this
+    /// test pins the first check on its own.
+    #[test]
+    fn list_files_keeps_only_regular_lane_files() {
+        let _env_read = crate::test_env_read_lock();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("handoff");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = root.path().join("outside.jsonl");
+        for path in [
+            dir.join("lane-a.jsonl"),
+            dir.join(".hidden.jsonl"),
+            dir.join("box.seed.jsonl"),
+            dir.join("notes.txt"),
+            outside.clone(),
+        ] {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            std::fs::write(&path, b"{}\n").unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(&outside, dir.join("linked.jsonl")).unwrap();
+        std::fs::create_dir(dir.join("folder.jsonl")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"lane-\xff.jsonl");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            std::fs::write(dir.join(name), b"{}\n").unwrap();
+            // A fifo is neither a file nor a directory, so a check that
+            // skipped only symlinks and directories would keep it.
+            let fifo = dir.join("pipe.jsonl");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a NUL-terminated path that lives until
+            // `mkfifo` returns.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+            // A socket is another such kind, so a check that skipped only
+            // symlinks, directories and fifos would still keep it.
+            let socket = dir.join("sock.jsonl");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        }
+        let want = [dir.join("lane-a.jsonl")];
+        assert_eq!(list_files(&dir).unwrap(), want);
+        assert_eq!(share(&dir).list_files(&dir).unwrap(), want);
     }
 }

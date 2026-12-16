@@ -3,6 +3,8 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
 #[path = "common/seat_root.rs"]
 mod seat_root;
 
@@ -383,9 +385,10 @@ fn the_troubleshooting_page_names_the_release_install_for_a_missing_sibling() {
         for row in rows {
             assert!(row.ends_with(&install), "{rel}: {row}");
         }
+        let flat = doc_text::words(&body);
         for crate_name in ["deedar-cli", "vissue-cli", "claimdag-cli"] {
             assert!(
-                !body.contains(&format!("cargo install --locked {crate_name}")),
+                !flat.contains(&format!("cargo install --locked {crate_name}")),
                 "{rel} still names {crate_name}"
             );
         }
@@ -430,20 +433,57 @@ fn the_troubleshooting_registry_section_names_the_release_install() {
         ("docs/source/howto-troubleshoot.rst", "``"),
     ] {
         let body = std::fs::read_to_string(root.join(rel)).unwrap();
-        let row = body
-            .lines()
-            .find(|line| line.starts_with("A missing binary then has no version in parentheses"))
+        // The page wraps this sentence over two lines, so the test reads its
+        // paragraph.
+        let paragraph = doc_text::paragraphs(&body)
+            .into_iter()
+            .find(|text| text.starts_with("A missing binary then has no version in parentheses"))
             .unwrap_or_else(|| panic!("{rel}: no registry row"));
+        let row = format!(
+            "A missing binary then has no version in parentheses: not on PATH, so run \
+             {quote}{}{quote}.",
+            ljos_cli::RELEASE_INSTALL_COMMAND
+        );
         assert_eq!(
-            row,
-            format!(
-                "A missing binary then has no version in parentheses: not on PATH, so run \
-                 {quote}{}{quote}.",
-                ljos_cli::RELEASE_INSTALL_COMMAND
-            ),
-            "{rel}"
+            paragraph.get(..row.len()),
+            Some(row.as_str()),
+            "{rel}: {paragraph}"
+        );
+        let rest = &paragraph[row.len()..];
+        assert!(
+            rest.is_empty() || rest.starts_with(' '),
+            "{rel}: {paragraph}"
         );
     }
+}
+
+/// A sentence that a rewrap splits over two lines is still found, and a
+/// blank line still ends its paragraph.
+#[test]
+fn a_rewrapped_sentence_is_found_in_its_paragraph() {
+    let page = "one two\nthree  four\n\nfive six\n";
+    assert_eq!(
+        doc_text::paragraphs(page),
+        ["one two three four", "five six"]
+    );
+    assert!(doc_text::has_sentence(page, "two\nthree four"));
+    assert!(!doc_text::has_sentence(page, "four five"));
+    assert!(!doc_text::has_sentence(page, " \n"));
+}
+
+/// A whole sentence starts its paragraph or follows the end of another
+/// sentence, and ends at a space or at the end of the paragraph.
+#[test]
+fn a_whole_sentence_is_not_found_inside_another() {
+    let page = "Run =a=.\nIt reads\nfiles. It skips =b=.\n\n- It reads files.\n";
+    assert!(doc_text::has_whole_sentence(page, "Run =a=."));
+    assert!(doc_text::has_whole_sentence(page, "It reads files."));
+    assert!(doc_text::has_whole_sentence(page, "It skips =b=."));
+    assert!(!doc_text::has_whole_sentence(page, "Run =a"));
+    assert!(!doc_text::has_whole_sentence(page, "reads files."));
+    assert!(!doc_text::has_whole_sentence(page, "It skips"));
+    assert!(!doc_text::has_whole_sentence(page, "files. It"));
+    assert!(!doc_text::has_whole_sentence(page, ""));
 }
 
 /// A fresh `ljos doctor --check-crates` reads each seat crate from the sparse index once.

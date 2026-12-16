@@ -7,9 +7,11 @@
 //! again rather than keeping either side. A file that still has two
 //! headings with one `:ID:` is folded. Nothing is force-pushed.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
+use std::time::{Duration, Instant};
 
 const ATTEMPTS: usize = 6;
 /// The status git's `die()` exits with (usage.c). A failed URL, transport
@@ -47,6 +49,150 @@ const ORG_DRIVER_NAME: &str = "field-merge issue org files";
 const ATTR_COMMIT: &str = "chore(tracker): field-merge org files and re-export atoms on merge";
 const FOLD_COMMIT: &str = "chore(tracker): fold duplicate issue headings";
 
+/// How long `git rebase --abort` and `git merge --abort` may run after the
+/// push deadline. The allowance starts when the abort starts, so a deadline
+/// that has already passed still leaves the checkout on its branch.
+const ABORT_ALLOWANCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static PUSH_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ABORT_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ABORT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// One deadline for every git command, commit-lock wait, and pause in a
+/// tracker push.
+///
+/// `git`, `held_lock`, `sleep_bounded`, and `land_deferred_writes` stop
+/// at this instant. Dropping the guard restores the previous deadline.
+/// `git rebase --abort`, `git merge --abort`, and the commit lock taken
+/// before `leave_clean` use [`ABORT_ALLOWANCE`].
+#[must_use = "the push deadline lasts until this guard drops"]
+pub(crate) struct PushDeadline {
+    previous: Option<Instant>,
+}
+
+impl PushDeadline {
+    /// Stop the push at `until`.
+    pub(crate) fn arm(until: Instant) -> Self {
+        let previous = PUSH_UNTIL.with(|cell| cell.replace(Some(until)));
+        Self { previous }
+    }
+}
+
+impl Drop for PushDeadline {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PUSH_UNTIL.with(|cell| cell.set(previous));
+    }
+}
+
+/// Sets [`ABORT_UNTIL`] for one cleanup. Nested opens share the outer
+/// instant, so a check and the abort that follows it have one allowance.
+struct AbortWindow;
+
+impl AbortWindow {
+    fn open() -> Self {
+        ABORT_DEPTH.with(|depth| {
+            let n = depth.get();
+            if n == 0 {
+                ABORT_UNTIL.with(|cell| cell.set(Some(Instant::now() + ABORT_ALLOWANCE)));
+            }
+            depth.set(n.saturating_add(1));
+        });
+        Self
+    }
+}
+
+impl Drop for AbortWindow {
+    fn drop(&mut self) {
+        ABORT_DEPTH.with(|depth| {
+            let n = depth.get().saturating_sub(1);
+            depth.set(n);
+            if n == 0 {
+                ABORT_UNTIL.with(|cell| cell.set(None));
+            }
+        });
+    }
+}
+
+/// The instant [`PushDeadline`] armed on this thread.
+pub(crate) fn push_until() -> Option<Instant> {
+    PUSH_UNTIL.with(|cell| cell.get())
+}
+
+/// Time left in the open abort window. `None` when the window is closed.
+pub(crate) fn abort_allowance_left() -> Option<Duration> {
+    ABORT_UNTIL.with(|cell| {
+        cell.get()
+            .map(|until| until.saturating_duration_since(Instant::now()))
+    })
+}
+
+/// The instant the next git command must stop. An open abort window wins,
+/// so cleanup is not cut by a push deadline that has already passed.
+fn command_until() -> Option<Instant> {
+    ABORT_UNTIL
+        .with(|cell| cell.get())
+        .or_else(|| PUSH_UNTIL.with(|cell| cell.get()))
+}
+
+fn push_spent() -> bool {
+    push_until().is_some_and(|until| Instant::now() >= until)
+}
+
+fn abort_window_for_cleanup() -> Option<AbortWindow> {
+    push_until().is_some().then(AbortWindow::open)
+}
+
+fn deadline_line(args: &[&str], limit: Duration) -> String {
+    crate::call_deadline::stall_line("git", args, limit)
+}
+
+fn spent_output(args: &[&str], limit: Duration) -> Output {
+    use std::os::unix::process::ExitStatusExt;
+    Output {
+        status: std::process::ExitStatus::from_raw(1),
+        stdout: Vec::new(),
+        stderr: deadline_line(args, limit).into_bytes(),
+    }
+}
+
+/// Sleep for `pause`, and stop early when the push deadline is sooner.
+/// `false` when that deadline has already passed.
+fn sleep_bounded(pause: Duration) -> bool {
+    match push_until() {
+        Some(until) => {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(pause.min(left));
+            Instant::now() < until
+        }
+        None => {
+            std::thread::sleep(pause);
+            true
+        }
+    }
+}
+
+/// The tracker commit lock, given up at the push deadline. `None` when
+/// that deadline has passed or another holder kept the lock until then.
+/// With no deadline this is [`crate::tracker_commit_lock`].
+fn held_lock(dir: &Path) -> Option<crate::CommitLock> {
+    match push_until() {
+        Some(until) => {
+            if Instant::now() >= until {
+                None
+            } else {
+                crate::tracker_commit_lock_by(dir, until)
+            }
+        }
+        None => Some(crate::tracker_commit_lock(dir)),
+    }
+}
+
 /// Commit `dir`'s branch and the headings already on the remote.
 ///
 /// Merge attributes are written and, when `dir` is already a checkout,
@@ -63,22 +209,39 @@ const FOLD_COMMIT: &str = "chore(tracker): fold duplicate issue headings";
 pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
-    prepare_for_push(dir)?;
+    if let Err(e) = prepare_for_push(dir) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup_if_unlocked(dir, e));
+        }
+        return Err(e);
+    }
     let mut last = String::from("push refused");
     for _ in 0..ATTEMPTS {
+        if push_spent() {
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
+        }
         let out = push_once(dir);
         if out.status.success() {
             return push_mirrors(dir);
         }
         let said = output_text(&out);
         last = first_line(&said);
+        if crate::call_deadline::stalled(&last) {
+            return Err(with_cleanup_if_unlocked(dir, last));
+        }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
         }
         if !rejected(&said) {
             return Err(last);
         }
-        integrate(dir).inspect_err(|e| last = e.clone())?;
+        if let Err(e) = integrate(dir) {
+            if crate::call_deadline::stalled(&e) {
+                return Err(with_cleanup_if_unlocked(dir, e));
+            }
+            return Err(e);
+        }
     }
     Err(format!(
         "{last}; still not a fast-forward after {ATTEMPTS} attempts"
@@ -97,26 +260,45 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
 pub(crate) fn publish(start: &Path) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
-    prepare_for_push(dir)?;
+    if let Err(e) = prepare_for_push(dir) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup_if_unlocked(dir, e));
+        }
+        return Err(e);
+    }
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(
+        if push_spent() {
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
+        }
+        if attempt > 0
+            && !sleep_bounded(Duration::from_millis(
                 200 * u64::try_from(attempt).unwrap_or(1),
-            ));
+            ))
+        {
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if let Err(e) = integrate(dir) {
             last = e;
+            if crate::call_deadline::stalled(&last) {
+                return Err(with_cleanup_if_unlocked(dir, last));
+            }
             if not_reached(&last).is_some() {
                 return Err(last);
             }
             if last.starts_with("fetch failed") {
                 continue;
             }
-            let _held = crate::tracker_commit_lock(dir);
-            let _ = abort_rebase(dir);
-            let _ = git(dir, &["merge", "--abort"]);
-            return Err(last);
+            let Some(_held) = (if push_until().is_some() {
+                crate::tracker_commit_lock_by(dir, Instant::now() + ABORT_ALLOWANCE)
+            } else {
+                Some(crate::tracker_commit_lock(dir))
+            }) else {
+                return Err(last);
+            };
+            return Err(with_cleanup(dir, last));
         }
         let out = push_once(dir);
         if out.status.success() {
@@ -124,6 +306,9 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
         }
         let said = output_text(&out);
         last = first_line(&said);
+        if crate::call_deadline::stalled(&last) {
+            return Err(with_cleanup_if_unlocked(dir, last));
+        }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
         }
@@ -141,26 +326,57 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
 /// The caller has already established that this is the permitted
 /// destination. Unlike [`publish`], this does not consult implicit push
 /// configuration or update mirrors.
+///
+/// When [`PushDeadline`] is armed, the fetch, the rebase, the push, and
+/// the commit lock stop at that instant. A rebase or a merge still in
+/// progress is aborted under [`ABORT_ALLOWANCE`].
 pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
-    prepare_for_push(dir)?;
+    if push_spent() {
+        let err = deadline_line(&["push"], Duration::ZERO);
+        return Err(with_cleanup_if_unlocked(dir, err));
+    }
+    if let Err(e) = prepare_for_push(dir) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup_if_unlocked(dir, e));
+        }
+        return Err(e);
+    }
     let onto = format!("{remote}/{branch}");
     let spec = format!("HEAD:refs/heads/{branch}");
     let mut last = String::from("push refused");
     for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(
+        if push_spent() {
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
+        }
+        if attempt > 0
+            && !sleep_bounded(Duration::from_millis(
                 200 * u64::try_from(attempt).unwrap_or(1),
-            ));
+            ))
+        {
+            let err = deadline_line(&["push"], Duration::ZERO);
+            return Err(with_cleanup_if_unlocked(dir, err));
         }
         if let Err(e) = integrate_from(dir, remote, &onto) {
             last = e;
+            if crate::call_deadline::stalled(&last) {
+                return Err(with_cleanup_if_unlocked(dir, last));
+            }
             if not_reached(&last).is_some() {
                 return Err(last);
             }
             if last.starts_with("fetch failed") {
                 continue;
+            }
+            if push_until().is_some() {
+                let Some(_held) =
+                    crate::tracker_commit_lock_by(dir, Instant::now() + ABORT_ALLOWANCE)
+                else {
+                    return Err(last);
+                };
+                return Err(with_cleanup(dir, last));
             }
             let Some(_held) = crate::tracker_commit_lock_by(
                 dir,
@@ -168,9 +384,7 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
             ) else {
                 return Err(last);
             };
-            let _ = abort_rebase(dir);
-            let _ = git(dir, &["merge", "--abort"]);
-            return Err(last);
+            return Err(with_cleanup(dir, last));
         }
         let out = git_push(dir, &["push", "-q", remote, &spec]);
         if out.status.success() {
@@ -178,6 +392,9 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
         }
         let said = output_text(&out);
         last = first_line(&said);
+        if crate::call_deadline::stalled(&last) {
+            return Err(with_cleanup_if_unlocked(dir, last));
+        }
         if unreached(out.status, &said) {
             return Err(format!("{NOT_REACHED}{last}"));
         }
@@ -217,7 +434,9 @@ pub(crate) fn land_deferred(dir: &Path) {
 /// `git push` while this process holds the tracker lock. A hook that runs
 /// git add then keeps other ljos writers on that lock instead of `index.lock`.
 fn git_push(dir: &Path, args: &[&str]) -> Output {
-    let _held = crate::tracker_commit_lock(dir);
+    let Some(_held) = held_lock(dir) else {
+        return spent_output(args, Duration::ZERO);
+    };
     git(dir, args)
 }
 
@@ -477,20 +696,41 @@ fn integrate(dir: &Path) -> Result<(), String> {
 }
 
 fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
+    if push_spent() {
+        let err = deadline_line(&["fetch"], Duration::ZERO);
+        return Err(with_cleanup_if_unlocked(dir, err));
+    }
     let fetched = git(dir, &["fetch", "-q", remote]);
     // The replay rewrites the index and the working tree, so it waits for
     // a seat's commit in flight and no commit starts until it is done. The
-    // fetch, which may wait on the network, is outside.
-    let _held = crate::tracker_commit_lock(dir);
+    // fetch, which may wait on the network, is outside. The lock wait stops
+    // at the push deadline when one is armed.
+    if output_stalled(&fetched) {
+        let err = first_line(&output_text(&fetched));
+        return Err(with_cleanup_if_unlocked(dir, err));
+    }
+    let Some(_held) = held_lock(dir) else {
+        return Err(deadline_line(&["push"], Duration::ZERO));
+    };
     if !fetched.status.success() {
-        let _ = abort_rebase(dir);
-        let why = first_line(&output_text(&fetched));
-        if unreached(fetched.status, &output_text(&fetched)) {
-            return Err(format!("{NOT_REACHED}{why}"));
+        let said = output_text(&fetched);
+        let why = first_line(&said);
+        if crate::call_deadline::stalled(&why) {
+            return Err(with_cleanup(dir, why));
         }
-        return Err(format!("fetch failed: {why}"));
+        let left = abort_rebase(dir)
+            .err()
+            .map(|why| format!("; git rebase --abort failed: {why}"))
+            .unwrap_or_default();
+        if unreached(fetched.status, &said) {
+            return Err(format!("{NOT_REACHED}{why}{left}"));
+        }
+        return Err(format!("fetch failed: {why}{left}"));
     }
     if let Err(e) = rebase_onto(dir, onto) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup(dir, e));
+        }
         if rebase_in_progress(dir) || has_unmerged(dir) {
             clear_stopped(dir)?;
             merge_onto(dir, onto)?;
@@ -499,8 +739,16 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
             return Err(e);
         }
     }
-    fold_orgs(dir)?;
-    refuse_markers(dir)
+    if let Err(e) = fold_orgs(dir) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup(dir, e));
+        }
+        return Err(e);
+    }
+    match refuse_markers(dir) {
+        Err(e) if crate::call_deadline::stalled(&e) => Err(with_cleanup(dir, e)),
+        other => other,
+    }
 }
 
 fn rebase_target(dir: &Path) -> String {
@@ -864,12 +1112,72 @@ fn clear_finished_rebase(dir: &Path, min_age: std::time::Duration) -> bool {
     true
 }
 
+fn output_stalled(out: &Output) -> bool {
+    crate::call_deadline::stalled(&output_text(out))
+}
+
+/// Drop a rebase or a merge left by a push that ran out of time.
+///
+/// The commands run under [`ABORT_ALLOWANCE`], which starts here, so a
+/// push deadline that has already passed still lets them finish.
+/// It returns the `git rebase --abort` and `git merge --abort` lines that
+/// failed, joined by `; `.
+/// It returns `None` when both aborts finished or had nothing to do.
+/// Callers must hold the tracker commit lock.
+fn leave_clean(dir: &Path) -> Option<String> {
+    let failed: Vec<String> = [
+        abort_rebase(dir)
+            .err()
+            .map(|why| format!("git rebase --abort failed: {why}")),
+        abort_merge(dir)
+            .err()
+            .map(|why| format!("git merge --abort failed: {why}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!failed.is_empty()).then(|| failed.join("; "))
+}
+
+/// `err` plus a failed abort line only when that line is new.
+/// Callers must hold the tracker commit lock.
+fn with_cleanup(dir: &Path, err: String) -> String {
+    match leave_clean(dir) {
+        Some(left) if !err.contains(&left) => format!("{err}; {left}"),
+        _ => err,
+    }
+}
+
+/// [`with_cleanup`] only when no other session holds the tracker commit
+/// lock. A stalling session must not abort another writer's active rebase
+/// or merge, so a held lock returns `err` unchanged.
+fn with_cleanup_if_unlocked(dir: &Path, err: String) -> String {
+    let Some(_held) = crate::tracker_commit_lock_by(dir, Instant::now()) else {
+        return err;
+    };
+    with_cleanup(dir, err)
+}
+
 fn abort_rebase(dir: &Path) -> Result<(), String> {
+    let _window = abort_window_for_cleanup();
     if !rebase_in_progress(dir) {
         return Ok(());
     }
     let out = git(dir, &["rebase", "--abort"]);
     if out.status.success() {
+        Ok(())
+    } else {
+        Err(first_line(&output_text(&out)))
+    }
+}
+
+fn abort_merge(dir: &Path) -> Result<(), String> {
+    let _window = abort_window_for_cleanup();
+    if !merge_in_progress(dir) && !has_unmerged(dir) {
+        return Ok(());
+    }
+    let out = git(dir, &["merge", "--abort"]);
+    if out.status.success() || !has_unmerged(dir) {
         Ok(())
     } else {
         Err(first_line(&output_text(&out)))
@@ -912,6 +1220,32 @@ pub(crate) fn repo_root(start: &Path) -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Output {
+    let Some(until) = command_until() else {
+        return run_git(dir, args).0;
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return spent_output(args, Duration::ZERO);
+    }
+    // `bounded_output` stops the child at this wall and returns. A wall is
+    // what keeps that helper from exiting the process, the same bound
+    // `run_captured_within` keeps when the caller deadline is the shorter one.
+    let _wall = crate::arm_wall_budget_for(left, crate::TRACKER_PUSH_WALL);
+    let (out, timed_out) = run_git(dir, args);
+    if out.status.success() {
+        return out;
+    }
+    let text = output_text(&out);
+    // `timed_out` is set when `bounded_output` stops the child. That
+    // result is the stall line.
+    if timed_out || text.contains("hook budget spent") || crate::call_deadline::stalled(&text) {
+        return spent_output(args, left);
+    }
+    out
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> (Output, bool) {
+    use std::io::ErrorKind;
     use std::os::unix::process::ExitStatusExt;
     let mut cmd = crate::git_at(dir);
     cmd.args(args)
@@ -922,13 +1256,17 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null());
     crate::git_hooks::hook_child_env(&mut cmd);
-    crate::seat_git_child(&mut cmd)
-        .and_then(|()| crate::bounded_output(&mut cmd))
-        .unwrap_or_else(|e| Output {
-            status: std::process::ExitStatus::from_raw(1),
-            stdout: Vec::new(),
-            stderr: e.to_string().into_bytes(),
-        })
+    match crate::seat_git_child(&mut cmd).and_then(|()| crate::bounded_output(&mut cmd)) {
+        Ok(out) => (out, false),
+        Err(e) => (
+            Output {
+                status: ExitStatus::from_raw(1),
+                stdout: Vec::new(),
+                stderr: e.to_string().into_bytes(),
+            },
+            e.kind() == ErrorKind::TimedOut,
+        ),
+    }
 }
 
 fn output_text(out: &Output) -> String {
@@ -969,11 +1307,22 @@ pub(crate) fn prepare_tracker(root: &Path, init: bool, commit: bool) -> Result<(
         }
         init_repo(root)?;
     }
-    let lock_wait = crate::tracker_lock_budget();
-    let Some(_held) =
-        crate::tracker_commit_lock_by(root, std::time::Instant::now() + lock_wait.wait)
-    else {
-        return Err(crate::tracker_lock_busy(root, lock_wait));
+    // A push deadline stops the lock at that instant and a miss is the
+    // stall line. With no deadline the wait is the tracker lock budget,
+    // and a miss defers the attributes commit.
+    let _held = if push_until().is_some() {
+        let Some(held) = held_lock(root) else {
+            return Err(deadline_line(&["push"], Duration::ZERO));
+        };
+        held
+    } else {
+        let lock_wait = crate::tracker_lock_budget();
+        let Some(held) =
+            crate::tracker_commit_lock_by(root, std::time::Instant::now() + lock_wait.wait)
+        else {
+            return Err(crate::tracker_lock_busy(root, lock_wait));
+        };
+        held
     };
     // The lock can time out or fail to open; the live-file and mtime checks
     // below are what protect a rebase another process is still driving.
@@ -1226,8 +1575,8 @@ fn local_config(dir: &Path, key: &str) -> Option<String> {
 fn commit_attributes(root: &Path) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 0..=crate::INDEX_LOCK_RETRY_STEPS {
-        if attempt > 0 {
-            std::thread::sleep(crate::index_lock_pause(attempt));
+        if attempt > 0 && !sleep_bounded(crate::index_lock_pause(attempt)) {
+            return Err(deadline_line(&["commit"], Duration::ZERO));
         }
         match stage_attributes(root) {
             Ok(()) => return Ok(()),
@@ -1426,7 +1775,7 @@ fn merge_onto(dir: &Path, onto: &str) -> Result<(), String> {
         refuse_markers(dir)
     })();
     if let Err(e) = resolved {
-        let _ = git(dir, &["merge", "--abort"]);
+        let _ = abort_merge(dir);
         return Err(e);
     }
     let cont = git(dir, &["commit", "-q", "--no-edit"]);
@@ -1438,7 +1787,7 @@ fn merge_onto(dir: &Path, onto: &str) -> Result<(), String> {
     if lower.contains("nothing to commit") || lower.contains("no changes") {
         return Ok(());
     }
-    let _ = git(dir, &["merge", "--abort"]);
+    let _ = abort_merge(dir);
     Err(first_line(&said))
 }
 
@@ -1533,14 +1882,7 @@ fn clear_stopped(dir: &Path) -> Result<(), String> {
     if rebase_in_progress(dir) {
         return abort_rebase(dir);
     }
-    if merge_in_progress(dir) || has_unmerged(dir) {
-        let out = git(dir, &["merge", "--abort"]);
-        if out.status.success() || !has_unmerged(dir) {
-            return Ok(());
-        }
-        return Err(first_line(&output_text(&out)));
-    }
-    Ok(())
+    abort_merge(dir)
 }
 
 fn git_path_exists(dir: &Path, name: &str) -> bool {
@@ -1652,6 +1994,230 @@ mod tests {
             std::time::Duration::from_secs(3600)
         ));
         assert!(rebase_in_progress(repo));
+    }
+
+    /// A failed `git rebase --abort` is named in the error.
+    /// A second cleanup leaves the text unchanged, and a clean checkout adds
+    /// nothing.
+    #[test]
+    fn a_failed_abort_is_named_in_the_push_error() {
+        // The locale test puts a fake `git` first on `PATH`. Hold the read
+        // lock so this test runs after that `PATH` is restored.
+        let _env_read = crate::test_env_read_lock();
+        // Set up `repo` as the helper above does, with one commit on `main`.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            let out = crate::git_at(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&["config", key, value]);
+        }
+        crate::write_file(repo.join("issues.org"), "#+TITLE: probe\n").unwrap();
+        run(&["add", "issues.org"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        assert_eq!(leave_clean(repo), None);
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        let err = with_cleanup(repo, "push refused".to_string());
+        assert!(
+            err.starts_with("push refused; git rebase --abort failed: "),
+            "{err}"
+        );
+        assert_eq!(with_cleanup(repo, err.clone()), err);
+    }
+
+    /// A stalled setup in `push_checkout` aborts a rebase in progress.
+    /// A stand-in stalls `git config`, so setup returns before the loop.
+    #[test]
+    fn a_stalled_push_checkout_setup_aborts_a_rebase_in_progress() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(rebase_in_progress(&repo));
+        let bin = git_that_stalls_on_config(dir.path());
+        let old = std::env::var("PATH").unwrap_or_default();
+        let joined = format!("{}:{old}", bin.display());
+        std::env::set_var("PATH", joined);
+        let until = Instant::now() + Duration::from_secs(2);
+        let deadline = PushDeadline::arm(until);
+        let err = push_checkout(&repo).unwrap_err();
+        drop(deadline);
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(!rebase_in_progress(&repo), "{err}");
+        assert!(!merge_in_progress(&repo), "{err}");
+    }
+
+    /// A stalled setup in `publish` aborts a rebase in progress.
+    /// A stand-in stalls `git config`, so setup returns before the loop.
+    #[test]
+    fn a_stalled_publish_setup_aborts_a_rebase_in_progress() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(rebase_in_progress(&repo));
+        let bin = git_that_stalls_on_config(dir.path());
+        let old = std::env::var("PATH").unwrap_or_default();
+        let joined = format!("{}:{old}", bin.display());
+        std::env::set_var("PATH", joined);
+        let until = Instant::now() + Duration::from_secs(2);
+        let deadline = PushDeadline::arm(until);
+        let err = publish(&repo).unwrap_err();
+        drop(deadline);
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(!rebase_in_progress(&repo), "{err}");
+        assert!(!merge_in_progress(&repo), "{err}");
+    }
+
+    /// A stalled `push_checkout` setup leaves another holder's rebase.
+    /// The deadline is still ahead, so the miss is in `prepare_tracker`.
+    #[test]
+    fn a_stalled_push_checkout_setup_leaves_another_holders_rebase() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(rebase_in_progress(&repo));
+        let holder = crate::tracker_commit_lock(&repo);
+        let until = Instant::now() + Duration::from_secs(2);
+        let deadline = PushDeadline::arm(until);
+        let started = Instant::now();
+        let err = push_checkout(&repo).unwrap_err();
+        let took = started.elapsed();
+        drop(deadline);
+        assert!(
+            took >= Duration::from_millis(500),
+            "returned in {took:?}: {err}"
+        );
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(rebase_in_progress(&repo), "{err}");
+        drop(holder);
+    }
+
+    /// A failed fetch names a failed `git rebase --abort`.
+    #[test]
+    fn a_failed_fetch_names_a_failed_rebase_abort() {
+        let _env = crate::test_env_lock();
+        let (dir, repo) = one_commit_on_main();
+        let missing = dir.path().join("missing.git");
+        let missing_s = missing.display().to_string();
+        let added = crate::git_at(&repo)
+            .args(["remote", "add", "origin", &missing_s])
+            .output()
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "git remote add: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        let err = integrate_from(&repo, "origin", "origin/main").unwrap_err();
+        assert!(not_reached(&err).is_some(), "{err}");
+        assert!(err.contains("; git rebase --abort failed: "), "{err}");
+    }
+
+    /// A failed fetch keeps the `fetch failed:` prefix with the abort line.
+    #[test]
+    fn a_failed_fetch_keeps_the_fetch_failed_prefix_with_the_abort_line() {
+        let _env = crate::test_env_lock();
+        let (dir, repo) = one_commit_on_main();
+        let bare = dir.path().join("origin.git");
+        let bare_s = bare.display().to_string();
+        let made = crate::git_cmd()
+            .args(["init", "-q", "--bare", "-b", "main", &bare_s])
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "git init --bare: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let added = crate::git_at(&repo)
+            .args(["remote", "add", "origin", &bare_s])
+            .output()
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "git remote add: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        let spec = "+refs/heads/nope:refs/remotes/origin/nope";
+        let set = crate::git_at(&repo)
+            .args(["config", "remote.origin.fetch", spec])
+            .output()
+            .unwrap();
+        assert!(
+            set.status.success(),
+            "git config fetch: {}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        let err = integrate_from(&repo, "origin", "origin/main").unwrap_err();
+        assert!(err.starts_with("fetch failed: "), "{err}");
+        assert!(err.contains("; git rebase --abort failed: "), "{err}");
+    }
+
+    fn git_that_stalls_on_config(dir: &std::path::Path) -> PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let body = concat!(
+            "#!/bin/sh\n",
+            "real=/usr/bin/git\n",
+            "prev=\n",
+            "for arg in \"$@\"; do\n",
+            "  case \"$prev\" in\n",
+            "    -C|-c) prev=; continue ;;\n",
+            "  esac\n",
+            "  case \"$arg\" in\n",
+            "    -C|-c) prev=$arg; continue ;;\n",
+            "    config)\n",
+            "      sleep 30\n",
+            "      echo stand-in >&2\n",
+            "      exit 1\n",
+            "      ;;\n",
+            "    *) exec \"$real\" \"$@\" ;;\n",
+            "  esac\n",
+            "done\n",
+            "exec \"$real\" \"$@\"\n",
+        );
+        crate::install_executable(&bin.join("git"), body).unwrap();
+        bin
+    }
+
+    fn one_commit_on_main() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("work");
+        std::fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = crate::git_at(&repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            run(&["config", key, value]);
+        }
+        let page = repo.join("issues.org");
+        crate::write_file(&page, "#+TITLE: probe\n").unwrap();
+        run(&["add", "issues.org"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        (dir, repo)
     }
 
     #[test]
@@ -2725,16 +3291,30 @@ body b
         assert!(digest.ends_with(" merged\n"), "{digest}");
     }
 
-    /// The built `ljos`. `cargo test` compiles the bin next to this harness.
-    fn ljos_bin() -> PathBuf {
+    /// The built `ljos`, which `cargo test` writes next to this test
+    /// binary. `cargo test --lib` builds only the test binary. When the bin
+    /// is absent this prints one line and returns `None`.
+    /// `LJOS_TEST_REQUIRE_TOOLS=1` fails the test with that line.
+    fn ljos_bin() -> Option<PathBuf> {
         let exe = std::env::current_exe().unwrap();
         let bin = exe
             .parent()
             .and_then(|deps| deps.parent())
             .map(|debug| debug.join("ljos"))
             .unwrap();
-        assert!(bin.is_file(), "ljos binary at {}", bin.display());
-        bin
+        if bin.is_file() {
+            return Some(bin);
+        }
+        let line = format!(
+            "ljos is not built at {}, so run `cargo build -p ljos`.",
+            bin.display()
+        );
+        assert!(
+            std::env::var("LJOS_TEST_REQUIRE_TOOLS").ok().as_deref() != Some("1"),
+            "{line}"
+        );
+        say!("{line}");
+        None
     }
 
     /// git passes `%A` relative to the work tree. A driver that only accepts
@@ -2749,6 +3329,9 @@ body b
             say!("skipped: packsetd is not installed");
             return;
         }
+        let Some(ljos) = ljos_bin() else {
+            return;
+        };
         let _lock = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -2814,7 +3397,6 @@ body b
         .unwrap();
         let record = dir.path().join("percent-a");
         let wrapper = dir.path().join("atoms-driver");
-        let ljos = ljos_bin();
         crate::install_executable(
             &wrapper,
             format!(
@@ -3020,6 +3602,304 @@ body b
         assert!(
             shown.contains("from ours") && shown.contains("from theirs"),
             "{shown}"
+        );
+    }
+
+    /// A push deadline that has already passed aborts a rebase in progress
+    /// and returns without fetching.
+    #[test]
+    fn a_spent_push_deadline_aborts_a_rebase_in_progress() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = crate::git_cmd()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+            ],
+        );
+        run(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            run(&repo, &["config", key, value]);
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        run(&repo, &["add", "f"]);
+        run(&repo, &["commit", "-q", "-m", "seed"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "theirs\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "theirs"]);
+        run(&repo, &["push", "-q"]);
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "ours\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "ours"]);
+        let stopped = crate::git_cmd()
+            .arg("-C")
+            .arg(&repo)
+            .args(["rebase", "origin/main"])
+            .output()
+            .unwrap();
+        assert!(
+            !stopped.status.success(),
+            "rebase was expected to stop\n{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        assert!(rebase_in_progress(&repo));
+        let until = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the process instant can move back one second");
+        let deadline = PushDeadline::arm(until);
+        let started = Instant::now();
+        let err = publish_explicit(&repo, "origin", "main").unwrap_err();
+        let took = started.elapsed();
+        drop(deadline);
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            took < ABORT_ALLOWANCE + Duration::from_secs(3),
+            "abort took {took:?}: {err}"
+        );
+        assert!(!rebase_in_progress(&repo), "rebase still in progress");
+        assert!(!merge_in_progress(&repo), "merge still in progress");
+    }
+
+    /// Inside `tool_bound::scope`, a conflicted rebase whose push wall
+    /// expires leaves no `rebase-merge`. The tool budget is still open,
+    /// and `tool_bound::failure` stays empty.
+    #[test]
+    fn a_push_wall_that_expires_inside_the_tool_scope_leaves_no_rebase_merge() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(repo.join(".git/rebase-merge").is_dir());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(crate::tool_bound::scope("ljos_finish", async {
+            let _deadline = PushDeadline::arm(Instant::now() + Duration::from_millis(250));
+            let slept = git(&repo, &["-c", "alias.z=!sleep 2", "z"]);
+            let slept_text = output_text(&slept);
+            assert!(crate::call_deadline::stalled(&slept_text), "{slept_text}");
+            assert!(
+                crate::tool_bound::failure().is_none(),
+                "recorded {:?}",
+                crate::tool_bound::failure()
+            );
+            let err = publish_explicit(&repo, "origin", "main").unwrap_err();
+            assert!(crate::call_deadline::stalled(&err), "{err}");
+            assert!(
+                !repo.join(".git/rebase-merge").exists(),
+                "rebase-merge remains"
+            );
+            assert!(
+                !repo.join(".git/rebase-apply").exists(),
+                "rebase-apply remains"
+            );
+            assert!(crate::tool_bound::failure().is_none());
+        }));
+    }
+
+    /// Inside `tool_bound::scope`, a spent tool budget runs
+    /// `git rebase --abort` under [`ABORT_ALLOWANCE`] and leaves no
+    /// `rebase-merge`.
+    #[test]
+    fn a_spent_tool_budget_inside_the_tool_scope_still_aborts_the_rebase() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(repo.join(".git/rebase-merge").is_dir());
+        unsafe { std::env::set_var("LJOS_MCP_TIMEOUT_MS", "1") };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(crate::tool_bound::scope("ljos_finish", async {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(crate::tool_bound::remaining(), Some(Duration::ZERO));
+            let until = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("the process instant can move back one second");
+            let _deadline = PushDeadline::arm(until);
+            let err = publish_explicit(&repo, "origin", "main").unwrap_err();
+            assert!(crate::call_deadline::stalled(&err), "{err}");
+            assert!(
+                !repo.join(".git/rebase-merge").exists(),
+                "rebase-merge remains"
+            );
+            assert!(
+                !repo.join(".git/rebase-apply").exists(),
+                "rebase-apply remains"
+            );
+        }));
+    }
+
+    fn conflicted_rebase() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = crate::git_cmd()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+            ],
+        );
+        run(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            run(&repo, &["config", key, value]);
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        run(&repo, &["add", "f"]);
+        run(&repo, &["commit", "-q", "-m", "seed"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "theirs\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "theirs"]);
+        run(&repo, &["push", "-q"]);
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(repo.join("f"), "ours\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "ours"]);
+        let stopped = crate::git_cmd()
+            .arg("-C")
+            .arg(&repo)
+            .args(["rebase", "origin/main"])
+            .output()
+            .unwrap();
+        assert!(
+            !stopped.status.success(),
+            "rebase was expected to stop\n{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        dir
+    }
+
+    /// A push that stalls while another session holds the tracker commit lock
+    /// must not abort that holder's rebase in progress. Once the lock is
+    /// dropped, a spent deadline cleans up the orphaned rebase.
+    #[test]
+    fn a_stalled_push_does_not_abort_another_holders_rebase() {
+        let _env = crate::test_env_lock();
+        let dir = conflicted_rebase();
+        let repo = dir.path().join("work");
+        assert!(rebase_in_progress(&repo));
+
+        let holder = crate::tracker_commit_lock(&repo);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the process instant can move back one second");
+        let err = {
+            let _deadline = PushDeadline::arm(expired);
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            rebase_in_progress(&repo),
+            "expired deadline aborted another holder's rebase"
+        );
+
+        let started = Instant::now();
+        let err = {
+            let _deadline = PushDeadline::arm(Instant::now() + Duration::from_millis(150));
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        let took = started.elapsed();
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            took < Duration::from_secs(3),
+            "lock-wait stall took {took:?}: {err}"
+        );
+        assert!(
+            rebase_in_progress(&repo),
+            "lock-wait stall aborted another holder's rebase"
+        );
+
+        drop(holder);
+        let err = {
+            let _deadline = PushDeadline::arm(expired);
+            publish_explicit(&repo, "origin", "main").unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            !rebase_in_progress(&repo),
+            "orphaned rebase was not cleaned"
         );
     }
 }

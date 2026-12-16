@@ -173,7 +173,8 @@ sitting that gets that far.
    the issue speaks to. A session casts `ljos vote --as NAME` for each.
    Consensus counts each named ballot once, and that name's newest ballot wins.
 12. `== recall`. `ljos recall ISSUE`. The plan, the inputs' deeds, and what the issue has
-   cited so far.
+   cited so far. The section waits 2 s, and a stall prints
+   `recall: tracker did not answer in 2s; nothing was written`.
 13. `== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three
    stores. A sitting also lists up to eight memories that name the issue; `ljos timeline` without a sitting prints them all.
 

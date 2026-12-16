@@ -1056,10 +1056,9 @@ fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out(
 #[test]
 fn userspace_reads_socks_port_and_shields_up_from_config_or_flags() {
     let world = World::new();
-    let cfg = EXAMPLE.replace("socks = 1055", "socks = 1065").replace(
-        "swarm = \"example\"",
-        "swarm = \"example\"\nshields_up = true",
-    );
+    let cfg = EXAMPLE
+        .replace("socks = 1055", "socks = 1065")
+        .replace("shields_up = false", "shields_up = true");
     #[expect(
         clippy::disallowed_methods,
         reason = "writes test fixtures outside git hook code"

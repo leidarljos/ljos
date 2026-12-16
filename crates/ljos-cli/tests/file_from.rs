@@ -424,3 +424,118 @@ fn rows_with_no_parent_go_under_the_held_issue_as_ljos_file_does() {
         said(&filed)
     );
 }
+
+/// A row the tracker refuses is named by its line, as the parser's own row
+/// errors name it: the CSV header is row 1, and a blank JSON Lines line is
+/// counted.
+#[test]
+fn a_refused_row_is_named_by_its_line() {
+    let world = World::new();
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            "title,parent\nRow 2,\nRow 3,demo-0000\n".to_string(),
+        ),
+        (
+            "rows.jsonl",
+            "{\"title\": \"Row 1\"}\n\n{\"title\": \"Row 3\", \"parent\": \"demo-0000\"}\n"
+                .to_string(),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file, "-p", "demo"]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains("row 3: --parent demo-0000"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert!(
+            stderr(&filed)
+                .contains("nothing was filed: the 1 tickets written before it were taken back"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}
+
+/// A row whose parent names a project the tracker does not have is refused
+/// as an unknown parent while filing, and named by its line too.
+#[test]
+fn a_row_in_no_project_is_named_by_its_line() {
+    let world = World::new();
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            format!("title,parent\nUnder demo,{ISSUE}\nLost,ghost-zzzz\n"),
+        ),
+        (
+            "rows.jsonl",
+            format!(
+                "{{\"title\": \"Under demo\", \"parent\": \"{ISSUE}\"}}\n\n{{\"title\": \"Lost\", \"parent\": \"ghost-zzzz\"}}\n"
+            ),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains(
+                "row 3: --parent ghost-zzzz does not refer to any known id",
+            ),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}
+
+/// A row whose parent is in a project that `vissue.toml` projects from another
+/// tracker is refused before anything is filed, and named by its line.
+#[test]
+fn a_row_in_a_projected_project_is_named_by_its_line() {
+    let world = World::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        world.tracker().join("vissue.toml"),
+        "prefix = \"Software\"\n\n[[projection.board]]\nproject = \"mirror\"\nsource = \"/nonexistent/tracker\"\nmirror = \"share/mirror.org\"\n",
+    )
+    .unwrap();
+    world.git(&["add", "vissue.toml"]);
+    world.git(&["commit", "-q", "-m", "mirror"]);
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            format!("title,parent\nUnder demo,{ISSUE}\nMirrored,mirror-zzzz\n"),
+        ),
+        (
+            "rows.jsonl",
+            format!(
+                "{{\"title\": \"Under demo\", \"parent\": \"{ISSUE}\"}}\n\n{{\"title\": \"Mirrored\", \"parent\": \"mirror-zzzz\"}}\n"
+            ),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains("row 3: mirror is projected from another tracker"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}

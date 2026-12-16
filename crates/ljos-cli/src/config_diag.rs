@@ -327,6 +327,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_CLAIM_GRAPH_WAIT",
+        default: "3 seconds",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_CLAIM_NOW",
         default: "unset, the clock",
         group: "ljos",
@@ -349,6 +354,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_DEBUG",
         default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_EXPORT_WAIT",
+        default: "10 seconds",
         group: "ljos",
     },
     Var {
@@ -448,7 +458,7 @@ const VARS: &[Var] = &[
     },
     Var {
         name: "LJOS_HOOK_TRACE",
-        default: "unset",
+        default: "unset; an empty value is ignored, and when =ljos hook= runs without =-h=, =--help=, =--git-hook=, =--text=, =--drain=, =--apply-book=, =--finish-session=, =--brief-once=, =--judge-worker= or =--git-commit= (including that flag with ===), the process appends stdin, stdout and stderr to the named file when that file is private to this user; a symlink is not written",
         group: "ljos",
     },
     Var {
@@ -598,17 +608,17 @@ const VARS: &[Var] = &[
     },
     Var {
         name: "LJOS_MESH_SHIELDS_UP",
-        default: "unset; false",
+        default: "unset; trimmed and lowercased 1, true, yes or on are true, any other non-empty value is false, and an unset or blank value reads =shields_up= in mesh.toml and is false when that file does not load",
         group: "ljos",
     },
     Var {
         name: "LJOS_MESH_SOCKET",
-        default: "unset",
+        default: "unset; an empty value is ignored, then tailscaled.sock under the mesh state directory when that file is present, else leidarljos-mesh/tailscaled.sock under =XDG_RUNTIME_DIR=, or the per-user runtime directory on Linux when that is unset or empty and the directory exists, when that file is present, else the mesh state socket",
         group: "ljos",
     },
     Var {
         name: "LJOS_MESH_SOCKS_PORT",
-        default: "unset; 1055",
+        default: "unset; a trimmed port above 0, else ports.socks in mesh.toml when that port is above 0, else 1055",
         group: "ljos",
     },
     Var {
@@ -704,6 +714,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_POLICY_RECALL_WAIT",
         default: "3 seconds",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_PROBE_WAIT",
+        default: "unset; 0.4 seconds for a --version probe, 2 seconds for the others",
         group: "ljos",
     },
     Var {
@@ -889,6 +904,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_TRACKER_TOKEN",
         default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_VERB_WAIT",
+        default: "15 seconds",
         group: "ljos",
     },
     Var {

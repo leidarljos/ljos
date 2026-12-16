@@ -729,8 +729,9 @@ fn writer_version(client: &crate::PacksetClient) -> Option<String> {
 /// An empty message is a tool dump on every packset, refused before the
 /// kind, so it reads the same from a pack that keeps mail and from one
 /// that does not. The probe names a level the pack does not keep. The
-/// kind is refused, or the level is, and neither answer is stored.
-fn ensure_mail(client: &crate::PacksetClient, verb: &str) -> Result<()> {
+/// kind is refused, or the level is, and neither answer is stored. A
+/// writer that stores the probe anyway is asked to delete it.
+fn ensure_mail(client: &crate::PacksetClient, verb: &str, quiet: &'static str) -> Result<()> {
     // The writer's version decides when it gives one. Without a version
     // the probe below is the check.
     if let Some(version) = writer_version(client) {
@@ -754,7 +755,18 @@ fn ensure_mail(client: &crate::PacksetClient, verb: &str) -> Result<()> {
     });
     let posted = super::with_writer(|| client.post_atom(&probe).map_err(anyhow::Error::from));
     match posted {
-        Ok(_) => Ok(()),
+        // This writer stored the probe. Take it back out, so a line that
+        // later says nothing was written stays true.
+        Ok(answer) => {
+            if let Some(id) = answer.get("id").and_then(Value::as_str) {
+                let _ = super::with_writer(|| {
+                    client
+                        .delete_atom(&client.workspace(), id, None)
+                        .map_err(anyhow::Error::from)
+                });
+            }
+            Ok(())
+        }
         Err(err) => match probe_of(&format!("{err:#}")) {
             Probe::Kept => Ok(()),
             Probe::Refused => {
@@ -764,21 +776,49 @@ fn ensure_mail(client: &crate::PacksetClient, verb: &str) -> Result<()> {
                     format!("{verb}: {}", unsupported_mail(version.as_deref())),
                 ))
             }
-            Probe::Store => Err(mail_store_error(err)),
+            Probe::Store => Err(mail_store_error(err, quiet)),
         },
     }
 }
 
-fn mail_store_error(err: anyhow::Error) -> anyhow::Error {
+/// The line for a pack that did not answer before the command writes, so
+/// nothing was written. `ljos reap --apply` releases the claim first, so
+/// it does not print this line: it names the `ljos send` to run.
+/// `ljos inbox --sync` fetches the tracker first and prints
+/// [`MAIL_QUIET_AFTER_FETCH`] instead.
+pub const MAIL_QUIET: &str =
+    "mail: the pack did not answer, so nothing was written; run the command again";
+
+/// The line for a pack that did not answer `ljos inbox --sync`. The tracker
+/// fetch and its import may have run before the pack was asked, so this
+/// line does not say that nothing was written.
+pub const MAIL_QUIET_AFTER_FETCH: &str =
+    "mail: the pack did not answer after the tracker fetch; run the command again";
+
+/// Whether `err` is [`MAIL_QUIET`] or [`MAIL_QUIET_AFTER_FETCH`].
+/// The line for a down writer does not replace either one.
+#[must_use]
+pub fn is_quiet(err: &anyhow::Error) -> bool {
+    let line = err.to_string();
+    line == MAIL_QUIET || line == MAIL_QUIET_AFTER_FETCH
+}
+
+fn mail_store_error(err: anyhow::Error, quiet: &'static str) -> anyhow::Error {
     let text = format!("{err:#}");
     if text.contains("refused this seat's token") || text.contains("status code 401") {
         err
     } else {
-        err.context("mail: the pack did not answer")
+        err.context(quiet)
     }
 }
 
 fn listed() -> Result<Vec<Value>> {
+    listed_as(MAIL_QUIET)
+}
+
+/// The mail listing, with `quiet` as the line for a pack that did not
+/// answer.
+fn listed_as(quiet: &'static str) -> Result<Vec<Value>> {
     let _clock = super::arm_cmd_pack();
     let client = super::pack()?;
     let workspace = client.workspace();
@@ -787,17 +827,22 @@ fn listed() -> Result<Vec<Value>> {
         Err(err) if crate::degraded::of_error(&err) == Some(crate::degraded::State::Busy) => {
             Err(super::pack_busy_err())
         }
-        Err(err) => Err(mail_store_error(err)),
+        Err(err) => Err(mail_store_error(err, quiet)),
         Ok(atoms) => Ok(atoms),
     }
 }
 
 fn load(verb: &str) -> Result<Vec<Value>> {
+    load_as(verb, MAIL_QUIET)
+}
+
+/// [`load`], with `quiet` as the line for a pack that did not answer.
+fn load_as(verb: &str, quiet: &'static str) -> Result<Vec<Value>> {
     let _clock = super::arm_cmd_pack();
     let client = super::pack()?;
-    let atoms = listed()?;
+    let atoms = listed_as(quiet)?;
     if !atoms.iter().any(is_mail_atom) {
-        ensure_mail(&client, verb)?;
+        ensure_mail(&client, verb, quiet)?;
     }
     Ok(atoms)
 }
@@ -851,7 +896,7 @@ pub fn send(args: &Send<'_>) -> Result<String> {
     // A named seat is checked before the pack, so "this seat" stays that
     // error. A group has no roster until the pack answers.
     let atoms = if group.is_some() {
-        ensure_mail(&client, "send")?;
+        ensure_mail(&client, "send", MAIL_QUIET)?;
         listed()?
     } else {
         Vec::new()
@@ -862,7 +907,7 @@ pub fn send(args: &Send<'_>) -> Result<String> {
         .unwrap_or_default();
     let to = recipients(from.as_str(), args.seat, group.as_deref(), &roster)?;
     if group.is_none() {
-        ensure_mail(&client, "send")?;
+        ensure_mail(&client, "send", MAIL_QUIET)?;
         if !args.new_seat {
             let known = known_seats(&seats_heard()?);
             for seat in &to {
@@ -959,6 +1004,13 @@ pub fn inbox(all: bool) -> Result<String> {
 /// The named commit is not hex, a scope file does not parse, the import
 /// fails, or the pack does not answer. A fetch that fails still lists.
 pub fn inbox_sync(all: bool, until: Option<&str>) -> Result<String> {
+    // The fetch and its import may write before the pack is asked, so the
+    // line for a pack that did not answer does not say nothing was written.
+    let quiet = if until.is_some() {
+        MAIL_QUIET_AFTER_FETCH
+    } else {
+        MAIL_QUIET
+    };
     if let Some(until) = until {
         let named = commit_named(until);
         let note = super::sync::fetch_for_inbox(named.as_deref())?;
@@ -972,7 +1024,7 @@ pub fn inbox_sync(all: bool, until: Option<&str>) -> Result<String> {
     // read, which is what turned a fast list into `pack busy`.
     let atoms = {
         let _clock = super::arm_cmd_pack();
-        load("inbox")?
+        load_as("inbox", quiet)?
     };
     let seat = super::seat_name();
     let seen = receipt_seen();
@@ -1022,7 +1074,7 @@ fn seats_heard() -> Result<Vec<Value>> {
         Err(err) if crate::degraded::of_error(&err) == Some(crate::degraded::State::Busy) => {
             Err(super::pack_busy_err())
         }
-        Err(err) => Err(mail_store_error(err)),
+        Err(err) => Err(mail_store_error(err, MAIL_QUIET)),
         Ok(atoms) => Ok(atoms),
     }
 }
@@ -1291,10 +1343,37 @@ fn remember_receipts(keys: &[String]) {
     let _ = std::fs::write(path, text);
 }
 
-/// What the prompt hook prints when the pack does not answer.
+/// How the prompt hook's line opens when the pack does not answer.
 ///
-/// One line. The hook still exits 0, so the prompt is not blocked.
+/// One line: this, the pack's error, and the command that checks again.
+/// When the pack is not listening, the down-writer line follows it on a
+/// later line. The hook still exits 0, so the prompt is not blocked.
 pub const MAIL_UNCHECKED: &str = "mail could not be checked";
+
+/// How the prompt hook's mail line ends when the pack does not answer.
+const UNCHECKED_RUN: &str = "; run `ljos inbox` to check again";
+
+/// Whether `line` is the mail line `unchecked_line` writes: it opens with
+/// [`MAIL_UNCHECKED`] and a colon, and ends with `UNCHECKED_RUN`. A line
+/// that only quotes those words is not.
+#[must_use]
+pub fn is_unchecked_line(line: &str) -> bool {
+    line.strip_prefix(MAIL_UNCHECKED)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .is_some_and(|rest| rest.ends_with(UNCHECKED_RUN))
+}
+
+/// The prompt hook's line for a pack that did not answer: [`MAIL_UNCHECKED`],
+/// the pack's error without the mail line over it, and `ljos inbox`.
+fn unchecked_line(err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    let pack = [MAIL_QUIET, MAIL_QUIET_AFTER_FETCH]
+        .iter()
+        .find_map(|quiet| text.strip_prefix(quiet)?.strip_prefix(": "))
+        .unwrap_or(&text);
+    let pack = pack.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{MAIL_UNCHECKED}: {pack}{UNCHECKED_RUN}")
+}
 
 /// Unread mail and unseen receipts for the prompt hook. A pack that does
 /// not answer leaves one line, so unread mail is not silent. A pack that
@@ -1306,7 +1385,7 @@ pub fn prompt_note() -> (String, Vec<String>) {
     let atoms = match listed() {
         Ok(atoms) => atoms,
         Err(err) if super::pack_settled(&err) => return (String::new(), Vec::new()),
-        Err(_) => return (MAIL_UNCHECKED.to_string(), Vec::new()),
+        Err(err) => return (unchecked_line(&err), Vec::new()),
     };
     let seat = super::seat_name();
     let letters = inbox_letters(&atoms, &seat, false);

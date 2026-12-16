@@ -306,7 +306,9 @@ fn a_note_returns_when_the_tracker_does_not_answer() {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    assert_eq!(lines, ["tracker did not answer after 2 retries"], "{said}");
+    let want =
+        "tracker did not answer after 2 retries; the note may not be saved, so check `ljos show demo-n` and run the note again if it is missing";
+    assert_eq!(lines, [want], "{said}");
 }
 
 #[test]

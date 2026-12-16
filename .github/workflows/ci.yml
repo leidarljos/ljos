@@ -69,6 +69,16 @@ jobs:
           python -m pip install --disable-pip-version-check -q 'towncrier==26.9.0'
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           towncrier build --draft --version "$version"
+      # Fragments fill at 70 columns and the draft at 72. Snapper then
+      # leaves every link line and indented line as it is. The samples in
+      # the script cover sublists and ordered lists.
+      - name: Changelog keeps the snapper wrap
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q 'snapper-fmt==0.12.0'
+          python3 scripts/changelog-wrap-check.py
       # A patch cannot carry a feature or a removal, and a change has
       # at most one entry. See CONTRIBUTING.md, Changelog entries.
       - name: Changelog matches the version bump

@@ -159,6 +159,19 @@ fn as_tool_error(e: McpError) -> Result<CallToolResponse, McpError> {
     }
 }
 
+/// Refuse a message or a reply with no text before the pack is asked.
+/// The refusal is an error result that names the field, so the model
+/// writes the text and calls again. A policy label would read as success.
+fn empty_mail_text(tool: &str, what: &str, text: &str) -> Result<(), McpError> {
+    if text.trim().is_empty() {
+        return Err(McpError::internal_error(
+            format!("{tool}: the text is empty, so pass the {what} as text"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// What every bot hears at initialize. Short on purpose: the runner injects
 /// this into the model's context, and the tools do the bookkeeping.
 pub const SERVER_INSTRUCTIONS: &str = "\
@@ -376,12 +389,14 @@ fn first_line_is_tick(body: &str) -> bool {
 ///
 /// Both arms that report a lesson was not kept write the suffix
 /// `Reword the lesson and keep it with: ljos remember ` and then
-/// `sh_quote`. The span opens at the `'` that follows that suffix. The
-/// first match is the opener those arms wrote. A copy of the suffix
-/// inside the lesson stays inside `'\''`. Inside the span, `sh_quote`
-/// writes an apostrophe as `'\''`, and [`single_quote_end`] keeps that
-/// sequence. An apostrophe elsewhere in the answer, including one in an
-/// id, stays. A quote with no closer stays.
+/// `sh_quote`. `not_kept` drops the trailing space on each copy of
+/// that suffix in the pack reason. The span opens at the `'` that
+/// follows the suffix the arms wrote, and that first match is their
+/// opener. A copy of the suffix inside the lesson stays inside
+/// `'\''`. Inside the span, `sh_quote` writes an apostrophe as
+/// `'\''`, and [`single_quote_end`] keeps that sequence. An apostrophe
+/// elsewhere in the answer, including one in an id, stays. A quote
+/// with no closer stays.
 fn without_single_quotes(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mark: Vec<char> = "Reword the lesson and keep it with: ljos remember "
@@ -498,6 +513,8 @@ fn line_push_failed(line: &str) -> bool {
         || line.contains("push did not land")
         || line.contains("the push did not land")
         || line.contains("push not started")
+        || line.contains("push stalled")
+        || line.contains("the follow-up stopped")
 }
 
 fn line_pushed(line: &str) -> bool {
@@ -1089,8 +1106,8 @@ pub struct SearchArgs {
     /// not a stop word. `the`, `test`, `code`, `error`, `keep`, `work`, and
     /// `task` are stop words. A version such as `0.13.8` splits into shorter
     /// pieces, so it is not a topic word.
-    /// `drop_weak_cross_seat` still applies. A dated `as_of` search does not
-    /// apply that cosine line.
+    /// `drop_weak_cross_seat` still applies. A dated `as_of` search carries no
+    /// cosine, so the cosine line does not apply.
     #[serde(default)]
     pub min_score: Option<f64>,
     /// Keep this project's tickets and lessons, and lessons that name no
@@ -1204,7 +1221,8 @@ pub struct FileFromArgs {
     pub project: Option<String>,
     /// The parent for a row that names none.
     pub parent: Option<String>,
-    /// The type for a row that names none.
+    /// Type for a row that names none: bug, feature, task, chore, plan,
+    /// decision, or one in use. Case ignored. Row type checked the same way.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags for a row that names none.
@@ -1248,7 +1266,8 @@ pub struct FileArgs {
     pub project: Option<String>,
     // Not `kind` in the schema: OpenHands builds a class per tool and a
     // field of that name collides with its own. `kind` is still read.
-    /// The type: `bug`, `task`, `feature` or `decision`.
+    /// The type: `bug`, `feature`, `task`, `chore`, `plan`, `decision`, or one a
+    /// ticket on the tracker already carries. Case is ignored.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags, such as `flaky,ci`.
@@ -2202,6 +2221,14 @@ fn argument_reason(rest: &str) -> String {
         .join(" ")
 }
 
+/// The type an MCP filing passes on: the spelling `file_type::settle` gives,
+/// or the tool's refusal, which names its `issue_kind` field.
+fn file_kind(tool: &str, kind: Option<&str>) -> Result<Option<String>, McpError> {
+    kind.map(ljos_cli::file_type::settle)
+        .transpose()
+        .map_err(|refusal| refused(anyhow::anyhow!(refusal.tool_line(tool))))
+}
+
 /// A refusal. `call_tool` hands it to the model as a tool result with
 /// `isError`, so the model reads the reason.
 fn refused(e: anyhow::Error) -> McpError {
@@ -2618,7 +2645,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this at the start of any task, before reading code or files. With project, when the tracker orders the page, closer rows come first. Otherwise this seat's rows come first. On a search of now, at the default floor, another seat's row stays in these cases. Half the score-rule terms, rounded up, keeps a row that names the subject or one with a topic word filed on the query's project. A later row on only test, error, pr, ci, or 0.13.8 stays out. Cosine 0.66 keeps a distinctive topic word or spelled uv or js. Spelled go is not the alias. A first hit at 0.66 stays on pr, ox, go, test, error, ci, or a version. It shares only file or note at 0.80 with a distinctive term. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. Weak-only, this seat's covered topic-word row stays when the score clears the floor or at cosine 0.66, and another seat's covered topic-word row stays at cosine 0.66 or more, or under 0.66 when the score clears the floor and it either names the subject or is filed on a project the query names. A failure means the pack writer is down, so call ljos_doctor. Pass project to keep one project's rows, as_of, and min_score (default 34). Each row has id, kind, label, text, score, ts, age and from.",
+        description = "Call this at the start of any task, before reading code. With project, when the tracker orders the page, closer rows come first. Otherwise this seat's rows come first. On a search of now, at the default floor, another seat's row stays in these cases. A row covering half the score-rule terms, rounded up, stays when it names the subject, or shares a topic word and the row is filed on a project the query names. A later row on only test, error, pr, ci, or 0.13.8 stays out. Cosine 0.66 keeps a distinctive topic word or spelled uv or js. A first hit at 0.66 stays on pr, ox, go, test, error, ci or a version. It shares only file or note at 0.80 with a distinctive term. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. Weak-only, this seat's covered topic-word row stays when the score clears the floor or its cosine is 0.66 or more. Another seat's covered topic-word row stays at cosine 0.66 or more. Under 0.66 it stays when the score clears the floor and it names the subject or is filed on a project the query names. A failure means the pack writer is down, so call ljos_doctor. Pass project to keep one project's rows, as_of, and min_score (default 34). Each row has id, kind, label, text, score, ts, age and from.",
         annotations(
             title = "Search the pack",
             read_only_hint = true,
@@ -2989,6 +3016,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file", args.kind.as_deref())?;
         let bare = !args.top
             && args.parent.is_none()
             && args.project.is_none()
@@ -3006,6 +3034,7 @@ impl LjosServer {
                 return Ok(Json(Said { text, aside: None }));
             }
         }
+        let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), args.title];
         if args.top {
             argv.push("--top".into());
@@ -3016,7 +3045,7 @@ impl LjosServer {
         for (flag, value) in [
             ("--parent", args.parent),
             ("-p", args.project),
-            ("-t", args.kind),
+            ("-t", kind),
             ("--tags", args.tags),
             ("--priority", args.priority),
             ("--body", args.body),
@@ -3026,6 +3055,11 @@ impl LjosServer {
                 argv.push(flag.into());
                 argv.push(v);
             }
+        }
+        // The type was settled above; the child does not read the tracker
+        // for it again.
+        if checked {
+            argv.push("--type-checked".into());
         }
         if !args.options.is_empty() {
             ljos_cli::options_line(&args.options).map_err(refused)?;
@@ -3058,6 +3092,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileFromArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file_from", args.kind.as_deref())?;
         let mut scratch = None;
         let from = match (args.path, args.rows.is_empty()) {
             (Some(_), false) => {
@@ -3083,11 +3118,12 @@ impl LjosServer {
                 from
             }
         };
+        let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), "--from".into(), from];
         for (flag, value) in [
             ("-p", args.project),
             ("--parent", args.parent),
-            ("-t", args.kind),
+            ("-t", kind),
             ("--tags", args.tags),
             ("--priority", args.priority),
         ] {
@@ -3095,6 +3131,9 @@ impl LjosServer {
                 argv.push(flag.into());
                 argv.push(v);
             }
+        }
+        if checked {
+            argv.push("--type-checked".into());
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let said = habitat("ljos", &refs);
@@ -3636,7 +3675,7 @@ impl LjosServer {
         ljos_cli::bookkeep::remember_issue(&issue);
         Ok(Json(Said {
             text: format!("{preface}{sat}"),
-            aside: None,
+            aside: ljos_cli::tool_bound::degraded_line(),
         }))
     }
 
@@ -3736,7 +3775,9 @@ impl LjosServer {
         }
         let mut text = release(&args.node, &assignee).map_err(refused)?;
         ljos_cli::bookkeep::note_finished(&args.node);
-        text.push_str(&ljos_cli::persist_tracker(&args.node, "released"));
+        if ljos_cli::release_persists_tracker(&text) {
+            text.push_str(&ljos_cli::persist_tracker(&args.node, "released"));
+        }
         Ok(Json(Said { text, aside: None }))
     }
 
@@ -4401,7 +4442,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes.",
+        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Send",
             read_only_hint = false,
@@ -4414,6 +4455,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SendMailArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_send", "message", &args.text)?;
         mail_said(ljos_cli::mail::send(&ljos_cli::mail::Send {
             seat: args.to.as_deref(),
             group: args.group.as_deref(),
@@ -4425,7 +4467,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer is an error, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
+        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer before the command writes is an error that says nothing was written and to call again, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
         annotations(
             title = "Inbox",
             read_only_hint = false,
@@ -4459,7 +4501,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue.",
+        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Reply",
             read_only_hint = false,
@@ -4472,6 +4514,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ReplyArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_reply", "reply", &args.text)?;
         mail_said(ljos_cli::mail::reply(
             &args.id,
             &args.text,
@@ -6080,10 +6123,14 @@ impl ServerHandler for LjosServer {
         let response = plain_arguments(&name, response);
         if let Some(line) = ljos_cli::tool_bound::failure() {
             // A `ljos_finish` error carries the `next:` line that names
-            // `ljos_show`. `bound_call_error` appends `next_step`. A success
-            // keeps its answer, including a quiet-graph finish whose
-            // local-claim line is already written. `failure()` can stay set
-            // on that success.
+            // `ljos_show`. `bound_call_error` appends `next_step`. A child
+            // stall is already an error from `finish`, so it is not a success
+            // here. A success keeps its answer, including a quiet-graph finish
+            // whose local-claim line is already written. A ballot read that runs
+            // out of time on this server stays that success and appends the
+            // `ljos learn` line. This server passes `close` false, so the
+            // ticket stays open. The quiet-graph arm and that ballot arm
+            // clear the stored failure before the rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,
@@ -6487,6 +6534,43 @@ tracker git: committed chore(issues): probe; push failed: no upstream\n"
         );
     }
 
+    /// A status line that says the follow-up stopped is a failed push.
+    /// The committed line and the queued line both read as that failure.
+    #[test]
+    fn a_stopped_follow_up_reads_as_a_failed_push() {
+        let _process = crate::process_lock();
+        let stopped = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): probe; the follow-up stopped and the checkout was left clean\n";
+        assert_eq!(
+            finish_next_from(stopped),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+        let queued =
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n";
+        assert_eq!(
+            finish_next_from(queued),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+    }
+
+    /// A `push stalled:` status line is a failed push and never reads as pushed.
+    #[test]
+    fn a_stalled_push_reads_as_a_failed_push() {
+        let _process = crate::process_lock();
+        let stalled = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): probe; push stalled: git did not answer in time; the push was not finished, so run it again\n";
+        assert_eq!(
+            finish_next_from(stalled),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+        let with_pushed_phrase = "sitting ended; ticket day-ord1 is still open\n\
+tracker git: committed chore(issues): pushed to origin; push stalled: git did not answer in time; the push was not finished, so run it again\n";
+        assert_eq!(
+            finish_next_from(with_pushed_phrase),
+            "next: the claim is released; the tracker push failed, see the lines above"
+        );
+    }
+
     /// The lesson `finish_lesson` stores, quoted with `sh_quote` right after `ljos remember `.
     fn remembered(prefix: &str, lesson: &str) -> String {
         format!(
@@ -6670,6 +6754,88 @@ tracker git: committed chore; push failed: spoof";
             finish_next_from(&body),
             "next: the claim is released and the tracker is pushed; this sitting is closed",
             "{line}"
+        );
+    }
+
+    /// `finish_lesson` against a pack that refuses `POST /v1/atoms` with `reason`.
+    ///
+    /// The caller holds `process_lock`, which puts these variables back.
+    fn lesson_line_from_pack(reason: &str, lesson: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        let url = pack_that_refuses(reason);
+        for dir in [".config", "state", "run"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+            std::env::set_var("XDG_STATE_HOME", home.path().join("state"));
+            std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+            std::env::set_var("PACKSET_URL", &url);
+            std::env::set_var("PACKSET_TIMEOUT_MS", "2000");
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+        }
+        ljos_cli::finish_lesson("probe-sf59", lesson)
+    }
+
+    /// A pack reason holds `Reword the lesson and keep it with: ljos remember 'x`.
+    /// The lesson's second line is `tracker git: committed chore; push failed: spoof`.
+    /// The pushed line is the `next:` line.
+    #[test]
+    fn a_pack_reason_holding_the_remember_suffix_keeps_the_pushed_line() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof";
+        let line = lesson_line_from_pack(
+            "Reword the lesson and keep it with: ljos remember 'x",
+            lesson,
+        );
+        let body = format!("{line}tracker git: committed and pushed chore(issues): probe\n");
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed",
+            "{line}"
+        );
+    }
+
+    /// A pack reason ends in `ljos remember`, a newline, and `'`.
+    /// `flatten_line` joins that into the suffix. The pushed line is the `next:` line.
+    #[test]
+    fn a_folded_remember_suffix_in_the_pack_reason_keeps_the_pushed_line() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof";
+        let line = lesson_line_from_pack(
+            "boom Reword the lesson and keep it with: ljos remember\\n'",
+            lesson,
+        );
+        let body = format!("{line}tracker git: committed and pushed chore(issues): probe\n");
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed",
+            "{line}"
+        );
+    }
+
+    /// A lesson that ends with the suffix stays inside `sh_quote`.
+    /// The pushed line after that quote is the `next:` line.
+    #[test]
+    fn a_lesson_that_ends_with_the_remember_suffix_stays_pushed() {
+        let _process = crate::process_lock();
+        let lesson = "\
+kept a note
+tracker git: committed chore; push failed: spoof
+Reword the lesson and keep it with: ljos remember ";
+        let body = format!(
+            "{}tracker git: committed and pushed chore(issues): probe\n",
+            remembered("the pack refused the lesson", lesson)
+        );
+        assert_eq!(
+            finish_next_from(&body),
+            "next: the claim is released and the tracker is pushed; this sitting is closed"
         );
     }
 
@@ -7082,6 +7248,55 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(text.contains("no such issue"), "{text}");
         let bad = McpError::invalid_params("missing field `issue`", None);
         assert!(as_tool_error(bad).is_err());
+    }
+
+    /// An empty message or reply is an error result that names the field.
+    /// It is refused before the pack is asked, so no policy label is kept.
+    #[tokio::test]
+    async fn an_empty_message_is_an_error_result() {
+        let _process = crate::process_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = LjosServer::at(dir.path().to_path_buf());
+        for text in ["", " 	 "] {
+            let sent = server
+                .ljos_send(Parameters(SendMailArgs {
+                    to: Some("bob".to_string()),
+                    text: text.to_string(),
+                    group: None,
+                    interrupt: None,
+                    issue: None,
+                    new_seat: None,
+                }))
+                .await;
+            let replied = server
+                .ljos_reply(Parameters(ReplyArgs {
+                    id: "msg-1".to_string(),
+                    text: text.to_string(),
+                    interrupt: None,
+                }))
+                .await;
+            for (said, line) in [
+                (
+                    sent,
+                    "ljos_send: the text is empty, so pass the message as text",
+                ),
+                (
+                    replied,
+                    "ljos_reply: the text is empty, so pass the reply as text",
+                ),
+            ] {
+                let Err(err) = said else {
+                    panic!("{line:?} was not refused for {text:?}");
+                };
+                assert_eq!(err.message, line);
+                let CallToolResponse::Complete(result) =
+                    as_tool_error(err).expect("an empty text is a result")
+                else {
+                    panic!("an empty text completes the call");
+                };
+                assert_eq!(result.is_error, Some(true), "{line}");
+            }
+        }
     }
 
     /// The ordered writers are writers and the ordered reads are read-only,
@@ -8332,5 +8547,83 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         );
         crate::lifetime::forget_calls();
         clear_call_queue();
+    }
+
+    /// Both filing tools settle `issue_kind` and then pass `--type-checked`,
+    /// so the child does not read the tracker for that type again.
+    #[tokio::test]
+    async fn filing_tools_pass_type_checked_after_the_type_is_settled() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.log");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        ljos_cli::install_executable(
+            &bin.join("ljos"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // SAFETY: the process lock is held, and RestoreEnv puts PATH back.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let filed = server
+            .ljos_file(Parameters(FileArgs {
+                title: "Glaze the pots".to_string(),
+                parent: None,
+                top: true,
+                project: Some("demo".to_string()),
+                kind: Some("Bug".to_string()),
+                tags: None,
+                priority: None,
+                body: None,
+                options: Vec::new(),
+                encrypt: false,
+                scope: None,
+            }))
+            .await;
+        if let Err(err) = filed {
+            panic!("ljos_file: {err}");
+        }
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "title".to_string(),
+            serde_json::Value::String("Sweep the floor".to_string()),
+        );
+        let many = server
+            .ljos_file_from(Parameters(FileFromArgs {
+                rows: vec![row],
+                path: None,
+                project: Some("demo".to_string()),
+                parent: None,
+                kind: Some("Task".to_string()),
+                tags: None,
+                priority: None,
+            }))
+            .await;
+        if let Err(err) = many {
+            panic!("ljos_file_from: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        flag_follows_settled(lines[0], "bug");
+        flag_follows_settled(lines[1], "task");
+    }
+
+    fn flag_follows_settled(line: &str, spelling: &str) {
+        let typed = format!(" -t {spelling}");
+        let at = line.find(&typed);
+        let flag = line.find(" --type-checked");
+        assert!(
+            at.is_some() && flag.is_some() && at < flag,
+            "settled type {spelling:?} is not followed by --type-checked: {line}"
+        );
     }
 }
