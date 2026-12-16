@@ -3564,6 +3564,10 @@ fn separator_sentence(args: &[String]) -> Option<String> {
     let mut front = RunLine::start();
     let mut moved = RunLine::default();
     let mut tail = RunLine::default();
+    // `--in-repo` takes no value, so the bare switch stands in only for a
+    // value that turns it on.
+    // `--in-repo=false` or `--in-repo=0` names no run line.
+    let mut in_repo_off = false;
     let mut words = pre.iter().chain(&others);
     while let Some(word) = words.next() {
         let name = word.split('=').next().unwrap_or(word);
@@ -3574,7 +3578,11 @@ fn separator_sentence(args: &[String]) -> Option<String> {
                 front.push("<value>".to_string(), value);
             }
         } else if name == "--in-repo" {
-            front.push(name.to_string(), name);
+            if bare || matches!(&word[name.len() + 1..], "1" | "true") {
+                front.push(name.to_string(), name);
+            } else {
+                in_repo_off = true;
+            }
         } else if let Some(takes) = facts.takes(word) {
             moved.push(separator_word(word), word);
             if let Some(value) = (takes && bare).then(|| words.next()).flatten() {
@@ -3592,7 +3600,7 @@ fn separator_sentence(args: &[String]) -> Option<String> {
         second.push("--".to_string(), "--");
         second.append(tail);
     }
-    if (!forwarded || facts.forwards) && run_line_runs(&second.typed) {
+    if !in_repo_off && (!forwarded || facts.forwards) && run_line_runs(&second.typed) {
         return Some(say(&second.shown));
     }
     // vissue refuses this forward, and no claims flag of ljos explains it.
@@ -11742,6 +11750,33 @@ mod seat_flag {
             assert_eq!(
                 separator_sentence(&words(typed)),
                 Some(line("ljos --in-repo claims")),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// `--in-repo=0` and `--in-repo=false` mean the switch is off, so no line
+    /// names the bare `--in-repo`.
+    #[test]
+    fn an_in_repo_value_that_turns_it_off_names_no_run_line() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--", "--in-repo=0", "claims"][..], None),
+            (&["--", "--in-repo=false", "claims"], None),
+            (
+                &["--in-repo=false", "--", "claims"],
+                Some("ljos help claims"),
+            ),
+            (&["--", "claims", "--in-repo=0"], Some("ljos help claims")),
+            (
+                &["--", "--in-repo=false", "evidence"],
+                Some("ljos help evidence"),
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                shown.map(line),
                 "{typed:?}"
             );
         }
