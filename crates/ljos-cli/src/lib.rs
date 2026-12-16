@@ -64377,7 +64377,10 @@ fn spawn_within(
         Err(_) => {
             // `rx` lives until this returns, so the helper cannot reap the child
             // before the stop.
-            Spawned::Late(gate.stop_late_child())
+            let killed = gate.stop_late_child();
+            #[cfg(test)]
+            LATE_STOPS.with(|stops| stops.borrow_mut().push(killed));
+            Spawned::Late(killed)
         }
     }
 }
@@ -64402,6 +64405,25 @@ thread_local! {
     /// A file the next child creates once it is past its stop check.
     static PAST_GATE_MARK: std::cell::Cell<Option<std::ffi::CString>> =
         const { std::cell::Cell::new(None) };
+    /// For each spawn this thread stopped late, whether it killed the child.
+    static LATE_STOPS: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The retry backoff this thread has slept.
+    static BACKOFF_SLEPT: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Take the late stops this thread has made, oldest first.
+/// Each one is true when that stop killed its child.
+#[cfg(test)]
+pub(crate) fn take_late_stops_for_test() -> Vec<bool> {
+    LATE_STOPS.with(std::cell::RefCell::take)
+}
+
+/// Take the retry backoff this thread has slept, and start again from zero.
+#[cfg(test)]
+pub(crate) fn take_backoff_slept_for_test() -> std::time::Duration {
+    BACKOFF_SLEPT.with(|slept| slept.replace(std::time::Duration::ZERO))
 }
 
 /// Resets the test delays when dropped.
@@ -64609,14 +64631,14 @@ enum NextAttempt {
 /// A retry reads `wall_left` again.
 /// When it cannot fund the backoff plus the caller deadline, the stall is
 /// `NoRoom`.
-/// A retry also has to end its own wait inside
-/// `retry_budget`, counted from `retry_start`.
+/// A retry also has to end its own wait inside `retry_budget`.
+/// `elapsed` is the time since the retry clock started.
 fn next_attempt(
     limit: &AttemptLimit,
     retryable: bool,
     retries: usize,
     requested: std::time::Duration,
-    retry_start: std::time::Instant,
+    elapsed: std::time::Duration,
     retry_budget: std::time::Duration,
 ) -> NextAttempt {
     if limit.clock != FiredClock::Child || !retryable || retries >= 2 {
@@ -64627,15 +64649,20 @@ fn next_attempt(
         return NextAttempt::NoRoom;
     }
     let next = attempt_limit(requested);
-    let ends = retry_start
-        .elapsed()
-        .saturating_add(backoff)
-        .saturating_add(next.wait);
+    let ends = elapsed.saturating_add(backoff).saturating_add(next.wait);
     if ends <= retry_budget {
         NextAttempt::After(backoff)
     } else {
         NextAttempt::Last
     }
+}
+
+/// Sleep the backoff before a retry.
+/// A test reads back how long this thread slept here.
+fn retry_backoff(backoff: std::time::Duration) {
+    #[cfg(test)]
+    BACKOFF_SLEPT.with(|slept| slept.set(slept.get().saturating_add(backoff)));
+    std::thread::sleep(backoff);
 }
 
 /// `wall_left` can fund `backoff` plus another try of `requested`.
@@ -64954,7 +64981,7 @@ fn capture_child(
                     retryable,
                     retries,
                     requested,
-                    retry_start,
+                    retry_start.elapsed(),
                     retry_budget,
                 ) {
                     NextAttempt::After(backoff) => {
@@ -64968,7 +64995,7 @@ fn capture_child(
                             }
                         };
                         retries += 1;
-                        std::thread::sleep(backoff);
+                        retry_backoff(backoff);
                         continue 'attempt;
                     }
                     NextAttempt::NoRoom => {
@@ -65076,12 +65103,12 @@ fn capture_child(
                         retryable,
                         retries,
                         requested,
-                        retry_start,
+                        retry_start.elapsed(),
                         retry_budget,
                     ) {
                         NextAttempt::After(backoff) => {
                             retries += 1;
-                            std::thread::sleep(backoff);
+                            retry_backoff(backoff);
                             continue 'attempt;
                         }
                         NextAttempt::NoRoom => {

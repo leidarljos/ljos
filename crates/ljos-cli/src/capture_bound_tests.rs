@@ -1220,6 +1220,7 @@ fn logged_calls(log: &Path) -> Vec<String> {
 /// The count waits out the 12 s sleep.
 /// A first child that was not stopped runs the tool after that sleep, and
 /// one call becomes two.
+/// The one retry sleeps the 120 ms backoff first.
 #[test]
 fn a_late_first_spawn_is_retried() {
     let _env_read = crate::test_env_read_lock();
@@ -1231,6 +1232,7 @@ fn a_late_first_spawn_is_retried() {
     let setup = Duration::from_secs(4);
     let _slow = super::delay_first_spawn_for_test(first_sleep);
     let _setup = super::delay_setup_for_test(setup);
+    let _ = super::take_backoff_slept_for_test();
 
     let started = Instant::now();
     let said =
@@ -1240,6 +1242,10 @@ fn a_late_first_spawn_is_retried() {
     // The first wait ends 6 s after the call starts, and the retry sleeps
     // the 120 ms backoff before its spawn.
     assert!(took >= wait + Duration::from_millis(120), "{took:?}");
+    assert_eq!(
+        super::take_backoff_slept_for_test(),
+        Duration::from_millis(120)
+    );
     // Setup, a slow fork, the one-shot sleep, then the tool.
     // A child left running writes its line in that window.
     let settle = setup + Duration::from_secs(4) + first_sleep + Duration::from_secs(2);
@@ -1377,6 +1383,7 @@ fn a_late_spawn_that_never_ran_is_not_read_back() {
     vissue_core::ops::note(&layout, "demo-open", "earlier note").unwrap();
     let _slow = super::delay_stop_check_for_test(Duration::from_secs(12));
     let _setup = super::delay_setup_for_test(Duration::from_secs(4));
+    let _ = super::take_late_stops_for_test();
 
     let said = super::run_captured_within(
         "vissue",
@@ -1385,9 +1392,39 @@ fn a_late_spawn_that_never_ran_is_not_read_back() {
         Duration::from_secs(6),
     );
     assert!(said.is_ok(), "{said:?}");
+    assert_eq!(super::take_late_stops_for_test(), vec![false]);
     let calls = logged_calls(&log);
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].contains("note demo-open"), "{calls:?}");
+}
+
+/// A late `vissue claim` whose claim is already on the ticket under the
+/// same holder is not run again.
+/// The read-back is the one a late note uses.
+/// The first child sleeps 12 s after its stop check, so it is killed when
+/// the 6 s wait ends.
+#[test]
+fn a_late_spawn_whose_claim_landed_is_not_claimed_again() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let tracker = root.path().join("tracker");
+    let layout = vissue_core::Layout::new(tracker.as_path(), "Software");
+    vissue_core::ops::claim_as(&layout, "demo-open", false, "ada").unwrap();
+    let _slow = super::delay_first_spawn_for_test(Duration::from_secs(12));
+    let _ = super::take_late_stops_for_test();
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["claim", "demo-open"],
+        Some("ada"),
+        Duration::from_secs(6),
+    );
+    let calls = logged_calls(&log);
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(super::take_late_stops_for_test(), vec![true]);
+    assert!(calls.is_empty(), "the claim ran again: {calls:?}");
 }
 
 /// A late spawn whose wall cannot fund the backoff and another wait ends
@@ -1402,6 +1439,7 @@ fn a_late_spawn_without_room_for_a_retry_times_out() {
     let (log, _bound) = late_spawn_board(root.path());
     let _wall = super::arm_wall_budget_for(Duration::from_millis(3500), "late room");
     let _slow = super::delay_spawns_for_test(Duration::from_secs(10));
+    let _ = super::take_late_stops_for_test();
 
     let err = super::run_captured_within(
         "vissue",
@@ -1412,6 +1450,7 @@ fn a_late_spawn_without_room_for_a_retry_times_out() {
     .expect_err("note");
     let text = stall_text(&err);
     assert_eq!(text, "vissue timed out");
+    assert_eq!(super::take_late_stops_for_test().len(), 1);
     assert!(logged_calls(&log).is_empty());
     assert!(
         tool_bound::failure().is_none(),
@@ -1450,14 +1489,13 @@ fn next_attempt_funds_one_retry_after_a_long_wait() {
         clock: FiredClock::Child,
         tool_spent: false,
     };
-    let aged = |age: Duration| Instant::now().checked_sub(age).expect("uptime");
     let ms = Duration::from_millis;
     for (age, want) in [
         (ms(5000), NextAttempt::After(ms(120))),
         (ms(5800), NextAttempt::After(ms(120))),
         (ms(5950), NextAttempt::Last),
     ] {
-        let got = super::next_attempt(&limit, true, 0, requested, aged(age), budget);
+        let got = super::next_attempt(&limit, true, 0, requested, age, budget);
         assert_eq!(got, want, "{age:?}");
     }
 }
@@ -1591,9 +1629,45 @@ fn a_late_write_that_cannot_be_read_back_is_not_retried() {
     );
 }
 
+/// Each late spawn is stopped through the stop pipe of the command it ran.
+/// A late retry builds a new command with new pipes.
+/// The first command's pipe does not reach the new child.
+/// Every child sleeps 20 s after its stop check, so each one is still in
+/// that sleep when its 6 s wait ends.
+/// The 4 s setup delay is part of the first wait.
+/// One retry fits in the 13 s budget and a second does not, so two stops
+/// run.
+/// The second stop is the retry's, and its full 6 s wait gives that child
+/// time to write its pid, so the stop kills it.
+#[test]
+fn every_late_child_is_stopped_through_its_own_pipe() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let _slow = super::delay_spawns_for_test(Duration::from_secs(20));
+    let _setup = super::delay_setup_for_test(Duration::from_secs(4));
+    let _ = super::take_late_stops_for_test();
+
+    let err = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "gate note"],
+        None,
+        Duration::from_secs(6),
+    )
+    .expect_err("note");
+    let text = stall_text(&err);
+    assert!(text.contains("tracker did not answer"), "{text}");
+    let stops = super::take_late_stops_for_test();
+    assert_eq!(stops.len(), 2, "{stops:?}");
+    assert!(stops[1], "the retry's child was not killed: {stops:?}");
+    assert!(logged_calls(&log).is_empty());
+}
+
 /// This test gives the retry clock a fixed age, so no wait has to run.
 /// Each wait is 3 s and the budget is 8 s.
 /// One retry after a 3 s wait ends at 6.12 s and fits.
+/// One after 4.88 s ends right at the budget and still fits.
 /// A second one would end at 9.36 s, so the budget takes one retry and not
 /// two.
 /// Two retries already done is the cap, so a third does not start.
@@ -1614,7 +1688,6 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         clock,
         tool_spent: false,
     };
-    let aged = |age: Duration| Instant::now().checked_sub(age).expect("uptime");
     let ms = Duration::from_millis;
     for (retryable, clock, retries, age, want) in [
         (
@@ -1622,6 +1695,13 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
             FiredClock::Child,
             0,
             ms(3000),
+            NextAttempt::After(ms(120)),
+        ),
+        (
+            true,
+            FiredClock::Child,
+            0,
+            ms(4880),
             NextAttempt::After(ms(120)),
         ),
         (
@@ -1637,14 +1717,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         (false, FiredClock::Child, 0, ms(0), NextAttempt::Last),
         (true, FiredClock::Spent, 0, ms(0), NextAttempt::Last),
     ] {
-        let got = super::next_attempt(
-            &limit(clock),
-            retryable,
-            retries,
-            requested,
-            aged(age),
-            budget,
-        );
+        let got = super::next_attempt(&limit(clock), retryable, retries, requested, age, budget);
         assert_eq!(got, want, "{retryable} {clock:?} {retries} {age:?}");
     }
     {
@@ -1659,7 +1732,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
             true,
             0,
             requested,
-            aged(Duration::ZERO),
+            Duration::ZERO,
             budget,
         );
         assert_eq!(got, NextAttempt::NoRoom, "wall {left:?}");
@@ -1672,7 +1745,7 @@ fn next_attempt_takes_one_retry_inside_the_budget() {
         true,
         0,
         requested,
-        aged(Duration::ZERO),
+        Duration::ZERO,
         budget,
     );
     assert_eq!(got, NextAttempt::NoRoom, "wall {left:?}");
