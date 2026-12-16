@@ -41,7 +41,7 @@ fn sourcing_a_failed_sibling_install_returns_its_status_and_preserves_path() {
     let scripts = dir.path().join("scripts");
     std::fs::create_dir(&scripts).unwrap();
     let installer = scripts.join("sibling-tools.sh");
-    std::fs::copy(install_sh().with_file_name("sibling-tools.sh"), &installer).unwrap();
+    ljos_cli::copy_executable(&install_sh().with_file_name("sibling-tools.sh"), &installer).unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "exercises the installer in an isolated shell"
