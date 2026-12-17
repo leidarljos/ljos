@@ -1339,6 +1339,63 @@ fn a_late_spawn_whose_note_landed_is_not_written_again() {
     assert!(calls.is_empty(), "the note was written again: {calls:?}");
 }
 
+/// A note that starts with a dash follows `--`, and the read-back looks
+/// for the note, not for that `--`.
+#[test]
+fn a_read_back_finds_a_note_written_after_the_separator() {
+    use super::ReadBack::{Landed, Missing};
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let left = Duration::from_secs(5);
+    let read = |args: &[&str]| super::tracker_read_back(args, None, left);
+    for (note, args, want) in [
+        (
+            "--landed note",
+            &["note", "demo-open", "--", "--landed note"][..],
+            Landed,
+        ),
+        (
+            "--landed note",
+            &["note", "demo-open", "--", "--other note"],
+            Missing,
+        ),
+        ("--", &["note", "demo-open", "--", "--"], Landed),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (_log, _bound) = late_spawn_board(root.path());
+        let tracker = root.path().join("tracker");
+        let layout = vissue_core::Layout::new(tracker.as_path(), "Software");
+        vissue_core::ops::note(&layout, "demo-open", note).unwrap();
+        assert_eq!(read(args), want, "{note:?} {args:?}");
+    }
+}
+
+/// A late first spawn whose dash note is already on the ticket is not
+/// written again.
+/// The timing is the one in
+/// [`a_late_spawn_whose_note_landed_is_not_written_again`].
+#[test]
+fn a_late_spawn_whose_dash_note_landed_is_not_written_again() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (log, _bound) = late_spawn_board(root.path());
+    let tracker = root.path().join("tracker");
+    let layout = vissue_core::Layout::new(tracker.as_path(), "Software");
+    vissue_core::ops::note(&layout, "demo-open", "--landed note").unwrap();
+    let _slow = super::delay_first_spawn_for_test(Duration::from_secs(12));
+
+    let said = super::run_captured_within(
+        "vissue",
+        &["note", "demo-open", "--", "--landed note"],
+        None,
+        Duration::from_secs(6),
+    );
+    let calls = logged_calls(&log);
+    assert!(said.is_ok(), "{said:?}");
+    assert!(calls.is_empty(), "the note was written again: {calls:?}");
+}
+
 /// A spawn that never starts ends in a stall and writes nothing.
 /// Every child sleeps 10 s before exec and each wait is 3 s.
 /// How many retries fit depends on how late each wait returns on a loaded

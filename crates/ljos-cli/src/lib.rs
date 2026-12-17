@@ -64462,8 +64462,8 @@ fn tracker_read_back(
     identity: Option<&str>,
     left: std::time::Duration,
 ) -> ReadBack {
-    enum Want<'a> {
-        Note(&'a str),
+    enum Want {
+        Note(String),
         Claim,
         Release,
         Closed,
@@ -64481,7 +64481,7 @@ fn tracker_read_back(
     let holder = identity.unwrap_or("");
     let want = match verb {
         "note" => {
-            let text = args.get(2).map(AsRef::as_ref).unwrap_or("");
+            let text = vissue_note_text(args);
             if text.trim().is_empty() {
                 return ReadBack::Unknown;
             }
@@ -64507,7 +64507,7 @@ fn tracker_read_back(
     };
     let state = card["state"].as_str().unwrap_or("").trim();
     let landed = match want {
-        Want::Note(text) => note_on_card(&card, text),
+        Want::Note(text) => note_on_card(&card, &text),
         Want::Claim => claim_on_card(&card, holder),
         Want::Release => !claim_on_card(&card, holder),
         Want::Closed => matches!(state, "DONE" | "CANCELLED"),
@@ -64778,12 +64778,17 @@ fn check_vissue_note(bin: &str, args: &[impl AsRef<str>]) -> Result<()> {
         return Ok(());
     }
     let issue = args[1].as_ref();
-    let mut text: Vec<&str> = args[2..].iter().map(AsRef::as_ref).collect();
-    // A `--` ahead of the text is not part of the note.
+    check_note_size(issue, &vissue_note_text(args))
+}
+
+/// The note a `vissue note ID TEXT...` writes: the words after the id,
+/// joined with spaces. A `--` ahead of them is not part of the note.
+fn vissue_note_text(args: &[impl AsRef<str>]) -> String {
+    let mut text: Vec<&str> = args.iter().skip(2).map(AsRef::as_ref).collect();
     if text.first() == Some(&"--") {
         text.remove(0);
     }
-    check_note_size(issue, &text.join(" "))
+    text.join(" ")
 }
 
 /// How long [`run_captured`] waits. A habitat that never exits used to
