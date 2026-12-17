@@ -103,27 +103,37 @@ fn reference_docs_name_the_mail_words_in_both_places() {
              are not commands, and each names ``ljos inbox`` to read and ``ljos send`` to write.",
         ),
     ] {
-        let paragraphs = doc_text::paragraphs(&page(rel));
+        let text = page(rel);
         let wanted = doc_text::words(sentence);
-        for (marker, place) in [
-            (
-                "A word that is not a command names the verb",
-                "unknown-word paragraph",
-            ),
-            ("inbox [--all] [--sync [COMMIT]]", "inbox entry"),
-        ] {
-            let Some(paragraph) = paragraphs
-                .iter()
-                .find(|paragraph| paragraph.contains(marker))
-            else {
-                panic!("{rel} has no {place}");
-            };
-            assert!(
-                paragraph.contains(&wanted),
-                "{rel} {place} does not name the mail words"
-            );
-        }
+        let paragraph = doc_text::paragraphs(&text)
+            .into_iter()
+            .find(|paragraph| paragraph.contains("A word that is not a command names the verb"))
+            .unwrap_or_else(|| panic!("{rel} has no unknown-word paragraph"));
+        assert!(
+            paragraph.contains(&wanted),
+            "{rel} unknown-word paragraph does not name the mail words"
+        );
+        let entry = entry_words(&text, "inbox [--all] [--sync [COMMIT]]")
+            .unwrap_or_else(|| panic!("{rel} has no inbox entry"));
+        assert!(
+            entry.contains(&wanted),
+            "{rel} inbox entry does not name the mail words"
+        );
     }
+}
+
+/// The words of the command entry whose first line holds `head`.
+/// The command list has no blank lines, so its paragraph is the whole
+/// list.
+/// An entry is the line that holds `head` and the indented lines under
+/// it.
+fn entry_words(text: &str, head: &str) -> Option<String> {
+    let mut lines = text.lines().skip_while(|line| !line.contains(head));
+    let first = lines.next()?;
+    let body =
+        lines.take_while(|line| line.starts_with(char::is_whitespace) && !line.trim().is_empty());
+    let entry: Vec<&str> = std::iter::once(first).chain(body).collect();
+    Some(doc_text::words(&entry.join(" ")))
 }
 
 #[cfg(unix)]
