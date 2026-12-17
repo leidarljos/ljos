@@ -3505,7 +3505,7 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
                 _ => false,
             };
             let dashed = if empty {
-                dash_after_value_flag(&args)
+                dash_after_value_flag(err, &args)
             } else {
                 None
             };
@@ -4842,10 +4842,16 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
 /// `--body=--hello` gives the flag that value.
 /// A short word, as in `ljos log --seat -x`, keeps the flag line.
 fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let at = args.iter().position(|arg| arg == typed)?;
+    dash_value_line_at(at, args, here)
+}
+
+/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+    let typed = args.get(at)?;
     if !typed.starts_with("--") {
         return None;
     }
-    let at = args.iter().position(|arg| arg == typed)?;
     let flag = args[..at].last()?;
     if args[..at].iter().any(|arg| arg == "--") {
         return None;
@@ -4862,18 +4868,19 @@ fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<St
 
 /// clap's empty invalid value: the next word was a flag, as in
 /// `ljos file -p demo --body --json title`.
+/// The flag is the one clap names, so a switch before it, as in
+/// `ljos file --top --body --json title`, is passed over.
 /// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
 /// error stays.
-fn dash_after_value_flag(args: &[String]) -> Option<String> {
-    let at = args.windows(2).position(|pair| {
-        pair[0].starts_with("--")
-            && !pair[0].contains('=')
-            && pair[1].starts_with("--")
-            && pair[1] != "--"
-    })?;
-    let typed = &args[at + 1];
-    let here = words_at(&command_words(args, typed));
-    dash_value_line(typed, args, &here)
+fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
+    let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
+    let named = named.split_whitespace().next()?;
+    let at = args
+        .windows(2)
+        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
+        + 1;
+    let here = words_at(&command_words(args, &args[at]));
+    dash_value_line_at(at, args, &here)
 }
 
 fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {

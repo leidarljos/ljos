@@ -1298,3 +1298,24 @@ fn a_bare_separator_after_body_keeps_clap() {
         assert!(!said.contains("ljos: file read"), "{said}");
     }
 }
+
+/// A switch before `--body`, or an earlier copy of the dash word, keeps the
+/// joined-form line for the flag clap names.
+#[test]
+fn a_switch_before_body_keeps_the_joined_form() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--top", "--body", "--json", "title"][..],
+        &["file", "-p", "demo", "--json", "--body", "--json", "title"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: file read --json as a flag, so write `--body=--json` to give --body that value.",
+            "{said}"
+        );
+    }
+}
