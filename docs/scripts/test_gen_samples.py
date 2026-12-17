@@ -92,7 +92,7 @@ class ReplaceRegionTests(unittest.TestCase):
     BEGIN = "# BEGIN ljos-sample doctor"
     END = "# END ljos-sample doctor"
 
-    def test_a_stray_end_above_a_good_block_is_accepted(self) -> None:
+    def test_a_good_block_below_a_stray_end_is_replaced(self) -> None:
         text = f"{self.END}\nintro\n{self.BEGIN}\nold\n{self.END}\ntail\n"
         want = f"{self.END}\nintro\n{self.BEGIN}\nnew\n{self.END}\ntail\n"
         self.assertEqual(replace_region(text, self.BEGIN, self.END, "new\n"), want)
