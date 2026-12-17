@@ -5928,6 +5928,7 @@ fn settle_from_rows(
 }
 
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
+    // clap took the `--` that opened the text. A `--` after it is text.
     let text = rest.join(" ");
     if text.trim().is_empty() {
         // A usage error, as an empty `remember`, `prefer` or `search` is.
@@ -9186,11 +9187,13 @@ fn run_command() -> Result<()> {
                 // only for a short bound. The tracker prints `{id}: noted`
                 // and nothing else is added to that confirmation: a second
                 // `noted on` line used to follow it.
-                let captured = ljos_cli::run_for(
-                    "vissue",
-                    &["note", &issue, &text],
-                    ljos_cli::tracker_verb_wait(),
-                )?;
+                // Text that starts with a dash goes after `--`, so vissue
+                // does not read it as a flag.
+                let guard: &[&str] = if text.starts_with('-') { &["--"] } else { &[] };
+                let mut argv = vec!["note", issue.as_str()];
+                argv.extend(guard);
+                argv.push(text.as_str());
+                let captured = ljos_cli::run_for("vissue", &argv, ljos_cli::tracker_verb_wait())?;
                 ljos_cli::say_raw!("{}", captured.stderr);
                 warn_other_sitting(&issue, quiet, inferred, false);
                 let mut said = format!("{issue}: noted\n");

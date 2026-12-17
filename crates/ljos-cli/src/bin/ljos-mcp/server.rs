@@ -2361,6 +2361,55 @@ fn habitat_as(bin: &str, args: &[&str], identity: Option<&str>) -> Result<Json<S
         .map_err(refused)
 }
 
+/// The `ljos file` argv for one `ljos_file` call.
+///
+/// A value the caller wrote is joined to its flag, and the title follows
+/// `--`, so a word that starts with a dash reaches `ljos file` as written,
+/// as `ljos file` hands it on to vissue. The project and the type are checked
+/// names, so they stay apart.
+fn file_argv(args: FileArgs, kind: Option<String>) -> Vec<String> {
+    let checked = kind.is_some();
+    let mut argv: Vec<String> = vec!["file".into()];
+    if args.top {
+        argv.push("--top".into());
+    }
+    if args.encrypt {
+        argv.push("--encrypt".into());
+    }
+    if let Some(v) = args.parent {
+        argv.push(format!("--parent={v}"));
+    }
+    if let Some(v) = args.project {
+        argv.push("-p".into());
+        argv.push(v);
+    }
+    if let Some(v) = kind {
+        argv.push("-t".into());
+        argv.push(v);
+    }
+    for (flag, value) in [
+        ("--tags", args.tags),
+        ("--priority", args.priority),
+        ("--body", args.body),
+        ("--scope", args.scope),
+    ] {
+        if let Some(v) = value {
+            argv.push(format!("{flag}={v}"));
+        }
+    }
+    // The type was settled by the caller; the child does not read the
+    // tracker for it again.
+    if checked {
+        argv.push("--type-checked".into());
+    }
+    if !args.options.is_empty() {
+        argv.push(format!("--options={}", args.options.join(",")));
+    }
+    argv.push("--".into());
+    argv.push(args.title);
+    argv
+}
+
 /// A message to one seat, or to a group.
 #[derive(Deserialize, JsonSchema)]
 pub struct SendMailArgs {
@@ -3088,38 +3137,10 @@ impl LjosServer {
                 return Ok(Json(Said { text, aside: None }));
             }
         }
-        let checked = kind.is_some();
-        let mut argv: Vec<String> = vec!["file".into(), args.title];
-        if args.top {
-            argv.push("--top".into());
-        }
-        if args.encrypt {
-            argv.push("--encrypt".into());
-        }
-        for (flag, value) in [
-            ("--parent", args.parent),
-            ("-p", args.project),
-            ("-t", kind),
-            ("--tags", args.tags),
-            ("--priority", args.priority),
-            ("--body", args.body),
-            ("--scope", args.scope),
-        ] {
-            if let Some(v) = value {
-                argv.push(flag.into());
-                argv.push(v);
-            }
-        }
-        // The type was settled above; the child does not read the tracker
-        // for it again.
-        if checked {
-            argv.push("--type-checked".into());
-        }
         if !args.options.is_empty() {
             ljos_cli::options_line(&args.options).map_err(refused)?;
-            argv.push("--options".into());
-            argv.push(args.options.join(","));
         }
+        let argv = file_argv(args, kind);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         habitat("ljos", &refs).map_err(|e| {
             if e.message.contains("no project: name one with -p") {
@@ -3174,16 +3195,20 @@ impl LjosServer {
         };
         let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), "--from".into(), from];
-        for (flag, value) in [
-            ("-p", args.project),
-            ("--parent", args.parent),
-            ("-t", kind),
-            ("--tags", args.tags),
-            ("--priority", args.priority),
-        ] {
+        if let Some(v) = args.project {
+            argv.push("-p".into());
+            argv.push(v);
+        }
+        if let Some(v) = args.parent {
+            argv.push(format!("--parent={v}"));
+        }
+        if let Some(v) = kind {
+            argv.push("-t".into());
+            argv.push(v);
+        }
+        for (flag, value) in [("--tags", args.tags), ("--priority", args.priority)] {
             if let Some(v) = value {
-                argv.push(flag.into());
-                argv.push(v);
+                argv.push(format!("{flag}={v}"));
             }
         }
         if checked {
@@ -3245,11 +3270,10 @@ impl LjosServer {
             .await
             .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?
             .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            let mut argv: Vec<String> = vec!["note".into(), issue, "--file".into(), file.into()];
+            let mut argv: Vec<String> = vec!["note".into(), issue, format!("--file={file}")];
             for (flag, value) in [("--title", &args.title), ("--kind", &args.kind)] {
                 if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-                    argv.push(flag.into());
-                    argv.push(v.into());
+                    argv.push(format!("{flag}={v}"));
                 }
             }
             return ljos_cli::tool_bound::blocking(move || {
@@ -3297,7 +3321,7 @@ impl LjosServer {
                         );
                         Ok(Json(kept))
                     }
-                    None => habitat("ljos", &["note", &issue, &note]),
+                    None => habitat("ljos", &["note", &issue, "--", &note]),
                 })
                 .await
                 .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?
@@ -8966,6 +8990,204 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(
             at.is_some() && flag.is_some() && at < flag,
             "settled type {spelling:?} is not followed by --type-checked: {line}"
+        );
+    }
+
+    fn file_args(title: &str) -> FileArgs {
+        FileArgs {
+            title: title.to_string(),
+            parent: None,
+            top: false,
+            project: None,
+            kind: None,
+            tags: None,
+            priority: None,
+            body: None,
+            options: Vec::new(),
+            encrypt: false,
+            scope: None,
+        }
+    }
+
+    /// Put a `ljos` on PATH that logs one argument per line and ends each
+    /// call with `call-end`. Returns the log.
+    fn argv_logger(dir: &std::path::Path) -> std::path::PathBuf {
+        let log = dir.join("argv.log");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        ljos_cli::install_executable(
+            &bin.join("ljos"),
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{log}'\n\
+                 echo call-end >> '{log}'\nexit 0\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // SAFETY: the caller holds the process lock and a RestoreEnv for PATH.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+        log
+    }
+
+    /// A value is joined to its flag, so one that starts with a dash is
+    /// not read as a flag of `ljos file`.
+    #[test]
+    fn file_argv_joins_each_value_to_its_flag() {
+        let _process = crate::process_lock();
+        let argv = file_argv(
+            FileArgs {
+                parent: Some("--up".to_string()),
+                project: Some("demo".to_string()),
+                tags: Some("-odd,ok".to_string()),
+                priority: Some("B".to_string()),
+                body: Some("--hello world".to_string()),
+                scope: Some("--wide".to_string()),
+                options: vec!["A".to_string(), "--B".to_string()],
+                ..file_args("t")
+            },
+            Some("bug".to_string()),
+        );
+        assert_eq!(
+            argv,
+            [
+                "file",
+                "--parent=--up",
+                "-p",
+                "demo",
+                "-t",
+                "bug",
+                "--tags=-odd,ok",
+                "--priority=B",
+                "--body=--hello world",
+                "--scope=--wide",
+                "--type-checked",
+                "--options=A,--B",
+                "--",
+                "t"
+            ]
+        );
+    }
+
+    /// The title is the last word, after `--`.
+    #[test]
+    fn file_argv_puts_the_title_after_the_separator() {
+        let _process = crate::process_lock();
+        let argv = file_argv(file_args("--force the deploy"), None);
+        assert_eq!(argv, ["file", "--", "--force the deploy"]);
+        let argv = file_argv(
+            FileArgs {
+                top: true,
+                ..file_args("-x")
+            },
+            None,
+        );
+        assert_eq!(argv, ["file", "--top", "--", "-x"]);
+    }
+
+    /// `ljos_note` runs `ljos note` with the text after `--` and joins
+    /// the long note's file, title and kind to their flags.
+    #[tokio::test]
+    async fn note_tool_hands_dash_words_to_ljos_as_written() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = argv_logger(dir.path());
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let note =
+            |text: &str, file: Option<&str>, title: Option<&str>, kind: Option<&str>| NoteArgs {
+                issue: "demo-a1b2".to_string(),
+                text: text.to_string(),
+                file: file.map(str::to_string),
+                title: title.map(str::to_string),
+                kind: kind.map(str::to_string),
+            };
+        let short = server
+            .ljos_note(Parameters(note(
+                "--tried a longer timeout",
+                None,
+                None,
+                None,
+            )))
+            .await;
+        if let Err(err) = short {
+            panic!("ljos_note: {err}");
+        }
+        let long = server
+            .ljos_note(Parameters(note(
+                "",
+                Some("LAND.md"),
+                Some("--second try"),
+                Some("land"),
+            )))
+            .await;
+        if let Err(err) = long {
+            panic!("ljos_note --file: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "note",
+                "demo-a1b2",
+                "--",
+                "--tried a longer timeout",
+                "call-end",
+                "note",
+                "demo-a1b2",
+                "--file=LAND.md",
+                "--title=--second try",
+                "--kind=land",
+                "call-end"
+            ]
+        );
+    }
+
+    /// `ljos_file_from` joins the parent, the tags and the priority to
+    /// their flags.
+    #[tokio::test]
+    async fn file_from_tool_joins_parent_tags_and_priority() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = argv_logger(dir.path());
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "title".to_string(),
+            serde_json::Value::String("Sweep the floor".to_string()),
+        );
+        let many = server
+            .ljos_file_from(Parameters(FileFromArgs {
+                rows: vec![row],
+                path: None,
+                project: Some("demo".to_string()),
+                parent: Some("--up".to_string()),
+                kind: None,
+                tags: Some("-odd,ok".to_string()),
+                priority: Some("B".to_string()),
+            }))
+            .await;
+        if let Err(err) = many {
+            panic!("ljos_file_from: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines[..2], ["file", "--from"], "{written}");
+        assert_eq!(
+            lines[3..],
+            [
+                "-p",
+                "demo",
+                "--parent=--up",
+                "--tags=-odd,ok",
+                "--priority=B",
+                "call-end"
+            ],
+            "{written}"
         );
     }
 }

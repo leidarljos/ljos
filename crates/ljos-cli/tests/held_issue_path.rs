@@ -288,7 +288,7 @@ fn a_held_alias_files_under_the_id_on_disk() {
     let creates = seat.creates();
     assert_eq!(creates.len(), 1, "{creates:?}");
     assert!(
-        creates[0].contains("-p hle-mm ") && creates[0].contains("--parent Software/hle-mm-yled"),
+        creates[0].contains("-p hle-mm ") && creates[0].contains("--parent=Software/hle-mm-yled"),
         "{creates:?}"
     );
 }

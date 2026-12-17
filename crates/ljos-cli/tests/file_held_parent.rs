@@ -110,7 +110,7 @@ fn a_held_issue_is_named_when_the_file_lands_under_it() {
     let creates = seat.creates();
     assert_eq!(creates.len(), 1, "{creates:?}");
     assert!(
-        creates[0].starts_with("vissue create -p eb-stack --parent eb-stack-hqqx"),
+        creates[0].starts_with("vissue create -p eb-stack --parent=eb-stack-hqqx"),
         "{creates:?}"
     );
     assert!(err.contains("eb-stack-hqqx"), "{err}");

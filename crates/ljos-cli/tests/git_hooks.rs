@@ -242,15 +242,20 @@ def rewrite(iid, state):
 if cmd == "create":
     proj, title, i = "agent", "agent work", 0
     while i < len(rest):
-        if rest[i] in ("-p", "--parent", "-t", "--tags", "--priority", "--body") and i + 1 < len(rest):
-            if rest[i] == "-p":
+        word = rest[i]
+        flags = ("-p", "--parent", "-t", "--tags", "--priority", "--body", "--scope")
+        if word in flags and i + 1 < len(rest):
+            if word == "-p":
                 proj = rest[i + 1]
             i += 2
             continue
-        if rest[i] == "-q":
+        if word == "-q" or word == "--":
             i += 1
             continue
-        title = rest[i]
+        if word.startswith("--") and "=" in word:
+            i += 1
+            continue
+        title = word
         i += 1
     seq = root / ".seq"
     n = int(seq.read_text()) + 1 if seq.exists() else 1

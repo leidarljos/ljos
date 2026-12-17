@@ -45257,6 +45257,54 @@ pub fn file_issue(
     )
 }
 
+/// The `vissue create` argv for one filed ticket.
+///
+/// A value a person wrote is joined to its flag, and the title follows
+/// `--`, so a word that starts with a dash reaches vissue as written. The
+/// project and the type are checked names, so they stay apart.
+#[allow(clippy::too_many_arguments)]
+fn create_argv(
+    project: &str,
+    parent: Option<&str>,
+    kind: Option<&str>,
+    tags: Option<&str>,
+    priority: Option<&str>,
+    body: Option<&str>,
+    title: &str,
+    quiet: bool,
+    encrypt: bool,
+    scope: Option<&str>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["create".into(), "-p".into(), project.to_string()];
+    if encrypt {
+        argv.push("--encrypt".into());
+    }
+    if let Some(s) = scope {
+        argv.push(format!("--scope={s}"));
+    }
+    if let Some(v) = parent {
+        argv.push(format!("--parent={v}"));
+    }
+    if let Some(v) = kind {
+        argv.push("-t".into());
+        argv.push(v.to_string());
+    }
+    for (flag, value) in [("--tags", tags), ("--priority", priority), ("--body", body)] {
+        if let Some(v) = value {
+            argv.push(format!("{flag}={v}"));
+        }
+    }
+    // vissue's `-q` is a flag, so it stays ahead of `--`.
+    // `ljos file -q` prints the id itself and never sets `quiet`.
+    if quiet {
+        argv.push("-q".into());
+    }
+    // The word after `--` is the title, even when that word starts with a dash.
+    argv.push("--".into());
+    argv.push(title.to_string());
+    argv
+}
+
 /// [`file_issue`] with optional per-ticket encryption (`--encrypt`) and
 /// recipient scope (`--scope`).
 #[allow(clippy::too_many_arguments)]
@@ -45275,37 +45323,9 @@ pub fn file_issue_with_encryption(
     scope: Option<&str>,
 ) -> Result<(String, String, String, Result<String>)> {
     let project = project_name(project).map_err(anyhow::Error::msg)?;
-    let mut argv: Vec<String> = vec!["create".into(), "-p".into(), project.clone()];
-    if encrypt {
-        argv.push("--encrypt".into());
-    }
-    if let Some(s) = scope {
-        argv.push("--scope".into());
-        argv.push(s.to_string());
-    }
-    for (flag, value) in [
-        ("--parent", parent),
-        ("-t", kind),
-        ("--tags", tags),
-        ("--priority", priority),
-    ] {
-        if let Some(v) = value {
-            argv.push(flag.into());
-            argv.push(v.to_string());
-        }
-    }
-    // A body can start with a dash, so it is joined to its flag.
-    if let Some(v) = body {
-        argv.push(format!("--body={v}"));
-    }
-    // vissue's `-q` is a flag, so it stays ahead of `--`.
-    // `ljos file -q` prints the id itself and never sets `quiet`.
-    if quiet {
-        argv.push("-q".into());
-    }
-    // The word after `--` is the title, even when that word starts with a dash.
-    argv.push("--".into());
-    argv.push(title.to_string());
+    let argv = create_argv(
+        &project, parent, kind, tags, priority, body, title, quiet, encrypt, scope,
+    );
     let said = match run_captured_within("vissue", &argv, Some(agent), tracker_verb_wait()) {
         Ok(said) => said,
         Err(err)
@@ -64758,7 +64778,11 @@ fn check_vissue_note(bin: &str, args: &[impl AsRef<str>]) -> Result<()> {
         return Ok(());
     }
     let issue = args[1].as_ref();
-    let text: Vec<&str> = args[2..].iter().map(AsRef::as_ref).collect();
+    let mut text: Vec<&str> = args[2..].iter().map(AsRef::as_ref).collect();
+    // A `--` ahead of the text is not part of the note.
+    if text.first() == Some(&"--") {
+        text.remove(0);
+    }
     check_note_size(issue, &text.join(" "))
 }
 
@@ -73527,6 +73551,66 @@ mod tests {
         assert!(super::check_vissue_note("vissue", &["show", "proj-1", &payload]).is_ok());
         assert!(super::check_vissue_note("claimdag", &["note", "proj-1", &payload]).is_ok());
         assert!(super::check_vissue_note("vissue", &["note", "proj-1", "plain"]).is_ok());
+    }
+
+    /// A value is joined to its flag and the title follows `--`, so a word
+    /// that starts with a dash reaches `vissue create` as written.
+    #[test]
+    fn create_argv_joins_each_free_text_value_to_its_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let argv = super::create_argv(
+            "demo",
+            Some("demo-1"),
+            Some("bug"),
+            Some("-wip,ok"),
+            Some("B"),
+            Some("--hello"),
+            "--force the deploy",
+            true,
+            true,
+            Some("--wide"),
+        );
+        assert_eq!(
+            argv,
+            [
+                "create",
+                "-p",
+                "demo",
+                "--encrypt",
+                "--scope=--wide",
+                "--parent=demo-1",
+                "-t",
+                "bug",
+                "--tags=-wip,ok",
+                "--priority=B",
+                "--body=--hello",
+                "-q",
+                "--",
+                "--force the deploy"
+            ]
+        );
+    }
+
+    /// The `--` that guards a note written with a leading dash is not
+    /// counted against the cap.
+    #[test]
+    fn a_separator_before_the_note_text_is_not_counted_in_its_size() {
+        let _env_read = crate::test_env_read_lock();
+        let at_cap = [
+            "a".repeat(1023),
+            "a".repeat(1023),
+            "a".repeat(1023),
+            "a".repeat(1024),
+        ]
+        .join("\n");
+        assert_eq!(at_cap.len(), super::NOTE_MAX_BYTES);
+        let plain = ["note", "proj-1", at_cap.as_str()];
+        assert!(super::check_vissue_note("vissue", &plain).is_ok());
+        let guarded = ["note", "proj-1", "--", at_cap.as_str()];
+        assert!(super::check_vissue_note("vissue", &guarded).is_ok());
+        let over = format!("{at_cap}a");
+        let guarded_over = ["note", "proj-1", "--", over.as_str()];
+        assert!(super::check_vissue_note("vissue", &guarded_over).is_err());
     }
 
     /// Whether no process holds the flock on `path`. A missing file is

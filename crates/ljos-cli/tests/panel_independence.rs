@@ -112,6 +112,11 @@ elif cmd == "create":
     title = args[-1] if args else ""
     if "--parent" in args:
         parent = args[args.index("--parent") + 1]
+    else:
+        for item in args:
+            if item.startswith("--parent="):
+                parent = item[len("--parent="):]
+                break
     if "--body" in args:
         body = args[args.index("--body") + 1]
     else:

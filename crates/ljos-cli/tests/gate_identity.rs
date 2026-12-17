@@ -3500,6 +3500,14 @@ cmd = a[0] if a else ""
 pos = [x for x in a[1:] if not x.startswith("-")]
 def save():
     json.dump(s, open(st, "w"))
+def flag_value(name):
+    if name in a:
+        return a[a.index(name) + 1]
+    prefix = name + "="
+    for item in a:
+        if item.startswith(prefix):
+            return item[len(prefix):]
+    return None
 if cmd == "--version":
     print("vissue 99.0.0")
 elif cmd == "show":
@@ -3513,7 +3521,7 @@ elif cmd == "claim":
 elif cmd == "create":
     s["n"] += 1
     i = f"proj-c{s['n']:03d}"
-    parent = a[a.index("--parent") + 1] if "--parent" in a else None
+    parent = flag_value("--parent")
     s["created"].append({"id": i, "argv": a, "agent": os.environ.get("VISSUE_AGENT", "")})
     s["cards"][i] = {"id": i, "title": a[-2] if a[-1] == "-q" else a[-1], "state": "TODO", "parent": parent}
     save(); print(i)
