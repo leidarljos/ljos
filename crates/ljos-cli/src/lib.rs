@@ -69603,23 +69603,63 @@ mod tests {
         );
     }
 
-    /// Read `cmd_name` events from a git trace2 file in the order git wrote them.
-    fn git_trace_cmd_names(path: &std::path::Path) -> Vec<String> {
+    /// One git process a trace2 file recorded: its `cmd_name` and the argv it started with.
+    struct TracedGit {
+        name: String,
+        argv: Vec<String>,
+    }
+
+    /// Read the git processes from a git trace2 file in the order git wrote them.
+    fn git_trace_processes(path: &std::path::Path) -> Vec<TracedGit> {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        let mut names = Vec::new();
+        let mut argvs = std::collections::HashMap::new();
+        let mut processes = Vec::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
-            if value.get("event").and_then(|item| item.as_str()) != Some("cmd_name") {
-                continue;
-            }
-            let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
+            let Some(sid) = value.get("sid").and_then(|item| item.as_str()) else {
                 continue;
             };
-            names.push(name.to_string());
+            match value.get("event").and_then(|item| item.as_str()) {
+                Some("start") => {
+                    let argv: Vec<String> = value
+                        .get("argv")
+                        .and_then(|item| item.as_array())
+                        .map(|items| {
+                            let words = items.iter().filter_map(|item| item.as_str());
+                            words.map(str::to_string).collect()
+                        })
+                        .unwrap_or_default();
+                    argvs.insert(sid.to_string(), argv);
+                }
+                Some("cmd_name") => {
+                    let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
+                        continue;
+                    };
+                    processes.push(TracedGit {
+                        name: name.to_string(),
+                        argv: argvs.remove(sid).unwrap_or_default(),
+                    });
+                }
+                _ => {}
+            }
         }
-        names
+        processes
+    }
+
+    /// The `git commit` that commits `.gitattributes`, as against any other commit a drain runs.
+    /// `stage_attributes` in `tracker_push.rs` ends its argv with that path.
+    fn is_attributes_commit(git: &TracedGit) -> bool {
+        git.name == "commit" && git.argv.last().is_some_and(|arg| arg == ".gitattributes")
+    }
+
+    /// Whether a git command reads a remote.
+    fn reads_a_remote(name: &str) -> bool {
+        matches!(
+            name,
+            "fetch" | "fetch-pack" | "clone" | "ls-remote" | "pull"
+        )
     }
 
     /// Build the bare remote, the queued note and the upload-pack stub the drain order tests share.
@@ -69742,8 +69782,11 @@ mod tests {
         (root, remote)
     }
 
+    /// A drain commits `.gitattributes` before it fetches.
+    /// The live stall test now commits that file in its setup, so it no longer holds this order.
     /// The stub covers fetches through `origin` and records the attribute commits each one saw.
-    /// The trace covers any `fetch`, `ls-remote` or `pull`, including a fetch of a raw URL.
+    /// The trace covers any `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
+    /// including one of a raw URL, and orders them against the `.gitattributes` commit.
     /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
     #[test]
     fn a_drain_commits_the_attributes_before_it_fetches() {
@@ -69797,19 +69840,16 @@ mod tests {
             lines.iter().all(|line| line.trim() == "1"),
             "a fetch through `origin` ran before the commit: {log}"
         );
-        let names = git_trace_cmd_names(&trace);
-        let order = names.join(" ");
-        let commit_at = names.iter().position(|name| name == "commit");
-        let Some(commit_at) = commit_at else {
-            panic!("the trace has no commit: {order}");
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        let Some(commit_at) = traced.iter().position(is_attributes_commit) else {
+            panic!("the trace has no commit of `.gitattributes`: {order}");
         };
-        if let Some(fetch_at) = names
-            .iter()
-            .position(|name| matches!(name.as_str(), "fetch" | "ls-remote" | "pull"))
-        {
+        if let Some(fetch_at) = traced.iter().position(|git| reads_a_remote(&git.name)) {
             assert!(
                 commit_at < fetch_at,
-                "the trace shows a fetch before the commit: {order}"
+                "the trace shows a fetch before the `.gitattributes` commit: {order}"
             );
         }
         let shown = git_cmd()
@@ -69834,7 +69874,8 @@ mod tests {
 
     /// A setup error stops the push before the drain fetches.
     /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
-    /// The trace covers a fetch or `ls-remote` of a raw URL, which the stub never sees.
+    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull` of a raw URL,
+    /// which the stub never sees.
     #[test]
     fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
         let _env_read = crate::test_env_read_lock();
@@ -69883,13 +69924,12 @@ mod tests {
             log.trim().is_empty(),
             "a fetch ran after the attributes commit failed: {log}"
         );
-        let names = git_trace_cmd_names(&trace);
-        let order = names.join(" ");
-        assert!(!names.is_empty(), "the trace recorded no git process");
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        assert!(!traced.is_empty(), "the trace recorded no git process");
         assert!(
-            !names
-                .iter()
-                .any(|name| matches!(name.as_str(), "fetch" | "ls-remote" | "pull")),
+            !traced.iter().any(|git| reads_a_remote(&git.name)),
             "the trace shows a fetch after the attributes commit failed: {order}"
         );
         let after = main_at("after");
