@@ -188,6 +188,7 @@ jobs:
       # A missing age-keygen, emacs, packsetd or vissue skips unless this is set,
       # so this job cannot pass a test that did not run.
       - name: Workspace tests
+        id: tests
         env:
           LJOS_TEST_REQUIRE_TOOLS: "1"
         run: |
@@ -203,10 +204,10 @@ jobs:
           fi
           git config --local --list > "${{ runner.temp }}/git-config-after"
           diff -u "${{ runner.temp }}/git-config-before" "${{ runner.temp }}/git-config-after"
-      # Run unless the job was cancelled, including after a failed
-      # Workspace tests step. The check does not read the test result.
+      # Run after a passing or a failing Workspace tests step, and not
+      # when that step was skipped or the job was cancelled.
       - name: MCP tool list size
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           set -euo pipefail
           python3 -m venv "${{ runner.temp }}/tok"
