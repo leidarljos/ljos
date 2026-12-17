@@ -41,9 +41,9 @@ runner above the shell it says the person's git is not gated.
 .. code:: text
 
    $ ljos --version
-   ljos 1.2.1
+   ljos 1.2.2
    $ ljos doctor --all
-   ok  ljos    /path/to/ljos  1.2.1  crates.io (cached) 1.2.1
+   ok  ljos    /path/to/ljos  1.2.2  crates.io (cached) 1.2.2
 
 .. END ljos-sample doctor
 
