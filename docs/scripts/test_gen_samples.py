@@ -3,7 +3,14 @@
 import re
 import unittest
 
-from gen_samples import ROOT, ljos_version, listening_port, unwrap_breaks, version_regions
+from gen_samples import (
+    ROOT,
+    ljos_version,
+    listening_port,
+    replace_region,
+    unwrap_breaks,
+    version_regions,
+)
 
 DOCS_PAGES = ("docs/orgmode/*.org", "docs/source/*.rst")
 _BEGIN = re.compile(r"^(#|\.\.) BEGIN ljos-sample (doctor|help)$", re.MULTILINE)
@@ -79,6 +86,30 @@ class MarkerPairTests(unittest.TestCase):
 
     def test_a_begin_with_no_end_makes_no_pair(self) -> None:
         self.assertEqual(marker_pairs(f"{self.RST[0]}\nbody\n"), [])
+
+
+class ReplaceRegionTests(unittest.TestCase):
+    BEGIN = "# BEGIN ljos-sample doctor"
+    END = "# END ljos-sample doctor"
+
+    def test_a_stray_end_above_a_good_block_is_accepted(self) -> None:
+        text = f"{self.END}\nintro\n{self.BEGIN}\nold\n{self.END}\ntail\n"
+        want = f"{self.END}\nintro\n{self.BEGIN}\nnew\n{self.END}\ntail\n"
+        self.assertEqual(replace_region(text, self.BEGIN, self.END, "new\n"), want)
+
+    def test_an_end_only_before_its_begin_is_missing(self) -> None:
+        text = f"{self.END}\nbody\n{self.BEGIN}\nold\n"
+        with self.assertRaises(SystemExit):
+            replace_region(text, self.BEGIN, self.END, "new\n")
+
+    def test_a_begin_with_no_end_is_missing(self) -> None:
+        with self.assertRaises(SystemExit):
+            replace_region(f"{self.BEGIN}\nold\n", self.BEGIN, self.END, "new\n")
+
+    def test_an_end_with_no_begin_is_missing(self) -> None:
+        text = f"#+title: Check\n\nProse above the sample.\n{self.END}\ntail\n"
+        with self.assertRaises(SystemExit):
+            replace_region(text, self.BEGIN, self.END, "new\n")
 
 
 class VersionRegionsTests(unittest.TestCase):

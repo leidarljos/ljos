@@ -32,6 +32,10 @@ European Environment for Scientific Software Installations (EESSI).
 
 - A seat line keeps a note line that a writer outside the issues lock
   appends while the seat line replaces the board.
+  A board that ends inside a character no longer loses the seat line.
+- Treat a non-issue `:PARENT:` (such as a design-doc Org heading ID) as
+  having no workflow skeleton run so ordinary tickets finish cleanly while
+  signoff steps stay blocked.
 - The mail words hint writes `ljos send SEAT TEXT` and
   `ljos send --group NAME TEXT`, as the help and the how-to do.
 - The reference page names the mail words under unknown words.
@@ -93,6 +97,10 @@ European Environment for Scientific Software Installations (EESSI).
   slow runner.
 - The read-back tests now fail when the tool bound or the retry clock
   stops capping the read.
+- The docs sample writer looks for a region's end marker only after its
+  begin marker, so a stray end line above a block no longer stops it.
+- The docs sample writer tests also pin that an end marker with no begin
+  marker stops the writer.
 
 
 ## 1.2.2 (2026-12-16)
