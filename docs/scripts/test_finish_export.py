@@ -24,7 +24,8 @@ class FinishExportTests(unittest.TestCase):
         prose = (
             "A plan is how a seat opens a day's work: one parent, an ordered checklist, "
             "and the next unfinished item. "
-            "This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. "
+            "This page installs ljos, stores a lesson, opens that plan, "
+            "and puts a second seat on a ticket. "
             "It describes ljos 0.46.0."
         )
         self.assertGreater(len(prose), 220)
@@ -133,7 +134,8 @@ class SampleVersionTests(unittest.TestCase):
 
     def test_a_bump_leaves_a_current_sample_as_it_is(self) -> None:
         current = self.page("9.9.9", "9.9.9")
-        self.assertEqual(ljos_version.sample_versions(current, self.BEGIN, self.END, "9.9.9"), current)
+        bumped = ljos_version.sample_versions(current, self.BEGIN, self.END, "9.9.9")
+        self.assertEqual(bumped, current)
 
     def test_a_bumped_page_passes_the_version_check(self) -> None:
         want = _crate_version()
@@ -199,7 +201,9 @@ class SampleVersionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "9.9.9"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "9.9.9"\n', encoding="utf-8"
+            )
             for name, begin, end in ljos_version.SAMPLE_REGIONS:
                 page = root / name
                 page.parent.mkdir(parents=True, exist_ok=True)
