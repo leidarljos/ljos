@@ -5,6 +5,7 @@
 # files stay banned.
 allow = [
     "vissue ",
+    " vissue\n",
     "vissue:",
     "claude",
     "codex",

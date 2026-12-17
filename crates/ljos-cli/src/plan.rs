@@ -32,6 +32,28 @@ pub fn open_plan(
     items: &[String],
     top: bool,
 ) -> Result<Opened> {
+    open_plan_with_mode(project, title, items, top, false)
+}
+
+/// File `title` and `items` in one tracker commit, optionally omitting `:ORDERED: t`.
+///
+/// When `parallel` is `false`, the parent carries `:ORDERED: t` so children
+/// run in sequence. When `parallel` is `true`, the parent keeps the `plan`
+/// tag without `:ORDERED: t`, so independent items may run in parallel via
+/// `ljos schedule`.
+///
+/// # Errors
+///
+/// No tracker is set up, so the line names `ljos onboard` and nothing is
+/// written. The title or the items are blank, or the tracker cannot be
+/// written.
+pub fn open_plan_with_mode(
+    project: Option<&str>,
+    title: &str,
+    items: &[String],
+    top: bool,
+    parallel: bool,
+) -> Result<Opened> {
     let layout = tracker_layout()?;
     let title = title.trim();
     if title.is_empty() {
@@ -51,7 +73,9 @@ pub fn open_plan(
         crate::file_placement(top, None, Some(project.clone()), held.clone());
     let _held = Batch::enter();
     let parent = create(&layout, &project, title, tracker_parent.as_deref(), "plan")?;
-    mark_ordered(&parent)?;
+    if !parallel {
+        mark_ordered(&parent)?;
+    }
     let mut children = Vec::with_capacity(items.len());
     for item in &items {
         let id = create(&layout, &project, item, Some(parent.as_str()), "checklist")?;
@@ -63,7 +87,7 @@ pub fn open_plan(
         let _ = crate::persist_tracker(id, "filed");
     }
     let committed = crate::flush_tracker_commits();
-    let text = render(&parent, title, &children, &committed);
+    let text = render(&parent, title, &children, &committed, parallel);
     Ok(Opened {
         parent,
         children,
@@ -78,6 +102,17 @@ pub fn open_plan(
 /// The parent is not a ticket, the items are blank, or the tracker cannot
 /// be written.
 pub fn add_items(parent: &str, items: &[String]) -> Result<Opened> {
+    add_items_with_mode(parent, items, false)
+}
+
+/// File `items` under an existing parent, optionally marking the parent as a
+/// parallel plan (omitting `:ORDERED: t` when it is not already a plan).
+///
+/// # Errors
+///
+/// The parent is not a ticket, the items are blank, or the tracker cannot
+/// be written.
+pub fn add_items_with_mode(parent: &str, items: &[String], parallel: bool) -> Result<Opened> {
     let parent = parent.trim();
     if parent.is_empty() {
         bail!("plan: the parent id is empty");
@@ -92,7 +127,11 @@ pub fn add_items(parent: &str, items: &[String]) -> Result<Opened> {
     let title = issue_title(parent).unwrap_or_else(|| parent.to_string());
     let _held = Batch::enter();
     if !is_plan(parent) {
-        mark_ordered(parent)?;
+        if parallel {
+            mark_plan_tag(parent)?;
+        } else {
+            mark_ordered(parent)?;
+        }
     }
     let mut children = Vec::with_capacity(items.len());
     for item in &items {
@@ -103,7 +142,7 @@ pub fn add_items(parent: &str, items: &[String]) -> Result<Opened> {
         let _ = crate::persist_tracker(id, "filed");
     }
     let committed = crate::flush_tracker_commits();
-    let text = render(parent, &title, &children, &committed);
+    let text = render(parent, &title, &children, &committed, parallel);
     Ok(Opened {
         parent: parent.to_string(),
         children,
@@ -354,10 +393,41 @@ fn mark_ordered(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn mark_plan_tag(id: &str) -> Result<()> {
+    let layout = vissue_core::Layout::resolve(None, None)?;
+    let hit = vissue_core::Router::load(layout)
+        .context("plan: the tracker could not be read")?
+        .find_by_id(id)
+        .with_context(|| format!("plan: {id} is not a ticket"))?;
+    let path = hit.path.clone();
+    let project = hit.project.clone();
+    vissue_core::store::with_issues_lock(&path, || {
+        let mut doc = vissue_core::IssueDoc::parse_file(&project, &path)?;
+        let heading = doc
+            .headings
+            .iter_mut()
+            .find(|heading| heading.id == id)
+            .ok_or_else(|| vissue_core::Error::IssueNotFound { id: id.to_string() })?;
+        if !heading.org_tags.iter().any(|tag| tag == "plan") {
+            heading.org_tags.push("plan".to_string());
+        }
+        doc.write()?;
+        Ok(())
+    })
+    .with_context(|| format!("plan: could not mark {id} as a plan"))?;
+    Ok(())
+}
+
 /// The plan at [`Width::FIXED`]. `ljos sitting --plan` drops this `next:`
 /// line from the sitting by comparing whole lines, and the sitting is
 /// built at that width.
-fn render(parent: &str, title: &str, children: &[(String, String)], committed: &str) -> String {
+fn render(
+    parent: &str,
+    title: &str,
+    children: &[(String, String)],
+    committed: &str,
+    parallel: bool,
+) -> String {
     let width = Width::FIXED;
     let mut out = titled(&format!("{parent}  "), title, width);
     for (id, item) in children {
@@ -365,6 +435,9 @@ fn render(parent: &str, title: &str, children: &[(String, String)], committed: &
     }
     if let Some((id, item)) = children.first() {
         out.push_str(&titled(&format!("next: {id}  "), item, width));
+    }
+    if parallel {
+        out.push_str("mode: parallel (run `ljos schedule` to shard waves)\n");
     }
     out.push_str(committed);
     if !out.ends_with('\n') {
@@ -669,6 +742,7 @@ mod tests {
             title,
             &[("day-2".into(), title.into())],
             "tracker: committed\n",
+            false,
         );
         for line in text.lines().filter(|line| !line.starts_with("tracker:")) {
             assert!(line.chars().count() <= crate::scan::COLS, "{line}");
@@ -680,6 +754,41 @@ mod tests {
         assert!(
             blank.ends_with(&format!("{}\n", crate::scan::NO_TITLE)),
             "{blank}"
+        );
+    }
+
+    #[test]
+    fn a_parallel_plan_omits_ordered_and_notes_parallel_mode() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tracker");
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture config outside git hook code"
+        )]
+        std::fs::write(root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::remove_var("ISSUE_ROOT");
+        }
+        let items = ["shard alpha".to_string(), "shard beta".to_string()];
+        let opened = open_plan_with_mode(Some("day"), "Fan out", &items, true, true).unwrap();
+        let board = std::fs::read_to_string(issues_file(&root, "day")).unwrap();
+        assert!(!board.contains(":ORDERED:"), "{board}");
+        assert!(board.contains(":plan:"), "{board}");
+        assert!(
+            opened
+                .text
+                .contains("mode: parallel (run `ljos schedule` to shard waves)"),
+            "{}",
+            opened.text
         );
     }
 }

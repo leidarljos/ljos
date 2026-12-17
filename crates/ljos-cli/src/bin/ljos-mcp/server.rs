@@ -538,21 +538,21 @@ fn line_stays_claimed(line: &str) -> bool {
     line.starts_with("tracker:") && line.contains("stays claimed")
 }
 
-/// A recorded signoff with missing checks, or a decision `--close` with no panel.
+/// A recorded signoff with missing checks, or a close refused before any write.
 ///
 /// A refusal is a line that starts `signoff:` and contains `is missing`,
-/// a line that starts `label panel-incomplete`, or a line that starts
-/// `finish:` and contains `is a decision and holds` together with
-/// `Nothing was written`. The `next:` line leaves the release and the
-/// signoff off.
+/// a policy label line for a close check, or a line that starts `finish:`
+/// together with `Nothing was written`. The `next:` line leaves the release
+/// and the signoff off.
 fn finish_refused(body: &str) -> bool {
     without_single_quotes(body).lines().any(|line| {
         let line = line.trim();
         (line.starts_with("signoff:") && line.contains("is missing"))
             || line.starts_with("label panel-incomplete")
-            || (line.starts_with("finish:")
-                && line.contains("is a decision and holds")
-                && line.contains("Nothing was written"))
+            || line.starts_with("label close-unverified")
+            || line.starts_with("label children-open")
+            || line.starts_with("label workflow-warning")
+            || (line.starts_with("finish:") && line.contains("Nothing was written"))
     })
 }
 
@@ -621,6 +621,7 @@ const SEAT_FREE_TOOLS: &[&str] = &[
     "ljos_recall",
     "ljos_show",
     "ljos_ready",
+    "ljos_schedule",
     "ljos_search",
     "ljos_conflicts",
     "ljos_evidence",
@@ -702,7 +703,7 @@ fn mcp_seat_kind(name: &str) -> ljos_cli::seat_resolve::Kind {
     let verb = name.trim_start_matches("ljos_");
     if matches!(
         verb,
-        "search" | "recall" | "doctor" | "status" | "statusline"
+        "search" | "recall" | "doctor" | "status" | "statusline" | "schedule"
     ) {
         ljos_cli::seat_resolve::Kind::Read
     } else {
@@ -821,14 +822,18 @@ fn finish_close_line(issue: &str, text: &str) -> String {
     {
         return String::new();
     }
-    let why = if lines.iter().any(|line| line_is_unclaimed(line)) {
-        "it is not claimed"
-    } else if lines.iter().any(|line| line_stays_claimed(line)) {
-        "it stays claimed"
-    } else {
-        "ljos_finish does not close a ticket"
-    };
-    format!("ticket {issue} was not closed: {why}\n")
+    if lines.iter().any(|line| line_is_unclaimed(line)) {
+        return format!("ticket {issue} was not closed: it is not claimed\n");
+    }
+    if lines.iter().any(|line| line_stays_claimed(line)) {
+        return format!("ticket {issue} was not closed: it stays claimed\n");
+    }
+    if finish_refused(text) {
+        return format!("ticket {issue} was not closed: close requirements were not met\n");
+    }
+    format!(
+        "ticket {issue} was not closed: pass close=true or run `ljos finish {issue} --close` once a verified deed and settled consensus are in place\n"
+    )
 }
 
 /// Every listed tool accepts `seat`. The handlers ignore the field; the
@@ -1363,6 +1368,38 @@ pub struct ReadyArgs {
     pub all: Option<bool>,
 }
 
+/// Wave scheduling or touched-file scope audit over open tracker tickets.
+#[derive(Deserialize, JsonSchema)]
+pub struct ScheduleArgs {
+    /// Limit the schedule to tickets in one project, such as `kiln`.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Maximum concurrent worker shards per wave. Absent, 4.
+    #[serde(default)]
+    pub workers: Option<usize>,
+    /// Cluster siblings and parents sharing `:PARENT:` into one shard. Absent, true.
+    #[serde(default)]
+    pub group_subtrees: Option<bool>,
+    /// Policy for unscoped open tickets: `warn`, `serialize`, or `project-lock`. Absent, `warn`.
+    #[serde(default)]
+    pub unscoped: Option<String>,
+    /// Fence open tickets against active tracker claims and claim-graph holds. Absent, true.
+    #[serde(default)]
+    pub fence_active: Option<bool>,
+    /// Infer file scopes from title and body path tokens existing under `repo_root` when `:FILES:` is empty.
+    #[serde(default)]
+    pub infer_paths: Option<bool>,
+    /// Repository directory used for `infer_paths` and `audit`. Absent, the server's start directory.
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    /// Audit git-touched paths under `repo_root` against this tracker id's declared `:FILES:` scopes, such as `proj-1a2b`.
+    #[serde(default)]
+    pub audit: Option<String>,
+    /// Print one JSON document instead of aligned plain text.
+    #[serde(default)]
+    pub json: Option<bool>,
+}
+
 /// What every seat did since a time.
 #[derive(Deserialize, JsonSchema)]
 pub struct DigestArgs {
@@ -1627,6 +1664,9 @@ pub struct StartArgs {
     /// Two or more options, written on the filed or claimed issue as `Options: A, B`.
     #[serde(default)]
     pub options: Vec<String>,
+    /// File `items` without `:ORDERED: t` so independent checklist items can run in parallel.
+    #[serde(default)]
+    pub parallel: bool,
 }
 
 /// A shell command to judge before it runs.
@@ -1758,6 +1798,9 @@ pub struct SittingArgs {
     /// Checklist items. With `issue`, children of that ticket. With `plan`, children of the new parent.
     #[serde(default)]
     pub items: Vec<String>,
+    /// File `items` without `:ORDERED: t` so independent checklist items can run in parallel.
+    #[serde(default)]
+    pub parallel: bool,
     /// Your name; a named worker occupies one slot per issue. Absent, this
     /// conversation's holder from the session the runner stamped, under the
     /// seat `LJOS_SEAT` names when it is set, or pass `seat`. The client's
@@ -1794,11 +1837,12 @@ pub struct PlaybookRow {
     pub body: String,
 }
 
-/// A sitting to close. A `close` field is refused. A `checklist` heading
-/// with no recorded signoff step is ticked done. A recorded signoff step
-/// stays TODO until its checks pass. A ticket that is not a checklist
-/// heading stays open until a person, or a seat with the owner's grant,
-/// runs `ljos finish ID --close`.
+/// A sitting to finish, and optionally close when evidence and consensus stand.
+/// A `checklist` heading with no recorded signoff step is ticked done. A
+/// recorded signoff step stays TODO until its checks pass. Pass `close: true`
+/// to close a non-checklist ticket once a verified deed and settled consensus
+/// are in place (or with status `cancelled` when no child is open and ballots
+/// are not split).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishSittingArgs {
@@ -1824,6 +1868,9 @@ pub struct FinishSittingArgs {
     /// The name that holds it. Absent: the runner's seat name.
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Close the ticket as DONE (or CANCELLED with status `cancelled`) once close checks pass: no open children, verified deed for regular done tickets, and settled consensus. Defaults to false.
+    #[serde(default)]
+    pub close: bool,
 }
 
 /// A project whose history calibrates the voters.
@@ -3383,6 +3430,78 @@ impl LjosServer {
     }
 
     #[tool(
+        description = "Call this to plan conflict-free parallel execution waves over open tracker tickets, or pass audit to verify git-touched paths under repo_root against one ticket's declared FILES scopes. Combines BLOCKED_BY and ORDERED dependencies, FILES and TARGET scopes, optional infer_paths disk-path matching, and active tracker and claim-graph holds into worker shards. Pass json true for one JSON document. Read-only.",
+        annotations(
+            title = "Schedule work waves",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn ljos_schedule(
+        &self,
+        Parameters(args): Parameters<ScheduleArgs>,
+    ) -> Result<Json<Said>, McpError> {
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let as_json = args.json.unwrap_or(false);
+            let resolved_root = args
+                .repo_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| ljos_cli::from_start(Path::new(s)));
+            if let Some(issue) = args
+                .audit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let root = resolved_root.unwrap_or_else(|| ljos_cli::from_start(Path::new(".")));
+                let report = ljos_cli::schedule::audit_scope(issue, &root).map_err(refused)?;
+                let text = if as_json {
+                    serde_json::to_string_pretty(&report).map_err(|e| refused(e.into()))?
+                } else {
+                    ljos_cli::schedule::render_audit(&report)
+                };
+                return Ok(Json(Said { text, aside: None }));
+            }
+            let unscoped = match args
+                .unscoped
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => ljos_cli::schedule::parse_unscoped_policy(raw).map_err(refused)?,
+                None => wavesched::UnscopedPolicy::Warn,
+            };
+            let infer_paths = args.infer_paths.unwrap_or(false);
+            let req = ljos_cli::schedule::ScheduleRequest {
+                project: args
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                workers: args.workers.unwrap_or(4),
+                group_subtrees: args.group_subtrees.unwrap_or(true),
+                unscoped,
+                fence_active: args.fence_active.unwrap_or(true),
+                infer_paths,
+                repo_root: resolved_root
+                    .or_else(|| infer_paths.then(|| ljos_cli::from_start(Path::new(".")))),
+            };
+            let report = ljos_cli::schedule::plan(&req).map_err(refused)?;
+            let text = if as_json {
+                serde_json::to_string_pretty(&report).map_err(|e| refused(e.into()))?
+            } else {
+                ljos_cli::schedule::render(&report)
+            };
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("schedule: {e}"), None))?
+    }
+
+    #[tool(
         description = "Call this after ljos_recall when the order of events matters, or when a question is about when: the issue's timeline, one dated list oldest first across the three stores, the tracker's logbook (creation, state changes, claims, notes), the deeds it cites with the time each was produced, and the memories its title activates with the time each was written. Each line carries its age and the gap since the line before; a later line supersedes an earlier one on the same matter. Read-only.",
         annotations(
             title = "Timeline of an issue",
@@ -3570,8 +3689,16 @@ impl LjosServer {
             }
             if !args.items.is_empty() {
                 let opened = match args.issue.as_deref() {
-                    Some(issue) => ljos_cli::plan::add_items(issue, &args.items),
-                    None => ljos_cli::plan::open_plan(None, &args.task, &args.items, false),
+                    Some(issue) => {
+                        ljos_cli::plan::add_items_with_mode(issue, &args.items, args.parallel)
+                    }
+                    None => ljos_cli::plan::open_plan_with_mode(
+                        None,
+                        &args.task,
+                        &args.items,
+                        false,
+                        args.parallel,
+                    ),
                 }
                 .map_err(|e| refused(anyhow::anyhow!(e)))?;
                 ljos_cli::bookkeep::remember_issue(&opened.parent);
@@ -3704,10 +3831,16 @@ impl LjosServer {
                 (issue, String::new())
             } else {
                 let opened = match (args.plan.as_deref(), args.issue.as_deref()) {
-                    (_, Some(issue)) => ljos_cli::plan::add_items(issue, &args.items),
-                    (Some(title), None) => {
-                        ljos_cli::plan::open_plan(None, title, &args.items, false)
+                    (_, Some(issue)) => {
+                        ljos_cli::plan::add_items_with_mode(issue, &args.items, args.parallel)
                     }
+                    (Some(title), None) => ljos_cli::plan::open_plan_with_mode(
+                        None,
+                        title,
+                        &args.items,
+                        false,
+                        args.parallel,
+                    ),
                     (None, None) => {
                         return Err(refused(anyhow::anyhow!(
                             "ljos_sitting: pass plan and items, or an issue"
@@ -3736,7 +3869,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.",
+        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place.",
         annotations(
             title = "Close a sitting",
             read_only_hint = false,
@@ -3769,7 +3902,7 @@ impl LjosServer {
                 LEARN_BETA,
                 &assignee,
                 args.gen,
-                false,
+                args.close,
                 false,
                 TOOL_WIDTH,
             ) {
@@ -4750,8 +4883,8 @@ impl LjosServer {
              Prefer `ljos_sitting` for the whole opening and `ljos_finish` for\n\
              the end of the sitting. Completing a session node leaves the\n\
              ticket open, and `ljos_finish` ticks a `checklist` heading with no recorded signoff step done\n\
-             and leaves any other ticket open until a person, or a seat with\n\
-             the owner's grant, runs `ljos finish ID --close`.\n\
+             and leaves any other ticket open until closed with `close: true` or\n\
+             `ljos finish ID --close` once a verified deed and settled consensus are in place.\n\
              \n\
              By hand, in order:\n\
              \n\
@@ -6278,9 +6411,9 @@ impl ServerHandler for LjosServer {
             // here. A success keeps its answer, including a quiet-graph finish
             // whose local-claim line is already written. A ballot read that runs
             // out of time on this server stays that success and appends the
-            // `ljos learn` line. This server passes `close` false, so the
-            // ticket stays open. The quiet-graph arm and that ballot arm
-            // clear the stored failure before the rest of that finish.
+            // `ljos learn` line. When `close` is false, the ticket stays open.
+            // The quiet-graph arm and that ballot arm clear the stored failure
+            // before the rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,
@@ -6506,18 +6639,24 @@ mod tests {
         );
     }
 
-    /// `close: true` is not a field of this tool. Passing it is an error.
+    /// `close` is accepted on `FinishSittingArgs` and defaults to `false`; unknown fields stay rejected.
     #[test]
-    fn finish_rejects_a_close_field() {
+    fn finish_accepts_close_field_and_defaults_to_false() {
         let _process = crate::process_lock();
+        let closed: FinishSittingArgs =
+            serde_json::from_str(r#"{"issue":"probe-1","close":true}"#).expect("close: true");
+        assert!(closed.close);
+        let default_open: FinishSittingArgs =
+            serde_json::from_str(r#"{"issue":"probe-1"}"#).expect("default close");
+        assert!(!default_open.close);
         let text = match serde_json::from_str::<FinishSittingArgs>(
-            r#"{"issue":"probe-1","close":true}"#,
+            r#"{"issue":"probe-1","bogus":true}"#,
         ) {
             Err(err) => err.to_string(),
-            Ok(_) => panic!("close must not be ignored"),
+            Ok(_) => panic!("unknown field must not be ignored"),
         };
         assert!(
-            text.to_ascii_lowercase().contains("unknown") && text.contains("close"),
+            text.to_ascii_lowercase().contains("unknown") && text.contains("bogus"),
             "{text}"
         );
     }
@@ -6529,12 +6668,19 @@ mod tests {
         let line = finish_close_line("probe-a1b2", open);
         assert_eq!(
             line,
-            "ticket probe-a1b2 was not closed: ljos_finish does not close a ticket\n"
+            "ticket probe-a1b2 was not closed: pass close=true or run `ljos finish probe-a1b2 --close` once a verified deed and settled consensus are in place\n"
         );
         assert!(
             finish_close_line("probe-a1b2", "closed the ticket probe-a1b2 as DONE\n").is_empty()
         );
         assert!(finish_close_line("probe-a1b2", "ticked probe-a1b2\n").is_empty());
+        assert_eq!(
+            finish_close_line(
+                "probe-a1b2",
+                "finish: probe-a1b2 has no cited deed. Nothing was written.\n"
+            ),
+            "ticket probe-a1b2 was not closed: close requirements were not met\n"
+        );
         assert_eq!(
             finish_next_from("ticked probe-a1b2\nnext: day-ef56  pick a default\n"),
             "next: the checklist heading is done; the claim on its parent stays"
@@ -6616,7 +6762,7 @@ ticked day-ord2\n";
 day-ord1 is not claimed and stays TODO, so run `ljos sitting day-ord1`.
 the quote doesn't release the claim
 closed the ticket day-ord1 as DONE
-ticket day-ord1 was not closed: ljos_finish does not close a ticket
+ticket day-ord1 was not closed: pass close=true or run `ljos finish day-ord1 --close` once a verified deed and settled consensus are in place
 tracker git: committed chore; push failed: quoted
 push refused
 still running
@@ -6637,7 +6783,7 @@ tracker git: committed chore(issues): probe; push failed: no upstream\n"
         let close = finish_close_line("day-ord1", &failed);
         assert!(close.contains("was not closed"), "{close}");
         assert!(
-            close.contains("ljos_finish does not close a ticket"),
+            close.contains("close=true") && close.contains("ljos finish day-ord1 --close"),
             "{close}"
         );
 
@@ -7835,7 +7981,7 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         let tools = LjosServer::tool_router().list_all();
         assert_eq!(
             tools.len(),
-            59,
+            60,
             "{:?}",
             tools.iter().map(|t| &t.name).collect::<Vec<_>>()
         );

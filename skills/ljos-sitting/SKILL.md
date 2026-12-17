@@ -58,8 +58,9 @@ written at once as `user-declared`.
 A finish that omits `--close` ticks a `checklist` heading with no
 recorded signoff step done, and the claim on its parent stays.
 A recorded signoff step stays TODO until its checks pass.
-A ticket that is not a checklist heading stays open until a person, or a
-seat with the owner's grant, runs `ljos finish ID --close`.
+A ticket that is not a checklist heading closes via `ljos finish ID --close`
+(or MCP `ljos_finish` with `close: true`) once a verified deed and settled
+consensus are in place.
 To stop without finishing, `ljos release ISSUE`.
 
 `/sitting ISSUE` and `/finish ISSUE --lesson "..."` run the same verbs.

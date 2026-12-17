@@ -1,6 +1,7 @@
 //! One MCP process serves two seats.
 //!
 //! Each note commit names the seat that call passed.
+//! Notes for two seats commit in either order.
 //! A write with no `seat` argument and no stamped seat of its own is refused.
 //! A read still runs. The runner's seat variables are not this process's seat.
 
@@ -14,6 +15,27 @@ use std::time::Duration;
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
     ljos_cli::install_executable(&path, body).unwrap();
+}
+
+/// A fake `vissue` for PATH. `note ISSUE TEXT` appends `- TEXT` to `board`.
+/// It takes the exclusive flock on `<board>.lock` first, as the real writers do,
+/// so a note and a seat line never write the board together.
+fn fake_vissue_script(board: &Path) -> String {
+    format!(
+        r##"#!/bin/sh
+if [ "$1" = note ]; then
+  exec python3 -c 'import fcntl, sys
+lock = open(sys.argv[1] + ".lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+out = open(sys.argv[1], "a")
+out.write("- " + sys.argv[2] + "\n")
+out.close()
+' '{}' "$3"
+fi
+exit 0
+"##,
+        board.display()
+    )
 }
 
 fn git(root: &Path, config: &Path, args: &[&str]) -> String {
@@ -59,12 +81,7 @@ fn two_seats_keep_their_notes_and_a_seatless_write_is_refused() {
         "* TODO [#C] Probe\n:PROPERTIES:\n:ID:         probe-a1b2\n:END:\n",
     )
     .unwrap();
-    let board = issues.display().to_string();
-    script(
-        &bin,
-        "vissue",
-        &format!("#!/bin/sh\nif [ \"$1\" = note ]; then printf '%s\\n' \"- $3\" >> '{board}'; fi\nexit 0\n"),
-    );
+    script(&bin, "vissue", &fake_vissue_script(&issues));
     script(&bin, "claimdag", "#!/bin/sh\nexit 1\n");
     #[expect(
         clippy::disallowed_methods,
@@ -257,18 +274,80 @@ fn two_seats_keep_their_notes_and_a_seatless_write_is_refused() {
         .lines()
         .filter(|line| line.contains(" noted by "))
         .collect();
-    assert_eq!(
-        notes,
-        [
-            "chore(issues): probe-a1b2 noted by gpridge-paper",
-            "chore(issues): probe-a1b2 noted by hlebot",
-            "chore(issues): probe-a1b2 noted by gpridge-paper",
-        ],
-        "subjects:\n{subjects}"
-    );
+    // The two seats take separate lanes, so their notes commit in either order.
+    let by = |seat: &str| {
+        let want = format!("chore(issues): probe-a1b2 noted by {seat}");
+        notes.iter().filter(|line| **line == want).count()
+    };
+    assert_eq!(notes.len(), 3, "subjects:\n{subjects}");
+    assert_eq!(by("gpridge-paper"), 2, "subjects:\n{subjects}");
+    assert_eq!(by("hlebot"), 1, "subjects:\n{subjects}");
     let board_text = std::fs::read_to_string(&issues).unwrap();
     assert!(board_text.contains("paper one"), "{board_text}");
     assert!(board_text.contains("bot one"), "{board_text}");
+    // A rewrite of the board must keep every note line.
+    // A missing line is a note the rewrite dropped.
     assert!(board_text.contains("paper two"), "{board_text}");
     assert!(!board_text.contains("guessed"), "{board_text}");
+    let at = |note: &str| {
+        board_text
+            .find(note)
+            .unwrap_or_else(|| panic!("{note} is not on the board:\n{board_text}"))
+    };
+    // One lane runs its notes in the order they were sent.
+    assert!(
+        at("paper one") < at("paper two"),
+        "the notes of one seat left their order:\n{board_text}"
+    );
+}
+
+/// A note from the fake `vissue` waits for the issues lock, as the real one does.
+/// The real writers take an exclusive flock on `<board>.lock`.
+#[test]
+fn the_fake_vissue_waits_for_the_issues_lock() {
+    use std::os::unix::io::AsRawFd as _;
+    let root = tempfile::tempdir().unwrap();
+    let board = root.path().join("issues.org");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, "* TODO [#C] Probe\n").unwrap();
+    script(root.path(), "vissue", &fake_vissue_script(&board));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a path that is not a git hook"
+    )]
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.path().join("issues.org.lock"))
+        .unwrap();
+    // SAFETY: flock on a descriptor this test owns until it returns.
+    let taken = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(taken, 0);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut child = Command::new(root.path().join("vissue"))
+        .args(["note", "probe-a1b2", "waited"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let early = child.try_wait().unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    drop(held);
+    let status = child.wait().unwrap();
+    assert!(
+        early.is_none(),
+        "the fake finished while the lock was held: {early:?}"
+    );
+    assert_eq!(before, "* TODO [#C] Probe\n");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(
+        std::fs::read_to_string(&board).unwrap(),
+        "* TODO [#C] Probe\n- waited\n"
+    );
 }

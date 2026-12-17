@@ -500,6 +500,19 @@ fn a_recorded_signoff_step_that_is_also_a_checklist_heading_stays_todo() {
     assert_eq!(board.heading(&signoff).state, "TODO");
 }
 
+#[test]
+fn ordinary_ticket_with_non_issue_design_doc_parent_finishes_cleanly() {
+    let board = Board::new();
+    let parent = first_id(&board.ok(&["file", "Temp parent", "--top", "-p", "demo"]));
+    let ticket = first_id(&board.ok(&["file", "Implement CLI color", "--parent", &parent]));
+    // Point `:PARENT:` at a non-issue design doc Org heading ID (ljos-ljhl).
+    board.set_parent(&ticket, "design-doc-heading-20260611");
+
+    let out = board.ok(&["finish", &ticket, "--lesson", "done despite doc parent"]);
+    assert!(!out.contains("not found"), "{out}");
+    assert!(!out.contains("signoff:"), "{out}");
+}
+
 fn start_release(board: &Board) -> (String, String, String, String) {
     let path = board.write_skel("release.org", SKEL);
     board.ok(&["workflow", "define", path.to_str().unwrap()]);

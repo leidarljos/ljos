@@ -184,6 +184,7 @@ fn a_terminal_close_ignores_agent_write_log_and_completes_agent_held_ticket() {
 * TODO [#A] Ship release
 :PROPERTIES:
 :ID:         demo-c0q8
+:DEEDS:      deed-c0q8
 :END:
 ",
     )
@@ -224,9 +225,13 @@ fn a_terminal_close_ignores_agent_write_log_and_completes_agent_held_ticket() {
         ),
     );
     script(
+        &bin.join("deedar"),
+        "#!/bin/sh\necho 'deed-c0q8 verified'\n",
+    );
+    script(
         &bin.join("vissue"),
         &format!(
-            "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"TODO\",\"title\":\"Ship release\",\"claimed_by\":null}}' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"TODO\",\"title\":\"Ship release\",\"claimed_by\":null,\"deeds\":[\"deed-c0q8\"]}}' ;;\n  vote) echo '[{{\"agent\":\"alice\",\"choice\":\"ship\"}},{{\"agent\":\"bob\",\"choice\":\"ship\"}}]' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
             log.display()
         ),
     );

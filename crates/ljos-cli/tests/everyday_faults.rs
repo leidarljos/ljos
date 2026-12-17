@@ -698,30 +698,48 @@ fn a_half_written_note_queue_names_finish() {
     assert!(joined.contains("so run `ljos finish`."), "{said}");
 }
 
-/// A close with no login terminal stays refused. The line is one sentence
-/// that names the missing terminal or the runner, and the terminal the
-/// person uses instead. An agent is still not a person.
+/// Closing a regular work ticket without a cited deed is refused with
+/// `close-unverified` naming `deedar create`, `ljos deed`, and `ljos finish`.
 #[test]
-fn a_close_without_a_login_terminal_names_the_terminal() {
-    let err = ljos_cli::seat_roster::close_note("proj-aaaa")
-        .expect_err("a process with no login terminal does not close")
-        .to_string();
+fn a_close_without_a_verified_deed_names_deedar_and_deed() {
+    let home = Home::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a fixture issue file that is not a git hook"
+    )]
+    std::fs::write(
+        home.root.join("tracker/Software/demo/issues.org"),
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#C] Unverified close
+:PROPERTIES:
+:ID:         demo-aaaa
+:CLAIMED_BY: alice
+:END:
+",
+    )
+    .unwrap();
+    let out = home.run(
+        &["finish", "demo-aaaa", "--close"],
+        &[("LJOS_SEAT", "alice")],
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("label close-unverified"), "{err}");
+    assert!(err.contains("deedar create"), "{err}");
     assert!(
-        err.contains("no terminal was found or a runner was detected"),
+        err.contains("`ljos deed demo-aaaa --add ACCESSION`"),
         "{err}"
     );
-    assert!(err.contains("own login terminal"), "{err}");
-    assert!(err.contains("a person closes a ticket"), "{err}");
-    assert!(err.contains("ljos seat grant"), "{err}");
-    assert!(err.contains("close=proj-aaaa"), "{err}");
-    assert!(err.contains("`ljos finish proj-aaaa --close`"), "{err}");
-    assert!(err.contains("Nothing was written"), "{err}");
-    let why = err.split("Nothing was written").next().unwrap_or("");
-    assert_eq!(
-        why.matches('.').count(),
-        1,
-        "why and what to run are one sentence: {err}"
-    );
+    assert!(err.contains("`ljos finish demo-aaaa --close`"), "{err}");
+    assert!(err.contains("Nothing was written."), "{err}");
 }
 
 /// A home under /tmp is a sandbox. Memory says so in one line, and names
@@ -1164,4 +1182,322 @@ fn a_real_flag_a_joined_copy_and_an_exact_command_after_the_separator() {
     assert_eq!(out.status.code(), Some(2), "{said}");
     assert!(said.contains("cannot be used with"), "{said}");
     assert!(!said.contains("ljos: notes"), "{said}");
+}
+
+/// A title after `--` that reads like `--from` conflicts with the `--from`
+/// before it. clap reports a conflict, not an extra word, so the line used
+/// to be clap's own error. It is the extra-word line now, exit 2.
+/// A conflict between flags before the `--` keeps clap's error.
+#[test]
+fn a_from_copy_after_the_separator_is_extra_and_other_conflicts_keep_clap() {
+    let home = Home::new();
+    let out = home.run(&["file", "--from", "rows.jsonl", "--", "--from"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file got the extra word --from, so run `ljos file --help`.",
+        "{said}"
+    );
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(!said.contains("cannot be used with"), "{said}");
+    let out = home.run(
+        &["file", "--from", "rows.jsonl", "--json", "--", "--x"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(!said.contains("ljos: file got"), "{said}");
+}
+
+/// After `file --from rows.jsonl --`, a plain word keeps clap's conflict
+/// error. `-` and a second `--` are dash words, so each gets its own
+/// extra-word line, exit 2.
+#[test]
+fn a_plain_word_after_the_from_separator_keeps_clap_and_dash_words_are_extra() {
+    let home = Home::new();
+    let out = home.run(&["file", "--from", "rows.jsonl", "--", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(!said.contains("ljos: file got"), "{said}");
+    for (word, line) in [
+        (
+            "-",
+            "ljos: file got the extra word -, so run `ljos file --help`.",
+        ),
+        (
+            "--",
+            "ljos: file got a second --, so run `ljos file --help`.",
+        ),
+    ] {
+        let out = home.run(&["file", "--from", "rows.jsonl", "--", word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(one_line(&out.stderr), line, "{said}");
+    }
+}
+
+/// A dash word right after `--body` names the joined form.
+/// A misspelled flag still names the closest real flag.
+#[test]
+fn a_dash_value_after_body_names_the_joined_form() {
+    let home = Home::new();
+    let out = home.run(&["file", "-p", "demo", "--body", "--hello", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file read --hello as a flag, so write `--body=--hello` to give --body that value.",
+        "{said}"
+    );
+    let out = home.run(
+        &["file", "-p", "demo", "--body", "b", "--prioritty", "A", "t"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file has no flag --prioritty, and the closest is --priority, so run \
+         `ljos file -p <value> --body <value> --priority <value>`.",
+        "{said}"
+    );
+    let out = home.run(&["file", "-p", "demo", "--body", "--json", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file read --json as a flag, so write `--body=--json` to give --body that value.",
+        "{said}"
+    );
+}
+
+/// A lesson word after the finish separator is an extra word.
+#[test]
+fn a_lesson_copy_after_the_finish_separator_is_extra() {
+    let home = Home::new();
+    let out = home.run(
+        &["finish", "Rig-0000", "--lesson", "words", "--", "--lesson"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: finish got the extra word --lesson, so run `ljos finish --help`.",
+        "{said}"
+    );
+}
+
+/// A bare `--` after `--body` is no value, so clap's error stays.
+#[test]
+fn a_bare_separator_after_body_keeps_clap() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--body", "--", "title"][..],
+        &["file", "-p", "demo", "--body", "--"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains("a value is required for '--body <BODY>'"),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+}
+
+/// A switch before `--body`, or an earlier copy of the dash word, keeps the
+/// joined-form line for the flag clap names.
+#[test]
+fn a_switch_before_body_keeps_the_joined_form() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--top", "--body", "--json", "title"][..],
+        &["file", "-p", "demo", "--json", "--body", "--json", "title"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: file read --json as a flag, so write `--body=--json` to give --body that value.",
+            "{said}"
+        );
+    }
+}
+
+/// A switch, or a flag with a value of its own, after `--priority` means the
+/// priority was left out, so clap's error stays. A repeated `--body` is the
+/// same.
+#[test]
+fn a_value_flag_after_priority_keeps_clap() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--priority", "--body", "--hello", "t"][..],
+        &["file", "-p", "demo", "--priority", "--body=--hello", "t"][..],
+        &["file", "-p", "demo", "--priority", "--body", "text", "t"][..],
+        &["file", "-p", "demo", "--priority", "--json", "t"][..],
+        &["file", "-p", "demo", "--priority", "--verbose", "t"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains("a value is required for '--priority <PRIORITY>'"),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+    let out = home.run(&["file", "-p", "demo", "--body", "--body", "t"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        said.contains("a value is required for '--body <BODY>'"),
+        "{said}"
+    );
+}
+
+/// A dash word right after `--tags`, `--parent` or `--priority` names the
+/// joined form, as it does after `--body`.
+/// A switch after `--priority` is not one: see
+/// `a_value_flag_after_priority_keeps_clap`.
+#[test]
+fn a_dash_value_after_a_value_flag_names_the_joined_form() {
+    let home = Home::new();
+    for (flag, word) in [
+        ("--tags", "--foo"),
+        ("--parent", "--x"),
+        ("--priority", "--1"),
+        ("--tags", "--json"),
+        ("--parent", "--json"),
+    ] {
+        let out = home.run(&["file", "-p", "demo", flag, word, "title"], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            format!(
+                "ljos: file read {word} as a flag, so write `{flag}={word}` \
+                 to give {flag} that value."
+            ),
+            "{said}"
+        );
+    }
+}
+
+/// A flag with a value of its own after `--tags` or `--parent` means the
+/// value was left out, so clap's error stays, as it does after `--priority`.
+#[test]
+fn a_value_flag_after_tags_or_parent_keeps_clap() {
+    let home = Home::new();
+    for (named, args) in [
+        (
+            "'--tags <TAGS>'",
+            &["file", "-p", "demo", "--tags", "--priority", "A", "t"][..],
+        ),
+        (
+            "'--parent <PARENT>'",
+            &["file", "-p", "demo", "--parent", "--tags", "x", "t"][..],
+        ),
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains(&format!("a value is required for {named}")),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+}
+
+/// clap names `--project` when `-p` has no value. No pair in the words has
+/// `--project` on its left, so there is no joined-form line for `--body`.
+#[test]
+fn a_short_project_flag_with_no_value_keeps_clap() {
+    let home = Home::new();
+    let out = home.run(&["file", "-p", "--top", "--body", "--json", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        said.contains("a value is required for '--project <PROJECT>'"),
+        "{said}"
+    );
+    assert!(!said.contains("ljos: file read"), "{said}");
+    assert!(!said.contains("--body=--json"), "{said}");
+}
+
+/// A short value flag before the dash word is no joined form, so the
+/// unknown-flag line stays.
+#[test]
+fn a_dash_word_after_a_short_value_flag_keeps_the_flag_line() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "-t", "--bogus", "title"][..],
+        &["file", "-p", "--bogus", "title"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// A joined copy before the `--` is the flag clap names, and the same word
+/// after it has a value flag on its left. That flag is past the `--`, so no
+/// joined form is named.
+#[test]
+fn a_dash_word_after_the_separator_gets_no_joined_form() {
+    let home = Home::new();
+    let args = ["file", "--bogus=foo", "--", "--body", "--bogus"];
+    let out = home.run(&args, &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        "{said}"
+    );
+}
+
+/// A misspelled flag right after `--body` names the closest flag, not the
+/// joined form.
+#[test]
+fn a_misspelled_flag_after_body_names_the_closest_flag() {
+    let home = Home::new();
+    let out = home.run(
+        &["file", "-p", "demo", "--body", "--prioritty", "A", "t"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        one_line(&out.stderr)
+            .starts_with("ljos: file has no flag --prioritty, and the closest is --priority,"),
+        "{said}"
+    );
 }

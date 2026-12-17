@@ -1,15 +1,17 @@
-//! A standing close grant lives in the tracker's vissue.toml.
-//! The owner's quoted yes is the grant. A hand edit is not.
+//! Evidence-based close on `ljos finish --close` and MCP `ljos_finish`,
+//! plus legacy `vissue.toml` seat-grant parsing and `push=` orthogonality.
 
 ljos_test_boot::harness!();
 
 #[path = "common/seat_env.rs"]
 mod seat_env;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
@@ -26,6 +28,7 @@ const ORG: &str = "\
 :CREATED:    [2026-10-11 Sun]
 :CLAIMED_BY: papers
 :CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-own1
 :END:
 
 * STARTED [#C] inky holds this
@@ -34,23 +37,51 @@ const ORG: &str = "\
 :CREATED:    [2026-10-11 Sun]
 :CLAIMED_BY: inky
 :CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-else1
 :END:
 
 * TODO [#C] papers filed this
 :PROPERTIES:
 :ID:         proj-filed
 :CREATED:    [2026-10-11 Sun]
+:DEEDS:      deed-filed1
 :END:
 :LOGBOOK:
 - Filed by papers [2026-10-11 Sun 05:00]
 :END:
 
-* STARTED [#C] reachbook holds this
+* STARTED [#C] no deed cited
 :PROPERTIES:
-:ID:         proj-hand
+:ID:         proj-nodeed
 :CREATED:    [2026-10-11 Sun]
-:CLAIMED_BY: reachbook
+:CLAIMED_BY: papers
 :CLAIMED_AT: [2026-10-11 Sun 05:00]
+:END:
+
+* STARTED [#C] corrupted deed cited
+:PROPERTIES:
+:ID:         proj-baddeed
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-bad1
+:END:
+
+* STARTED [#C] custom quorum three
+:PROPERTIES:
+:ID:         proj-q3
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-q3
+:QUORUM:     3
+:END:
+
+* TODO [#C] already returned sitting
+:PROPERTIES:
+:ID:         proj-todo
+:CREATED:    [2026-10-11 Sun]
+:DEEDS:      deed-todo1
 :END:
 
 * STARTED [#C] clerk holds this
@@ -61,13 +92,37 @@ const ORG: &str = "\
 :CLAIMED_AT: [2026-10-11 Sun 05:00]
 :END:
 
-* STARTED [#C] scribe holds this
+* STARTED [#C] decision without deed
 :PROPERTIES:
-:ID:         proj-scribe
+:ID:         proj-dec1
 :CREATED:    [2026-10-11 Sun]
-:CLAIMED_BY: scribe
+:TYPE:       decision
+:CLAIMED_BY: papers
 :CLAIMED_AT: [2026-10-11 Sun 05:00]
 :END:
+Options: keep, drop
+
+* STARTED [#C] decision with bad deed
+:PROPERTIES:
+:ID:         proj-decbad
+:CREATED:    [2026-10-11 Sun]
+:TYPE:       decision
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-bad2
+:END:
+Options: keep, drop
+
+* STARTED [#C] decision with good deed
+:PROPERTIES:
+:ID:         proj-decok
+:CREATED:    [2026-10-11 Sun]
+:TYPE:       decision
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-dec1
+:END:
+Options: keep, drop
 ";
 
 struct World {
@@ -76,6 +131,9 @@ struct World {
     home: PathBuf,
     path: String,
     log: PathBuf,
+    votes_dir: PathBuf,
+    children_dir: PathBuf,
+    graph_dir: PathBuf,
 }
 
 impl World {
@@ -84,22 +142,37 @@ impl World {
         let tracker = root.join("tracker");
         let home = root.join("home");
         let bin = root.join("bin");
-        std::fs::create_dir_all(&tracker).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
+        let votes_dir = root.join("votes");
+        let children_dir = root.join("children");
+        let graph_dir = root.join("graph");
+        for dir in [&tracker, &home, &bin, &votes_dir, &children_dir, &graph_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let log = root.join("calls.log");
         let log_s = log.display();
         script(
             &bin,
             "claimdag",
             &format!(
-                "#!/bin/sh\necho \"claimdag $*\" >> '{log_s}'\ncase \"$1\" in\n  complete) echo done ;;\nesac\nexit 0\n"
+                "#!/bin/sh\necho \"claimdag $*\" >> '{log_s}'\ncase \"$1\" in\n  get)\n    if [ -f '{graph}/'$2'.state' ]; then\n      cat '{graph}/'$2'.state'\n    else\n      echo 'gen=2 state=claimed'\n    fi ;;\n  complete)\n    if [ -f '{graph}/'$2'.complete_err' ]; then\n      cat '{graph}/'$2'.complete_err' >&2\n      exit 1\n    fi\n    echo done ;;\n  release) echo gen=3 ;;\nesac\nexit 0\n",
+                graph = graph_dir.display(),
+            ),
+        );
+        script(
+            &bin,
+            "deedar",
+            &format!(
+                "#!/bin/sh\necho \"deedar $*\" >> '{log_s}'\ncase \"$1\" in\n  evidence)\n    case \"$2\" in\n      deed-bad*) echo \"deed $2 corrupted\" >&2; exit 1 ;;\n      *) echo \"deed $2 intact\"; exit 0 ;;\n    esac ;;\nesac\nexit 0\n"
             ),
         );
         script(
             &bin,
             "vissue",
-            &format!("#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\nexit 0\n"),
+            &format!(
+                "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  vote)\n    if [ -f '{votes}/'$2'.json' ]; then\n      cat '{votes}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\n  children)\n    if [ -f '{children}/'$2'.json' ]; then\n      cat '{children}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\nesac\nexit 0\n",
+                votes = votes_dir.display(),
+                children = children_dir.display(),
+            ),
         );
         let file = tracker.join("Software/proj/issues.org");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -139,7 +212,50 @@ impl World {
             home,
             path,
             log,
+            votes_dir,
+            children_dir,
+            graph_dir,
         }
+    }
+
+    fn set_votes(&self, issue: &str, ballots: &[(&str, &str)]) {
+        let rows: Vec<serde_json::Value> = ballots
+            .iter()
+            .map(|(agent, choice)| serde_json::json!({"agent": agent, "choice": choice}))
+            .collect();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture ballot file that is not a git hook"
+        )]
+        std::fs::write(
+            self.votes_dir.join(format!("{issue}.json")),
+            serde_json::to_string(&rows).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn set_children(&self, issue: &str, children_json: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture children file that is not a git hook"
+        )]
+        std::fs::write(
+            self.children_dir.join(format!("{issue}.json")),
+            children_json,
+        )
+        .unwrap();
+    }
+
+    fn org(&self) -> String {
+        std::fs::read_to_string(self.tracker.join("Software/proj/issues.org")).unwrap()
+    }
+
+    fn heading(&self, id: &str) -> String {
+        let org = self.org();
+        let at = org.find(&format!(":ID:         {id}")).unwrap();
+        let start = org[..at].rfind("\n* ").unwrap();
+        let end = org[at..].find("\n* ").map_or(org.len(), |e| at + e);
+        org[start..end].to_string()
     }
 
     fn ljos(&self, seat: &str, args: &[&str], runner: bool) -> std::process::Output {
@@ -273,503 +389,639 @@ fn hook_allows(out: &Output) -> bool {
 
 fn log_updates(w: &World, issue: &str) -> usize {
     std::fs::read_to_string(&w.log)
-        .unwrap()
+        .unwrap_or_default()
         .matches(&format!("vissue update {issue} "))
         .count()
 }
 
+/// A non-TTY runner seat with no owner grant closes a regular work ticket
+/// once a verified `deedar` deed and settled 2-voter consensus exist, and
+/// also closes an already-returned `TODO` ticket whose claimdag node is `ready`.
 #[test]
-fn a_quoted_grant_closes_own_tickets_and_a_hand_edit_does_not() {
+fn non_tty_runner_closes_regular_and_returned_tickets_with_verified_deed_and_consensus() {
     let w = World::new();
+    w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "ship")]);
+    let closed = runner_finish(&w, "papers", "proj-own");
+    let said = text(&closed);
+    assert!(closed.status.success(), "verified runner close: {said}");
     assert!(
-        !w.home.join(".config/ljos/seats.toml").exists(),
-        "a fresh home has no seats file"
+        said.contains("closed the ticket proj-own as DONE"),
+        "{said}"
     );
-    for name in ["clerk", "papers", "reachbook"] {
-        let out = w.ljos("clerk", &["seat", "add", name], false);
-        assert!(out.status.success(), "add {name}: {}", text(&out));
-    }
-    let quote = "yes papers may close its own";
-    let at = "2026-10-29T00:00:00Z";
-    let granted = w.ljos(
-        "clerk",
-        &[
-            "seat",
-            "grant",
-            "papers",
-            "close=own",
-            "--quote",
-            quote,
-            "--at",
-            at,
-            "--via",
-            "clerk",
-        ],
-        false,
+    assert!(
+        said.contains(
+            "closed on verified deed deed-own1 and consensus (ship; counted papers for ship, clerk for ship)."
+        ),
+        "{said}"
     );
-    assert!(granted.status.success(), "grant: {}", text(&granted));
-    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
-    assert!(roster.contains(quote), "{roster}");
-    assert!(roster.contains(at), "{roster}");
-    assert!(roster.contains("via = \"clerk\""), "{roster}");
-    let commit = roster
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("commit = ")
-                .map(|v| v.trim_matches('"'))
-        })
-        .unwrap_or_else(|| panic!("no commit in {roster}"))
-        .to_string();
-    assert_eq!(commit.len(), 40, "{commit}");
-
-    let own = w.ljos(
-        "papers",
-        &[
-            "finish",
-            "proj-own",
-            "--close",
-            "--gen",
-            "2",
-            "--assignee",
-            "papers",
-        ],
-        true,
-    );
-    let said = text(&own);
-    assert!(own.status.success(), "own close: {said}");
-    assert!(said.contains("standing grant allowed this close"), "{said}");
-    assert!(said.contains(quote), "{said}");
-    assert!(said.contains(at), "{said}");
-    assert!(said.contains("via: clerk"), "{said}");
-    assert!(said.contains(&commit), "{said}");
     let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("deedar evidence deed-own1"), "{calls}");
     assert!(
-        calls.contains("vissue note proj-own standing grant allowed this close"),
+        calls.contains(
+            "vissue note proj-own closed on verified deed deed-own1 and consensus (ship; counted papers for ship, clerk for ship)."
+        ),
         "{calls}"
     );
-    assert!(calls.contains(quote), "{calls}");
-    assert!(calls.contains(&commit), "{calls}");
     assert!(calls.contains("vissue update proj-own -s DONE"), "{calls}");
 
-    let filed = w.ljos(
-        "papers",
-        &[
-            "finish",
-            "proj-filed",
-            "--close",
-            "--gen",
-            "2",
-            "--assignee",
-            "papers",
-        ],
-        true,
-    );
-    assert!(filed.status.success(), "filed close: {}", text(&filed));
-    assert!(
-        std::fs::read_to_string(&w.log)
-            .unwrap()
-            .contains("vissue update proj-filed -s DONE"),
-        "{}",
-        std::fs::read_to_string(&w.log).unwrap()
-    );
-
-    let other = w.ljos(
-        "papers",
-        &[
-            "finish",
-            "proj-else",
-            "--close",
-            "--gen",
-            "2",
-            "--assignee",
-            "papers",
-        ],
-        true,
-    );
-    let said = text(&other);
-    assert!(other.status.success(), "other ticket closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert!(
-        said.contains("not papers's to close") || said.contains("not papers"),
-        "{said}"
-    );
-    assert!(
-        !std::fs::read_to_string(&w.log)
-            .unwrap()
-            .contains("vissue update proj-else"),
-        "the other ticket was written"
-    );
-
-    let ungranted = w.ljos(
-        "clerk",
-        &[
-            "finish",
-            "proj-clerk",
-            "--close",
-            "--gen",
-            "2",
-            "--assignee",
-            "clerk",
-        ],
-        true,
-    );
-    let said = text(&ungranted);
-    assert!(ungranted.status.success(), "ungranted closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert!(said.contains("ljos seat grant"), "{said}");
-    assert!(said.contains("a person closes a ticket"), "{said}");
-    assert!(
-        !std::fs::read_to_string(&w.log)
-            .unwrap()
-            .contains("vissue update proj-clerk"),
-        "an ungranted close wrote"
-    );
-
-    let mut doc: toml::Value =
-        toml::from_str(&std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap()).unwrap();
-    let seats = doc.get_mut("seats").unwrap().as_table_mut().unwrap();
-    let mut row = toml::map::Map::new();
-    row.insert("close".into(), toml::Value::String("own".into()));
-    row.insert(
-        "quote".into(),
-        toml::Value::String("typed in by hand".into()),
-    );
-    row.insert(
-        "at".into(),
-        toml::Value::String("2026-10-29T01:00:00Z".into()),
-    );
-    row.insert("via".into(), toml::Value::String("clerk".into()));
-    row.insert("commit".into(), toml::Value::String(commit.clone()));
-    seats.insert("reachbook".into(), toml::Value::Table(row));
+    // Already-returned TODO ticket whose claimdag node is `ready` (not held)
+    // closes cleanly without needing a re-claim or `--gen`.
+    let node_id = ljos_cli::work_id("proj-todo");
     #[expect(
         clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
+        reason = "writes a fixture claimdag state file that is not a git hook"
     )]
     std::fs::write(
-        w.tracker.join("vissue.toml"),
-        toml::to_string_pretty(&doc).unwrap(),
+        w.graph_dir.join(format!("{node_id}.state")),
+        format!(
+            "{node_id}  ready  task  unset  gen=3  assignee=00000000000000000000000000000000  proj-todo\n"
+        ),
     )
     .unwrap();
-    let handed = w.ljos(
-        "reachbook",
-        &[
-            "finish",
-            "proj-hand",
-            "--close",
-            "--gen",
-            "2",
-            "--assignee",
-            "reachbook",
-        ],
-        true,
-    );
-    let said = text(&handed);
-    assert!(handed.status.success(), "hand edit closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert!(said.contains("ljos seat grant"), "{said}");
-    assert!(
-        !std::fs::read_to_string(&w.log)
-            .unwrap()
-            .contains("vissue update proj-hand"),
-        "a hand-edited grant closed the ticket"
-    );
-
-    let self_grant = w.ljos(
-        "papers",
-        &[
-            "seat",
-            "grant",
-            "papers",
-            "close=own",
-            "--quote",
-            "papers grants papers",
-            "--at",
-            at,
-            "--via",
-            "papers",
-        ],
-        false,
-    );
-    let said = text(&self_grant);
-    assert!(self_grant.status.success(), "self grant: {said}");
-    assert!(said.contains("label grant-unverified"), "{said}");
-    assert!(said.contains("cannot grant itself"), "{said}");
-}
-
-/// A grant that names tickets closes those and refuses the rest.
-/// A row typed into the file does not count. `close=own` still does.
-#[test]
-fn a_named_list_closes_those_tickets_and_a_hand_edit_does_not() {
-    let w = World::new();
-    for name in ["clerk", "papers", "reachbook", "inky", "scribe"] {
-        let out = w.ljos("clerk", &["seat", "add", name], false);
-        assert!(out.status.success(), "add {name}: {}", text(&out));
-    }
-    let quote = "yes papers may close the named tickets";
-    let at = "2026-10-29T00:00:00Z";
-    let granted = w.ljos(
-        "clerk",
-        &[
-            "seat",
-            "grant",
-            "papers",
-            "close=proj-else,proj-filed",
-            "--quote",
-            quote,
-            "--at",
-            at,
-            "--via",
-            "clerk",
-        ],
-        false,
-    );
-    assert!(granted.status.success(), "grant: {}", text(&granted));
-    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
-    let doc: toml::Value = toml::from_str(&roster).unwrap();
-    let row = &doc["seats"]["papers"];
-    assert_eq!(
-        row["close"].as_str(),
-        Some("proj-else,proj-filed"),
-        "{roster}"
-    );
-    assert_eq!(row["quote"].as_str(), Some(quote));
-    assert_eq!(row["at"].as_str(), Some(at));
-    assert_eq!(row["via"].as_str(), Some("clerk"));
-    let commit = row["commit"].as_str().unwrap().to_string();
-    assert_eq!(commit.len(), 40, "{commit}");
-
-    let listed = finish_close(&w, "papers", "proj-else");
-    let said = text(&listed);
-    assert!(listed.status.success(), "listed close: {said}");
-    assert!(said.contains("standing grant allowed this close"), "{said}");
-    assert!(said.contains(quote), "{said}");
-    assert!(said.contains(at), "{said}");
-    assert!(said.contains("via: clerk"), "{said}");
-    assert!(said.contains(&commit), "{said}");
-    let calls = std::fs::read_to_string(&w.log).unwrap();
-    assert!(
-        calls.contains("vissue note proj-else standing grant allowed this close"),
-        "{calls}"
-    );
-    assert!(calls.contains(quote) && calls.contains(&commit), "{calls}");
-    assert!(calls.contains("vissue update proj-else -s DONE"), "{calls}");
-
-    let also = finish_close(&w, "papers", "proj-filed");
-    assert!(also.status.success(), "second listed id: {}", text(&also));
-    assert_eq!(log_updates(&w, "proj-filed"), 1);
-
-    let unlisted = finish_close(&w, "papers", "proj-own");
-    let said = text(&unlisted);
-    assert!(unlisted.status.success(), "unlisted closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert!(
-        said.contains("not papers's to close") || said.contains("not papers"),
-        "{said}"
-    );
-    assert_eq!(log_updates(&w, "proj-own"), 0, "an unlisted id was written");
-
-    let own = w.ljos(
-        "papers",
-        &[
-            "seat",
-            "grant",
-            "clerk",
-            "close=own",
-            "--quote",
-            "yes clerk may close its own",
-            "--at",
-            at,
-            "--via",
-            "papers",
-        ],
-        false,
-    );
-    assert!(own.status.success(), "close=own: {}", text(&own));
-    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
-    let doc: toml::Value = toml::from_str(&roster).unwrap();
-    assert_eq!(doc["seats"]["clerk"]["close"].as_str(), Some("own"));
-    let clerk_close = finish_close(&w, "clerk", "proj-clerk");
-    let said = text(&clerk_close);
-    assert!(clerk_close.status.success(), "own close: {said}");
-    assert!(said.contains("standing grant allowed this close"), "{said}");
-    assert!(said.contains("yes clerk may close its own"), "{said}");
-    assert_eq!(log_updates(&w, "proj-clerk"), 1);
-
-    let ids = w.root.join("ids.txt");
     #[expect(
         clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
+        reason = "writes a fixture claimdag error file that is not a git hook"
     )]
-    std::fs::write(&ids, "proj-hand\n\nproj-inky\n").unwrap();
-    let from_file = w.ljos(
-        "clerk",
-        &[
-            "seat",
-            "grant",
-            "reachbook",
-            "--ids-file",
-            ids.to_str().unwrap(),
-            "--quote",
-            "yes reachbook may close the file",
-            "--at",
-            at,
-            "--via",
-            "clerk",
-        ],
-        false,
-    );
-    assert!(from_file.status.success(), "ids file: {}", text(&from_file));
-    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
-    let doc: toml::Value = toml::from_str(&roster).unwrap();
-    assert_eq!(
-        doc["seats"]["reachbook"]["close"].as_str(),
-        Some("proj-hand,proj-inky"),
-        "{roster}"
-    );
-    let file_commit = doc["seats"]["reachbook"]["commit"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let named = finish_close(&w, "reachbook", "proj-hand");
-    let said = text(&named);
-    assert!(named.status.success(), "file id: {said}");
-    assert!(said.contains("yes reachbook may close the file"), "{said}");
-    assert!(said.contains(&file_commit), "{said}");
-    assert_eq!(log_updates(&w, "proj-hand"), 1);
-    let other = finish_close(&w, "reachbook", "proj-own");
-    let said = text(&other);
+    std::fs::write(
+        w.graph_dir.join(format!("{node_id}.complete_err")),
+        "complete: status ready\n",
+    )
+    .unwrap();
+    w.set_votes("proj-todo", &[("papers", "ship"), ("judge:gpt-5", "ship")]);
+    let todo = runner_cmd(&w, &["finish", "proj-todo", "--close"])
+        .env("LJOS_SEAT", "papers")
+        .output()
+        .unwrap();
+    let said = text(&todo);
+    assert!(todo.status.success(), "returned TODO close: {said}");
     assert!(
-        other.status.success(),
-        "file grant closed another id: {said}"
+        said.contains("closed the ticket proj-todo as DONE"),
+        "{said}"
     );
+    assert!(
+        said.contains("closed on verified deed deed-todo1 and consensus (ship; counted papers for ship, judge:gpt-5 for ship)."),
+        "{said}"
+    );
+    assert_eq!(log_updates(&w, "proj-todo"), 1);
+}
+
+/// Regular ticket `--close` fails closed (`close-unverified`, keeping claim
+/// intact and writing nothing) on missing deed, failing `deedar evidence`,
+/// missing consensus, under-quorum, split ballots, single-seat self-vote on
+/// quorum >= 2, and every blocking choice.
+#[test]
+fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
+    let w = World::new();
+
+    // 1. Missing deed.
+    w.set_votes("proj-nodeed", &[("papers", "ship"), ("clerk", "ship")]);
+    let missing_deed = runner_finish(&w, "papers", "proj-nodeed");
+    let said = text(&missing_deed);
+    assert!(missing_deed.status.success(), "{said}");
     assert!(!said.contains("label close-unverified"), "{said}");
+    assert!(said.contains("deedar create"), "{said}");
+    assert!(
+        said.contains("ljos deed proj-nodeed --add ACCESSION"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-nodeed"), 0);
+    assert!(w.heading("proj-nodeed").contains(":CLAIMED_BY: papers"));
+
+    // 2. Failing `deedar evidence`.
+    w.set_votes("proj-baddeed", &[("papers", "ship"), ("clerk", "ship")]);
+    let bad_deed = runner_finish(&w, "papers", "proj-baddeed");
+    let said = text(&bad_deed);
+    assert!(bad_deed.status.success(), "{said}");
+    assert!(!said.contains("label close-unverified"), "{said}");
+    assert!(said.contains("deedar create"), "{said}");
+    assert!(
+        said.contains("ljos deed proj-baddeed --add ACCESSION"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-baddeed"), 0);
+    assert!(w.heading("proj-baddeed").contains(":CLAIMED_BY: papers"));
+
+    // 3. Missing consensus (0 ballots).
+    let no_votes = runner_finish(&w, "papers", "proj-own");
+    let said = text(&no_votes);
+    assert!(no_votes.status.success(), "{said}");
+    assert!(!said.contains("label close-unverified"), "{said}");
+    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
+    assert!(said.contains("ljos consensus proj-own"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+
+    // 4. Under quorum (1 ballot when quorum is 2).
+    w.set_votes("proj-own", &[("clerk", "ship")]);
+    let under_q2 = runner_finish(&w, "papers", "proj-own");
+    let said = text(&under_q2);
+    assert!(under_q2.status.success(), "{said}");
+    assert!(said.contains("1 of 2"), "{said}");
+    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
     assert_eq!(log_updates(&w, "proj-own"), 0);
 
-    let mut doc: toml::Value =
-        toml::from_str(&std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap()).unwrap();
-    let seats = doc.get_mut("seats").unwrap().as_table_mut().unwrap();
-    let mut row = toml::map::Map::new();
-    row.insert("close".into(), toml::Value::String("proj-scribe".into()));
-    row.insert(
-        "quote".into(),
-        toml::Value::String("typed in by hand".into()),
-    );
-    row.insert(
-        "at".into(),
-        toml::Value::String("2026-10-29T01:00:00Z".into()),
-    );
-    row.insert("via".into(), toml::Value::String("clerk".into()));
-    row.insert("commit".into(), toml::Value::String(commit));
-    seats.insert("scribe".into(), toml::Value::Table(row));
-    let papers = seats.get_mut("papers").unwrap().as_table_mut().unwrap();
-    papers.insert(
-        "close".into(),
-        toml::Value::String("proj-else,proj-own".into()),
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(
-        w.tracker.join("vissue.toml"),
-        toml::to_string_pretty(&doc).unwrap(),
-    )
-    .unwrap();
-    let handed = finish_close(&w, "scribe", "proj-scribe");
-    let said = text(&handed);
-    assert!(handed.status.success(), "hand edit closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
+    // 5. Under custom `:QUORUM: 3` (2 ballots < 3), then passes with 3 distinct voters.
+    w.set_votes("proj-q3", &[("papers", "ship"), ("clerk", "ship")]);
+    let under_q3 = runner_finish(&w, "papers", "proj-q3");
+    let said = text(&under_q3);
+    assert!(under_q3.status.success(), "{said}");
+    assert!(said.contains("2 of 3"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
-    assert!(said.contains("ljos seat grant"), "{said}");
-    assert_eq!(
-        log_updates(&w, "proj-scribe"),
-        0,
-        "a hand-written row closed"
+    assert_eq!(log_updates(&w, "proj-q3"), 0);
+
+    w.set_votes(
+        "proj-q3",
+        &[
+            ("papers", "ship"),
+            ("reviewer", "ship"),
+            ("judge:gpt-5", "ship"),
+        ],
     );
-    let edited = finish_close(&w, "papers", "proj-own");
-    let said = text(&edited);
-    assert!(edited.status.success(), "edited list closed: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
+    let pass_q3 = runner_finish(&w, "papers", "proj-q3");
+    let said = text(&pass_q3);
+    assert!(pass_q3.status.success(), "{said}");
+    assert!(said.contains("closed the ticket proj-q3 as DONE"), "{said}");
+    assert_eq!(log_updates(&w, "proj-q3"), 1);
+
+    // 6. Split ballots.
+    w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "hold")]);
+    let split = runner_finish(&w, "papers", "proj-own");
+    let said = text(&split);
+    assert!(split.status.success(), "{said}");
+    assert!(said.contains("split"), "{said}");
+    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
-    assert_eq!(log_updates(&w, "proj-own"), 0, "a hand-edited list closed");
-    let before = log_updates(&w, "proj-else");
-    let again = finish_close(&w, "papers", "proj-else");
-    assert!(
-        again.status.success(),
-        "edited grant still closed: {}",
-        text(&again)
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+
+    // 7. Single-seat self-vote on quorum >= 2 (same seat with two session tags,
+    // and canonical aliases of the closing seat).
+    w.set_votes("proj-own", &[("papers", "ship"), ("papers@sess2", "ship")]);
+    let self_only = runner_finish(&w, "papers", "proj-own");
+    let said = text(&self_only);
+    assert!(self_only.status.success(), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+
+    w.set_votes(
+        "proj-own",
+        &[("disk-saver", "ship"), ("Disk Saver", "ship")],
     );
-    assert!(
-        !text(&again).contains("label close-unverified")
-            && text(&again).contains("Nothing was written."),
-        "{}",
-        text(&again)
-    );
-    assert_eq!(log_updates(&w, "proj-else"), before);
+    let alias_self = runner_finish(&w, "disk-saver", "proj-own");
+    let said = text(&alias_self);
+    assert!(alias_self.status.success(), "{said}");
+    assert!(said.contains("only the closing seat voted"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+
+    // 8. Blocking choices (case-insensitive).
+    for choice in ["revise", "REVISE", "reject", "block", "hold", "no", "fail"] {
+        w.set_votes("proj-own", &[("papers", choice), ("clerk", choice)]);
+        let blocked = runner_finish(&w, "papers", "proj-own");
+        let said = text(&blocked);
+        assert!(blocked.status.success(), "{choice}: {said}");
+        assert!(said.contains("blocking choice"), "{choice}: {said}");
+        assert!(said.contains("Nothing was written."), "{choice}: {said}");
+        assert_eq!(log_updates(&w, "proj-own"), 0, "{choice} closed");
+    }
+    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
 }
 
-/// A seat records `close=ID` for itself. The row keeps the quote and that
-/// seat as `via`. That ticket closes. Another ticket stays open.
+/// A configured solo-seat roster (`vissue.toml` with 1 seat) uses quorum 1.
 #[test]
-fn a_seat_records_a_named_ticket_for_itself_and_closes_that_ticket() {
+fn solo_seat_roster_closes_with_one_ballot_and_verified_deed() {
+    let w = World::new();
+    let add = w.ljos("papers", &["seat", "add", "papers"], false);
+    assert!(add.status.success(), "{}", text(&add));
+    w.set_votes("proj-own", &[("papers", "ship")]);
+    let closed = runner_finish(&w, "papers", "proj-own");
+    let said = text(&closed);
+    assert!(closed.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-own as DONE"),
+        "{said}"
+    );
+    assert_eq!(log_updates(&w, "proj-own"), 1);
+}
+
+/// `--status cancelled --close` closes as `CANCELLED` without a deed, still
+/// refusing open children and split ballots.
+#[test]
+fn cancelled_close_needs_no_deed_but_refuses_open_children_and_split_ballots() {
+    let w = World::new();
+
+    // Open child blocks cancellation.
+    w.set_children(
+        "proj-nodeed",
+        r#"[{"id":"proj-child1","state":"TODO","title":"still open"}]"#,
+    );
+    let open_child = runner_cmd(
+        &w,
+        &[
+            "finish",
+            "proj-nodeed",
+            "--status",
+            "cancelled",
+            "--close",
+            "--gen",
+            "2",
+            "--assignee",
+            "papers",
+        ],
+    )
+    .env("LJOS_SEAT", "papers")
+    .output()
+    .unwrap();
+    let said = text(&open_child);
+    assert!(said.contains("open child"), "{said}");
+    assert!(said.contains("proj-child1"), "{said}");
+    assert!(said.contains("Nothing was written"), "{said}");
+    assert_eq!(log_updates(&w, "proj-nodeed"), 0);
+
+    // Split ballots block cancellation even after children close.
+    w.set_children("proj-nodeed", "[]");
+    w.set_votes("proj-nodeed", &[("papers", "drop"), ("clerk", "keep")]);
+    let split = runner_cmd(
+        &w,
+        &[
+            "finish",
+            "proj-nodeed",
+            "--status",
+            "cancelled",
+            "--close",
+            "--gen",
+            "2",
+            "--assignee",
+            "papers",
+        ],
+    )
+    .env("LJOS_SEAT", "papers")
+    .output()
+    .unwrap();
+    let said = text(&split);
+    assert!(said.contains("split"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-nodeed"), 0);
+
+    // No open children and no ballots (and no deed!) closes as CANCELLED.
+    w.set_votes("proj-nodeed", &[]);
+    let ok = runner_cmd(
+        &w,
+        &[
+            "finish",
+            "proj-nodeed",
+            "--status",
+            "cancelled",
+            "--close",
+            "--gen",
+            "2",
+            "--assignee",
+            "papers",
+        ],
+    )
+    .env("LJOS_SEAT", "papers")
+    .output()
+    .unwrap();
+    let said = text(&ok);
+    assert!(ok.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-nodeed as CANCELLED"),
+        "{said}"
+    );
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains("vissue update proj-nodeed -s CANCELLED"),
+        "{calls}"
+    );
+}
+
+/// Decision tickets require settled consensus meeting quorum (never bypassed
+/// by terminal presence or legacy close grants) and verify cited `:DEEDS:`
+/// when present.
+#[test]
+fn decision_ticket_close_enforces_consensus_and_optional_deed_verification() {
     let w = World::new();
     for name in ["clerk", "papers"] {
         let out = w.ljos("clerk", &["seat", "add", name], false);
         assert!(out.status.success(), "add {name}: {}", text(&out));
     }
-    let quote = "Yes, close proj-else when CI is green";
-    let at = "2026-10-29T00:00:00Z";
-    let granted = w.ljos(
-        "papers",
+    // Even with a legacy cross-seat close grant, decision close still enforces consensus.
+    let grant = w.ljos(
+        "clerk",
         &[
             "seat",
             "grant",
             "papers",
-            "close=proj-else",
+            "close=proj-dec1",
             "--quote",
-            quote,
+            "legacy grant",
             "--at",
-            at,
+            "2026-10-29T00:00:00Z",
             "--via",
+            "clerk",
+        ],
+        false,
+    );
+    assert!(grant.status.success(), "{}", text(&grant));
+
+    // 0 ballots -> refused even when runner=false.
+    let zero = w.ljos(
+        "papers",
+        &[
+            "finish",
+            "proj-dec1",
+            "--close",
+            "--gen",
+            "2",
+            "--assignee",
             "papers",
         ],
         false,
     );
-    let said = text(&granted);
-    assert!(granted.status.success(), "self grant: {said}");
-    assert!(!said.contains("grant-unverified"), "{said}");
-    let roster = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
-    let doc: toml::Value = toml::from_str(&roster).unwrap();
-    let row = &doc["seats"]["papers"];
-    assert_eq!(row["via"].as_str(), Some("papers"), "{roster}");
-    assert_eq!(row["quote"].as_str(), Some(quote), "{roster}");
-    let commit = row["commit"].as_str().expect("commit");
-    assert_eq!(commit.len(), 40, "{commit}");
+    let said = text(&zero);
+    assert!(zero.status.success(), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert!(said.contains("ljos vote proj-dec1 <choice>"), "{said}");
+    assert_eq!(log_updates(&w, "proj-dec1"), 0);
 
-    let closed = finish_close(&w, "papers", "proj-else");
+    // 2 settled ballots, no deeds -> closes cleanly as DONE.
+    w.set_votes("proj-dec1", &[("papers", "keep"), ("clerk", "keep")]);
+    let ok = runner_finish(&w, "papers", "proj-dec1");
+    let said = text(&ok);
+    assert!(ok.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-dec1 as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains("closed on consensus (keep; counted papers for keep, clerk for keep)."),
+        "{said}"
+    );
+    assert_eq!(log_updates(&w, "proj-dec1"), 1);
+
+    // Cited bad deed on a decision ticket -> refused even with settled consensus.
+    w.set_votes("proj-decbad", &[("papers", "keep"), ("clerk", "keep")]);
+    let bad = runner_finish(&w, "papers", "proj-decbad");
+    let said = text(&bad);
+    assert!(bad.status.success(), "{said}");
+    assert!(said.contains("deedar evidence"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-decbad"), 0);
+
+    // Cited valid deed + settled consensus on a decision ticket -> closes as DONE.
+    w.set_votes("proj-decok", &[("papers", "keep"), ("clerk", "keep")]);
+    let good = runner_finish(&w, "papers", "proj-decok");
+    let said = text(&good);
+    assert!(good.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-decok as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains("closed on verified deed deed-dec1 and consensus (keep; counted papers for keep, clerk for keep)."),
+        "{said}"
+    );
+    assert_eq!(log_updates(&w, "proj-decok"), 1);
+}
+
+/// MCP `ljos_finish` exposes `close: true`, closing a ticket when deed and
+/// consensus verify, refusing with `isError` when evidence is missing, and
+/// keeping the ticket open when `close` is omitted.
+#[test]
+fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
+    let w = World::new();
+    w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "ship")]);
+    w.set_votes("proj-nodeed", &[("papers", "ship"), ("clerk", "ship")]);
+    // proj-else has deed-else1, no ballots yet.
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
+        .env_clear()
+        .env("PATH", &w.path)
+        .env("HOME", &w.home)
+        .env("XDG_CONFIG_HOME", w.home.join(".config"))
+        .env("XDG_STATE_HOME", w.home.join(".state"))
+        .env("XDG_RUNTIME_DIR", w.root.join("run"))
+        .env("VISSUE_ROOT", &w.tracker)
+        .env("LJOS_SEAT", "papers")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .env("LJOS_HOOKD", "off")
+        .env("LJOS_MCP_ORPHAN_IDLE", "off")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&w.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        while stdout.read_line(&mut line).unwrap_or(0) > 0 {
+            if tx.send(line.clone()).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+    let mut send = |value: serde_json::Value| {
+        writeln!(stdin, "{value}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_id = |want: u64| -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Ok(line) = lines.recv_timeout(left.max(Duration::from_millis(1))) else {
+                break;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if value["id"] == want {
+                return value;
+            }
+        }
+        panic!("no MCP response for id {want}");
+    };
+    let reply_text = |value: &serde_json::Value| -> String {
+        value["result"]["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "seat-close-test", "version": "0"}
+        }
+    }));
+    let _ = recv_id(1);
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    // 1. close: true with verified deed + consensus succeeds.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "ljos_finish",
+            "arguments": {"seat": "papers", "issue": "proj-own", "close": true}
+        }
+    }));
+    let ok = recv_id(2);
+    let ok_text = reply_text(&ok);
+    assert_ne!(ok["result"]["isError"], true, "{ok_text}");
+    assert!(
+        ok_text.contains("closed the ticket proj-own as DONE"),
+        "{ok_text}"
+    );
+    assert!(
+        ok_text.contains("closed on verified deed deed-own1 and consensus"),
+        "{ok_text}"
+    );
+    assert!(!ok_text.contains("was not closed:"), "{ok_text}");
+    assert_eq!(log_updates(&w, "proj-own"), 1);
+
+    // 2. close: true without a deed refuses with isError and keeps claim.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "ljos_finish",
+            "arguments": {"seat": "papers", "issue": "proj-nodeed", "close": true}
+        }
+    }));
+    let no_deed = recv_id(3);
+    let no_deed_text = reply_text(&no_deed);
+    assert_eq!(no_deed["result"]["isError"], true, "{no_deed_text}");
+    assert!(no_deed_text.contains("deedar create"), "{no_deed_text}");
+    assert!(
+        no_deed_text.contains("Nothing was written."),
+        "{no_deed_text}"
+    );
+    assert_eq!(log_updates(&w, "proj-nodeed"), 0);
+    assert!(w.heading("proj-nodeed").contains(":CLAIMED_BY: papers"));
+
+    // 3. close: true without consensus refuses with isError.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {
+            "name": "ljos_finish",
+            "arguments": {"seat": "inky", "issue": "proj-else", "close": true}
+        }
+    }));
+    let no_votes = recv_id(4);
+    let no_votes_text = reply_text(&no_votes);
+    assert_eq!(no_votes["result"]["isError"], true, "{no_votes_text}");
+    assert!(
+        no_votes_text.contains("ljos vote proj-else <choice>"),
+        "{no_votes_text}"
+    );
+    assert!(
+        no_votes_text.contains("Nothing was written."),
+        "{no_votes_text}"
+    );
+    assert_eq!(log_updates(&w, "proj-else"), 0);
+
+    // 4. close omitted leaves ticket open and names close=true.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {
+            "name": "ljos_finish",
+            "arguments": {"seat": "clerk", "issue": "proj-clerk"}
+        }
+    }));
+    let open = recv_id(5);
+    let open_text = reply_text(&open);
+    assert_ne!(open["result"]["isError"], true, "{open_text}");
+    assert!(
+        open_text.contains("ticket proj-clerk was not closed: pass close=true or run `ljos finish proj-clerk --close`"),
+        "{open_text}"
+    );
+    assert!(
+        !open_text.contains("ljos_finish does not close a ticket"),
+        "{open_text}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The hook allows `ljos finish ID --close`, finish enforces evidence +
+/// consensus, and a raw `vissue close` under a runner warns naming `finish`.
+#[test]
+fn finish_close_passes_the_hook_and_unverified_close_stays_open() {
+    let w = World::new();
+    w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "ship")]);
+
+    let line = "LJOS_SEAT=papers ljos finish proj-own --close";
+    let judged = hook_line(&w, "evidence-close-own", line);
+    let said = text(&judged);
+    assert!(hook_allows(&judged), "finish close was refused:\n{said}");
+
+    let closed = runner_finish(&w, "papers", "proj-own");
     let said = text(&closed);
-    assert!(closed.status.success(), "named close: {said}");
-    assert!(said.contains("standing grant allowed this close"), "{said}");
-    assert!(said.contains(quote), "{said}");
-    assert!(said.contains("via: papers"), "{said}");
-    assert_eq!(log_updates(&w, "proj-else"), 1);
+    assert!(closed.status.success(), "verified finish: {said}");
+    assert!(said.contains("closed on verified deed deed-own1"), "{said}");
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("vissue update proj-own -s DONE"), "{calls}");
 
-    let other = finish_close(&w, "papers", "proj-filed");
-    let said = text(&other);
-    assert!(other.status.success(), "other ticket: {said}");
-    assert!(said.contains("close=proj-filed"), "{said}");
-    assert_eq!(log_updates(&w, "proj-filed"), 0);
+    let bare = "LJOS_SEAT=clerk ljos finish proj-clerk --close";
+    let judged = hook_line(&w, "evidence-close-none", bare);
+    let said = text(&judged);
+    assert!(
+        hook_allows(&judged),
+        "unverified close was refused before finish:\n{said}"
+    );
+    let refused = runner_finish(&w, "clerk", "proj-clerk");
+    let said = text(&refused);
+    assert!(refused.status.success(), "unverified close wrote: {said}");
+    assert!(!said.contains("label close-unverified"), "{said}");
+    assert!(said.contains("deedar create"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(
+        log_updates(&w, "proj-clerk"),
+        0,
+        "an unverified close wrote"
+    );
+
+    let raw = hook_line(&w, "evidence-close-raw", "vissue close proj-clerk");
+    let said = text(&raw);
+    assert!(hook_allows(&raw), "raw close was refused:\n{said}");
+    assert!(
+        said.contains("warning: "),
+        "raw close had no warning:\n{said}"
+    );
+    assert!(
+        said.contains("ljos finish proj-clerk"),
+        "raw close did not name finish:\n{said}"
+    );
+    assert!(
+        !said.contains("--close"),
+        "raw close named the flag:\n{said}"
+    );
+    assert_eq!(log_updates(&w, "proj-clerk"), 0, "a raw close wrote");
 }
 
 /// A second `close=ID` self-grant that leaves an open ticket off the list
-/// names `close=proj-else,proj-filed` and writes nothing. The first quote
-/// closes `proj-else`.
+/// names `close=proj-else,proj-filed` and writes nothing.
 #[test]
 fn a_named_self_grant_that_omits_an_open_ticket_writes_nothing() {
     let w = World::new();
@@ -822,17 +1074,10 @@ fn a_named_self_grant_that_omits_an_open_ticket_writes_nothing() {
     assert!(said.contains("Nothing was written"), "{said}");
     let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
     assert_eq!(after, before, "the second grant wrote\n{said}");
-
-    let closed = finish_close(&w, "papers", "proj-else");
-    let said = text(&closed);
-    assert!(closed.status.success(), "close: {said}");
-    assert!(said.contains(quote), "{said}");
-    assert_eq!(log_updates(&w, "proj-else"), 1);
 }
 
 /// `papers` has honored `close=proj-else`. `clerk` records `close=own`.
-/// The line names `proj-else`, the roster row stays, and the first quote
-/// still closes `proj-else`.
+/// The line names `proj-else`, and the roster row stays.
 #[test]
 fn a_close_own_grant_over_an_unowned_open_ticket_writes_nothing() {
     let w = World::new();
@@ -882,12 +1127,6 @@ fn a_close_own_grant_over_an_unowned_open_ticket_writes_nothing() {
     assert!(said.contains("Nothing was written"), "{said}");
     let after = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
     assert_eq!(after, before, "the second grant wrote\n{said}");
-
-    let closed = finish_close(&w, "papers", "proj-else");
-    let said = text(&closed);
-    assert!(closed.status.success(), "close: {said}");
-    assert!(said.contains(quote), "{said}");
-    assert_eq!(log_updates(&w, "proj-else"), 1);
 }
 
 /// Honored `close=proj-else,proj-filed`. The project directory is mode `000`.
@@ -922,8 +1161,6 @@ fn a_named_grant_that_cannot_read_a_dropped_ticket_writes_nothing() {
     assert!(granted.status.success(), "first grant: {}", text(&granted));
     let before = std::fs::read_to_string(w.tracker.join("vissue.toml")).unwrap();
 
-    // `issue_record` asks `vissue show` when the in-process read misses the id.
-    // This stand-in prints the missing-id line `record_missing` matches.
     let log_s = w.log.display().to_string();
     script(
         &w.root.join("bin"),
@@ -1123,100 +1360,8 @@ fn a_grant_that_drops_an_id_on_another_unreadable_board_writes_nothing() {
     show(&file, file_mode);
 }
 
-/// The hook used to refuse every finish close before finish could read a
-/// grant. A grant that covers the ticket is allowed, and running it closes
-/// the ticket and notes the grant. With no grant, finish refuses and the
-/// ticket stays open. A raw tracker close under a runner is allowed with a
-/// warning that names finish.
-#[test]
-fn a_granted_close_passes_the_hook_and_an_ungranted_close_stays_open() {
-    let w = World::new();
-    for name in ["clerk", "s"] {
-        let out = w.ljos("clerk", &["seat", "add", name], false);
-        assert!(out.status.success(), "add {name}: {}", text(&out));
-    }
-    let quote = "yes s may close proj-own";
-    let at = "2026-10-29T00:00:00Z";
-    let granted = w.ljos(
-        "clerk",
-        &[
-            "seat",
-            "grant",
-            "s",
-            "close=proj-own",
-            "--quote",
-            quote,
-            "--at",
-            at,
-            "--via",
-            "clerk",
-        ],
-        false,
-    );
-    assert!(granted.status.success(), "grant: {}", text(&granted));
-
-    let line = "LJOS_SEAT=s ljos finish proj-own --close";
-    let judged = hook_line(&w, "granted-close-own", line);
-    let said = text(&judged);
-    assert!(hook_allows(&judged), "granted close was refused:\n{said}");
-
-    let closed = runner_finish(&w, "s", "proj-own");
-    let said = text(&closed);
-    assert!(closed.status.success(), "granted finish: {said}");
-    assert!(said.contains("standing grant allowed this close"), "{said}");
-    assert!(said.contains(quote), "{said}");
-    assert!(said.contains(at), "{said}");
-    assert!(said.contains("via: clerk"), "{said}");
-    let calls = std::fs::read_to_string(&w.log).unwrap();
-    assert!(
-        calls.contains("vissue note proj-own standing grant allowed this close"),
-        "{calls}"
-    );
-    assert!(calls.contains(quote), "{calls}");
-    assert!(calls.contains("vissue update proj-own -s DONE"), "{calls}");
-
-    let bare = "LJOS_SEAT=clerk ljos finish proj-clerk --close";
-    let judged = hook_line(&w, "granted-close-none", bare);
-    let said = text(&judged);
-    assert!(
-        hook_allows(&judged),
-        "ungranted close was refused before finish:\n{said}"
-    );
-    let refused = runner_finish(&w, "clerk", "proj-clerk");
-    let said = text(&refused);
-    assert!(refused.status.success(), "ungranted close wrote: {said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("a person closes a ticket"), "{said}");
-    assert!(said.contains("ljos seat grant"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    let mcp_err = ljos_cli::seat_roster::close_note("proj-clerk").unwrap_err();
-    let label = ljos_cli::policy_label::as_policy(&mcp_err).expect("close-unverified label");
-    assert_eq!(label.label, "close-unverified");
-    assert!(
-        label.detail.ends_with("Nothing was written."),
-        "{}",
-        label.detail
-    );
-    assert_eq!(log_updates(&w, "proj-clerk"), 0, "an ungranted close wrote");
-
-    let raw = hook_line(&w, "granted-close-raw", "vissue close proj-clerk");
-    let said = text(&raw);
-    assert!(hook_allows(&raw), "raw close was refused:\n{said}");
-    assert!(
-        said.contains("warning: "),
-        "raw close had no warning:\n{said}"
-    );
-    assert!(
-        said.contains("ljos finish proj-clerk"),
-        "raw close did not name finish:\n{said}"
-    );
-    assert!(
-        !said.contains("--close"),
-        "raw close named the flag:\n{said}"
-    );
-    assert_eq!(log_updates(&w, "proj-clerk"), 0, "a raw close wrote");
-}
-
+/// Legacy `close=` rows in `vissue.toml` stay parseable alongside `push=`
+/// grants, and `push=` grants remain completely orthogonal.
 #[test]
 fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
     let w = World::new();
@@ -1243,7 +1388,6 @@ fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
     );
     assert!(first.status.success(), "first grant: {}", text(&first));
 
-    // `close+=...` automatically keeps still-open `proj-else` while adding `proj-filed`.
     let added = w.ljos(
         "papers",
         &[
@@ -1267,7 +1411,7 @@ fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
         "merged ids missing: {added_text}"
     );
 
-    // Adding a `push=` grant on the same seat never clobbers the `close=` grant.
+    // Adding a `push=` grant on the same seat never clobbers the legacy `close=` row.
     let pushed = w.ljos(
         "papers",
         &[
@@ -1291,7 +1435,9 @@ fn additive_close_grant_merges_open_ids_and_push_grant_stays_orthogonal() {
         "{pushed_text}"
     );
 
-    // Both `proj-else` and `proj-filed` close cleanly via the additive close grant.
+    // Both tickets close via evidence + consensus regardless of the legacy close row.
+    w.set_votes("proj-else", &[("papers", "ship"), ("clerk", "ship")]);
+    w.set_votes("proj-filed", &[("papers", "ship"), ("clerk", "ship")]);
     let c1 = finish_close(&w, "papers", "proj-else");
     assert!(c1.status.success(), "close proj-else: {}", text(&c1));
     assert_eq!(log_updates(&w, "proj-else"), 1);

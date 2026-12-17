@@ -234,6 +234,7 @@ pub mod runner_env;
 pub mod runner_hooks;
 pub mod runner_skills;
 pub mod scan;
+pub mod schedule;
 pub mod scrub;
 #[cfg(test)]
 mod seat_mcp_layout;
@@ -241,6 +242,7 @@ pub mod seat_resolve;
 pub mod seat_roster;
 mod share_io;
 pub mod show_memory;
+pub mod sidecar_log;
 pub mod sitting_gate;
 pub mod slot;
 pub mod sota;
@@ -14655,6 +14657,8 @@ fn file_yes_no(parent: Option<&str>, prompt: &str) -> Result<String> {
     argv.push(body);
     argv.push("--tags".into());
     argv.push("decision,panel".into());
+    // The title is the prompt's first words, so it can start with a dash.
+    argv.push("--".into());
     argv.push(title);
     issue_spot::forget_reads();
     #[expect(
@@ -29163,7 +29167,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ISSUE --close`.
+5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` once a verified deed and settled consensus are in place.
 ";
 
 const ARENA_BODY: &str = "\
@@ -29183,7 +29187,7 @@ Land a chosen design on the real surface.
 2. Prove on the real surface: the host the users run, the crate they install. A cheaper substitute is not the result.
 3. Keep A's fence: no 47 skills, no poteto-mode, no Benny, musl iced-free, `ljos vote --as` and DeGroot stay.
 4. One step per subagent. Open a sibling first when a second implementer is in flight.
-5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. Do not count a tally as consensus.
+5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place. Do not count a tally as consensus.
 ";
 
 const COMPANY_PANEL_BODY: &str = "\
@@ -34664,6 +34668,9 @@ pub fn cite_stands(cite: &str) -> std::result::Result<String, String> {
 /// Options a panel settles on that leave the push unsettled, so it warns and runs.
 const NOT_A_GO: &[&str] = &["revise", "reject", "block", "hold"];
 
+/// Options a panel settles on that block closing a ticket as DONE.
+const CLOSE_BLOCKING: &[&str] = &["revise", "reject", "block", "hold", "no", "fail"];
+
 /// Whether `seat`'s own ballot on `rows` settles a protected push.
 /// One active seat is enough when that seat's ballots name one option
 /// and that option is a go. `revise`, `reject`, `block` and `hold` leave the push unsettled.
@@ -35913,13 +35920,11 @@ fn raw_tracker_write(line: &str) -> Option<Rule> {
 /// the claim on its parent stays. On a ticket this sitting claimed, other
 /// than a checklist heading, that finish ends the sitting. A recorded
 /// signoff step stays TODO until its checks pass. A ticket that is not a
-/// checklist heading stays open until a person, or a seat with the owner's
-/// grant, runs `ljos finish ID --close`. The finish is a different
+/// checklist heading closes via `ljos finish ID --close` once a verified
+/// deed and settled consensus are in place. The finish is a different
 /// command from the tracker write. A
 /// cancel or a state of CANCELLED maps to `--status cancelled --close`,
 /// since a cancelled finish with no `--close` only releases the claim.
-/// A runner is refused on that close unless a standing grant covers this
-/// seat and this ticket.
 fn tracker_write_instead(words: &[String]) -> Option<(String, String)> {
     let (at, _) = prefix_end(words);
     let words = &words[at..];
@@ -40404,13 +40409,19 @@ pub fn tracker_state(identity: &str, source: &str) -> (String, bool) {
         tracker_not_writable(path, prefix)
     };
     let base = format!("{version} root={root} prefix={prefix} from {source}");
-    let (mut state, ok) = match problem {
+    let (mut state, mut ok) = match problem {
         Some(why) => return (format!("{base}; {why}"), false),
         None => match tracker_git_drift(path) {
             Some((extra, git_ok)) => (format!("{base}; {extra}"), git_ok),
             None => (base, true),
         },
     };
+    if let Some((log_note, log_ok)) = sidecar_log::doctor_note(path) {
+        state = format!("{state}; {log_note}");
+        if !log_ok {
+            ok = false;
+        }
+    }
     if let Some(edits) = tracker_uncommitted(path) {
         state = format!("{state}; {edits}");
     }
@@ -40536,7 +40547,7 @@ fn tracker_row_beyond_drift(state: &str) -> bool {
 /// no rebuilt one sees them. Under `LJOS_TRACKER_GIT=off` ljos leaves the
 /// tracker uncommitted on purpose, and nothing is said.
 fn tracker_uncommitted(root: &Path) -> Option<String> {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return None;
     }
@@ -40544,11 +40555,12 @@ fn tracker_uncommitted(root: &Path) -> Option<String> {
         root,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
     )?;
+    let tracked_sidecar = sidecar_log::tracked_unflushed_paths(root);
     let files: Vec<&str> = status
         .lines()
         .filter_map(|line| line.get(3..))
         .map(|path| path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"'))
-        .filter(|path| path.ends_with(".org"))
+        .filter(|path| path.ends_with(".org") && !tracked_sidecar.contains(*path))
         .collect();
     let first = files.first()?;
     let more = match files.len() {
@@ -42462,6 +42474,7 @@ fn write_line_quiet(line: &str) -> bool {
             || line.contains("nothing to commit")
             || line.starts_with("tracker git: off (")
             || line.starts_with("tracker git: held for the batch")
+            || line.starts_with("tracker git: logged ")
             || (line.starts_with("tracker git: pushed ") && !line.contains("queued"));
     }
     if line.starts_with("sync:") {
@@ -45131,7 +45144,7 @@ pub fn sealed_dir_for(id: &str) -> Option<PathBuf> {
 /// paths (for example a removed `.org` or `.sealed` path) in the same commit.
 #[must_use]
 pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -45141,6 +45154,23 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
     };
     if extra_paths.is_empty() {
         return persist_tracker_file(&primary, id, verb);
+    }
+    if sidecar_log::is_log_mode() {
+        let root = sidecar_log::resolve_tracker_root(&primary);
+        let mut also = Vec::new();
+        for extra in extra_paths {
+            if let Some(rel) = rel_to_top(&root, extra) {
+                if !also.contains(&rel) {
+                    also.push(rel);
+                }
+            }
+        }
+        return sidecar_log::record_writes(
+            &primary,
+            &[(id.to_string(), verb.to_string())],
+            &also,
+            &[],
+        );
     }
     let Some(parent) = primary.parent() else {
         return format!("tracker git: {} has no directory\n", primary.display());
@@ -45162,7 +45192,7 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
 /// name such as `Software` is the parent of every project, and listing
 /// them opens each board.
 fn persist_filed_project(project: &str, id: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -45258,17 +45288,24 @@ pub fn file_issue_with_encryption(
         ("-t", kind),
         ("--tags", tags),
         ("--priority", priority),
-        ("--body", body),
     ] {
         if let Some(v) = value {
             argv.push(flag.into());
             argv.push(v.to_string());
         }
     }
-    argv.push(title.to_string());
+    // A body can start with a dash, so it is joined to its flag.
+    if let Some(v) = body {
+        argv.push(format!("--body={v}"));
+    }
+    // vissue's `-q` is a flag, so it stays ahead of `--`.
+    // `ljos file -q` prints the id itself and never sets `quiet`.
     if quiet {
         argv.push("-q".into());
     }
+    // The word after `--` is the title, even when that word starts with a dash.
+    argv.push("--".into());
+    argv.push(title.to_string());
     let said = match run_captured_within("vissue", &argv, Some(agent), tracker_verb_wait()) {
         Ok(said) => said,
         Err(err)
@@ -52571,14 +52608,23 @@ fn clear_claim_pending(issue: &str) {
     }
 }
 
-/// Try the stamp a sitting left as `claim-pending`. Empty when nothing
-/// was waiting, and empty when the tracker already shows the claim under
-/// the same holder. That holder match clears the file and leaves both
-/// `vissue claim` and the claim-graph claim uncalled, including when the
-/// pending reason is `the claim graph did not answer`. Finish releases the
-/// tracker claim on the next step, so the graph write ends with that
-/// release. On success the line is the claim. On another miss the line is
-/// `claim-pending` again and the file stays.
+/// Try the stamp a sitting left as `claim-pending`.
+/// Empty when nothing was waiting, empty when the tracker already shows
+/// the claim under the same holder, and empty when the file names another
+/// tag of this seat and this conversation's claim is newer than the file.
+/// That holder match clears the file and leaves both `vissue claim` and
+/// the claim-graph claim uncalled, including when the pending reason is
+/// `the claim graph did not answer`.
+/// The other tag is dropped only when the ticket is `STARTED` under this
+/// conversation and the card's claim stamp is strictly newer than the
+/// file's mtime.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line
+/// when the card has no `claimed_at`.
+/// When that order cannot be read, the claim is retried.
+/// Finish releases the tracker claim on the next step, so the graph write
+/// ends with that release.
+/// On success the line is the claim.
+/// On another miss the line is `claim-pending` again and the file stays.
 #[must_use]
 pub fn retry_pending_claim(issue: &str) -> String {
     let Some(path) = claim_pending_path(issue) else {
@@ -52591,9 +52637,13 @@ pub fn retry_pending_claim(issue: &str) -> String {
     if assignee.is_empty() {
         return String::new();
     }
-    if claim_held_by(issue, assignee) {
-        clear_claim_pending(issue);
-        return String::new();
+    // One read covers the same-holder drop and the older-tag drop.
+    // The other tag is dropped only when the claim stamp is newer than the file.
+    if let Some(card) = tracker_show_within(issue, claim_read_left()) {
+        if claim_on_card(&card, assignee) || older_tag_pending(&card, assignee, &path) {
+            clear_claim_pending(issue);
+            return String::new();
+        }
     }
     let bound = arm_wall_budget_for(
         tracker_verb_wait(), // already cut to any armed budget
@@ -52700,8 +52750,10 @@ fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()>
     let issue_lock = issues_lock_path(&issue_path);
     wait_for_sitting_lock(&issue_lock, "vissue lock", total)?;
 
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
-    if !matches!(mode.as_str(), "off" | "0" | "false") {
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&mode))
+    {
         let parent = issue_path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(commit_lock) = tracker_lock_path(parent) {
             wait_for_sitting_lock(&commit_lock, "tracker git lock", total)?;
@@ -53332,8 +53384,8 @@ fn complete_with_grant(
                 // The name the tracker or the hold record gives is the seat this
                 // shell asked for: the claim was taken under a conversation or
                 // host-suffixed holder of the same seat, so complete under it.
-                // A person at their own login terminal, or a seat with a standing
-                // grant, is also authorized to close a ticket held by another seat.
+                // When the close gate passed, completing a ticket held by
+                // another seat is also allowed.
                 let named: Vec<&str> = hold
                     .as_ref()
                     .map(|h| h.assignee.as_str())
@@ -53374,11 +53426,54 @@ fn complete_with_grant(
                         prefix.is_empty(),
                     ));
                 }
+            } else if allow_other_tracker_holder {
+                drop_hold(&actor);
+                drop_holds_for_ticket(node);
+                drop_playbook(node);
+                if let Some(who) = tracker.as_deref() {
+                    return Ok(with_unstamp_for(
+                        String::new(),
+                        node,
+                        &id,
+                        who,
+                        assignee,
+                        reopen,
+                        true,
+                    ));
+                }
+                return Ok(String::new());
             }
             bail!(
                 "{}",
                 not_assignee_message(node, assignee, hold.as_ref(), tracker.as_deref())
             );
+        }
+        Err(e)
+            if allow_other_tracker_holder
+                && [
+                    "status ready",
+                    "status done",
+                    "status failed",
+                    "status cancelled",
+                ]
+                .iter()
+                .any(|s| e.to_string().contains(s)) =>
+        {
+            drop_hold(&actor);
+            drop_holds_for_ticket(node);
+            drop_playbook(node);
+            if let Some(who) = tracker_claimed_by(node) {
+                return Ok(with_unstamp_for(
+                    String::new(),
+                    node,
+                    &id,
+                    &who,
+                    assignee,
+                    reopen,
+                    true,
+                ));
+            }
+            return Ok(String::new());
         }
         Err(e) => return Err(e),
     };
@@ -54225,6 +54320,205 @@ fn unclaimed_open_line(issue: &str) -> Result<Option<String>> {
     )))
 }
 
+/// Cited `:DEEDS:` accessions on a ticket card.
+fn card_deed_ids(card: &Value) -> Vec<String> {
+    let ids: Vec<String> = match &card["deeds"] {
+        Value::Array(rows) => rows
+            .iter()
+            .filter_map(|row| {
+                row.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    if !ids.is_empty() {
+        return ids;
+    }
+    card["properties"]["DEEDS"]
+        .as_str()
+        .map(|raw| raw.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Positive integer `:QUORUM:` property on a ticket card, if set.
+fn card_quorum(card: &Value) -> Option<usize> {
+    let parse_val = |v: &Value| -> Option<usize> {
+        if let Some(n) = v.as_u64() {
+            return usize::try_from(n).ok().filter(|&n| n >= 1);
+        }
+        v.as_str()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    };
+    parse_val(&card["properties"]["QUORUM"]).or_else(|| parse_val(&card["quorum"]))
+}
+
+/// Required distinct voter count to close a ticket.
+fn close_quorum(card: &Value) -> usize {
+    if let Some(explicit) = card_quorum(card) {
+        return explicit;
+    }
+    if tracker_roster_names().len() == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Require at least one cited `:DEEDS:` accession on `card` and verify at
+/// least one passes `deedar evidence <ACCESSION>`.
+fn verify_cited_deed(issue: &str, card: &Value) -> Result<String> {
+    let ids = card_deed_ids(card);
+    if ids.is_empty() {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has no cited deed, so mint one with `deedar create` and cite it with `ljos deed {issue} --add ACCESSION` before running `ljos finish {issue} --close`. Nothing was written."
+            ),
+        ));
+    }
+    let mut bad = Vec::new();
+    for id in &ids {
+        match run_captured("deedar", &["evidence", id]) {
+            Ok(said) => {
+                let _ = evidence_here(&said.stdout);
+                return Ok(id.clone());
+            }
+            Err(err) => bad.push(format!("deed {id} did not pass evidence: {err:#}")),
+        }
+    }
+    Err(policy_label::labelled(
+        "close-unverified",
+        format!(
+            "finish: no cited deed on {issue} passed `deedar evidence` ({}); mint a valid deed with `deedar create` and cite it with `ljos deed {issue} --add ACCESSION` before running `ljos finish {issue} --close`. Nothing was written.",
+            bad.join("; ")
+        ),
+    ))
+}
+
+/// When `:DEEDS:` are cited on `card`, verify at least one passes `deedar evidence`.
+fn verify_optional_deed(issue: &str, card: &Value) -> Result<Option<String>> {
+    if card_deed_ids(card).is_empty() {
+        return Ok(None);
+    }
+    verify_cited_deed(issue, card).map(Some)
+}
+
+/// Verify settled non-blocking consensus meeting quorum on `issue`.
+fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
+    let quorum = close_quorum(card);
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| {
+        policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: could not read consensus ballots on {issue} ({why}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        )
+    })?;
+    let votes = seat_ballots(&ballots, &personas);
+    if votes.is_empty() {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has 0 of {quorum} required consensus ballots; cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let counted = votes
+        .iter()
+        .map(|(agent, choice)| format!("{agent} for {choice}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let choice = votes[0].1;
+    if votes.iter().any(|(_, c)| !c.eq_ignore_ascii_case(choice)) {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let lower_choice = choice.to_ascii_lowercase();
+    if CLOSE_BLOCKING.contains(&lower_choice.as_str()) {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus on {issue} settled on blocking choice `{choice}` (counted {counted}); resolve the objection, cast updated ballots with `ljos vote {issue} <choice>`, and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let mut voters = std::collections::BTreeSet::new();
+    for (agent, _) in &votes {
+        let voter = holder_parts(agent).0;
+        if !voter.is_empty() {
+            voters.insert(voter);
+        }
+    }
+    if voters.len() < quorum {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has {} of {quorum} distinct consensus {} (counted {counted}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written.",
+                voters.len(),
+                if quorum == 1 { "voter" } else { "voters" }
+            ),
+        ));
+    }
+    if quorum >= 2 {
+        let closing_holder = holder_parts(closing_seat).0;
+        let closing_canon = canonical_seat_name(closing_seat);
+        let has_other_voter = voters.iter().any(|voter| {
+            let same_holder =
+                !closing_holder.is_empty() && voter.as_str() == closing_holder.as_str();
+            let same_canon = !voter.starts_with("judge:")
+                && !closing_canon.is_empty()
+                && canonical_seat_name(voter) == closing_canon;
+            !same_holder && !same_canon
+        });
+        if !has_other_voter {
+            return Err(policy_label::labelled(
+                "close-unverified",
+                format!(
+                    "finish: only the closing seat voted on {issue} (counted {counted}); another voter must cast `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+                ),
+            ));
+        }
+    }
+    Ok(SeatDecision {
+        choice: choice.to_string(),
+        counted,
+    })
+}
+
+/// Refuse closing a cancelled ticket if existing ballots are split.
+fn verify_cancel_ballots(issue: &str) -> Result<()> {
+    let Ok((ballots, personas)) = cite_ballots(issue) else {
+        return Ok(());
+    };
+    let votes = seat_ballots(&ballots, &personas);
+    let Some(&(_, first)) = votes.first() else {
+        return Ok(());
+    };
+    if votes.iter().any(|(_, c)| !c.eq_ignore_ascii_case(first)) {
+        let counted = votes
+            .iter()
+            .map(|(agent, choice)| format!("{agent} for {choice}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}` before cancelling. Nothing was written."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The public finish signature preserves its independent command options"
@@ -54259,73 +54553,103 @@ pub fn finish(
     if !signoff_first {
         workflow_skel::signoff_block(issue)?;
     }
-    // A close asks whether a person is present, before any write. A
-    // runner with no terminal is refused unless a standing grant covers
-    // this seat and this ticket. The sitting can still end. A pending
-    // claim is retried only after every close check below has passed.
-    let close_note = if close {
-        seat_roster::close_note(issue)?
-    } else {
-        None
-    };
-    // A decision closes on ballots, not on the say of the seat that sat on
-    // it; refused before anything is written unless a person is present or a
-    // cross-seat named close grant explicitly covers this ticket.
-    if close
-        && !(person_present() || seat_roster::has_cross_seat_close_grant(&seat_name(), issue))
-        && tracker_show_json(issue).is_ok_and(|v| is_decision(&v))
-    {
-        let ballots = ballot_rows(issue).len();
-        if ballots < 2 {
-            return Err(policy_label::labelled(
-                "panel-incomplete",
-                format!(
-                    "finish: {issue} is a decision and holds {ballots} ballot{}; run the panel \
-                 (`ljos panel {issue}`), have each persona cast `ljos vote {issue} --for OPTION --expect OPTION --as NAME`, \
-                 then `ljos consensus {issue}`. A person closes it after the panel passes. \
-                 Nothing was written",
-                    if ballots == 1 { "" } else { "s" }
-                ),
-            ));
-        }
-    }
-    // A workflow parent closes when its panel passed and no child is open,
-    // never on the say of the seat that sat on it; refused before anything
-    // is written.
-    if close {
-        // The refusals are one-line `label` records.
-        match workflow_status(issue, Width::FIXED) {
-            Ok(Some(s)) => {
-                if let Some(why) = workflow_close_refusal(&s) {
-                    return Err(policy_label::labelled("workflow-warning", why));
-                }
-            }
-            Ok(None) => {
-                if let Some(why) = open_child_close_refusal(issue) {
-                    return Err(policy_label::labelled("children-open", why));
-                }
-            }
-            // A workflow parent whose children cannot be read fails closed.
-            Err(e) if workflow_on(issue).is_some() => {
-                return Err(policy_label::failed(
-                    "children-open",
-                    anyhow::anyhow!(
-                        "finish: {issue} runs a workflow and its status could not be read: {e:#}. Nothing was written"
-                    ),
-                ));
-            }
-            Err(_) => {}
-        }
-    }
-    let pending = retry_pending_claim(issue);
     let terminal = ["done", "failed", "cancelled"];
     if !terminal.contains(&status) {
         bail!("{}", public_text::finish_status_line(status));
     }
-    let title = match issue_title(issue) {
-        Ok(title) => title,
-        Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
-        Err(err) => return Err(err),
+    // A finish that does not close hands the issue back the way a release
+    // does: the claim is gone either way, and an issue left STARTED under
+    // nobody drops out of every ready list. A close sets DONE, or
+    // CANCELLED for a cancelled sitting, below. A failed one stays open.
+    let closed_as = match status {
+        "done" if close => Some("DONE"),
+        "cancelled" if close => Some("CANCELLED"),
+        _ => None,
+    };
+    let closing = closed_as.is_some();
+    // Evidence-based close gate, checked before any write or pending-claim
+    // retry. Recorded skeleton signoff steps already passed `signoff_block`.
+    let (close_note, loaded_title) = if closing && !signoff_first {
+        let card = match issue_record(issue) {
+            Ok(card) => card,
+            Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
+            Err(err) => return Err(err),
+        };
+        let card_title = card
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(issue)
+            .to_string();
+        let closing_seat = if assignee.trim().is_empty() {
+            seat_name()
+        } else {
+            assignee.to_string()
+        };
+        let note = if status == "cancelled" {
+            if let Some(why) = open_child_close_refusal(issue) {
+                return Err(policy_label::labelled("children-open", why));
+            }
+            verify_cancel_ballots(issue)?;
+            None
+        } else {
+            match workflow_status(issue, Width::FIXED) {
+                Ok(Some(s)) => {
+                    if let Some(why) = workflow_close_refusal(&s) {
+                        return Err(policy_label::labelled("workflow-warning", why));
+                    }
+                    verify_optional_deed(issue, &card)?.map(|acc| {
+                        format!("closed on verified deed {acc} and passed workflow panel.")
+                    })
+                }
+                // A workflow parent whose children cannot be read fails closed.
+                Err(e) if workflow_on(issue).is_some() => {
+                    return Err(policy_label::failed(
+                        "children-open",
+                        anyhow::anyhow!(
+                            "finish: {issue} runs a workflow and its status could not be read: {e:#}. Nothing was written"
+                        ),
+                    ));
+                }
+                Ok(None) | Err(_) => {
+                    if let Some(why) = open_child_close_refusal(issue) {
+                        return Err(policy_label::labelled("children-open", why));
+                    }
+                    if is_decision(&card) {
+                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
+                        let verified_deed = verify_optional_deed(issue, &card)?;
+                        Some(match verified_deed {
+                            Some(acc) => format!(
+                                "closed on verified deed {acc} and consensus ({}; counted {}).",
+                                decision.choice, decision.counted
+                            ),
+                            None => format!(
+                                "closed on consensus ({}; counted {}).",
+                                decision.choice, decision.counted
+                            ),
+                        })
+                    } else {
+                        let verified_deed = verify_cited_deed(issue, &card)?;
+                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
+                        Some(format!(
+                            "closed on verified deed {verified_deed} and consensus ({}; counted {}).",
+                            decision.choice, decision.counted
+                        ))
+                    }
+                }
+            }
+        };
+        (note, Some(card_title))
+    } else {
+        (None, None)
+    };
+    let pending = retry_pending_claim(issue);
+    let title = match loaded_title {
+        Some(title) => title,
+        None => match issue_title(issue) {
+            Ok(title) => title,
+            Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
+            Err(err) => return Err(err),
+        },
     };
     // A TODO ticket nobody has claimed has no sitting to end. With no
     // lesson, finish used to report the session done and then commit
@@ -54360,16 +54684,6 @@ pub fn finish(
         }
         None => String::new(),
     };
-    // A finish that does not close hands the issue back the way a release
-    // does: the claim is gone either way, and an issue left STARTED under
-    // nobody drops out of every ready list. A close sets DONE, or
-    // CANCELLED for a cancelled sitting, below. A failed one stays open.
-    let closed_as = match status {
-        "done" if close => Some("DONE"),
-        "cancelled" if close => Some("CANCELLED"),
-        _ => None,
-    };
-    let closing = closed_as.is_some();
     let graph_wait = finish_graph_wait();
     let ended = {
         // The claim graph gets three seconds, or `LJOS_CLAIM_GRAPH_WAIT`.
@@ -54379,14 +54693,7 @@ pub fn finish(
         GRAPH_STALL_RETURNED.with(|cell| cell.set(false));
         let bound = arm_wall_budget_for(graph_wait, FINISH_WALL);
         let ended = if closing {
-            complete_with_grant(
-                issue,
-                Some(status),
-                assignee,
-                gen,
-                false,
-                close_note.is_some() || person_present(),
-            )
+            complete_with_grant(issue, Some(status), assignee, gen, false, true)
         } else {
             release_refused_before_mint(issue, assignee)?;
             if let Some(expected) = gen {
@@ -54614,7 +54921,7 @@ pub fn finish(
     if let Some(state) = closed_as {
         if let Some(note) = &close_note {
             run_as("vissue", &["note", issue, note], None).with_context(|| {
-                format!("finish: could not note the grant on the ticket {issue}")
+                format!("finish: could not note the close on the ticket {issue}")
             })?;
         }
         run_as("vissue", &["update", issue, "-s", state], None)
@@ -54651,10 +54958,10 @@ pub fn finish(
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
     out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
-    if !matches!(
-        std::env::var("LJOS_TRACKER_GIT").ok().as_deref(),
-        Some("off" | "0" | "false")
-    ) {
+    let tracker_mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
+    {
         if let Ok(layout) = vissue_core::Layout::resolve(None, None) {
             maybe_gc_tracker(layout.root());
         }
@@ -55948,10 +56255,12 @@ fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
 /// The line is the seat, with no `:Seat:` property. A file that does not
 /// hold the issue is left alone.
 ///
-/// vissue's own writers hold the file's issues lock and replace the file
-/// whole, and so does this. Rewritten in place, the stamp could drop a
-/// ballot another seat wrote between the read and the write, and a `git
-/// add` hashing the file meanwhile dies on unstable object data.
+/// vissue's own writers hold the file's issues lock and replace the file whole, and so does this.
+/// A `git add` that hashed the file keeps reading the old inode.
+/// The stamp therefore renames a new inode over the path.
+/// A writer outside the issues lock can append a note to the old inode.
+/// It can do so between the read and that rename.
+/// The stamp copies that appended text onto the new file.
 ///
 /// A board split into per-issue files gets the line as one appended log
 /// record in that issue's file, under the board's issues lock.
@@ -55985,14 +56294,102 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
         .unwrap_or(false);
     }
     with_wall_bounded_issues_lock(path, || {
-        let text = std::fs::read_to_string(path)?;
+        let mut pinned = std::fs::File::open(path)?;
+        let text = read_fd_to_string(&mut pinned)?;
         let Some(next) = insert_logbook_line(&text, issue, &entry) else {
             return Ok(false);
         };
-        tracker_tmp::replace_file(path, &next)?;
+        replace_keeping_appended(path, next, pinned, text.len())?;
         Ok(true)
     })
     .unwrap_or(false)
+}
+
+/// Bytes of `file` after the first `from` bytes.
+/// A file that shrank yields no bytes.
+fn read_tail(file: &mut std::fs::File, from: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(from as u64))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
+/// The whole characters of the inode, from the start.
+/// A character torn at the end is left out, so the tail read copies its bytes.
+/// A byte that is not UTF-8 anywhere else fails the read.
+fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let whole = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(why) if why.error_len().is_none() => why.valid_up_to(),
+        Err(why) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why)),
+    };
+    bytes.truncate(whole);
+    String::from_utf8(bytes)
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+}
+
+/// Publish `body` over `path` and keep the bytes appended to `pinned` after `seen`.
+///
+/// `pinned` is the inode `body` was built from, already read through `seen` bytes.
+/// Whole characters appended before the rename join `body`.
+/// A writer that opened the path before the rename can still append to `pinned` after it.
+/// Those bytes, with any character torn at the first read, are appended to the new file once.
+/// Publishing a second file would drop what landed on the first one meanwhile.
+/// A byte that reaches `pinned` after the copy has read it is lost, because no copy can see it yet.
+/// That includes the rest of a line the copy caught half written.
+/// The bytes of `pinned` keep their order on the new file.
+/// A writer that opened the path after the rename wrote to the new file, ahead of the copied bytes.
+/// Across the two files the order is not the order of the writes.
+fn replace_keeping_appended(
+    path: &Path,
+    body: String,
+    pinned: std::fs::File,
+    seen: usize,
+) -> std::io::Result<()> {
+    replace_keeping_appended_with(path, body, pinned, seen, |_| Ok(()))
+}
+
+/// [`replace_keeping_appended`] with `before_rename` passed to the one replace.
+fn replace_keeping_appended_with(
+    path: &Path,
+    mut body: String,
+    mut pinned: std::fs::File,
+    mut seen: usize,
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for _ in 0..32 {
+        let tail = read_tail(&mut pinned, seen)?;
+        let whole = tail.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        if whole.is_empty() {
+            break;
+        }
+        body.push_str(whole);
+        seen += whole.len();
+    }
+    tracker_tmp::replace_file_with(path, &body, before_rename)?;
+    // `body` is on disk now, so a failed copy must not report the stamp as unwritten.
+    let _ = append_late_tail(path, &mut pinned, seen);
+    Ok(())
+}
+
+/// Append the bytes of `pinned` after `seen` to the file `path` names now.
+fn append_late_tail(path: &Path, pinned: &mut std::fs::File, seen: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let late = read_tail(pinned, seen)?;
+    if late.is_empty() {
+        return Ok(());
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "appends to a tracker file that is not a git hook"
+    )]
+    let mut board = std::fs::OpenOptions::new().append(true).open(path)?;
+    board.write_all(&late)
 }
 
 /// The board whose per-issue files hold the tracker file at `path`: `path`
@@ -56200,9 +56597,18 @@ pub fn stamp_note_seat(issue: &str) {
     if logbook_opens_with_seat(&path, issue, "noted", &seat) {
         return;
     }
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         stamp_seat_logbook(&path, issue, "noted", &seat);
+        return;
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let _ = sidecar_log::record_writes(
+            &path,
+            &[(issue.to_string(), "noted".to_string())],
+            &[],
+            &[],
+        );
         return;
     }
     let Some(dir) = path.parent() else {
@@ -56233,6 +56639,8 @@ pub fn stamp_note_seat(issue: &str) {
 }
 
 /// Whether the first logbook line of `issue` is `- {Verb} by SEAT`.
+/// The board is read as the stamp reads it, so a character torn at the end
+/// does not hide a line the stamp already wrote.
 fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> bool {
     let want = format!("- {} by {} ", verb_heading(verb), seat.trim());
     if let Some(board) = ledger_board(path) {
@@ -56242,7 +56650,8 @@ fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> 
             .and_then(|heading| heading.logbook.first().map(vissue_core::LogEntry::render))
             .is_some_and(|line| line.trim().starts_with(&want));
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::File::open(path).and_then(|mut file| read_fd_to_string(&mut file))
+    else {
         return false;
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -57496,7 +57905,7 @@ pub fn persist_tracker(issue: &str, verb: &str) -> String {
 /// [`persist_tracker`], and `also` paths from the checkout root in the same
 /// commit. Empty `also` commits the issue file alone.
 fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -57648,7 +58057,7 @@ fn persist_tracker_paths(path: &Path, issue: &str, verb: &str, also: &[String]) 
 /// in the one commit. The subject is `chore(issues): FIRST VERB with N
 /// more by SEAT`, and the body lists every id.
 pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -57666,6 +58075,10 @@ pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
             Some((_, list)) => list.push(write),
             None => files.push((path, vec![write])),
         }
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let (path, writes) = &files[0];
+        return sidecar_log::record_writes(path, writes, &[], &files[1..]);
     }
     let seat = tracker_seat();
     let mut also = Vec::new();
@@ -58205,7 +58618,10 @@ fn persist_tracker_writes(
     others: &[(PathBuf, Vec<(String, String)>)],
     message: Option<&str>,
 ) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
+    }
     let (mut lock, split, carried) = if matches!(mode.as_str(), "off" | "0" | "false") {
         (None, String::new(), false)
     } else {
@@ -58509,6 +58925,9 @@ fn held_a_write_in(root: &Path) {
 /// holds the tracker, and push them as a write would. Run at the end of a
 /// session. A process that held a write also runs it at exit.
 pub fn flush_held_tracker_writes() -> String {
+    if sidecar_log::is_log_mode() {
+        return String::new();
+    }
     let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
         return String::new();
     };
@@ -58627,9 +59046,12 @@ fn persist_one_tracker_file(
     lock: Option<CommitLock>,
 ) -> String {
     sweep_tracker_temps(path);
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
     }
     let Some(parent) = path.parent() else {
         return format!("tracker git: {} has no directory\n", path.display());
@@ -59069,7 +59491,7 @@ fn persist_one_tracker_file(
 #[must_use]
 pub fn drain_tracker_pushes() -> String {
     load_seat_env();
-    if std::env::var("LJOS_TRACKER_GIT").ok().as_deref() != Some("push") {
+    if sidecar_log::effective_tracker_git_mode() != "push" {
         return String::new();
     }
     let Some(root) = std::env::var_os("VISSUE_ROOT")
@@ -64209,6 +64631,77 @@ fn claim_held_by(issue: &str, holder: &str) -> bool {
     tracker_show_within(issue, claim_read_left()).is_some_and(|card| claim_on_card(&card, holder))
 }
 
+/// Whether `assignee` is another tag of the seat that holds `card`, the
+/// ticket is `STARTED` under this conversation, and that claim's stamp is
+/// strictly newer than the pending file at `pending`.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line when
+/// the card has no `claimed_at`.
+/// A missing stamp or file time is not newer, so the caller retries.
+fn older_tag_pending(card: &Value, assignee: &str, pending: &Path) -> bool {
+    let state = card["state"].as_str().unwrap_or("").trim();
+    let held = card["claimed_by"].as_str().unwrap_or("").trim();
+    let issue = card["id"].as_str().unwrap_or("").trim();
+    let held_name = unscoped_holder(held, issue);
+    let file_name = unscoped_holder(assignee, issue);
+    state == "STARTED"
+        && same_holder(held_name, &holder_name())
+        && !same_holder(held_name, file_name)
+        && same_claimed_seat(held, assignee, issue)
+        && claim_newer_than_file(card, pending)
+}
+
+/// Unix seconds of the card's claim, if one stamp can be read.
+/// `claimed_at` is the tracker's claim time, and a card that has one is
+/// read by it alone: a `Claimed by` line may name an earlier holder, and
+/// a `claimed_at` that does not parse is no stamp.
+/// A legacy board records the claim only as a `Claimed by` logbook line,
+/// so a card with no `claimed_at` takes the latest of those.
+fn claim_stamp_secs(card: &Value) -> Option<i64> {
+    if let Some(at) = card["claimed_at"]
+        .as_str()
+        .filter(|at| !at.trim().is_empty())
+    {
+        return reap::org_ts(at);
+    }
+    card["logbook"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| logbook_claim_line(entry))
+        .filter_map(|entry| entry["timestamp"].as_str().and_then(reap::org_ts))
+        .max()
+}
+
+/// A logbook line that records a claim, not a note or a state change.
+fn logbook_claim_line(entry: &Value) -> bool {
+    let raw = entry["raw"].as_str().unwrap_or("");
+    let note = entry["note"].as_str().unwrap_or("");
+    let line = if raw.is_empty() { note } else { raw };
+    let trimmed = line.trim().trim_start_matches('-').trim_start();
+    trimmed.starts_with("Claimed by ")
+}
+
+/// Whether the card's claim stamp is strictly newer than `pending`'s mtime.
+/// Equal times, a missing stamp and an unreadable mtime are not newer.
+fn claim_newer_than_file(card: &Value, pending: &Path) -> bool {
+    let Some(claim_at) = claim_stamp_secs(card) else {
+        return false;
+    };
+    let Some(file_at) = file_mtime_secs(pending) else {
+        return false;
+    };
+    claim_at > file_at
+}
+
+fn file_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    i64::try_from(secs).ok()
+}
+
 /// The most bytes one tracker note holds. Every note rewrites the issue's
 /// file and git keeps each version, so a pasted payload is paid again on
 /// every later write to that issue.
@@ -66152,7 +66645,7 @@ pub fn bump_plan(
                 "vissue",
                 &[
                     "create", "-p", project, "--id", &row.id, "--parent", parent, "-t", "task",
-                    "--quiet", "--body", &body, &title,
+                    "--quiet", "--body", &body, "--", &title,
                 ],
             )
             .with_context(|| format!("bump-plan: create {} ({})", row.id, row.module))?;
@@ -69268,9 +69761,15 @@ mod tests {
     /// ready for the next drain.
     /// The `ls-remote` stall returns before the push and writes no refusal
     /// log; the `fetch` stall writes one.
+    /// The attributes commit is made before the call timeout is set.
     #[test]
     fn a_live_git_stall_during_drain_stops_cleanly_without_exiting() {
+        /// Seconds the drain may run before a stalled git call is stopped.
+        const STALL_SECS: u64 = 3;
         let _env_read = crate::test_env_read_lock();
+        /// Slack a slow runner gets over `STALL_SECS`.
+        /// The stub upload-pack sleeps 10 s, and the bound stays under that.
+        const STALL_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
         let _env = env_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work");
@@ -69328,6 +69827,22 @@ mod tests {
         std::fs::write(&issues, noted).unwrap();
         git(&root, &["add", "Software/probe/issues.org"]);
         git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // Commit `.gitattributes` before `LJOS_CALL_TIMEOUT` is set.
+        // Inside a drain this commit shares the call timeout with the stall.
+        // Under that timeout with no wall armed, a slow git call exits the
+        // test process.
+        super::tracker_push::prepare_tracker(&root, false, true).unwrap();
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "2",
+            "the note and the attributes commit are both queued"
+        );
         let slow = dir.path().join("slow-upload-pack.sh");
         crate::exe_publish::publish(
             &slow,
@@ -69344,30 +69859,30 @@ mod tests {
             std::env::remove_var("ISSUE_ROOT");
             std::env::set_var("LJOS_TRACKER_GIT", "push");
             std::env::set_var("XDG_RUNTIME_DIR", &run);
-            std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+            std::env::set_var("LJOS_CALL_TIMEOUT", STALL_SECS.to_string());
         }
         let started = std::time::Instant::now();
         let stalled_ls = super::drain_tracker_pushes();
         let took_ls = started.elapsed();
         assert!(
-            took_ls < std::time::Duration::from_secs(6),
+            took_ls < std::time::Duration::from_secs(STALL_SECS) + STALL_SLACK,
             "live ls-remote stall took {took_ls:?}: {stalled_ls}"
         );
         assert_eq!(
             stalled_ls,
-            "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n"
         );
         git(&root, &["remote", "set-head", "origin", "main"]);
         let started = std::time::Instant::now();
         let stalled = super::drain_tracker_pushes();
         let took = started.elapsed();
         assert!(
-            took < std::time::Duration::from_secs(6),
+            took < std::time::Duration::from_secs(STALL_SECS) + STALL_SLACK,
             "live fetch stall took {took:?}: {stalled}"
         );
         assert_eq!(
             stalled,
-            "tracker git: 1 queued; the follow-up stopped and the checkout was left clean\n"
+            "tracker git: 2 queued; the follow-up stopped and the checkout was left clean\n"
         );
         let mut logs = Vec::new();
         for base in [run.clone(), run.join("ljos")] {
@@ -69391,7 +69906,7 @@ mod tests {
         git(&root, &["config", "--unset", "remote.origin.uploadpack"]);
         unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
         let drained = super::drain_tracker_pushes();
-        // `prepare_for_push` committed `.gitattributes` before `git fetch` stalled.
+        // The setup committed `.gitattributes`, so it and the note both push.
         assert_eq!(drained, "tracker git: pushed 2 queued\n");
         let shown = git_cmd()
             .arg("--git-dir")
@@ -69409,6 +69924,339 @@ mod tests {
             remote_text.contains("queued live stall probe"),
             "{remote_text}"
         );
+    }
+
+    /// One git process a trace2 file recorded: its `cmd_name` and the argv it started with.
+    struct TracedGit {
+        name: String,
+        argv: Vec<String>,
+    }
+
+    /// Read the git processes from a git trace2 file in the order git wrote them.
+    fn git_trace_processes(path: &std::path::Path) -> Vec<TracedGit> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut argvs = std::collections::HashMap::new();
+        let mut processes = Vec::new();
+        for line in text.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(sid) = value.get("sid").and_then(|item| item.as_str()) else {
+                continue;
+            };
+            match value.get("event").and_then(|item| item.as_str()) {
+                Some("start") => {
+                    let argv: Vec<String> = value
+                        .get("argv")
+                        .and_then(|item| item.as_array())
+                        .map(|items| {
+                            let words = items.iter().filter_map(|item| item.as_str());
+                            words.map(str::to_string).collect()
+                        })
+                        .unwrap_or_default();
+                    argvs.insert(sid.to_string(), argv);
+                }
+                Some("cmd_name") => {
+                    let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
+                        continue;
+                    };
+                    processes.push(TracedGit {
+                        name: name.to_string(),
+                        argv: argvs.remove(sid).unwrap_or_default(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        processes
+    }
+
+    /// The `git commit` that commits `.gitattributes`, as against any other commit a drain runs.
+    /// `stage_attributes` in `tracker_push.rs` ends its argv with that path.
+    fn is_attributes_commit(git: &TracedGit) -> bool {
+        git.name == "commit" && git.argv.last().is_some_and(|arg| arg == ".gitattributes")
+    }
+
+    /// Whether a git command reads a remote.
+    fn reads_a_remote(name: &str) -> bool {
+        matches!(
+            name,
+            "fetch" | "fetch-pack" | "clone" | "ls-remote" | "pull"
+        )
+    }
+
+    /// Build the bare remote, the queued note and the upload-pack stub the drain order tests share.
+    fn drain_attributes_order_fixture(
+        dir: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = dir.join("work");
+        let remote = dir.join("remote.git");
+        let counts = dir.join("fetch-attr-counts");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        let noted = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+            "- Note: \"queued attr order probe\"\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, noted).unwrap();
+        git(&root, &["add", "Software/probe/issues.org"]);
+        git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // `origin/HEAD` is set so the drain reads it and does not call `ls-remote`.
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let absent = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["cat-file", "-e", "HEAD:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            !absent.status.success(),
+            "HEAD already contains .gitattributes: {}",
+            String::from_utf8_lossy(&absent.stderr)
+        );
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            queued.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&queued.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "1",
+            "one note is queued and .gitattributes is not committed"
+        );
+        // The stub appends how many commits touch `.gitattributes`, then runs upload-pack.
+        let stub = dir.join("attr-upload-pack.sh");
+        let root_sh = crate::tools::sh_quote(root.to_str().unwrap());
+        let counts_sh = crate::tools::sh_quote(counts.to_str().unwrap());
+        let script = format!(
+            "#!/bin/sh\n\
+                 git -C {root_sh} rev-list --count HEAD -- .gitattributes >> {counts_sh}\n\
+                 exec git upload-pack \"$@\"\n"
+        );
+        crate::exe_publish::publish(
+            &stub,
+            crate::exe_publish::Content::Bytes(script.as_bytes()),
+            crate::exe_publish::Mode::Exactly(0o755),
+        )
+        .unwrap();
+        git(
+            &root,
+            &["config", "remote.origin.uploadpack", stub.to_str().unwrap()],
+        );
+        (root, remote)
+    }
+
+    /// A drain commits `.gitattributes` before it fetches.
+    /// The live stall test now commits that file in its setup, so it no longer holds this order.
+    /// The stub covers fetches through `origin` and records the attribute commits each one saw.
+    /// The trace covers any `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
+    /// including one of a raw URL, and orders them against the `.gitattributes` commit.
+    /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
+    #[test]
+    fn a_drain_commits_the_attributes_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        // The process trace is set for the drain and removed as soon as it returns.
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
+        let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
+        assert!(drained.starts_with("tracker git: pushed "), "{drained}");
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            !lines.is_empty(),
+            "the upload-pack stub recorded no fetch: {log}"
+        );
+        let touched = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "HEAD", "--", ".gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            touched.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&touched.stderr)
+        );
+        let count = String::from_utf8_lossy(&touched.stdout);
+        assert_ne!(
+            count.trim(),
+            "0",
+            "the drain never committed `.gitattributes`: {log}"
+        );
+        assert!(
+            lines.iter().all(|line| line.trim() == "1"),
+            "a fetch through `origin` ran before the commit: {log}"
+        );
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        let Some(commit_at) = traced.iter().position(is_attributes_commit) else {
+            panic!("the trace has no commit of `.gitattributes`: {order}");
+        };
+        if let Some(fetch_at) = traced.iter().position(|git| reads_a_remote(&git.name)) {
+            assert!(
+                commit_at < fetch_at,
+                "the trace shows a fetch before the `.gitattributes` commit: {order}"
+            );
+        }
+        let shown = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["show", "main:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            shown.status.success(),
+            "git show: {}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let text = String::from_utf8_lossy(&shown.stdout);
+        let has_merge = text.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            let pattern = parts.next() == Some("*.org");
+            pattern && parts.any(|word| word.starts_with("merge="))
+        });
+        assert!(has_merge, "remote .gitattributes has no merge rule: {text}");
+    }
+
+    /// A setup error stops the push before the drain fetches.
+    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull` of a raw URL,
+    /// which the stub never sees.
+    #[test]
+    fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        std::fs::create_dir(root.join(".gitattributes")).unwrap();
+        let main_at = |when: &str| -> String {
+            let out = git_cmd()
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["rev-parse", "main"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{when} rev-parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let before = main_at("before");
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
+        let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
+        assert!(
+            drained.starts_with("tracker git: push queued: "),
+            "{drained}"
+        );
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        assert!(
+            log.trim().is_empty(),
+            "a fetch ran after the attributes commit failed: {log}"
+        );
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        assert!(!traced.is_empty(), "the trace recorded no git process");
+        assert!(
+            !traced.iter().any(|git| reads_a_remote(&git.name)),
+            "the trace shows a fetch after the attributes commit failed: {order}"
+        );
+        let after = main_at("after");
+        assert_eq!(after, before, "the remote main moved: {after}");
     }
 
     /// A concurrent session holding the tracker commit lock bounds
@@ -78660,6 +79508,32 @@ mod tests {
         assert!(detect_runners(&shapes.harness, empty.path(), &|_| false).is_empty());
     }
 
+    /// A board left ending inside a character takes one seat line over two stamps.
+    /// The torn bytes stay at the end, so the second stamp reads the same whole characters.
+    #[test]
+    fn a_board_left_torn_inside_a_character_takes_one_seat_line() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &path,
+            b"* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n- caf\xC3",
+        )
+        .unwrap();
+        let writes = [("demo-a".to_string(), "voted".to_string())];
+        super::stamp_write_seats(&path, &writes);
+        super::stamp_write_seats(&path, &writes);
+        let line = format!("- Voted by {} [", super::tracker_seat());
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches(line.as_str()).count(), 1, "{text}");
+        assert!(bytes.ends_with(b"- caf\xC3"), "{text}");
+    }
+
     #[test]
     fn a_logbook_stamp_waits_for_the_issue_lock_and_replaces_the_file() {
         let _env_read = crate::test_env_read_lock();
@@ -78695,6 +79569,177 @@ mod tests {
             before,
             "a git add hashing the old file keeps reading the old file"
         );
+    }
+
+    /// A note appended on the inode the stamp is about to replace stays on the board.
+    /// It stays after the lines that were already there.
+    #[test]
+    fn a_stamp_keeps_a_note_appended_on_the_inode_it_replaces() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        {
+            use std::io::Write;
+            let mut appended = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            appended.write_all(b"- paper one\n- paper two\n").unwrap();
+        }
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- paper one\n- paper two\n")
+        );
+    }
+
+    fn append_to_board(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        let mut board = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        board.write_all(bytes).unwrap();
+    }
+
+    /// A pinned board and the stamped body built from it.
+    fn stamp_fixture(path: &std::path::Path) -> (std::fs::File, usize, String) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        (pinned, seen.len(), next)
+    }
+
+    /// A note appended to the old file at the rename is on the board once.
+    /// The rename unlinks that file, and the copy that follows reads it.
+    #[test]
+    fn a_note_appended_at_the_rename_stays_on_the_board_once() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            append_to_board(&path, b"- late note\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- late note\n")
+        );
+    }
+
+    /// A note torn inside a character before the rename is finished after it.
+    /// The replace still succeeds and the note reads whole on the new board.
+    #[test]
+    fn a_note_torn_inside_a_character_is_whole_on_the_board() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        append_to_board(&path, b"- caf\xC3");
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            append_to_board(&path, b"\xA9 done\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- caf\u{e9} done\n")
+        );
+    }
+
+    /// A board that ends inside a character when it is read still takes the seat line.
+    /// The torn bytes are not part of the body, so the copy after the rename finishes them.
+    #[test]
+    fn a_board_torn_inside_a_character_when_read_takes_the_line() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &path,
+            b"* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n- caf\xC3",
+        )
+        .unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        assert!(seen.ends_with("- caf"), "{seen:?}");
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen.len(), |_| {
+            append_to_board(&path, b"\xA9 done\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}\u{e9} done\n")
+        );
+    }
+
+    /// A byte that is not UTF-8 inside the board is not a torn tail, and the read fails.
+    #[test]
+    fn a_byte_that_is_not_utf8_inside_the_board_fails_the_read() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, b"* TODO a\n\xFF\n* TODO b\n").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        assert!(super::read_fd_to_string(&mut pinned).is_err());
+    }
+
+    /// A write to the old file after the late copy is not on the board.
+    /// A writer that still holds the old inode can append at any time.
+    /// No copy can read a byte that is not there yet, so the loss stays.
+    #[test]
+    fn a_write_to_the_old_file_after_the_late_copy_stays_off_the_board() {
+        use std::io::Write;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        let mut old = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        super::replace_keeping_appended(&path, next.clone(), pinned, seen).unwrap();
+        old.write_all(b"- too late\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
     }
 
     #[test]
@@ -83409,8 +84454,6 @@ mod tests {
         std::env::remove_var("ISSUE_ROOT");
         std::env::set_var("LJOS_TRACKER_GIT", "off");
 
-        super::PERSON_AT_TERMINAL.with(|p| p.set(true));
-        let present = super::person_present();
         assert_eq!(workflow_on("probe-p001").as_deref(), Some("feature"));
         assert_eq!(
             workflow_on("probe-i001"),
@@ -83432,16 +84475,11 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        super::PERSON_AT_TERMINAL.with(|p| p.set(false));
-        if present {
-            assert!(err.contains("runs the feature workflow"), "{err}");
-            assert!(
-                err.contains("probe-v001"),
-                "the next step names the open review: {err}"
-            );
-        } else {
-            assert!(err.contains("a person closes a ticket"), "{err}");
-        }
+        assert!(err.contains("runs the feature workflow"), "{err}");
+        assert!(
+            err.contains("probe-v001"),
+            "the next step names the open review: {err}"
+        );
         assert!(err.contains("Nothing was written"), "{err}");
         let block = workflow_sitting_block("probe-v001");
         assert!(
@@ -94126,6 +95164,7 @@ lesson, due yesterday, seat ada
 :PROPERTIES:
 :ID:         demo-c0q8
 :CLAIMED_BY: cursor-odbeldjj0k@odbeldjj0k
+:DEEDS:      deed-c0q8
 :END:
 ",
         )
@@ -94158,9 +95197,14 @@ lesson, due yesterday, seat ada
         )
         .unwrap();
         crate::install_executable(
+            &bin.join("deedar"),
+            "#!/bin/sh\necho 'deed-c0q8 verified'\n",
+        )
+        .unwrap();
+        crate::install_executable(
             &bin.join("vissue"),
             format!(
-                "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"STARTED\",\"title\":\"Ship release\",\"claimed_by\":\"{agent_holder}\"}}' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
+                "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"STARTED\",\"title\":\"Ship release\",\"claimed_by\":\"{agent_holder}\",\"deeds\":[\"deed-c0q8\"]}}' ;;\n  vote) echo '[{{\"agent\":\"alice\",\"choice\":\"ship\"}},{{\"agent\":\"bob\",\"choice\":\"ship\"}}]' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
                 log.display()
             ),
         )
@@ -109006,7 +110050,7 @@ lesson, due yesterday, seat ada
         assert!(
             finish.contains("ljos finish")
                 && finish.contains(
-                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`"
+                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place"
                 )
         );
         let launcher = read("bin/ljos-plugin");

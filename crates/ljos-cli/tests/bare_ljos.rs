@@ -1431,6 +1431,87 @@ fn listing_words_point_at_ready_and_claims() {
 }
 
 #[test]
+fn mail_words_point_at_inbox_and_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = run(dir.path(), &["xyzzy"], &[]);
+    let said = text(&bare);
+    assert_eq!(bare.status.code(), Some(2), "{said}");
+    let line = |shown: &str| {
+        format!(
+            "ljos: no command{shown}. To read mail run `ljos inbox`, \
+             and to send a message run `ljos send SEAT TEXT`, \
+             or `ljos send --group NAME TEXT` to write to a group.\n"
+        )
+    };
+    for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
+        let out = run(dir.path(), &[word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), bare.status.code(), "{word}\n{said}");
+        assert_eq!(out.status.code(), Some(2), "{word}\n{said}");
+        assert!(out.stdout.is_empty(), "{word}\n{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            line(&format!(" {word}")),
+            "{word}"
+        );
+    }
+    let mixed = run(dir.path(), &["MaIl"], &[]);
+    let said = text(&mixed);
+    assert_eq!(mixed.status.code(), Some(2), "{said}");
+    assert!(mixed.stdout.is_empty(), "{said}");
+    assert_eq!(String::from_utf8_lossy(&mixed.stderr), line(""));
+    let help = run(dir.path(), &["help", "mail"], &[]);
+    let said = text(&help);
+    assert_eq!(help.status.code(), Some(2), "{said}");
+    assert!(help.stdout.is_empty(), "{said}");
+    assert_eq!(String::from_utf8_lossy(&help.stderr), line(" mail"));
+    for word in ["inbox", "send"] {
+        let out = run(dir.path(), &["help", word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{word}\n{said}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("Usage: ljos {word}")),
+            "{word}\n{said}"
+        );
+        if word == "send" {
+            let about = stdout
+                .lines()
+                .next()
+                .unwrap_or_else(|| panic!("help send printed nothing\n{said}"));
+            let pieces: Vec<&str> = about.split('`').skip(1).step_by(2).collect();
+            assert_eq!(pieces.len(), 2, "help send's first line changed\n{about}");
+            let hint = line("");
+            for piece in pieces {
+                let want = piece.trim_end_matches('.');
+                assert!(
+                    hint.contains(want),
+                    "the hint lacks `{want}`, which `ljos help send` prints first\n\
+                     help: {about}\nhint: {hint}"
+                );
+            }
+        }
+    }
+    for (typed, real) in [("INBOX", "inbox"), ("Send", "send")] {
+        let out = run(dir.path(), &[typed], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{typed}\n{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("ljos: no command {typed}, and the closest is {real}, so run `ljos {real}`.\n"),
+            "{typed}"
+        );
+    }
+    let mails = run(dir.path(), &["mails"], &[]);
+    let said = text(&mails);
+    assert_eq!(mails.status.code(), Some(2), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&mails.stderr),
+        "ljos: that is not a command, so run `ljos help`.\n"
+    );
+}
+
+#[test]
 fn list_and_ls_are_commands_and_a_capital_names_them() {
     let dir = tempfile::tempdir().unwrap();
     for (typed, real) in [("LIST", "list"), ("List", "list"), ("LS", "ls")] {

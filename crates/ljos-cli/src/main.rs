@@ -211,6 +211,81 @@ enum MemCmd {
 }
 
 #[derive(Subcommand)]
+enum TrackerCmd {
+    /// Show the RFC 9162 sidecar pack status, checkpoint state, and pending unflushed writes.
+    ///
+    /// Example: `ljos tracker status`
+    Status {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Print the status report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recent tracker writes recorded in the RFC 9162 sidecar pack (`.sidecar/pack`).
+    ///
+    /// Example: `ljos tracker log -n 20`
+    Log {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Filter to entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Maximum number of recent entries to print (0 for all).
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+        /// Print entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the C2SP checkpoint signature, RFC 9162 consistency and inclusion proofs, and SHA-256 blobs.
+    ///
+    /// Example: `ljos tracker verify`
+    Verify {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Verify only entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Print the verification report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seal the RFC 9162 sidecar, sign a C2SP checkpoint, and batch-commit unflushed writes to git.
+    ///
+    /// Example: `ljos tracker flush`
+    Flush {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Commit without pushing even when a safe remote exists.
+        #[arg(long)]
+        no_push: bool,
+        /// Seal and checkpoint the sidecar without creating a git commit.
+        #[arg(long)]
+        no_git: bool,
+        /// Compact `.sidecar/pack` after sealing.
+        #[arg(long)]
+        compact: bool,
+        /// Seal and checkpoint even when no unflushed tracker paths are pending.
+        #[arg(long)]
+        force: bool,
+        /// Non-blocking lock acquisition: exit cleanly if another flush is already running.
+        #[arg(long)]
+        background: bool,
+        /// Suppress stdout output on success.
+        #[arg(long)]
+        quiet: bool,
+        /// Print the flush report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretCmd {
     /// Generate an age identity keypair for encrypting tickets and attached secrets.
     ///
@@ -3129,6 +3204,9 @@ enum Cmd {
         /// No parent for the plan, even while an issue is held.
         #[arg(long, requires = "plan")]
         top: bool,
+        /// File the plan without `:ORDERED: t` so independent items may run in parallel via `ljos schedule`.
+        #[arg(long, requires = "plan")]
+        parallel: bool,
         /// The project the plan is filed in. Pass it with `--plan`. Absent: this checkout's prefix, else Software.
         /// One name. A leading segment that repeats the tracker directory or its org prefix is dropped. Any other slash is refused.
         #[arg(short = 'p', long)]
@@ -3164,7 +3242,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -3207,7 +3285,7 @@ enum Cmd {
         /// The name that holds it. Absent: this conversation's holder (`ljos seat`).
         #[arg(long)]
         assignee: Option<String>,
-        /// Complete the claim and close the tracker ticket. A runner is refused unless a standing grant covers this seat and this ticket. CANCELLED with `--status cancelled`. With `--status failed` the claim is handed back and the ticket stays open. Only when the work is accepted or dropped, not when the work session ends.
+        /// Complete the claim and close the tracker ticket. For `--status done`, requires no open children, a verified deed, and settled consensus (or passed workflow or signoff checks). CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
         #[arg(long)]
         close: bool,
         /// Link the memories the ticket's title activates, say whether they
@@ -3369,6 +3447,53 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Plan conflict-free parallel execution waves over open tickets, or audit one ticket's touched file scope.
+    ///
+    /// Combines open tracker tickets, `:BLOCKED_BY:` and `:ORDERED:` dependencies, `:FILES:` and `:TARGET:` scopes, and active tracker and claim-graph holds into parallel worker shards. With `--audit ISSUE`, checks git-touched paths under `--repo-root` against the ticket's declared `:FILES:` scopes and exits 1 when any touched path falls outside scope.
+    ///
+    /// Example: `ljos schedule --workers 4 --json`
+    Schedule {
+        /// Limit the schedule to tickets in one project.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Maximum concurrent shards per wave.
+        #[arg(long, default_value_t = 4, value_name = "K")]
+        workers: usize,
+        /// Do not cluster siblings and parents with the same `:PARENT:` into one shard.
+        #[arg(long)]
+        no_group_subtrees: bool,
+        /// Policy for unscoped open tickets: warn, serialize, or project-lock.
+        #[arg(long, default_value = "warn", value_name = "POLICY")]
+        unscoped: String,
+        /// Ignore active tracker claims and claim-graph holds instead of fencing conflicting tickets.
+        #[arg(long)]
+        no_fence_active: bool,
+        /// Infer file scopes from title and body path tokens that exist under `--repo-root` when `:FILES:` is empty.
+        #[arg(long)]
+        infer_paths: bool,
+        /// Repository directory used for `--infer-paths` and `--audit`. Defaults to the current directory.
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+        /// Audit git-touched paths under `--repo-root` against one ticket's declared `:FILES:` scopes.
+        #[arg(long, value_name = "ISSUE")]
+        audit: Option<String>,
+        /// Print the wave schedule or scope audit report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, verify, or flush the RFC 9162 tracker sidecar log and batched git commits.
+    ///
+    /// When `LJOS_TRACKER_GIT=log` (or `async`, `rfc9162`, `sidecar`), tracker
+    /// mutations append to `.sidecar/pack` (readable by `rfc9162-sidecar`) with
+    /// zero hot-path git subprocesses, and periodically seal a C2SP checkpoint
+    /// and batch-commit unflushed paths into one git commit with `RFC9162-*`
+    /// trailers.
+    ///
+    /// Example: `ljos tracker status`
+    Tracker {
+        #[command(subcommand)]
+        cmd: TrackerCmd,
+    },
     /// Record that one due review was graded.
     ///
     /// The memory counts as recalled, unless `--lapsed` says the review was missed.
@@ -3486,8 +3611,13 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
         }
         // clap calls a dash word after the issue of `notes` a subcommand that
         // conflicts with the issue, as in `ljos notes proj-1 -- --`.
+        // A verb that takes a title reads a word after the `--` as a value that
+        // conflicts with a flag before it, as in
+        // `ljos file --from rows.jsonl -- --from`.
         ErrorKind::ArgumentConflict => {
-            let typed = context_one(err, ContextKind::InvalidSubcommand)?;
+            let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
+                return conflict_word_sentence(&args);
+            };
             if typed.starts_with('-') && after_separator(&typed, &args) {
                 Some(separator_word_sentence(&typed, &args))
             } else {
@@ -3495,7 +3625,18 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
             }
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
-            value_sentence(err, &args).or_else(|| bad_value(err, &args))
+            let empty = match err.get(ContextKind::InvalidValue) {
+                Some(clap::error::ContextValue::String(text)) => text.is_empty(),
+                _ => false,
+            };
+            let dashed = if empty {
+                dash_after_value_flag(err, &args)
+            } else {
+                None
+            };
+            dashed
+                .or_else(|| value_sentence(err, &args))
+                .or_else(|| bad_value(err, &args))
         }
         ErrorKind::MissingRequiredArgument => {
             missing_shell(&args).or_else(|| missing_argument(err, &args))
@@ -4127,10 +4268,18 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
+///
+/// `mail`, `mailbox`, `message` and `messages` are not commands either.
+/// Reading mail is `inbox` and writing it is `send`, so the line names both.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
         "issues" | "tickets" | "todo" | "board" => Some(format!(
             "ljos: no command{}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.",
+            spaced_word(typed)
+        )),
+        "mail" | "mailbox" | "message" | "messages" => Some(format!(
+            "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
+             run `ljos send SEAT TEXT`, or `ljos send --group NAME TEXT` to write to a group.",
             spaced_word(typed)
         )),
         _ => None,
@@ -4564,6 +4713,11 @@ fn line_parses(line: &str) -> bool {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    words_parse(words)
+}
+
+/// Whether clap takes `words`, with `ljos` first.
+fn words_parse(words: Vec<String>) -> bool {
     std::thread::Builder::new()
         .name("ljos-usage".into())
         .stack_size(8 * 1024 * 1024)
@@ -4615,6 +4769,26 @@ fn clap_words(args: &[String]) -> Vec<String> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The line for a dash word that comes first after a `--` and conflicts with
+/// a flag before it, as in `ljos file --from rows.jsonl -- --from`.
+/// clap reads the word as the title, and `--from` conflicts with the title.
+/// The words before the `--` must run alone, so that word is the whole
+/// conflict. Any other conflict keeps clap's error.
+/// Words before the `--` that run alone hold a command, so the word after
+/// it is past that command, and no copy test is needed here.
+fn conflict_word_sentence(args: &[String]) -> Option<String> {
+    let kept = clap_words(args);
+    let at = kept.iter().position(|arg| arg == "--")?;
+    let typed = kept.get(at + 1)?;
+    if !typed.starts_with('-') {
+        return None;
+    }
+    let before: Vec<String> = std::iter::once("ljos".to_string())
+        .chain(kept[..at].iter().cloned())
+        .collect();
+    words_parse(before).then(|| separator_word_sentence(typed, args))
 }
 
 /// The line for a dash word after a `--` that follows a command.
@@ -4746,7 +4920,15 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
         }
     }
     let shown = flag_shown(typed);
-    match closest(&stem, &names) {
+    let near = closest(&stem, &names);
+    // `--hello` is two edits from `--help`, so that closest line would hide this one.
+    // A flag closer than `help` keeps the closest line.
+    if matches!(near, None | Some("help")) {
+        if let Some(line) = dash_value_line(typed, args, &here) {
+            return line;
+        }
+    }
+    match near {
         Some(name) => {
             let flag = flag_text(typed, name, &flags);
             let rewritten = if bare.contains(&flag) {
@@ -4777,6 +4959,62 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
             format!("ljos: {where_} has no flag {shown}, so run `{help}`.")
         }
     }
+}
+
+/// The line for a dash word right after a flag that takes a value, as in
+/// `ljos file -p demo --body --hello title`.
+/// clap reads `--hello` as a flag, so `--body` got no value.
+/// `--body=--hello` gives the flag that value.
+/// A short word, as in `ljos log --seat -x`, keeps the flag line.
+fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let at = args.iter().position(|arg| arg == typed)?;
+    dash_value_line_at(at, args, here)
+}
+
+/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+    let typed = args.get(at)?;
+    if !typed.starts_with("--") {
+        return None;
+    }
+    let flag = args[..at].last()?;
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(flag, here)?;
+    if !takes_next || !flag.starts_with("--") {
+        return None;
+    }
+    Some(format!(
+        "ljos: {} read {typed} as a flag, so write `{shown}={typed}` to give {shown} that value.",
+        here.at.join(" ")
+    ))
+}
+
+/// clap's empty invalid value: the next word was a flag, as in
+/// `ljos file -p demo --body --json title`.
+/// The flag is the one clap names, so a switch before it, as in
+/// `ljos file --top --body --json title`, is passed over.
+/// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
+/// error stays.
+/// So does a flag with a value of its own, as in
+/// `ljos file --priority --body text title`: the value was left out.
+/// A switch after `--priority`, as in `ljos file --priority --json title`, is
+/// the same: the priority is A, B or C, so no flag is its value.
+fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
+    let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
+    let named = named.split_whitespace().next()?;
+    let at = args
+        .windows(2)
+        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
+        + 1;
+    let typed = &args[at];
+    let here = words_at(&command_words(args, typed));
+    let takes_value = flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next);
+    if typed.contains('=') || takes_value || named == "--priority" {
+        return None;
+    }
+    dash_value_line_at(at, args, &here)
 }
 
 fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
@@ -6262,6 +6500,8 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::List(_)
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
+            | Cmd::Schedule { .. }
+            | Cmd::Tracker { .. }
             | Cmd::Init { .. }
             | Cmd::Seal { .. }
             | Cmd::Unseal { .. }
@@ -6475,6 +6715,10 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
+        | Cmd::Tracker {
+            cmd: TrackerCmd::Status { .. } | TrackerCmd::Log { .. } | TrackerCmd::Verify { .. },
+        }
         | Cmd::Secret {
             cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
         }
@@ -7481,6 +7725,8 @@ fn run_command() -> Result<()> {
         Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
+        | Cmd::Tracker { .. }
         | Cmd::Init { .. }
         | Cmd::Seal { .. }
         | Cmd::Unseal { .. }
@@ -10518,6 +10764,7 @@ fn run_command() -> Result<()> {
             issue,
             plan,
             top,
+            parallel,
             project,
             items,
             assignee,
@@ -10546,7 +10793,13 @@ fn run_command() -> Result<()> {
                 task
             });
             let issue = if let Some(title) = plan {
-                let opened = ljos_cli::plan::open_plan(project.as_deref(), &title, &items, top)?;
+                let opened = ljos_cli::plan::open_plan_with_mode(
+                    project.as_deref(),
+                    &title,
+                    &items,
+                    top,
+                    parallel,
+                )?;
                 let quiet_plan = ljos_cli::without_routine_git(&opened.text);
                 opened_next = quiet_plan
                     .lines()
@@ -10862,6 +11115,122 @@ fn run_command() -> Result<()> {
                 ljos_cli::emit_raw!("{}", ljos_cli::sota::format_flow(&report));
             }
         }
+        Cmd::Schedule {
+            project,
+            workers,
+            no_group_subtrees,
+            unscoped,
+            no_fence_active,
+            infer_paths,
+            repo_root,
+            audit,
+            json,
+        } => {
+            let resolved_root = repo_root.as_deref().map(ljos_cli::from_start);
+            if let Some(issue) = audit {
+                stop_ticket(&issue);
+                let root = resolved_root
+                    .unwrap_or_else(|| ljos_cli::from_start(std::path::Path::new(".")));
+                let report = ljos_cli::schedule::audit_scope(&issue, &root)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render_audit(&report));
+                }
+                if !report.clean {
+                    std::process::exit(1);
+                }
+            } else {
+                let policy = ljos_cli::schedule::parse_unscoped_policy(&unscoped)?;
+                let req = ljos_cli::schedule::ScheduleRequest {
+                    project,
+                    workers,
+                    group_subtrees: !no_group_subtrees,
+                    unscoped: policy,
+                    fence_active: !no_fence_active,
+                    infer_paths,
+                    repo_root: resolved_root.or_else(|| {
+                        infer_paths.then(|| ljos_cli::from_start(std::path::Path::new(".")))
+                    }),
+                };
+                let report = ljos_cli::schedule::plan(&req)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render(&report));
+                }
+            }
+        }
+        Cmd::Tracker { cmd } => match cmd {
+            TrackerCmd::Status { root, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let st = ljos_cli::sidecar_log::status(&resolved)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_status(&st));
+                }
+            }
+            TrackerCmd::Log {
+                root,
+                path,
+                limit,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let entries = ljos_cli::sidecar_log::read_log(&resolved, path.as_deref(), limit)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_log(&entries));
+                }
+            }
+            TrackerCmd::Verify { root, path, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let report = ljos_cli::sidecar_log::verify(&resolved, path.as_deref())?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_verify(&report));
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            }
+            TrackerCmd::Flush {
+                root,
+                no_push,
+                no_git,
+                compact,
+                force,
+                background,
+                quiet,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let opts = ljos_cli::sidecar_log::FlushOptions {
+                    push: !no_push && ljos_cli::sidecar_log::push_enabled(),
+                    compact,
+                    force,
+                    background,
+                    no_git,
+                };
+                let report = ljos_cli::sidecar_log::flush_tracker_log(&resolved, opts)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else if !quiet {
+                    ljos_cli::emit!("{}", report.message);
+                }
+            }
+        },
 
         Cmd::Graded { id, lapsed } => {
             let v = graded(&id, !lapsed)?;
@@ -13290,5 +13659,50 @@ mod usage_hint {
         assert!(line.contains("`ljos search \"<words>\"`"), "{line}");
         assert!(line.contains("`ljos remember "), "{line}");
         assert!(line.contains("`ljos proposals`"), "{line}");
+    }
+
+    /// The mail words are not commands, and the line names inbox and send.
+    /// `MaIl` is the same line with no word after `no command`. A word that
+    /// only starts with mail, and inbox and send in any case, get no line.
+    #[test]
+    fn mail_words_name_inbox_and_send_and_both_are_commands() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&[]);
+        for name in ["inbox", "send"] {
+            assert!(
+                here.commands.iter().any(|command| command == name),
+                "{name} is not a command"
+            );
+        }
+        for name in ["mail", "mailbox", "message", "messages"] {
+            assert!(
+                !here.commands.iter().any(|command| command == name),
+                "{name} is a command"
+            );
+        }
+        let tail = "To read mail run `ljos inbox`, \
+                    and to send a message run `ljos send SEAT TEXT`, \
+                    or `ljos send --group NAME TEXT` to write to a group.";
+        for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
+            let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
+            assert!(line.contains("`ljos inbox`"), "{word}: {line}");
+            assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
+            assert!(line.contains("`ljos send SEAT TEXT`"), "{word}: {line}");
+            assert!(
+                line.contains("`ljos send --group NAME TEXT`"),
+                "{word}: {line}"
+            );
+        }
+        let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
+        assert!(mixed.contains("`ljos inbox`"), "{mixed}");
+        assert_eq!(mixed, format!("ljos: no command. {tail}"));
+        assert!(mixed.contains("`ljos send SEAT TEXT`"), "{mixed}");
+        assert!(mixed.contains("`ljos send --group NAME TEXT`"), "{mixed}");
+        assert!(!mixed.contains("MaIl"), "{mixed}");
+        for word in [
+            "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
+        ] {
+            assert_eq!(listing_sentence(word), None, "{word}");
+        }
     }
 }
