@@ -69978,11 +69978,58 @@ mod tests {
     }
 
     /// Whether a git command reads a remote.
+    /// A raw-URL `remote show` or `archive --remote` shows as the `upload-pack` or
+    /// `upload-archive` child it starts, so those two count as well.
     fn reads_a_remote(name: &str) -> bool {
         matches!(
             name,
-            "fetch" | "fetch-pack" | "clone" | "ls-remote" | "pull"
+            "fetch"
+                | "fetch-pack"
+                | "clone"
+                | "ls-remote"
+                | "pull"
+                | "upload-pack"
+                | "upload-archive"
         )
+    }
+
+    /// A raw-URL `git remote show` and `git archive --remote` both read a remote.
+    /// The trace sees each as an `upload-pack` or `upload-archive` process.
+    #[test]
+    fn reads_a_remote_sees_a_raw_url_remote_show_and_archive() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let url = remote.to_str().unwrap();
+        let cases: [(&str, &[&str]); 2] = [
+            ("remote-show", &["remote", "show", url]),
+            (
+                "archive",
+                &["archive", "--format=tar", "--remote", url, "main"],
+            ),
+        ];
+        for (label, args) in cases {
+            let trace = dir.path().join(format!("{label}.event"));
+            let out = git_cmd()
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_TRACE2_EVENT", &trace)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let traced = git_trace_processes(&trace);
+            let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+            assert!(
+                traced.iter().any(|git| reads_a_remote(&git.name)),
+                "the trace of `git {args:?}` shows no remote read: {}",
+                order.join(" ")
+            );
+        }
     }
 
     /// Build the bare remote, the queued note and the upload-pack stub the drain order tests share.
@@ -70109,7 +70156,8 @@ mod tests {
     /// The live stall test now commits that file in its setup, so it no longer holds this order.
     /// The stub covers fetches through `origin` and records the attribute commits each one saw.
     /// The trace covers any `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
-    /// including one of a raw URL, and orders them against the `.gitattributes` commit.
+    /// and the `upload-pack` or `upload-archive` child a raw URL read starts,
+    /// and orders them against the `.gitattributes` commit.
     /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
     #[test]
     fn a_drain_commits_the_attributes_before_it_fetches() {
@@ -70197,7 +70245,9 @@ mod tests {
 
     /// A setup error stops the push before the drain fetches.
     /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// The setup writes `.gitattributes` and then makes signing fail, so the commit itself fails.
     /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull` of a raw URL,
+    /// and the `upload-pack` or `upload-archive` child of a `remote show` or `archive --remote`,
     /// which the stub never sees.
     #[test]
     fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
@@ -70208,7 +70258,24 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         let (root, remote) = drain_attributes_order_fixture(dir.path());
         let counts = dir.path().join("fetch-attr-counts");
-        std::fs::create_dir(root.join(".gitattributes")).unwrap();
+        // The drain writes and stages `.gitattributes`, then `git commit` cannot sign.
+        let no_gpg = dir.path().join("no-such-gpg");
+        for (key, value) in [
+            ("commit.gpgsign", "true"),
+            ("gpg.program", no_gpg.to_str().unwrap()),
+        ] {
+            let out = git_cmd()
+                .arg("-C")
+                .arg(&root)
+                .args(["config", key, value])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git config {key}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let main_at = |when: &str| -> String {
             let out = git_cmd()
                 .arg("--git-dir")
@@ -70242,6 +70309,14 @@ mod tests {
             drained.starts_with("tracker git: push queued: "),
             "{drained}"
         );
+        assert!(
+            drained.contains("could not commit .gitattributes"),
+            "the drain stopped before the attributes commit: {drained}"
+        );
+        assert!(
+            root.join(".gitattributes").is_file(),
+            "the drain did not write `.gitattributes`"
+        );
         let log = std::fs::read_to_string(&counts).unwrap_or_default();
         assert!(
             log.trim().is_empty(),
@@ -70251,6 +70326,10 @@ mod tests {
         let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
         let order = order.join(" ");
         assert!(!traced.is_empty(), "the trace recorded no git process");
+        assert!(
+            traced.iter().any(is_attributes_commit),
+            "the drain never ran the `.gitattributes` commit: {order}"
+        );
         assert!(
             !traced.iter().any(|git| reads_a_remote(&git.name)),
             "the trace shows a fetch after the attributes commit failed: {order}"
