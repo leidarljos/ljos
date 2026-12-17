@@ -1954,10 +1954,10 @@ enum Cmd {
     /// Example: `ljos send bob "the codec is chosen"`
     Send {
         /// The seat and the message, or with `--group` the message alone.
-        #[arg(value_name = "WORDS", required = true, num_args = 1..)]
+        #[arg(value_name = "SEAT TEXT", required = true, num_args = 1..)]
         words: Vec<String>,
         /// Write to every other member of this group.
-        #[arg(long)]
+        #[arg(long, value_name = "NAME")]
         group: Option<String>,
         /// Show this ahead of other mail on the next prompt.
         #[arg(long)]

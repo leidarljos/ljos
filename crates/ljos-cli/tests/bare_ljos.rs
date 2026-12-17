@@ -1485,6 +1485,10 @@ fn mail_words_point_at_inbox_and_send() {
             for piece in pieces {
                 let want = piece.trim_end_matches('.');
                 assert!(
+                    !want.trim().is_empty(),
+                    "help send's first line has an empty piece\nhelp: {about}"
+                );
+                assert!(
                     hint.contains(want),
                     "the hint lacks `{want}`, which `ljos help send` prints first\n\
                      help: {about}\nhint: {hint}"
@@ -1509,6 +1513,31 @@ fn mail_words_point_at_inbox_and_send() {
         String::from_utf8_lossy(&mails.stderr),
         "ljos: that is not a command, so run `ljos help`.\n"
     );
+}
+
+#[test]
+fn send_writes_its_words_and_group_the_way_the_mail_hint_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let mail = run(dir.path(), &["mail"], &[]);
+    let hint = String::from_utf8_lossy(&mail.stderr).into_owned();
+    assert!(hint.contains("`ljos send SEAT TEXT`"), "{hint}");
+    assert!(hint.contains("`ljos send --group NAME TEXT`"), "{hint}");
+    let help = run(dir.path(), &["help", "send"], &[]);
+    let said = text(&help);
+    assert_eq!(help.status.code(), Some(0), "{said}");
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    let usage = stdout
+        .lines()
+        .find(|line| line.starts_with("Usage: ljos send"))
+        .unwrap_or_else(|| panic!("help send has no Usage line\n{said}"));
+    assert!(usage.contains("<SEAT TEXT>..."), "{usage}");
+    assert!(stdout.contains("--group <NAME>"), "{stdout}");
+    for old in ["<WORDS>", "<GROUP>"] {
+        assert!(
+            !stdout.contains(old),
+            "help send still writes {old}\n{stdout}"
+        );
+    }
 }
 
 #[test]

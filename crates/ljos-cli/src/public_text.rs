@@ -234,7 +234,7 @@ pub fn send_run(group: Option<&str>, seat: Option<&str>) -> String {
         shown_ident(word).unwrap_or(fallback).to_string()
     };
     if let Some(name) = group {
-        return format!("send --group {}", keep(name, "GROUP"));
+        return format!("send --group {}", keep(name, "NAME"));
     }
     match seat {
         Some(seat) if !seat.trim().is_empty() => format!("send {}", keep(seat, "SEAT")),

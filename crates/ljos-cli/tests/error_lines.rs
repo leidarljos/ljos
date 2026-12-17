@@ -313,7 +313,7 @@ fn missing_arguments_on_nested_commands_and_empty_prefer_or_policy_name_their_he
         ),
         (
             &["send"],
-            "send needs <WORDS>. `ljos send --help` lists what to pass.",
+            "send needs <SEAT TEXT>. `ljos send --help` lists what to pass.",
         ),
         (
             &["reply"],
@@ -1077,7 +1077,7 @@ fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
         ),
         (
             &["send", "--group", "tok_live_secret", ""],
-            "send: the text is empty, so run `ljos send --group GROUP \"TEXT\"`.",
+            "send: the text is empty, so run `ljos send --group NAME \"TEXT\"`.",
             "tok_live_secret",
         ),
         (
