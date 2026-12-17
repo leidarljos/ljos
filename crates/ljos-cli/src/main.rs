@@ -1794,9 +1794,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+        /// Needs vissue 0.26.0 or later.
         #[arg(long, conflicts_with = "from")]
         encrypt: bool,
         /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
+        /// Needs vissue 0.26.0 or later.
         #[arg(long, value_name = "NAME", conflicts_with = "from")]
         scope: Option<String>,
     },

@@ -124,6 +124,27 @@ impl World {
             .unwrap()
     }
 
+    /// A hold record this process's child can read. The seat is `alice`,
+    /// and the pid is this test, which is the parent of `ljos`.
+    pub fn hold(&self, issue: &str) {
+        let run = self.dir().join("run/ljos");
+        std::fs::create_dir_all(&run).unwrap();
+        let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            run.join("hold-sitting"),
+            format!(
+                "alice\nalice\n{}\n{}\n2026-01-01T00:00:00Z\n{issue}\n-\n",
+                std::process::id(),
+                comm.trim()
+            ),
+        )
+        .unwrap();
+    }
+
     pub fn ljos(&self, args: &[&str]) -> Output {
         self.command(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
