@@ -9,17 +9,25 @@ DOCS_PAGES = ("docs/orgmode/*.org", "docs/source/*.rst")
 _BEGIN = re.compile(r"^(#|\.\.) BEGIN ljos-sample (doctor|help)$", re.MULTILINE)
 
 
+def marker_pairs(text: str) -> list[tuple[str, str]]:
+    """The doctor and help marker pairs of a page: a BEGIN line and the END line after it."""
+    found = []
+    for match in _BEGIN.finditer(text):
+        lead, key = match.groups()
+        end = f"{lead} END ljos-sample {key}"
+        if re.compile(f"^{re.escape(end)}$", re.MULTILINE).search(text, match.end()):
+            found.append((match.group(0), end))
+    return found
+
+
 def doc_version_blocks() -> list[tuple[str, str, str]]:
     """The doctor and help blocks the docs pages hold, found by their marker lines."""
     found = []
     for pattern in DOCS_PAGES:
         for page in sorted(ROOT.glob(pattern)):
             text = page.read_text(encoding="utf-8")
-            for match in _BEGIN.finditer(text):
-                lead, key = match.groups()
-                end = f"{lead} END ljos-sample {key}"
-                if re.search(f"^{re.escape(end)}$", text, re.MULTILINE):
-                    found.append((str(page.relative_to(ROOT)), match.group(0), end))
+            for begin, end in marker_pairs(text):
+                found.append((str(page.relative_to(ROOT)), begin, end))
     return sorted(found)
 
 
@@ -55,6 +63,22 @@ class ListeningPortTests(unittest.TestCase):
     def test_a_whole_host_and_port_is_read(self) -> None:
         self.assertEqual(listening_port("writer: listening on http://127.0.0.1:8765\n"), 8765)
         self.assertEqual(listening_port("listening on http://localhost:41234/ (ctrl-c)"), 41234)
+
+
+class MarkerPairTests(unittest.TestCase):
+    ORG = ("# BEGIN ljos-sample doctor", "# END ljos-sample doctor")
+    RST = (".. BEGIN ljos-sample help", ".. END ljos-sample help")
+
+    def test_an_end_after_its_begin_makes_a_pair(self) -> None:
+        text = f"{self.ORG[0]}\nbody\n{self.ORG[1]}\n{self.RST[0]}\nbody\n{self.RST[1]}\n"
+        self.assertEqual(marker_pairs(text), [self.ORG, self.RST])
+
+    def test_an_end_before_its_begin_makes_no_pair(self) -> None:
+        text = f"{self.ORG[1]}\nbody\n{self.ORG[0]}\nbody\n"
+        self.assertEqual(marker_pairs(text), [])
+
+    def test_a_begin_with_no_end_makes_no_pair(self) -> None:
+        self.assertEqual(marker_pairs(f"{self.RST[0]}\nbody\n"), [])
 
 
 class VersionRegionsTests(unittest.TestCase):
