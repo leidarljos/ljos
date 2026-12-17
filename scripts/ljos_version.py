@@ -39,18 +39,35 @@ JSON_COPIES = [
 _VERSION_VALUE = re.compile(r'("version"\s*:\s*")([^"]*)(")')
 
 # The samples that name the crate version: the doctor row and the help
-# excerpt. Each tuple is a file, the line that opens the block and the line
-# that closes it.
+# excerpt, each on an org page and an rst page. gen_samples.py writes the same
+# blocks from a built binary, and takes their pages and marker lines from here.
+SAMPLE_PAGES = {
+    "doctor": ("docs/orgmode/howto-check.org", "docs/source/howto-check.rst"),
+    "help": ("docs/orgmode/reference-help.org", "docs/source/reference-help.rst"),
+}
+
+
+def sample_markers(key: str, rst: bool) -> tuple[str, str]:
+    """The line that opens a sample block and the line that closes it."""
+    lead = ".." if rst else "#"
+    return f"{lead} BEGIN ljos-sample {key}", f"{lead} END ljos-sample {key}"
+
+
+# Each tuple is a file, the line that opens the block and the line that
+# closes it.
 SAMPLE_REGIONS = [
-    ("docs/orgmode/howto-check.org", "# BEGIN ljos-sample doctor", "# END ljos-sample doctor"),
-    ("docs/source/howto-check.rst", ".. BEGIN ljos-sample doctor", ".. END ljos-sample doctor"),
-    ("docs/orgmode/reference-help.org", "# BEGIN ljos-sample help", "# END ljos-sample help"),
-    ("docs/source/reference-help.rst", ".. BEGIN ljos-sample help", ".. END ljos-sample help"),
+    (page, *sample_markers(key, page.endswith(".rst")))
+    for key, pages in SAMPLE_PAGES.items()
+    for page in pages
 ]
 
 # The two forms finish_export.py --check-versions reads: "ljos X.Y.Z" and the
-# "crates.io (cached) X.Y.Z" column of the doctor row.
-_SAMPLE_VERSION = re.compile(r"((?:\bljos|\(cached\))[ \t]+)\d+\.\d+\.\d+\b")
+# number after "crates.io (cached)" in the doctor row. A "v" before the number
+# stays, as the check reads it. The "(cached)" form needs the "crates.io" in
+# front, so a note in the prose that says "(cached)" is left as it is.
+_SAMPLE_VERSION = re.compile(
+    r"((?:\bljos|\bcrates\.io[ \t]+\(cached\))[ \t]+v?)\d+\.\d+\.\d+\b"
+)
 
 
 def version() -> str:

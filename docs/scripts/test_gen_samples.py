@@ -2,7 +2,7 @@
 
 import unittest
 
-from gen_samples import listening_port, unwrap_breaks
+from gen_samples import ROOT, ljos_version, listening_port, unwrap_breaks, version_regions
 
 
 class UnwrapBreaksTests(unittest.TestCase):
@@ -41,3 +41,15 @@ class ListeningPortTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionRegionsTests(unittest.TestCase):
+    def test_the_generator_writes_the_blocks_the_bump_rewrites(self) -> None:
+        regions = version_regions("DOCTOR\n", "HELP\n")
+        found = [(str(path.relative_to(ROOT)), begin, end) for path, begin, end, _ in regions]
+        self.assertEqual(found, ljos_version.SAMPLE_REGIONS)
+
+    def test_each_block_gets_its_own_sample(self) -> None:
+        for path, begin, _, body in version_regions("DOCTOR\n", "HELP\n"):
+            want = "DOCTOR" if begin.endswith("doctor") else "HELP"
+            self.assertIn(want, body, str(path))

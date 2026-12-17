@@ -72,6 +72,41 @@ class FinishExportTests(unittest.TestCase):
             self.assertEqual(mismatched_ljos_versions(root), [])
 
 
+    def test_a_v_prefixed_version_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            page = root / "docs/orgmode"
+            page.mkdir(parents=True)
+            text = "ljos v9.9.9\ncrates.io (cached) v9.9.9\n"
+            (page / "note.org").write_text(text, encoding="utf-8")
+            bad = mismatched_ljos_versions(root)
+            self.assertEqual(len(bad), 2)
+            self.assertIn("ljos 9.9.9", bad[0])
+            self.assertIn("(cached) 9.9.9", bad[1])
+            text = f"ljos v{_crate_version()}\ncrates.io (cached) v{_crate_version()}\n"
+            (page / "note.org").write_text(text, encoding="utf-8")
+            self.assertEqual(mismatched_ljos_versions(root), [])
+
+    def test_a_tab_before_the_version_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            page = root / "docs/orgmode"
+            page.mkdir(parents=True)
+            (page / "note.org").write_text("ljos\t9.9.9\ncrates.io (cached)\t9.9.9\n", encoding="utf-8")
+            bad = mismatched_ljos_versions(root)
+            self.assertEqual(len(bad), 2)
+            self.assertIn("ljos 9.9.9", bad[0])
+            self.assertIn("(cached) 9.9.9", bad[1])
+
+    def test_a_cached_in_prose_is_not_read_as_the_column(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            page = root / "docs/source"
+            page.mkdir(parents=True)
+            (page / "note.rst").write_text("The (cached) 9.9.9 copy is a different thing.\n", encoding="utf-8")
+            self.assertEqual(mismatched_ljos_versions(root), [])
+
+
 class SampleVersionTests(unittest.TestCase):
     BEGIN = "# BEGIN ljos-sample doctor"
     END = "# END ljos-sample doctor"
@@ -108,6 +143,33 @@ class SampleVersionTests(unittest.TestCase):
             self.assertEqual(len(mismatched_ljos_versions(root)), 3)
             (page / "note.org").write_text(fixed, encoding="utf-8")
             self.assertEqual(mismatched_ljos_versions(root), [])
+
+    def test_a_bump_keeps_a_v_prefix(self) -> None:
+        stale = f"{self.BEGIN}\nljos v0.1.0\nok  ljos  /p/ljos  v0.1.0  crates.io (cached) v0.1.0\n{self.END}\n"
+        fixed = ljos_version.sample_versions(stale, self.BEGIN, self.END, "9.9.9")
+        self.assertEqual(fixed, stale.replace("0.1.0", "9.9.9"))
+
+    def test_a_bumped_v_prefixed_page_passes_the_version_check(self) -> None:
+        want = _crate_version()
+        stale = f"{self.BEGIN}\nljos v0.1.0\ncrates.io (cached) v0.1.0\n{self.END}\n"
+        fixed = ljos_version.sample_versions(stale, self.BEGIN, self.END, want)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            page = root / "docs/orgmode"
+            page.mkdir(parents=True)
+            (page / "note.org").write_text(stale, encoding="utf-8")
+            self.assertEqual(len(mismatched_ljos_versions(root)), 2)
+            (page / "note.org").write_text(fixed, encoding="utf-8")
+            self.assertEqual(mismatched_ljos_versions(root), [])
+
+    def test_a_bump_sets_a_version_after_a_tab(self) -> None:
+        stale = f"{self.BEGIN}\nljos\t0.1.0\ncrates.io (cached)\t0.1.0\n{self.END}\n"
+        fixed = ljos_version.sample_versions(stale, self.BEGIN, self.END, "9.9.9")
+        self.assertEqual(fixed, f"{self.BEGIN}\nljos\t9.9.9\ncrates.io (cached)\t9.9.9\n{self.END}\n")
+
+    def test_a_bump_leaves_a_cached_in_prose_as_it_is(self) -> None:
+        text = f"{self.BEGIN}\nThe (cached) 0.1.0 copy.\n{self.END}\n"
+        self.assertEqual(ljos_version.sample_versions(text, self.BEGIN, self.END, "9.9.9"), text)
 
     def test_a_missing_block_stops_the_bump(self) -> None:
         with self.assertRaises(SystemExit):

@@ -91,7 +91,7 @@ def _skip_prose_line(line: str) -> bool:
 # description longer. Getting started is the page that hits this.
 _LJOS_VERSION = re.compile(r"\bljos[ \t]+(?:\{version\}|v?\d+\.\d+\.\d+)\b")
 _LJOS_NAMED_VERSION = re.compile(r"\bljos[ \t]+v?(\d+\.\d+\.\d+)\b")
-_CACHED_NAMED_VERSION = re.compile(r"\(cached\)[ \t]+v?(\d+\.\d+\.\d+)\b")
+_CACHED_NAMED_VERSION = re.compile(r"\bcrates\.io[ \t]+\(cached\)[ \t]+v?(\d+\.\d+\.\d+)\b")
 _NAMED_VERSIONS = (("ljos", _LJOS_NAMED_VERSION), ("(cached)", _CACHED_NAMED_VERSION))
 
 
@@ -256,8 +256,8 @@ def promote_page(rst: Path, org: Path) -> None:
 def mismatched_ljos_versions(root: Path) -> list[str]:
     """Rst and org lines that name an ljos version other than the crate.
 
-    A line names one as "ljos X.Y.Z" or as the "(cached) X.Y.Z" column of the
-    doctor row.
+    A line names one as "ljos X.Y.Z" or as the "crates.io (cached) X.Y.Z"
+    column of the doctor row.
     """
     want = _crate_version()
     found: list[str] = []
