@@ -91,6 +91,8 @@ def _skip_prose_line(line: str) -> bool:
 # description longer. Getting started is the page that hits this.
 _LJOS_VERSION = re.compile(r"\bljos[ \t]+(?:\{version\}|v?\d+\.\d+\.\d+)\b")
 _LJOS_NAMED_VERSION = re.compile(r"\bljos[ \t]+v?(\d+\.\d+\.\d+)\b")
+_CACHED_NAMED_VERSION = re.compile(r"\(cached\)[ \t]+v?(\d+\.\d+\.\d+)\b")
+_NAMED_VERSIONS = (("ljos", _LJOS_NAMED_VERSION), ("(cached)", _CACHED_NAMED_VERSION))
 
 
 def _names_ljos_version(text: str) -> bool:
@@ -252,7 +254,11 @@ def promote_page(rst: Path, org: Path) -> None:
 
 
 def mismatched_ljos_versions(root: Path) -> list[str]:
-    """Rst and org lines that name an ljos version other than the crate."""
+    """Rst and org lines that name an ljos version other than the crate.
+
+    A line names one as "ljos X.Y.Z" or as the "(cached) X.Y.Z" column of the
+    doctor row.
+    """
     want = _crate_version()
     found: list[str] = []
     for folder in ("docs/orgmode", "docs/source"):
@@ -264,11 +270,12 @@ def mismatched_ljos_versions(root: Path) -> list[str]:
                 continue
             text = path.read_text(encoding="utf-8")
             for number, line in enumerate(text.splitlines(), 1):
-                for match in _LJOS_NAMED_VERSION.finditer(line):
-                    have = match.group(1)
-                    if have != want:
-                        rel = path.relative_to(root)
-                        found.append(f"{rel}:{number}: ljos {have}, crate is {want}")
+                for label, pattern in _NAMED_VERSIONS:
+                    for match in pattern.finditer(line):
+                        have = match.group(1)
+                        if have != want:
+                            rel = path.relative_to(root)
+                            found.append(f"{rel}:{number}: {label} {have}, crate is {want}")
     return found
 
 
