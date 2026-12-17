@@ -4971,7 +4971,21 @@ fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<St
     dash_value_line_at(at, args, here)
 }
 
+/// Flags whose value never starts with two dashes.
+/// A dash word after one of them is a value left out, not a value to join.
+const NO_DASH_WORD: &[&str] = &[
+    "--priority",
+    "--type",
+    "--kind",
+    "--quorum",
+    "--deadline",
+    "--limit",
+];
+
 /// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+/// A flag in [`NO_DASH_WORD`] gets no line. Its value is a count, a time, a
+/// priority or a short set, and none of those starts with two dashes.
+/// The caller then keeps clap's error, or the unknown-flag line.
 fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
     let typed = args.get(at)?;
     if !typed.starts_with("--") {
@@ -4983,6 +4997,9 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
     }
     let (shown, takes_next) = flag_word(flag, here)?;
     if !takes_next || !flag.starts_with("--") {
+        return None;
+    }
+    if NO_DASH_WORD.contains(&flag_name(flag)) {
         return None;
     }
     Some(format!(
@@ -4999,8 +5016,10 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
 /// error stays.
 /// So does a flag with a value of its own, as in
 /// `ljos file --priority --body text title`: the value was left out.
-/// A switch after `--priority`, as in `ljos file --priority --json title`, is
-/// the same: the priority is A, B or C, so no flag is its value.
+/// A switch after a flag in [`NO_DASH_WORD`], as in
+/// `ljos file --priority --json title` or `ljos list --limit --json`, is
+/// the same: [`dash_value_line_at`] builds no joined form, so clap's error
+/// stays.
 fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
     let named = named.split_whitespace().next()?;
@@ -5011,7 +5030,7 @@ fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let typed = &args[at];
     let here = words_at(&command_words(args, typed));
     let takes_value = flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next);
-    if typed.contains('=') || takes_value || named == "--priority" {
+    if typed.contains('=') || takes_value {
         return None;
     }
     dash_value_line_at(at, args, &here)

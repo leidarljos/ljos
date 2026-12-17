@@ -1371,17 +1371,16 @@ fn a_value_flag_after_priority_keeps_clap() {
     );
 }
 
-/// A dash word right after `--tags`, `--parent` or `--priority` names the
-/// joined form, as it does after `--body`.
-/// A switch after `--priority` is not one: see
-/// `a_value_flag_after_priority_keeps_clap`.
+/// A dash word right after `--tags` or `--parent` names the joined form,
+/// as it does after `--body`.
+/// `--priority` is no longer in this list. An unknown word after it is
+/// `an_unknown_word_after_a_limited_value_flag_gets_no_joined_form`.
 #[test]
 fn a_dash_value_after_a_value_flag_names_the_joined_form() {
     let home = Home::new();
     for (flag, word) in [
         ("--tags", "--foo"),
         ("--parent", "--x"),
-        ("--priority", "--1"),
         ("--tags", "--json"),
         ("--parent", "--json"),
     ] {
@@ -1500,4 +1499,124 @@ fn a_misspelled_flag_after_body_names_the_closest_flag() {
             .starts_with("ljos: file has no flag --prioritty, and the closest is --priority,"),
         "{said}"
     );
+}
+
+/// A switch after a flag that takes a count, a time or a short set means
+/// the value was left out, so clap's error stays.
+/// `--priority` is the same case, in `a_value_flag_after_priority_keeps_clap`.
+/// `ready` has no `--verbose`, so that row uses `--json`, a switch it takes.
+#[test]
+fn a_switch_after_a_limited_value_flag_keeps_clap() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str, &str)] = &[
+        (
+            &["file", "-p", "demo", "--type", "--json", "t"],
+            "'--type <KIND>'",
+            "file",
+        ),
+        (
+            &["file", "-p", "demo", "--quorum", "--json", "t"],
+            "'--quorum <N>'",
+            "file",
+        ),
+        (
+            &["file", "-p", "demo", "--deadline", "--json", "t"],
+            "'--deadline <RFC3339>'",
+            "file",
+        ),
+        (
+            &["note", "proj-1a2b", "--file", "LAND.md", "--kind", "--json"],
+            "'--kind <KIND>'",
+            "note",
+        ),
+        (&["list", "--limit", "--json"], "'--limit <N>'", "list"),
+        (&["ready", "--limit", "--json"], "'--limit <N>'", "ready"),
+    ];
+    for (args, name, verb) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert!(
+            said.contains(&format!("a value is required for {name}")),
+            "{args:?}\n{said}"
+        );
+        assert!(
+            !said.contains(&format!("ljos: {verb} read")),
+            "{args:?}\n{said}"
+        );
+        assert!(!said.contains("=--"), "{args:?}\n{said}");
+    }
+}
+
+/// An unknown word after a flag that takes no dash word is that flag, not a
+/// value to join on. The line names the verb's help.
+#[test]
+fn an_unknown_word_after_a_limited_value_flag_gets_no_joined_form() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["file", "-p", "demo", "--priority", "--bogus", "t"],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--priority", "--1", "t"],
+            "ljos: file has no flag <flag>, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--type", "--bogus", "t"],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--type", "--1", "t"],
+            "ljos: file has no flag <flag>, so run `ljos file --help`.",
+        ),
+        (
+            &[
+                "note",
+                "proj-1a2b",
+                "--file",
+                "LAND.md",
+                "--kind",
+                "--bogus",
+            ],
+            "ljos: note has no flag --bogus, so run `ljos note --help`.",
+        ),
+        (
+            &["note", "proj-1a2b", "--file", "LAND.md", "--kind", "--1"],
+            "ljos: note has no flag <flag>, so run `ljos note --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--quorum", "--bogus", "t"],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--quorum", "--1", "t"],
+            "ljos: file has no flag <flag>, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--deadline", "--bogus", "t"],
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--deadline", "--1", "t"],
+            "ljos: file has no flag <flag>, so run `ljos file --help`.",
+        ),
+        (
+            &["list", "--limit", "--bogus"],
+            "ljos: list has no flag --bogus, so run `ljos list --help`.",
+        ),
+        (
+            &["list", "--limit", "--1"],
+            "ljos: list has no flag <flag>, so run `ljos list --help`.",
+        ),
+    ];
+    for (args, line) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+        assert!(!said.contains("=--"), "{args:?}\n{said}");
+    }
 }
