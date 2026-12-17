@@ -292,8 +292,8 @@ def rst_src(body: str, lang: str = "text") -> str:
 
 def replace_region(text: str, begin: str, end: str, body: str) -> str:
     start = text.find(begin)
-    stop = text.find(end)
-    if start < 0 or stop < 0 or stop < start:
+    stop = text.find(end, start + len(begin)) if start >= 0 else -1
+    if stop < 0:
         raise SystemExit(f"missing sample markers {begin!r}")
     start += len(begin)
     if text[start:start + 1] == "\n":
