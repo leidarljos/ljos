@@ -84,9 +84,12 @@ The version is written by hand in `[workspace.package]` in
 [`Cargo.toml`](Cargo.toml).
 Every copy [`cogfiles.txt`](cogfiles.txt) lists follows it.
 [`scripts/ljos_version.py`](scripts/ljos_version.py) rewrites those
-copies.
+copies, and the version in the doctor and help samples.
 The Version copies step in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) checks them.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) only runs
+`cog --check` on the copies.
+The sample versions are checked by `--check-versions` and by the Doc
+samples step below.
 
 ## Doc samples
 
@@ -94,6 +97,12 @@ The Version copies step in
 version and help samples the docs commit.
 The Doc samples step runs that script and then `git diff --exit-code`,
 and fails when a committed sample differs.
+`docs/scripts/finish_export.py --check-versions` needs no binary.
+It reads both `ljos X.Y.Z` and the `crates.io (cached) X.Y.Z` column of
+the doctor row.
+The bump keeps a `v` before the number, as the check reads one.
+[`gen_samples.py`](docs/scripts/gen_samples.py) takes the doctor and
+help pages and markers from the bump script.
 
 ## Commit identity
 

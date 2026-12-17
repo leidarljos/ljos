@@ -1,8 +1,26 @@
 #!/usr/bin/env python3
 
+import re
 import unittest
 
-from gen_samples import listening_port, unwrap_breaks
+from gen_samples import ROOT, ljos_version, listening_port, unwrap_breaks, version_regions
+
+DOCS_PAGES = ("docs/orgmode/*.org", "docs/source/*.rst")
+_BEGIN = re.compile(r"^(#|\.\.) BEGIN ljos-sample (doctor|help)$", re.MULTILINE)
+
+
+def doc_version_blocks() -> list[tuple[str, str, str]]:
+    """The doctor and help blocks the docs pages hold, found by their marker lines."""
+    found = []
+    for pattern in DOCS_PAGES:
+        for page in sorted(ROOT.glob(pattern)):
+            text = page.read_text(encoding="utf-8")
+            for match in _BEGIN.finditer(text):
+                lead, key = match.groups()
+                end = f"{lead} END ljos-sample {key}"
+                if re.search(f"^{re.escape(end)}$", text, re.MULTILINE):
+                    found.append((str(page.relative_to(ROOT)), match.group(0), end))
+    return sorted(found)
 
 
 class UnwrapBreaksTests(unittest.TestCase):
@@ -37,6 +55,24 @@ class ListeningPortTests(unittest.TestCase):
     def test_a_whole_host_and_port_is_read(self) -> None:
         self.assertEqual(listening_port("writer: listening on http://127.0.0.1:8765\n"), 8765)
         self.assertEqual(listening_port("listening on http://localhost:41234/ (ctrl-c)"), 41234)
+
+
+class VersionRegionsTests(unittest.TestCase):
+    def test_the_docs_hold_four_version_blocks(self) -> None:
+        self.assertEqual(len(doc_version_blocks()), 4)
+
+    def test_the_generator_writes_the_blocks_the_docs_hold(self) -> None:
+        regions = version_regions("DOCTOR\n", "HELP\n")
+        found = [(str(path.relative_to(ROOT)), begin, end) for path, begin, end, _ in regions]
+        self.assertEqual(sorted(found), doc_version_blocks())
+
+    def test_the_bump_rewrites_the_blocks_the_docs_hold(self) -> None:
+        self.assertEqual(sorted(ljos_version.SAMPLE_REGIONS), doc_version_blocks())
+
+    def test_each_block_gets_its_own_sample(self) -> None:
+        for path, begin, _, body in version_regions("DOCTOR\n", "HELP\n"):
+            want = "DOCTOR" if begin.endswith("doctor") else "HELP"
+            self.assertIn(want, body, str(path))
 
 
 if __name__ == "__main__":

@@ -1609,14 +1609,22 @@ _WALK_PAGES = {
 }
 
 
+def version_regions(doctor: str, help_text: str) -> list[tuple[Path, str, str, str]]:
+    """The doctor and help blocks, from the pages and markers ljos_version.py bumps."""
+    bodies = {"doctor": doctor, "help": help_text}
+    regions = []
+    for key, pages in ljos_version.SAMPLE_PAGES.items():
+        for page in pages:
+            rst = page.endswith(".rst")
+            begin, end = ljos_version.sample_markers(key, rst)
+            body = rst_src(bodies[key]) if rst else org_src(bodies[key])
+            regions.append((ROOT / page, begin, end, body))
+    return regions
+
+
 def rewritten(doctor: str, help_text: str, agents: dict[str, str], tutorials: dict[str, str], walks: dict[str, str]) -> dict[Path, str]:
     out: dict[Path, str] = {}
-    regions = [
-        (ROOT / "docs/orgmode/howto-check.org", "# BEGIN ljos-sample doctor", "# END ljos-sample doctor", org_src(doctor)),
-        (ROOT / "docs/source/howto-check.rst", ".. BEGIN ljos-sample doctor", ".. END ljos-sample doctor", rst_src(doctor)),
-        (ROOT / "docs/orgmode/reference-help.org", "# BEGIN ljos-sample help", "# END ljos-sample help", org_src(help_text)),
-        (ROOT / "docs/source/reference-help.rst", ".. BEGIN ljos-sample help", ".. END ljos-sample help", rst_src(help_text)),
-    ]
+    regions = version_regions(doctor, help_text)
     for key, body in agents.items():
         regions.append(
             (
