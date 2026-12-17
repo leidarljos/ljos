@@ -1144,3 +1144,159 @@ fn a_finish_retries_a_newer_tag_the_old_holder_left() {
         finish.status.success(),
     );
 }
+
+/// `2026-12-06 18:00:00 UTC`, the claim stamp `started_under` writes when
+/// the note runs under `TZ=UTC`.
+const CLAIM_STAMP_UTC: u64 = 1_796_580_000;
+
+/// Rewrite the board's ticket with `edit`.
+fn edit_org(board: &Board, edit: impl FnOnce(String) -> String) {
+    let org = edit(board.org());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(board.issue_path(), org).unwrap();
+}
+
+/// Give the ticket a `CLAIMED_AT` of `at`.
+fn set_claimed_at(board: &Board, at: &str) {
+    edit_org(board, |org| {
+        let end = org.find(":END:").expect("properties");
+        format!("{}:CLAIMED_AT: {at}\n{}", &org[..end], &org[end..])
+    });
+}
+
+/// Drop every `Claimed by` logbook line from the ticket.
+fn drop_claim_lines(board: &Board) {
+    edit_org(board, |org| {
+        org.lines()
+            .filter(|line| !line.trim_start().starts_with("- Claimed by "))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    });
+}
+
+/// `saddle@newtag` holds the ticket, `saddle@oldtag` left the pending file,
+/// and `note_by` notes. `ready` shapes the ticket and the file first.
+fn note_on_older_tag(note_by: &str, ready: impl FnOnce(&Board, &Path)) -> (Board, PathBuf, Output) {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@oldtag\nthe tracker timed out\n");
+    ready(&board, &pending);
+    let (note, took) = board.ljos_env(
+        &["note", &board.issue, "probe note"],
+        &[("LJOS_HOLD", note_by), ("TZ", "UTC")],
+    );
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{}",
+        text_of(&note)
+    );
+    (board, pending, note)
+}
+
+/// The note claimed under the old tag once and the file is gone.
+fn assert_retried(board: &Board, pending: &Path, note: &Output, case: &str) {
+    let said = text_of(note);
+    assert!(
+        note.status.success() && board.claims() == 1,
+        "{case}: the pending claim was dropped\n{said}\n{}",
+        board.org()
+    );
+    assert!(!pending.exists(), "{case}: pending file kept\n{said}");
+}
+
+/// The note dropped the file and claimed nothing.
+fn assert_dropped(board: &Board, pending: &Path, note: &Output, case: &str) {
+    let said = text_of(note);
+    assert!(note.status.success(), "{case}: {said}\n{}", board.org());
+    assert_eq!(
+        board.claims(),
+        0,
+        "{case}: a claim under the old tag\n{said}"
+    );
+    assert!(!said.contains("claim-pending:"), "{case}: {said}");
+    assert!(!pending.exists(), "{case}: pending file kept\n{said}");
+}
+
+/// A card with `claimed_at` is read by it, so a `claimed_at` newer than
+/// the file drops it with no `Claimed by` line on the card.
+#[test]
+fn a_note_drops_an_older_tag_by_claimed_at() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        drop_claim_lines(board);
+        set_claimed_at(board, "[2026-12-06 Sun 18:00]");
+    });
+    assert_dropped(&board, &pending, &note, "claimed_at alone");
+}
+
+/// A `claimed_at` older than the file wins over a newer `Claimed by` line,
+/// so the older tag is retried.
+#[test]
+fn a_note_takes_claimed_at_over_a_newer_claim_line() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        set_claimed_at(board, "[2019-06-01 Sat 12:00]");
+    });
+    assert_retried(&board, &pending, &note, "claimed_at older than the file");
+}
+
+/// A `claimed_at` that does not parse is no claim time, even with a newer
+/// `Claimed by` line, so the older tag is retried.
+#[test]
+fn a_note_retries_an_older_tag_when_claimed_at_does_not_parse() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        set_claimed_at(board, "[2026-12-06 Sun 18:00:30]");
+    });
+    assert_retried(&board, &pending, &note, "claimed_at with seconds");
+}
+
+/// A card with no claim time retries the older tag.
+#[test]
+fn a_note_retries_an_older_tag_when_the_card_has_no_claim_time() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        drop_claim_lines(board);
+    });
+    assert_retried(&board, &pending, &note, "no claim time");
+}
+
+/// A file time before the epoch cannot be read, so the older tag is
+/// retried.
+#[test]
+fn a_note_retries_an_older_tag_when_the_file_time_cannot_be_read() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+        let file = std::fs::File::open(pending).unwrap();
+        let when = std::time::UNIX_EPOCH - Duration::from_secs(86_400);
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    });
+    assert_retried(&board, &pending, &note, "file time before the epoch");
+}
+
+/// The claim time is read to the minute. A file written one second before
+/// that minute is dropped; a file written at it or later in that minute
+/// is retried.
+#[test]
+fn a_note_drops_an_older_tag_only_from_an_earlier_minute() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+        set_pending_mtime(pending, CLAIM_STAMP_UTC - 1);
+    });
+    assert_dropped(&board, &pending, &note, "one second before the claim");
+    for (case, secs) in [
+        ("at the claim minute", CLAIM_STAMP_UTC),
+        ("late in the claim minute", CLAIM_STAMP_UTC + 59),
+    ] {
+        let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+            set_pending_mtime(pending, secs);
+        });
+        assert_retried(&board, &pending, &note, case);
+    }
+}
+
+/// A third tag of the seat does not hold the ticket, so its note retries
+/// the older tag's file rather than dropping it.
+#[test]
+fn a_note_by_another_tag_retries_an_older_tag() {
+    let (board, pending, note) = note_on_older_tag("saddle@third", |_, _| {});
+    assert_retried(&board, &pending, &note, "a note by saddle@third");
+}
