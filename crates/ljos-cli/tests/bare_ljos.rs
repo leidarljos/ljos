@@ -1439,7 +1439,8 @@ fn mail_words_point_at_inbox_and_send() {
     let line = |shown: &str| {
         format!(
             "ljos: no command{shown}. To read mail run `ljos inbox`, \
-             and to send a message run `ljos send <WORDS>...`, with the seat first.\n"
+             and to send a message run `ljos send SEAT TEXT`, \
+             or `ljos send --group NAME TEXT` to write to a group.\n"
         )
     };
     for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
@@ -1474,20 +1475,21 @@ fn mail_words_point_at_inbox_and_send() {
             "{word}\n{said}"
         );
         if word == "send" {
-            let usage = stdout
+            let about = stdout
                 .lines()
-                .find(|row| row.starts_with("Usage: ljos send"))
-                .unwrap_or_else(|| panic!("help send has no usage line\n{said}"));
-            let token = usage
-                .split_whitespace()
-                .next_back()
-                .unwrap_or_else(|| panic!("usage line has no token\n{usage}"));
-            let placeholder = format!("`ljos send {token}`");
-            assert!(
-                line("").contains(&placeholder),
-                "the hint's placeholder {placeholder} is not in the hint\n{}",
-                line("")
-            );
+                .next()
+                .unwrap_or_else(|| panic!("help send printed nothing\n{said}"));
+            let pieces: Vec<&str> = about.split('`').skip(1).step_by(2).collect();
+            assert_eq!(pieces.len(), 2, "help send's first line changed\n{about}");
+            let hint = line("");
+            for piece in pieces {
+                let want = piece.trim_end_matches('.');
+                assert!(
+                    hint.contains(want),
+                    "the hint lacks `{want}`, which `ljos help send` prints first\n\
+                     help: {about}\nhint: {hint}"
+                );
+            }
         }
     }
     for (typed, real) in [("INBOX", "inbox"), ("Send", "send")] {

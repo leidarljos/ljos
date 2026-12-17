@@ -4154,7 +4154,7 @@ fn listing_sentence(typed: &str) -> Option<String> {
         )),
         "mail" | "mailbox" | "message" | "messages" => Some(format!(
             "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
-             run `ljos send <WORDS>...`, with the seat first.",
+             run `ljos send SEAT TEXT`, or `ljos send --group NAME TEXT` to write to a group.",
             spaced_word(typed)
         )),
         _ => None,
@@ -13422,17 +13422,23 @@ mod usage_hint {
             );
         }
         let tail = "To read mail run `ljos inbox`, \
-                    and to send a message run `ljos send <WORDS>...`, with the seat first.";
+                    and to send a message run `ljos send SEAT TEXT`, \
+                    or `ljos send --group NAME TEXT` to write to a group.";
         for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
             let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
             assert!(line.contains("`ljos inbox`"), "{word}: {line}");
-            assert!(line.contains("`ljos send <WORDS>...`"), "{word}: {line}");
             assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
+            assert!(line.contains("`ljos send SEAT TEXT`"), "{word}: {line}");
+            assert!(
+                line.contains("`ljos send --group NAME TEXT`"),
+                "{word}: {line}"
+            );
         }
         let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
         assert!(mixed.contains("`ljos inbox`"), "{mixed}");
-        assert!(mixed.contains("`ljos send <WORDS>...`"), "{mixed}");
         assert_eq!(mixed, format!("ljos: no command. {tail}"));
+        assert!(mixed.contains("`ljos send SEAT TEXT`"), "{mixed}");
+        assert!(mixed.contains("`ljos send --group NAME TEXT`"), "{mixed}");
         assert!(!mixed.contains("MaIl"), "{mixed}");
         for word in [
             "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
