@@ -10,32 +10,58 @@ ljos_test_boot::harness!();
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn script(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
     ljos_cli::install_executable(&path, body).unwrap();
 }
 
+/// Quote `text` for a POSIX shell: single quotes, with each `'` written as `'\''`.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// A fake `vissue` for PATH. `note ISSUE TEXT` appends `- TEXT` to `board`.
 /// It takes the exclusive flock on `<board>.lock` first, as the real writers do,
 /// so a note and a seat line never write the board together.
+/// When the lock is held it creates the file named by `FAKE_VISSUE_WAITING`, if set,
+/// and then waits for the lock.
 fn fake_vissue_script(board: &Path) -> String {
     format!(
         r##"#!/bin/sh
 if [ "$1" = note ]; then
-  exec python3 -c 'import fcntl, sys
+  exec python3 -c 'import fcntl, os, sys
 lock = open(sys.argv[1] + ".lock", "a")
-fcntl.flock(lock, fcntl.LOCK_EX)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    mark = os.environ.get("FAKE_VISSUE_WAITING")
+    if mark:
+        open(mark, "w").close()
+    fcntl.flock(lock, fcntl.LOCK_EX)
 out = open(sys.argv[1], "a")
 out.write("- " + sys.argv[2] + "\n")
 out.close()
-' '{}' "$3"
+' {} "$3"
 fi
 exit 0
 "##,
-        board.display()
+        sh_quote(&board.to_string_lossy())
     )
+}
+
+/// Take an exclusive flock on `file`, and retry when a signal interrupts the call.
+fn flock_exclusive(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd as _;
+    loop {
+        // SAFETY: flock on a descriptor that `file` owns for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return;
+        }
+        let err = std::io::Error::last_os_error();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "flock: {err}");
+    }
 }
 
 fn git(root: &Path, config: &Path, args: &[&str]) -> String {
@@ -303,11 +329,15 @@ fn two_seats_keep_their_notes_and_a_seatless_write_is_refused() {
 
 /// A note from the fake `vissue` waits for the issues lock, as the real one does.
 /// The real writers take an exclusive flock on `<board>.lock`.
+/// The board sits in a directory whose name holds a single quote.
+/// The fake reports that it waits by creating a file, so the test needs no sleep.
 #[test]
 fn the_fake_vissue_waits_for_the_issues_lock() {
-    use std::os::unix::io::AsRawFd as _;
     let root = tempfile::tempdir().unwrap();
-    let board = root.path().join("issues.org");
+    let dir = root.path().join("o'brien");
+    std::fs::create_dir(&dir).unwrap();
+    let board = dir.join("issues.org");
+    let waiting = root.path().join("waiting");
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
@@ -321,21 +351,32 @@ fn the_fake_vissue_waits_for_the_issues_lock() {
     let held = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.path().join("issues.org.lock"))
+        .open(dir.join("issues.org.lock"))
         .unwrap();
-    // SAFETY: flock on a descriptor this test owns until it returns.
-    let taken = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) };
-    assert_eq!(taken, 0);
+    flock_exclusive(&held);
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut child = Command::new(root.path().join("vissue"))
         .args(["note", "probe-a1b2", "waited"])
+        .env("FAKE_VISSUE_WAITING", &waiting)
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !waiting.exists() {
+        let early = child.try_wait().unwrap();
+        assert!(
+            early.is_none(),
+            "the fake finished while the lock was held: {early:?}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the fake did not report that it waits for the lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let early = child.try_wait().unwrap();
     let before = std::fs::read_to_string(&board).unwrap();
     drop(held);
