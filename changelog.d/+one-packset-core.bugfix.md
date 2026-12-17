@@ -1,3 +1,4 @@
 The workspace links `packset-core` 0.19.3 only.
-`packset-client` 0.19.3 already pulled that crate, and the direct pin
-was still 0.18.1, so `Cargo.lock` held both and the recall check failed.
+`packset-client` 0.19.3 already pulled that crate.
+The direct pin was still 0.18.1.
+`Cargo.lock` held both, so the recall check failed.
