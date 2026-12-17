@@ -79889,7 +79889,42 @@ mod tests {
         )]
         std::fs::write(&path, b"* TODO a\n\xFF\n* TODO b\n").unwrap();
         let mut pinned = std::fs::File::open(&path).unwrap();
-        assert!(super::read_fd_to_string(&mut pinned).is_err());
+        let why = super::read_fd_to_string(&mut pinned).unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+        let utf8 = why
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<std::str::Utf8Error>())
+            .map(|inner| (inner.valid_up_to(), inner.error_len()));
+        assert_eq!(utf8, Some((9, Some(1))), "{why:?}");
+    }
+
+    /// A board longer than any read chunk is read whole, from the start.
+    /// Every power-of-two offset falls inside a four-byte character.
+    /// The board ends inside a character, and the read leaves that character out.
+    /// The read starts with the cursor past the first chunk.
+    #[test]
+    fn a_long_board_of_wide_characters_reads_whole_from_the_start() {
+        use std::io::{Seek, SeekFrom};
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let board = format!("*{}\n", "\u{1F600}".repeat(40_000));
+        let mut bytes = board.clone().into_bytes();
+        bytes.extend_from_slice(b"\xF0\x9F\x98");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, &bytes).unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        pinned.seek(SeekFrom::Start(4097)).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        assert!(
+            seen == board,
+            "read {} of {} bytes",
+            seen.len(),
+            board.len()
+        );
     }
 
     /// A write to the old file after the late copy is lost.
