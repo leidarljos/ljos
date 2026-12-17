@@ -52580,14 +52580,23 @@ fn clear_claim_pending(issue: &str) {
     }
 }
 
-/// Try the stamp a sitting left as `claim-pending`. Empty when nothing
-/// was waiting, and empty when the tracker already shows the claim under
-/// the same holder. That holder match clears the file and leaves both
-/// `vissue claim` and the claim-graph claim uncalled, including when the
-/// pending reason is `the claim graph did not answer`. Finish releases the
-/// tracker claim on the next step, so the graph write ends with that
-/// release. On success the line is the claim. On another miss the line is
-/// `claim-pending` again and the file stays.
+/// Try the stamp a sitting left as `claim-pending`.
+/// Empty when nothing was waiting, empty when the tracker already shows
+/// the claim under the same holder, and empty when the file names another
+/// tag of this seat and this conversation's claim is newer than the file.
+/// That holder match clears the file and leaves both `vissue claim` and
+/// the claim-graph claim uncalled, including when the pending reason is
+/// `the claim graph did not answer`.
+/// The other tag is dropped only when the ticket is `STARTED` under this
+/// conversation and the card's claim stamp is strictly newer than the
+/// file's mtime.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line
+/// when the card has no `claimed_at`.
+/// When that order cannot be read, the claim is retried.
+/// Finish releases the tracker claim on the next step, so the graph write
+/// ends with that release.
+/// On success the line is the claim.
+/// On another miss the line is `claim-pending` again and the file stays.
 #[must_use]
 pub fn retry_pending_claim(issue: &str) -> String {
     let Some(path) = claim_pending_path(issue) else {
@@ -52600,9 +52609,13 @@ pub fn retry_pending_claim(issue: &str) -> String {
     if assignee.is_empty() {
         return String::new();
     }
-    if claim_held_by(issue, assignee) {
-        clear_claim_pending(issue);
-        return String::new();
+    // One read covers the same-holder drop and the older-tag drop.
+    // The other tag is dropped only when the claim stamp is newer than the file.
+    if let Some(card) = tracker_show_within(issue, claim_read_left()) {
+        if claim_on_card(&card, assignee) || older_tag_pending(&card, assignee, &path) {
+            clear_claim_pending(issue);
+            return String::new();
+        }
     }
     let bound = arm_wall_budget_for(
         tracker_verb_wait(), // already cut to any armed budget
@@ -64293,6 +64306,73 @@ fn claim_read_left() -> std::time::Duration {
 /// The read stops when [`claim_read_left`] runs out.
 fn claim_held_by(issue: &str, holder: &str) -> bool {
     tracker_show_within(issue, claim_read_left()).is_some_and(|card| claim_on_card(&card, holder))
+}
+
+/// Whether `assignee` is another tag of the seat that holds `card`, the
+/// ticket is `STARTED` under this conversation, and that claim's stamp is
+/// strictly newer than the pending file at `pending`.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line when
+/// the card has no `claimed_at`.
+/// A missing stamp or file time is not newer, so the caller retries.
+fn older_tag_pending(card: &Value, assignee: &str, pending: &Path) -> bool {
+    let state = card["state"].as_str().unwrap_or("").trim();
+    let held = card["claimed_by"].as_str().unwrap_or("").trim();
+    let issue = card["id"].as_str().unwrap_or("").trim();
+    let held_name = unscoped_holder(held, issue);
+    let file_name = unscoped_holder(assignee, issue);
+    state == "STARTED"
+        && same_holder(held_name, &holder_name())
+        && !same_holder(held_name, file_name)
+        && same_claimed_seat(held, assignee, issue)
+        && claim_newer_than_file(card, pending)
+}
+
+/// Unix seconds of the card's claim, if one stamp can be read.
+/// `claimed_at` is the tracker's claim time.
+/// A legacy board records it only as a `Claimed by` logbook line, so the
+/// newer of the two is the stamp when both parse.
+fn claim_stamp_secs(card: &Value) -> Option<i64> {
+    let mut newest = card["claimed_at"].as_str().and_then(reap::org_ts);
+    for entry in card["logbook"].as_array().into_iter().flatten() {
+        if !logbook_claim_line(entry) {
+            continue;
+        }
+        let Some(at) = entry["timestamp"].as_str().and_then(reap::org_ts) else {
+            continue;
+        };
+        newest = Some(newest.map_or(at, |have| have.max(at)));
+    }
+    newest
+}
+
+/// A logbook line that records a claim, not a note or a state change.
+fn logbook_claim_line(entry: &Value) -> bool {
+    let raw = entry["raw"].as_str().unwrap_or("");
+    let note = entry["note"].as_str().unwrap_or("");
+    let line = if raw.is_empty() { note } else { raw };
+    let trimmed = line.trim().trim_start_matches('-').trim_start();
+    trimmed.starts_with("Claimed by ")
+}
+
+/// Whether the card's claim stamp is strictly newer than `pending`'s mtime.
+/// Equal times, a missing stamp and an unreadable mtime are not newer.
+fn claim_newer_than_file(card: &Value, pending: &Path) -> bool {
+    let Some(claim_at) = claim_stamp_secs(card) else {
+        return false;
+    };
+    let Some(file_at) = file_mtime_secs(pending) else {
+        return false;
+    };
+    claim_at > file_at
+}
+
+fn file_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    i64::try_from(secs).ok()
 }
 
 /// The most bytes one tracker note holds. Every note rewrites the issue's

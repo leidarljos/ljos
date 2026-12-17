@@ -624,7 +624,22 @@ fn finish_skips_the_graph_claim_when_the_pending_reason_is_the_graph_miss() {
     assert!(!pending.exists(), "pending file kept\n{said}");
 }
 
+/// `2020-01-01 00:00:00 UTC`, before the stamp `started_under` writes.
+const PENDING_OLDER_THAN_CLAIM: u64 = 1_577_836_800;
+/// `2026-12-16 00:00:00 UTC`, after the stamp `started_under` writes.
+const PENDING_NEWER_THAN_CLAIM: u64 = 1_797_379_200;
+
+/// Set `path`'s mtime to `secs` after the Unix epoch.
+fn set_pending_mtime(path: &Path, secs: u64) {
+    let file = std::fs::File::open(path).unwrap();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    file.set_times(std::fs::FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
 /// Write a claim-pending file for the board's ticket holding `body`.
+/// The mtime is [`PENDING_OLDER_THAN_CLAIM`], so a drop that compares the
+/// file with `started_under`'s claim stamp sees an older file.
 fn seed_pending(board: &Board, body: &str) -> PathBuf {
     let pending = board.pending();
     std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
@@ -633,6 +648,7 @@ fn seed_pending(board: &Board, body: &str) -> PathBuf {
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(&pending, body).unwrap();
+    set_pending_mtime(&pending, PENDING_OLDER_THAN_CLAIM);
     pending
 }
 
@@ -834,4 +850,187 @@ fn a_finish_prints_the_pending_claim_its_retry_landed() {
         "the answer dropped the claim the retry landed\n{said}"
     );
     assert!(!said.contains("claim-pending"), "{said}");
+}
+
+/// The claim arm the finish tests use logs one claim line and succeeds.
+fn fast_claim_arm() -> &'static str {
+    "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0"
+}
+
+/// A claimdag that records every call and succeeds.
+fn record_graph(board: &Board) -> PathBuf {
+    let graph = board.dir.path().join("graph-calls");
+    script(
+        board.dir.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            graph.display()
+        ),
+    );
+    graph
+}
+
+/// `ljos note` under `LJOS_HOLD` names this conversation.
+fn note_as(board: &Board, holder: &str) -> (Output, Duration) {
+    board.ljos_env(
+        &["note", &board.issue, "probe note"],
+        &[("LJOS_HOLD", holder)],
+    )
+}
+
+/// An older tag of this seat is dropped once this conversation holds the ticket.
+/// No claim runs under the old tag.
+#[test]
+fn a_note_drops_a_pending_claim_an_older_tag_of_the_seat_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@oldtag\nthe claim graph did not answer\n");
+    let graph = record_graph(&board);
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    let graph_calls = std::fs::read_to_string(&graph).unwrap_or_default();
+    let claimed_old = said.contains("STARTED under saddle@oldtag")
+        || board.claims() != 0
+        || graph_calls
+            .lines()
+            .any(|line| line.starts_with("claim ") || line.starts_with("release "));
+    assert!(
+        !claimed_old,
+        "a claim under the old tag\n{said}\ngraph:\n{graph_calls}"
+    );
+    assert!(note.status.success(), "{said}\n{}", board.org());
+    assert!(!said.contains("claim-pending:"), "{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    let org = board.org();
+    assert!(
+        org.contains(":CLAIMED_BY: saddle@newtag"),
+        "holder:\n{org}\n{said}"
+    );
+    assert!(
+        !org.contains("saddle@oldtag"),
+        "the old tag was written:\n{org}\n{said}"
+    );
+}
+
+/// This conversation's pending claim is retried when an older tag holds the ticket.
+#[test]
+fn a_note_retries_a_pending_claim_of_this_conversation() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@oldtag");
+    let pending = seed_pending(&board, "saddle@newtag\nthe tracker timed out\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(
+        note.status.success() && board.claims() == 1,
+        "the live pending claim was dropped\n{said}"
+    );
+    assert!(!pending.exists(), "pending file kept\n{said}");
+}
+
+/// A pending claim that names another seat stays.
+#[test]
+fn a_note_keeps_a_pending_claim_that_names_another_seat() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "carol\nthe tracker timed out\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(
+        note.status.success() && said.contains("claim-pending:"),
+        "another seat's pending claim was dropped\n{said}"
+    );
+    let kept = std::fs::read_to_string(&pending).unwrap_or_default();
+    assert!(
+        kept.starts_with("carol\n"),
+        "another seat's pending claim was dropped\n{kept}\n{said}"
+    );
+    assert_eq!(board.claims(), 0, "note ran vissue claim\n{said}");
+    let org = board.org();
+    assert!(
+        org.contains(":CLAIMED_BY: saddle@newtag"),
+        "holder:\n{org}\n{said}"
+    );
+}
+
+/// The pending file names the tag the tracker shows, so the note drops it.
+#[test]
+fn a_note_drops_a_pending_claim_the_tracker_already_shows() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@newtag\nthe claim graph did not answer\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(note.status.success(), "{said}\n{}", board.org());
+    assert!(!said.contains("claim-pending:"), "{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert_eq!(board.claims(), 0, "note ran vissue claim\n{said}");
+    assert_eq!(claimed_by_lines(&board.org()), 1, "{}\n{said}", board.org());
+}
+
+/// The old holder notes while a newer tag's pending file is on disk.
+/// The claim stamp is older than the file, so the note retries that claim.
+fn retry_newer_tag(board: &Board, pending: &Path, said: &str, took: Duration, ok: bool) {
+    assert!(took < Duration::from_secs(20), "waited {took:?}\n{said}");
+    assert!(
+        ok && board.claims() == 1 && said.contains("STARTED under saddle@mine"),
+        "the newer pending claim was dropped\n{said}\n{}",
+        board.org()
+    );
+    assert!(!pending.exists(), "the retry left the pending file\n{said}");
+}
+
+/// A newer tag's pending file is retried when the old holder notes.
+/// The card stays `STARTED` under `saddle@other` and the file is newer
+/// than that claim, so the note claims `saddle@mine` instead of deleting
+/// the file.
+#[test]
+fn a_note_retries_a_newer_tag_the_old_holder_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@other");
+    let pending = seed_pending(&board, "saddle@mine\nthe claim graph did not answer\n");
+    set_pending_mtime(&pending, PENDING_NEWER_THAN_CLAIM);
+    let (note, took) = note_as(&board, "saddle@other");
+    retry_newer_tag(
+        &board,
+        &pending,
+        &text_of(&note),
+        took,
+        note.status.success(),
+    );
+}
+
+/// A finish by the old holder retries a newer tag's pending file, as a
+/// note does.
+#[test]
+fn a_finish_retries_a_newer_tag_the_old_holder_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@other");
+    let pending = seed_pending(&board, "saddle@mine\nthe claim graph did not answer\n");
+    set_pending_mtime(&pending, PENDING_NEWER_THAN_CLAIM);
+    let (finish, took) =
+        board.ljos_env(&["finish", &board.issue], &[("LJOS_HOLD", "saddle@other")]);
+    retry_newer_tag(
+        &board,
+        &pending,
+        &text_of(&finish),
+        took,
+        finish.status.success(),
+    );
 }
