@@ -1192,3 +1192,33 @@ fn a_from_copy_after_the_separator_is_extra_and_other_conflicts_keep_clap() {
     assert!(said.contains("cannot be used with"), "{said}");
     assert!(!said.contains("ljos: file got"), "{said}");
 }
+
+/// After `file --from rows.jsonl --`, a plain word keeps clap's conflict
+/// error. `-` and a second `--` are dash words, so each gets its own
+/// extra-word line, exit 2.
+#[test]
+fn a_plain_word_after_the_from_separator_keeps_clap_and_dash_words_are_extra() {
+    let home = Home::new();
+    let out = home.run(&["file", "--from", "rows.jsonl", "--", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(!said.contains("ljos: file got"), "{said}");
+    for (word, line) in [
+        (
+            "-",
+            "ljos: file got the extra word -, so run `ljos file --help`.",
+        ),
+        (
+            "--",
+            "ljos: file got a second --, so run `ljos file --help`.",
+        ),
+    ] {
+        let out = home.run(&["file", "--from", "rows.jsonl", "--", word], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(one_line(&out.stderr), line, "{said}");
+    }
+}
