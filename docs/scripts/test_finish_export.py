@@ -92,7 +92,9 @@ class FinishExportTests(unittest.TestCase):
             root = pathlib.Path(directory)
             page = root / "docs/orgmode"
             page.mkdir(parents=True)
-            (page / "note.org").write_text("ljos\t9.9.9\ncrates.io (cached)\t9.9.9\n", encoding="utf-8")
+            (page / "note.org").write_text(
+                "ljos\t9.9.9\ncrates.io (cached)\t9.9.9\n", encoding="utf-8"
+            )
             bad = mismatched_ljos_versions(root)
             self.assertEqual(len(bad), 2)
             self.assertIn("ljos 9.9.9", bad[0])
@@ -103,7 +105,9 @@ class FinishExportTests(unittest.TestCase):
             root = pathlib.Path(directory)
             page = root / "docs/source"
             page.mkdir(parents=True)
-            (page / "note.rst").write_text("The (cached) 9.9.9 copy is a different thing.\n", encoding="utf-8")
+            (page / "note.rst").write_text(
+                "The (cached) 9.9.9 copy is a different thing.\n", encoding="utf-8"
+            )
             self.assertEqual(mismatched_ljos_versions(root), [])
 
 
@@ -145,7 +149,11 @@ class SampleVersionTests(unittest.TestCase):
             self.assertEqual(mismatched_ljos_versions(root), [])
 
     def test_a_bump_keeps_a_v_prefix(self) -> None:
-        stale = f"{self.BEGIN}\nljos v0.1.0\nok  ljos  /p/ljos  v0.1.0  crates.io (cached) v0.1.0\n{self.END}\n"
+        stale = (
+            f"{self.BEGIN}\nljos v0.1.0\n"
+            "ok  ljos  /p/ljos  v0.1.0  crates.io (cached) v0.1.0\n"
+            f"{self.END}\n"
+        )
         fixed = ljos_version.sample_versions(stale, self.BEGIN, self.END, "9.9.9")
         self.assertEqual(fixed, stale.replace("0.1.0", "9.9.9"))
 
@@ -165,7 +173,10 @@ class SampleVersionTests(unittest.TestCase):
     def test_a_bump_sets_a_version_after_a_tab(self) -> None:
         stale = f"{self.BEGIN}\nljos\t0.1.0\ncrates.io (cached)\t0.1.0\n{self.END}\n"
         fixed = ljos_version.sample_versions(stale, self.BEGIN, self.END, "9.9.9")
-        self.assertEqual(fixed, f"{self.BEGIN}\nljos\t9.9.9\ncrates.io (cached)\t9.9.9\n{self.END}\n")
+        self.assertEqual(
+            fixed,
+            f"{self.BEGIN}\nljos\t9.9.9\ncrates.io (cached)\t9.9.9\n{self.END}\n",
+        )
 
     def test_a_bump_leaves_a_cached_in_prose_as_it_is(self) -> None:
         text = f"{self.BEGIN}\nThe (cached) 0.1.0 copy.\n{self.END}\n"
