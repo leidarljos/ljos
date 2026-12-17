@@ -171,6 +171,57 @@ fn a_hyphenated_word_shorter_than_a_minted_id_stays_text() {
     );
 }
 
+/// A `vissue` that logs each argument on its own line as `[ARG]`, so the
+/// test sees where one word ends. Returns the log.
+fn argv_vissue(hab: &Hab) -> std::path::PathBuf {
+    let log = hab.dir.path().join("argv.log");
+    script(
+        hab.dir.path(),
+        "vissue",
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    log
+}
+
+/// The same hold, and a `--` that is a word of the note. clap takes the
+/// first `--`; the second is text and stays in the note on the hold.
+#[test]
+fn a_separator_word_stays_in_a_note_on_the_held_issue() {
+    let hab = Hab::new();
+    hab.hold("proj-aaaa");
+    let log = argv_vissue(&hab);
+    let out = hab.note(&["note", "ljos-hud", "--", "--", "hello"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "ljos note failed: {stdout}{stderr}");
+    let argv = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        argv.contains("[note]\n[proj-aaaa]\n[ljos-hud -- hello]\n"),
+        "the note on the hold lost its `--`:\n{argv}"
+    );
+}
+
+/// The same hold, and a note that is only the word `--`. It goes on the
+/// hold after a `--` of its own, so vissue keeps it as text.
+#[test]
+fn a_note_that_is_the_separator_goes_on_the_held_issue() {
+    let hab = Hab::new();
+    hab.hold("proj-aaaa");
+    let log = argv_vissue(&hab);
+    let out = hab.note(&["note", "--", "--"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "ljos note failed: {stdout}{stderr}");
+    let argv = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        argv.contains("[note]\n[proj-aaaa]\n[--]\n[--]\n"),
+        "the `--` note did not reach the hold as written:\n{argv}"
+    );
+}
+
 /// A multiline value captured from another command is not one ticket id.
 #[test]
 fn a_multiline_first_argument_is_refused_as_an_id() {
