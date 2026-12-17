@@ -3198,7 +3198,7 @@ dependencies = [
  "ljos",
  "ljos-test-boot",
  "packset-client",
- "packset-core 0.18.1",
+ "packset-core 0.19.3",
  "proc-macro2",
  "regex-automata",
  "rfc9162",
@@ -3277,7 +3277,7 @@ name = "longmemeval_s_recall"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "packset-core 0.18.1",
+ "packset-core 0.19.3",
  "serde_json",
  "sha2 0.10.9",
  "ureq",
@@ -4124,19 +4124,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "ureq",
-]
-
-[[package]]
-name = "packset-core"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a654d98b68812eb623a35526c92b2310b30c4f1e7f30f8c0751151ae2700bec"
-dependencies = [
- "rust-stemmers",
- "serde",
- "serde_json",
- "snapper-fmt",
- "thiserror 2.0.20",
 ]
 
 [[package]]
