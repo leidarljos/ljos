@@ -56345,6 +56345,8 @@ pub fn stamp_note_seat(issue: &str) {
 }
 
 /// Whether the first logbook line of `issue` is `- {Verb} by SEAT`.
+/// The board is read as the stamp reads it, so a character torn at the end
+/// does not hide a line the stamp already wrote.
 fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> bool {
     let want = format!("- {} by {} ", verb_heading(verb), seat.trim());
     if let Some(board) = ledger_board(path) {
@@ -56354,7 +56356,8 @@ fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> 
             .and_then(|heading| heading.logbook.first().map(vissue_core::LogEntry::render))
             .is_some_and(|line| line.trim().starts_with(&want));
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::File::open(path).and_then(|mut file| read_fd_to_string(&mut file))
+    else {
         return false;
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -79196,6 +79199,32 @@ mod tests {
         // Nothing installed, nothing found; shell runners never are.
         let empty = tempfile::tempdir().unwrap();
         assert!(detect_runners(&shapes.harness, empty.path(), &|_| false).is_empty());
+    }
+
+    /// A board left ending inside a character takes one seat line over two stamps.
+    /// The torn bytes stay at the end, so the second stamp reads the same whole characters.
+    #[test]
+    fn a_board_left_torn_inside_a_character_takes_one_seat_line() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            &path,
+            b"* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n- caf\xC3",
+        )
+        .unwrap();
+        let writes = [("demo-a".to_string(), "voted".to_string())];
+        super::stamp_write_seats(&path, &writes);
+        super::stamp_write_seats(&path, &writes);
+        let line = format!("- Voted by {} [", super::tracker_seat());
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches(line.as_str()).count(), 1, "{text}");
+        assert!(bytes.ends_with(b"- caf\xC3"), "{text}");
     }
 
     #[test]
