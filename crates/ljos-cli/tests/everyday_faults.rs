@@ -1222,3 +1222,59 @@ fn a_plain_word_after_the_from_separator_keeps_clap_and_dash_words_are_extra() {
         assert_eq!(one_line(&out.stderr), line, "{said}");
     }
 }
+
+/// A dash word right after `--body` names the joined form.
+/// A misspelled flag still names the closest real flag.
+#[test]
+fn a_dash_value_after_body_names_the_joined_form() {
+    let home = Home::new();
+    let out = home.run(&["file", "-p", "demo", "--body", "--hello", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file read --hello as a flag, so write `--body=--hello` to give --body that value.",
+        "{said}"
+    );
+    let out = home.run(
+        &["file", "-p", "demo", "--body", "b", "--prioritty", "A", "t"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file has no flag --prioritty, and the closest is --priority, so run \
+         `ljos file -p <value> --body <value> --priority <value>`.",
+        "{said}"
+    );
+    let out = home.run(&["file", "-p", "demo", "--body", "--json", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file read --json as a flag, so write `--body=--json` to give --body that value.",
+        "{said}"
+    );
+}
+
+/// A lesson word after the finish separator is an extra word.
+#[test]
+fn a_lesson_copy_after_the_finish_separator_is_extra() {
+    let home = Home::new();
+    let out = home.run(
+        &["finish", "Rig-0000", "--lesson", "words", "--", "--lesson"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: finish got the extra word --lesson, so run `ljos finish --help`.",
+        "{said}"
+    );
+}

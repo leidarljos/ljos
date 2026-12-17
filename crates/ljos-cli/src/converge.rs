@@ -1160,6 +1160,7 @@ fn file_child(parent: &str, project: &str, title: &str, depth: usize) -> Result<
         parent.to_string(),
         "-t".into(),
         "task".into(),
+        "--".into(),
         title.to_string(),
     ]);
     let said = crate::run_captured("vissue", &args)?;

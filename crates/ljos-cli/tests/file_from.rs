@@ -554,3 +554,47 @@ fn a_title_after_the_separator_that_reads_like_from_is_filed() {
     let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
     assert!(org.contains("] --from\n"), "{org}");
 }
+
+/// A decision prompt that starts with a dash is filed with that title.
+#[test]
+fn a_decision_prompt_that_starts_with_a_dash_is_filed_with_that_title() {
+    let world = World::new();
+    let prompt = world.write("prompt.txt", "--force the deploy now?\n");
+    let log = world.dir().join("panel.log");
+    let log = log.display().to_string();
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args([
+            "open-panel",
+            "--prompt-file",
+            prompt.as_str(),
+            "--log",
+            log.as_str(),
+        ])
+        .env("LJOS_PROJECT", "demo")
+        .output()
+        .unwrap();
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(
+        org.contains("--force the deploy now?"),
+        "{}\n{org}",
+        said(&filed)
+    );
+}
+
+/// A body joined to its flag can start with a dash.
+#[test]
+fn a_body_joined_to_its_flag_can_start_with_a_dash() {
+    let world = World::new();
+    let before = world.commits();
+    let filed = world.ljos(&["file", "-p", "demo", "--body=--hello", "--", "Dash body"]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert_eq!(world.commits(), before + 1, "{}", said(&filed));
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(org.contains("] Dash body\n"), "{org}\n{}", said(&filed));
+    assert!(
+        org.lines().any(|line| line == "--hello"),
+        "{org}\n{}",
+        said(&filed)
+    );
+}

@@ -3500,7 +3500,18 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
             }
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
-            value_sentence(err, &args).or_else(|| bad_value(err, &args))
+            let empty = match err.get(ContextKind::InvalidValue) {
+                Some(clap::error::ContextValue::String(text)) => text.is_empty(),
+                _ => false,
+            };
+            let dashed = if empty {
+                dash_after_value_flag(&args)
+            } else {
+                None
+            };
+            dashed
+                .or_else(|| value_sentence(err, &args))
+                .or_else(|| bad_value(err, &args))
         }
         ErrorKind::MissingRequiredArgument => {
             missing_shell(&args).or_else(|| missing_argument(err, &args))
@@ -4640,11 +4651,13 @@ fn clap_words(args: &[String]) -> Vec<String> {
 /// clap reads the word as the title, and `--from` conflicts with the title.
 /// The words before the `--` must run alone, so that word is the whole
 /// conflict. Any other conflict keeps clap's error.
+/// Words before the `--` that run alone hold a command, so the word after
+/// it is past that command, and no copy test is needed here.
 fn conflict_word_sentence(args: &[String]) -> Option<String> {
     let kept = clap_words(args);
     let at = kept.iter().position(|arg| arg == "--")?;
     let typed = kept.get(at + 1)?;
-    if !typed.starts_with('-') || !after_separator(typed, args) {
+    if !typed.starts_with('-') {
         return None;
     }
     let before: Vec<String> = std::iter::once("ljos".to_string())
@@ -4782,7 +4795,15 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
         }
     }
     let shown = flag_shown(typed);
-    match closest(&stem, &names) {
+    let near = closest(&stem, &names);
+    // `--hello` is two edits from `--help`, so that closest line would hide this one.
+    // A flag closer than `help` keeps the closest line.
+    if matches!(near, None | Some("help")) {
+        if let Some(line) = dash_value_line(typed, args, &here) {
+            return line;
+        }
+    }
+    match near {
         Some(name) => {
             let flag = flag_text(typed, name, &flags);
             let rewritten = if bare.contains(&flag) {
@@ -4813,6 +4834,41 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
             format!("ljos: {where_} has no flag {shown}, so run `{help}`.")
         }
     }
+}
+
+/// The line for a dash word right after a flag that takes a value, as in
+/// `ljos file -p demo --body --hello title`.
+/// clap reads `--hello` as a flag, so `--body` got no value.
+/// `--body=--hello` gives the flag that value.
+/// A short word, as in `ljos log --seat -x`, keeps the flag line.
+fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    if !typed.starts_with("--") {
+        return None;
+    }
+    let at = args.iter().position(|arg| arg == typed)?;
+    let flag = args[..at].last()?;
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(flag, here)?;
+    if !takes_next || !flag.starts_with("--") {
+        return None;
+    }
+    Some(format!(
+        "ljos: {} read {typed} as a flag, so write `{shown}={typed}` to give {shown} that value.",
+        here.at.join(" ")
+    ))
+}
+
+/// clap's empty invalid value: the next word was a flag, as in
+/// `ljos file -p demo --body --json title`.
+fn dash_after_value_flag(args: &[String]) -> Option<String> {
+    let at = args.windows(2).position(|pair| {
+        pair[0].starts_with("--") && !pair[0].contains('=') && pair[1].starts_with("--")
+    })?;
+    let typed = &args[at + 1];
+    let here = words_at(&command_words(args, typed));
+    dash_value_line(typed, args, &here)
 }
 
 fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {

@@ -14655,6 +14655,8 @@ fn file_yes_no(parent: Option<&str>, prompt: &str) -> Result<String> {
     argv.push(body);
     argv.push("--tags".into());
     argv.push("decision,panel".into());
+    // The title is the prompt's first words, so it can start with a dash.
+    argv.push("--".into());
     argv.push(title);
     issue_spot::forget_reads();
     #[expect(
@@ -45258,14 +45260,18 @@ pub fn file_issue_with_encryption(
         ("-t", kind),
         ("--tags", tags),
         ("--priority", priority),
-        ("--body", body),
     ] {
         if let Some(v) = value {
             argv.push(flag.into());
             argv.push(v.to_string());
         }
     }
-    // `-q` is a flag, so it stays ahead of `--`.
+    // A body can start with a dash, so it is joined to its flag.
+    if let Some(v) = body {
+        argv.push(format!("--body={v}"));
+    }
+    // vissue's `-q` is a flag, so it stays ahead of `--`.
+    // `ljos file -q` prints the id itself and never sets `quiet`.
     if quiet {
         argv.push("-q".into());
     }
@@ -66155,7 +66161,7 @@ pub fn bump_plan(
                 "vissue",
                 &[
                     "create", "-p", project, "--id", &row.id, "--parent", parent, "-t", "task",
-                    "--quiet", "--body", &body, &title,
+                    "--quiet", "--body", &body, "--", &title,
                 ],
             )
             .with_context(|| format!("bump-plan: create {} ({})", row.id, row.module))?;
