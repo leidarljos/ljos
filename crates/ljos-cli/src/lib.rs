@@ -14656,6 +14656,8 @@ fn file_yes_no(parent: Option<&str>, prompt: &str) -> Result<String> {
     argv.push(body);
     argv.push("--tags".into());
     argv.push("decision,panel".into());
+    // The title is the prompt's first words, so it can start with a dash.
+    argv.push("--".into());
     argv.push(title);
     issue_spot::forget_reads();
     #[expect(
@@ -45260,17 +45262,24 @@ pub fn file_issue_with_encryption(
         ("-t", kind),
         ("--tags", tags),
         ("--priority", priority),
-        ("--body", body),
     ] {
         if let Some(v) = value {
             argv.push(flag.into());
             argv.push(v.to_string());
         }
     }
-    argv.push(title.to_string());
+    // A body can start with a dash, so it is joined to its flag.
+    if let Some(v) = body {
+        argv.push(format!("--body={v}"));
+    }
+    // vissue's `-q` is a flag, so it stays ahead of `--`.
+    // `ljos file -q` prints the id itself and never sets `quiet`.
     if quiet {
         argv.push("-q".into());
     }
+    // The word after `--` is the title, even when that word starts with a dash.
+    argv.push("--".into());
+    argv.push(title.to_string());
     let said = match run_captured_within("vissue", &argv, Some(agent), tracker_verb_wait()) {
         Ok(said) => said,
         Err(err)
@@ -52573,14 +52582,23 @@ fn clear_claim_pending(issue: &str) {
     }
 }
 
-/// Try the stamp a sitting left as `claim-pending`. Empty when nothing
-/// was waiting, and empty when the tracker already shows the claim under
-/// the same holder. That holder match clears the file and leaves both
-/// `vissue claim` and the claim-graph claim uncalled, including when the
-/// pending reason is `the claim graph did not answer`. Finish releases the
-/// tracker claim on the next step, so the graph write ends with that
-/// release. On success the line is the claim. On another miss the line is
-/// `claim-pending` again and the file stays.
+/// Try the stamp a sitting left as `claim-pending`.
+/// Empty when nothing was waiting, empty when the tracker already shows
+/// the claim under the same holder, and empty when the file names another
+/// tag of this seat and this conversation's claim is newer than the file.
+/// That holder match clears the file and leaves both `vissue claim` and
+/// the claim-graph claim uncalled, including when the pending reason is
+/// `the claim graph did not answer`.
+/// The other tag is dropped only when the ticket is `STARTED` under this
+/// conversation and the card's claim stamp is strictly newer than the
+/// file's mtime.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line
+/// when the card has no `claimed_at`.
+/// When that order cannot be read, the claim is retried.
+/// Finish releases the tracker claim on the next step, so the graph write
+/// ends with that release.
+/// On success the line is the claim.
+/// On another miss the line is `claim-pending` again and the file stays.
 #[must_use]
 pub fn retry_pending_claim(issue: &str) -> String {
     let Some(path) = claim_pending_path(issue) else {
@@ -52593,9 +52611,13 @@ pub fn retry_pending_claim(issue: &str) -> String {
     if assignee.is_empty() {
         return String::new();
     }
-    if claim_held_by(issue, assignee) {
-        clear_claim_pending(issue);
-        return String::new();
+    // One read covers the same-holder drop and the older-tag drop.
+    // The other tag is dropped only when the claim stamp is newer than the file.
+    if let Some(card) = tracker_show_within(issue, claim_read_left()) {
+        if claim_on_card(&card, assignee) || older_tag_pending(&card, assignee, &path) {
+            clear_claim_pending(issue);
+            return String::new();
+        }
     }
     let bound = arm_wall_budget_for(
         tracker_verb_wait(), // already cut to any armed budget
@@ -56208,10 +56230,12 @@ fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
 /// The line is the seat, with no `:Seat:` property. A file that does not
 /// hold the issue is left alone.
 ///
-/// vissue's own writers hold the file's issues lock and replace the file
-/// whole, and so does this. Rewritten in place, the stamp could drop a
-/// ballot another seat wrote between the read and the write, and a `git
-/// add` hashing the file meanwhile dies on unstable object data.
+/// vissue's own writers hold the file's issues lock and replace the file whole, and so does this.
+/// A `git add` that hashed the file keeps reading the old inode.
+/// The stamp therefore renames a new inode over the path.
+/// A writer outside the issues lock can append a note to the old inode.
+/// It can do so between the read and that rename.
+/// The stamp copies that appended text onto the new file.
 ///
 /// A board split into per-issue files gets the line as one appended log
 /// record in that issue's file, under the board's issues lock.
@@ -56245,14 +56269,89 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
         .unwrap_or(false);
     }
     with_wall_bounded_issues_lock(path, || {
-        let text = std::fs::read_to_string(path)?;
+        let mut pinned = std::fs::File::open(path)?;
+        let text = read_fd_to_string(&mut pinned)?;
         let Some(next) = insert_logbook_line(&text, issue, &entry) else {
             return Ok(false);
         };
-        tracker_tmp::replace_file(path, &next)?;
+        replace_keeping_appended(path, next, pinned, text.len())?;
         Ok(true)
     })
     .unwrap_or(false)
+}
+
+/// Bytes of `file` after the first `from` bytes.
+/// A file that shrank yields no bytes.
+fn read_tail(file: &mut std::fs::File, from: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(from as u64))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
+/// The whole inode, from the start.
+fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Publish `body` over `path` and keep the bytes appended to `pinned` after `seen`.
+///
+/// `pinned` is the inode `body` was built from, already read through `seen` bytes.
+/// Whole characters appended before the rename join `body`.
+/// A writer that opened the path before the rename can still append to `pinned` after it.
+/// Those bytes, with any character torn at the first read, are appended to the new file once.
+/// Publishing a second file would drop what landed on the first one meanwhile.
+/// A write to `pinned` after that copy is lost.
+fn replace_keeping_appended(
+    path: &Path,
+    body: String,
+    pinned: std::fs::File,
+    seen: usize,
+) -> std::io::Result<()> {
+    replace_keeping_appended_with(path, body, pinned, seen, |_| Ok(()))
+}
+
+/// [`replace_keeping_appended`] with `before_rename` passed to the one replace.
+fn replace_keeping_appended_with(
+    path: &Path,
+    mut body: String,
+    mut pinned: std::fs::File,
+    mut seen: usize,
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for _ in 0..32 {
+        let tail = read_tail(&mut pinned, seen)?;
+        let whole = tail.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        if whole.is_empty() {
+            break;
+        }
+        body.push_str(whole);
+        seen += whole.len();
+    }
+    tracker_tmp::replace_file_with(path, &body, before_rename)?;
+    // `body` is on disk now, so a failed copy must not report the stamp as unwritten.
+    let _ = append_late_tail(path, &mut pinned, seen);
+    Ok(())
+}
+
+/// Append the bytes of `pinned` after `seen` to the file `path` names now.
+fn append_late_tail(path: &Path, pinned: &mut std::fs::File, seen: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let late = read_tail(pinned, seen)?;
+    if late.is_empty() {
+        return Ok(());
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "appends to a tracker file that is not a git hook"
+    )]
+    let mut board = std::fs::OpenOptions::new().append(true).open(path)?;
+    board.write_all(&late)
 }
 
 /// The board whose per-issue files hold the tracker file at `path`: `path`
@@ -64469,6 +64568,77 @@ fn claim_held_by(issue: &str, holder: &str) -> bool {
     tracker_show_within(issue, claim_read_left()).is_some_and(|card| claim_on_card(&card, holder))
 }
 
+/// Whether `assignee` is another tag of the seat that holds `card`, the
+/// ticket is `STARTED` under this conversation, and that claim's stamp is
+/// strictly newer than the pending file at `pending`.
+/// The stamp is `claimed_at`, or the latest `Claimed by` logbook line when
+/// the card has no `claimed_at`.
+/// A missing stamp or file time is not newer, so the caller retries.
+fn older_tag_pending(card: &Value, assignee: &str, pending: &Path) -> bool {
+    let state = card["state"].as_str().unwrap_or("").trim();
+    let held = card["claimed_by"].as_str().unwrap_or("").trim();
+    let issue = card["id"].as_str().unwrap_or("").trim();
+    let held_name = unscoped_holder(held, issue);
+    let file_name = unscoped_holder(assignee, issue);
+    state == "STARTED"
+        && same_holder(held_name, &holder_name())
+        && !same_holder(held_name, file_name)
+        && same_claimed_seat(held, assignee, issue)
+        && claim_newer_than_file(card, pending)
+}
+
+/// Unix seconds of the card's claim, if one stamp can be read.
+/// `claimed_at` is the tracker's claim time, and a card that has one is
+/// read by it alone: a `Claimed by` line may name an earlier holder, and
+/// a `claimed_at` that does not parse is no stamp.
+/// A legacy board records the claim only as a `Claimed by` logbook line,
+/// so a card with no `claimed_at` takes the latest of those.
+fn claim_stamp_secs(card: &Value) -> Option<i64> {
+    if let Some(at) = card["claimed_at"]
+        .as_str()
+        .filter(|at| !at.trim().is_empty())
+    {
+        return reap::org_ts(at);
+    }
+    card["logbook"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| logbook_claim_line(entry))
+        .filter_map(|entry| entry["timestamp"].as_str().and_then(reap::org_ts))
+        .max()
+}
+
+/// A logbook line that records a claim, not a note or a state change.
+fn logbook_claim_line(entry: &Value) -> bool {
+    let raw = entry["raw"].as_str().unwrap_or("");
+    let note = entry["note"].as_str().unwrap_or("");
+    let line = if raw.is_empty() { note } else { raw };
+    let trimmed = line.trim().trim_start_matches('-').trim_start();
+    trimmed.starts_with("Claimed by ")
+}
+
+/// Whether the card's claim stamp is strictly newer than `pending`'s mtime.
+/// Equal times, a missing stamp and an unreadable mtime are not newer.
+fn claim_newer_than_file(card: &Value, pending: &Path) -> bool {
+    let Some(claim_at) = claim_stamp_secs(card) else {
+        return false;
+    };
+    let Some(file_at) = file_mtime_secs(pending) else {
+        return false;
+    };
+    claim_at > file_at
+}
+
+fn file_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    i64::try_from(secs).ok()
+}
+
 /// The most bytes one tracker note holds. Every note rewrites the issue's
 /// file and git keeps each version, so a pasted payload is paid again on
 /// every later write to that issue.
@@ -66412,7 +66582,7 @@ pub fn bump_plan(
                 "vissue",
                 &[
                     "create", "-p", project, "--id", &row.id, "--parent", parent, "-t", "task",
-                    "--quiet", "--body", &body, &title,
+                    "--quiet", "--body", &body, "--", &title,
                 ],
             )
             .with_context(|| format!("bump-plan: create {} ({})", row.id, row.module))?;
@@ -69691,6 +69861,339 @@ mod tests {
             remote_text.contains("queued live stall probe"),
             "{remote_text}"
         );
+    }
+
+    /// One git process a trace2 file recorded: its `cmd_name` and the argv it started with.
+    struct TracedGit {
+        name: String,
+        argv: Vec<String>,
+    }
+
+    /// Read the git processes from a git trace2 file in the order git wrote them.
+    fn git_trace_processes(path: &std::path::Path) -> Vec<TracedGit> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut argvs = std::collections::HashMap::new();
+        let mut processes = Vec::new();
+        for line in text.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(sid) = value.get("sid").and_then(|item| item.as_str()) else {
+                continue;
+            };
+            match value.get("event").and_then(|item| item.as_str()) {
+                Some("start") => {
+                    let argv: Vec<String> = value
+                        .get("argv")
+                        .and_then(|item| item.as_array())
+                        .map(|items| {
+                            let words = items.iter().filter_map(|item| item.as_str());
+                            words.map(str::to_string).collect()
+                        })
+                        .unwrap_or_default();
+                    argvs.insert(sid.to_string(), argv);
+                }
+                Some("cmd_name") => {
+                    let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
+                        continue;
+                    };
+                    processes.push(TracedGit {
+                        name: name.to_string(),
+                        argv: argvs.remove(sid).unwrap_or_default(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        processes
+    }
+
+    /// The `git commit` that commits `.gitattributes`, as against any other commit a drain runs.
+    /// `stage_attributes` in `tracker_push.rs` ends its argv with that path.
+    fn is_attributes_commit(git: &TracedGit) -> bool {
+        git.name == "commit" && git.argv.last().is_some_and(|arg| arg == ".gitattributes")
+    }
+
+    /// Whether a git command reads a remote.
+    fn reads_a_remote(name: &str) -> bool {
+        matches!(
+            name,
+            "fetch" | "fetch-pack" | "clone" | "ls-remote" | "pull"
+        )
+    }
+
+    /// Build the bare remote, the queued note and the upload-pack stub the drain order tests share.
+    fn drain_attributes_order_fixture(
+        dir: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = dir.join("work");
+        let remote = dir.join("remote.git");
+        let counts = dir.join("fetch-attr-counts");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            dir,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(root.join("Software/probe")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&root, &["config", key, value]);
+        }
+        let issues = root.join("Software/probe/issues.org");
+        let heading = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, heading).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        let noted = concat!(
+            "* TODO [#C] Probe\n",
+            ":PROPERTIES:\n",
+            ":ID:         probe-attr-order\n",
+            ":END:\n",
+            "- Note: \"queued attr order probe\"\n",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&issues, noted).unwrap();
+        git(&root, &["add", "Software/probe/issues.org"]);
+        git(&root, &["commit", "-q", "-m", "note the probe"]);
+        // `origin/HEAD` is set so the drain reads it and does not call `ls-remote`.
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        let absent = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["cat-file", "-e", "HEAD:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            !absent.status.success(),
+            "HEAD already contains .gitattributes: {}",
+            String::from_utf8_lossy(&absent.stderr)
+        );
+        let queued = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "origin/main..HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            queued.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&queued.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&queued.stdout).trim(),
+            "1",
+            "one note is queued and .gitattributes is not committed"
+        );
+        // The stub appends how many commits touch `.gitattributes`, then runs upload-pack.
+        let stub = dir.join("attr-upload-pack.sh");
+        let root_sh = crate::tools::sh_quote(root.to_str().unwrap());
+        let counts_sh = crate::tools::sh_quote(counts.to_str().unwrap());
+        let script = format!(
+            "#!/bin/sh\n\
+                 git -C {root_sh} rev-list --count HEAD -- .gitattributes >> {counts_sh}\n\
+                 exec git upload-pack \"$@\"\n"
+        );
+        crate::exe_publish::publish(
+            &stub,
+            crate::exe_publish::Content::Bytes(script.as_bytes()),
+            crate::exe_publish::Mode::Exactly(0o755),
+        )
+        .unwrap();
+        git(
+            &root,
+            &["config", "remote.origin.uploadpack", stub.to_str().unwrap()],
+        );
+        (root, remote)
+    }
+
+    /// A drain commits `.gitattributes` before it fetches.
+    /// The live stall test now commits that file in its setup, so it no longer holds this order.
+    /// The stub covers fetches through `origin` and records the attribute commits each one saw.
+    /// The trace covers any `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
+    /// including one of a raw URL, and orders them against the `.gitattributes` commit.
+    /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
+    #[test]
+    fn a_drain_commits_the_attributes_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        // The process trace is set for the drain and removed as soon as it returns.
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
+        let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
+        assert!(drained.starts_with("tracker git: pushed "), "{drained}");
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            !lines.is_empty(),
+            "the upload-pack stub recorded no fetch: {log}"
+        );
+        let touched = git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-list", "--count", "HEAD", "--", ".gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            touched.status.success(),
+            "git rev-list: {}",
+            String::from_utf8_lossy(&touched.stderr)
+        );
+        let count = String::from_utf8_lossy(&touched.stdout);
+        assert_ne!(
+            count.trim(),
+            "0",
+            "the drain never committed `.gitattributes`: {log}"
+        );
+        assert!(
+            lines.iter().all(|line| line.trim() == "1"),
+            "a fetch through `origin` ran before the commit: {log}"
+        );
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        let Some(commit_at) = traced.iter().position(is_attributes_commit) else {
+            panic!("the trace has no commit of `.gitattributes`: {order}");
+        };
+        if let Some(fetch_at) = traced.iter().position(|git| reads_a_remote(&git.name)) {
+            assert!(
+                commit_at < fetch_at,
+                "the trace shows a fetch before the `.gitattributes` commit: {order}"
+            );
+        }
+        let shown = git_cmd()
+            .arg("--git-dir")
+            .arg(&remote)
+            .args(["show", "main:.gitattributes"])
+            .output()
+            .unwrap();
+        assert!(
+            shown.status.success(),
+            "git show: {}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let text = String::from_utf8_lossy(&shown.stdout);
+        let has_merge = text.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            let pattern = parts.next() == Some("*.org");
+            pattern && parts.any(|word| word.starts_with("merge="))
+        });
+        assert!(has_merge, "remote .gitattributes has no merge rule: {text}");
+    }
+
+    /// A setup error stops the push before the drain fetches.
+    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull` of a raw URL,
+    /// which the stub never sees.
+    #[test]
+    fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (root, remote) = drain_attributes_order_fixture(dir.path());
+        let counts = dir.path().join("fetch-attr-counts");
+        std::fs::create_dir(root.join(".gitattributes")).unwrap();
+        let main_at = |when: &str| -> String {
+            let out = git_cmd()
+                .arg("--git-dir")
+                .arg(&remote)
+                .args(["rev-parse", "main"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{when} rev-parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let before = main_at("before");
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::set_var("LJOS_TRACKER_GIT", "push");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+        }
+        let trace = dir.path().join("git-trace2.event");
+        unsafe {
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+        }
+        let drained = super::drain_tracker_pushes();
+        unsafe {
+            std::env::remove_var("GIT_TRACE2_EVENT");
+        }
+        assert!(
+            drained.starts_with("tracker git: push queued: "),
+            "{drained}"
+        );
+        let log = std::fs::read_to_string(&counts).unwrap_or_default();
+        assert!(
+            log.trim().is_empty(),
+            "a fetch ran after the attributes commit failed: {log}"
+        );
+        let traced = git_trace_processes(&trace);
+        let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+        let order = order.join(" ");
+        assert!(!traced.is_empty(), "the trace recorded no git process");
+        assert!(
+            !traced.iter().any(|git| reads_a_remote(&git.name)),
+            "the trace shows a fetch after the attributes commit failed: {order}"
+        );
+        let after = main_at("after");
+        assert_eq!(after, before, "the remote main moved: {after}");
     }
 
     /// A concurrent session holding the tracker commit lock bounds
@@ -78976,6 +79479,110 @@ mod tests {
             std::fs::metadata(&path).unwrap().ino(),
             before,
             "a git add hashing the old file keeps reading the old file"
+        );
+    }
+
+    /// A note appended on the inode the stamp is about to replace stays on the board.
+    /// It stays after the lines that were already there.
+    #[test]
+    fn a_stamp_keeps_a_note_appended_on_the_inode_it_replaces() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        {
+            use std::io::Write;
+            let mut appended = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            appended.write_all(b"- paper one\n- paper two\n").unwrap();
+        }
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- paper one\n- paper two\n")
+        );
+    }
+
+    fn append_to_board(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        let mut board = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        board.write_all(bytes).unwrap();
+    }
+
+    /// A pinned board and the stamped body built from it.
+    fn stamp_fixture(path: &std::path::Path) -> (std::fs::File, usize, String) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        (pinned, seen.len(), next)
+    }
+
+    /// Each note appended at the rename is on the board once, in write order.
+    /// The first lands on the old inode, which the rename then unlinks.
+    /// A later one lands on whatever file the path names at that moment.
+    #[test]
+    fn every_note_appended_at_the_rename_stays_on_the_board_once() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        let mut calls = 0;
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            calls += 1;
+            append_to_board(&path, format!("- late note {calls}\n").as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let mut want = next;
+        for call in 1..=calls {
+            want.push_str(&format!("- late note {call}\n"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+    }
+
+    /// A note torn inside a character before the rename is finished after it.
+    /// The replace still succeeds and the note reads whole on the new board.
+    #[test]
+    fn a_note_torn_inside_a_character_is_whole_on_the_board() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        append_to_board(&path, b"- caf\xC3");
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            append_to_board(&path, b"\xA9 done\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- caf\u{e9} done\n")
         );
     }
 

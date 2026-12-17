@@ -1899,6 +1899,158 @@ fn a_retry_that_stalls_after_it_landed_is_not_run_a_third_time() {
     assert_eq!(calls.len(), 2, "{calls:?}");
 }
 
+/// Run `update demo-open -s DONE` after the tool bound has run out.
+/// The ticket is already `DONE`.
+/// The child writes a marker and then sleeps, so the bound reads zero.
+/// The marker is removed and the wait retried only when the read returned `Ok`
+/// and the marker is under 50 ms old.
+/// The kept run stopped on the unread line, with the bound at zero.
+fn spent_done_read_back(root: &Path) -> (SpentRun, std::path::PathBuf) {
+    let marker = root.join("started");
+    {
+        let (_log, _bound) = late_spawn_board(root);
+        board_ticket(
+            root,
+            "* DONE [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n",
+        );
+        marked_sleeper(&root.join("bin"), "vissue", &marker);
+    }
+    let args = ["update", "demo-open", "-s", "DONE"];
+    let run = spent_after_start(&marker, |wait| {
+        let result = super::run_captured_within("vissue", &args, None, wait);
+        let age = marker
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok().and_then(|when| when.elapsed().ok()));
+        let Some(age) = age else {
+            return "vissue did not answer in time; the child had not started".to_string();
+        };
+        // The marker showed up as the wait ended, so the read may have run first.
+        if result.is_ok() && age < Duration::from_millis(50) {
+            let _ = std::fs::remove_file(&marker);
+            return "vissue did not answer in time; the marker was late".to_string();
+        }
+        let err = result.expect_err("the read landed");
+        stall_text(&err)
+    });
+    (run, marker)
+}
+
+/// A read-back after the tool bound has run out does not wait or land.
+/// The ticket already shows the write.
+/// The read is given no time, so the call stops on the unread line.
+/// A read that ignores the bound finds `DONE` and returns empty output.
+#[test]
+fn a_read_back_after_the_tool_bound_ran_out_does_not_wait_or_land() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (run, _marker) = spent_done_read_back(root.path());
+    let args = ["update", "demo-open", "-s", "DONE"];
+    assert_eq!(run.text, super::tracker_unread_line(&args), "{}", run.text);
+    assert!(
+        run.elapsed >= run.wait * 7 / 8 && run.elapsed < run.wait + ELAPSED_CAP_MARGIN,
+        "update waited {:?} on a {:?} wait: {}",
+        run.elapsed,
+        run.wait,
+        run.text
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left.is_zero(), "expired bound still had {left:?}");
+}
+
+/// A read-back after the tool bound has run out records that bound.
+/// The unread line is the error, and `failure()` stores that same line.
+/// A spent bound that is ignored leaves `failure()` empty.
+#[test]
+fn a_read_back_after_the_tool_bound_ran_out_marks_it_spent() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let (run, marker) = spent_done_read_back(root.path());
+    let args = ["update", "demo-open", "-s", "DONE"];
+    assert_eq!(run.text, super::tracker_unread_line(&args), "{}", run.text);
+    assert!(marker.is_file(), "child marker missing");
+    assert!(
+        run.elapsed >= run.wait * 7 / 8 && run.elapsed < run.wait + ELAPSED_CAP_MARGIN,
+        "update waited {:?} on a {:?} wait: {}",
+        run.elapsed,
+        run.wait,
+        run.text
+    );
+    let left = tool_bound::remaining().unwrap_or_default();
+    assert!(left.is_zero(), "expired bound still had {left:?}");
+    assert_eq!(
+        tool_bound::failure().as_deref(),
+        Some(run.text.as_str()),
+        "failure {:?}",
+        tool_bound::failure()
+    );
+}
+
+/// A stalled read-back ends when the retry budget ends.
+/// The ticket is sealed, and `vissue` sleeps on the write and on the show.
+/// The wait is 5 s, so the budget is 11 s.
+/// The show is stopped at what is left, and the call ends within 2.5 s of that budget.
+/// A show that starts a fresh retry clock gets the whole budget and ends about 5 s later.
+#[test]
+fn a_stalled_read_back_ends_with_the_retry_budget() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.path().join("calls.log");
+    script(
+        &bin,
+        "vissue",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"vissue $*\" >> '{}'\nexec sleep 30\n",
+            log.display()
+        ),
+    );
+    let tracker = root.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software/probe/issues/probe-b.sealed")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let _bound = arm_and_path(&bin);
+    // SAFETY: `env_guard` holds the environment lock.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", &tracker);
+        std::env::remove_var("ISSUE_ROOT");
+        std::env::remove_var("LJOS_IN_HOOK");
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        std::env::remove_var("LJOS_TRACKER_VERB_WAIT");
+        std::env::remove_var("LJOS_TRACKER_LOCK_WAIT");
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+    }
+    assert!(super::sealed_dir_for("probe-b").is_some(), "not sealed");
+    let wait = Duration::from_secs(5);
+    let budget = super::tracker_retry_budget(wait);
+    assert_eq!(budget, Duration::from_secs(11));
+    let args = ["update", "probe-b", "-s", "DONE"];
+    let started = Instant::now();
+    let err = super::run_captured_within("vissue", &args, None, wait).expect_err("update");
+    let elapsed = started.elapsed();
+    let text = stall_text(&err);
+    let margin = Duration::from_millis(2500);
+    assert_eq!(text, super::tracker_unread_line(&args), "{text}");
+    assert!(
+        elapsed >= budget.saturating_sub(margin) && elapsed < budget + margin,
+        "read-back took {elapsed:?}; budget {budget:?}; margin {margin:?}"
+    );
+    let calls = logged_calls(&log);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[0].contains("update probe-b") && calls[1].contains("show probe-b"),
+        "{calls:?}"
+    );
+}
+
 /// Each late spawn is stopped through the stop pipe of the command it ran.
 /// A late retry builds a new command with new pipes.
 /// The first command's pipe does not reach the new child.

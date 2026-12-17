@@ -114,6 +114,11 @@ elif cmd == "create":
         parent = args[args.index("--parent") + 1]
     if "--body" in args:
         body = args[args.index("--body") + 1]
+    else:
+        for arg in args:
+            if arg.startswith("--body="):
+                body = arg[len("--body="):]
+                break
     if title.startswith("design: mine"):
         ident = "demo-a"
     elif title.startswith("design:"):

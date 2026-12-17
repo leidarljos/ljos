@@ -3523,8 +3523,13 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
         }
         // clap calls a dash word after the issue of `notes` a subcommand that
         // conflicts with the issue, as in `ljos notes proj-1 -- --`.
+        // A verb that takes a title reads a word after the `--` as a value that
+        // conflicts with a flag before it, as in
+        // `ljos file --from rows.jsonl -- --from`.
         ErrorKind::ArgumentConflict => {
-            let typed = context_one(err, ContextKind::InvalidSubcommand)?;
+            let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
+                return conflict_word_sentence(&args);
+            };
             if typed.starts_with('-') && after_separator(&typed, &args) {
                 Some(separator_word_sentence(&typed, &args))
             } else {
@@ -3532,7 +3537,18 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
             }
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
-            value_sentence(err, &args).or_else(|| bad_value(err, &args))
+            let empty = match err.get(ContextKind::InvalidValue) {
+                Some(clap::error::ContextValue::String(text)) => text.is_empty(),
+                _ => false,
+            };
+            let dashed = if empty {
+                dash_after_value_flag(err, &args)
+            } else {
+                None
+            };
+            dashed
+                .or_else(|| value_sentence(err, &args))
+                .or_else(|| bad_value(err, &args))
         }
         ErrorKind::MissingRequiredArgument => {
             missing_shell(&args).or_else(|| missing_argument(err, &args))
@@ -4164,10 +4180,18 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
+///
+/// `mail`, `mailbox`, `message` and `messages` are not commands either.
+/// Reading mail is `inbox` and writing it is `send`, so the line names both.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
         "issues" | "tickets" | "todo" | "board" => Some(format!(
             "ljos: no command{}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.",
+            spaced_word(typed)
+        )),
+        "mail" | "mailbox" | "message" | "messages" => Some(format!(
+            "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
+             run `ljos send <WORDS>...`, with the seat first.",
             spaced_word(typed)
         )),
         _ => None,
@@ -4601,6 +4625,11 @@ fn line_parses(line: &str) -> bool {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    words_parse(words)
+}
+
+/// Whether clap takes `words`, with `ljos` first.
+fn words_parse(words: Vec<String>) -> bool {
     std::thread::Builder::new()
         .name("ljos-usage".into())
         .stack_size(8 * 1024 * 1024)
@@ -4652,6 +4681,26 @@ fn clap_words(args: &[String]) -> Vec<String> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The line for a dash word that comes first after a `--` and conflicts with
+/// a flag before it, as in `ljos file --from rows.jsonl -- --from`.
+/// clap reads the word as the title, and `--from` conflicts with the title.
+/// The words before the `--` must run alone, so that word is the whole
+/// conflict. Any other conflict keeps clap's error.
+/// Words before the `--` that run alone hold a command, so the word after
+/// it is past that command, and no copy test is needed here.
+fn conflict_word_sentence(args: &[String]) -> Option<String> {
+    let kept = clap_words(args);
+    let at = kept.iter().position(|arg| arg == "--")?;
+    let typed = kept.get(at + 1)?;
+    if !typed.starts_with('-') {
+        return None;
+    }
+    let before: Vec<String> = std::iter::once("ljos".to_string())
+        .chain(kept[..at].iter().cloned())
+        .collect();
+    words_parse(before).then(|| separator_word_sentence(typed, args))
 }
 
 /// The line for a dash word after a `--` that follows a command.
@@ -4783,7 +4832,15 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
         }
     }
     let shown = flag_shown(typed);
-    match closest(&stem, &names) {
+    let near = closest(&stem, &names);
+    // `--hello` is two edits from `--help`, so that closest line would hide this one.
+    // A flag closer than `help` keeps the closest line.
+    if matches!(near, None | Some("help")) {
+        if let Some(line) = dash_value_line(typed, args, &here) {
+            return line;
+        }
+    }
+    match near {
         Some(name) => {
             let flag = flag_text(typed, name, &flags);
             let rewritten = if bare.contains(&flag) {
@@ -4814,6 +4871,59 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
             format!("ljos: {where_} has no flag {shown}, so run `{help}`.")
         }
     }
+}
+
+/// The line for a dash word right after a flag that takes a value, as in
+/// `ljos file -p demo --body --hello title`.
+/// clap reads `--hello` as a flag, so `--body` got no value.
+/// `--body=--hello` gives the flag that value.
+/// A short word, as in `ljos log --seat -x`, keeps the flag line.
+fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let at = args.iter().position(|arg| arg == typed)?;
+    dash_value_line_at(at, args, here)
+}
+
+/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+    let typed = args.get(at)?;
+    if !typed.starts_with("--") {
+        return None;
+    }
+    let flag = args[..at].last()?;
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(flag, here)?;
+    if !takes_next || !flag.starts_with("--") {
+        return None;
+    }
+    Some(format!(
+        "ljos: {} read {typed} as a flag, so write `{shown}={typed}` to give {shown} that value.",
+        here.at.join(" ")
+    ))
+}
+
+/// clap's empty invalid value: the next word was a flag, as in
+/// `ljos file -p demo --body --json title`.
+/// The flag is the one clap names, so a switch before it, as in
+/// `ljos file --top --body --json title`, is passed over.
+/// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
+/// error stays.
+/// So does a flag with a value of its own, as in
+/// `ljos file --priority --body text title`: the value was left out.
+fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
+    let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
+    let named = named.split_whitespace().next()?;
+    let at = args
+        .windows(2)
+        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
+        + 1;
+    let typed = &args[at];
+    let here = words_at(&command_words(args, typed));
+    if typed.contains('=') || flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next) {
+        return None;
+    }
+    dash_value_line_at(at, args, &here)
 }
 
 fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
@@ -13383,5 +13493,44 @@ mod usage_hint {
         assert!(line.contains("`ljos search \"<words>\"`"), "{line}");
         assert!(line.contains("`ljos remember "), "{line}");
         assert!(line.contains("`ljos proposals`"), "{line}");
+    }
+
+    /// The mail words are not commands, and the line names inbox and send.
+    /// `MaIl` is the same line with no word after `no command`. A word that
+    /// only starts with mail, and inbox and send in any case, get no line.
+    #[test]
+    fn mail_words_name_inbox_and_send_and_both_are_commands() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&[]);
+        for name in ["inbox", "send"] {
+            assert!(
+                here.commands.iter().any(|command| command == name),
+                "{name} is not a command"
+            );
+        }
+        for name in ["mail", "mailbox", "message", "messages"] {
+            assert!(
+                !here.commands.iter().any(|command| command == name),
+                "{name} is a command"
+            );
+        }
+        let tail = "To read mail run `ljos inbox`, \
+                    and to send a message run `ljos send <WORDS>...`, with the seat first.";
+        for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
+            let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
+            assert!(line.contains("`ljos inbox`"), "{word}: {line}");
+            assert!(line.contains("`ljos send <WORDS>...`"), "{word}: {line}");
+            assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
+        }
+        let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
+        assert!(mixed.contains("`ljos inbox`"), "{mixed}");
+        assert!(mixed.contains("`ljos send <WORDS>...`"), "{mixed}");
+        assert_eq!(mixed, format!("ljos: no command. {tail}"));
+        assert!(!mixed.contains("MaIl"), "{mixed}");
+        for word in [
+            "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
+        ] {
+            assert_eq!(listing_sentence(word), None, "{word}");
+        }
     }
 }

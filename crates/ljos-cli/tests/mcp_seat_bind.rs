@@ -1,6 +1,7 @@
 //! One MCP process serves two seats.
 //!
 //! Each note commit names the seat that call passed.
+//! Notes for two seats commit in either order.
 //! A write with no `seat` argument and no stamped seat of its own is refused.
 //! A read still runs. The runner's seat variables are not this process's seat.
 
@@ -257,18 +258,29 @@ fn two_seats_keep_their_notes_and_a_seatless_write_is_refused() {
         .lines()
         .filter(|line| line.contains(" noted by "))
         .collect();
-    assert_eq!(
-        notes,
-        [
-            "chore(issues): probe-a1b2 noted by gpridge-paper",
-            "chore(issues): probe-a1b2 noted by hlebot",
-            "chore(issues): probe-a1b2 noted by gpridge-paper",
-        ],
-        "subjects:\n{subjects}"
-    );
+    // The two seats take separate lanes, so their notes commit in either order.
+    let by = |seat: &str| {
+        let want = format!("chore(issues): probe-a1b2 noted by {seat}");
+        notes.iter().filter(|line| **line == want).count()
+    };
+    assert_eq!(notes.len(), 3, "subjects:\n{subjects}");
+    assert_eq!(by("gpridge-paper"), 2, "subjects:\n{subjects}");
+    assert_eq!(by("hlebot"), 1, "subjects:\n{subjects}");
     let board_text = std::fs::read_to_string(&issues).unwrap();
     assert!(board_text.contains("paper one"), "{board_text}");
     assert!(board_text.contains("bot one"), "{board_text}");
+    // A rewrite of the board must keep every note line.
+    // A missing line is a note the rewrite dropped.
     assert!(board_text.contains("paper two"), "{board_text}");
     assert!(!board_text.contains("guessed"), "{board_text}");
+    let at = |note: &str| {
+        board_text
+            .find(note)
+            .unwrap_or_else(|| panic!("{note} is not on the board:\n{board_text}"))
+    };
+    // One lane runs its notes in the order they were sent.
+    assert!(
+        at("paper one") < at("paper two"),
+        "the notes of one seat left their order:\n{board_text}"
+    );
 }
