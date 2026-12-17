@@ -1853,13 +1853,13 @@ pub fn verify(root: &Path, path_filter: Option<&str>) -> Result<VerifyReport> {
     // and SHA-256 blob hashes.
     let mut entries_checked = 0u64;
     let mut blobs_checked = 0u64;
-    let mut verify_one = |index: u64,
-                          bytes: &[u8],
-                          change: &Change,
-                          proof_override: Option<&[[u8; 32]]>,
-                          errors: &mut Vec<String>,
-                          entries_checked: &mut u64,
-                          blobs_checked: &mut u64| {
+    let verify_one = |index: u64,
+                      bytes: &[u8],
+                      change: &Change,
+                      proof_override: Option<&[[u8; 32]]>,
+                      errors: &mut Vec<String>,
+                      entries_checked: &mut u64,
+                      blobs_checked: &mut u64| {
         let proof_res = match proof_override {
             Some(proof) => Ok(Some(proof.to_vec())),
             None => reader.inclusion(index),

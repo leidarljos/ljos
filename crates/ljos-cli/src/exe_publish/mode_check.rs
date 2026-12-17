@@ -78,12 +78,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "starts the resolved HUD binary",
     ),
     (
-        "crates/ljos-cli/src/sidecar_log.rs",
-        "spawn_background_flush",
-        1,
-        "starts the current ljos binary to flush the rfc9162 tracker log",
-    ),
-    (
         "crates/ljos-cli/src/jev.rs",
         "key_by_command",
         1,
