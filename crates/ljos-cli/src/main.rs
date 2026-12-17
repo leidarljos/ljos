@@ -4999,6 +4999,8 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
 /// error stays.
 /// So does a flag with a value of its own, as in
 /// `ljos file --priority --body text title`: the value was left out.
+/// A switch after `--priority`, as in `ljos file --priority --json title`, is
+/// the same: the priority is A, B or C, so no flag is its value.
 fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
     let named = named.split_whitespace().next()?;
@@ -5008,7 +5010,8 @@ fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
         + 1;
     let typed = &args[at];
     let here = words_at(&command_words(args, typed));
-    if typed.contains('=') || flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next) {
+    let takes_value = flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next);
+    if typed.contains('=') || takes_value || named == "--priority" {
         return None;
     }
     dash_value_line_at(at, args, &here)

@@ -1338,8 +1338,9 @@ fn a_switch_before_body_keeps_the_joined_form() {
     }
 }
 
-/// A flag with a value of its own after `--priority` means the priority
-/// was left out, so clap's error stays. A repeated `--body` is the same.
+/// A switch, or a flag with a value of its own, after `--priority` means the
+/// priority was left out, so clap's error stays. A repeated `--body` is the
+/// same.
 #[test]
 fn a_value_flag_after_priority_keeps_clap() {
     let home = Home::new();
@@ -1347,6 +1348,8 @@ fn a_value_flag_after_priority_keeps_clap() {
         &["file", "-p", "demo", "--priority", "--body", "--hello", "t"][..],
         &["file", "-p", "demo", "--priority", "--body=--hello", "t"][..],
         &["file", "-p", "demo", "--priority", "--body", "text", "t"][..],
+        &["file", "-p", "demo", "--priority", "--json", "t"][..],
+        &["file", "-p", "demo", "--priority", "--verbose", "t"][..],
     ] {
         let out = home.run(args, &[]);
         let said = text(&out);
@@ -1370,6 +1373,8 @@ fn a_value_flag_after_priority_keeps_clap() {
 
 /// A dash word right after `--tags`, `--parent` or `--priority` names the
 /// joined form, as it does after `--body`.
+/// A switch after `--priority` is not one: see
+/// `a_value_flag_after_priority_keeps_clap`.
 #[test]
 fn a_dash_value_after_a_value_flag_names_the_joined_form() {
     let home = Home::new();
@@ -1379,7 +1384,6 @@ fn a_dash_value_after_a_value_flag_names_the_joined_form() {
         ("--priority", "--1"),
         ("--tags", "--json"),
         ("--parent", "--json"),
-        ("--priority", "--json"),
     ] {
         let out = home.run(&["file", "-p", "demo", flag, word, "title"], &[]);
         let said = text(&out);
@@ -1438,6 +1442,45 @@ fn a_short_project_flag_with_no_value_keeps_clap() {
     );
     assert!(!said.contains("ljos: file read"), "{said}");
     assert!(!said.contains("--body=--json"), "{said}");
+}
+
+/// A short value flag before the dash word is no joined form, so the
+/// unknown-flag line stays.
+#[test]
+fn a_dash_word_after_a_short_value_flag_keeps_the_flag_line() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "-t", "--bogus", "title"][..],
+        &["file", "-p", "--bogus", "title"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            "ljos: file has no flag --bogus, so run `ljos file --help`.",
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// A joined copy before the `--` is the flag clap names, and the same word
+/// after it has a value flag on its left. That flag is past the `--`, so no
+/// joined form is named.
+#[test]
+fn a_dash_word_after_the_separator_gets_no_joined_form() {
+    let home = Home::new();
+    let args = ["file", "--bogus=foo", "--", "--body", "--bogus"];
+    let out = home.run(&args, &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: file has no flag --bogus, so run `ljos file --help`.",
+        "{said}"
+    );
 }
 
 /// A misspelled flag right after `--body` names the closest flag, not the
