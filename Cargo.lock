@@ -6453,8 +6453,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vissue-core"
-version = "0.28.0"
-source = "git+https://github.com/leidarljos/vissue.git?tag=v0.28.0#24299c6f89597a38a9382f7cf9c7759c3a4b924f"
+version = "0.28.1"
+source = "git+https://github.com/leidarljos/vissue.git?tag=v0.28.1#0376cc269e81d569304d5305cf3503ebdaf2cb86"
 dependencies = [
  "age",
  "anyhow",

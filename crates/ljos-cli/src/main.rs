@@ -212,7 +212,9 @@ enum MemCmd {
 
 #[derive(Subcommand)]
 enum TrackerCmd {
-    /// Show the RFC 9162 sidecar pack status, checkpoint state, and pending unflushed writes.
+    /// Show the RFC 9162 sidecar status, checkpoint state, and pending unflushed writes.
+    ///
+    /// The pack is the sidecar log of tracker writes.
     ///
     /// Example: `ljos tracker status`
     Status {
@@ -223,7 +225,10 @@ enum TrackerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect recent tracker writes recorded in the RFC 9162 sidecar pack (`.sidecar/pack`).
+    /// Inspect recent tracker writes recorded in the RFC 9162 sidecar.
+    ///
+    /// The pack is the sidecar log of tracker writes.
+    /// The file is `.sidecar/pack`.
     ///
     /// Example: `ljos tracker log -n 20`
     Log {
@@ -255,6 +260,8 @@ enum TrackerCmd {
         json: bool,
     },
     /// Seal the RFC 9162 sidecar, sign a C2SP checkpoint, and batch-commit unflushed writes to git.
+    ///
+    /// The pack is the sidecar log of tracker writes.
     ///
     /// Example: `ljos tracker flush`
     Flush {
@@ -3242,7 +3249,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once the proof and settled consensus are in place.
+    ///
+    /// The deed is the stored record of finished work.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -3483,6 +3492,7 @@ enum Cmd {
     },
     /// Inspect, verify, or flush the RFC 9162 tracker sidecar log and batched git commits.
     ///
+    /// The pack is the sidecar log of tracker writes.
     /// When `LJOS_TRACKER_GIT=log` (or `async`, `rfc9162`, `sidecar`), tracker
     /// mutations append to `.sidecar/pack` (readable by `rfc9162-sidecar`) with
     /// zero hot-path git subprocesses, and periodically seal a C2SP checkpoint
