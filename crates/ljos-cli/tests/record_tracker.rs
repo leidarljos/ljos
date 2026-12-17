@@ -98,6 +98,7 @@ impl Tracker {
             voter,
             Some("none"),
             None,
+            None,
         )
         .unwrap();
     }

@@ -215,16 +215,15 @@ run as bob ljos search "demo deploys runner pool" --valid-at any; chk "--valid-a
 run as alice ljos remember "Bad window." --valid-from 2026-05-01 --valid-to 2026-04-01; chk "a window that ends before it starts is refused" bash -c '! printf "%s" "$0" | grep -q "^ok\|remembered"' "$LAST"
 
 # 8. finish. A parent stays open while a child is open, so the review
-# child closes first. Under a runner, `seat_roster` refuses the close
-# before any write, and the line says `no terminal was found or a runner
-# was detected`. A person at a terminal closes the ticket.
-FINISH_RUNNER=0
+# child closes first. Without a verified deed and settled consensus,
+# `finish --close` refuses with `Nothing was written.` and leaves the claim intact.
+FINISH_REFUSED=0
 expect_finish() {
   local refusal=$1
   local closed=$2
-  if printf '%s' "$LAST" | grep -q "no terminal was found or a runner was detected"; then
+  if printf '%s' "$LAST" | grep -q "Nothing was written."; then
     ok "$refusal"
-    FINISH_RUNNER=1
+    FINISH_REFUSED=1
     return 0
   fi
   if printf '%s' "$LAST" | grep -q "closed the ticket"; then
@@ -234,13 +233,13 @@ expect_finish() {
   bad "$refusal" "$LAST"
 }
 run as carol ljos finish "$R1" --close --lesson "Review passed."
-expect_finish "the runner refuses carol's close of the review child" "carol closes the review child"
+expect_finish "unverified close of the review child is refused" "carol closes the review child"
 run as bob ljos finish "$T1" --gen "$GEN" --assignee bob --lesson "The CHANGES line shipped in one commit. Review passed first time." --close
-expect_finish "the runner refuses bob's close of $T1" "bob finishes $T1"
-if [ "$FINISH_RUNNER" = 1 ]; then
-  chk "$T1 stays open when the runner refuses the close" test "$(state "$T1")" != DONE
-  run vissue claims --json; chk "the claim on $T1 stays when the runner refuses the close" bash -c 'printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"
-  run as alice ljos search "CHANGES line shipped"; chk "the lesson stays unwritten when the runner refuses the close" bash -c '! printf "%s" "$0" | grep -q "shipped in one commit"' "$LAST"
+expect_finish "unverified close of $T1 is refused" "bob finishes $T1"
+if [ "$FINISH_REFUSED" = 1 ]; then
+  chk "$T1 stays open when unverified close is refused" test "$(state "$T1")" != DONE
+  run vissue claims --json; chk "the claim on $T1 stays when unverified close is refused" bash -c 'printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"
+  run as alice ljos search "CHANGES line shipped"; chk "the lesson stays unwritten when unverified close is refused" bash -c '! printf "%s" "$0" | grep -q "shipped in one commit"' "$LAST"
 else
   chk "$T1 is DONE in the tracker" test "$(state "$T1")" = DONE
   run vissue claims --json; chk "no claim left on $T1" bash -c '! printf "%s" "$0" | grep -q "$1"' "$LAST" "$T1"

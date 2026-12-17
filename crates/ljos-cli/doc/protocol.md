@@ -10,7 +10,7 @@ as `ljos VERB` in the shell.
 | question | store | verbs |
 |---|---|---|
 | what did the human freeze | cards | `cards` (read-only; never extract-on-write) |
-| what is the work, what blocks it, who agrees | tracker (vissue) | `file`, `file_from`, `options`, `note`, `show`, `recall`, `vote`, `consensus`, `deed`, `table`, `notes`, `show_long` |
+| what is the work, what blocks it, who agrees | tracker (vissue) | `file`, `file_from`, `options`, `note`, `show`, `recall`, `schedule`, `vote`, `consensus`, `deed`, `table`, `notes`, `show_long` |
 | what does this seat know, standing | pack (packset) | `search`, `island`, `remember`, `prefer`, `forget`, `due`, `graded` |
 | what did the work produce | deed store (deedar) | `evidence`, `current`, `deed_show`; `deedar create` |
 | which work is claimable right now | claim graph (claimdag) | `claim`, `release`, `complete` |
@@ -63,7 +63,7 @@ already has it. `ljos recall` lists those working notes apart from the
 facts, under an `unverified logbook notes` heading, each labelled by its
 agent-derived origin.
 `finish` takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
-claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. On a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
+claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
 complete the node; a node a gone conversation of this seat has claimed
 is released under that conversation's name. `ljos_complete` completes
 such a node under that conversation's name and takes no claim. Only
@@ -142,7 +142,7 @@ after upgrading seals each log whole once. An ljos from before chunks
 reads the base alone. `docs/design/atoms.md` has the layout.
 A repository with no `.ljos/sync.toml` is not synced, and the sitting and finish say nothing about it; only `ljos sync` names the missing file.
 That `ljos sync` by hand still pushes the tracker commits waiting in such a checkout, unless `LJOS_TRACKER_GIT` is `commit` or `off`, and then it says they were not pushed.
-The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `off` leaves the tracker alone.
+The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `log` (aliases `async`, `rfc9162`, `sidecar`) skips hot-path git commits, appends every tracker write to `.sidecar/pack` (using `stackhands/rfc9162` `rfc9162-log`, readable by `rfc9162-sidecar`), and periodically seals a C2SP checkpoint and batch-commits unflushed paths via `ljos tracker flush` (or `ljos sync`); `off` leaves the tracker alone.
 Tracker git runs with no terminal prompt, no askpass and ssh in batch mode, so a remote that wants a credential fails at once.
 A `core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH` already set still runs, and it must not prompt either.
 A push that fails stays queued for the next write and the end of the session.
@@ -490,8 +490,7 @@ related memories only with `--verbose`, and learns from an outcome only
 when `--outcome` names one. Without
 `--lesson` it says so;
 a sitting that taught nothing worth two sentences is rare. A `checklist`
-heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person,
-or a seat with the owner's grant, runs `ljos finish ID --close`. By hand, a
+heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place. By hand, a
 plain `finish` is two steps:
 
 1. `ljos remember "..."` when the sitting taught a lesson. `finish` files
@@ -514,7 +513,7 @@ Each flag adds a step:
   `ljos complete` alone leaves the ticket open. With `failed` on a ticket that is not a checklist heading, `--close`
   still releases the node and leaves the ticket open.
 
-A person, or a seat with the owner's grant, closes the ticket with `ljos finish ID --close` when the work is accepted.
+Close a regular ticket with `ljos finish ID --close` (or `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place, or with `--status cancelled --close` when no child is open and ballots are not split.
 
 Whatever the outcome, the claim and the finish commit the ticket when the tracker is a git checkout.
 `ljos claim` commits that claim, `sitting` commits after its claim and `finish` at the end of the work.
@@ -773,18 +772,11 @@ list does not name is refused on those other writes, and the line names
 `ljos doctor` shows the `seat source` row, a warning, never a failure,
 when the seat is derived.
 
-`ljos seat grant SEAT close=own --quote TEXT --at TIME --via RECORDER`
-records the owner's yes that SEAT may close tickets it filed or has.
+`ljos seat grant SEAT push=own --quote TEXT --at TIME --via RECORDER`
+and `ljos seat grant SEAT push=ID[,ID...] --quote TEXT --at TIME --via SEAT`
+record the owner's quoted yes for standing push grants in `vissue.toml`.
 The row keeps the quote, the time, the seat that wrote it down, and the
-tracker commit of that write. `ljos finish ID --close` from that seat
-closes the ticket and notes the grant. With no grant, a person closes
-the ticket. A grant written into the file by hand is ignored. For
-`close=own`, `--via` is RECORDER, a seat other than SEAT.
-
-`ljos seat grant SEAT close=ID[,ID...] --quote TEXT --at TIME --via SEAT`
-records a quoted yes that SEAT may close those tickets and no others.
-A seat may record that grant for itself, with `--via` equal to SEAT.
-`--ids-file PATH` reads the ids, one per line, and the row stores them.
-The same commit, quote, time and recording seat checks apply, so a row
-written by hand still does not count. `ljos finish ID --close` from that
-seat closes a named ticket and notes the grant the same way.
+tracker commit of that write. A grant written into the file by hand is
+ignored. For `push=own`, `--via` is RECORDER, a seat other than SEAT.
+Legacy `close=` rows in `vissue.toml` remain parseable, while ticket close
+is gated by verified deed and settled consensus rather than an owner grant.

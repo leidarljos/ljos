@@ -5814,8 +5814,13 @@ enum TrackerGit {
 }
 
 /// `LJOS_TRACKER_GIT` read as the tracker commit reads it: `off`, `0` or
-/// `false` is off, `commit` commits without pushing, anything else pushes.
+/// `false` is off, `commit` commits without pushing, sidecar log mode
+/// (`log`/`async`/`rfc9162`/`sidecar`) stays off in passing and flushes on
+/// explicit `ljos sync`, anything else pushes.
 fn tracker_git_value(value: Option<&str>) -> TrackerGit {
+    if crate::sidecar_log::is_log_mode_value(value) {
+        return TrackerGit::Off;
+    }
     match value {
         Some("off" | "0" | "false") => TrackerGit::Off,
         Some("commit") => TrackerGit::Commit,
@@ -5832,7 +5837,8 @@ fn tracker_git(asked: bool) -> TrackerGit {
     if asked {
         return TrackerGit::Push;
     }
-    tracker_git_value(std::env::var("LJOS_TRACKER_GIT").ok().as_deref())
+    let mode = crate::sidecar_log::effective_tracker_git_mode();
+    tracker_git_value((!mode.is_empty()).then_some(mode.as_str()))
 }
 
 fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Result<String> {
@@ -5840,6 +5846,9 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
     let mut out = String::new();
     let mode = tracker_git(asked);
     if mode == TrackerGit::Off {
+        if crate::sidecar_log::is_log_mode() {
+            return Ok(String::new());
+        }
         // No merge attributes, no pull, no commit. A repository with no
         // scope stays quiet, as it does with git on.
         return Ok(match scope_of_repo(&root)? {
@@ -5853,6 +5862,9 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
     if let Err(e) = crate::tracker_push::prepare_tracker(&root, false, true) {
         out.push_str(&format!("sync: merge setup: {e}\n"));
     }
+    if asked {
+        out.push_str(&crate::sidecar_log::flush_for_sync(&root));
+    }
     // Commit any deferred tracker writes (`.ljos-commit.pending` / batch) before
     // fetching, merging, exporting, or pushing so `ljos sync` always lands writes
     // that earlier commands deferred while `index.lock` was busy.
@@ -5864,8 +5876,12 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
         // A note or a sitting whose push did not reach the remote left its
         // commit here. A sync by hand carries it, scope or none, unless
         // `LJOS_TRACKER_GIT` keeps tracker commits on this machine.
-        let set = std::env::var("LJOS_TRACKER_GIT").ok();
-        if tracker_git_value(set.as_deref()) == TrackerGit::Push {
+        let mode = crate::sidecar_log::effective_tracker_git_mode();
+        let set = (!mode.is_empty()).then_some(mode);
+        if tracker_git_value(set.as_deref()) == TrackerGit::Push
+            || (crate::sidecar_log::is_log_mode_value(set.as_deref())
+                && crate::sidecar_log::push_enabled())
+        {
             out.push_str(&push_pending(&root));
         } else if waiting_to_push(&root) {
             out.push_str(&format!(

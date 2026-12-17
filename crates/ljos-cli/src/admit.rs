@@ -1215,7 +1215,10 @@ fn probe_is_busy(err: &packset_client::Error) -> bool {
                 || lower.contains("busy")
                 || lower.contains("timed out")
         }
-        packset_client::Error::NoUrl | packset_client::Error::Json(_) => false,
+        packset_client::Error::NoUrl
+        | packset_client::Error::Json(_)
+        | packset_client::Error::Sentence(_)
+        | packset_client::Error::Refused(_) => false,
     }
 }
 

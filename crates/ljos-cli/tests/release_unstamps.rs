@@ -1,7 +1,7 @@
 //! Releasing or completing a sitting drops the tracker's claim along with
 //! the claim graph's. Before, the claim graph freed the node and the
 //! tracker kept `CLAIMED_BY`, so `ljos claims` listed every finished
-//! sitting as still held (Software-5lck). A release also puts the issue
+//! sitting as still held. A release also puts the issue
 //! back to the state it had before the claim, so it reads as available
 //! again; a completion keeps the state. A claim a git hook took under the
 //! bare seat is the same holder as `SEAT@TAG`.
@@ -163,15 +163,18 @@ fn release_reopens_and_complete_keeps_the_state() {
 /// `ljos finish` without `--close` ends the sitting the way a release
 /// does: the claim goes, and the issue is back to the state before the
 /// claim, so nothing reads STARTED with nobody on it (ljos-cjd8). A finish
-/// with `--close` keeps the state for the DONE that follows, or the
-/// CANCELLED of a cancelled sitting.
+/// with `--close` closes as DONE when deed and consensus verify (keeping
+/// STARTED rather than reverting to TODO), refuses without them, and closes
+/// as CANCELLED with `--status cancelled --close` without needing a deed.
 #[test]
 fn finish_without_close_reopens_and_finish_with_close_does_not() {
     const FINISH_ORG: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
 * STARTED [#C] finished open\n:PROPERTIES:\n:ID:         proj-eeee\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: saddle@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] finished closed\n:PROPERTIES:\n:ID:         proj-ffff\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] finished closed without evidence\n:PROPERTIES:\n:ID:         proj-ffff\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: saddle@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
+* STARTED [#C] finished closed with evidence\n:PROPERTIES:\n:ID:         proj-evid\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:DEEDS:      deed-evid\n:END:\n\n\
 * STARTED [#C] finished cancelled\n:PROPERTIES:\n:ID:         proj-kkkk\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: saddle@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n";
     let dir = tempfile::tempdir().unwrap();
@@ -186,8 +189,15 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
     );
     script(
         dir.path(),
+        "deedar",
+        "#!/bin/sh\necho 'deed-evid verified'\n",
+    );
+    script(
+        dir.path(),
         "vissue",
-        &format!("#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\nexit 0\n"),
+        &format!(
+            "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  vote)\n    case \"$2\" in\n      proj-evid) printf '%s' '[{{\"agent\":\"saddle\",\"choice\":\"ship\"}},{{\"agent\":\"clerk\",\"choice\":\"ship\"}}]' ;;\n      *) printf '%s' '[]' ;;\n    esac ;;\nesac\nexit 0\n"
+        ),
     );
     let tracker = dir.path().join("tracker");
     let file = tracker.join("Software/proj/issues.org");
@@ -206,13 +216,13 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
         dir.path().display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let ljos = |args: &[&str]| {
+    let ljos = |args: &[&str], runner: bool| {
         #[expect(
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"
         )]
-        let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+        cmd.args(args)
             .env_clear()
             .env("PATH", &path)
             .env("HOME", &home)
@@ -222,79 +232,73 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
             .env("VISSUE_ROOT", &tracker)
             .env("LJOS_SEAT", "saddle")
             .env("LJOS_TRACKER_GIT", "off")
-            .env("PACKSET_URL", "off")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "ljos {args:?}: {out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let open = ljos(&[
-        "finish",
-        "proj-eeee",
-        "--assignee",
-        "saddle@main",
-        "--gen",
-        "2",
-    ]);
-    let refuse = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
-            .args(args)
-            .env_clear()
-            .env("PATH", &path)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_STATE_HOME", home.join(".state"))
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env("VISSUE_ROOT", &tracker)
-            .env("LJOS_SEAT", "saddle")
-            .env("LJOS_TRACKER_GIT", "off")
-            .env("PACKSET_URL", "off")
-            .env("CURSOR_AGENT", "1")
-            .output()
-            .unwrap();
+            .env("PACKSET_URL", "off");
+        if runner {
+            cmd.env("CURSOR_AGENT", "1");
+        }
+        let out = cmd.output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            out.status.success(),
-            "ljos {args:?} should label the close and write nothing: {text}"
-        );
-        assert!(
-            !text.contains("label close-unverified") && text.contains("Nothing was written."),
-            "ljos {args:?} close refusal format changed: {text}"
-        );
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
+        assert!(out.status.success(), "ljos {args:?}: {text}");
+        text
     };
-    let closed = refuse(&[
-        "finish",
-        "proj-ffff",
-        "--assignee",
-        "saddle@main",
-        "--gen",
-        "2",
-        "--close",
-    ]);
-    let cancelled = refuse(&[
-        "finish",
-        "proj-kkkk",
-        "--status",
-        "cancelled",
-        "--assignee",
-        "saddle@main",
-        "--gen",
-        "2",
-        "--close",
-    ]);
+    let open = ljos(
+        &[
+            "finish",
+            "proj-eeee",
+            "--assignee",
+            "saddle@main",
+            "--gen",
+            "2",
+        ],
+        false,
+    );
+    let refused = ljos(
+        &[
+            "finish",
+            "proj-ffff",
+            "--assignee",
+            "saddle@main",
+            "--gen",
+            "2",
+            "--close",
+        ],
+        true,
+    );
+    assert!(
+        !refused.contains("label close-unverified") && refused.contains("Nothing was written."),
+        "ljos finish proj-ffff --close refusal format changed: {refused}"
+    );
+    assert!(refused.contains("deedar create"), "{refused}");
+    let verified = ljos(
+        &[
+            "finish",
+            "proj-evid",
+            "--assignee",
+            "saddle@main",
+            "--gen",
+            "2",
+            "--close",
+        ],
+        true,
+    );
+    let cancelled = ljos(
+        &[
+            "finish",
+            "proj-kkkk",
+            "--status",
+            "cancelled",
+            "--assignee",
+            "saddle@main",
+            "--gen",
+            "2",
+            "--close",
+        ],
+        true,
+    );
     let org = std::fs::read_to_string(&file).unwrap();
     assert!(
         !heading(&org, "proj-eeee").contains(":CLAIMED_BY:"),
@@ -305,8 +309,20 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
         "a refused close still wrote:\n{org}"
     );
     assert!(
-        heading(&org, "proj-kkkk").contains(":CLAIMED_BY:"),
-        "a refused cancel still wrote:\n{org}"
+        !heading(&org, "proj-evid").contains(":CLAIMED_BY:"),
+        "proj-evid still claimed after close:\n{org}"
+    );
+    assert!(
+        heading(&org, "proj-evid").starts_with("\n* STARTED"),
+        "a finish with --close keeps STARTED for the DONE update:\n{org}"
+    );
+    assert!(
+        !heading(&org, "proj-kkkk").contains(":CLAIMED_BY:"),
+        "proj-kkkk still claimed after cancel:\n{org}"
+    );
+    assert!(
+        heading(&org, "proj-kkkk").starts_with("\n* STARTED"),
+        "a cancelled --close keeps STARTED for the CANCELLED update:\n{org}"
     );
     assert!(
         heading(&org, "proj-eeee").starts_with("\n* TODO"),
@@ -322,10 +338,12 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
     );
     assert!(!open.contains("stays open and nobody holds it"), "{open}");
     assert!(!open.contains("--close"), "{open}");
-    assert!(closed.contains("a person closes a ticket"), "{closed}");
-    assert!(closed.contains("Nothing was written"), "{closed}");
     assert!(
-        cancelled.contains("a person closes a ticket"),
+        verified.contains("closed the ticket proj-evid as DONE"),
+        "{verified}"
+    );
+    assert!(
+        cancelled.contains("closed the ticket proj-kkkk as CANCELLED"),
         "{cancelled}"
     );
     let calls = std::fs::read_to_string(&log).unwrap();
@@ -333,8 +351,9 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
         !calls.contains("vissue update proj-ffff -s DONE"),
         "{calls}"
     );
+    assert!(calls.contains("vissue update proj-evid -s DONE"), "{calls}");
     assert!(
-        !calls.contains("vissue update proj-kkkk -s CANCELLED"),
+        calls.contains("vissue update proj-kkkk -s CANCELLED"),
         "{calls}"
     );
 }
@@ -461,19 +480,19 @@ fn release_hands_the_tracker_back_when_the_claim_graph_holds_nothing() {
 /// unchanged.
 #[test]
 fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
-    const TODO_NOBODY: &str = r#"#+TITLE: Software issues
+    const TODO_NOBODY: &str = r#"#+TITLE: proj issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: proj
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * TODO [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         proj-ai7h
 :END:
 "#;
     let dir = tempfile::tempdir().unwrap();
     let tracker = dir.path().join("tracker");
-    let issues = tracker.join("Software/Software/issues.org");
+    let issues = tracker.join("Software/proj/issues.org");
     std::fs::create_dir_all(issues.parent().unwrap()).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -515,7 +534,7 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     let seed = git(&["rev-parse", "HEAD"]);
     let seeded = std::fs::read(&issues).unwrap();
     let state = dir.path().join("holder");
-    let bare = ljos_cli::work_id("disk-saver:Software-ai7h");
+    let bare = ljos_cli::work_id("disk-saver:proj-ai7h");
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
@@ -532,12 +551,12 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     script(
         dir.path(),
         "vissue",
-        "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"Software-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{\"id\":\"proj-ai7h\",\"state\":\"TODO\",\"claimed_by\":\"\"}' ;;\n  *) exit 0 ;;\nesac\n",
     );
     let home = dir.path().join("home");
     let runtime = dir.path().join("run");
     std::fs::create_dir_all(&home).unwrap();
-    let actor = ljos_cli::work_id("disk-saver@qi054obior:Software-ai7h");
+    let actor = ljos_cli::work_id("disk-saver@qi054obior:proj-ai7h");
     let hold = runtime.join("ljos").join(format!("hold-{actor}"));
     std::fs::create_dir_all(hold.parent().unwrap()).unwrap();
     #[expect(
@@ -546,7 +565,7 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     )]
     std::fs::write(
         &hold,
-        "disk-saver@qi054obior\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\nSoftware-ai7h\n-\n",
+        "disk-saver@qi054obior\ndisk-saver\n999999999\ngone\n2026-12-08T00:00:00Z\nproj-ai7h\n-\n",
     )
     .unwrap();
     let path = format!("{}:/usr/bin:/bin", dir.path().display());
@@ -555,7 +574,7 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
-        .args(["release", "Software-ai7h", "--assignee", "disk-saver"])
+        .args(["release", "proj-ai7h", "--assignee", "disk-saver"])
         .current_dir(dir.path())
         .env_clear()
         .env("PATH", &path)
@@ -627,28 +646,28 @@ impl Drop for LiveSleeper {
 
 #[test]
 fn finish_takes_over_older_holders_of_same_seat_and_respects_live_and_other_seats() {
-    const TAKEOVER_ORG: &str = "#+TITLE: Software issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
-* STARTED [#C] graph already reclaimed\n:PROPERTIES:\n:ID:         Software-oc9m\n:CREATED:    [2026-10-11 Sun]\n\
+    const TAKEOVER_ORG: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] graph already reclaimed\n:PROPERTIES:\n:ID:         proj-oc9m\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper@dorx1f91mq\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] graph held, hold file gone\n:PROPERTIES:\n:ID:         Software-oc9n\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] graph held, hold file gone\n:PROPERTIES:\n:ID:         proj-oc9n\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper@dorx1f91mq\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] dead session hold file\n:PROPERTIES:\n:ID:         Software-oc9o\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] dead session hold file\n:PROPERTIES:\n:ID:         proj-oc9o\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper@dorx1f91mq\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] live conversation on this host\n:PROPERTIES:\n:ID:         Software-oc9p\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] live conversation on this host\n:PROPERTIES:\n:ID:         proj-oc9p\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper@live111111\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] other seat\n:PROPERTIES:\n:ID:         Software-oc9q\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] other seat\n:PROPERTIES:\n:ID:         proj-oc9q\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: other-seat@dorx1f91mq\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n";
 
     let dir = tempfile::tempdir().unwrap();
-    let oc9m = ljos_cli::work_id("Software-oc9m");
-    let oc9n = ljos_cli::work_id("Software-oc9n");
-    let oc9o = ljos_cli::work_id("Software-oc9o");
-    let oc9p = ljos_cli::work_id("Software-oc9p");
-    let oc9q = ljos_cli::work_id("Software-oc9q");
-    let actor_oc9n = ljos_cli::work_id("dseams-paper@dorx1f91mq:Software-oc9n");
-    let actor_oc9o = ljos_cli::work_id("dseams-paper@dorx1f91mq:Software-oc9o");
-    let actor_oc9p = ljos_cli::work_id("dseams-paper@live111111:Software-oc9p");
-    let actor_oc9q = ljos_cli::work_id("other-seat@dorx1f91mq:Software-oc9q");
+    let oc9m = ljos_cli::work_id("proj-oc9m");
+    let oc9n = ljos_cli::work_id("proj-oc9n");
+    let oc9o = ljos_cli::work_id("proj-oc9o");
+    let oc9p = ljos_cli::work_id("proj-oc9p");
+    let oc9q = ljos_cli::work_id("proj-oc9q");
+    let actor_oc9n = ljos_cli::work_id("dseams-paper@dorx1f91mq:proj-oc9n");
+    let actor_oc9o = ljos_cli::work_id("dseams-paper@dorx1f91mq:proj-oc9o");
+    let actor_oc9p = ljos_cli::work_id("dseams-paper@live111111:proj-oc9p");
+    let actor_oc9q = ljos_cli::work_id("other-seat@dorx1f91mq:proj-oc9q");
 
     script(
         dir.path(),
@@ -658,11 +677,11 @@ fn finish_takes_over_older_holders_of_same_seat_and_respects_live_and_other_seat
 case \"$1\" in\n\
   get)\n\
     case \"$2\" in\n\
-      {oc9m}) echo \"$2  ready  task  unset  gen=2  assignee=00000000000000000000000000000000  Software-oc9m\" ;;\n\
-      {oc9n}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9n}  Software-oc9n\" ;;\n\
-      {oc9o}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9o}  Software-oc9o\" ;;\n\
-      {oc9p}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9p}  Software-oc9p\" ;;\n\
-      {oc9q}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9q}  Software-oc9q\" ;;\n\
+      {oc9m}) echo \"$2  ready  task  unset  gen=2  assignee=00000000000000000000000000000000  proj-oc9m\" ;;\n\
+      {oc9n}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9n}  proj-oc9n\" ;;\n\
+      {oc9o}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9o}  proj-oc9o\" ;;\n\
+      {oc9p}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9p}  proj-oc9p\" ;;\n\
+      {oc9q}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_oc9q}  proj-oc9q\" ;;\n\
     esac ;;\n\
   release|complete)\n\
     actor=$4\n\
@@ -683,7 +702,7 @@ esac\nexit 0\n"
     );
 
     let tracker = dir.path().join("tracker");
-    let file = tracker.join("Software/Software/issues.org");
+    let file = tracker.join("Software/proj/issues.org");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -697,7 +716,7 @@ esac\nexit 0\n"
     std::fs::create_dir_all(&ljos_run).unwrap();
     #[expect(clippy::disallowed_methods, reason = "writes a file that is not a git hook")] std::fs::write(
         ljos_run.join(format!("hold-{actor_oc9o}")),
-        "dseams-paper@dorx1f91mq:Software-oc9o\ndseams-paper\n4194303\nno-such-runner\n2026-10-11T05:00:00Z\nSoftware-oc9o\n-\n",
+        "dseams-paper@dorx1f91mq:proj-oc9o\ndseams-paper\n4194303\nno-such-runner\n2026-10-11T05:00:00Z\nproj-oc9o\n-\n",
     )
     .unwrap();
     let sleeper = LiveSleeper::spawn();
@@ -705,7 +724,7 @@ esac\nexit 0\n"
     #[expect(clippy::disallowed_methods, reason = "writes a file that is not a git hook")] std::fs::write(
         &live_hold,
         format!(
-            "dseams-paper@live111111:Software-oc9p\ndseams-paper\n{}\nsleep\n2026-10-11T05:00:00Z\nSoftware-oc9p\n-\n",
+            "dseams-paper@live111111:proj-oc9p\ndseams-paper\n{}\nsleep\n2026-10-11T05:00:00Z\nproj-oc9p\n-\n",
             sleeper.pid(),
         ),
     )
@@ -735,7 +754,7 @@ esac\nexit 0\n"
             .unwrap()
     };
 
-    for id in ["Software-oc9m", "Software-oc9n", "Software-oc9o"] {
+    for id in ["proj-oc9m", "proj-oc9n", "proj-oc9o"] {
         let out = run(&["finish", id]);
         let said = format!(
             "{}{}",
@@ -758,7 +777,7 @@ esac\nexit 0\n"
         );
     }
 
-    for id in ["Software-oc9p", "Software-oc9q"] {
+    for id in ["proj-oc9p", "proj-oc9q"] {
         let out = run(&["finish", id]);
         let said = format!(
             "{}{}",
@@ -769,13 +788,13 @@ esac\nexit 0\n"
     }
 
     let org = std::fs::read_to_string(&file).unwrap();
-    for id in ["Software-oc9m", "Software-oc9n", "Software-oc9o"] {
+    for id in ["proj-oc9m", "proj-oc9n", "proj-oc9o"] {
         let h = heading(&org, id);
         assert!(h.starts_with("\n* TODO"), "{id} not TODO:\n{org}");
         assert!(!h.contains(":CLAIMED_BY:"), "{id} still claimed:\n{org}");
     }
     assert!(
-        heading(&org, "Software-oc9p").contains(":CLAIMED_BY: dseams-paper@live111111"),
+        heading(&org, "proj-oc9p").contains(":CLAIMED_BY: dseams-paper@live111111"),
         "live conversation claim was dropped:\n{org}"
     );
     assert!(
@@ -783,7 +802,7 @@ esac\nexit 0\n"
         "live conversation hold record was dropped"
     );
     assert!(
-        heading(&org, "Software-oc9q").contains(":CLAIMED_BY: other-seat@dorx1f91mq"),
+        heading(&org, "proj-oc9q").contains(":CLAIMED_BY: other-seat@dorx1f91mq"),
         "other seat claim was dropped:\n{org}"
     );
 }
@@ -792,17 +811,17 @@ esac\nexit 0\n"
 /// The tagged name of this seat must not finish or release that claim.
 #[test]
 fn finish_and_release_refuse_a_live_bare_seat_claim() {
-    const ORG: &str = "#+TITLE: Software issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
-* STARTED [#C] live bare seat finish\n:PROPERTIES:\n:ID:         Software-bare\n:CREATED:    [2026-10-11 Sun]\n\
+    const ORG: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] live bare seat finish\n:PROPERTIES:\n:ID:         proj-bare\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
-* STARTED [#C] live bare seat release\n:PROPERTIES:\n:ID:         Software-bar2\n:CREATED:    [2026-10-11 Sun]\n\
+* STARTED [#C] live bare seat release\n:PROPERTIES:\n:ID:         proj-bar2\n:CREATED:    [2026-10-11 Sun]\n\
 :CLAIMED_BY: dseams-paper\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n";
 
     let dir = tempfile::tempdir().unwrap();
-    let bare = ljos_cli::work_id("Software-bare");
-    let bar2 = ljos_cli::work_id("Software-bar2");
-    let actor_bare = ljos_cli::work_id("dseams-paper:Software-bare");
-    let actor_bar2 = ljos_cli::work_id("dseams-paper:Software-bar2");
+    let bare = ljos_cli::work_id("proj-bare");
+    let bar2 = ljos_cli::work_id("proj-bar2");
+    let actor_bare = ljos_cli::work_id("dseams-paper:proj-bare");
+    let actor_bar2 = ljos_cli::work_id("dseams-paper:proj-bar2");
     script(
         dir.path(),
         "claimdag",
@@ -811,8 +830,8 @@ fn finish_and_release_refuse_a_live_bare_seat_claim() {
 case \"$1\" in\n\
   get)\n\
     case \"$2\" in\n\
-      {bare}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_bare}  Software-bare\" ;;\n\
-      {bar2}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_bar2}  Software-bar2\" ;;\n\
+      {bare}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_bare}  proj-bare\" ;;\n\
+      {bar2}) echo \"$2  claimed  task  unset  gen=2  assignee={actor_bar2}  proj-bar2\" ;;\n\
     esac ;;\n\
   release|complete)\n\
     actor=$4\n\
@@ -829,7 +848,7 @@ esac\nexit 0\n"
         "#!/bin/sh\necho '{{\"state\":\"STARTED\"}}' ; exit 0\n",
     );
     let tracker = dir.path().join("tracker");
-    let file = tracker.join("Software/Software/issues.org");
+    let file = tracker.join("Software/proj/issues.org");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -843,8 +862,8 @@ esac\nexit 0\n"
     std::fs::create_dir_all(&ljos_run).unwrap();
     let sleeper = LiveSleeper::spawn();
     for (actor, id) in [
-        (actor_bare.as_str(), "Software-bare"),
-        (actor_bar2.as_str(), "Software-bar2"),
+        (actor_bare.as_str(), "proj-bare"),
+        (actor_bar2.as_str(), "proj-bar2"),
     ] {
         #[expect(
             clippy::disallowed_methods,
@@ -882,7 +901,7 @@ esac\nexit 0\n"
             .output()
             .unwrap()
     };
-    for (cmd, id) in [("finish", "Software-bare"), ("release", "Software-bar2")] {
+    for (cmd, id) in [("finish", "proj-bare"), ("release", "proj-bar2")] {
         let out = run(&[cmd, id]);
         let said = format!(
             "{}{}",
@@ -901,7 +920,7 @@ esac\nexit 0\n"
         );
     }
     let org = std::fs::read_to_string(&file).unwrap();
-    for id in ["Software-bare", "Software-bar2"] {
+    for id in ["proj-bare", "proj-bar2"] {
         assert!(
             heading(&org, id).contains(":CLAIMED_BY: dseams-paper"),
             "{id} claim was cleared:\n{org}"
@@ -918,7 +937,7 @@ esac\nexit 0\n"
 #[test]
 fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     let dir = tempfile::tempdir().unwrap();
-    let issue = "Software-ai7h";
+    let issue = "proj-ai7h";
     let old = "disk-saver@qi054obior";
     let stale_actor = ljos_cli::work_id(&format!("{old}:{issue}"));
     script(
@@ -936,7 +955,7 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
         ),
     );
     let tracker = dir.path().join("tracker");
-    let board = tracker.join("Software/Software");
+    let board = tracker.join("Software/proj");
     std::fs::create_dir_all(&board).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -951,14 +970,14 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     std::fs::write(
         &issues,
         "\
-#+TITLE: Software issues
+#+TITLE: proj issues
 #+VISSUE: 1
-#+CATEGORY: Software
+#+CATEGORY: proj
 #+TODO: TODO STARTED BLOCKED | DONE CANCELLED
 
 * TODO [#C] Hand a heading back
 :PROPERTIES:
-:ID:         Software-ai7h
+:ID:         proj-ai7h
 :END:
 ",
     )

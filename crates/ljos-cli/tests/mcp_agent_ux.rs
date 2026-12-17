@@ -886,7 +886,7 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
     );
     assert!(
         finish.contains(
-            "A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
+            "A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place."
         ),
         "{finish}"
     );

@@ -1,12 +1,13 @@
-//! The tracker's `vissue.toml` seat list, and a close grant recorded there.
+//! The tracker's `vissue.toml` seat list, and standing operator grants recorded there.
 //!
 //! `ljos seat add` writes a seat into that list. `ljos seat grant` records
-//! the owner's quoted yes that a seat may close tickets it filed or holds,
-//! or a named list of tickets. A grant written into the file by hand does
-//! not count: the commit named in the row has to be the one this command
+//! the owner's quoted yes for standing operator grants (such as `push=own` or
+//! `push=ID[,ID...]`). Legacy `close=` rows remain parseable so existing
+//! tracker configs keep loading, while ticket close is gated by evidence and
+//! consensus rather than an owner grant. A grant written into the file by hand
+//! does not count: the commit named in the row has to be the one this command
 //! made, and the quote, the time and the recording seat have to match that
-//! commit. The ids of a named list are the `close` value, so that same
-//! check covers them.
+//! commit.
 
 use std::path::{Path, PathBuf};
 
@@ -648,42 +649,6 @@ fn unreadable(id: &str, err: &anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// The note a granted close should write, or `None` when a person is here
-/// and no grant is required.
-///
-/// # Errors
-///
-/// No person is here and no standing grant covers this seat, or the grant
-/// does not cover `issue`.
-pub fn close_note(issue: &str) -> Result<Option<String>> {
-    if crate::person_present() {
-        return Ok(None);
-    }
-    let seat = crate::seat_name();
-    let slug = crate::canonical_seat_name(&seat);
-    let Some(grant) = honored_grant_of(&seat, GrantKind::Close) else {
-        return Err(crate::policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: no terminal was found or a runner was detected, so a person closes a ticket from their own login terminal, or this seat records the owner's yes with \
-                 `ljos seat grant {slug} close={issue} --quote TEXT --at TIME --via {slug}` and runs `ljos finish {issue} --close` again. \
-                 Nothing was written."
-            ),
-        ));
-    };
-    if !covers(&grant, issue, &seat)? {
-        return Err(crate::policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: {issue} is not {slug}'s to close, so record the owner's yes with \
-                 `ljos seat grant {slug} close+={issue} --quote TEXT --at TIME --via {slug}` (or `close={issue}`) and run `ljos finish {issue} --close` again. \
-                 Nothing was written."
-            ),
-        ));
-    }
-    Ok(Some(grant.close_note()))
-}
-
 /// The audited note for an honored operator push grant covering `seat` and
 /// `issue`, or `None` when no standing push grant covers that pair.
 #[must_use]
@@ -699,21 +664,6 @@ pub fn push_grant_note(seat: &str, issue: &str) -> Option<String> {
         .map(|_| grant.push_note(issue))
 }
 
-/// Whether `seat` holds an honored named close grant recorded by a DIFFERENT
-/// seat (`via != seat`) that explicitly lists `issue`. Used so a self-attested
-/// grant never bypasses the two-ballot requirement on decision tickets.
-#[must_use]
-pub fn has_cross_seat_close_grant(seat: &str, issue: &str) -> bool {
-    let issue = issue.trim();
-    if issue.is_empty() {
-        return false;
-    }
-    let slug = crate::canonical_seat_name(seat);
-    honored_grant_of(seat, GrantKind::Close).is_some_and(|grant| {
-        grant.via != slug && named_ids(&grant.value).iter().any(|id| id == issue)
-    })
-}
-
 struct Grant {
     quote: String,
     at: String,
@@ -723,13 +673,6 @@ struct Grant {
 }
 
 impl Grant {
-    fn close_note(&self) -> String {
-        format!(
-            "standing grant allowed this close. quote: {}. at: {}. via: {}. commit: {}.",
-            self.quote, self.at, self.via, self.commit
-        )
-    }
-
     fn push_note(&self, issue: &str) -> String {
         format!(
             "standing grant allowed this push on {issue}. quote: {}. at: {}. via: {}. commit: {}.",

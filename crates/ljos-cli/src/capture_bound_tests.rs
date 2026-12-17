@@ -511,7 +511,7 @@ fn a_close_whose_holder_read_stalls_drops_the_pending_claim() {
         .replacen("* TODO ", "* STARTED ", 1);
     let end = org.find(":END:").expect("properties");
     let org = format!(
-        "{}:CLAIMED_BY: saddle\n:END:\n:LOGBOOK:\n- Claimed by saddle [2026-12-06 Sun 18:00]\n:END:\n{}",
+        "{}:CLAIMED_BY: saddle\n:DEEDS:      deed-probe\n:END:\n:LOGBOOK:\n- Claimed by saddle [2026-12-06 Sun 18:00]\n:END:\n{}",
         &org[..end],
         &org[end + ":END:".len()..]
     );
@@ -526,7 +526,7 @@ fn a_close_whose_holder_read_stalls_drops_the_pending_claim() {
         &bin,
         "vissue",
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) printf '%s' '[{{\"agent\":\"saddle\",\"choice\":\"ship\"}},{{\"agent\":\"clerk\",\"choice\":\"ship\"}}]' ;;\n  *) exit 0 ;;\nesac\n",
             tracker.display()
         ),
     );
@@ -570,21 +570,6 @@ fn a_close_whose_holder_read_stalls_drops_the_pending_claim() {
     git(&tracker, &["config", "core.hooksPath", "/dev/null"]);
     git(&tracker, &["add", "."]);
     git(&tracker, &["commit", "-q", "-m", "seed"]);
-    // SAFETY: `env_guard` holds the environment lock.
-    unsafe {
-        std::env::set_var("LJOS_SEAT", "clerk");
-    }
-    super::seat_roster::add("clerk").unwrap();
-    super::seat_roster::add("saddle").unwrap();
-    super::seat_roster::grant(
-        "saddle",
-        &format!("close={issue}"),
-        &format!("yes saddle may close {issue}"),
-        "2026-12-06T00:00:00Z",
-        "clerk",
-        None,
-    )
-    .unwrap();
     // SAFETY: `env_guard` holds the environment lock.
     unsafe {
         std::env::set_var("LJOS_SEAT", "saddle");

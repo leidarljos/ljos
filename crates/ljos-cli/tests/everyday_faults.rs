@@ -698,30 +698,48 @@ fn a_half_written_note_queue_names_finish() {
     assert!(joined.contains("so run `ljos finish`."), "{said}");
 }
 
-/// A close with no login terminal stays refused. The line is one sentence
-/// that names the missing terminal or the runner, and the terminal the
-/// person uses instead. An agent is still not a person.
+/// Closing a regular work ticket without a cited deed is refused with
+/// `close-unverified` naming `deedar create`, `ljos deed`, and `ljos finish`.
 #[test]
-fn a_close_without_a_login_terminal_names_the_terminal() {
-    let err = ljos_cli::seat_roster::close_note("proj-aaaa")
-        .expect_err("a process with no login terminal does not close")
-        .to_string();
+fn a_close_without_a_verified_deed_names_deedar_and_deed() {
+    let home = Home::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a fixture issue file that is not a git hook"
+    )]
+    std::fs::write(
+        home.root.join("tracker/Software/demo/issues.org"),
+        "\
+#+TITLE: demo
+#+VISSUE: 1
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#C] Unverified close
+:PROPERTIES:
+:ID:         demo-aaaa
+:CLAIMED_BY: alice
+:END:
+",
+    )
+    .unwrap();
+    let out = home.run(
+        &["finish", "demo-aaaa", "--close"],
+        &[("LJOS_SEAT", "alice")],
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("label close-unverified"), "{err}");
+    assert!(err.contains("deedar create"), "{err}");
     assert!(
-        err.contains("no terminal was found or a runner was detected"),
+        err.contains("`ljos deed demo-aaaa --add ACCESSION`"),
         "{err}"
     );
-    assert!(err.contains("own login terminal"), "{err}");
-    assert!(err.contains("a person closes a ticket"), "{err}");
-    assert!(err.contains("ljos seat grant"), "{err}");
-    assert!(err.contains("close=proj-aaaa"), "{err}");
-    assert!(err.contains("`ljos finish proj-aaaa --close`"), "{err}");
-    assert!(err.contains("Nothing was written"), "{err}");
-    let why = err.split("Nothing was written").next().unwrap_or("");
-    assert_eq!(
-        why.matches('.').count(),
-        1,
-        "why and what to run are one sentence: {err}"
-    );
+    assert!(err.contains("`ljos finish demo-aaaa --close`"), "{err}");
+    assert!(err.contains("Nothing was written."), "{err}");
 }
 
 /// A home under /tmp is a sandbox. Memory says so in one line, and names

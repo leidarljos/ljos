@@ -5245,6 +5245,7 @@ fn land(root: &Path, origin: &Path, cast: Cast<'_>) {
         cast.seat,
         Some("none"),
         Some(cast.confidence),
+        None,
     )
     .unwrap();
     assert!(voted.contains("voted"), "{voted}");
@@ -5656,7 +5657,8 @@ fn cast(seat: &str, issue: &str, choice: &str) {
     std::env::set_var("LJOS_SEAT", seat);
     std::env::set_var("VISSUE_AGENT", seat);
     let layout = vissue_core::Layout::resolve(None, None).unwrap();
-    vissue_core::ops::vote_with(&layout, issue, Some(choice), seat, Some("none"), None).unwrap();
+    vissue_core::ops::vote_with(&layout, issue, Some(choice), seat, Some("none"), None, None)
+        .unwrap();
     let signed = ljos_cli::ballot_sig::sign_own_ballot(issue).unwrap();
     assert!(signed.contains("ballot signed"), "{signed}");
     let pushed = ljos_cli::persist_tracker(issue, "voted");
@@ -5751,7 +5753,7 @@ fn ballots_that_share_a_session_still_count() {
     let issue = "probe-dup";
     let layout = vissue_core::Layout::resolve(None, None).unwrap();
     for seat in ["ljosbot", "inky"] {
-        vissue_core::ops::vote_with(&layout, issue, Some("ship"), seat, Some("none"), None)
+        vissue_core::ops::vote_with(&layout, issue, Some("ship"), seat, Some("none"), None, None)
             .unwrap();
     }
     let harness = "sess-dup-0001";

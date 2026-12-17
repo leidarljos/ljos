@@ -123,6 +123,12 @@ const KEYS: &[Key] = &[
         default: "develop",
     },
     Key {
+        section: "",
+        name: "tracker_git",
+        kind: Kind::Str,
+        default: "push",
+    },
+    Key {
         section: "cloud",
         name: "branches",
         kind: Kind::StrList,
@@ -877,8 +883,33 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_TRACKER_GIT_INTERVAL_SECS",
+        default: "300 seconds",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_GIT_MAX_WRITES",
+        default: "25 writes",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_GIT_NO_SPAWN",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_GIT_PUSH",
+        default: "1",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_TRACKER_LOCK_WAIT",
         default: "20 seconds",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_TRACKER_LOG_KEY",
+        default: "unset",
         group: "ljos",
     },
     Var {

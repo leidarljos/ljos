@@ -234,6 +234,7 @@ pub mod runner_env;
 pub mod runner_hooks;
 pub mod runner_skills;
 pub mod scan;
+pub mod schedule;
 pub mod scrub;
 #[cfg(test)]
 mod seat_mcp_layout;
@@ -241,6 +242,7 @@ pub mod seat_resolve;
 pub mod seat_roster;
 mod share_io;
 pub mod show_memory;
+pub mod sidecar_log;
 pub mod sitting_gate;
 pub mod slot;
 pub mod sota;
@@ -29165,7 +29167,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ISSUE --close`.
+5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` once a verified deed and settled consensus are in place.
 ";
 
 const ARENA_BODY: &str = "\
@@ -29185,7 +29187,7 @@ Land a chosen design on the real surface.
 2. Prove on the real surface: the host the users run, the crate they install. A cheaper substitute is not the result.
 3. Keep A's fence: no 47 skills, no poteto-mode, no Benny, musl iced-free, `ljos vote --as` and DeGroot stay.
 4. One step per subagent. Open a sibling first when a second implementer is in flight.
-5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. Do not count a tally as consensus.
+5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place. Do not count a tally as consensus.
 ";
 
 const COMPANY_PANEL_BODY: &str = "\
@@ -34666,6 +34668,9 @@ pub fn cite_stands(cite: &str) -> std::result::Result<String, String> {
 /// Options a panel settles on that leave the push unsettled, so it warns and runs.
 const NOT_A_GO: &[&str] = &["revise", "reject", "block", "hold"];
 
+/// Options a panel settles on that block closing a ticket as DONE.
+const CLOSE_BLOCKING: &[&str] = &["revise", "reject", "block", "hold", "no", "fail"];
+
 /// Whether `seat`'s own ballot on `rows` settles a protected push.
 /// One active seat is enough when that seat's ballots name one option
 /// and that option is a go. `revise`, `reject`, `block` and `hold` leave the push unsettled.
@@ -35915,13 +35920,11 @@ fn raw_tracker_write(line: &str) -> Option<Rule> {
 /// the claim on its parent stays. On a ticket this sitting claimed, other
 /// than a checklist heading, that finish ends the sitting. A recorded
 /// signoff step stays TODO until its checks pass. A ticket that is not a
-/// checklist heading stays open until a person, or a seat with the owner's
-/// grant, runs `ljos finish ID --close`. The finish is a different
+/// checklist heading closes via `ljos finish ID --close` once a verified
+/// deed and settled consensus are in place. The finish is a different
 /// command from the tracker write. A
 /// cancel or a state of CANCELLED maps to `--status cancelled --close`,
 /// since a cancelled finish with no `--close` only releases the claim.
-/// A runner is refused on that close unless a standing grant covers this
-/// seat and this ticket.
 fn tracker_write_instead(words: &[String]) -> Option<(String, String)> {
     let (at, _) = prefix_end(words);
     let words = &words[at..];
@@ -40406,13 +40409,19 @@ pub fn tracker_state(identity: &str, source: &str) -> (String, bool) {
         tracker_not_writable(path, prefix)
     };
     let base = format!("{version} root={root} prefix={prefix} from {source}");
-    let (mut state, ok) = match problem {
+    let (mut state, mut ok) = match problem {
         Some(why) => return (format!("{base}; {why}"), false),
         None => match tracker_git_drift(path) {
             Some((extra, git_ok)) => (format!("{base}; {extra}"), git_ok),
             None => (base, true),
         },
     };
+    if let Some((log_note, log_ok)) = sidecar_log::doctor_note(path) {
+        state = format!("{state}; {log_note}");
+        if !log_ok {
+            ok = false;
+        }
+    }
     if let Some(edits) = tracker_uncommitted(path) {
         state = format!("{state}; {edits}");
     }
@@ -40538,7 +40547,7 @@ fn tracker_row_beyond_drift(state: &str) -> bool {
 /// no rebuilt one sees them. Under `LJOS_TRACKER_GIT=off` ljos leaves the
 /// tracker uncommitted on purpose, and nothing is said.
 fn tracker_uncommitted(root: &Path) -> Option<String> {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return None;
     }
@@ -40546,11 +40555,12 @@ fn tracker_uncommitted(root: &Path) -> Option<String> {
         root,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
     )?;
+    let tracked_sidecar = sidecar_log::tracked_unflushed_paths(root);
     let files: Vec<&str> = status
         .lines()
         .filter_map(|line| line.get(3..))
         .map(|path| path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"'))
-        .filter(|path| path.ends_with(".org"))
+        .filter(|path| path.ends_with(".org") && !tracked_sidecar.contains(*path))
         .collect();
     let first = files.first()?;
     let more = match files.len() {
@@ -42464,6 +42474,7 @@ fn write_line_quiet(line: &str) -> bool {
             || line.contains("nothing to commit")
             || line.starts_with("tracker git: off (")
             || line.starts_with("tracker git: held for the batch")
+            || line.starts_with("tracker git: logged ")
             || (line.starts_with("tracker git: pushed ") && !line.contains("queued"));
     }
     if line.starts_with("sync:") {
@@ -45133,7 +45144,7 @@ pub fn sealed_dir_for(id: &str) -> Option<PathBuf> {
 /// paths (for example a removed `.org` or `.sealed` path) in the same commit.
 #[must_use]
 pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -45143,6 +45154,23 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
     };
     if extra_paths.is_empty() {
         return persist_tracker_file(&primary, id, verb);
+    }
+    if sidecar_log::is_log_mode() {
+        let root = sidecar_log::resolve_tracker_root(&primary);
+        let mut also = Vec::new();
+        for extra in extra_paths {
+            if let Some(rel) = rel_to_top(&root, extra) {
+                if !also.contains(&rel) {
+                    also.push(rel);
+                }
+            }
+        }
+        return sidecar_log::record_writes(
+            &primary,
+            &[(id.to_string(), verb.to_string())],
+            &also,
+            &[],
+        );
     }
     let Some(parent) = primary.parent() else {
         return format!("tracker git: {} has no directory\n", primary.display());
@@ -45164,7 +45192,7 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
 /// name such as `Software` is the parent of every project, and listing
 /// them opens each board.
 fn persist_filed_project(project: &str, id: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -52722,8 +52750,10 @@ fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()>
     let issue_lock = issues_lock_path(&issue_path);
     wait_for_sitting_lock(&issue_lock, "vissue lock", total)?;
 
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
-    if !matches!(mode.as_str(), "off" | "0" | "false") {
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&mode))
+    {
         let parent = issue_path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(commit_lock) = tracker_lock_path(parent) {
             wait_for_sitting_lock(&commit_lock, "tracker git lock", total)?;
@@ -53354,8 +53384,8 @@ fn complete_with_grant(
                 // The name the tracker or the hold record gives is the seat this
                 // shell asked for: the claim was taken under a conversation or
                 // host-suffixed holder of the same seat, so complete under it.
-                // A person at their own login terminal, or a seat with a standing
-                // grant, is also authorized to close a ticket held by another seat.
+                // When the close gate passed, completing a ticket held by
+                // another seat is also allowed.
                 let named: Vec<&str> = hold
                     .as_ref()
                     .map(|h| h.assignee.as_str())
@@ -53396,11 +53426,54 @@ fn complete_with_grant(
                         prefix.is_empty(),
                     ));
                 }
+            } else if allow_other_tracker_holder {
+                drop_hold(&actor);
+                drop_holds_for_ticket(node);
+                drop_playbook(node);
+                if let Some(who) = tracker.as_deref() {
+                    return Ok(with_unstamp_for(
+                        String::new(),
+                        node,
+                        &id,
+                        who,
+                        assignee,
+                        reopen,
+                        true,
+                    ));
+                }
+                return Ok(String::new());
             }
             bail!(
                 "{}",
                 not_assignee_message(node, assignee, hold.as_ref(), tracker.as_deref())
             );
+        }
+        Err(e)
+            if allow_other_tracker_holder
+                && [
+                    "status ready",
+                    "status done",
+                    "status failed",
+                    "status cancelled",
+                ]
+                .iter()
+                .any(|s| e.to_string().contains(s)) =>
+        {
+            drop_hold(&actor);
+            drop_holds_for_ticket(node);
+            drop_playbook(node);
+            if let Some(who) = tracker_claimed_by(node) {
+                return Ok(with_unstamp_for(
+                    String::new(),
+                    node,
+                    &id,
+                    &who,
+                    assignee,
+                    reopen,
+                    true,
+                ));
+            }
+            return Ok(String::new());
         }
         Err(e) => return Err(e),
     };
@@ -54247,6 +54320,205 @@ fn unclaimed_open_line(issue: &str) -> Result<Option<String>> {
     )))
 }
 
+/// Cited `:DEEDS:` accessions on a ticket card.
+fn card_deed_ids(card: &Value) -> Vec<String> {
+    let ids: Vec<String> = match &card["deeds"] {
+        Value::Array(rows) => rows
+            .iter()
+            .filter_map(|row| {
+                row.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    if !ids.is_empty() {
+        return ids;
+    }
+    card["properties"]["DEEDS"]
+        .as_str()
+        .map(|raw| raw.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Positive integer `:QUORUM:` property on a ticket card, if set.
+fn card_quorum(card: &Value) -> Option<usize> {
+    let parse_val = |v: &Value| -> Option<usize> {
+        if let Some(n) = v.as_u64() {
+            return usize::try_from(n).ok().filter(|&n| n >= 1);
+        }
+        v.as_str()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    };
+    parse_val(&card["properties"]["QUORUM"]).or_else(|| parse_val(&card["quorum"]))
+}
+
+/// Required distinct voter count to close a ticket.
+fn close_quorum(card: &Value) -> usize {
+    if let Some(explicit) = card_quorum(card) {
+        return explicit;
+    }
+    if tracker_roster_names().len() == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Require at least one cited `:DEEDS:` accession on `card` and verify at
+/// least one passes `deedar evidence <ACCESSION>`.
+fn verify_cited_deed(issue: &str, card: &Value) -> Result<String> {
+    let ids = card_deed_ids(card);
+    if ids.is_empty() {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has no cited deed, so mint one with `deedar create` and cite it with `ljos deed {issue} --add ACCESSION` before running `ljos finish {issue} --close`. Nothing was written."
+            ),
+        ));
+    }
+    let mut bad = Vec::new();
+    for id in &ids {
+        match run_captured("deedar", &["evidence", id]) {
+            Ok(said) => {
+                let _ = evidence_here(&said.stdout);
+                return Ok(id.clone());
+            }
+            Err(err) => bad.push(format!("deed {id} did not pass evidence: {err:#}")),
+        }
+    }
+    Err(policy_label::labelled(
+        "close-unverified",
+        format!(
+            "finish: no cited deed on {issue} passed `deedar evidence` ({}); mint a valid deed with `deedar create` and cite it with `ljos deed {issue} --add ACCESSION` before running `ljos finish {issue} --close`. Nothing was written.",
+            bad.join("; ")
+        ),
+    ))
+}
+
+/// When `:DEEDS:` are cited on `card`, verify at least one passes `deedar evidence`.
+fn verify_optional_deed(issue: &str, card: &Value) -> Result<Option<String>> {
+    if card_deed_ids(card).is_empty() {
+        return Ok(None);
+    }
+    verify_cited_deed(issue, card).map(Some)
+}
+
+/// Verify settled non-blocking consensus meeting quorum on `issue`.
+fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
+    let quorum = close_quorum(card);
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| {
+        policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: could not read consensus ballots on {issue} ({why}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        )
+    })?;
+    let votes = seat_ballots(&ballots, &personas);
+    if votes.is_empty() {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has 0 of {quorum} required consensus ballots; cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let counted = votes
+        .iter()
+        .map(|(agent, choice)| format!("{agent} for {choice}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let choice = votes[0].1;
+    if votes.iter().any(|(_, c)| !c.eq_ignore_ascii_case(choice)) {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let lower_choice = choice.to_ascii_lowercase();
+    if CLOSE_BLOCKING.contains(&lower_choice.as_str()) {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus on {issue} settled on blocking choice `{choice}` (counted {counted}); resolve the objection, cast updated ballots with `ljos vote {issue} <choice>`, and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        ));
+    }
+    let mut voters = std::collections::BTreeSet::new();
+    for (agent, _) in &votes {
+        let voter = holder_parts(agent).0;
+        if !voter.is_empty() {
+            voters.insert(voter);
+        }
+    }
+    if voters.len() < quorum {
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has {} of {quorum} distinct consensus {} (counted {counted}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written.",
+                voters.len(),
+                if quorum == 1 { "voter" } else { "voters" }
+            ),
+        ));
+    }
+    if quorum >= 2 {
+        let closing_holder = holder_parts(closing_seat).0;
+        let closing_canon = canonical_seat_name(closing_seat);
+        let has_other_voter = voters.iter().any(|voter| {
+            let same_holder =
+                !closing_holder.is_empty() && voter.as_str() == closing_holder.as_str();
+            let same_canon = !voter.starts_with("judge:")
+                && !closing_canon.is_empty()
+                && canonical_seat_name(voter) == closing_canon;
+            !same_holder && !same_canon
+        });
+        if !has_other_voter {
+            return Err(policy_label::labelled(
+                "close-unverified",
+                format!(
+                    "finish: only the closing seat voted on {issue} (counted {counted}); another voter must cast `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+                ),
+            ));
+        }
+    }
+    Ok(SeatDecision {
+        choice: choice.to_string(),
+        counted,
+    })
+}
+
+/// Refuse closing a cancelled ticket if existing ballots are split.
+fn verify_cancel_ballots(issue: &str) -> Result<()> {
+    let Ok((ballots, personas)) = cite_ballots(issue) else {
+        return Ok(());
+    };
+    let votes = seat_ballots(&ballots, &personas);
+    let Some(&(_, first)) = votes.first() else {
+        return Ok(());
+    };
+    if votes.iter().any(|(_, c)| !c.eq_ignore_ascii_case(first)) {
+        let counted = votes
+            .iter()
+            .map(|(agent, choice)| format!("{agent} for {choice}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}` before cancelling. Nothing was written."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The public finish signature preserves its independent command options"
@@ -54281,73 +54553,103 @@ pub fn finish(
     if !signoff_first {
         workflow_skel::signoff_block(issue)?;
     }
-    // A close asks whether a person is present, before any write. A
-    // runner with no terminal is refused unless a standing grant covers
-    // this seat and this ticket. The sitting can still end. A pending
-    // claim is retried only after every close check below has passed.
-    let close_note = if close {
-        seat_roster::close_note(issue)?
-    } else {
-        None
-    };
-    // A decision closes on ballots, not on the say of the seat that sat on
-    // it; refused before anything is written unless a person is present or a
-    // cross-seat named close grant explicitly covers this ticket.
-    if close
-        && !(person_present() || seat_roster::has_cross_seat_close_grant(&seat_name(), issue))
-        && tracker_show_json(issue).is_ok_and(|v| is_decision(&v))
-    {
-        let ballots = ballot_rows(issue).len();
-        if ballots < 2 {
-            return Err(policy_label::labelled(
-                "panel-incomplete",
-                format!(
-                    "finish: {issue} is a decision and holds {ballots} ballot{}; run the panel \
-                 (`ljos panel {issue}`), have each persona cast `ljos vote {issue} --for OPTION --expect OPTION --as NAME`, \
-                 then `ljos consensus {issue}`. A person closes it after the panel passes. \
-                 Nothing was written",
-                    if ballots == 1 { "" } else { "s" }
-                ),
-            ));
-        }
-    }
-    // A workflow parent closes when its panel passed and no child is open,
-    // never on the say of the seat that sat on it; refused before anything
-    // is written.
-    if close {
-        // The refusals are one-line `label` records.
-        match workflow_status(issue, Width::FIXED) {
-            Ok(Some(s)) => {
-                if let Some(why) = workflow_close_refusal(&s) {
-                    return Err(policy_label::labelled("workflow-warning", why));
-                }
-            }
-            Ok(None) => {
-                if let Some(why) = open_child_close_refusal(issue) {
-                    return Err(policy_label::labelled("children-open", why));
-                }
-            }
-            // A workflow parent whose children cannot be read fails closed.
-            Err(e) if workflow_on(issue).is_some() => {
-                return Err(policy_label::failed(
-                    "children-open",
-                    anyhow::anyhow!(
-                        "finish: {issue} runs a workflow and its status could not be read: {e:#}. Nothing was written"
-                    ),
-                ));
-            }
-            Err(_) => {}
-        }
-    }
-    let pending = retry_pending_claim(issue);
     let terminal = ["done", "failed", "cancelled"];
     if !terminal.contains(&status) {
         bail!("{}", public_text::finish_status_line(status));
     }
-    let title = match issue_title(issue) {
-        Ok(title) => title,
-        Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
-        Err(err) => return Err(err),
+    // A finish that does not close hands the issue back the way a release
+    // does: the claim is gone either way, and an issue left STARTED under
+    // nobody drops out of every ready list. A close sets DONE, or
+    // CANCELLED for a cancelled sitting, below. A failed one stays open.
+    let closed_as = match status {
+        "done" if close => Some("DONE"),
+        "cancelled" if close => Some("CANCELLED"),
+        _ => None,
+    };
+    let closing = closed_as.is_some();
+    // Evidence-based close gate, checked before any write or pending-claim
+    // retry. Recorded skeleton signoff steps already passed `signoff_block`.
+    let (close_note, loaded_title) = if closing && !signoff_first {
+        let card = match issue_record(issue) {
+            Ok(card) => card,
+            Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
+            Err(err) => return Err(err),
+        };
+        let card_title = card
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(issue)
+            .to_string();
+        let closing_seat = if assignee.trim().is_empty() {
+            seat_name()
+        } else {
+            assignee.to_string()
+        };
+        let note = if status == "cancelled" {
+            if let Some(why) = open_child_close_refusal(issue) {
+                return Err(policy_label::labelled("children-open", why));
+            }
+            verify_cancel_ballots(issue)?;
+            None
+        } else {
+            match workflow_status(issue, Width::FIXED) {
+                Ok(Some(s)) => {
+                    if let Some(why) = workflow_close_refusal(&s) {
+                        return Err(policy_label::labelled("workflow-warning", why));
+                    }
+                    verify_optional_deed(issue, &card)?.map(|acc| {
+                        format!("closed on verified deed {acc} and passed workflow panel.")
+                    })
+                }
+                // A workflow parent whose children cannot be read fails closed.
+                Err(e) if workflow_on(issue).is_some() => {
+                    return Err(policy_label::failed(
+                        "children-open",
+                        anyhow::anyhow!(
+                            "finish: {issue} runs a workflow and its status could not be read: {e:#}. Nothing was written"
+                        ),
+                    ));
+                }
+                Ok(None) | Err(_) => {
+                    if let Some(why) = open_child_close_refusal(issue) {
+                        return Err(policy_label::labelled("children-open", why));
+                    }
+                    if is_decision(&card) {
+                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
+                        let verified_deed = verify_optional_deed(issue, &card)?;
+                        Some(match verified_deed {
+                            Some(acc) => format!(
+                                "closed on verified deed {acc} and consensus ({}; counted {}).",
+                                decision.choice, decision.counted
+                            ),
+                            None => format!(
+                                "closed on consensus ({}; counted {}).",
+                                decision.choice, decision.counted
+                            ),
+                        })
+                    } else {
+                        let verified_deed = verify_cited_deed(issue, &card)?;
+                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
+                        Some(format!(
+                            "closed on verified deed {verified_deed} and consensus ({}; counted {}).",
+                            decision.choice, decision.counted
+                        ))
+                    }
+                }
+            }
+        };
+        (note, Some(card_title))
+    } else {
+        (None, None)
+    };
+    let pending = retry_pending_claim(issue);
+    let title = match loaded_title {
+        Some(title) => title,
+        None => match issue_title(issue) {
+            Ok(title) => title,
+            Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
+            Err(err) => return Err(err),
+        },
     };
     // A TODO ticket nobody has claimed has no sitting to end. With no
     // lesson, finish used to report the session done and then commit
@@ -54382,16 +54684,6 @@ pub fn finish(
         }
         None => String::new(),
     };
-    // A finish that does not close hands the issue back the way a release
-    // does: the claim is gone either way, and an issue left STARTED under
-    // nobody drops out of every ready list. A close sets DONE, or
-    // CANCELLED for a cancelled sitting, below. A failed one stays open.
-    let closed_as = match status {
-        "done" if close => Some("DONE"),
-        "cancelled" if close => Some("CANCELLED"),
-        _ => None,
-    };
-    let closing = closed_as.is_some();
     let graph_wait = finish_graph_wait();
     let ended = {
         // The claim graph gets three seconds, or `LJOS_CLAIM_GRAPH_WAIT`.
@@ -54401,14 +54693,7 @@ pub fn finish(
         GRAPH_STALL_RETURNED.with(|cell| cell.set(false));
         let bound = arm_wall_budget_for(graph_wait, FINISH_WALL);
         let ended = if closing {
-            complete_with_grant(
-                issue,
-                Some(status),
-                assignee,
-                gen,
-                false,
-                close_note.is_some() || person_present(),
-            )
+            complete_with_grant(issue, Some(status), assignee, gen, false, true)
         } else {
             release_refused_before_mint(issue, assignee)?;
             if let Some(expected) = gen {
@@ -54636,7 +54921,7 @@ pub fn finish(
     if let Some(state) = closed_as {
         if let Some(note) = &close_note {
             run_as("vissue", &["note", issue, note], None).with_context(|| {
-                format!("finish: could not note the grant on the ticket {issue}")
+                format!("finish: could not note the close on the ticket {issue}")
             })?;
         }
         run_as("vissue", &["update", issue, "-s", state], None)
@@ -54673,10 +54958,10 @@ pub fn finish(
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
     out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
-    if !matches!(
-        std::env::var("LJOS_TRACKER_GIT").ok().as_deref(),
-        Some("off" | "0" | "false")
-    ) {
+    let tracker_mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
+    {
         if let Ok(layout) = vissue_core::Layout::resolve(None, None) {
             maybe_gc_tracker(layout.root());
         }
@@ -56312,9 +56597,18 @@ pub fn stamp_note_seat(issue: &str) {
     if logbook_opens_with_seat(&path, issue, "noted", &seat) {
         return;
     }
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         stamp_seat_logbook(&path, issue, "noted", &seat);
+        return;
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let _ = sidecar_log::record_writes(
+            &path,
+            &[(issue.to_string(), "noted".to_string())],
+            &[],
+            &[],
+        );
         return;
     }
     let Some(dir) = path.parent() else {
@@ -57611,7 +57905,7 @@ pub fn persist_tracker(issue: &str, verb: &str) -> String {
 /// [`persist_tracker`], and `also` paths from the checkout root in the same
 /// commit. Empty `also` commits the issue file alone.
 fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -57763,7 +58057,7 @@ fn persist_tracker_paths(path: &Path, issue: &str, verb: &str, also: &[String]) 
 /// in the one commit. The subject is `chore(issues): FIRST VERB with N
 /// more by SEAT`, and the body lists every id.
 pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -57781,6 +58075,10 @@ pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
             Some((_, list)) => list.push(write),
             None => files.push((path, vec![write])),
         }
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let (path, writes) = &files[0];
+        return sidecar_log::record_writes(path, writes, &[], &files[1..]);
     }
     let seat = tracker_seat();
     let mut also = Vec::new();
@@ -58320,7 +58618,10 @@ fn persist_tracker_writes(
     others: &[(PathBuf, Vec<(String, String)>)],
     message: Option<&str>,
 ) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
+    }
     let (mut lock, split, carried) = if matches!(mode.as_str(), "off" | "0" | "false") {
         (None, String::new(), false)
     } else {
@@ -58624,6 +58925,9 @@ fn held_a_write_in(root: &Path) {
 /// holds the tracker, and push them as a write would. Run at the end of a
 /// session. A process that held a write also runs it at exit.
 pub fn flush_held_tracker_writes() -> String {
+    if sidecar_log::is_log_mode() {
+        return String::new();
+    }
     let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
         return String::new();
     };
@@ -58742,9 +59046,12 @@ fn persist_one_tracker_file(
     lock: Option<CommitLock>,
 ) -> String {
     sweep_tracker_temps(path);
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
     }
     let Some(parent) = path.parent() else {
         return format!("tracker git: {} has no directory\n", path.display());
@@ -59184,7 +59491,7 @@ fn persist_one_tracker_file(
 #[must_use]
 pub fn drain_tracker_pushes() -> String {
     load_seat_env();
-    if std::env::var("LJOS_TRACKER_GIT").ok().as_deref() != Some("push") {
+    if sidecar_log::effective_tracker_git_mode() != "push" {
         return String::new();
     }
     let Some(root) = std::env::var_os("VISSUE_ROOT")
@@ -84147,8 +84454,6 @@ mod tests {
         std::env::remove_var("ISSUE_ROOT");
         std::env::set_var("LJOS_TRACKER_GIT", "off");
 
-        super::PERSON_AT_TERMINAL.with(|p| p.set(true));
-        let present = super::person_present();
         assert_eq!(workflow_on("probe-p001").as_deref(), Some("feature"));
         assert_eq!(
             workflow_on("probe-i001"),
@@ -84170,16 +84475,11 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        super::PERSON_AT_TERMINAL.with(|p| p.set(false));
-        if present {
-            assert!(err.contains("runs the feature workflow"), "{err}");
-            assert!(
-                err.contains("probe-v001"),
-                "the next step names the open review: {err}"
-            );
-        } else {
-            assert!(err.contains("a person closes a ticket"), "{err}");
-        }
+        assert!(err.contains("runs the feature workflow"), "{err}");
+        assert!(
+            err.contains("probe-v001"),
+            "the next step names the open review: {err}"
+        );
         assert!(err.contains("Nothing was written"), "{err}");
         let block = workflow_sitting_block("probe-v001");
         assert!(
@@ -94864,6 +95164,7 @@ lesson, due yesterday, seat ada
 :PROPERTIES:
 :ID:         demo-c0q8
 :CLAIMED_BY: cursor-odbeldjj0k@odbeldjj0k
+:DEEDS:      deed-c0q8
 :END:
 ",
         )
@@ -94896,9 +95197,14 @@ lesson, due yesterday, seat ada
         )
         .unwrap();
         crate::install_executable(
+            &bin.join("deedar"),
+            "#!/bin/sh\necho 'deed-c0q8 verified'\n",
+        )
+        .unwrap();
+        crate::install_executable(
             &bin.join("vissue"),
             format!(
-                "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"STARTED\",\"title\":\"Ship release\",\"claimed_by\":\"{agent_holder}\"}}' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
+                "#!/bin/sh\necho \"vissue $*\" >> '{}'\ncase \"$1\" in\n  show) echo '{{\"id\":\"demo-c0q8\",\"state\":\"STARTED\",\"title\":\"Ship release\",\"claimed_by\":\"{agent_holder}\",\"deeds\":[\"deed-c0q8\"]}}' ;;\n  vote) echo '[{{\"agent\":\"alice\",\"choice\":\"ship\"}},{{\"agent\":\"bob\",\"choice\":\"ship\"}}]' ;;\n  children) echo '[]' ;;\n  *) exit 0 ;;\nesac\n",
                 log.display()
             ),
         )
@@ -109744,7 +110050,7 @@ lesson, due yesterday, seat ada
         assert!(
             finish.contains("ljos finish")
                 && finish.contains(
-                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`"
+                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place"
                 )
         );
         let launcher = read("bin/ljos-plugin");
