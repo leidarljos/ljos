@@ -3129,6 +3129,9 @@ enum Cmd {
         /// No parent for the plan, even while an issue is held.
         #[arg(long, requires = "plan")]
         top: bool,
+        /// File the plan without `:ORDERED: t` so independent items may run in parallel via `ljos schedule`.
+        #[arg(long, requires = "plan")]
+        parallel: bool,
         /// The project the plan is filed in. Pass it with `--plan`. Absent: this checkout's prefix, else Software.
         /// One name. A leading segment that repeats the tracker directory or its org prefix is dropped. Any other slash is refused.
         #[arg(short = 'p', long)]
@@ -3164,7 +3167,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -3207,7 +3210,7 @@ enum Cmd {
         /// The name that holds it. Absent: this conversation's holder (`ljos seat`).
         #[arg(long)]
         assignee: Option<String>,
-        /// Complete the claim and close the tracker ticket. A runner is refused unless a standing grant covers this seat and this ticket. CANCELLED with `--status cancelled`. With `--status failed` the claim is handed back and the ticket stays open. Only when the work is accepted or dropped, not when the work session ends.
+        /// Complete the claim and close the tracker ticket. For `--status done`, requires no open children, a verified deed, and settled consensus (or passed workflow or signoff checks). CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
         #[arg(long)]
         close: bool,
         /// Link the memories the ticket's title activates, say whether they
@@ -3366,6 +3369,40 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         window: u32,
         /// Print the flow dashboard as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan conflict-free parallel execution waves over open tickets, or audit one ticket's touched file scope.
+    ///
+    /// Combines open tracker tickets, `:BLOCKED_BY:` and `:ORDERED:` dependencies, `:FILES:` and `:TARGET:` scopes, and active tracker and claim-graph holds into parallel worker shards. With `--audit ISSUE`, checks git-touched paths under `--repo-root` against the ticket's declared `:FILES:` scopes and exits 1 when any touched path falls outside scope.
+    ///
+    /// Example: `ljos schedule --workers 4 --json`
+    Schedule {
+        /// Limit the schedule to tickets in one project.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Maximum concurrent shards per wave.
+        #[arg(long, default_value_t = 4, value_name = "K")]
+        workers: usize,
+        /// Do not cluster siblings and parents with the same `:PARENT:` into one shard.
+        #[arg(long)]
+        no_group_subtrees: bool,
+        /// Policy for unscoped open tickets: warn, serialize, or project-lock.
+        #[arg(long, default_value = "warn", value_name = "POLICY")]
+        unscoped: String,
+        /// Ignore active tracker claims and claim-graph holds instead of fencing conflicting tickets.
+        #[arg(long)]
+        no_fence_active: bool,
+        /// Infer file scopes from title and body path tokens that exist under `--repo-root` when `:FILES:` is empty.
+        #[arg(long)]
+        infer_paths: bool,
+        /// Repository directory used for `--infer-paths` and `--audit`. Defaults to the current directory.
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+        /// Audit git-touched paths under `--repo-root` against one ticket's declared `:FILES:` scopes.
+        #[arg(long, value_name = "ISSUE")]
+        audit: Option<String>,
+        /// Print the wave schedule or scope audit report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -6262,6 +6299,7 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::List(_)
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
+            | Cmd::Schedule { .. }
             | Cmd::Init { .. }
             | Cmd::Seal { .. }
             | Cmd::Unseal { .. }
@@ -6475,6 +6513,7 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
         | Cmd::Secret {
             cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
         }
@@ -7481,6 +7520,7 @@ fn run_command() -> Result<()> {
         Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
         | Cmd::Init { .. }
         | Cmd::Seal { .. }
         | Cmd::Unseal { .. }
@@ -10518,6 +10558,7 @@ fn run_command() -> Result<()> {
             issue,
             plan,
             top,
+            parallel,
             project,
             items,
             assignee,
@@ -10546,7 +10587,13 @@ fn run_command() -> Result<()> {
                 task
             });
             let issue = if let Some(title) = plan {
-                let opened = ljos_cli::plan::open_plan(project.as_deref(), &title, &items, top)?;
+                let opened = ljos_cli::plan::open_plan_with_mode(
+                    project.as_deref(),
+                    &title,
+                    &items,
+                    top,
+                    parallel,
+                )?;
                 let quiet_plan = ljos_cli::without_routine_git(&opened.text);
                 opened_next = quiet_plan
                     .lines()
@@ -10860,6 +10907,52 @@ fn run_command() -> Result<()> {
                 ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 ljos_cli::emit_raw!("{}", ljos_cli::sota::format_flow(&report));
+            }
+        }
+        Cmd::Schedule {
+            project,
+            workers,
+            no_group_subtrees,
+            unscoped,
+            no_fence_active,
+            infer_paths,
+            repo_root,
+            audit,
+            json,
+        } => {
+            let resolved_root = repo_root.as_deref().map(ljos_cli::from_start);
+            if let Some(issue) = audit {
+                stop_ticket(&issue);
+                let root = resolved_root
+                    .unwrap_or_else(|| ljos_cli::from_start(std::path::Path::new(".")));
+                let report = ljos_cli::schedule::audit_scope(&issue, &root)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render_audit(&report));
+                }
+                if !report.clean {
+                    std::process::exit(1);
+                }
+            } else {
+                let policy = ljos_cli::schedule::parse_unscoped_policy(&unscoped)?;
+                let req = ljos_cli::schedule::ScheduleRequest {
+                    project,
+                    workers,
+                    group_subtrees: !no_group_subtrees,
+                    unscoped: policy,
+                    fence_active: !no_fence_active,
+                    infer_paths,
+                    repo_root: resolved_root.or_else(|| {
+                        infer_paths.then(|| ljos_cli::from_start(std::path::Path::new(".")))
+                    }),
+                };
+                let report = ljos_cli::schedule::plan(&req)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render(&report));
+                }
             }
         }
 

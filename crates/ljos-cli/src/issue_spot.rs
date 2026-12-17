@@ -421,7 +421,10 @@ pub fn heading_ballots(heading: &vissue_core::IssueHeading) -> Vec<vissue_core::
             continue;
         }
         if let Some(b) = parse_ballot(trimmed) {
-            match ballots.iter_mut().find(|x| x.agent == b.agent) {
+            match ballots
+                .iter_mut()
+                .find(|x| x.agent == b.agent && x.rev == b.rev)
+            {
                 Some(existing) => *existing = b,
                 None => ballots.push(b),
             }
@@ -440,9 +443,23 @@ fn drawer_name_is(drawer: &str, name: &str) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
-/// `[date] agent: choice used=X confidence=P`, the first `": "` ending the
+fn peel_stored_rev(line: &str) -> (&str, Option<String>) {
+    let Some(rest) = line.strip_prefix("[rev=") else {
+        return (line, None);
+    };
+    let Some((token, tail)) = rest.split_once("] ") else {
+        return (line, None);
+    };
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return (line, None);
+    }
+    (tail, Some(token.to_string()))
+}
+
+/// `[date] agent: choice used=X confidence=P` (or `[rev=TOKEN] ...`), the first `": "` ending the
 /// agent.
 fn parse_ballot(line: &str) -> Option<vissue_core::ops::Ballot> {
+    let (line, rev) = peel_stored_rev(line);
     let (stamp, rest) = line.strip_prefix('[')?.split_once("] ")?;
     let (agent, choice) = rest.split_once(": ")?;
     let agent = agent.trim();
@@ -451,12 +468,16 @@ fn parse_ballot(line: &str) -> Option<vissue_core::ops::Ballot> {
         return None;
     }
     let (choice, used, confidence) = split_ballot_tail(choice);
+    if choice.is_empty() {
+        return None;
+    }
     Some(vissue_core::ops::Ballot {
         agent: agent.to_string(),
         choice: choice.to_string(),
         stamp: format!("[{stamp}]"),
         used,
         confidence,
+        rev,
     })
 }
 

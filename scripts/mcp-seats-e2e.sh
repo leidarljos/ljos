@@ -187,7 +187,7 @@ check(
     "alice finishes",
     (not bad)
     and f"sitting ended; ticket {task} is still open" in text
-    and f"ticket {task} was not closed: ljos_finish does not close a ticket" in text
+    and f"ticket {task} was not closed: pass close=true or run `ljos finish {task} --close`" in text
     and "closed the ticket" not in text,
     text,
 )
@@ -222,7 +222,7 @@ check(
     "bob leaves the ticket open",
     (not bad)
     and f"sitting ended; ticket {work} is still open" in text
-    and f"ticket {work} was not closed: ljos_finish does not close a ticket" in text
+    and f"ticket {work} was not closed: pass close=true or run `ljos finish {work} --close`" in text
     and "closed the ticket" not in text,
     text,
 )

@@ -1,4 +1,4 @@
-//! The finish tool does not offer a close. The command line flag stays for the person.
+//! The finish tool exposes evidence-gated close (`close: true`), and the workflow loop never claims it closes itself.
 
 #[test]
 fn the_loop_does_not_say_it_closes_itself() {
@@ -10,16 +10,17 @@ fn the_loop_does_not_say_it_closes_itself() {
 }
 
 #[test]
-fn the_mcp_finish_tool_has_no_close_flag() {
+fn the_mcp_finish_tool_exposes_evidence_gated_close() {
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/bin/ljos-mcp/server.rs"
     ))
     .unwrap();
-    assert!(!src.contains("pub close: bool"));
-    assert!(!src.contains("ljos_finish` with close does"));
+    assert!(src.contains("pub close: bool"));
+    assert!(!src.contains("ljos_finish does not close a ticket"));
+    assert!(!src.contains("owner's grant"));
     assert!(!src.contains("again, A round"));
     assert!(src.contains(
-        "A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
+        "A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place."
     ));
 }

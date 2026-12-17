@@ -660,55 +660,21 @@ fn a_finish_whose_release_drops_the_pending_claim_prints_no_pending_line() {
     );
 }
 
-/// Make the board a git checkout and give `saddle` a standing grant to
-/// close its ticket, so `ljos finish --close` reaches the claim graph.
-fn grant_close(board: &Board) {
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["config", "user.email", "seat@example.invalid"],
-        &["config", "user.name", "seat"],
-        &["config", "commit.gpgsign", "false"],
-        &["config", "core.hooksPath", "/dev/null"],
-        &["add", "."],
-        &["commit", "-q", "-m", "seed"],
-    ] {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&board.root)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", &board.home)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}\n{}", text_of(&out));
-    }
-    let close = format!("close={}", board.issue);
-    let quote = format!("yes saddle may close {}", board.issue);
-    for (seat, args) in [
-        ("clerk", vec!["seat", "add", "clerk"]),
-        ("clerk", vec!["seat", "add", "saddle"]),
-        (
-            "clerk",
-            vec![
-                "seat",
-                "grant",
-                "saddle",
-                &close,
-                "--quote",
-                &quote,
-                "--at",
-                "2026-12-06T00:00:00Z",
-                "--via",
-                "clerk",
-            ],
-        ),
-    ] {
-        let (out, _) = board.ljos_env(&args, &[("LJOS_SEAT", seat)]);
-        assert!(out.status.success(), "{args:?}\n{}", text_of(&out));
-    }
+/// Seed a cited deed and settled 2-voter consensus on the board's ticket so
+/// `ljos finish --close` passes the evidence gate and reaches the claim graph.
+fn seed_close_evidence(board: &Board, claim_arm: &str) {
+    let org = board.org();
+    let end = org.find(":END:").expect("properties");
+    let updated = format!("{}:DEEDS:      deed-close1\n{}", &org[..end], &org[end..]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a fixture issue file that is not a git hook"
+    )]
+    std::fs::write(board.issue_path(), updated).unwrap();
+    board.set_vissue(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n  identity)\n    printf '%s\\n' 'vissue test' 'root={root}' 'prefix=Software' ;;\n  claim)\n    {claim_arm}\n    ;;\n  vote)\n    printf '%s' '[{{\"agent\":\"saddle\",\"choice\":\"ship\"}},{{\"agent\":\"clerk\",\"choice\":\"ship\"}}]' ;;\n  *) exit 0 ;;\nesac\n",
+        root = board.root.display(),
+    ));
 }
 
 /// A close the claim graph answers removes the pending file, so the
@@ -721,9 +687,10 @@ fn grant_close(board: &Board) {
 /// no `claimdag complete`.
 #[test]
 fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
-    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
     started_under(&board, "saddle");
-    grant_close(&board);
+    seed_close_evidence(&board, claim_arm);
     let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
     let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
     let said = text_of(&finish);
@@ -746,9 +713,10 @@ fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
 /// runs `claimdag complete` once.
 #[test]
 fn a_close_the_claim_graph_completes_drops_the_pending_claim() {
-    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
     started_under(&board, "saddle");
-    grant_close(&board);
+    seed_close_evidence(&board, claim_arm);
     script(
         board.dir.path(),
         "claimdag",
@@ -782,9 +750,10 @@ fn a_close_the_claim_graph_completes_drops_the_pending_claim() {
 /// path.
 #[test]
 fn a_close_the_claim_graph_refuses_keeps_the_pending_claim() {
-    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
     started_under(&board, "saddle");
-    grant_close(&board);
+    seed_close_evidence(&board, claim_arm);
     script(
         board.dir.path(),
         "claimdag",

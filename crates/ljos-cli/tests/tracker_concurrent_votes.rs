@@ -60,6 +60,7 @@ fn vissue_shim() {
             &agent,
             flag("--used"),
             flag("--confidence"),
+            flag("--rev"),
         )
         .unwrap(),
         ["vote", id] => vissue_core::ops::vote(&layout, id, None, &agent).unwrap(),

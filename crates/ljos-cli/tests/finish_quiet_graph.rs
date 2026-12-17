@@ -900,6 +900,18 @@ fn a_close_prints_the_learn_line_when_the_ballot_read_runs_out_of_time() {
     let dir = tempfile::tempdir().unwrap();
     let tracker = dir.path().join("tracker");
     write_board(&tracker);
+    let issues = tracker.join("Software/demo/issues.org");
+    let org = std::fs::read_to_string(&issues).unwrap();
+    let end = org.find(":END:").expect("properties");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a fixture issue file that is not a git hook"
+    )]
+    std::fs::write(
+        &issues,
+        format!("{}:DEEDS:      deed-uqy6\n{}", &org[..end], &org[end..]),
+    )
+    .unwrap();
     git(&tracker, &["init", "-q", "-b", "main"]);
     git(&tracker, &["config", "user.email", "seat@example.invalid"]);
     git(&tracker, &["config", "user.name", "seat"]);
@@ -912,38 +924,21 @@ fn a_close_prints_the_learn_line_when_the_ballot_read_runs_out_of_time() {
         "claimdag",
         "#!/bin/sh\ncase \"$1\" in\n  get|complete|release|claim) exec sleep 30 ;;\nesac\nexit 0\n",
     );
+    script(dir.path(), "deedar", "#!/bin/sh\necho 'deed-uqy6 verified'\n");
+    let vote_once = dir.path().join("voted");
     script(
         dir.path(),
         "vissue",
-        "#!/bin/sh\ncase \"$1\" in\n  vote) echo 'vissue timed out' >&2; exit 1 ;;\nesac\nexit 0\n",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  vote)\n    if [ ! -e '{}' ]; then\n      touch '{}'\n      printf '%s' '[{{\"agent\":\"ada\",\"choice\":\"ship\"}},{{\"agent\":\"clerk\",\"choice\":\"ship\"}}]'\n      exit 0\n    fi\n    echo 'vissue timed out' >&2\n    exit 1 ;;\nesac\nexit 0\n",
+            vote_once.display(),
+            vote_once.display(),
+        ),
     );
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join("run")).unwrap();
     let mut env = seat_env(dir.path(), &tracker, &home);
     env.push(("LJOS_TRACKER_GIT".into(), "off".into()));
-    let (ok, said) = ljos_text(dir.path(), &env, "clerk", false, &["seat", "add", "clerk"]);
-    assert!(ok, "seat add clerk: {said}");
-    let (ok, said) = ljos_text(dir.path(), &env, "clerk", false, &["seat", "add", "ada"]);
-    assert!(ok, "seat add ada: {said}");
-    let (ok, said) = ljos_text(
-        dir.path(),
-        &env,
-        "clerk",
-        false,
-        &[
-            "seat",
-            "grant",
-            "ada",
-            "close=demo-uqy6",
-            "--quote",
-            "yes ada may close demo-uqy6",
-            "--at",
-            "2026-12-06T00:00:00Z",
-            "--via",
-            "clerk",
-        ],
-    );
-    assert!(ok, "seat grant: {said}");
     let (ok, said) = ljos_text(
         dir.path(),
         &env,

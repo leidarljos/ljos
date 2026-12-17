@@ -11,7 +11,7 @@ The seat serves these over the Model Context Protocol (MCP).
 Writers: ``ljos_start``, ``ljos_file``, ``ljos_file_from``, ``ljos_options``, ``ljos_note``, ``ljos_sitting``, ``ljos_finish``, ``ljos_calibrate``, ``ljos_persona``, ``ljos_playbook``, ``ljos_remember``, ``ljos_prefer``, ``ljos_forget``, ``ljos_trust``,
 ``ljos_learn``, ``ljos_graded``, ``ljos_island``, ``ljos_deed``, ``ljos_table``, ``ljos_vote``, ``ljos_predict``, ``ljos_rule``, ``ljos_claim``,
 ``ljos_release``, ``ljos_complete``, ``ljos_consolidate``, ``ljos_findings``, ``ljos_bump_plan``, ``ljos_handover``, ``ljos_receive``, ``ljos_send``, ``ljos_inbox``, ``ljos_read``, ``ljos_reply``, ``ljos_group``. Readers: ``ljos_search`` (with ``query`` and optional ``as_of``), ``ljos_guard_check``, ``ljos_conflicts``, ``ljos_show``,
-``ljos_timeline``, ``ljos_digest``, ``ljos_due``, ``ljos_habit`` (a writer with a value), ``ljos_evidence``, ``ljos_current``, ``ljos_deed_show``, ``ljos_notes``, ``ljos_show_long``, ``ljos_recall``, ``ljos_ready``,
+``ljos_timeline``, ``ljos_digest``, ``ljos_due``, ``ljos_habit`` (a writer with a value), ``ljos_evidence``, ``ljos_current``, ``ljos_deed_show``, ``ljos_notes``, ``ljos_show_long``, ``ljos_recall``, ``ljos_ready``, ``ljos_schedule``,
 ``ljos_consensus``, ``ljos_brief``, ``ljos_personas``, ``ljos_playbooks``, ``ljos_cards``, ``ljos_policy``, ``ljos_doctor``, ``ljos_mail_search``, ``ljos_mail_show``. Resources:
 ``ljos://protocol``, ``ljos://cards/USER.md``, ``ljos://cards/MEMORY.md``. Prompts:
 ``start_a_sitting``, ``run_a_panel``, ``check_a_handover``. Most tool descriptions open with
@@ -30,7 +30,7 @@ By default the server lists the core set, in this order: ``ljos_rule``,
 ``ljos_inbox``, ``ljos_reply``, ``ljos_vote``, ``ljos_consensus`` and ``ljos_doctor``.
 ``LJOS_MCP_TOOLS=all`` lists every tool above: the core set first, then the rest
 by name, then the persona and playbook tools.
-A description in the core set names only tools the core set lists, so a call it suggests is one the server answers. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
+A description in the core set names only tools the core set lists, so a call it suggests is one the server answers. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass ``close: true`` (or run ``ljos finish ID --close``) to close a non-checklist ticket once a verified deed and settled consensus are in place.
 ``LJOS_MCP_TOOLS`` also takes names split on commas or spaces, with or
 without the ``ljos_`` prefix, where ``core`` stands for the core set. A call
 to a tool the server does not list is refused. The line asks the person to set ``LJOS_MCP_TOOLS`` and restart the server, and names the shell command to run meanwhile when the tool has one. A tool that fails answers with ``isError`` set and the reason
@@ -60,7 +60,7 @@ The old holder is named in a note on the ticket.
 ``ljos_start`` claims when you call it, as the bare seat or as ``SEAT@TAG`` from ``_meta.conversation_id``.
 ``ljos_sitting`` claims when you call it the same way.
 ``ljos_note`` claims once more when a sitting left its claim pending, and so does ``ljos_finish`` on a non-checklist ticket this sitting claimed.
-``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. On a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not complete the node; a node a gone conversation of this seat has claimed is released under that conversation's name.
+``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass ``close: true`` (or run ``ljos finish ID --close``) to close a non-checklist ticket once a verified deed and settled consensus are in place. Without ``close: true``, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not complete the node; a node a gone conversation of this seat has claimed is released under that conversation's name.
 ``ljos_complete`` completes such a node under that conversation's name and takes no claim.
 Only when that conversation's hold record was written for another claim graph does ``ljos_complete`` claim the node first, then complete it.
 Call ``ljos_claim`` only to name the issue yourself without ``ljos_start`` or ``ljos_sitting``.
@@ -83,7 +83,7 @@ A git commit is written as one ``note:`` line to the book log and is not cited a
 
 Most tools answer with ``text``, the answer as the command prints it, and ``aside``, the lines it printed apart from the answer or null. The aside leaves out the ``file:`` line that names the tracker file on disk.
 
-``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
+``ljos_file`` with no ``project``, no ``parent`` and no held issue is refused with a line that says to pass ``project`` or ``parent``. Its type is the ``issue_kind`` argument, and ``kind`` is read too. ``ljos_finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass ``close: true`` (or run ``ljos finish ID --close``) to close a non-checklist ticket once a verified deed and settled consensus are in place. ``ljos_file_from`` files every entry of ``rows``, or every row of the JSONL or CSV file at ``path``, as ``ljos file --from`` does: one tracker commit, the new ids one per line, and none of them when a row is refused.
 
 ``ljos_ready`` prints the same first page as ``ljos ready``. The default is 20 tickets. ``limit`` changes that count and ``all`` prints every ticket. The last line of a short page names ``--limit`` and ``--all``. This seat's claims come first, then unclaimed work by priority and recent activity, then other seats' claims, with long-stale claims last. The id breaks the final tie.
 
@@ -107,6 +107,11 @@ The verb on the line is ``search`` or ``recall``.
 ``ljos_start`` takes an optional ``items`` list. The ``task`` is the parent title.
 One call files that parent and the items in one tracker commit, claims the
 parent, and returns the checklist with ids. Pass ``issue`` with ``items`` to
-file the items under that ticket instead. ``ljos_sitting`` takes the same
-``items`` list, and ``plan`` when the parent does not exist yet. ``ljos_finish``
+file the items under that ticket instead. Pass ``parallel`` true to omit
+``ORDERED`` so independent items can run in parallel. ``ljos_sitting`` takes the same
+``items`` and ``parallel`` arguments, and ``plan`` when the parent does not exist yet. ``ljos_finish``
 takes ``issue``, the checklist id, and ``lesson``. It marks that id done and names the next item.
+
+``ljos_schedule`` is a read-only tool outside the core set (``LJOS_MCP_TOOLS=core,schedule`` or ``all``).
+It plans conflict-free parallel execution waves over open tracker tickets and live holds, or
+audits git-touched paths under ``repo_root`` against one ticket's declared ``FILES`` scopes when ``audit`` is passed.

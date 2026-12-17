@@ -62,6 +62,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "withdraw",
             "audit",
             "flow",
+            "schedule",
             "merge-atoms",
             "merge-org",
             "bump-plan",

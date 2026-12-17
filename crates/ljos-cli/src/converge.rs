@@ -1206,8 +1206,8 @@ struct Node {
 /// Lines for trees that have run away: more descendants than the budget,
 /// or panel rounds that grew without a new blocking objection. The top of
 /// the tree is named, not every child. `apply` names the open ticket and
-/// does not change its state. A person, or a seat with the owner's grant,
-/// closes the ticket with `ljos finish ID --close`.
+/// does not change its state. Close it with `ljos finish ID --close` once
+/// evidence and consensus are in place (or `--status cancelled --close`).
 #[must_use]
 pub fn reap_runaways(apply: bool) -> String {
     let Ok(said) = crate::run_captured("vissue", &["export"]) else {
@@ -1219,7 +1219,7 @@ pub fn reap_runaways(apply: bool) -> String {
         out.push_str(&format!("runaway: {id} {why}\n"));
         if apply {
             out.push_str(&format!(
-                "reap: {id} stays open; a person, or a seat with the owner's grant, closes it with `ljos finish ID --close`\n"
+                "reap: {id} stays open; close it with `ljos finish ID --close` once verified deed and consensus are in place\n"
             ));
         }
     }
@@ -1434,7 +1434,7 @@ mod tests {
     use super::*;
 
     fn nit(n: usize) -> Objection {
-        Objection::nit("ceo", &format!("comma in note {n}"), "anneal-z64x")
+        Objection::nit("ceo", &format!("comma in note {n}"), "proj-z64x")
     }
 
     #[test]
@@ -1484,23 +1484,23 @@ mod tests {
     fn a_blocking_mark_without_a_reason_is_a_nit() {
         let _env_read = crate::test_env_read_lock();
         let line = "finding: tester: blocking: the comma is wrong";
-        let got = parse_objection(line, "anneal-z64x").unwrap();
+        let got = parse_objection(line, "proj-z64x").unwrap();
         assert_eq!(got.severity, Severity::Nit);
         assert!(!got.files_as_child());
         let marked = parse_objection(
-            "finding: tester: blocking: the exit status is dropped :: the gate ignores a failure @ anneal-z64x",
+            "finding: tester: blocking: the exit status is dropped :: the gate ignores a failure @ proj-z64x",
             "other",
         )
         .unwrap();
         assert!(marked.files_as_child());
         assert_eq!(marked.reason, "the exit status is dropped");
         assert_eq!(marked.text, "the gate ignores a failure");
-        assert_eq!(marked.target, "anneal-z64x");
-        let plain = parse_objection("finding: cto: heading tone", "anneal-z64x").unwrap();
+        assert_eq!(marked.target, "proj-z64x");
+        let plain = parse_objection("finding: cto: heading tone", "proj-z64x").unwrap();
         assert_eq!(plain.severity, Severity::Nit);
         assert_eq!(plain.text, "heading tone");
         let wording =
-            parse_objection("finding: cto: wording: heading tone", "anneal-z64x").unwrap();
+            parse_objection("finding: cto: wording: heading tone", "proj-z64x").unwrap();
         assert_eq!(wording.severity, Severity::Wording);
         assert!(parse_objection("not a finding", "x").is_none());
     }
@@ -1508,10 +1508,10 @@ mod tests {
     #[test]
     fn the_same_text_and_target_are_one_objection() {
         let _env_read = crate::test_env_read_lock();
-        let a = Objection::nit("ceo", "Heading, tone!", "anneal-z64x");
-        let b = Objection::wording("cto", "heading tone", "Anneal-z64x");
+        let a = Objection::nit("ceo", "Heading, tone!", "demo-target");
+        let b = Objection::wording("cto", "heading tone", "Demo-Target");
         assert_eq!(a.key(), b.key());
-        let other = Objection::nit("ceo", "heading tone", "anneal-other");
+        let other = Objection::nit("ceo", "heading tone", "demo-other");
         assert_ne!(a.key(), other.key());
     }
 
@@ -1528,11 +1528,11 @@ mod tests {
             state.objections.push(nit(n));
             state
                 .objections
-                .push(Objection::wording("cto", "heading tone", "anneal-z64x"));
+                .push(Objection::wording("cto", "heading tone", "proj-z64x"));
             state.objections.push(Objection::style(
                 "junior-dev",
                 "whitespace in the comment",
-                "anneal-z64x",
+                "proj-z64x",
             ));
             match plan_round(&state, &limits) {
                 RoundPlan::FileBlocking { objections, .. } => filed += objections.len(),
@@ -1558,7 +1558,7 @@ mod tests {
             state.objections.push(nit(n));
             state
                 .objections
-                .push(Objection::wording("cto", "heading tone", "anneal-z64x"));
+                .push(Objection::wording("cto", "heading tone", "proj-z64x"));
             match plan_round(&state, &limits) {
                 RoundPlan::FileBlocking { objections, .. } => filed += objections.len(),
                 RoundPlan::OpenRound { n } => {
@@ -1584,11 +1584,11 @@ mod tests {
             "tester",
             "the gate drops a real failure",
             "the exit status is ignored",
-            "anneal-z64x",
+            "proj-z64x",
         ));
         state
             .objections
-            .push(Objection::nit("ceo", "comma in note 0", "anneal-z64x"));
+            .push(Objection::nit("ceo", "comma in note 0", "proj-z64x"));
         let plan = plan_round(&state, &limits);
         let RoundPlan::FileBlocking { objections, .. } = plan else {
             panic!("a blocking dissent is a child: {plan:?}");
@@ -1637,7 +1637,7 @@ mod tests {
                 "tester",
                 &format!("failure {n} escapes"),
                 &format!("bug {n} is still open"),
-                "anneal-z64x",
+                "proj-z64x",
             ));
             state.open_children = 0;
             match plan_round(&state, &limits) {
@@ -1671,7 +1671,7 @@ mod tests {
             "tester",
             "a real failure",
             "the exit status is ignored",
-            "anneal-z64x",
+            "proj-z64x",
         ));
         match plan_round(&state, &limits) {
             RoundPlan::FileBlocking { objections, .. } => {
@@ -1713,7 +1713,7 @@ mod tests {
             "tester",
             "a real failure",
             "one more bug",
-            "anneal-z64x",
+            "proj-z64x",
         ));
         match plan_round(&state, &limits) {
             RoundPlan::Hold { why } => assert!(why.contains("children filed"), "{why}"),
@@ -1751,7 +1751,7 @@ mod tests {
             "tester",
             "the gate drops a real failure",
             "the exit status is ignored",
-            "anneal-z64x",
+            "proj-z64x",
         );
         state.seen.push(objection.key());
         state.objections.push(objection);
@@ -1759,7 +1759,7 @@ mod tests {
             "cto",
             "the gate drops a real failure",
             "The exit status is ignored.",
-            "anneal-z64x",
+            "proj-z64x",
         ));
         let disposal = dispose(&state, &limits);
         assert!(disposal
@@ -1813,7 +1813,7 @@ mod tests {
             "tester",
             "a real failure",
             "the exit status is ignored",
-            "anneal-z64x",
+            "proj-z64x",
         ));
         let disposal = dispose(&state, &limits);
         assert!(!disposal.close, "{disposal:?}");
@@ -1851,26 +1851,26 @@ mod tests {
         let budget = PanelBudget::default();
         let mut lines = Vec::new();
         lines.push(
-            r#"{"id":"anneal-z64x","title":"anneal the notes","state":"STARTED","parent":""}"#
+            r#"{"id":"proj-z64x","title":"anneal the notes","state":"STARTED","parent":""}"#
                 .to_string(),
         );
         for n in 1..=10 {
             lines.push(format!(
-                r#"{{"id":"anneal-r{n}","title":"panel r{n}: anneal","state":"DONE","parent":"anneal-z64x"}}"#
+                r#"{{"id":"anneal-r{n}","title":"panel r{n}: anneal","state":"DONE","parent":"proj-z64x"}}"#
             ));
         }
         for n in 0..60 {
             lines.push(format!(
-                r#"{{"id":"anneal-c{n}","title":"fix: comma {n}","state":"TODO","parent":"anneal-z64x"}}"#
+                r#"{{"id":"anneal-c{n}","title":"fix: comma {n}","state":"TODO","parent":"proj-z64x"}}"#
             ));
         }
         // 70 descendants and round 10, with no blocking note.
         let flags = flag_runaways(&lines.join("\n"), &budget);
         let ids: Vec<&str> = flags.iter().map(|(id, _)| id.as_str()).collect();
-        assert!(ids.contains(&"anneal-z64x"), "{flags:?}");
+        assert!(ids.contains(&"proj-z64x"), "{flags:?}");
         let why = flags
             .iter()
-            .filter(|(id, _)| id == "anneal-z64x")
+            .filter(|(id, _)| id == "proj-z64x")
             .map(|(_, why)| why.as_str())
             .collect::<Vec<_>>()
             .join(" ");
