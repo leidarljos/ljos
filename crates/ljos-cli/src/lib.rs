@@ -55960,9 +55960,9 @@ fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
 /// vissue's own writers hold the file's issues lock and replace the file whole, and so does this.
 /// A `git add` that hashed the file keeps reading the old inode.
 /// The stamp therefore renames a new inode over the path.
-/// A note appended to the old inode between the read and that rename is missing from the new file.
-/// The logbook stamp is still present.
-/// The stamp copies that appended text onto the new file, in write order.
+/// A writer outside the issues lock can append a note to the old inode.
+/// It can do so between the read and that rename.
+/// The stamp copies that appended text onto the new file.
 ///
 /// A board split into per-issue files gets the line as one appended log
 /// record in that issue's file, under the board's issues lock.
@@ -56008,19 +56008,12 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
 }
 
 /// Bytes of `file` after the first `from` bytes.
-///
-/// `from` is a previous read of this same inode, so it lands on a character boundary.
-/// A file that shrank yields an empty tail.
-fn read_tail(file: &mut std::fs::File, from: usize) -> std::io::Result<String> {
+/// A file that shrank yields no bytes.
+fn read_tail(file: &mut std::fs::File, from: usize) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let end = file.seek(SeekFrom::End(0))?;
-    let from = from as u64;
-    if end <= from {
-        return Ok(String::new());
-    }
-    file.seek(SeekFrom::Start(from))?;
-    let mut tail = String::new();
-    file.read_to_string(&mut tail)?;
+    file.seek(SeekFrom::Start(from as u64))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
     Ok(tail)
 }
 
@@ -56033,71 +56026,59 @@ fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Publish `body` over `path` and keep every byte appended after `seen`.
+/// Publish `body` over `path` and keep the bytes appended to `pinned` after `seen`.
 ///
 /// `pinned` is the inode `body` was built from, already read through `seen` bytes.
-/// The rename that publishes `body` drops an append that landed on that inode after the read.
-/// This copies that tail onto `body` and publishes again.
-/// An append that opens the path after the rename lands on the new inode.
-/// That append is copied onto the new file the same way.
-/// The loop stops when a published read matches `body`.
-/// It also stops after a writer that never pauses.
+/// Whole characters appended before the rename join `body`.
+/// A writer that opened the path before the rename can still append to `pinned` after it.
+/// Those bytes, with any character torn at the first read, are appended to the new file once.
+/// Publishing a second file would drop what landed on the first one meanwhile.
+/// A write to `pinned` after that copy is lost.
 fn replace_keeping_appended(
+    path: &Path,
+    body: String,
+    pinned: std::fs::File,
+    seen: usize,
+) -> std::io::Result<()> {
+    replace_keeping_appended_with(path, body, pinned, seen, |_| Ok(()))
+}
+
+/// [`replace_keeping_appended`] with `before_rename` passed to the one replace.
+fn replace_keeping_appended_with(
     path: &Path,
     mut body: String,
     mut pinned: std::fs::File,
     mut seen: usize,
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     for _ in 0..32 {
         let tail = read_tail(&mut pinned, seen)?;
-        if !tail.is_empty() {
-            body.push_str(&tail);
-            seen += tail.len();
-            continue;
+        let whole = tail.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        if whole.is_empty() {
+            break;
         }
-        tracker_tmp::replace_file(path, &body)?;
-        let tail = read_tail(&mut pinned, seen)?;
-        if !tail.is_empty() {
-            body.push_str(&tail);
-            seen += tail.len();
-            continue;
-        }
-        let published = std::fs::read_to_string(path)?;
-        if published == body {
-            return Ok(());
-        }
-        if let Some(more) = published.strip_prefix(&body) {
-            body.push_str(more);
-            pinned = std::fs::File::open(path)?;
-            seen = body.len();
-            continue;
-        }
-        pinned = std::fs::File::open(path)?;
-        let on_disk = read_fd_to_string(&mut pinned)?;
-        if let Some(more) = on_disk.strip_prefix(&body) {
-            body.push_str(more);
-            seen = body.len();
-            continue;
-        }
-        push_missing_lines(&mut body, &on_disk);
-        seen = on_disk.len();
+        body.push_str(whole);
+        seen += whole.len();
     }
-    tracker_tmp::replace_file(path, &body)
+    tracker_tmp::replace_file_with(path, &body, before_rename)?;
+    // `body` is on disk now, so a failed copy must not report the stamp as unwritten.
+    let _ = append_late_tail(path, &mut pinned, seen);
+    Ok(())
 }
 
-/// Append each non-empty line of `extra` that `body` does not already hold.
-/// Keep the order `extra` has.
-fn push_missing_lines(body: &mut String, extra: &str) {
-    for line in extra.lines() {
-        if line.is_empty() || body.lines().any(|have| have == line) {
-            continue;
-        }
-        if !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(line);
-        body.push('\n');
+/// Append the bytes of `pinned` after `seen` to the file `path` names now.
+fn append_late_tail(path: &Path, pinned: &mut std::fs::File, seen: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let late = read_tail(pinned, seen)?;
+    if late.is_empty() {
+        return Ok(());
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "appends to a tracker file that is not a git hook"
+    )]
+    let mut board = std::fs::OpenOptions::new().append(true).open(path)?;
+    board.write_all(&late)
 }
 
 /// The board whose per-issue files hold the tracker file at `path`: `path`
@@ -79150,6 +79131,74 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("{next}- paper one\n- paper two\n")
+        );
+    }
+
+    fn append_to_board(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a tracker line that is not a git hook"
+        )]
+        let mut board = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        board.write_all(bytes).unwrap();
+    }
+
+    /// A pinned board and the stamped body built from it.
+    fn stamp_fixture(path: &std::path::Path) -> (std::fs::File, usize, String) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
+        let mut pinned = std::fs::File::open(path).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        let next =
+            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
+                .unwrap();
+        (pinned, seen.len(), next)
+    }
+
+    /// Each note appended at the rename is on the board once, in write order.
+    /// The first lands on the old inode, which the rename then unlinks.
+    /// A later one lands on whatever file the path names at that moment.
+    #[test]
+    fn every_note_appended_at_the_rename_stays_on_the_board_once() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        let mut calls = 0;
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            calls += 1;
+            append_to_board(&path, format!("- late note {calls}\n").as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let mut want = next;
+        for call in 1..=calls {
+            want.push_str(&format!("- late note {call}\n"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+    }
+
+    /// A note torn inside a character before the rename is finished after it.
+    /// The replace still succeeds and the note reads whole on the new board.
+    #[test]
+    fn a_note_torn_inside_a_character_is_whole_on_the_board() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let (pinned, seen, next) = stamp_fixture(&path);
+        append_to_board(&path, b"- caf\xC3");
+        super::replace_keeping_appended_with(&path, next.clone(), pinned, seen, |_| {
+            append_to_board(&path, b"\xA9 done\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- caf\u{e9} done\n")
         );
     }
 
