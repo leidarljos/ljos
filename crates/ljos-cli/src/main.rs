@@ -13349,7 +13349,7 @@ mod usage_hint {
         }
         let tail = "To read mail run `ljos inbox`, \
                     and to send a message run `ljos send <WORDS>...`, with the seat first.";
-        for word in ["mail", "mailbox", "message", "messages", "MAIL"] {
+        for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
             let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
             assert!(line.contains("`ljos inbox`"), "{word}: {line}");
             assert!(line.contains("`ljos send <WORDS>...`"), "{word}: {line}");

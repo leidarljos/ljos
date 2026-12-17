@@ -1442,7 +1442,7 @@ fn mail_words_point_at_inbox_and_send() {
              and to send a message run `ljos send <WORDS>...`, with the seat first.\n"
         )
     };
-    for word in ["mail", "mailbox", "message", "messages", "MAIL"] {
+    for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
         let out = run(dir.path(), &[word], &[]);
         let said = text(&out);
         assert_eq!(out.status.code(), bare.status.code(), "{word}\n{said}");
