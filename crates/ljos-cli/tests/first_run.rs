@@ -391,16 +391,21 @@ static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
 /// Returns a loopback port this process has not already handed to a seat.
 fn free_port() -> u16 {
-    unique_port(&HANDED_OUT)
+    unique_port(&HANDED_OUT, loopback_port)
 }
 
-/// Draws a loopback port and records it when `handed` does not already hold it.
+/// Binds loopback port 0 and returns the port the kernel picked.
+fn loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Draws from `draw` and records the first port `handed` does not already hold.
 /// A port is free only until the socket drops, so two seats could otherwise get one number.
-fn unique_port(handed: &Mutex<BTreeSet<u16>>) -> u16 {
+fn unique_port(handed: &Mutex<BTreeSet<u16>>, mut draw: impl FnMut() -> u16) -> u16 {
     let mut handed = handed.lock().unwrap_or_else(|err| err.into_inner());
     for _ in 0..1000 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = draw();
         if handed.insert(port) {
             return port;
         }
@@ -503,7 +508,7 @@ fn no_two_seats_are_handed_the_same_port() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..250 {
-                    let port = unique_port(&handed);
+                    let port = unique_port(&handed, loopback_port);
                     drawn
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
@@ -518,6 +523,44 @@ fn no_two_seats_are_handed_the_same_port() {
         2000,
         "two seats were handed one port"
     );
+}
+
+/// The port a seat gets is in the set every seat of the binary shares.
+#[test]
+fn a_seat_port_is_kept_in_the_shared_set() {
+    let port = free_port();
+    let handed = HANDED_OUT.lock().unwrap_or_else(|err| err.into_inner());
+    assert!(handed.contains(&port), "{port} is not in the shared set");
+}
+
+/// A long run of repeats is drawn past, not handed out.
+#[test]
+fn a_repeated_port_is_drawn_again() {
+    let handed: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::from([40001]));
+    let mut draws = 0;
+    let port = unique_port(&handed, || {
+        draws += 1;
+        if draws <= 100 {
+            40001
+        } else {
+            40003
+        }
+    });
+    assert_eq!(port, 40003);
+    assert_eq!(draws, 101);
+    let handed = handed.into_inner().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(handed, BTreeSet::from([40001, 40003]));
+}
+
+/// A draw that only repeats fails, and the set it held stays for the next seat.
+#[test]
+fn a_draw_that_only_repeats_fails_and_keeps_the_set() {
+    let handed: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::from([40001]));
+    let caught = std::panic::catch_unwind(|| unique_port(&handed, || 40001));
+    assert!(caught.is_err(), "a repeated port was handed out");
+    assert_eq!(unique_port(&handed, || 40005), 40005);
+    let handed = handed.into_inner().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(handed, BTreeSet::from([40001, 40005]));
 }
 
 #[test]
