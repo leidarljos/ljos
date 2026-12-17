@@ -8,8 +8,8 @@ mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
 use ljos_cli::public_text::{
-    failure_time_line, not_word, note_break_line, note_id, quoted_word, reply_run, send_run,
-    shown_word, spaced_word,
+    empty_text_line, failure_time_line, not_word, note_break_line, note_id, quoted_word, reply_run,
+    send_run, shown_word, spaced_word,
 };
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
@@ -1869,7 +1869,7 @@ enum Cmd {
     )]
     Note {
         /// The note, or an issue id and then the note. With `--file`, only the id.
-        #[arg(value_name = "WORDS", required_unless_present = "file", num_args = 1..)]
+        #[arg(value_name = "TEXT", required_unless_present = "file", num_args = 1..)]
         words: Vec<String>,
         /// Keep this file as a long note on the ticket. `-` reads stdin.
         #[arg(long, value_name = "PATH")]
@@ -3650,9 +3650,9 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
                 .or_else(|| value_sentence(err, &args))
                 .or_else(|| bad_value(err, &args))
         }
-        ErrorKind::MissingRequiredArgument => {
-            missing_shell(&args).or_else(|| missing_argument(err, &args))
-        }
+        ErrorKind::MissingRequiredArgument => missing_shell(&args)
+            .or_else(|| missing_send_group(&args))
+            .or_else(|| missing_argument(err, &args)),
         _ => None,
     }
 }
@@ -5105,6 +5105,50 @@ fn bad_value(err: &clap::Error, args: &[String]) -> Option<String> {
     ))
 }
 
+/// The empty-text line when `send` names a group and no text was typed.
+///
+/// Clap stops before `Cmd::Send` on the missing text, and the
+/// missing-argument line would ask for a seat. The group form takes no
+/// seat, so the line is the one an empty group message already prints.
+/// `--group NAME` and `--group=NAME` count only before a bare `--`.
+/// No `--group`, or a `--group` with an empty value, is left for the
+/// seat form. A name that is not plain prints `NAME`.
+fn missing_send_group(args: &[String]) -> Option<String> {
+    if command_path_head(args) != "send" {
+        return None;
+    }
+    let name = match group_flag_before_separator(args) {
+        None => return None,
+        Some(name) if name.is_empty() => return None,
+        Some(name) => name,
+    };
+    Some(empty_text_line("send", &send_run(Some(&name), None)))
+}
+
+/// The group typed before a bare `--`, or `Some("")` when `--group` has
+/// no value. `None` when no `--group` was typed.
+fn group_flag_before_separator(args: &[String]) -> Option<String> {
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            return None;
+        }
+        if let Some(value) = arg.strip_prefix("--group=") {
+            return Some(value.to_string());
+        }
+        if arg == "--group" {
+            let Some(value) = rest.next() else {
+                return Some(String::new());
+            };
+            if value.starts_with('-') {
+                return Some(String::new());
+            }
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     use clap::error::ContextKind;
     let missing = context_one(err, ContextKind::InvalidArg)
@@ -5133,7 +5177,7 @@ fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     ))
 }
 
-/// clap marks a repeated value as `<WORDS>...`. The missing-argument line
+/// clap marks a repeated value as `<TEXT>...`. The missing-argument line
 /// ends in a period, so the marker would print four dots. Only the marker
 /// right after a closing `>` goes, wherever it sits in the list; `...`
 /// inside a name stays.
@@ -5904,7 +5948,7 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
 /// without `ljos` and the text.
 fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
     if text.trim().is_empty() {
-        ljos_cli::say!("{verb}: the text is empty, so run `ljos {run} \"TEXT\"`.");
+        ljos_cli::say!("{}", empty_text_line(verb, run));
         std::process::exit(USAGE_STATUS);
     }
 }
@@ -13305,7 +13349,7 @@ mod usage_hint {
     #[test]
     fn only_the_repeat_marker_after_a_name_is_dropped() {
         let _env_read = crate::test_env_read_lock();
-        assert_eq!(drop_repeat_marker("<WORDS>..."), "<WORDS>");
+        assert_eq!(drop_repeat_marker("<TEXT>..."), "<TEXT>");
         assert_eq!(drop_repeat_marker("<ID>, <TEXT>..."), "<ID>, <TEXT>");
         assert_eq!(
             drop_repeat_marker("<IDS>..., --out <OUT>"),

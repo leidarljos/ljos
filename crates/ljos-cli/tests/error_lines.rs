@@ -124,6 +124,35 @@ fn one_line(bytes: &[u8]) -> String {
     lines.into_iter().next().unwrap()
 }
 
+/// The placeholder on the first `Arguments:` line of `ljos help VERB`.
+/// Clap prints `<TEXT>...` or `[TEXT]...`. Both come back as `<TEXT>`.
+fn help_word(home: &Home, verb: &str) -> String {
+    let out = home.run(&["help", verb], &[("LJOS_SEAT", "alice")]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let Some(index) = lines.iter().position(|line| line.trim() == "Arguments:") else {
+        panic!("ljos help {verb} has no Arguments line\n{stdout}");
+    };
+    let Some(raw) = lines.get(index + 1) else {
+        panic!("ljos help {verb} ends at Arguments\n{stdout}");
+    };
+    let trimmed = raw.trim();
+    let head = trimmed
+        .split_once("  ")
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let head = head.strip_suffix("...").unwrap_or(head);
+    let inner = head
+        .strip_prefix('<')
+        .or_else(|| head.strip_prefix('['))
+        .unwrap_or(head);
+    let inner = inner
+        .strip_suffix('>')
+        .or_else(|| inner.strip_suffix(']'))
+        .unwrap_or(inner);
+    format!("<{inner}>")
+}
+
 fn os_words(code: i32) -> String {
     let text = std::io::Error::from_raw_os_error(code).to_string();
     match text.rfind(" (os error ") {
@@ -306,15 +335,7 @@ fn a_mistyped_ticket_id_names_the_closest_ticket_on_show_note_and_finish() {
 #[test]
 fn missing_arguments_on_nested_commands_and_empty_prefer_or_policy_name_their_help() {
     let home = Home::new();
-    let cases: [(&[&str], &str); 16] = [
-        (
-            &["note"],
-            "note needs <WORDS>. `ljos note --help` lists what to pass.",
-        ),
-        (
-            &["send"],
-            "send needs <SEAT TEXT>. `ljos send --help` lists what to pass.",
-        ),
+    let cases: [(&[&str], &str); 14] = [
         (
             &["reply"],
             "reply needs <ID>, <TEXT>. `ljos reply --help` lists what to pass.",
@@ -379,6 +400,20 @@ fn missing_arguments_on_nested_commands_and_empty_prefer_or_policy_name_their_he
         assert!(out.stdout.is_empty(), "{args:?}\n{said}");
         assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
     }
+    for verb in ["note", "send"] {
+        let word = help_word(&home, verb);
+        let want = format!("{verb} needs {word}. `ljos {verb} --help` lists what to pass.");
+        let out = home.run(&[verb], &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{verb}\n{said}");
+        assert!(out.stdout.is_empty(), "{verb}\n{said}");
+        let line = one_line(&out.stderr);
+        assert!(!line.contains("WORDS"), "{verb}\n{said}");
+        if verb == "send" {
+            assert!(!line.contains("--group"), "{verb}\n{said}");
+        }
+        assert_eq!(line, want, "{verb}\n{said}");
+    }
 }
 
 #[test]
@@ -430,6 +465,9 @@ fn a_send_or_reply_with_no_text_names_the_command() {
         (&["send", "bob", " \t "][..], send),
         (&["send", "--group", "crew", ""][..], group),
         (&["send", "--group", "crew", " "][..], group),
+        (&["send", "--group", "crew"][..], group),
+        (&["send", "--group=crew"][..], group),
+        (&["send", "--interrupt", "--group", "crew"][..], group),
         (&["reply", "1", ""][..], reply),
         (&["reply", "1", " \t "][..], reply),
     ] {
@@ -1059,7 +1097,7 @@ fn invalid_flag_values_on_search_and_remember_exit_2() {
 #[test]
 fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
     let home = Home::new();
-    let cases: [(&[&str], &str, &str); 6] = [
+    let cases: [(&[&str], &str, &str); 7] = [
         (
             &["send", "bob"],
             "send: the text is empty, so run `ljos send bob \"TEXT\"`.",
@@ -1077,6 +1115,11 @@ fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
         ),
         (
             &["send", "--group", "tok_live_secret", ""],
+            "send: the text is empty, so run `ljos send --group NAME \"TEXT\"`.",
+            "tok_live_secret",
+        ),
+        (
+            &["send", "--group", "tok_live_secret"],
             "send: the text is empty, so run `ljos send --group NAME \"TEXT\"`.",
             "tok_live_secret",
         ),

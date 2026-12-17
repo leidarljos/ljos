@@ -56343,14 +56343,17 @@ fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let whole = match std::str::from_utf8(&bytes) {
-        Ok(_) => bytes.len(),
-        Err(why) if why.error_len().is_none() => why.valid_up_to(),
-        Err(why) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why)),
-    };
-    bytes.truncate(whole);
-    String::from_utf8(bytes)
-        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(why) if why.utf8_error().error_len().is_none() => {
+            let whole = why.utf8_error().valid_up_to();
+            Ok(String::from_utf8_lossy(&why.as_bytes()[..whole]).into_owned())
+        }
+        Err(why) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            why.utf8_error(),
+        )),
+    }
 }
 
 /// Publish `body` over `path` and keep the bytes appended to `pinned` after `seen`.
@@ -79886,14 +79889,49 @@ mod tests {
         )]
         std::fs::write(&path, b"* TODO a\n\xFF\n* TODO b\n").unwrap();
         let mut pinned = std::fs::File::open(&path).unwrap();
-        assert!(super::read_fd_to_string(&mut pinned).is_err());
+        let why = super::read_fd_to_string(&mut pinned).unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+        let utf8 = why
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<std::str::Utf8Error>())
+            .map(|inner| (inner.valid_up_to(), inner.error_len()));
+        assert_eq!(utf8, Some((9, Some(1))), "{why:?}");
     }
 
-    /// A write to the old file after the late copy is not on the board.
+    /// A board longer than any read chunk is read whole, from the start.
+    /// Every power-of-two offset falls inside a four-byte character.
+    /// The board ends inside a character, and the read leaves that character out.
+    /// The read starts with the cursor past the first chunk.
+    #[test]
+    fn a_long_board_of_wide_characters_reads_whole_from_the_start() {
+        use std::io::{Seek, SeekFrom};
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        let board = format!("*{}\n", "\u{1F600}".repeat(40_000));
+        let mut bytes = board.clone().into_bytes();
+        bytes.extend_from_slice(b"\xF0\x9F\x98");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, &bytes).unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        pinned.seek(SeekFrom::Start(4097)).unwrap();
+        let seen = super::read_fd_to_string(&mut pinned).unwrap();
+        assert!(
+            seen == board,
+            "read {} of {} bytes",
+            seen.len(),
+            board.len()
+        );
+    }
+
+    /// A write to the old file after the late copy is lost.
     /// A writer that still holds the old inode can append at any time.
     /// No copy can read a byte that is not there yet, so the loss stays.
     #[test]
-    fn a_write_to_the_old_file_after_the_late_copy_stays_off_the_board() {
+    fn a_write_to_the_old_file_after_the_late_copy_is_lost() {
         use std::io::Write;
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();

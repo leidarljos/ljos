@@ -226,6 +226,13 @@ pub fn not_word(typed: &str) -> String {
     shown_word(typed).map_or(String::new(), |word| format!(", not {word}"))
 }
 
+/// The sentence for an empty message.
+/// `run` is the command without `ljos` and without the text.
+#[must_use]
+pub fn empty_text_line(verb: &str, run: &str) -> String {
+    format!("{verb}: the text is empty, so run `ljos {run} \"TEXT\"`.")
+}
+
 /// The `send` run text for an empty message.
 /// A seat or a group is kept only when [`shown_ident`] takes it.
 #[must_use]
