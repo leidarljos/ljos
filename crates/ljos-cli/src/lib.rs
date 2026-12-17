@@ -56343,14 +56343,17 @@ fn read_fd_to_string(file: &mut std::fs::File) -> std::io::Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let whole = match std::str::from_utf8(&bytes) {
-        Ok(_) => bytes.len(),
-        Err(why) if why.error_len().is_none() => why.valid_up_to(),
-        Err(why) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why)),
-    };
-    bytes.truncate(whole);
-    String::from_utf8(bytes)
-        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(why) if why.utf8_error().error_len().is_none() => {
+            let whole = why.utf8_error().valid_up_to();
+            Ok(String::from_utf8_lossy(&why.as_bytes()[..whole]).into_owned())
+        }
+        Err(why) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            why.utf8_error(),
+        )),
+    }
 }
 
 /// Publish `body` over `path` and keep the bytes appended to `pinned` after `seen`.
@@ -79889,11 +79892,11 @@ mod tests {
         assert!(super::read_fd_to_string(&mut pinned).is_err());
     }
 
-    /// A write to the old file after the late copy is not on the board.
+    /// A write to the old file after the late copy is lost.
     /// A writer that still holds the old inode can append at any time.
     /// No copy can read a byte that is not there yet, so the loss stays.
     #[test]
-    fn a_write_to_the_old_file_after_the_late_copy_stays_off_the_board() {
+    fn a_write_to_the_old_file_after_the_late_copy_is_lost() {
         use std::io::Write;
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
