@@ -35,7 +35,7 @@ if [ "$1" = note ]; then
 lock = open(sys.argv[1] + ".lock", "a")
 try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
+except BlockingIOError:
     mark = os.environ.get("FAKE_VISSUE_WAITING")
     if mark:
         open(mark, "w").close()
@@ -61,6 +61,25 @@ fn flock_exclusive(file: &std::fs::File) {
         }
         let err = std::io::Error::last_os_error();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "flock: {err}");
+    }
+}
+
+/// How long a test waits for the fake vissue before it kills the fake.
+const FAKE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait for the fake, and kill it and fail if it outlives [`FAKE_WAIT`].
+fn wait_or_kill(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + FAKE_WAIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the fake did not finish after the lock was released");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -364,7 +383,7 @@ fn the_fake_vissue_waits_for_the_issues_lock() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + FAKE_WAIT;
     while !waiting.exists() {
         let early = child.try_wait().unwrap();
         assert!(
@@ -380,7 +399,7 @@ fn the_fake_vissue_waits_for_the_issues_lock() {
     let early = child.try_wait().unwrap();
     let before = std::fs::read_to_string(&board).unwrap();
     drop(held);
-    let status = child.wait().unwrap();
+    let status = wait_or_kill(&mut child);
     assert!(
         early.is_none(),
         "the fake finished while the lock was held: {early:?}"
