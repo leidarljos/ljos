@@ -1278,3 +1278,23 @@ fn a_lesson_copy_after_the_finish_separator_is_extra() {
         "{said}"
     );
 }
+
+/// A bare `--` after `--body` is no value, so clap's error stays.
+#[test]
+fn a_bare_separator_after_body_keeps_clap() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--body", "--", "title"][..],
+        &["file", "-p", "demo", "--body", "--"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains("a value is required for '--body <BODY>'"),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+}

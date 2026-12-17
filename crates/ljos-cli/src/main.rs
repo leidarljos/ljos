@@ -4862,9 +4862,14 @@ fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<St
 
 /// clap's empty invalid value: the next word was a flag, as in
 /// `ljos file -p demo --body --json title`.
+/// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
+/// error stays.
 fn dash_after_value_flag(args: &[String]) -> Option<String> {
     let at = args.windows(2).position(|pair| {
-        pair[0].starts_with("--") && !pair[0].contains('=') && pair[1].starts_with("--")
+        pair[0].starts_with("--")
+            && !pair[0].contains('=')
+            && pair[1].starts_with("--")
+            && pair[1] != "--"
     })?;
     let typed = &args[at + 1];
     let here = words_at(&command_words(args, typed));
