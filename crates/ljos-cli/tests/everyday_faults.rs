@@ -1319,3 +1319,33 @@ fn a_switch_before_body_keeps_the_joined_form() {
         );
     }
 }
+
+/// A flag with a value of its own after `--priority` means the priority
+/// was left out, so clap's error stays. A repeated `--body` is the same.
+#[test]
+fn a_value_flag_after_priority_keeps_clap() {
+    let home = Home::new();
+    for args in [
+        &["file", "-p", "demo", "--priority", "--body", "--hello", "t"][..],
+        &["file", "-p", "demo", "--priority", "--body=--hello", "t"][..],
+        &["file", "-p", "demo", "--priority", "--body", "text", "t"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains("a value is required for '--priority <PRIORITY>'"),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+    let out = home.run(&["file", "-p", "demo", "--body", "--body", "t"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        said.contains("a value is required for '--body <BODY>'"),
+        "{said}"
+    );
+}

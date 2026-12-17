@@ -4872,6 +4872,8 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
 /// `ljos file --top --body --json title`, is passed over.
 /// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
 /// error stays.
+/// So does a flag with a value of its own, as in
+/// `ljos file --priority --body text title`: the value was left out.
 fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
     let named = named.split_whitespace().next()?;
@@ -4879,7 +4881,11 @@ fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
         .windows(2)
         .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
         + 1;
-    let here = words_at(&command_words(args, &args[at]));
+    let typed = &args[at];
+    let here = words_at(&command_words(args, typed));
+    if typed.contains('=') || flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next) {
+        return None;
+    }
     dash_value_line_at(at, args, &here)
 }
 
