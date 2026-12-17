@@ -64328,21 +64328,25 @@ fn older_tag_pending(card: &Value, assignee: &str, pending: &Path) -> bool {
 }
 
 /// Unix seconds of the card's claim, if one stamp can be read.
-/// `claimed_at` is the tracker's claim time.
-/// A legacy board records it only as a `Claimed by` logbook line, so the
-/// newer of the two is the stamp when both parse.
+/// `claimed_at` is the tracker's claim time, and a card that has one is
+/// read by it alone: a `Claimed by` line may name an earlier holder, and
+/// a `claimed_at` that does not parse is no stamp.
+/// A legacy board records the claim only as a `Claimed by` logbook line,
+/// so a card with no `claimed_at` takes the latest of those.
 fn claim_stamp_secs(card: &Value) -> Option<i64> {
-    let mut newest = card["claimed_at"].as_str().and_then(reap::org_ts);
-    for entry in card["logbook"].as_array().into_iter().flatten() {
-        if !logbook_claim_line(entry) {
-            continue;
-        }
-        let Some(at) = entry["timestamp"].as_str().and_then(reap::org_ts) else {
-            continue;
-        };
-        newest = Some(newest.map_or(at, |have| have.max(at)));
+    if let Some(at) = card["claimed_at"]
+        .as_str()
+        .filter(|at| !at.trim().is_empty())
+    {
+        return reap::org_ts(at);
     }
-    newest
+    card["logbook"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| logbook_claim_line(entry))
+        .filter_map(|entry| entry["timestamp"].as_str().and_then(reap::org_ts))
+        .max()
 }
 
 /// A logbook line that records a claim, not a note or a state change.
