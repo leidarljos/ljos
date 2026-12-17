@@ -203,7 +203,10 @@ jobs:
           fi
           git config --local --list > "${{ runner.temp }}/git-config-after"
           diff -u "${{ runner.temp }}/git-config-before" "${{ runner.temp }}/git-config-after"
+      # Run unless the job was cancelled, including after a failed
+      # Workspace tests step. The check does not read the test result.
       - name: MCP tool list size
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           python3 -m venv "${{ runner.temp }}/tok"
