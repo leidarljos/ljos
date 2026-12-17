@@ -79146,12 +79146,11 @@ mod tests {
         let next =
             super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
                 .unwrap();
-        super::replace_keeping_appended(&path, next, pinned, seen.len()).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let one = text.find("- paper one").expect(&text);
-        let two = text.find("- paper two").expect(&text);
-        assert!(one < two, "{text}");
-        assert!(text.find("- Noted by ada [").unwrap() < one, "{text}");
+        super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{next}- paper one\n- paper two\n")
+        );
     }
 
     #[test]
