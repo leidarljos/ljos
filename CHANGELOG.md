@@ -10,6 +10,79 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.3.1 (2026-12-17)
+
+### Fixes
+
+- A switch after `--limit`, `--priority`, `--type`, `--kind`, `--quorum`
+  or `--deadline` keeps clap's missing-value error, as in
+  `ljos list --limit --json`.
+  An unknown word after any of them, as in `--priority --1`, gets the
+  unknown-flag line.
+  It no longer gets a joined `--flag=--word` form.
+- A tracker note that starts with a dash is read back by its text.
+  A stopped `vissue note` that landed is not written a second time.
+- The Usage and missing-argument lines of `ljos send` write
+  `<SEAT TEXT>`, and its `--help` Options line writes `--group <NAME>`,
+  as the mail hint names them.
+  The empty-message fallback names `NAME` too.
+- The seat skill matches the protocol.
+  It names `schedule` and the log mode.
+  `ljos finish` defines a deed before that word is used.
+  `ljos tracker` defines a pack before that word is used.
+  The empty-home tool list includes `ljos_schedule`.
+  `vissue-core` is 0.28.1.
+  A nested ledger file named for the id after the last slash is found.
+- The workspace links `packset-core` 0.19.3 only.
+  `packset-client` 0.19.3 already pulled that crate.
+  The direct pin was still 0.18.1.
+  `Cargo.lock` held both, so the recall check failed.
+- `cargo deny` ignores RUSTSEC-2026-0374 (`basic-toml`) and
+  RUSTSEC-2026-0173 (`proc-macro-error2`).
+  Both are unmaintained, with no release to move to, and both arrive
+  through `i18n-embed-fl` under `age` 0.11.5, which `vissue-core` 0.28.0
+  pulls in.
+- `ljos send --group NAME` with no text now says the text is empty and
+  names `ljos send --group NAME "TEXT"`.
+  `ljos note` with no words now says `note needs <TEXT>.`
+- `ljos_file` takes a title, body, tag or priority with a leading dash.
+  `ljos file` joins tags, parent, priority and scope to their flags.
+  `ljos_note` notes a text that starts with a dash.
+  `ljos note ID -- --text` notes `--text`.
+  `ljos note ID -- --` notes `--`.
+
+### Miscellaneous
+
+- A held-issue note with a `--` word is now tested on the real vissue.
+  `ljos file --encrypt` is tested to keep the title off the plain board.
+  The file reference says `--encrypt` and `--scope` need vissue 0.26.0
+  or later.
+- A test reads a long board of four-byte characters whole from the
+  start.
+  The test for a byte that is not UTF-8 checks the error kind and where
+  the bad byte sits.
+- The docs test for a stray end marker now says the block is replaced.
+- The drain order tests now see a raw-URL `remote show` or
+  `archive --remote`.
+  The failed-commit test now fails the commit itself.
+- The fake `vissue` in the seat bind test catches only
+  `BlockingIOError`.
+  The lock test stops waiting for the fake after 30 seconds, kills it
+  and fails.
+- The ljos-mcp size check runs after a passing or a failing test step.
+  An earlier failed step or a cancelled job skips it.
+- The ljos-mcp size check runs even when the workspace tests fail.
+  A cancelled job skips that step.
+- The second UTF-8 check in `read_fd_to_string`, after the bytes were
+  cut at the last whole character, is gone.
+  A board that ends inside a character still reads up to it.
+  A byte that is not UTF-8 anywhere else still fails the read.
+- `the_fake_vissue_waits_for_the_issues_lock` waits for a marker file.
+  The fake creates it when it finds the lock held.
+  The fake quotes a board path with a single quote in it.
+  The test retries `flock` when a signal interrupts it.
+
+
 ## 1.3.0 (2026-12-17)
 
 ### Features
