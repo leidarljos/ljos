@@ -1349,3 +1349,22 @@ fn a_value_flag_after_priority_keeps_clap() {
         "{said}"
     );
 }
+
+/// A misspelled flag right after `--body` names the closest flag, not the
+/// joined form.
+#[test]
+fn a_misspelled_flag_after_body_names_the_closest_flag() {
+    let home = Home::new();
+    let out = home.run(
+        &["file", "-p", "demo", "--body", "--prioritty", "A", "t"],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        one_line(&out.stderr)
+            .starts_with("ljos: file has no flag --prioritty, and the closest is --priority,"),
+        "{said}"
+    );
+}
