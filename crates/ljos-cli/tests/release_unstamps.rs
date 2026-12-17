@@ -187,7 +187,11 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
             "#!/bin/sh\necho \"claimdag $*\" >> '{log_s}'\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  release) echo gen=3 ;;\n  complete) echo done ;;\nesac\nexit 0\n"
         ),
     );
-    script(dir.path(), "deedar", "#!/bin/sh\necho 'deed-evid verified'\n");
+    script(
+        dir.path(),
+        "deedar",
+        "#!/bin/sh\necho 'deed-evid verified'\n",
+    );
     script(
         dir.path(),
         "vissue",
@@ -347,10 +351,7 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
         !calls.contains("vissue update proj-ffff -s DONE"),
         "{calls}"
     );
-    assert!(
-        calls.contains("vissue update proj-evid -s DONE"),
-        "{calls}"
-    );
+    assert!(calls.contains("vissue update proj-evid -s DONE"), "{calls}");
     assert!(
         calls.contains("vissue update proj-kkkk -s CANCELLED"),
         "{calls}"

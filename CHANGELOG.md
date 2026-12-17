@@ -10,6 +10,91 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.3.0 (2026-12-17)
+
+### Features
+
+- Add `ljos schedule` and MCP `ljos_schedule` backed by `wavesched` and
+  `vissue-core` 0.28.0 for conflict-free parallel execution waves,
+  active claim fencing, `--parallel` plans, and post-shard file scope
+  audits.
+- Add git-free RFC 9162 tracker write logging (`LJOS_TRACKER_GIT=log`,
+  aliases `async`, `rfc9162`, `sidecar`) over `stackhands/rfc9162`
+  (`.sidecar/pack`, compatible with `rfc9162-sidecar`), with
+  `ljos tracker status|log|verify|flush`, C2SP signed checkpoints,
+  periodic async batched git commits carrying `RFC9162-*` trailers,
+  `ljos sync` flush, and `ljos doctor` telemetry.
+- `ljos finish --close` and MCP `ljos_finish` (`close: true`) now
+  replace the owner-only close gate with evidence-based closing backed
+  by deed provenance, consensus ballots, and workflow checks.
+
+### Fixes
+
+- A seat line keeps a note line that a writer outside the issues lock
+  appends while the seat line replaces the board.
+- The mail words hint writes `ljos send SEAT TEXT` and
+  `ljos send --group NAME TEXT`, as the help and the how-to do.
+- The reference page names the mail words under unknown words.
+- `ljos file --body=--hello` files `--hello` as the body.
+  `ljos file --body --hello title` says to write `--body=--hello`.
+  A decision prompt that starts with a dash is filed with that title.
+- `ljos file --from rows.jsonl -- --from` now names `--from` as the
+  extra word and exits 2.
+  `ljos file` also files a title that starts with a dash.
+  `vissue create` reads the word after `--` as the title.
+  A plain title stays the words the person typed.
+- `ljos mail`, `ljos mailbox`, `ljos message` and `ljos messages` now
+  name `ljos inbox` to read mail and `ljos send` to send it.
+  They still exit 2.
+- `ljos note` and `ljos finish` drop a pending claim when the ticket is
+  `STARTED` under this conversation, the file names another tag of the
+  same seat, and the claim time is strictly newer than the file's mtime.
+  That time is `claimed_at`, or, when the card has none, the latest
+  `Claimed by` logbook line.
+  When that order cannot be read, the claim is retried.
+
+### Documentation
+
+- The help reference and the check how-to show ljos 1.2.2 in their
+  version and doctor samples.
+
+### Miscellaneous
+
+- Tests pin the joined-form line for a dash word after `--tags`,
+  `--parent` and `--priority`, and clap's error for `-p` with no value.
+- Tests pin the lines for a plain word, `-` and a second `--` after
+  `ljos file --from rows.jsonl --`.
+- The `ljos-mcp` seat-bind test no longer expects notes for two seats to
+  commit in the order sent.
+  It checks that one seat's notes keep their order.
+- The docs sample region test finds an end marker only after its begin
+  marker, so a page that lists them in the wrong order now fails it.
+- The docs version check reads the `(cached)` column of the doctor row,
+  and `scripts/ljos_version.py` sets the version in the doctor and help
+  samples.
+- The docs version check reads the cached column only after `crates.io`,
+  and the bump keeps a `v` before a version.
+  The sample generator takes the pages and marker lines of the doctor
+  and help blocks from `scripts/ljos_version.py`.
+- The drain order tests now also catch a `fetch-pack` or `clone`, and
+  the order test keys on the commit whose argv ends in `.gitattributes`.
+- The drain order tests now catch a fetch of any remote before the
+  `.gitattributes` commit, an empty `.gitattributes`, and a fetch after
+  a failed commit.
+- The drain tests now check that a drain commits `.gitattributes` before
+  its fetch.
+- The fake vissue now locks the board, as the real writer does.
+- The first-run tests now give each seat its own pack port.
+  Two seats in one test run could get the same port and then fail on
+  each other's writer.
+- The live git stall drain test now commits the tracker attributes
+  itself before the stall.
+  It no longer depends on that commit finishing inside a 1 s budget on a
+  slow runner.
+- The read-back tests now fail when the tool bound or the retry clock
+  stops capping the read.
+
+
 ## 1.2.2 (2026-12-16)
 
 ### Fixes

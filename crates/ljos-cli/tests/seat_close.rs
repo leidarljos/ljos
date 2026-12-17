@@ -239,7 +239,11 @@ impl World {
             clippy::disallowed_methods,
             reason = "writes a fixture children file that is not a git hook"
         )]
-        std::fs::write(self.children_dir.join(format!("{issue}.json")), children_json).unwrap();
+        std::fs::write(
+            self.children_dir.join(format!("{issue}.json")),
+            children_json,
+        )
+        .unwrap();
     }
 
     fn org(&self) -> String {
@@ -400,7 +404,10 @@ fn non_tty_runner_closes_regular_and_returned_tickets_with_verified_deed_and_con
     let closed = runner_finish(&w, "papers", "proj-own");
     let said = text(&closed);
     assert!(closed.status.success(), "verified runner close: {said}");
-    assert!(said.contains("closed the ticket proj-own as DONE"), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-own as DONE"),
+        "{said}"
+    );
     assert!(
         said.contains(
             "closed on verified deed deed-own1 and consensus (ship; counted papers for ship, clerk for ship)."
@@ -440,10 +447,7 @@ fn non_tty_runner_closes_regular_and_returned_tickets_with_verified_deed_and_con
         "complete: status ready\n",
     )
     .unwrap();
-    w.set_votes(
-        "proj-todo",
-        &[("papers", "ship"), ("judge:gpt-5", "ship")],
-    );
+    w.set_votes("proj-todo", &[("papers", "ship"), ("judge:gpt-5", "ship")]);
     let todo = runner_cmd(&w, &["finish", "proj-todo", "--close"])
         .env("LJOS_SEAT", "papers")
         .output()
@@ -476,7 +480,10 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     assert!(missing_deed.status.success(), "{said}");
     assert!(!said.contains("label close-unverified"), "{said}");
     assert!(said.contains("deedar create"), "{said}");
-    assert!(said.contains("ljos deed proj-nodeed --add ACCESSION"), "{said}");
+    assert!(
+        said.contains("ljos deed proj-nodeed --add ACCESSION"),
+        "{said}"
+    );
     assert!(said.contains("Nothing was written."), "{said}");
     assert_eq!(log_updates(&w, "proj-nodeed"), 0);
     assert!(w.heading("proj-nodeed").contains(":CLAIMED_BY: papers"));
@@ -488,7 +495,10 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     assert!(bad_deed.status.success(), "{said}");
     assert!(!said.contains("label close-unverified"), "{said}");
     assert!(said.contains("deedar create"), "{said}");
-    assert!(said.contains("ljos deed proj-baddeed --add ACCESSION"), "{said}");
+    assert!(
+        said.contains("ljos deed proj-baddeed --add ACCESSION"),
+        "{said}"
+    );
     assert!(said.contains("Nothing was written."), "{said}");
     assert_eq!(log_updates(&w, "proj-baddeed"), 0);
     assert!(w.heading("proj-baddeed").contains(":CLAIMED_BY: papers"));
@@ -549,10 +559,7 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
 
     // 7. Single-seat self-vote on quorum >= 2 (same seat with two session tags,
     // and canonical aliases of the closing seat).
-    w.set_votes(
-        "proj-own",
-        &[("papers", "ship"), ("papers@sess2", "ship")],
-    );
+    w.set_votes("proj-own", &[("papers", "ship"), ("papers@sess2", "ship")]);
     let self_only = runner_finish(&w, "papers", "proj-own");
     let said = text(&self_only);
     assert!(self_only.status.success(), "{said}");
@@ -594,7 +601,10 @@ fn solo_seat_roster_closes_with_one_ballot_and_verified_deed() {
     let closed = runner_finish(&w, "papers", "proj-own");
     let said = text(&closed);
     assert!(closed.status.success(), "{said}");
-    assert!(said.contains("closed the ticket proj-own as DONE"), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-own as DONE"),
+        "{said}"
+    );
     assert_eq!(log_updates(&w, "proj-own"), 1);
 }
 
@@ -721,7 +731,15 @@ fn decision_ticket_close_enforces_consensus_and_optional_deed_verification() {
     // 0 ballots -> refused even when runner=false.
     let zero = w.ljos(
         "papers",
-        &["finish", "proj-dec1", "--close", "--gen", "2", "--assignee", "papers"],
+        &[
+            "finish",
+            "proj-dec1",
+            "--close",
+            "--gen",
+            "2",
+            "--assignee",
+            "papers",
+        ],
         false,
     );
     let said = text(&zero);
@@ -735,7 +753,10 @@ fn decision_ticket_close_enforces_consensus_and_optional_deed_verification() {
     let ok = runner_finish(&w, "papers", "proj-dec1");
     let said = text(&ok);
     assert!(ok.status.success(), "{said}");
-    assert!(said.contains("closed the ticket proj-dec1 as DONE"), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-dec1 as DONE"),
+        "{said}"
+    );
     assert!(
         said.contains("closed on consensus (keep; counted papers for keep, clerk for keep)."),
         "{said}"
@@ -891,7 +912,10 @@ fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
     let no_deed_text = reply_text(&no_deed);
     assert_eq!(no_deed["result"]["isError"], true, "{no_deed_text}");
     assert!(no_deed_text.contains("deedar create"), "{no_deed_text}");
-    assert!(no_deed_text.contains("Nothing was written."), "{no_deed_text}");
+    assert!(
+        no_deed_text.contains("Nothing was written."),
+        "{no_deed_text}"
+    );
     assert_eq!(log_updates(&w, "proj-nodeed"), 0);
     assert!(w.heading("proj-nodeed").contains(":CLAIMED_BY: papers"));
 
@@ -910,7 +934,10 @@ fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
         no_votes_text.contains("ljos vote proj-else <choice>"),
         "{no_votes_text}"
     );
-    assert!(no_votes_text.contains("Nothing was written."), "{no_votes_text}");
+    assert!(
+        no_votes_text.contains("Nothing was written."),
+        "{no_votes_text}"
+    );
     assert_eq!(log_updates(&w, "proj-else"), 0);
 
     // 4. close omitted leaves ticket open and names close=true.
@@ -969,7 +996,11 @@ fn finish_close_passes_the_hook_and_unverified_close_stays_open() {
     assert!(!said.contains("label close-unverified"), "{said}");
     assert!(said.contains("deedar create"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
-    assert_eq!(log_updates(&w, "proj-clerk"), 0, "an unverified close wrote");
+    assert_eq!(
+        log_updates(&w, "proj-clerk"),
+        0,
+        "an unverified close wrote"
+    );
 
     let raw = hook_line(&w, "evidence-close-raw", "vissue close proj-clerk");
     let said = text(&raw);

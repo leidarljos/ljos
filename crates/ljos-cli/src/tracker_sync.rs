@@ -74,15 +74,14 @@ pub fn push_leftover() -> String {
 }
 
 fn allows_push() -> bool {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = crate::sidecar_log::effective_tracker_git_mode();
     !matches!(mode.as_str(), "off" | "0" | "false" | "commit")
+        && !crate::sidecar_log::is_log_mode_value(Some(&mode))
 }
 
 fn git_leaves_edits() -> bool {
     matches!(
-        std::env::var("LJOS_TRACKER_GIT")
-            .unwrap_or_default()
-            .as_str(),
+        crate::sidecar_log::effective_tracker_git_mode().as_str(),
         "off" | "0" | "false"
     )
 }
@@ -213,10 +212,14 @@ fn remote_default_branch(root: &Path, remote: &str) -> Option<String> {
             }
         }
     }
-    // Commit mode publishes nothing. The fallback asks the remote which
-    // branch HEAD names. A private remote with no credential fails at
-    // once: git does not prompt.
-    if std::env::var("LJOS_TRACKER_GIT").ok().as_deref() == Some("commit") {
+    // Commit mode (and sidecar log mode with push disabled) publishes nothing.
+    // The fallback asks the remote which branch HEAD names. A private remote
+    // with no credential fails at once: git does not prompt.
+    let mode = crate::sidecar_log::effective_tracker_git_mode();
+    if mode == "commit"
+        || (crate::sidecar_log::is_log_mode_value(Some(&mode))
+            && !crate::sidecar_log::push_enabled())
+    {
         return None;
     }
     let out = crate::git_ok_stdout(root, &["ls-remote", "--symref", remote, "HEAD"])?;
@@ -248,6 +251,7 @@ fn org_edits(root: &Path) -> OrgEdits {
             untracked: Vec::new(),
         };
     };
+    let tracked_sidecar = crate::sidecar_log::tracked_unflushed_paths(root);
     let mut edits = OrgEdits {
         count: 0,
         untracked: Vec::new(),
@@ -257,7 +261,7 @@ fn org_edits(root: &Path) -> OrgEdits {
             continue;
         };
         let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-        if !path.ends_with(".org") && !path.ends_with(".srec") {
+        if (!path.ends_with(".org") && !path.ends_with(".srec")) || tracked_sidecar.contains(path) {
             continue;
         }
         edits.count += 1;

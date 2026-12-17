@@ -88,6 +88,7 @@ A word that is not a command names the verb it was reaching for as a line that r
 - =secret keygen [--out PATH] [--force] [--enroll] [--scope NAME] [--json]= / =secret add ID LABEL [--value TEXT\vert --file PATH\vert --stdin] [--scope NAME] [--content-type MIME] [--json]= / =secret list ID [--all] [--json]= / =secret get ID LABEL [--out PATH] [--raw]= / =secret revoke ID TARGET [--reason TEXT] [--json]= / =secret rekey [ID\vert --all] [--scope NAME] [--dry-run] [--json]= / =secret compact ID [--drop-revoked] [--json]= / =secret verify [ID\vert --project NAME\vert --all] [--json]= :: Stores: tracker. Manage age identities and append-only encrypted secrets attached to tickets without rewriting earlier git blobs. Example: =ljos secret list proj-1a2b=.
 - =flow [-p PROJECT] [--window DAYS] [--json]= :: Stores: tracker, claimdag. Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health. =-p= narrows to one project, =--window= sets the lookback window in days, and =--json= prints the flow dashboard as JSON.
 - =schedule [-p PROJECT] [--workers K] [--no-group-subtrees] [--unscoped warn\vert serialize\vert project-lock] [--no-fence-active] [--infer-paths] [--repo-root DIR] [--audit ISSUE] [--json]= :: Stores: tracker, claimdag. Plan conflict-free parallel execution waves over open tickets, or audit git-touched paths under =--repo-root= against one ticket's declared =FILES= scopes with =--audit ISSUE=. =-p= narrows to one project, =--workers= caps concurrent shards per wave, =--no-group-subtrees= keeps parent subtrees ungrouped, =--unscoped= sets the clustering policy for tickets with no scopes, =--no-fence-active= skips active tracker and claim-graph hold fencing, =--infer-paths= infers scopes from existing repository paths named in a ticket's title or body when =FILES= is empty, and =--json= prints the report as JSON. With =--audit ISSUE=, exits 1 when any touched path falls outside scope.
+- =tracker status [--root DIR] [--json]= / =tracker log [--root DIR] [--path PATH] [--limit N] [--json]= / =tracker verify [--root DIR] [--path PATH] [--json]= / =tracker flush [--root DIR] [--no-push] [--no-git] [--compact] [--force] [--background] [--quiet] [--json]= :: Stores: tracker. Inspect, cryptographically verify, or flush the RFC 9162 tracker sidecar pack (=.sidecar/pack=, directly readable by =rfc9162-sidecar=). When =LJOS_TRACKER_GIT= is =log=, =async=, =rfc9162= or =sidecar=, hot-path tracker writes append content-addressed blobs and Merkle leaves to =.sidecar/pack= without spawning git, and =tracker flush= seals a C2SP signed checkpoint and batch-commits unflushed paths with =RFC9162-*= trailers. =tracker verify= checks the checkpoint signature, consistency proof, inclusion proofs, and SHA-256 blobs and exits 1 on any failure. Example: =ljos tracker status=.
 - =reopen ID= :: Stores: tracker. Put a finished or cancelled issue back to the state the close took it from, whoever closed it; a person has to be present; the close stays on the logbook with the reopen under it, and the caller does not take the claim.
 - =log --seat SEAT= :: Stores: tracker. List one seat's tracker commits. The subject is =chore(issues): ID VERB by SEAT=.
 - =usage --since YYYY-MM-DD= :: Stores: tracker. How many tracker commits each seat made from that day on.
@@ -390,6 +391,11 @@ supervise --at --cwd --exit --failures --harness --max-restarts --restart --scri
 sync --adopt --adopt-legacy --compact --dry-run --export --force --import --key
 table --add --csv --json --name --show --verbose
 timeline --json --limit
+tracker
+tracker flush --background --compact --force --json --no-git --no-push --quiet --root
+tracker log --json --limit --path --root
+tracker status --json --root
+tracker verify --json --path --root
 trust --about --why
 uninstall --all --bin-dir --dry-run --keep-programs --no-stub --purge
 unseal --drop-secrets

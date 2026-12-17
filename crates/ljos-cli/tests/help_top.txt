@@ -57,6 +57,7 @@ Tracker:
   audit        Verify cited files, transitive provenance lineage, ballots and consensus for one ticket
   flow         Show flow metrics, dependency bottlenecks, work-graph schedule and active lease health
   schedule     Plan conflict-free parallel execution waves over open tickets, or audit one ticket's touched file scope
+  tracker      Inspect, verify, or flush the RFC 9162 tracker sidecar log and batched git commits
 
 Memory:
   memory       Copy memories to a file, or bring a file from another machine into this seat

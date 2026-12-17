@@ -635,7 +635,8 @@ pub fn infer_repo_paths(title: &str, body: &str, repo_root: &Path) -> Vec<String
     let mut found = BTreeSet::new();
     for text in [title, body] {
         for raw in text.split(|c: char| {
-            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
+            c.is_whitespace()
+                || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
         }) {
             if let Some(rel) = normalize_candidate_path(raw) {
                 if repo_root.join(&rel).exists() {
@@ -651,7 +652,20 @@ fn normalize_candidate_path(raw: &str) -> Option<String> {
     let mut tok = raw.trim_matches(|c: char| {
         matches!(
             c,
-            '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '!' | '?'
+            '`' | '\''
+                | '"'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '!'
+                | '?'
         )
     });
     tok = tok.trim_end_matches('.');
@@ -998,7 +1012,12 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(root)
-            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1047,7 +1066,10 @@ mod tests {
         assert_eq!(report.waves[1].shards[0].items, vec!["demo-d".to_string()]);
 
         let rendered = render(&report);
-        assert!(rendered.contains("Schedule: total_work=10 makespan=4"), "{rendered}");
+        assert!(
+            rendered.contains("Schedule: total_work=10 makespan=4"),
+            "{rendered}"
+        );
         assert!(rendered.contains("Wave 0"), "{rendered}");
         assert!(rendered.contains("Wave 1"), "{rendered}");
     }
@@ -1137,12 +1159,14 @@ mod tests {
             .all(|w| w.holders == vec!["seat-alpha".to_string()]));
         assert_eq!(report.waves.len(), 1);
         assert_eq!(report.waves[0].shards.len(), 1);
-        assert_eq!(report.waves[0].shards[0].items, vec!["demo-free".to_string()]);
+        assert_eq!(
+            report.waves[0].shards[0].items,
+            vec!["demo-free".to_string()]
+        );
     }
 
     #[test]
     fn audit_scope_detects_out_of_scope_touched_files() {
-        let _env_read = crate::test_env_read_lock();
         let _env = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let tracker = dir.path().join("tracker");
@@ -1220,7 +1244,6 @@ mod tests {
 
     #[test]
     fn parallel_plan_omits_ordered_so_independent_children_share_wave_zero() {
-        let _env_read = crate::test_env_read_lock();
         let _env = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("tracker");

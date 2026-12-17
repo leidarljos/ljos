@@ -142,7 +142,7 @@ after upgrading seals each log whole once. An ljos from before chunks
 reads the base alone. `docs/design/atoms.md` has the layout.
 A repository with no `.ljos/sync.toml` is not synced, and the sitting and finish say nothing about it; only `ljos sync` names the missing file.
 That `ljos sync` by hand still pushes the tracker commits waiting in such a checkout, unless `LJOS_TRACKER_GIT` is `commit` or `off`, and then it says they were not pushed.
-The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `off` leaves the tracker alone.
+The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `log` (aliases `async`, `rfc9162`, `sidecar`) skips hot-path git commits, appends every tracker write to `.sidecar/pack` (using `stackhands/rfc9162` `rfc9162-log`, readable by `rfc9162-sidecar`), and periodically seals a C2SP checkpoint and batch-commits unflushed paths via `ljos tracker flush` (or `ljos sync`); `off` leaves the tracker alone.
 Tracker git runs with no terminal prompt, no askpass and ssh in batch mode, so a remote that wants a credential fails at once.
 A `core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH` already set still runs, and it must not prompt either.
 A push that fails stays queued for the next write and the end of the session.

@@ -1500,8 +1500,7 @@ mod tests {
         let plain = parse_objection("finding: cto: heading tone", "proj-z64x").unwrap();
         assert_eq!(plain.severity, Severity::Nit);
         assert_eq!(plain.text, "heading tone");
-        let wording =
-            parse_objection("finding: cto: wording: heading tone", "proj-z64x").unwrap();
+        let wording = parse_objection("finding: cto: wording: heading tone", "proj-z64x").unwrap();
         assert_eq!(wording.severity, Severity::Wording);
         assert!(parse_objection("not a finding", "x").is_none());
     }

@@ -242,6 +242,7 @@ pub mod seat_resolve;
 pub mod seat_roster;
 mod share_io;
 pub mod show_memory;
+pub mod sidecar_log;
 pub mod sitting_gate;
 pub mod slot;
 pub mod sota;
@@ -40408,13 +40409,19 @@ pub fn tracker_state(identity: &str, source: &str) -> (String, bool) {
         tracker_not_writable(path, prefix)
     };
     let base = format!("{version} root={root} prefix={prefix} from {source}");
-    let (mut state, ok) = match problem {
+    let (mut state, mut ok) = match problem {
         Some(why) => return (format!("{base}; {why}"), false),
         None => match tracker_git_drift(path) {
             Some((extra, git_ok)) => (format!("{base}; {extra}"), git_ok),
             None => (base, true),
         },
     };
+    if let Some((log_note, log_ok)) = sidecar_log::doctor_note(path) {
+        state = format!("{state}; {log_note}");
+        if !log_ok {
+            ok = false;
+        }
+    }
     if let Some(edits) = tracker_uncommitted(path) {
         state = format!("{state}; {edits}");
     }
@@ -40540,7 +40547,7 @@ fn tracker_row_beyond_drift(state: &str) -> bool {
 /// no rebuilt one sees them. Under `LJOS_TRACKER_GIT=off` ljos leaves the
 /// tracker uncommitted on purpose, and nothing is said.
 fn tracker_uncommitted(root: &Path) -> Option<String> {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return None;
     }
@@ -40548,11 +40555,12 @@ fn tracker_uncommitted(root: &Path) -> Option<String> {
         root,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
     )?;
+    let tracked_sidecar = sidecar_log::tracked_unflushed_paths(root);
     let files: Vec<&str> = status
         .lines()
         .filter_map(|line| line.get(3..))
         .map(|path| path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"'))
-        .filter(|path| path.ends_with(".org"))
+        .filter(|path| path.ends_with(".org") && !tracked_sidecar.contains(*path))
         .collect();
     let first = files.first()?;
     let more = match files.len() {
@@ -42466,6 +42474,7 @@ fn write_line_quiet(line: &str) -> bool {
             || line.contains("nothing to commit")
             || line.starts_with("tracker git: off (")
             || line.starts_with("tracker git: held for the batch")
+            || line.starts_with("tracker git: logged ")
             || (line.starts_with("tracker git: pushed ") && !line.contains("queued"));
     }
     if line.starts_with("sync:") {
@@ -45135,7 +45144,7 @@ pub fn sealed_dir_for(id: &str) -> Option<PathBuf> {
 /// paths (for example a removed `.org` or `.sealed` path) in the same commit.
 #[must_use]
 pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -45145,6 +45154,23 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
     };
     if extra_paths.is_empty() {
         return persist_tracker_file(&primary, id, verb);
+    }
+    if sidecar_log::is_log_mode() {
+        let root = sidecar_log::resolve_tracker_root(&primary);
+        let mut also = Vec::new();
+        for extra in extra_paths {
+            if let Some(rel) = rel_to_top(&root, extra) {
+                if !also.contains(&rel) {
+                    also.push(rel);
+                }
+            }
+        }
+        return sidecar_log::record_writes(
+            &primary,
+            &[(id.to_string(), verb.to_string())],
+            &also,
+            &[],
+        );
     }
     let Some(parent) = primary.parent() else {
         return format!("tracker git: {} has no directory\n", primary.display());
@@ -45166,7 +45192,7 @@ pub fn persist_sealed_issue(id: &str, verb: &str, extra_paths: &[PathBuf]) -> St
 /// name such as `Software` is the parent of every project, and listing
 /// them opens each board.
 fn persist_filed_project(project: &str, id: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -52724,8 +52750,10 @@ fn wait_for_sitting_locks(issue: &str, total: std::time::Duration) -> Result<()>
     let issue_lock = issues_lock_path(&issue_path);
     wait_for_sitting_lock(&issue_lock, "vissue lock", total)?;
 
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
-    if !matches!(mode.as_str(), "off" | "0" | "false") {
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&mode))
+    {
         let parent = issue_path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(commit_lock) = tracker_lock_path(parent) {
             wait_for_sitting_lock(&commit_lock, "tracker git lock", total)?;
@@ -54381,11 +54409,7 @@ fn verify_optional_deed(issue: &str, card: &Value) -> Result<Option<String>> {
 }
 
 /// Verify settled non-blocking consensus meeting quorum on `issue`.
-fn verify_close_consensus(
-    issue: &str,
-    card: &Value,
-    closing_seat: &str,
-) -> Result<SeatDecision> {
+fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
     let quorum = close_quorum(card);
     let (ballots, personas) = cite_ballots(issue).map_err(|why| {
         policy_label::labelled(
@@ -54896,8 +54920,9 @@ pub fn finish(
     // The ticket closes only when asked, so a blocker on it stays a blocker.
     if let Some(state) = closed_as {
         if let Some(note) = &close_note {
-            run_as("vissue", &["note", issue, note], None)
-                .with_context(|| format!("finish: could not note the close on the ticket {issue}"))?;
+            run_as("vissue", &["note", issue, note], None).with_context(|| {
+                format!("finish: could not note the close on the ticket {issue}")
+            })?;
         }
         run_as("vissue", &["update", issue, "-s", state], None)
             .with_context(|| format!("finish: could not close the ticket {issue}"))?;
@@ -54933,10 +54958,10 @@ pub fn finish(
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
     out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
-    if !matches!(
-        std::env::var("LJOS_TRACKER_GIT").ok().as_deref(),
-        Some("off" | "0" | "false")
-    ) {
+    let tracker_mode = sidecar_log::effective_tracker_git_mode();
+    if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
+        && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
+    {
         if let Ok(layout) = vissue_core::Layout::resolve(None, None) {
             maybe_gc_tracker(layout.root());
         }
@@ -56559,9 +56584,18 @@ pub fn stamp_note_seat(issue: &str) {
     if logbook_opens_with_seat(&path, issue, "noted", &seat) {
         return;
     }
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         stamp_seat_logbook(&path, issue, "noted", &seat);
+        return;
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let _ = sidecar_log::record_writes(
+            &path,
+            &[(issue.to_string(), "noted".to_string())],
+            &[],
+            &[],
+        );
         return;
     }
     let Some(dir) = path.parent() else {
@@ -57855,7 +57889,7 @@ pub fn persist_tracker(issue: &str, verb: &str) -> String {
 /// [`persist_tracker`], and `also` paths from the checkout root in the same
 /// commit. Empty `also` commits the issue file alone.
 fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -58007,7 +58041,7 @@ fn persist_tracker_paths(path: &Path, issue: &str, verb: &str, also: &[String]) 
 /// in the one commit. The subject is `chore(issues): FIRST VERB with N
 /// more by SEAT`, and the body lists every id.
 pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
@@ -58025,6 +58059,10 @@ pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
             Some((_, list)) => list.push(write),
             None => files.push((path, vec![write])),
         }
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        let (path, writes) = &files[0];
+        return sidecar_log::record_writes(path, writes, &[], &files[1..]);
     }
     let seat = tracker_seat();
     let mut also = Vec::new();
@@ -58564,7 +58602,10 @@ fn persist_tracker_writes(
     others: &[(PathBuf, Vec<(String, String)>)],
     message: Option<&str>,
 ) -> String {
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
+    }
     let (mut lock, split, carried) = if matches!(mode.as_str(), "off" | "0" | "false") {
         (None, String::new(), false)
     } else {
@@ -58868,6 +58909,9 @@ fn held_a_write_in(root: &Path) {
 /// holds the tracker, and push them as a write would. Run at the end of a
 /// session. A process that held a write also runs it at exit.
 pub fn flush_held_tracker_writes() -> String {
+    if sidecar_log::is_log_mode() {
+        return String::new();
+    }
     let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
         return String::new();
     };
@@ -58986,9 +59030,12 @@ fn persist_one_tracker_file(
     lock: Option<CommitLock>,
 ) -> String {
     sweep_tracker_temps(path);
-    let mode = std::env::var("LJOS_TRACKER_GIT").unwrap_or_default();
+    let mode = sidecar_log::effective_tracker_git_mode();
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
+    }
+    if sidecar_log::is_log_mode_value(Some(&mode)) {
+        return sidecar_log::record_writes(path, writes, also, others);
     }
     let Some(parent) = path.parent() else {
         return format!("tracker git: {} has no directory\n", path.display());
@@ -59428,7 +59475,7 @@ fn persist_one_tracker_file(
 #[must_use]
 pub fn drain_tracker_pushes() -> String {
     load_seat_env();
-    if std::env::var("LJOS_TRACKER_GIT").ok().as_deref() != Some("push") {
+    if sidecar_log::effective_tracker_git_mode() != "push" {
         return String::new();
     }
     let Some(root) = std::env::var_os("VISSUE_ROOT")

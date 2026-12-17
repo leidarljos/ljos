@@ -924,7 +924,11 @@ fn a_close_prints_the_learn_line_when_the_ballot_read_runs_out_of_time() {
         "claimdag",
         "#!/bin/sh\ncase \"$1\" in\n  get|complete|release|claim) exec sleep 30 ;;\nesac\nexit 0\n",
     );
-    script(dir.path(), "deedar", "#!/bin/sh\necho 'deed-uqy6 verified'\n");
+    script(
+        dir.path(),
+        "deedar",
+        "#!/bin/sh\necho 'deed-uqy6 verified'\n",
+    );
     let vote_once = dir.path().join("voted");
     script(
         dir.path(),

@@ -211,6 +211,81 @@ enum MemCmd {
 }
 
 #[derive(Subcommand)]
+enum TrackerCmd {
+    /// Show the RFC 9162 sidecar pack status, checkpoint state, and pending unflushed writes.
+    ///
+    /// Example: `ljos tracker status`
+    Status {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Print the status report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recent tracker writes recorded in the RFC 9162 sidecar pack (`.sidecar/pack`).
+    ///
+    /// Example: `ljos tracker log -n 20`
+    Log {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Filter to entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Maximum number of recent entries to print (0 for all).
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+        /// Print entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the C2SP checkpoint signature, RFC 9162 consistency and inclusion proofs, and SHA-256 blobs.
+    ///
+    /// Example: `ljos tracker verify`
+    Verify {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Verify only entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Print the verification report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seal the RFC 9162 sidecar, sign a C2SP checkpoint, and batch-commit unflushed writes to git.
+    ///
+    /// Example: `ljos tracker flush`
+    Flush {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Commit without pushing even when a safe remote exists.
+        #[arg(long)]
+        no_push: bool,
+        /// Seal and checkpoint the sidecar without creating a git commit.
+        #[arg(long)]
+        no_git: bool,
+        /// Compact `.sidecar/pack` after sealing.
+        #[arg(long)]
+        compact: bool,
+        /// Seal and checkpoint even when no unflushed tracker paths are pending.
+        #[arg(long)]
+        force: bool,
+        /// Non-blocking lock acquisition: exit cleanly if another flush is already running.
+        #[arg(long)]
+        background: bool,
+        /// Suppress stdout output on success.
+        #[arg(long)]
+        quiet: bool,
+        /// Print the flush report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretCmd {
     /// Generate an age identity keypair for encrypting tickets and attached secrets.
     ///
@@ -3406,6 +3481,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, verify, or flush the RFC 9162 tracker sidecar log and batched git commits.
+    ///
+    /// When `LJOS_TRACKER_GIT=log` (or `async`, `rfc9162`, `sidecar`), tracker
+    /// mutations append to `.sidecar/pack` (readable by `rfc9162-sidecar`) with
+    /// zero hot-path git subprocesses, and periodically seal a C2SP checkpoint
+    /// and batch-commit unflushed paths into one git commit with `RFC9162-*`
+    /// trailers.
+    ///
+    /// Example: `ljos tracker status`
+    Tracker {
+        #[command(subcommand)]
+        cmd: TrackerCmd,
+    },
     /// Record that one due review was graded.
     ///
     /// The memory counts as recalled, unless `--lapsed` says the review was missed.
@@ -6410,6 +6498,7 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
             | Cmd::Schedule { .. }
+            | Cmd::Tracker { .. }
             | Cmd::Init { .. }
             | Cmd::Seal { .. }
             | Cmd::Unseal { .. }
@@ -6624,6 +6713,9 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
         | Cmd::Schedule { .. }
+        | Cmd::Tracker {
+            cmd: TrackerCmd::Status { .. } | TrackerCmd::Log { .. } | TrackerCmd::Verify { .. },
+        }
         | Cmd::Secret {
             cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
         }
@@ -7631,6 +7723,7 @@ fn run_command() -> Result<()> {
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
         | Cmd::Schedule { .. }
+        | Cmd::Tracker { .. }
         | Cmd::Init { .. }
         | Cmd::Seal { .. }
         | Cmd::Unseal { .. }
@@ -11065,6 +11158,76 @@ fn run_command() -> Result<()> {
                 }
             }
         }
+        Cmd::Tracker { cmd } => match cmd {
+            TrackerCmd::Status { root, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let st = ljos_cli::sidecar_log::status(&resolved)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_status(&st));
+                }
+            }
+            TrackerCmd::Log {
+                root,
+                path,
+                limit,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let entries = ljos_cli::sidecar_log::read_log(&resolved, path.as_deref(), limit)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_log(&entries));
+                }
+            }
+            TrackerCmd::Verify { root, path, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let report = ljos_cli::sidecar_log::verify(&resolved, path.as_deref())?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_verify(&report));
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            }
+            TrackerCmd::Flush {
+                root,
+                no_push,
+                no_git,
+                compact,
+                force,
+                background,
+                quiet,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let opts = ljos_cli::sidecar_log::FlushOptions {
+                    push: !no_push && ljos_cli::sidecar_log::push_enabled(),
+                    compact,
+                    force,
+                    background,
+                    no_git,
+                };
+                let report = ljos_cli::sidecar_log::flush_tracker_log(&resolved, opts)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else if !quiet {
+                    ljos_cli::emit!("{}", report.message);
+                }
+            }
+        },
 
         Cmd::Graded { id, lapsed } => {
             let v = graded(&id, !lapsed)?;

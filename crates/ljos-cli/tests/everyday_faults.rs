@@ -734,7 +734,10 @@ fn a_close_without_a_verified_deed_names_deedar_and_deed() {
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("label close-unverified"), "{err}");
     assert!(err.contains("deedar create"), "{err}");
-    assert!(err.contains("`ljos deed demo-aaaa --add ACCESSION`"), "{err}");
+    assert!(
+        err.contains("`ljos deed demo-aaaa --add ACCESSION`"),
+        "{err}"
+    );
     assert!(err.contains("`ljos finish demo-aaaa --close`"), "{err}");
     assert!(err.contains("Nothing was written."), "{err}");
 }

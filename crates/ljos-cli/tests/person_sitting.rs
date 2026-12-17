@@ -224,7 +224,10 @@ fn a_terminal_close_ignores_agent_write_log_and_completes_agent_held_ticket() {
             log.display()
         ),
     );
-    script(&bin.join("deedar"), "#!/bin/sh\necho 'deed-c0q8 verified'\n");
+    script(
+        &bin.join("deedar"),
+        "#!/bin/sh\necho 'deed-c0q8 verified'\n",
+    );
     script(
         &bin.join("vissue"),
         &format!(

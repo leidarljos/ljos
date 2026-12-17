@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.2"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -23,15 +23,18 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "net
 anyhow = "1"
 capnp = "0.27"
 clap = { version = "4", features = ["derive", "env"] }
-packset-client = "0.18.1"
+packset-client = "0.19.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 which = "7"
-vissue-core = { path = "../vissue/crates/vissue-core" }
-wavesched = { path = "../wavesched", features = ["serde"] }
+vissue-core = { version = "0.28.0", git = "https://github.com/leidarljos/vissue.git", tag = "v0.28.0" }
+wavesched = { version = "0.1.1", git = "https://github.com/leidarljos/wavesched.git", tag = "v0.1.1", features = ["serde"] }
+rfc9162 = "0.14.1"
+rfc9162-tiles = "0.14.1"
+rfc9162-log = "0.14.1"
 # [[[cog import ljos_version as v; v.lines('ljos = {{ path = "crates/ljos-cli", version = "{version}" }}')]]]
-ljos = { path = "crates/ljos-cli", version = "1.2.2" }
+ljos = { path = "crates/ljos-cli", version = "1.3.0" }
 # [[[end]]]
 
 # `clippy.toml` lists the calls that put a file at a path or start a

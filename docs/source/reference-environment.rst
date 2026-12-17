@@ -23,7 +23,7 @@ Variable                                                    Read by
 ``LJOS_MCP_TOOLS``                                          the tools ``ljos-mcp`` lists; unset, the core set (see :doc:`MCP tools <reference-mcp>`); ``all`` lists every tool; else names split on commas or spaces
 ``LJOS_HUD_BIN``                                            path to ``ljos-hud``; else sibling of ``ljos``, then PATH
 ``LJOS_HUD_SOCKET``                                         summon socket; else ``$XDG_RUNTIME_DIR/ljos/hud.sock``
-``LJOS_TRACKER_GIT``                                        ``commit`` commits the ticket's ``issues.org``, and the sitting's and finish's sealed sync log, without pushing; ``off`` skips the commit and push, and the sync in passing; unset, commit and push. A landed commit or push is not printed. A refusal is one sentence. ``--verbose`` prints the lines. ``ljos sync`` by hand always pushes
+``LJOS_TRACKER_GIT``                                        ``log`` (aliases ``async``, ``rfc9162``, ``sidecar``) skips hot-path git commits and appends each write to an authenticated RFC 9162 sidecar pack (``.sidecar/pack``, compatible with ``rfc9162-sidecar``), periodically sealing a C2SP checkpoint and batch-committing unflushed paths via ``ljos tracker flush``; ``commit`` commits the ticket's ``issues.org``, and the sitting's and finish's sealed sync log, without pushing; ``off`` skips the commit and push, and the sync in passing; unset, commit and push. A landed commit or push is not printed. A refusal is one sentence. ``--verbose`` prints the lines. ``ljos sync`` by hand always pushes
 ``LJOS_TRACKER_PUSH_WAIT``                                  seconds the tracker push after a claim or finish waits; 5 when unset
 ``LJOS_TRACKER_BATCH_SECS``                                 seconds between tracker commits for notes. A plain note within that time of the checkout's last tracker commit stays on disk and on the pending list. The first note after it, any other tracker write, a push, the exit of the process that held it or the end of the session commits the held notes in one commit that names them. A claim, a ballot or a finish never waits. 60 when unset, ``0`` commits every write
 ``LJOS_TRACKER_SPLIT_BYTES``                                an ``issues.org`` at least this many bytes is split into one file per issue under ``issues/`` on its next tracker write, as ``vissue migrate-ledger`` does, in one commit with every issue file. That split also migrates every unsplit sibling board under the same prefix, in the same commit. A split whose commit does not land is rolled back; when another write lands in ``issues/`` first, the failed split is kept and waits for a later commit. Later writes append to that issue's file and commit it alone; ``issues.org`` stays as it was at the split. 1048576 when unset, ``0`` never splits
@@ -91,6 +91,7 @@ ljos.toml keys
 - ``runner`` ([panel]) default unset
 - ``skip`` ([git_hooks]) default /tmp, /var/tmp, /dev/shm
 - ``template`` ([panel]) default unset
+- ``tracker_git`` (the top of the file) default push
 
 
 LJOS variables
@@ -215,7 +216,12 @@ LJOS variables
 - ``LJOS_TRACKER_DIR`` default unset
 - ``LJOS_TRACKER_GC_BYTES`` default 33554432 bytes
 - ``LJOS_TRACKER_GIT`` default push
+- ``LJOS_TRACKER_GIT_INTERVAL_SECS`` default 300 seconds
+- ``LJOS_TRACKER_GIT_MAX_WRITES`` default 25 writes
+- ``LJOS_TRACKER_GIT_NO_SPAWN`` default unset
+- ``LJOS_TRACKER_GIT_PUSH`` default 1
 - ``LJOS_TRACKER_LOCK_WAIT`` default 20 seconds
+- ``LJOS_TRACKER_LOG_KEY`` default unset
 - ``LJOS_TRACKER_PUSH_WAIT`` default 5 seconds
 - ``LJOS_TRACKER_REMOTE`` default unset
 - ``LJOS_TRACKER_SEARCH`` default unset

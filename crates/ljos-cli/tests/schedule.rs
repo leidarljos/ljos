@@ -19,7 +19,12 @@ fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -126,10 +131,7 @@ fn call_mcp_schedule(
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "ljos-mcp failed: {stdout}\n{stderr}"
-    );
+    assert!(out.status.success(), "ljos-mcp failed: {stdout}\n{stderr}");
     stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -243,7 +245,11 @@ fn ljos_schedule_json_infer_paths_and_scope_audit() {
     assert!(out.status.success(), "{stdout}\n{stderr}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(doc["waves"].as_array().unwrap().len(), 2, "{doc}");
-    assert_eq!(doc["waves"][0]["shards"].as_array().unwrap().len(), 2, "{doc}");
+    assert_eq!(
+        doc["waves"][0]["shards"].as_array().unwrap().len(),
+        2,
+        "{doc}"
+    );
     assert_eq!(doc["inferred_issues"], serde_json::json!([t2]), "{doc}");
     assert_eq!(doc["cpm"]["total_work"], 5, "{doc}");
     assert_eq!(doc["cpm"]["makespan"], 3, "{doc}");
@@ -311,7 +317,11 @@ fn ljos_schedule_json_infer_paths_and_scope_audit() {
         .expect("structured text");
     let mcp_doc: serde_json::Value = serde_json::from_str(plan_text).unwrap();
     assert_eq!(mcp_doc["waves"].as_array().unwrap().len(), 2, "{mcp_doc}");
-    assert_eq!(mcp_doc["inferred_issues"], serde_json::json!([t2]), "{mcp_doc}");
+    assert_eq!(
+        mcp_doc["inferred_issues"],
+        serde_json::json!([t2]),
+        "{mcp_doc}"
+    );
 
     let mcp_audit = call_mcp_schedule(
         dir.path(),
@@ -416,5 +426,9 @@ fn sitting_plan_parallel_omits_ordered_and_allows_wave_zero_parallelism() {
     assert!(sched.status.success(), "{s_out}\n{s_err}");
     let doc: serde_json::Value = serde_json::from_str(&s_out).unwrap();
     assert_eq!(doc["waves"].as_array().unwrap().len(), 1, "{doc}");
-    assert_eq!(doc["waves"][0]["shards"].as_array().unwrap().len(), 3, "{doc}");
+    assert_eq!(
+        doc["waves"][0]["shards"].as_array().unwrap().len(),
+        3,
+        "{doc}"
+    );
 }
