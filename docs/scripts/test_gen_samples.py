@@ -106,6 +106,11 @@ class ReplaceRegionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             replace_region(f"{self.BEGIN}\nold\n", self.BEGIN, self.END, "new\n")
 
+    def test_an_end_with_no_begin_is_missing(self) -> None:
+        text = f"#+title: Check\n\nProse above the sample.\n{self.END}\ntail\n"
+        with self.assertRaises(SystemExit):
+            replace_region(text, self.BEGIN, self.END, "new\n")
+
 
 class VersionRegionsTests(unittest.TestCase):
     def test_the_docs_hold_four_version_blocks(self) -> None:
