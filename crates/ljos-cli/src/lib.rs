@@ -73559,7 +73559,9 @@ mod tests {
     }
 
     /// A value is joined to its flag and the title follows `--`, so a word
-    /// that starts with a dash reaches `vissue create` as written.
+    /// that starts with a dash reaches `vissue create` as written. It pins
+    /// the argv only, and `--encrypt` and `--scope` need vissue 0.26.0 or
+    /// later.
     #[test]
     fn create_argv_joins_each_free_text_value_to_its_flag() {
         let _env_read = crate::test_env_read_lock();

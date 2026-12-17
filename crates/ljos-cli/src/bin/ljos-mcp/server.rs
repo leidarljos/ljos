@@ -1285,9 +1285,11 @@ pub struct FileArgs {
     #[serde(default)]
     pub options: Vec<String>,
     /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+    /// Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub encrypt: bool,
     /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
+    /// Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -2365,8 +2367,8 @@ fn habitat_as(bin: &str, args: &[&str], identity: Option<&str>) -> Result<Json<S
 ///
 /// A value the caller wrote is joined to its flag, and the title follows
 /// `--`, so a word that starts with a dash reaches `ljos file` as written,
-/// as `ljos file` hands it on to vissue. The project and the type are checked
-/// names, so they stay apart.
+/// as `ljos file` hands it on to vissue. The type was settled before this
+/// call, and `ljos file` checks the project name, so those two stay apart.
 fn file_argv(args: FileArgs, kind: Option<String>) -> Vec<String> {
     let checked = kind.is_some();
     let mut argv: Vec<String> = vec!["file".into()];

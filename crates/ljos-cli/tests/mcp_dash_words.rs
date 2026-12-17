@@ -1,6 +1,7 @@
 //! `ljos_file` and `ljos_note` hand a word that starts with a dash to
 //! `ljos` as written, and `ljos note` hands it on to vissue the same way.
 //! These tests run the real `vissue` on a git tracker in commit mode.
+//! They also run a note on a held issue.
 
 ljos_test_boot::harness!();
 
@@ -114,4 +115,36 @@ fn the_mcp_note_tool_notes_a_text_that_is_the_separator() {
     assert_eq!(world.commits(), before + 1, "{text}");
     let org = board(&world);
     assert!(noted(&org, "--"), "{org}\n{text}");
+}
+
+/// A hold, and a `--` that is a word of the note. The note on the held
+/// issue keeps that word.
+#[test]
+fn ljos_note_on_a_hold_keeps_a_separator_word_in_front_of_more_text() {
+    let world = World::new();
+    world.hold(ISSUE);
+    let before = world.commits();
+    let noted_it = world.ljos(&["note", "ljos-hud", "--", "--", "hello"]);
+    assert!(noted_it.status.success(), "{}", said(&noted_it));
+    assert_eq!(world.commits(), before + 1, "{}", said(&noted_it));
+    let org = board(&world);
+    assert!(
+        noted(&org, "ljos-hud -- hello"),
+        "{org}\n{}",
+        said(&noted_it)
+    );
+    assert!(!noted(&org, "ljos-hud hello"), "{org}\n{}", said(&noted_it));
+}
+
+/// A hold, and a note that is only the word `--`.
+#[test]
+fn ljos_note_on_a_hold_keeps_a_text_that_is_the_separator() {
+    let world = World::new();
+    world.hold(ISSUE);
+    let before = world.commits();
+    let noted_it = world.ljos(&["note", "--", "--"]);
+    assert!(noted_it.status.success(), "{}", said(&noted_it));
+    assert_eq!(world.commits(), before + 1, "{}", said(&noted_it));
+    let org = board(&world);
+    assert!(noted(&org, "--"), "{org}\n{}", said(&noted_it));
 }
