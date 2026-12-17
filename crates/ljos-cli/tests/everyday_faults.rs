@@ -1350,6 +1350,78 @@ fn a_value_flag_after_priority_keeps_clap() {
     );
 }
 
+/// A dash word right after `--tags`, `--parent` or `--priority` names the
+/// joined form, as it does after `--body`.
+#[test]
+fn a_dash_value_after_a_value_flag_names_the_joined_form() {
+    let home = Home::new();
+    for (flag, word) in [
+        ("--tags", "--foo"),
+        ("--parent", "--x"),
+        ("--priority", "--1"),
+        ("--tags", "--json"),
+        ("--parent", "--json"),
+        ("--priority", "--json"),
+    ] {
+        let out = home.run(&["file", "-p", "demo", flag, word, "title"], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            format!(
+                "ljos: file read {word} as a flag, so write `{flag}={word}` \
+                 to give {flag} that value."
+            ),
+            "{said}"
+        );
+    }
+}
+
+/// A flag with a value of its own after `--tags` or `--parent` means the
+/// value was left out, so clap's error stays, as it does after `--priority`.
+#[test]
+fn a_value_flag_after_tags_or_parent_keeps_clap() {
+    let home = Home::new();
+    for (named, args) in [
+        (
+            "'--tags <TAGS>'",
+            &["file", "-p", "demo", "--tags", "--priority", "A", "t"][..],
+        ),
+        (
+            "'--parent <PARENT>'",
+            &["file", "-p", "demo", "--parent", "--tags", "x", "t"][..],
+        ),
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(out.stdout.is_empty(), "{said}");
+        assert!(
+            said.contains(&format!("a value is required for {named}")),
+            "{said}"
+        );
+        assert!(!said.contains("ljos: file read"), "{said}");
+    }
+}
+
+/// clap names `--project` when `-p` has no value. No pair in the words has
+/// `--project` on its left, so there is no joined-form line for `--body`.
+#[test]
+fn a_short_project_flag_with_no_value_keeps_clap() {
+    let home = Home::new();
+    let out = home.run(&["file", "-p", "--top", "--body", "--json", "title"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(
+        said.contains("a value is required for '--project <PROJECT>'"),
+        "{said}"
+    );
+    assert!(!said.contains("ljos: file read"), "{said}");
+    assert!(!said.contains("--body=--json"), "{said}");
+}
+
 /// A misspelled flag right after `--body` names the closest flag, not the
 /// joined form.
 #[test]
