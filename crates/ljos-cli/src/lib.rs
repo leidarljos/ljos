@@ -111516,8 +111516,8 @@ lesson, due yesterday, seat ada
     }
 
     /// Build the deedar commit in `.github/sibling-pin` and import a bag
-    /// `on_finish` wrote. The export is then reduced to what deedar on main leaves:
-    /// one-line link files, no `sources`, no `bytes/`. Finish has to put
+    /// `on_finish` wrote. The export is then reduced to what deedar 0.5.0
+    /// and older leave: one-line link files, no `sources`, no `bytes/`. Finish has to put
     /// the digest form back, including a tab-separated `sources` line for
     /// a carried deed made from one this bag does not carry. A missing
     /// binary is a failure. The test does not skip.
@@ -111717,9 +111717,9 @@ lesson, due yesterday, seat ada
         assert!(box_paths.is_empty());
         assert!(!root.join(".ljos").join("deeds").exists());
         cloud::ensure_cloud_guard_rules().unwrap_or_else(|e| panic!("cloud guard: {e:#}"));
-        // deedar on main writes the store's one-line link and no sources
-        // or bytes/. This stands in for that export so finish has to
-        // write the digest form itself.
+        // deedar 0.5.0 and older write the store's one-line link and no
+        // sources or bytes/. This stands in for that export so finish has
+        // to write the digest form itself.
         let wrap_dir = dir.path().join("wrap");
         std::fs::create_dir_all(&wrap_dir).unwrap();
         let real = bin_dir.join("deedar");
