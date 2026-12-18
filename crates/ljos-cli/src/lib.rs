@@ -47348,10 +47348,29 @@ fn held_from_records_in(
     newest_record_in(holders, dir, chain, seat, graph, &|_| true).map(|(node, _)| node)
 }
 
-/// A hold for this seat, without reading a conversation id or a runner
-/// variable. A protected push uses this so those marks are not a seat.
-#[must_use]
-pub fn seat_held_issue() -> Option<String> {
+/// Live holds filed under this conversation's holder, newest first.
+///
+/// No process-ancestry match, and no bare-seat record beside a tagged
+/// holder. When [`holder_name`] is the bare seat, a bare-seat hold is
+/// included. A pre-push check with no Cursor conversation id walks this
+/// list, so a Codex, OpenCode, Claude, or `LJOS_SESSION_ID` holder does
+/// not take a newer bare-seat hold.
+pub(crate) fn own_held_issues() -> Vec<(String, Hold)> {
+    records_in(
+        &[holder_name()],
+        &runtime_dir(),
+        &[],
+        &seat_name(),
+        &claim_graph_scope(),
+        &hold_alive,
+    )
+}
+
+/// Every live hold for this seat, newest first, with no conversation id
+/// and no process-ancestry match. [`seat_held_issue`] is the newest of
+/// these. A tagged holder also sees the bare seat's holds. A pre-push
+/// check walks [`own_held_issues`] or [`live_held_issues`] instead.
+pub(crate) fn seat_held_issues() -> Vec<(String, Hold)> {
     let seat = seat_name();
     let own = holder_name();
     let mut holders = vec![own];
@@ -47366,9 +47385,17 @@ pub fn seat_held_issue() -> Option<String> {
         &claim_graph_scope(),
         &hold_alive,
     )
-    .into_iter()
-    .next()
-    .map(|(issue, _)| issue)
+}
+
+/// A hold for this seat, without reading a conversation id or a runner
+/// variable. The local guard uses the newest of these. A pre-push check
+/// uses [`own_held_issues`] or [`live_held_issues`].
+#[must_use]
+pub fn seat_held_issue() -> Option<String> {
+    seat_held_issues()
+        .into_iter()
+        .next()
+        .map(|(issue, _)| issue)
 }
 
 /// The candidates this conversation holds, newest first, only while the
