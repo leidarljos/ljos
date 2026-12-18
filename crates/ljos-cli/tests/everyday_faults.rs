@@ -2073,3 +2073,37 @@ fn a_closest_line_keeps_a_short_cluster_whole() {
         assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
     }
 }
+
+/// Only a flag that takes the next word counts as the flag before a dash
+/// word.
+/// After a value joined with `=`, or after a switch, the closest line
+/// stays, and a switch gets no joined form.
+#[test]
+fn a_joined_value_or_a_switch_before_a_dash_word_keeps_the_closest_line() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["list", "--limit=5", "--hello"],
+            "ljos: list has no flag --hello, and the closest is --help, \
+             so run `ljos list --limit=<value> --help`.",
+        ),
+        (
+            &["list", "--json", "--hello"],
+            "ljos: list has no flag --hello, and the closest is --help, \
+             so run `ljos list --json --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "--top", "--hello", "t"],
+            "ljos: file has no flag --hello, and the closest is --help, \
+             so run `ljos file -p <value> --top --help <value>`.",
+        ),
+    ];
+    for (args, line) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+        assert!(!said.contains("=--"), "{args:?}\n{said}");
+    }
+}
