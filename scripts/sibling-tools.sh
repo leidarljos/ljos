@@ -70,9 +70,11 @@ packset_version=0.19.1
 # PACKSET_COMMIT sets that stamp so a dirty tree does not append `+`.
 packset_stamp=06c8614f
 
-# phronesis keeps no release tags. This is the commit the cargo test job
-# configured with meson and passed as PHRONESIS_DIR. Its VERSION file
-# reads 0.2.9. ljos-policyd does not print that number.
+# phronesis has release tags v0.3.0, v0.3.1 and v0.3.2, and a snapshot tag.
+# None of them is this commit, which is an ancestor of all of them. The cargo
+# test job passes it as PHRONESIS_DIR after configuring with meson.
+# ljos-policyd's own CI builds against it. Its VERSION file reads 0.2.9.
+# ljos-policyd does not print it.
 phronesis_repo=https://github.com/leidarljos/phronesis.git
 phronesis_sha=7d115de79407a54e0be5050f95107cfa08fe6277
 
