@@ -5327,11 +5327,12 @@ enum CommaBeforeAnd {
     Keep,
 }
 
-/// Join `items` with `and`. An empty list is `none`.
+/// Join `items` with `and`.
 ///
-/// Two items and the last item of a longer list share one arm. `comma`
-/// is the only difference between the project-verb sentence and the
-/// scope refusal.
+/// `comma` chooses between the two layouts of [`CommaBeforeAnd`]
+/// (`A and B` and `A, B and C` against `A, and B` and `A, B, and C`).
+/// A single item is returned as it is.
+/// An empty list is `none`.
 fn english_and(items: &[String], comma: CommaBeforeAnd) -> String {
     let before_and = match comma {
         CommaBeforeAnd::Omit => "",
