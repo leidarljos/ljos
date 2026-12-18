@@ -47179,6 +47179,41 @@ fn owner_of(chain: &[(u32, String)]) -> Option<(u32, String)> {
     shell
 }
 
+thread_local! {
+    static HOLD_CONVERSATION_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While this guard is alive, [`write_hold`] records `conversation` instead
+/// of [`cursor_conversation`]. A pending-claim retry uses it so a call bound
+/// to a thread id does not replace the conversation the receipt stored.
+/// Dropping it restores the previous override, including none.
+struct HoldConversationGuard {
+    previous: Option<String>,
+}
+
+impl HoldConversationGuard {
+    fn enter(conversation: &str) -> Self {
+        let previous =
+            HOLD_CONVERSATION_OVERRIDE.with(|slot| slot.replace(Some(conversation.to_string())));
+        Self { previous }
+    }
+}
+
+impl Drop for HoldConversationGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        HOLD_CONVERSATION_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// The conversation [`write_hold`] puts on the ninth line.
+fn hold_conversation_line() -> String {
+    HOLD_CONVERSATION_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| cursor_conversation().unwrap_or_default())
+}
+
 pub(crate) fn write_hold(actor: &str, assignee: &str, node: &str) {
     let (pid, comm) = conversation_process();
     let path = hold_record_path(actor);
@@ -47196,14 +47231,15 @@ pub(crate) fn write_hold(actor: &str, assignee: &str, node: &str) {
     // [`hold_conversation_is_ours`] compares it with the same function. With
     // both `CODEX_THREAD_ID` and `CURSOR_CONVERSATION_ID` set, the resolver
     // picks the thread id, and that hold would be refused to the conversation
-    // that wrote it.
+    // that wrote it. A pending-claim retry installs [`HoldConversationGuard`]
+    // so this line stays the conversation the receipt recorded.
     let body = format!(
         "{assignee}\n{}\n{pid}\n{comm}\n{}\n{node}\n{}\n{}\n{}\n",
         seat_name(),
         now_utc(),
         claim_graph_scope(),
         tracker_line(node),
-        cursor_conversation().unwrap_or_default()
+        hold_conversation_line()
     );
     let _ = rewrite_state_file(&path, body.as_bytes());
 }
@@ -52612,7 +52648,50 @@ fn claim_pending_path(issue: &str) -> Option<PathBuf> {
     Some(runtime_dir().join("claim-pending").join(issue))
 }
 
+/// Second line of a pending receipt that records the conversation.
+/// Absent on a legacy receipt, which is only the assignee and the reason.
+/// An empty value after the tab is a bare holder: a seat with no conversation.
+const PENDING_CONVERSATION_MARK: &str = "ljos-pending-conversation\t";
+
+/// The conversation a pending receipt recorded.
+/// [`PendingConv::Legacy`] is a file written before the mark existed.
+enum PendingConv {
+    Legacy,
+    /// Empty when the sitting that deferred the claim had no conversation.
+    Recorded(String),
+}
+
+/// The conversation mark on `text`, or [`PendingConv::Legacy`] when the
+/// file is the assignee and the reason only. `None` when it names no assignee.
+fn pending_conversation(text: &str) -> Option<PendingConv> {
+    let mut lines = text.lines();
+    let assignee = lines.next()?.trim();
+    if assignee.is_empty() {
+        return None;
+    }
+    match lines.next() {
+        Some(line) => match line.strip_prefix(PENDING_CONVERSATION_MARK) {
+            Some(id) => Some(PendingConv::Recorded(id.trim().to_string())),
+            None => Some(PendingConv::Legacy),
+        },
+        None => Some(PendingConv::Legacy),
+    }
+}
+
+fn format_pending(assignee: &str, conversation: Option<&str>, why: &str) -> String {
+    match conversation {
+        None => format!("{assignee}\n{why}\n"),
+        Some(id) => format!("{assignee}\n{PENDING_CONVERSATION_MARK}{id}\n{why}\n"),
+    }
+}
+
 /// Remember that `issue` still needs its tracker stamp under `assignee`.
+/// The first write records [`cursor_conversation`] beside the assignee, so a
+/// later retry can put that id back on the hold. A rewrite keeps that
+/// recorded conversation, including an empty one, only when the file still
+/// names this assignee: a legacy file of theirs stays legacy, and a
+/// different assignee records [`cursor_conversation`] again instead of
+/// inheriting the conversation the abandoned receipt stored.
 fn note_claim_pending(issue: &str, assignee: &str, why: &str) {
     let Some(path) = claim_pending_path(issue) else {
         return;
@@ -52621,13 +52700,167 @@ fn note_claim_pending(issue: &str, assignee: &str, why: &str) {
         return;
     };
     let _ = std::fs::create_dir_all(parent);
-    let body = format!("{assignee}\n{why}\n");
+    let preexisting = std::fs::read_to_string(&path).ok();
+    let same_assignee = preexisting.as_deref().is_some_and(|text| {
+        text.lines()
+            .next()
+            .is_some_and(|line| line.trim() == assignee.trim())
+    });
+    let recorded = if same_assignee {
+        preexisting.as_deref().and_then(pending_conversation)
+    } else {
+        None
+    };
+    let body = match recorded {
+        Some(PendingConv::Legacy) => format_pending(assignee, None, why),
+        Some(PendingConv::Recorded(id)) => format_pending(assignee, Some(&id), why),
+        None => {
+            let id = cursor_conversation().unwrap_or_default();
+            format_pending(assignee, Some(&id), why)
+        }
+    };
     let _ = rewrite_state_file(&path, body.as_bytes());
 }
 
 fn clear_claim_pending(issue: &str) {
     if let Some(path) = claim_pending_path(issue) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// What a hold file proves about the assignee a pending receipt names.
+enum HoldWitness {
+    /// No record. A legacy receipt may create one.
+    Absent,
+    /// The file is there, and its bytes do not prove this seat owns it.
+    /// Unreadable text, a pid that does not parse, or another seat's record.
+    Untouchable,
+    Open {
+        /// Ninth line of the hold. `None` when that line was never written.
+        /// `Some("")` is an explicit bare holder. A named conversation is
+        /// `Some(id)`.
+        conversation: Option<String>,
+        alive: bool,
+    },
+}
+
+/// One read of the hold `actor` left. A missing file is [`HoldWitness::Absent`].
+/// Any other failure, or a record whose seat is not this process's, is
+/// [`HoldWitness::Untouchable`]: the caller leaves both files as they were.
+/// An open record keeps an absent ninth line distinct from an empty one.
+fn hold_witness(actor: &str) -> HoldWitness {
+    let path = hold_record_path(actor);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HoldWitness::Absent,
+        Err(_) => return HoldWitness::Untouchable,
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return HoldWitness::Untouchable;
+    };
+    let Some(hold) = hold_from_text(&text) else {
+        return HoldWitness::Untouchable;
+    };
+    if canonical_seat_name(&hold.seat) != canonical_seat_name(&seat_name()) {
+        return HoldWitness::Untouchable;
+    }
+    let conversation = text.lines().nth(8).map(str::trim).map(ToString::to_string);
+    HoldWitness::Open {
+        conversation,
+        alive: hold_alive(&hold),
+    }
+}
+
+/// [`read_hold`] over text already in hand, so a bad record is not read twice.
+fn hold_from_text(text: &str) -> Option<Hold> {
+    let mut lines = text.lines();
+    Some(Hold {
+        assignee: lines.next()?.to_string(),
+        seat: lines.next()?.to_string(),
+        pid: lines.next()?.trim().parse().ok()?,
+        comm: lines.next()?.to_string(),
+        since: lines.next()?.to_string(),
+    })
+}
+
+/// Session ids this process carries, including a thread id [`session_choice`]
+/// would pick, the conversation id [`cursor_conversation`] keeps, and the
+/// id [`call_conversation_now`] holds for an in-process call.
+/// A bound call hides the environment from [`sessions_for`], so this reads
+/// the process environment as well as the bound id. An MCP finish runs in
+/// this process with the call's thread on [`call_conversation_now`] and
+/// nothing in [`call_cursor_conversation`].
+fn our_session_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: String| {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    for (_, id) in own_stamped_sessions() {
+        push(id);
+    }
+    if let Some(id) = call_cursor_conversation() {
+        push(id);
+    }
+    if let Some(id) = call_conversation_now() {
+        push(id);
+    }
+    if let Some(id) = cursor_conversation() {
+        push(id);
+    }
+    ids
+}
+
+/// Whether `hold_conv` and `target` are one conversation of this process.
+/// A thread id and the conversation id are one owner when this process
+/// carries both. An empty id is not that other id.
+fn same_process_conversation(hold_conv: &str, target: &str) -> bool {
+    if hold_conv == target {
+        return true;
+    }
+    if hold_conv.is_empty() || target.is_empty() {
+        return false;
+    }
+    let ours = our_session_ids();
+    ours.iter().any(|id| id == hold_conv) && ours.iter().any(|id| id == target)
+}
+
+/// A live hold this retry must not rewrite.
+/// `hold_conv` is `None` when the ninth line is absent and `Some("")` when
+/// that line is present and empty. A live bare hold is not given a
+/// non-empty conversation. A non-empty `target` this process does not
+/// carry is refused against any live hold. A conversation this process
+/// does not carry is another conversation, even when the receipt names
+/// that same line: refreshing the hold would retarget its pid. A thread
+/// id this process also carries is not another conversation.
+fn live_hold_conflicts(hold_conv: Option<&str>, target: &str) -> bool {
+    let ours = our_session_ids();
+    if !target.is_empty() && !ours.iter().any(|id| id == target) {
+        return true;
+    }
+    match hold_conv {
+        Some("") => !target.is_empty(),
+        Some(held) => {
+            if !ours.iter().any(|id| id == held) {
+                return true;
+            }
+            !same_process_conversation(held, target)
+        }
+        None => false,
+    }
+}
+
+/// The conversation a retry writes on the hold.
+/// A recorded receipt uses that id, including an empty one for a bare holder.
+/// A legacy receipt keeps a conversation the hold already names, and otherwise
+/// leaves [`write_hold`] on [`cursor_conversation`].
+fn conversation_to_keep(recorded: &PendingConv, hold_conv: Option<&str>) -> Option<String> {
+    match recorded {
+        PendingConv::Recorded(id) => Some(id.clone()),
+        PendingConv::Legacy => hold_conv
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string),
     }
 }
 
@@ -52646,6 +52879,21 @@ fn clear_claim_pending(issue: &str) {
 /// When that order cannot be read, the claim is retried.
 /// Finish releases the tracker claim on the next step, so the graph write
 /// ends with that release.
+/// Empty when a hold file is present but does not prove this seat owns it:
+/// the bytes do not decode, the pid does not parse, or the seat is another
+/// seat's. The receipt and that file stay. A missing hold is not this case.
+/// The hold actor is [`claim_holder`] of the receipt's assignee, the same
+/// name [`claim`] writes, so a legacy holder such as `inky-n9o` is read
+/// as `inky`.
+/// Empty when the hold is live and this retry would replace its
+/// conversation: the hold names a conversation this process does not
+/// carry, the hold is an explicit bare seat and the receipt names a
+/// conversation, or the receipt names a conversation this process does
+/// not carry. An absent ninth line is not a bare seat.
+/// A thread id and the conversation id this process carries are one owner.
+/// The hold keeps the conversation the receipt recorded, not the thread the
+/// call is bound to. A bare assignee recorded with an empty conversation
+/// stays bare.
 /// On success the line is the claim.
 /// On another miss the line is `claim-pending` again and the file stays.
 #[must_use]
@@ -52660,6 +52908,26 @@ pub fn retry_pending_claim(issue: &str) -> String {
     if assignee.is_empty() {
         return String::new();
     }
+    let recorded = pending_conversation(&text).unwrap_or(PendingConv::Legacy);
+    // `claim` hashes the normalized holder. A legacy name such as
+    // `inky-n9o` is `inky`, and the hold file is that actor's.
+    let holder = claim_holder(assignee).unwrap_or_else(|_| assignee.to_string());
+    let actor = work_id(&occupancy_scope(&holder, issue));
+    let (hold_conv, live) = match hold_witness(&actor) {
+        HoldWitness::Untouchable => return String::new(),
+        HoldWitness::Absent => (None, false),
+        HoldWitness::Open {
+            conversation,
+            alive,
+        } => (conversation, alive),
+    };
+    let keep = conversation_to_keep(&recorded, hold_conv.as_deref());
+    let target = keep
+        .clone()
+        .unwrap_or_else(|| cursor_conversation().unwrap_or_default());
+    if live && live_hold_conflicts(hold_conv.as_deref(), &target) {
+        return String::new();
+    }
     // One read covers the same-holder drop and the older-tag drop.
     // The other tag is dropped only when the claim stamp is newer than the file.
     if let Some(card) = tracker_show_within(issue, claim_read_left()) {
@@ -52672,7 +52940,10 @@ pub fn retry_pending_claim(issue: &str) -> String {
         tracker_verb_wait(), // already cut to any armed budget
         "pending claim wall budget",
     );
-    let claimed = claim(issue, assignee);
+    let claimed = {
+        let _kept = keep.as_deref().map(HoldConversationGuard::enter);
+        claim(issue, assignee)
+    };
     drop(bound);
     match claimed {
         Ok(said) => {
@@ -84946,6 +85217,581 @@ mod tests {
         .unwrap();
         assert!(open_child_close_refusal("demo-p001").is_none());
         super::PERSON_AT_TERMINAL.with(|p| p.set(false));
+    }
+
+    const PENDING_CURSOR: &str = "conv-owner-aaaa-1111";
+    const PENDING_THREAD: &str = "thread-owner-cccc-3333";
+    const PENDING_OTHER: &str = "conv-other-bbbb-2222";
+
+    struct PendingRetry {
+        _bins: super::PathGuard,
+    }
+
+    impl Drop for PendingRetry {
+        fn drop(&mut self) {
+            super::rebind_call_conversation(super::CallConversation::Unbound);
+        }
+    }
+
+    /// Claim-graph and tracker stubs, and a private runtime directory.
+    /// The caller holds [`env_guard`].
+    fn arm_pending_retry(scratch: &std::path::Path) -> PendingRetry {
+        let root = scratch.join("tracker");
+        std::fs::create_dir_all(root.join("Software")).unwrap();
+        let bin = scratch.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(
+            &bin.join("claimdag"),
+            "#!/bin/sh\nprintf '%s\\n' claimed-for-test\nexit 0\n",
+        )
+        .unwrap();
+        crate::install_executable(&bin.join("vissue"), "#!/bin/sh\nexit 1\n").unwrap();
+        let run = scratch.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        // SAFETY: the calling test holds env_guard for this thread.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::set_var("LJOS_SEAT", "saddle");
+            std::env::set_var("CURSOR_AGENT", "1");
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+            std::env::remove_var("CLAIMDAG_DIR");
+            std::env::remove_var("LJOS_HOLD");
+            std::env::remove_var("LJOS_SESSION_ID");
+            std::env::remove_var("CODEX_THREAD_ID");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        }
+        super::clear_bound_call_seat();
+        super::rebind_call_conversation(super::CallConversation::Unbound);
+        super::disarm_wall();
+        super::PERSON_AT_TERMINAL.with(|cell| cell.set(false));
+        PendingRetry {
+            _bins: super::prepend_path(&bin),
+        }
+    }
+
+    fn plant_state(path: &std::path::Path, body: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn hold_ninth(actor: &str) -> Option<String> {
+        let text = std::fs::read_to_string(super::hold_record_path(actor)).ok()?;
+        text.lines().nth(8).map(str::to_string)
+    }
+
+    fn this_comm() -> (u32, String) {
+        let pid = std::process::id();
+        let comm = super::parent_and_comm(pid)
+            .map(|(_, comm)| comm)
+            .unwrap_or_default();
+        assert!(!comm.is_empty(), "this process has no command name");
+        (pid, comm)
+    }
+
+    fn assert_live_hold(body: &str) {
+        let hold = super::hold_from_text(body).expect("seeded hold does not parse");
+        assert!(super::hold_alive(&hold), "the seeded hold is not live");
+    }
+
+    /// A receipt from before the conversation line still retries, and the
+    /// hold takes the conversation this process speaks for.
+    #[test]
+    fn a_legacy_pending_conversation_retries_under_the_current_id() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4v1";
+        let pending = super::claim_pending_path(issue).unwrap();
+        plant_state(&pending, b"saddle\nthe claim graph did not answer\n");
+        let said = super::retry_pending_claim(issue);
+        assert!(said.contains("claimed-for-test"), "{said}");
+        assert!(!pending.exists(), "a legacy receipt was kept");
+        let actor = super::work_id(&super::occupancy_scope("saddle", issue));
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(PENDING_CURSOR),
+            "{said}"
+        );
+    }
+
+    /// The receipt records the conversation. A later rewrite from a call
+    /// bound to a thread id keeps that conversation, and so does the hold.
+    #[test]
+    fn a_recorded_pending_conversation_is_kept_when_a_thread_rewrites_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4v2";
+        let assignee = super::holder_for_session("saddle", PENDING_CURSOR);
+        super::note_claim_pending(issue, &assignee, "the claim graph did not answer");
+        let pending = super::claim_pending_path(issue).unwrap();
+        let recorded = std::fs::read_to_string(&pending).unwrap();
+        assert!(
+            recorded.contains(&format!("ljos-pending-conversation\t{PENDING_CURSOR}\n")),
+            "{recorded}"
+        );
+        unsafe { std::env::set_var("CODEX_THREAD_ID", PENDING_THREAD) };
+        super::rebind_call_conversation(super::CallConversation::Named(PENDING_THREAD.to_string()));
+        super::note_claim_pending(issue, &assignee, "the tracker timed out");
+        let rewritten = std::fs::read_to_string(&pending).unwrap();
+        assert!(
+            rewritten.contains(&format!("ljos-pending-conversation\t{PENDING_CURSOR}\n")),
+            "a thread-bound rewrite replaced the conversation:\n{rewritten}"
+        );
+        assert!(rewritten.contains("the tracker timed out"), "{rewritten}");
+        assert!(!rewritten.contains(PENDING_THREAD), "{rewritten}");
+        let said = super::retry_pending_claim(issue);
+        assert!(said.contains("claimed-for-test"), "{said}");
+        assert!(!pending.exists(), "the recorded receipt was kept");
+        let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(PENDING_CURSOR),
+            "{said}"
+        );
+    }
+
+    /// The assignee tag is the thread id `session_choice` prefers, and the
+    /// call is bound to that thread, so `cursor_conversation` is the thread.
+    /// The receipt's conversation is the original id. The hold is live, so
+    /// the two ids have to be one owner or the retry stops, and the hold
+    /// keeps the original id.
+    #[test]
+    fn a_same_owner_pending_conversation_survives_the_thread_id() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe {
+            std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR);
+            std::env::set_var("CODEX_THREAD_ID", PENDING_THREAD);
+        }
+        assert_eq!(
+            super::resolve_conversation(),
+            Some((PENDING_THREAD.to_string(), "CODEX_THREAD_ID".to_string()))
+        );
+        assert_eq!(
+            super::cursor_conversation().as_deref(),
+            Some(PENDING_CURSOR)
+        );
+        let issue = "demo-l4v3";
+        let assignee = super::holder_for_session("saddle", PENDING_THREAD);
+        assert_ne!(
+            assignee,
+            super::holder_for_session("saddle", PENDING_CURSOR)
+        );
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = format!(
+            "{assignee}\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&pending, receipt.as_bytes());
+        let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+        let hold = super::hold_record_path(&actor);
+        let (pid, comm) = this_comm();
+        let seeded = format!(
+            "{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{PENDING_THREAD}\n"
+        );
+        assert_live_hold(&seeded);
+        plant_state(&hold, seeded.as_bytes());
+        super::rebind_call_conversation(super::CallConversation::Named(PENDING_THREAD.to_string()));
+        assert_eq!(
+            super::cursor_conversation().as_deref(),
+            Some(PENDING_THREAD)
+        );
+        let ids = super::our_session_ids();
+        assert!(
+            ids.iter().any(|id| id == PENDING_CURSOR) && ids.iter().any(|id| id == PENDING_THREAD),
+            "this process does not carry both ids: {ids:?}"
+        );
+        let said = super::retry_pending_claim(issue);
+        assert!(
+            said.contains("claimed-for-test"),
+            "the same owner was stranded: {said}"
+        );
+        assert!(!pending.exists(), "the same owner's receipt was kept");
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(PENDING_CURSOR),
+            "the hold kept the thread id:\n{}",
+            std::fs::read_to_string(&hold).unwrap_or_default()
+        );
+    }
+
+    /// A live hold that names another conversation stays byte for byte,
+    /// receipt included.
+    #[test]
+    fn a_conflicting_pending_conversation_does_not_rewrite_a_live_hold() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4v4";
+        let assignee = super::holder_for_session("saddle", PENDING_CURSOR);
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = format!(
+            "{assignee}\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&pending, receipt.as_bytes());
+        let pid = std::process::id();
+        let comm = super::parent_and_comm(pid)
+            .map(|(_, comm)| comm)
+            .unwrap_or_default();
+        assert!(!comm.is_empty(), "this process has no command name");
+        let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+        let hold = super::hold_record_path(&actor);
+        let body = format!(
+            "{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{PENDING_OTHER}\n"
+        );
+        plant_state(&hold, body.as_bytes());
+        let said = super::retry_pending_claim(issue);
+        assert_eq!(said, "", "a conflicting hold was retried: {said}");
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), receipt);
+        assert_eq!(std::fs::read_to_string(&hold).unwrap(), body);
+    }
+
+    /// A seat with no conversation stays that way when the retry is bound
+    /// to a thread id.
+    #[test]
+    fn a_bare_pending_conversation_does_not_record_a_thread_id() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        let issue = "demo-l4v5";
+        super::note_claim_pending(issue, "saddle", "the claim graph did not answer");
+        let pending = super::claim_pending_path(issue).unwrap();
+        let recorded = std::fs::read_to_string(&pending).unwrap();
+        assert!(
+            recorded.starts_with("saddle\nljos-pending-conversation\t\n"),
+            "{recorded}"
+        );
+        unsafe { std::env::set_var("CODEX_THREAD_ID", PENDING_THREAD) };
+        super::rebind_call_conversation(super::CallConversation::Named(PENDING_THREAD.to_string()));
+        assert_eq!(
+            super::cursor_conversation().as_deref(),
+            Some(PENDING_THREAD)
+        );
+        let said = super::retry_pending_claim(issue);
+        assert!(
+            said.contains("claimed-for-test"),
+            "a bare holder was stranded: {said}"
+        );
+        assert!(!pending.exists(), "a bare receipt was kept");
+        let actor = super::work_id(&super::occupancy_scope("saddle", issue));
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(""),
+            "a bare hold recorded the thread id:\n{}",
+            std::fs::read_to_string(super::hold_record_path(&actor)).unwrap_or_default()
+        );
+    }
+
+    /// A hold that cannot be read, and a hold that names another seat,
+    /// keep the receipt and their own bytes. A foreign seat whose pid
+    /// parses, dead or live, is the same refusal even when its
+    /// conversation is the one this process carries. A missing hold is
+    /// not this case.
+    #[test]
+    fn an_unreadable_hold_keeps_the_pending_conversation_receipt() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let receipt = b"saddle\ntry again\n";
+        let (pid, comm) = this_comm();
+        let foreign_bad =
+            format!("saddle\nhelper\nbad\nsleep\nt\ndemo-l4v7\n-\n\n{PENDING_CURSOR}\n");
+        let foreign_dead =
+            format!("saddle\nhelper\n999999999\ngone\nt\ndemo-l4v8\n-\n\n{PENDING_CURSOR}\n");
+        let foreign_live =
+            format!("saddle\nhelper\n{pid}\n{comm}\nt\ndemo-l4v9\n-\n\n{PENDING_CURSOR}\n");
+        assert_live_hold(&foreign_live);
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("demo-l4v6", b"\xff\xfe\xfd".to_vec()),
+            ("demo-l4v7", foreign_bad.into_bytes()),
+            ("demo-l4v8", foreign_dead.into_bytes()),
+            ("demo-l4v9", foreign_live.into_bytes()),
+        ];
+        for (issue, raw) in cases {
+            let pending = super::claim_pending_path(issue).unwrap();
+            plant_state(&pending, receipt);
+            let actor = super::work_id(&super::occupancy_scope("saddle", issue));
+            let hold = super::hold_record_path(&actor);
+            plant_state(&hold, &raw);
+            let said = super::retry_pending_claim(issue);
+            assert_eq!(said, "", "{issue} was retried: {said}");
+            assert_eq!(
+                std::fs::read(&pending).unwrap().as_slice(),
+                receipt,
+                "{issue}"
+            );
+            assert_eq!(std::fs::read(&hold).unwrap(), raw, "{issue}");
+        }
+    }
+
+    /// A legacy receipt has no conversation line. A dead hold that already
+    /// names one keeps that line, rather than the id this process speaks for.
+    #[test]
+    fn a_legacy_receipt_keeps_an_existing_hold_conversation() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4w1";
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = b"saddle\nthe claim graph did not answer\n";
+        plant_state(&pending, receipt);
+        let actor = super::work_id(&super::occupancy_scope("saddle", issue));
+        let hold = super::hold_record_path(&actor);
+        let seeded = format!(
+            "saddle\nsaddle\n999999999\ngone\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{PENDING_OTHER}\n"
+        );
+        assert_eq!(seeded.lines().nth(8), Some(PENDING_OTHER));
+        plant_state(&hold, seeded.as_bytes());
+        let said = super::retry_pending_claim(issue);
+        assert!(said.contains("claimed-for-test"), "{said}");
+        assert!(!pending.exists(), "a legacy receipt was kept");
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(PENDING_OTHER),
+            "a legacy retry replaced the hold conversation:\n{}",
+            std::fs::read_to_string(&hold).unwrap_or_default()
+        );
+    }
+
+    /// A live hold with an explicit empty ninth line is a bare seat. A
+    /// receipt that names a conversation this process carries still must
+    /// not stamp that conversation onto it.
+    #[test]
+    fn a_live_bare_hold_is_not_given_a_conversation() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4w2";
+        let assignee = super::holder_for_session("saddle", PENDING_CURSOR);
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = format!(
+            "{assignee}\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&pending, receipt.as_bytes());
+        let (pid, comm) = this_comm();
+        let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+        let hold = super::hold_record_path(&actor);
+        let body =
+            format!("{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n\n");
+        assert_eq!(body.lines().nth(8), Some(""));
+        assert_live_hold(&body);
+        plant_state(&hold, body.as_bytes());
+        let said = super::retry_pending_claim(issue);
+        assert_eq!(
+            said, "",
+            "a live bare hold was given a conversation: {said}"
+        );
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), receipt);
+        assert_eq!(std::fs::read_to_string(&hold).unwrap(), body);
+    }
+
+    /// A non-empty conversation this process does not carry is refused
+    /// against a live hold, including one with no ninth line and one whose
+    /// ninth line is that same foreign id.
+    #[test]
+    fn a_live_hold_rejects_a_foreign_conversation() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let (pid, comm) = this_comm();
+        let assignee = super::holder_for_session("saddle", PENDING_CURSOR);
+        let cases = [("demo-l4w3", None), ("demo-l4w4", Some(PENDING_OTHER))];
+        for (issue, ninth) in cases {
+            let pending = super::claim_pending_path(issue).unwrap();
+            let receipt = format!(
+                "{assignee}\nljos-pending-conversation\t{PENDING_OTHER}\nthe claim graph did not answer\n"
+            );
+            plant_state(&pending, receipt.as_bytes());
+            let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+            let hold = super::hold_record_path(&actor);
+            let body = match ninth {
+                None => format!(
+                    "{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n"
+                ),
+                Some(line) => format!(
+                    "{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{line}\n"
+                ),
+            };
+            assert_eq!(body.lines().nth(8), ninth);
+            assert_live_hold(&body);
+            plant_state(&hold, body.as_bytes());
+            let said = super::retry_pending_claim(issue);
+            assert_eq!(said, "", "{issue} rewrote a live hold: {said}");
+            assert_eq!(
+                std::fs::read_to_string(&pending).unwrap(),
+                receipt,
+                "{issue}"
+            );
+            assert_eq!(std::fs::read_to_string(&hold).unwrap(), body, "{issue}");
+        }
+    }
+
+    /// A pending file is inherited only when it still names this assignee.
+    /// Another assignee records the conversation speaking now, and a legacy
+    /// file of this assignee stays legacy.
+    #[test]
+    fn note_claim_pending_keeps_a_conversation_only_for_the_same_assignee() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        let first = super::holder_for_session("saddle", PENDING_CURSOR);
+        let second = super::holder_for_session("saddle", PENDING_OTHER);
+        assert_ne!(first, second);
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_OTHER) };
+        let recorded_issue = "demo-l4w5";
+        let recorded = super::claim_pending_path(recorded_issue).unwrap();
+        let prior = format!(
+            "{first}\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&recorded, prior.as_bytes());
+        super::note_claim_pending(recorded_issue, &second, "the tracker timed out");
+        let rewritten = std::fs::read_to_string(&recorded).unwrap();
+        assert!(
+            rewritten.starts_with(&format!(
+                "{second}\nljos-pending-conversation\t{PENDING_OTHER}\n"
+            )),
+            "{rewritten}"
+        );
+        assert!(!rewritten.contains(PENDING_CURSOR), "{rewritten}");
+        let legacy_issue = "demo-l4w6";
+        let legacy = super::claim_pending_path(legacy_issue).unwrap();
+        plant_state(&legacy, b"saddle\nthe claim graph did not answer\n");
+        super::note_claim_pending(legacy_issue, &second, "the tracker timed out");
+        let took = std::fs::read_to_string(&legacy).unwrap();
+        assert!(
+            took.starts_with(&format!(
+                "{second}\nljos-pending-conversation\t{PENDING_OTHER}\n"
+            )),
+            "{took}"
+        );
+        assert!(!took.contains("ljos-pending-conversation\t\n"), "{took}");
+        let same_issue = "demo-l4w7";
+        let same = super::claim_pending_path(same_issue).unwrap();
+        plant_state(&same, b"saddle\nold reason\n");
+        super::note_claim_pending(same_issue, "saddle", "new reason");
+        assert_eq!(
+            std::fs::read_to_string(&same).unwrap(),
+            "saddle\nnew reason\n"
+        );
+    }
+
+    /// `inky-n9o` is the seat `inky`. The live hold is the normalized
+    /// actor's file, and a retry must not overwrite it.
+    #[test]
+    fn a_legacy_holder_name_sees_the_normalized_hold() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let issue = "demo-l4w8";
+        let holder = super::claim_holder("inky-n9o").unwrap();
+        assert_eq!(holder, "inky");
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = format!(
+            "inky-n9o\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&pending, receipt.as_bytes());
+        let (pid, comm) = this_comm();
+        let actor = super::work_id(&super::occupancy_scope(&holder, issue));
+        let raw_actor = super::work_id(&super::occupancy_scope("inky-n9o", issue));
+        assert_ne!(actor, raw_actor);
+        let hold = super::hold_record_path(&actor);
+        let body = format!(
+            "inky\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{PENDING_OTHER}\n"
+        );
+        assert_live_hold(&body);
+        plant_state(&hold, body.as_bytes());
+        let said = super::retry_pending_claim(issue);
+        assert_eq!(said, "", "the normalized hold was retried: {said}");
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), receipt);
+        assert_eq!(std::fs::read_to_string(&hold).unwrap(), body);
+        assert!(
+            !super::hold_record_path(&raw_actor).exists(),
+            "the unnormalized actor was written"
+        );
+    }
+
+    /// An in-process finish carries its thread on `call_conversation_now`
+    /// and not on the bound cursor id. A live hold of that thread is the
+    /// same owner as the conversation the receipt recorded.
+    #[test]
+    fn an_in_process_thread_is_the_same_owner_as_the_conversation() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let scratch = tempfile::tempdir().unwrap();
+        let _pending = arm_pending_retry(scratch.path());
+        unsafe { std::env::set_var("CURSOR_CONVERSATION_ID", PENDING_CURSOR) };
+        let _bound = super::BoundCallConversation::enter(PENDING_THREAD.to_string());
+        assert_eq!(
+            super::call_conversation_now().as_deref(),
+            Some(PENDING_THREAD)
+        );
+        assert_eq!(super::call_cursor_conversation(), None);
+        assert_eq!(
+            super::cursor_conversation().as_deref(),
+            Some(PENDING_CURSOR)
+        );
+        let ids = super::our_session_ids();
+        assert!(
+            ids.iter().any(|id| id == PENDING_CURSOR) && ids.iter().any(|id| id == PENDING_THREAD),
+            "the in-process thread is missing: {ids:?}"
+        );
+        let issue = "demo-l4w9";
+        let assignee = super::holder_for_session("saddle", PENDING_CURSOR);
+        let pending = super::claim_pending_path(issue).unwrap();
+        let receipt = format!(
+            "{assignee}\nljos-pending-conversation\t{PENDING_CURSOR}\nthe claim graph did not answer\n"
+        );
+        plant_state(&pending, receipt.as_bytes());
+        let (pid, comm) = this_comm();
+        let actor = super::work_id(&super::occupancy_scope(&assignee, issue));
+        let hold = super::hold_record_path(&actor);
+        let body = format!(
+            "{assignee}\nsaddle\n{pid}\n{comm}\n2026-12-02T00:00:00Z\n{issue}\n-\n\n{PENDING_THREAD}\n"
+        );
+        assert_live_hold(&body);
+        plant_state(&hold, body.as_bytes());
+        let said = super::retry_pending_claim(issue);
+        assert!(
+            said.contains("claimed-for-test"),
+            "an in-process thread was stranded: {said}"
+        );
+        assert!(!pending.exists(), "the in-process receipt was kept");
+        assert_eq!(
+            hold_ninth(&actor).as_deref(),
+            Some(PENDING_CURSOR),
+            "the hold kept the thread id:\n{}",
+            std::fs::read_to_string(&hold).unwrap_or_default()
+        );
     }
 
     #[test]
