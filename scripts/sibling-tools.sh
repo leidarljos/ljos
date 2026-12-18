@@ -59,15 +59,15 @@ pin=$root/.github/sibling-pin
 
 # The commit the cargo test job built for packset and packsetd.
 # install.sh installs the latest packset release when nobody passes --pin.
-# That release is v0.18.2. 0.17.3 and 0.18.0 published none.
+# That release is v0.19.1. 0.17.3 and 0.18.0 published none.
 packset_repo=https://github.com/leidarljos/packset.git
-packset_sha=4c6b1d33f89dd04924db3dd2651d4e5233261200
+packset_sha=06c8614fd376b98b4ac22e2180defefba585a571
 # workspace.package.version at that commit.
-packset_version=0.18.2
+packset_version=0.19.1
 # Eight hex digits. packset's build.rs stamps `git rev-parse --short=8 HEAD`
-# into `NAME --version` on a clean tree, which for this commit is 4c6b1d33.
+# into `NAME --version` on a clean tree, which for this commit is 06c8614f.
 # PACKSET_COMMIT sets that stamp so a dirty tree does not append `+`.
-packset_stamp=4c6b1d33
+packset_stamp=06c8614f
 
 # phronesis keeps no release tags. This is the commit the cargo test job
 # configured with meson and passed as PHRONESIS_DIR. Its VERSION file
@@ -75,12 +75,12 @@ packset_stamp=4c6b1d33
 phronesis_repo=https://github.com/leidarljos/phronesis.git
 phronesis_sha=7d115de79407a54e0be5050f95107cfa08fe6277
 
-# Cargo.toml version at this commit is 0.7.0. The tag of that name can
+# Cargo.toml version at this commit is 0.8.1. The tag of that name can
 # move, so the commit is the pin. Linked to phronesis, `ljos-policyd
-# version` prints `ljos-policyd 0.7.0 (phronesis)`.
+# version` prints `ljos-policyd 0.8.1 (phronesis)`.
 policyd_repo=https://github.com/leidarljos/ljos-policyd.git
-policyd_sha=233639176f497444068e7b92526fe8556528a9a9
-policyd_version=0.7.0
+policyd_sha=ccbeb430831896b8ef36835394a2728f816c125b
+policyd_version=0.8.1
 
 usage() {
   printf '%s\n' "usage: scripts/sibling-tools.sh DEST"

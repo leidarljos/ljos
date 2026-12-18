@@ -123,7 +123,7 @@ the packages `g++`, `meson`, `ninja-build`, `capnproto` and
 `brew install age` installs it on macOS.
 The script does not build them.
 `source scripts/sibling-tools.sh` builds the pinned `vissue` 0.25.0 and
-`packsetd` 0.18.2 and puts them on `PATH`.
+`packsetd` 0.19.1 and puts them on `PATH`.
 The release test is
 `LJOS_TEST_REQUIRE_TOOLS=1 cargo test --locked -p ljos`.
 Run that source line first.
