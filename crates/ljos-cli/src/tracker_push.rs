@@ -13,7 +13,10 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static PATHSPEC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const ATTEMPTS: usize = 6;
 /// The status git's `die()` exits with (usage.c). A failed URL, transport
@@ -91,18 +94,30 @@ impl Drop for PushDeadline {
 
 /// Sets [`ABORT_UNTIL`] for one cleanup. Nested opens share the outer
 /// instant, so a check and the abort that follows it have one allowance.
-struct AbortWindow;
+/// [`AbortWindow::fresh`] grants a full [`ABORT_ALLOWANCE`] even when an
+/// outer window has already spent its budget.
+struct AbortWindow {
+    previous: Option<Instant>,
+}
 
 impl AbortWindow {
     fn open() -> Self {
-        ABORT_DEPTH.with(|depth| {
-            let n = depth.get();
-            if n == 0 {
-                ABORT_UNTIL.with(|cell| cell.set(Some(Instant::now() + ABORT_ALLOWANCE)));
+        let previous = ABORT_UNTIL.with(|cell| {
+            let prev = cell.get();
+            if prev.is_none() {
+                cell.set(Some(Instant::now() + ABORT_ALLOWANCE));
             }
-            depth.set(n.saturating_add(1));
+            prev
         });
-        Self
+        ABORT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self { previous }
+    }
+
+    fn fresh() -> Self {
+        let previous =
+            ABORT_UNTIL.with(|cell| cell.replace(Some(Instant::now() + ABORT_ALLOWANCE)));
+        ABORT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self { previous }
     }
 }
 
@@ -113,6 +128,8 @@ impl Drop for AbortWindow {
             depth.set(n);
             if n == 0 {
                 ABORT_UNTIL.with(|cell| cell.set(None));
+            } else {
+                ABORT_UNTIL.with(|cell| cell.set(self.previous));
             }
         });
     }
@@ -145,6 +162,10 @@ fn push_spent() -> bool {
 
 fn abort_window_for_cleanup() -> Option<AbortWindow> {
     push_until().is_some().then(AbortWindow::open)
+}
+
+fn abort_window_fresh() -> Option<AbortWindow> {
+    push_until().is_some().then(AbortWindow::fresh)
 }
 
 fn deadline_line(args: &[&str], limit: Duration) -> String {
@@ -195,6 +216,24 @@ fn held_lock(dir: &Path) -> Option<crate::CommitLock> {
     }
 }
 
+/// Same publication lock as a background push. Held for the whole
+/// publish, so two callers cannot push one repository at the same time.
+/// The guard does not time out and push beside the other holder.
+fn acquire_publication_lock(dir: &Path) -> Result<crate::PublicationGuard, String> {
+    if push_spent() {
+        let err = deadline_line(&["push"], Duration::ZERO);
+        return Err(with_cleanup_if_unlocked(dir, err));
+    }
+    match crate::hold_publication_by(dir, crate::publication_lock_deadline()) {
+        Ok(guard) => Ok(guard),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err(with_cleanup_if_unlocked(
+            dir,
+            deadline_line(&["push"], Duration::ZERO),
+        )),
+        Err(err) => Err(format!("publication lock: {err}")),
+    }
+}
+
 /// Commit `dir`'s branch and the headings already on the remote.
 ///
 /// Merge attributes are written and, when `dir` is already a checkout,
@@ -213,6 +252,7 @@ fn held_lock(dir: &Path) -> Option<crate::CommitLock> {
 pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
+    let _publication = acquire_publication_lock(dir)?;
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup_if_unlocked(dir, e));
@@ -264,6 +304,7 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
 pub(crate) fn publish(start: &Path) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
+    let _publication = acquire_publication_lock(dir)?;
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup_if_unlocked(dir, e));
@@ -337,23 +378,7 @@ pub(crate) fn publish(start: &Path) -> Result<(), String> {
 pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Result<(), String> {
     let owned = repo_root(start);
     let dir = owned.as_path();
-    if push_spent() {
-        let err = deadline_line(&["push"], Duration::ZERO);
-        return Err(with_cleanup_if_unlocked(dir, err));
-    }
-    // Same publication lock as a background push. Held for this whole
-    // publish, so the two cannot push one repository at the same time.
-    // The guard does not time out and push beside the other holder.
-    let _publication = match crate::hold_publication_by(dir, crate::publication_lock_deadline()) {
-        Ok(guard) => guard,
-        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
-            return Err(with_cleanup_if_unlocked(
-                dir,
-                deadline_line(&["push"], Duration::ZERO),
-            ));
-        }
-        Err(err) => return Err(format!("publication lock: {err}")),
-    };
+    let _publication = acquire_publication_lock(dir)?;
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup_if_unlocked(dir, e));
@@ -793,10 +818,33 @@ enum VaultPlan {
     /// The work tree already has those edits, including a clean merge
     /// when the replay also changed the file.
     Matches,
-    /// Put `paths` back from `tree`. Tracker paths are not included.
-    Restore { tree: String, paths: Vec<String> },
+    /// Put `sets` back from `tree` and verify `paths`. Tracker paths are not included.
+    Restore {
+        tree: String,
+        paths: Vec<String>,
+        sets: RestoreSets,
+    },
     /// The edits and the replay do not merge. Leave the stash in place.
     Conflicted,
+}
+
+enum VaultRecovery {
+    /// Work tree is missing pre-rebase edits (restore failed or conflicted).
+    Unapplied,
+    /// Applying edits left unmerged conflict markers in the work tree.
+    Unmerged,
+    /// Work tree already has newer live edits differing from `HEAD` and the snapshot.
+    LiveEdits(Vec<String>),
+}
+
+enum VaultOutcome {
+    Ok,
+    Err(String),
+    Unmerged,
+    Save {
+        why: String,
+        recovery: VaultRecovery,
+    },
 }
 
 /// How many paths one git command is given. A vault can name hundreds of
@@ -823,19 +871,136 @@ fn nul_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `rel` exists in `dir` as any filesystem entry, including a
+/// dangling symlink. Fails closed (`true`) on unreadable metadata so a
+/// live file is never deleted or overwritten.
+fn path_present_on_disk(dir: &Path, rel: &str) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(dir.join(rel)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn changed_paths(dir: &Path) -> Result<Vec<String>, String> {
-    let out = git(dir, &["diff", "--name-only", "-z", "HEAD"]);
+    let out = git(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+        ],
+    );
     if output_stalled(&out) || !out.status.success() {
         return Err(first_line(&output_text(&out)));
     }
     Ok(nul_paths(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Inspect staged non-tracker paths against `HEAD`.
+///
+/// Returns an error naming every non-tracker path whose staged index
+/// state differs from the working tree (mixed `MM`/`AM`/`AD`/`MD`,
+/// staged-only edits where the work tree matches `HEAD`, or
+/// `git rm --cached` where the file is still on disk). Refusing before
+/// `git rebase --autostash` leaves both index and work tree untouched.
+fn checked_staged_paths(dir: &Path) -> Result<Vec<String>, String> {
+    let cached_out = git(
+        dir,
+        &[
+            "-c",
+            "diff.renames=false",
+            "diff",
+            "--cached",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+        ],
+    );
+    if output_stalled(&cached_out) || !cached_out.status.success() {
+        return Err(first_line(&output_text(&cached_out)));
+    }
+    let cached_raw = String::from_utf8_lossy(&cached_out.stdout);
+    let mut tokens = cached_raw.split('\0').filter(|part| !part.is_empty());
+    let mut cached: Vec<(&str, String)> = Vec::new();
+    loop {
+        let Some(status) = tokens.next() else {
+            break;
+        };
+        if status.starts_with('R') || status.starts_with('C') {
+            let Some(old_path) = tokens.next() else {
+                break;
+            };
+            let Some(new_path) = tokens.next() else {
+                break;
+            };
+            if status.starts_with('R') && !crate::tracker_sync::is_tracker_managed_path(old_path) {
+                cached.push(("D", old_path.to_string()));
+            }
+            if !crate::tracker_sync::is_tracker_managed_path(new_path) {
+                cached.push(("A", new_path.to_string()));
+            }
+        } else {
+            let Some(path) = tokens.next() else {
+                break;
+            };
+            if !crate::tracker_sync::is_tracker_managed_path(path) {
+                cached.push((status, path.to_string()));
+            }
+        }
+    }
+    if cached.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wt_out = git(
+        dir,
+        &["diff", "--name-only", "-z", "--ignore-submodules=dirty"],
+    );
+    if output_stalled(&wt_out) || !wt_out.status.success() {
+        return Err(first_line(&output_text(&wt_out)));
+    }
+    let wt_dirty: BTreeSet<String> = nul_paths(&String::from_utf8_lossy(&wt_out.stdout))
+        .into_iter()
+        .collect();
+    let mut diverged = Vec::new();
+    let mut staged_paths = Vec::new();
+    for (status, path) in cached {
+        let differs = wt_dirty.contains(&path)
+            || (status == "D" && path_present_on_disk(dir, &path))
+            || status == "U";
+        if differs {
+            if !diverged.iter().any(|have| have == &path) {
+                diverged.push(path);
+            }
+        } else if !staged_paths.iter().any(|have| have == &path) {
+            staged_paths.push(path);
+        }
+    }
+    if !diverged.is_empty() {
+        return Err(format!(
+            "refusing to rebase with staged non-tracker changes that differ from the work tree ({}). \
+             Commit, stash, or unstage those paths first (local tracker commits stay in {})",
+            diverged.join(", "),
+            dir.display()
+        ));
+    }
+    Ok(staged_paths)
+}
+
 fn vault_snap(dir: &Path) -> Result<Option<VaultSnap>, String> {
-    let paths: Vec<String> = changed_paths(dir)?
+    let staged = checked_staged_paths(dir)?;
+    let mut paths: Vec<String> = changed_paths(dir)?
         .into_iter()
         .filter(|path| !crate::tracker_sync::is_tracker_managed_path(path))
         .collect();
+    for path in staged {
+        if !paths.iter().any(|have| have == &path) {
+            paths.push(path);
+        }
+    }
     if paths.is_empty() {
         return Ok(None);
     }
@@ -920,13 +1085,77 @@ fn restore_sets(dir: &Path, tree: &str, paths: &[String]) -> Result<RestoreSets,
     let worktree = if present.is_empty() {
         Vec::new()
     } else {
-        literal_names(dir, &["diff", "--name-only", "-z", tree], &present)?
+        literal_names(
+            dir,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--ignore-submodules=dirty",
+                tree,
+            ],
+            &present,
+        )?
     };
     Ok(RestoreSets { stage, worktree })
 }
 
 fn worktree_matches(dir: &Path, tree: &str, paths: &[String]) -> Result<bool, String> {
     Ok(restore_sets(dir, tree, paths)?.is_empty())
+}
+
+/// Paths in `sets` whose work tree or index already differs from `HEAD`.
+///
+/// Every path in `sets` already differs from the merged snapshot `tree`
+/// (or is missing from the index while present in `tree`). If it also
+/// differs from `HEAD`, restoring from `tree` would clobber a newer edit
+/// saved concurrently after `vault_snap`.
+fn live_worktree_edits(dir: &Path, sets: &RestoreSets) -> Result<Vec<String>, String> {
+    let mut all = Vec::with_capacity(sets.stage.len() + sets.worktree.len());
+    all.extend(sets.stage.iter().cloned());
+    all.extend(sets.worktree.iter().cloned());
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dirty = listed_set(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+        ],
+        &all,
+    )?;
+    let cached = listed_set(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+        ],
+        &all,
+    )?;
+    dirty.extend(cached);
+    // A path in `sets.stage` is absent from the index. If it is also
+    // absent from `HEAD`, `git diff HEAD` omits an untracked file on disk;
+    // check the filesystem directly so a concurrent file is never clobbered.
+    for path in &sets.stage {
+        if path_present_on_disk(dir, path) {
+            dirty.insert(path.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for path in &all {
+        if dirty.contains(path) && !out.iter().any(|have| have == path) {
+            out.push(path.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn merge_tree(
@@ -1002,17 +1231,33 @@ fn vault_plan(dir: &Path, snap: &VaultSnap) -> Result<VaultPlan, String> {
         return Ok(VaultPlan::Conflicted);
     }
     let mut check = snap.paths.clone();
-    for path in literal_names(dir, &["diff", "--name-only", "-z", "HEAD", &tree], &[])? {
+    for path in literal_names(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+            &tree,
+        ],
+        &[],
+    )? {
         if !crate::tracker_sync::is_tracker_managed_path(&path)
             && !check.iter().any(|have| have == &path)
         {
             check.push(path);
         }
     }
-    if worktree_matches(dir, &tree, &check)? {
+    let sets = restore_sets(dir, &tree, &check)?;
+    if sets.is_empty() {
         return Ok(VaultPlan::Matches);
     }
-    Ok(VaultPlan::Restore { tree, paths: check })
+    Ok(VaultPlan::Restore {
+        tree,
+        paths: check,
+        sets,
+    })
 }
 
 fn rev_hash(dir: &Path, rev: &str) -> Option<String> {
@@ -1057,9 +1302,16 @@ fn unstall(text: &str) -> String {
     text.replace("did not answer in ", "stopped before answering in ")
 }
 
-fn autostash_tip(dir: &Path, before: &Option<String>) -> Option<String> {
+fn is_autostash_subject(text: &str) -> bool {
+    text.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower == "autostash" || lower.ends_with(": autostash")
+    })
+}
+
+fn autostash_tip(dir: &Path, before: Option<&str>) -> Option<String> {
     let now = rev_hash(dir, "refs/stash")?;
-    if before.as_ref() == Some(&now) {
+    if before == Some(now.as_str()) {
         return None;
     }
     let reflog = git(
@@ -1067,19 +1319,93 @@ fn autostash_tip(dir: &Path, before: &Option<String>) -> Option<String> {
         &["log", "-1", "--walk-reflogs", "--format=%gs", "refs/stash"],
     );
     let commit = git(dir, &["log", "-1", "--format=%s", "refs/stash"]);
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&reflog.stdout),
-        String::from_utf8_lossy(&commit.stdout)
-    );
-    text.to_ascii_lowercase()
-        .contains("autostash")
-        .then_some(now)
+    if !reflog.status.success() || !commit.status.success() {
+        return None;
+    }
+    let reflog_text = String::from_utf8_lossy(&reflog.stdout);
+    let commit_text = String::from_utf8_lossy(&commit.stdout);
+    (is_autostash_subject(&reflog_text) || is_autostash_subject(&commit_text)).then_some(now)
+}
+
+/// Whether the current index already holds any staged delta (`S^2` vs `S^1`)
+/// recorded in `tip`. Never drop an autostash whose `S^2` carried staged
+/// changes unless the index matches the merged `S^2`.
+fn index_matches_stash(dir: &Path, parent: &str, tip: &str) -> bool {
+    let index_parent = format!("{tip}^2");
+    let Some(parent_tree) = rev_hash(dir, &format!("{parent}^{{tree}}")) else {
+        return false;
+    };
+    let Some(index_tree_orig) = rev_hash(dir, &format!("{index_parent}^{{tree}}")) else {
+        return false;
+    };
+    if parent_tree == index_tree_orig {
+        return true;
+    }
+    let Ok((merged_index_tree, conflicted, merge_conflict)) =
+        merge_tree(dir, parent, "HEAD", &index_parent)
+    else {
+        return false;
+    };
+    if merge_conflict || !conflicted.is_empty() {
+        return false;
+    }
+    let Ok(mut staged_paths) = literal_names(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            parent,
+            &index_parent,
+        ],
+        &[],
+    ) else {
+        return false;
+    };
+    let Ok(extra) = literal_names(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+            &merged_index_tree,
+        ],
+        &[],
+    ) else {
+        return false;
+    };
+    for path in extra {
+        if !staged_paths.iter().any(|have| have == &path) {
+            staged_paths.push(path);
+        }
+    }
+    if staged_paths.is_empty() {
+        return true;
+    }
+    literal_names(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            &merged_index_tree,
+        ],
+        &staged_paths,
+    )
+    .is_ok_and(|diff| diff.is_empty())
 }
 
 fn tip_applied(dir: &Path, tip: &str) -> bool {
     let parent = format!("{tip}^1");
     if rev_hash(dir, &parent).is_none() {
+        return false;
+    }
+    if !index_matches_stash(dir, &parent, tip) {
         return false;
     }
     let Ok((tree, conflicted, merge_conflict)) = merge_tree(dir, &parent, "HEAD", tip) else {
@@ -1088,11 +1414,32 @@ fn tip_applied(dir: &Path, tip: &str) -> bool {
     if merge_conflict || !conflicted.is_empty() {
         return false;
     }
-    let Ok(mut check) = literal_names(dir, &["diff", "--name-only", "-z", &parent, tip], &[])
-    else {
+    let Ok(mut check) = literal_names(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            &parent,
+            tip,
+        ],
+        &[],
+    ) else {
         return false;
     };
-    let Ok(extra) = literal_names(dir, &["diff", "--name-only", "-z", "HEAD", &tree], &[]) else {
+    let Ok(extra) = literal_names(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=dirty",
+            "HEAD",
+            &tree,
+        ],
+        &[],
+    ) else {
         return false;
     };
     for path in extra {
@@ -1106,15 +1453,15 @@ fn tip_applied(dir: &Path, tip: &str) -> bool {
     worktree_matches(dir, &tree, &check).unwrap_or(false)
 }
 
-fn drop_autostash(dir: &Path, before: &Option<String>) {
+fn drop_autostash(dir: &Path, before: Option<&str>) {
     let Some(tip) = autostash_tip(dir, before) else {
         return;
     };
     if rev_hash(dir, "refs/stash").as_ref() != Some(&tip) {
         return;
     }
-    // The autostash also holds tracker edits. Drop it only when those are
-    // in the work tree too.
+    // The autostash also holds tracker edits and staged index state. Drop
+    // it only when every part is back in the work tree and index too.
     if !tip_applied(dir, &tip) {
         return;
     }
@@ -1128,31 +1475,95 @@ fn drop_autostash(dir: &Path, before: &Option<String>) {
 }
 
 fn recovery_commit(dir: &Path, snap: &VaultSnap) -> (String, bool) {
-    if let Some(tip) = autostash_tip(dir, &snap.stash_before) {
+    let _window = abort_window_fresh();
+    if let Some(tip) = autostash_tip(dir, snap.stash_before.as_deref()) {
         return (tip, true);
     }
     let stored = stash_lists(dir, &snap.commit) || keep_vault_stash(dir, &snap.commit);
     (snap.commit.clone(), stored)
 }
 
-fn vault_unapplied(dir: &Path, commit: &str, stored: bool, why: &str) -> String {
-    let kept = if stored {
-        format!("They are in `git stash` ({commit}) ")
-    } else {
-        format!(
-            "They are commit {commit}, and `git stash store` did not put that commit on the stash list "
-        )
-    };
-    format!(
-        "rebase left uncommitted edits outside the tracker unapplied ({why}). \
-         {kept}in {}. Run `git stash apply {commit}` and do not drop that stash until those files are back in the work tree.",
-        dir.display()
-    )
+fn vault_unapplied(
+    dir: &Path,
+    commit: Option<&str>,
+    stored: bool,
+    why: &str,
+    recovery: &VaultRecovery,
+) -> String {
+    match recovery {
+        VaultRecovery::Unapplied => {
+            let Some(commit) = commit else {
+                return format!(
+                    "rebase left uncommitted edits outside the tracker unapplied ({why}) in {}. \
+                     No autostash commit was found in `git stash list`.",
+                    dir.display()
+                );
+            };
+            let kept = if stored {
+                format!("They are in `git stash` ({commit}) ")
+            } else {
+                format!(
+                    "They are commit {commit}, and `git stash store` did not put that commit on the stash list "
+                )
+            };
+            format!(
+                "rebase left uncommitted edits outside the tracker unapplied ({why}). \
+                 {kept}in {}. Run `git stash apply {commit}` and do not drop that stash until those files are back in the work tree.",
+                dir.display()
+            )
+        }
+        VaultRecovery::Unmerged => match commit {
+            Some(commit) => {
+                let kept = if stored {
+                    format!("The pre-rebase backup is in `git stash` ({commit}). ")
+                } else {
+                    format!(
+                        "The pre-rebase backup is commit {commit}, and `git stash store` did not put that commit on the stash list. "
+                    )
+                };
+                format!(
+                    "rebase left uncommitted edits outside the tracker unapplied ({why}). \
+                     Conflict markers are already in the work tree in {}. \
+                     {kept}Resolve the conflicts in the work tree or inspect the backup with `git stash show -p {commit}`, and do not drop that stash until those files are settled.",
+                    dir.display()
+                )
+            }
+            None => format!(
+                "rebase left uncommitted edits outside the tracker unapplied ({why}). \
+                 Conflict markers are already in the work tree in {}, and no autostash commit was found in `git stash list`. \
+                 Resolve the conflicts in the work tree before pushing again.",
+                dir.display()
+            ),
+        },
+        VaultRecovery::LiveEdits(paths) => {
+            let list = paths.join(", ");
+            match commit {
+                Some(commit) => {
+                    let kept = if stored {
+                        format!("The pre-rebase snapshot is saved in `git stash` ({commit}) ")
+                    } else {
+                        format!(
+                            "The pre-rebase snapshot is commit {commit}, and `git stash store` did not put that commit on the stash list "
+                        )
+                    };
+                    format!(
+                        "left newer live work tree edits intact on {list} ({why}) rather than overwriting them. \
+                         {kept}in {}. Inspect it with `git stash show -p {commit}` and do not drop that stash until those edits are reconciled.",
+                        dir.display()
+                    )
+                }
+                None => format!(
+                    "left newer live work tree edits intact on {list} ({why}) rather than overwriting them in {}.",
+                    dir.display()
+                ),
+            }
+        }
+    }
 }
 
 fn git_dir_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let out = git(dir, &["rev-parse", "--git-path", name]);
-    if !out.status.success() {
+    if output_stalled(&out) || !out.status.success() {
         return Err(first_line(&output_text(&out)));
     }
     let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1174,39 +1585,38 @@ fn git_pathspec(dir: &Path, args: &[&str], paths: &[String]) -> Result<(), Strin
     if paths.is_empty() {
         return Ok(());
     }
-    for chunk in paths.chunks(VAULT_PATH_CHUNK) {
-        let spec = git_dir_file(dir, "ljos-vault-pathspec")?;
-        let mut body = Vec::new();
-        for path in chunk {
-            body.extend(path.as_bytes());
-            body.push(0);
+    let seq = PATHSPEC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("ljos-vault-pathspec-{}-{seq}", std::process::id());
+    let spec = git_dir_file(dir, &name)?;
+    let mut body = Vec::new();
+    for path in paths {
+        body.extend(path.as_bytes());
+        body.push(0);
+    }
+    crate::write_file(&spec, &body).map_err(|err| err.to_string())?;
+    let out = match spec.to_str() {
+        Some(spec_arg) => {
+            let from_file = format!("--pathspec-from-file={spec_arg}");
+            let mut cmd = Vec::with_capacity(args.len() + 3);
+            cmd.push("--literal-pathspecs");
+            cmd.extend_from_slice(args);
+            cmd.push(&from_file);
+            cmd.push("--pathspec-file-nul");
+            git(dir, &cmd)
         }
-        crate::write_file(&spec, &body).map_err(|err| err.to_string())?;
-        let out = match spec.to_str() {
-            Some(spec_arg) => {
-                let mut cmd = Vec::with_capacity(args.len() + 4);
-                cmd.push("--literal-pathspecs");
-                cmd.extend_from_slice(args);
-                cmd.push("--pathspec-from-file");
-                cmd.push(spec_arg);
-                cmd.push("--pathspec-file-nul");
-                git(dir, &cmd)
-            }
-            None => {
-                let _ = std::fs::remove_file(&spec);
-                return Err(format!("pathspec file {} is not utf-8", spec.display()));
-            }
-        };
-        let _ = std::fs::remove_file(&spec);
-        if output_stalled(&out) || !out.status.success() {
-            return Err(first_line(&output_text(&out)));
+        None => {
+            let _ = std::fs::remove_file(&spec);
+            return Err(format!("pathspec file {} is not utf-8", spec.display()));
         }
+    };
+    let _ = std::fs::remove_file(&spec);
+    if output_stalled(&out) || !out.status.success() {
+        return Err(first_line(&output_text(&out)));
     }
     Ok(())
 }
 
-fn restore_paths(dir: &Path, tree: &str, paths: &[String]) -> Result<(), String> {
-    let sets = restore_sets(dir, tree, paths)?;
+fn restore_paths(dir: &Path, tree: &str, sets: &RestoreSets) -> Result<(), String> {
     git_pathspec(
         dir,
         &["restore", "--source", tree, "--staged", "--worktree"],
@@ -1220,72 +1630,135 @@ fn restore_paths(dir: &Path, tree: &str, paths: &[String]) -> Result<(), String>
 }
 
 fn replay_idle(dir: &Path) -> bool {
-    !rebase_in_progress(dir) && !merge_in_progress(dir)
+    ["rebase-merge", "rebase-apply", "MERGE_HEAD"]
+        .iter()
+        .all(|name| match git_dir_file(dir, name) {
+            Ok(path) => !path.exists(),
+            Err(err) => !crate::call_deadline::stalled(&err),
+        })
+}
+
+fn saved_vault(dir: &Path, snap: &VaultSnap, why: &str, recovery: &VaultRecovery) -> String {
+    let (commit, stored) = recovery_commit(dir, snap);
+    unstall(&vault_unapplied(dir, Some(&commit), stored, why, recovery))
 }
 
 fn ensure_vault(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> {
-    let _window = abort_window_for_cleanup();
-    ensure_vault_now(dir, snap).map_err(|err| unstall(&err))
+    let stash_before = snap.and_then(|s| s.stash_before.as_deref());
+    ensure_vault_with_stash(dir, snap, stash_before)
 }
 
-fn saved_vault(dir: &Path, snap: &VaultSnap, why: &str) -> String {
-    let (commit, stored) = recovery_commit(dir, snap);
-    vault_unapplied(dir, &commit, stored, why)
+fn ensure_vault_with_stash(
+    dir: &Path,
+    snap: Option<&VaultSnap>,
+    stash_before: Option<&str>,
+) -> Result<(), String> {
+    // Drop the restore abort window before pinning any recovery stash, so a
+    // slow restore cannot starve `git stash store`.
+    let outcome = {
+        let _window = abort_window_for_cleanup();
+        ensure_vault_now(dir, snap)
+    };
+    let result = match outcome {
+        VaultOutcome::Ok => Ok(()),
+        VaultOutcome::Err(err) => Err(err),
+        VaultOutcome::Unmerged => {
+            let _window = abort_window_fresh();
+            let (commit, stored) = match snap {
+                Some(snap) => {
+                    let (commit, stored) = recovery_commit(dir, snap);
+                    (Some(commit), stored)
+                }
+                None => {
+                    let tip = autostash_tip(dir, stash_before);
+                    let stored = tip.is_some();
+                    (tip, stored)
+                }
+            };
+            Err(vault_unapplied(
+                dir,
+                commit.as_deref(),
+                stored,
+                "applying the edits left unmerged paths",
+                &VaultRecovery::Unmerged,
+            ))
+        }
+        VaultOutcome::Save { why, recovery } => {
+            let Some(snap) = snap else {
+                return Err(unstall(&why));
+            };
+            Err(saved_vault(dir, snap, &why, &recovery))
+        }
+    };
+    result.map_err(|err| unstall(&err))
 }
 
-fn ensure_vault_now(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> {
+fn ensure_vault_now(dir: &Path, snap: Option<&VaultSnap>) -> VaultOutcome {
     // A spent push deadline makes `git rev-parse` fail closed, so this
     // check is only meaningful under the abort window `ensure_vault` opened.
     if !replay_idle(dir) {
-        return Err("rebase or merge still in progress".to_string());
+        return VaultOutcome::Err("rebase or merge still in progress".to_string());
     }
     if has_unmerged(dir) {
-        let (commit, stored) = match snap {
-            Some(snap) => recovery_commit(dir, snap),
-            None => (
-                rev_hash(dir, "refs/stash").unwrap_or_else(|| "unmerged".to_string()),
-                rev_hash(dir, "refs/stash").is_some(),
-            ),
-        };
-        return Err(vault_unapplied(
-            dir,
-            &commit,
-            stored,
-            "applying the edits left unmerged paths",
-        ));
+        return VaultOutcome::Unmerged;
     }
     let Some(snap) = snap else {
-        return Ok(());
+        return VaultOutcome::Ok;
     };
     let plan = match vault_plan(dir, snap) {
         Ok(plan) => plan,
-        Err(err) => return Err(saved_vault(dir, snap, &err)),
+        Err(err) => {
+            return VaultOutcome::Save {
+                why: err,
+                recovery: VaultRecovery::Unapplied,
+            };
+        }
     };
     match plan {
         VaultPlan::Matches => {
-            drop_autostash(dir, &snap.stash_before);
-            Ok(())
+            drop_autostash(dir, snap.stash_before.as_deref());
+            VaultOutcome::Ok
         }
-        VaultPlan::Conflicted => Err(saved_vault(
-            dir,
-            snap,
-            "the edits do not merge with the commits just replayed",
-        )),
-        VaultPlan::Restore { tree, paths } => {
-            if let Err(err) = restore_paths(dir, &tree, &paths) {
-                return Err(saved_vault(dir, snap, &err));
-            }
-            match vault_plan(dir, snap) {
-                Ok(VaultPlan::Matches) => {
-                    drop_autostash(dir, &snap.stash_before);
-                    Ok(())
+        VaultPlan::Conflicted => VaultOutcome::Save {
+            why: "the edits do not merge with the commits just replayed".to_string(),
+            recovery: VaultRecovery::Unapplied,
+        },
+        VaultPlan::Restore { tree, paths, sets } => {
+            let live = match live_worktree_edits(dir, &sets) {
+                Ok(live) => live,
+                Err(err) => {
+                    return VaultOutcome::Save {
+                        why: err,
+                        recovery: VaultRecovery::Unapplied,
+                    };
                 }
-                Ok(_) => Err(saved_vault(
-                    dir,
-                    snap,
-                    "the work tree still differs from the edits taken before the rebase",
-                )),
-                Err(err) => Err(saved_vault(dir, snap, &err)),
+            };
+            if !live.is_empty() {
+                return VaultOutcome::Save {
+                    why: "the work tree has newer edits".to_string(),
+                    recovery: VaultRecovery::LiveEdits(live),
+                };
+            }
+            if let Err(err) = restore_paths(dir, &tree, &sets) {
+                return VaultOutcome::Save {
+                    why: err,
+                    recovery: VaultRecovery::Unapplied,
+                };
+            }
+            match worktree_matches(dir, &tree, &paths) {
+                Ok(true) => {
+                    drop_autostash(dir, snap.stash_before.as_deref());
+                    VaultOutcome::Ok
+                }
+                Ok(false) => VaultOutcome::Save {
+                    why: "the work tree still differs from the edits taken before the rebase"
+                        .to_string(),
+                    recovery: VaultRecovery::Unapplied,
+                },
+                Err(err) => VaultOutcome::Save {
+                    why: err,
+                    recovery: VaultRecovery::Unapplied,
+                },
             }
         }
     }
@@ -1293,7 +1766,11 @@ fn ensure_vault_now(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> 
 
 fn rebase_onto(dir: &Path, onto: &str) -> Result<(), String> {
     let snap = vault_snap(dir)?;
-    replay_with_vault(dir, onto, snap.as_ref())
+    let stash_before = match &snap {
+        Some(snap) => snap.stash_before.clone(),
+        None => rev_hash(dir, "refs/stash"),
+    };
+    replay_with_vault(dir, onto, snap.as_ref(), stash_before.as_deref())
 }
 
 fn replay_idle_now(dir: &Path) -> bool {
@@ -1304,42 +1781,92 @@ fn replay_idle_now(dir: &Path) -> bool {
 /// Replay `onto`, and when that stops, abort and merge. Vault edits are
 /// checked once neither a rebase nor a merge is still in progress, so the
 /// fallback cannot leave them only in `refs/stash`.
-fn replay_with_vault(dir: &Path, onto: &str, snap: Option<&VaultSnap>) -> Result<(), String> {
+fn replay_with_vault(
+    dir: &Path,
+    onto: &str,
+    snap: Option<&VaultSnap>,
+    stash_before: Option<&str>,
+) -> Result<(), String> {
     let replayed = rebase_onto_now(dir, onto);
     // The abort window is only for cleanup and the idle check after it.
     // `merge_onto` keeps the push deadline; a window held across it would
     // cut that merge down to the abort allowance.
     if let Err(err) = replayed {
         if crate::call_deadline::stalled(&err) {
-            let cleaned = {
-                let _window = abort_window_for_cleanup();
-                with_cleanup(dir, err)
-            };
+            let cleaned = with_cleanup(dir, err);
             if replay_idle_now(dir) {
-                ensure_vault(dir, snap)?;
+                ensure_vault_with_stash(dir, snap, stash_before)?;
+                return Err(cleaned);
             }
-            return Err(cleaned);
+            let stalled_out = unstall(&cleaned);
+            if let Some(snap) = snap {
+                return Err(saved_vault(
+                    dir,
+                    snap,
+                    &stalled_out,
+                    &VaultRecovery::Unapplied,
+                ));
+            }
+            return Err(stalled_out);
         }
         let in_progress = {
             let _window = abort_window_for_cleanup();
             rebase_in_progress(dir) || merge_in_progress(dir)
         };
         if in_progress {
-            {
+            let cleared = {
                 let _window = abort_window_for_cleanup();
-                clear_stopped(dir)?;
+                clear_stopped(dir)
+            };
+            if let Err(clear_err) = cleared {
+                let clear_err = unstall(&clear_err);
+                if let Some(snap) = snap {
+                    return Err(saved_vault(
+                        dir,
+                        snap,
+                        &clear_err,
+                        &VaultRecovery::Unapplied,
+                    ));
+                }
+                return Err(clear_err);
             }
             if push_spent() {
+                let merge_stall = deadline_line(&["merge"], Duration::ZERO);
                 if replay_idle_now(dir) {
-                    ensure_vault(dir, snap)?;
+                    ensure_vault_with_stash(dir, snap, stash_before)?;
+                    return Err(merge_stall);
                 }
-                return Err(deadline_line(&["merge"], Duration::ZERO));
+                let stalled_out = unstall(&merge_stall);
+                if let Some(snap) = snap {
+                    return Err(saved_vault(
+                        dir,
+                        snap,
+                        &stalled_out,
+                        &VaultRecovery::Unapplied,
+                    ));
+                }
+                return Err(stalled_out);
             }
             if let Err(merge_err) = merge_onto(dir, onto) {
+                let merge_err = if crate::call_deadline::stalled(&merge_err) {
+                    with_cleanup(dir, merge_err)
+                } else {
+                    merge_err
+                };
                 if replay_idle_now(dir) {
-                    ensure_vault(dir, snap)?;
+                    ensure_vault_with_stash(dir, snap, stash_before)?;
+                    return Err(merge_err);
                 }
-                return Err(merge_err);
+                let stalled_out = unstall(&merge_err);
+                if let Some(snap) = snap {
+                    return Err(saved_vault(
+                        dir,
+                        snap,
+                        &stalled_out,
+                        &VaultRecovery::Unapplied,
+                    ));
+                }
+                return Err(stalled_out);
             }
         } else if replay_idle_now(dir) {
             let unmerged = {
@@ -1347,15 +1874,19 @@ fn replay_with_vault(dir: &Path, onto: &str, snap: Option<&VaultSnap>) -> Result
                 has_unmerged(dir)
             };
             if !unmerged {
-                ensure_vault(dir, snap)?;
+                ensure_vault_with_stash(dir, snap, stash_before)?;
                 return Err(err);
             }
         }
     }
     if !replay_idle_now(dir) {
-        return Err("rebase stopped before the replay finished".to_string());
+        let msg = "rebase stopped before the replay finished";
+        if let Some(snap) = snap {
+            return Err(saved_vault(dir, snap, msg, &VaultRecovery::Unapplied));
+        }
+        return Err(msg.to_string());
     }
-    ensure_vault(dir, snap)
+    ensure_vault_with_stash(dir, snap, stash_before)
 }
 
 fn rebase_onto_now(dir: &Path, onto: &str) -> Result<(), String> {
@@ -1612,26 +2143,9 @@ fn has_unmerged(dir: &Path) -> bool {
 }
 
 fn rebase_in_progress(dir: &Path) -> bool {
-    for name in ["rebase-merge", "rebase-apply"] {
-        let out = git(dir, &["rev-parse", "--git-path", name]);
-        if !out.status.success() {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if rel.is_empty() {
-            continue;
-        }
-        let path = Path::new(&rel);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            dir.join(path)
-        };
-        if path.exists() {
-            return true;
-        }
-    }
-    false
+    ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|name| git_path_exists(dir, name))
 }
 
 /// Files git keeps in `rebase-merge/` while a rebase still has commits to
@@ -1651,20 +2165,7 @@ const LIVE_REBASE_FILES: &[&str] = &[
 const FINISHED_REBASE_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn rebase_merge_dir(dir: &Path) -> Option<PathBuf> {
-    let out = git(dir, &["rev-parse", "--git-path", "rebase-merge"]);
-    if !out.status.success() {
-        return None;
-    }
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if rel.is_empty() {
-        return None;
-    }
-    let state = if Path::new(&rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        dir.join(rel)
-    };
-    Some(state)
+    git_dir_file(dir, "rebase-merge").ok()
 }
 
 fn autostash_hash(state: &Path) -> Option<String> {
@@ -1710,11 +2211,22 @@ fn restore_autostash_now(dir: &Path, hash: &str) -> Result<(), String> {
     }
     let applied = git(dir, &["stash", "apply", "--quiet", hash]);
     if !applied.status.success() {
+        let stored = {
+            let _fresh = abort_window_fresh();
+            stash_lists(dir, hash) || keep_vault_stash(dir, hash)
+        };
+        let where_kept = if stored {
+            format!("It is in `git stash list` in {}.", dir.display())
+        } else {
+            format!(
+                "It is commit {hash} in {}, and `git stash store` did not put it on `git stash list`.",
+                dir.display()
+            )
+        };
         return Err(format!(
             "uncommitted work from rebase autostash {hash} was not applied ({}). \
-             It is in `git stash list` in {}. Run `git stash apply {hash}` and do not drop it until those files are back in the work tree.",
+             {where_kept} Run `git stash apply {hash}` and do not drop it until those files are back in the work tree.",
             first_line(&output_text(&applied)),
-            dir.display()
         ));
     }
     if let (Some(tip), Some(want)) = (rev_hash(dir, "refs/stash"), rev_hash(dir, hash)) {
@@ -1795,12 +2307,42 @@ fn leave_clean(dir: &Path) -> Option<String> {
 }
 
 /// `err` plus a failed abort line only when that line is new.
+/// When cleanup fails or leaves a replay in progress (or leaves unmerged
+/// paths after a stall), the returned error is un-stalled so callers never
+/// report that the checkout was left clean.
 /// Callers must hold the tracker commit lock.
 fn with_cleanup(dir: &Path, err: String) -> String {
-    match leave_clean(dir) {
-        Some(left) if !err.contains(&left) => format!("{err}; {left}"),
-        _ => err,
+    if let Some(left) = leave_clean(dir) {
+        let combined = if err.contains(&left) {
+            err
+        } else {
+            format!("{err}; {left}")
+        };
+        return unstall(&combined);
     }
+    let (idle, unmerged) = {
+        let _window = abort_window_for_cleanup();
+        (replay_idle(dir), has_unmerged(dir))
+    };
+    if !idle {
+        let note = "checkout still has a rebase or merge in progress";
+        let combined = if err.contains(note) {
+            err
+        } else {
+            format!("{err}; {note}")
+        };
+        return unstall(&combined);
+    }
+    if unmerged && crate::call_deadline::stalled(&err) {
+        let note = "checkout still has unmerged paths";
+        let combined = if err.contains(note) {
+            err
+        } else {
+            format!("{err}; {note}")
+        };
+        return unstall(&combined);
+    }
+    err
 }
 
 /// [`with_cleanup`] only when no other session holds the tracker commit
@@ -1820,14 +2362,17 @@ fn abort_rebase(dir: &Path) -> Result<(), String> {
     }
     let out = git(dir, &["rebase", "--abort"]);
     if out.status.success() {
-        return Ok(());
+        if !rebase_in_progress(dir) {
+            return Ok(());
+        }
+        return Err("rebase state still exists after `git rebase --abort`".to_string());
     }
     // A killed autostash rebase has no `head-name`, so `--abort` cannot
     // run and does not put the edits back. Apply them here.
     if let Some((_, hash)) = finished_autostash(dir) {
         return restore_autostash(dir, &hash);
     }
-    Err(first_line(&output_text(&out)))
+    Err(unstall(&first_line(&output_text(&out))))
 }
 
 fn abort_merge(dir: &Path) -> Result<(), String> {
@@ -1839,10 +2384,10 @@ fn abort_merge(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let out = git(dir, &["merge", "--abort"]);
-    if out.status.success() || !has_unmerged(dir) {
+    if out.status.success() || !merge_in_progress(dir) {
         Ok(())
     } else {
-        Err(first_line(&output_text(&out)))
+        Err(unstall(&first_line(&output_text(&out))))
     }
 }
 
@@ -2549,21 +3094,7 @@ fn clear_stopped(dir: &Path) -> Result<(), String> {
 }
 
 fn git_path_exists(dir: &Path, name: &str) -> bool {
-    let out = git(dir, &["rev-parse", "--git-path", name]);
-    if !out.status.success() {
-        return false;
-    }
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if rel.is_empty() {
-        return false;
-    }
-    let path = Path::new(&rel);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        dir.join(path)
-    };
-    path.exists()
+    git_dir_file(dir, name).is_ok_and(|path| path.exists())
 }
 
 #[cfg(test)]
@@ -3300,6 +3831,431 @@ mod tests {
             "DIRTY\n"
         );
         assert!(!repo.join("old.md").exists());
+    }
+
+    /// A newer concurrent user edit saved after `vault_snap` must never be
+    /// overwritten by `ensure_vault`; the live work tree stays intact while
+    /// the pre-rebase snapshot is pinned in `git stash list`.
+    #[test]
+    fn a_concurrent_edit_after_vault_snap_is_never_overwritten() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), "pre-rebase\n").unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        crate::write_file(repo.join("note.md"), "newer-live-edit\n").unwrap();
+        let err = ensure_vault(repo, Some(&snap)).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "newer-live-edit\n",
+            "{err}"
+        );
+        assert!(!crate::call_deadline::stalled(&err), "{err}");
+        assert!(err.contains("note.md"), "{err}");
+        assert!(err.contains(snap.commit.trim()), "{err}");
+        let listed = stash_hashes(repo);
+        assert!(
+            listed.contains(snap.commit.trim()),
+            "pre-rebase snapshot was not pinned in stash:\n{listed}\n{err}"
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let repo2 = dir2.path();
+        git_must(repo2, &["init", "-q", "-b", "main"]);
+        seat_config(repo2);
+        crate::write_file(repo2.join("note.md"), "v1\n").unwrap();
+        git_must(repo2, &["add", "note.md"]);
+        git_must(repo2, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo2.join("new.md"), "staged-v1\n").unwrap();
+        git_must(repo2, &["add", "new.md"]);
+        let snap2 = vault_snap(repo2).unwrap().unwrap();
+        git_must(repo2, &["rm", "-q", "--cached", "new.md"]);
+        crate::write_file(repo2.join("new.md"), "concurrent-new\n").unwrap();
+        let err2 = ensure_vault(repo2, Some(&snap2)).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(repo2.join("new.md")).unwrap(),
+            "concurrent-new\n",
+            "{err2}"
+        );
+        assert!(!crate::call_deadline::stalled(&err2), "{err2}");
+        assert!(err2.contains("new.md"), "{err2}");
+        assert!(err2.contains(snap2.commit.trim()), "{err2}");
+        let listed2 = stash_hashes(repo2);
+        assert!(
+            listed2.contains(snap2.commit.trim()),
+            "pre-rebase snapshot was not pinned in stash:\n{listed2}\n{err2}"
+        );
+    }
+
+    /// `git rm --cached` on a vault file (tracked or gitignored) must refuse
+    /// the rebase and leave the file intact on disk and staged for removal.
+    #[test]
+    fn git_rm_cached_vault_file_is_refused_and_preserved_on_disk() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(work.join(".gitignore"), "secret.md\n").unwrap();
+        crate::write_file(work.join("secret.md"), "top secret\n").unwrap();
+        git_must(&work, &["add", "-f", ".gitignore", "secret.md"]);
+        git_must(&work, &["commit", "-q", "-m", "add secret"]);
+        git_must(&work, &["push", "-q"]);
+        git_must(&other, &["pull", "-q", "--ff-only"]);
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        git_must(&work, &["rm", "-q", "--cached", "note.md", "secret.md"]);
+        let head_before = rev_hash(&work, "HEAD").unwrap();
+        let err = integrate_from(&work, "origin", "origin/main").unwrap_err();
+        assert!(!crate::call_deadline::stalled(&err), "{err}");
+        assert!(err.contains("note.md"), "{err}");
+        assert!(err.contains("secret.md"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("note.md")).unwrap(),
+            ten_line_note("line1", "line10")
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("secret.md")).unwrap(),
+            "top secret\n"
+        );
+        assert_eq!(
+            rev_hash(&work, "HEAD").as_deref(),
+            Some(head_before.as_str())
+        );
+        assert!(!rebase_in_progress(&work));
+        assert!(!merge_in_progress(&work));
+        assert!(stash_hashes(&work).trim().is_empty());
+        let cached = git(&work, &["diff", "--cached", "--name-only", "HEAD"]);
+        let cached = String::from_utf8_lossy(&cached.stdout);
+        assert!(cached.contains("note.md"), "{cached}");
+        assert!(cached.contains("secret.md"), "{cached}");
+    }
+
+    /// A staged-only edit where the work tree matches `HEAD` must refuse
+    /// the rebase rather than silently dropping the staged change.
+    #[test]
+    fn a_staged_only_edit_matching_head_in_worktree_is_refused_and_preserved() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join("note.md"), "STAGED ONLY\n").unwrap();
+        git_must(&work, &["add", "note.md"]);
+        crate::write_file(work.join("note.md"), ten_line_note("line1", "line10")).unwrap();
+        let wt_head = git(&work, &["diff", "--name-only", "HEAD"]);
+        assert!(
+            !String::from_utf8_lossy(&wt_head.stdout).contains("note.md"),
+            "work tree should match HEAD"
+        );
+        let err = integrate_from(&work, "origin", "origin/main").unwrap_err();
+        assert!(!crate::call_deadline::stalled(&err), "{err}");
+        assert!(err.contains("note.md"), "{err}");
+        let staged = git(&work, &["show", ":note.md"]);
+        assert_eq!(String::from_utf8_lossy(&staged.stdout), "STAGED ONLY\n");
+        assert_eq!(
+            std::fs::read_to_string(work.join("note.md")).unwrap(),
+            ten_line_note("line1", "line10")
+        );
+        assert!(!rebase_in_progress(&work));
+        assert!(!merge_in_progress(&work));
+        assert!(stash_hashes(&work).trim().is_empty());
+    }
+
+    /// Mixed staged and unstaged edits (`MM`, `HEAD != index != worktree`)
+    /// must refuse the rebase so neither the staged `S^2` nor worktree edit is lost.
+    #[test]
+    fn a_mixed_staged_and_unstaged_vault_edit_is_refused_and_preserved() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join("note.md"), "STAGED HUNK\n").unwrap();
+        git_must(&work, &["add", "note.md"]);
+        crate::write_file(work.join("note.md"), "WORKTREE HUNK\n").unwrap();
+        let err = integrate_from(&work, "origin", "origin/main").unwrap_err();
+        assert!(!crate::call_deadline::stalled(&err), "{err}");
+        assert!(err.contains("note.md"), "{err}");
+        let staged = git(&work, &["show", ":note.md"]);
+        assert_eq!(String::from_utf8_lossy(&staged.stdout), "STAGED HUNK\n");
+        assert_eq!(
+            std::fs::read_to_string(work.join("note.md")).unwrap(),
+            "WORKTREE HUNK\n"
+        );
+        assert!(!rebase_in_progress(&work));
+        assert!(!merge_in_progress(&work));
+        assert!(stash_hashes(&work).trim().is_empty());
+    }
+
+    /// `publish_explicit`'s outer `with_cleanup` must keep the vault error
+    /// on a real multi-commit rebase with a conflicted autostash and never
+    /// classify it as a clean stall.
+    #[test]
+    fn publish_explicit_with_conflicted_autostash_on_multi_commit_rebase_returns_vault_error() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("other.txt"), "remote1\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs-1"]);
+        crate::write_file(other.join("note.md"), ten_line_note("REMOTE", "line10")).unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs-2"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours1\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours-1"]);
+        crate::write_file(work.join("issues.org"), "ours2\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours-2"]);
+        crate::write_file(work.join("note.md"), ten_line_note("LOCAL", "line10")).unwrap();
+        let err = publish_explicit(&work, "origin", "main").unwrap_err();
+        assert!(
+            err.contains("rebase left uncommitted edits outside the tracker unapplied"),
+            "{err}"
+        );
+        assert!(!crate::call_deadline::stalled(&err), "{err}");
+        assert!(!err.contains("MERGE_HEAD"), "{err}");
+        assert!(!err.contains(';'), "{err}");
+        let note = std::fs::read_to_string(work.join("note.md")).unwrap();
+        assert!(note.contains("<<<<<<<"), "{note}\n{err}");
+        let listed = stash_hashes(&work);
+        assert!(
+            listed
+                .lines()
+                .any(|hash| !hash.is_empty() && err.contains(hash.trim())),
+            "error does not name the stash:\n{err}\n{listed}"
+        );
+        assert!(!rebase_in_progress(&work), "{err}");
+        assert!(!merge_in_progress(&work), "{err}");
+    }
+
+    /// A failed abort or failed autostash restore must never stay classified
+    /// as `call_deadline::stalled`, and a failed abort of a clean
+    /// `--no-commit` merge must not be masked by `!has_unmerged`.
+    #[test]
+    fn a_failed_abort_or_restore_is_not_classified_as_stalled() {
+        let _env = crate::test_env_lock();
+        let (_dir, repo) = one_commit_on_main();
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        let stall = deadline_line(&["rebase"], Duration::from_secs(1));
+        assert!(crate::call_deadline::stalled(&stall), "{stall}");
+        let out = with_cleanup(&repo, stall);
+        assert!(!crate::call_deadline::stalled(&out), "{out}");
+        assert!(out.contains("git rebase --abort failed:"), "{out}");
+
+        let (dir2, stash) = checkout_with_finished_rebase();
+        let repo2 = dir2.path();
+        std::fs::remove_file(repo2.join("note.md")).unwrap();
+        std::fs::create_dir(repo2.join("note.md")).unwrap();
+        let stall2 = deadline_line(&["rebase"], Duration::from_secs(1));
+        let out2 = with_cleanup(repo2, stall2);
+        assert!(!crate::call_deadline::stalled(&out2), "{out2}");
+        assert!(out2.contains(&stash), "{out2}");
+        assert!(stash_hashes(repo2).contains(&stash));
+
+        let (_dir3, repo3) = one_commit_on_main();
+        git_must(&repo3, &["checkout", "-q", "-b", "side"]);
+        crate::write_file(repo3.join("side.txt"), "side\n").unwrap();
+        git_must(&repo3, &["add", "side.txt"]);
+        git_must(&repo3, &["commit", "-q", "-m", "side"]);
+        git_must(&repo3, &["checkout", "-q", "main"]);
+        crate::write_file(repo3.join("main.txt"), "main\n").unwrap();
+        git_must(&repo3, &["add", "main.txt"]);
+        git_must(&repo3, &["commit", "-q", "-m", "main"]);
+        git_must(&repo3, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+        assert!(merge_in_progress(&repo3));
+        assert!(!has_unmerged(&repo3));
+        crate::write_file(repo3.join(".git/index.lock"), "locked\n").unwrap();
+        let merge_err = abort_merge(&repo3).unwrap_err();
+        assert!(!crate::call_deadline::stalled(&merge_err), "{merge_err}");
+        assert!(merge_in_progress(&repo3), "{merge_err}");
+        std::fs::remove_file(repo3.join(".git/index.lock")).unwrap();
+        abort_merge(&repo3).unwrap();
+        assert!(!merge_in_progress(&repo3));
+    }
+
+    /// An untracked file outside the tracker survives a rebase untouched.
+    #[test]
+    fn an_untracked_vault_file_survives_rebase_untouched() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join("scratch.md"), "untracked notes\n").unwrap();
+        integrate_from(&work, "origin", "origin/main").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join("scratch.md")).unwrap(),
+            "untracked notes\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("other.txt")).unwrap(),
+            "b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("issues.org")).unwrap(),
+            "ours\n"
+        );
+        assert!(stash_hashes(&work).trim().is_empty());
+    }
+
+    /// `autostash_tip` must match only git autostash subjects, not manual
+    /// stashes created on a branch whose name contains `autostash`.
+    #[test]
+    fn autostash_tip_ignores_manual_stash_on_autostash_branch() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "fix/autostash-demo"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), "manual1\n").unwrap();
+        git_must(repo, &["stash", "push", "-q"]);
+        assert!(autostash_tip(repo, None).is_none());
+        let before = rev_hash(repo, "refs/stash");
+        crate::write_file(repo.join("note.md"), "manual2\n").unwrap();
+        git_must(repo, &["stash", "push", "-q", "-m", "save work"]);
+        assert!(autostash_tip(repo, before.as_deref()).is_none());
+        let before2 = rev_hash(repo, "refs/stash");
+        crate::write_file(repo.join("note.md"), "real-auto\n").unwrap();
+        let created = git(repo, &["stash", "create"]);
+        assert!(created.status.success(), "{}", output_text(&created));
+        let oid = String::from_utf8_lossy(&created.stdout).trim().to_string();
+        assert!(!oid.is_empty());
+        git_must(repo, &["stash", "store", "-q", "-m", "autostash", &oid]);
+        assert_eq!(
+            autostash_tip(repo, before2.as_deref()).as_deref(),
+            Some(oid.as_str())
+        );
+    }
+
+    /// `ensure_vault`'s restore path actually puts back a dropped worktree
+    /// edit and unstaged deletion without staging that deletion.
+    #[test]
+    fn ensure_vault_restores_dropped_worktree_edit_and_deletion() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("keep.md"), "base\n").unwrap();
+        crate::write_file(repo.join("drop.md"), "old\n").unwrap();
+        git_must(repo, &["add", "keep.md", "drop.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("keep.md"), "EDITED\n").unwrap();
+        std::fs::remove_file(repo.join("drop.md")).unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        git_must(repo, &["checkout", "--", "keep.md", "drop.md"]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.md")).unwrap(),
+            "base\n"
+        );
+        assert!(repo.join("drop.md").is_file());
+        assert!(matches!(
+            vault_plan(repo, &snap).unwrap(),
+            VaultPlan::Restore { .. }
+        ));
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.md")).unwrap(),
+            "EDITED\n"
+        );
+        assert!(!repo.join("drop.md").exists());
+        let cached = git(repo, &["diff", "--cached", "--name-only", "-z"]);
+        assert!(
+            String::from_utf8_lossy(&cached.stdout).is_empty(),
+            "deletion was staged: {}",
+            String::from_utf8_lossy(&cached.stdout)
+        );
+        let unstaged = git(repo, &["diff", "--name-only", "-z"]);
+        let unstaged = String::from_utf8_lossy(&unstaged.stdout);
+        assert!(unstaged.contains("keep.md"), "{unstaged}");
+        assert!(unstaged.contains("drop.md"), "{unstaged}");
+    }
+
+    /// Belt-and-braces: `drop_autostash` keeps an autostash whose `S^2`
+    /// staged index state differs from the current index, and drops it once
+    /// both index and work tree match.
+    #[test]
+    fn a_recovered_autostash_is_kept_when_staged_index_differs() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), "v2\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        let snap = vault_snap(repo).unwrap().unwrap();
+        git_must(
+            repo,
+            &[
+                "stash",
+                "store",
+                "-q",
+                "-m",
+                "On main: autostash",
+                &snap.commit,
+            ],
+        );
+        git_must(repo, &["reset", "-q", "HEAD", "--", "note.md"]);
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert!(
+            stash_hashes(repo).contains(snap.commit.trim()),
+            "autostash with unapplied S^2 was dropped"
+        );
+        git_must(repo, &["add", "note.md"]);
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert!(
+            !stash_hashes(repo).contains(snap.commit.trim()),
+            "autostash stayed after index and worktree both matched"
+        );
+    }
+
+    /// `push_checkout` and `publish` serialize behind the same common-dir
+    /// publication lock as `publish_explicit`.
+    #[test]
+    fn push_checkout_and_publish_wait_on_the_publication_lock() {
+        let _env = crate::test_env_lock();
+        let (_dir, repo) = one_commit_on_main();
+        let holder = crate::hold_publication_by(&repo, None).unwrap();
+
+        let started = Instant::now();
+        let err = {
+            let _deadline = PushDeadline::arm(started + Duration::from_millis(120));
+            push_checkout(&repo).unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "push_checkout did not wait on publication lock: {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let err = {
+            let _deadline = PushDeadline::arm(started + Duration::from_millis(120));
+            publish(&repo).unwrap_err()
+        };
+        assert!(crate::call_deadline::stalled(&err), "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "publish did not wait on publication lock: {:?}",
+            started.elapsed()
+        );
+        drop(holder);
     }
 
     /// A failed `git rebase --abort` is named in the error.
