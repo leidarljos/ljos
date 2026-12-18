@@ -5214,7 +5214,7 @@ fn other_need(name: &str) -> String {
     match flag_token(name) {
         "--deadline" => "--quorum needs --deadline".to_string(),
         "--quorum" => "--deadline needs --quorum".to_string(),
-        other => other.to_string(),
+        _ => name.to_string(),
     }
 }
 

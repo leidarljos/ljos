@@ -117,6 +117,35 @@ fn scope_and_quorum_name_deadline_and_encrypt() {
     assert!(!board_has_title(&world, "x"), "{}", said(&filed));
 }
 
+/// Any other missing name beside the scope keeps clap's value name.
+#[test]
+fn scope_keeps_the_value_name_of_another_missing_flag() {
+    let world = World::with_vissue_on_path();
+    let before = world.commits();
+    let (filed, marker) = shimmed(
+        &world,
+        &[
+            "file",
+            "--type-checked",
+            "--scope",
+            "team",
+            "-p",
+            "demo",
+            "x",
+        ],
+    );
+    assert_eq!(filed.status.code(), Some(2), "{}", said(&filed));
+    assert!(filed.stdout.is_empty(), "{}", said(&filed));
+    let err = stderr(&filed);
+    assert_eq!(
+        err.trim(),
+        "ljos file: --scope needs --encrypt, and --type <KIND>.",
+        "{err}"
+    );
+    assert_eq!(world.commits(), before, "{}", said(&filed));
+    assert!(!marker.exists(), "vissue ran\n{}", said(&filed));
+}
+
 /// A valid `--encrypt` leaves a missing `--deadline` on the plain line.
 #[test]
 fn quorum_with_encrypt_keeps_the_deadline_line() {
