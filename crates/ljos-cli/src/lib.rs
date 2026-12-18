@@ -57855,6 +57855,7 @@ pub(crate) fn hold_publication_by(
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .custom_flags(libc::O_CLOEXEC)
         .open(&path)?;
     publication_lock_until(file.as_raw_fd(), deadline)?;
@@ -57982,6 +57983,7 @@ impl PublishState {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .custom_flags(libc::O_CLOEXEC)
             .open(path)?;
         if file.metadata()?.len() < PUBLISH_STATE_BYTES {
@@ -58190,6 +58192,7 @@ fn lock_publish_pending(path: &Path) -> std::io::Result<std::fs::File> {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
         if !flock_ex_retry(file.as_raw_fd()) {
             return Err(std::io::Error::last_os_error());
@@ -58268,6 +58271,7 @@ fn publication_try_lock(path: &Path) -> std::io::Result<PublishTry> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .custom_flags(libc::O_CLOEXEC)
         .open(path)?;
     let fd = file.as_raw_fd();
