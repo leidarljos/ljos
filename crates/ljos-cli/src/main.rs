@@ -9236,7 +9236,8 @@ fn run_command() -> Result<()> {
                 }
             }
             Some((accession, [])) => {
-                let said = run_captured("deedar", &["evidence", accession])?;
+                let said = run_captured("deedar", &["evidence", accession])
+                    .map_err(|err| ljos_cli::deed_id_refusal("evidence", accession, err))?;
                 ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
             }
             _ => bail!("evidence: pass one deed accession, or `record -- COMMAND`"),
@@ -9258,7 +9259,12 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell_raw!("{}", ljos_cli::record::format_check_report(&report));
             }
         },
-        Cmd::Current { accession } => run("deedar", &["current", &accession])?,
+        Cmd::Current { accession } => {
+            let said = run_captured("deedar", &["current", &accession])
+                .map_err(|err| ljos_cli::deed_id_refusal("current", &accession, err))?;
+            ljos_cli::tell_raw!("{}", said.stdout);
+            ljos_cli::say_raw!("{}", said.stderr);
+        }
         Cmd::Deed {
             issue,
             show,

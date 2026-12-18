@@ -34655,6 +34655,30 @@ pub fn deed_token(raw: &str) -> String {
     word.to_string()
 }
 
+/// The line a seat gets when `deedar` refuses `word` as a deed id.
+///
+/// The text names `verb`, the word as it was typed, and `ljos deed ISSUE`.
+/// `deedar` marks that case with the phrase `invalid deed id`.
+/// Pinned `deedar` 0.8.1 says `unknown accession` for an unmatched word,
+/// so the helper leaves that word's error alone.
+/// Any other error is returned unchanged.
+#[must_use]
+pub fn deed_id_refusal(verb: &str, word: &str, err: anyhow::Error) -> anyhow::Error {
+    if format!("{err:#}").contains("invalid deed id") {
+        anyhow::Error::msg(deed_id_refusal_line(verb, word))
+    } else {
+        err
+    }
+}
+
+fn deed_id_refusal_line(verb: &str, word: &str) -> String {
+    format!(
+        "{verb}: {word} is not a deed accession. \
+         `ljos {verb} ACCESSION` takes the id= line `deedar create` prints, \
+         and `ljos deed ISSUE` lists the deeds a ticket cites."
+    )
+}
+
 /// [`require_deed`] that hands back the deed's own id, so a tracker cite
 /// carries `deed-<kind>-<slug>` even when the caller named the deed by its
 /// content digest.
