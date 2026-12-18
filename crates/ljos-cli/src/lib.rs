@@ -57818,6 +57818,7 @@ fn publication_lock_path(dir: &Path) -> Option<PathBuf> {
 /// [`PUBLISH_PUSHING`], so a background waiter does not coalesce against
 /// this guard: that waiter waits, then pushes, and the two never overlap.
 /// `file` is empty outside a Git checkout.
+#[derive(Debug)]
 pub(crate) struct PublicationGuard {
     file: Option<std::fs::File>,
 }
@@ -82787,6 +82788,7 @@ Body.\n",
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock)
             .unwrap();
         let fd = held.as_raw_fd();
@@ -82847,6 +82849,7 @@ Body.\n",
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&holder_lock)
                 .unwrap();
             let fd = held.as_raw_fd();
@@ -82926,6 +82929,7 @@ Body.\n",
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock)
             .unwrap();
         let fd = held.as_raw_fd();
@@ -82971,6 +82975,7 @@ Body.\n",
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock)
             .unwrap();
         let fd = held.as_raw_fd();
@@ -83014,6 +83019,7 @@ Body.\n",
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock)
             .unwrap();
         let fd = held.as_raw_fd();
@@ -83138,6 +83144,7 @@ Body.\n",
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(true)
             .open(&plain)
             .unwrap();
         use std::io::Write;
@@ -83175,6 +83182,7 @@ Body.\n",
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock)
             .unwrap();
         let fd = held.as_raw_fd();
