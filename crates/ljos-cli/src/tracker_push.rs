@@ -1,11 +1,13 @@
 //! Push a tracker checkout without losing another seat's edits.
 //!
 //! Seats share one tracker. A later push is rejected as non-fast-forward.
-//! The push fetches and rebases with autostash. When that rebase stops on
-//! a conflict, issue org files are merged field by field. Atom logs are
-//! re-exported by the `ljos-atoms` driver, which writes this machine's log
-//! again rather than keeping either side. A file that still has two
-//! headings with one `:ID:` is folded. Nothing is force-pushed.
+//! The push fetches and rebases with autostash. Edits outside the tracker
+//! are checked after that rebase and put back when git left them only in
+//! the stash. When that rebase stops on a conflict, issue org files are
+//! merged field by field. Atom logs are re-exported by the `ljos-atoms`
+//! driver, which writes this machine's log again rather than keeping
+//! either side. A file that still has two headings with one `:ID:` is
+//! folded. Nothing is force-pushed.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -198,9 +200,11 @@ fn held_lock(dir: &Path) -> Option<crate::CommitLock> {
 /// Merge attributes are written and, when `dir` is already a checkout,
 /// committed before the push. A branch with no upstream is pushed with
 /// `-u origin <branch>`. A non-fast-forward fetch is rebased with
-/// `--autostash`. A rebase that stops is aborted and merged. Org conflicts
-/// take the per-issue field merge. This machine's atom logs are
-/// re-exported. Duplicate `:ID:` headings are folded afterwards.
+/// `--autostash`. Edits outside the tracker are put back into the work
+/// tree; a stash that still holds them is an error. A rebase that stops
+/// is aborted and merged. Org conflicts take the per-issue field merge.
+/// This machine's atom logs are re-exported. Duplicate `:ID:` headings
+/// are folded afterwards.
 ///
 /// # Errors
 ///
@@ -727,17 +731,15 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
         }
         return Err(format!("fetch failed: {why}{left}"));
     }
+    // `rebase_onto` checks vault edits after the replay and after the
+    // abort-and-merge fallback. An autostash that did not apply is that
+    // error itself: clearing it here runs `git merge --abort` with no
+    // `MERGE_HEAD` and hides the stash.
     if let Err(e) = rebase_onto(dir, onto) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup(dir, e));
         }
-        if rebase_in_progress(dir) || has_unmerged(dir) {
-            clear_stopped(dir)?;
-            merge_onto(dir, onto)?;
-        } else {
-            let _ = abort_rebase(dir);
-            return Err(e);
-        }
+        return Err(e);
     }
     if let Err(e) = fold_orgs(dir) {
         if crate::call_deadline::stalled(&e) {
@@ -763,7 +765,587 @@ fn rebase_target(dir: &Path) -> String {
     }
 }
 
+/// One `git stash create` of the work tree before a replay, the dirty
+/// paths in it that are not tracker files, and `refs/stash` as it was
+/// then. `None` from [`vault_snap`] when nothing outside the tracker is
+/// dirty. A failed inspection is an error, not `None`.
+struct VaultSnap {
+    commit: String,
+    paths: Vec<String>,
+    stash_before: Option<String>,
+}
+
+/// What the work tree should hold for the vault paths after the replay.
+enum VaultPlan {
+    /// The work tree already has those edits, including a clean merge
+    /// when the replay also changed the file.
+    Matches,
+    /// Put `paths` back from `tree`. Tracker paths are not included.
+    Restore { tree: String, paths: Vec<String> },
+    /// The edits and the replay do not merge. Leave the stash in place.
+    Conflicted,
+}
+
+/// How many paths one git command is given. A vault can name hundreds of
+/// files; one argv that large fails with `E2BIG` on a small `ARG_MAX`.
+const VAULT_PATH_CHUNK: usize = 200;
+
+struct RestoreSets {
+    /// In `tree`, missing from the index. Stage them so `git diff` sees them.
+    stage: Vec<String>,
+    /// Tracked, and the work tree still differs from `tree`.
+    worktree: Vec<String>,
+}
+
+impl RestoreSets {
+    fn is_empty(&self) -> bool {
+        self.stage.is_empty() && self.worktree.is_empty()
+    }
+}
+
+fn nul_paths(text: &str) -> Vec<String> {
+    text.split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn changed_paths(dir: &Path) -> Result<Vec<String>, String> {
+    let out = git(dir, &["diff", "--name-only", "-z", "HEAD"]);
+    if output_stalled(&out) || !out.status.success() {
+        return Err(first_line(&output_text(&out)));
+    }
+    Ok(nul_paths(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn vault_snap(dir: &Path) -> Result<Option<VaultSnap>, String> {
+    let paths: Vec<String> = changed_paths(dir)?
+        .into_iter()
+        .filter(|path| !crate::tracker_sync::is_tracker_managed_path(path))
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let stash_before = rev_hash(dir, "refs/stash");
+    let out = git(dir, &["stash", "create"]);
+    if output_stalled(&out) || !out.status.success() {
+        return Err(first_line(&output_text(&out)));
+    }
+    let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if commit.is_empty() {
+        return Err("git stash create wrote no commit for edits outside the tracker".to_string());
+    }
+    Ok(Some(VaultSnap {
+        commit,
+        paths,
+        stash_before,
+    }))
+}
+
+/// `git diff` on this git has no `--pathspec-from-file`. One
+/// `--literal-pathspecs` command compares every path, so a name that
+/// contains `[...]`, `*`, or a leading `:` is that file and not a glob.
+fn git_literal(dir: &Path, args: &[&str], paths: &[String]) -> Output {
+    let mut cmd = Vec::with_capacity(args.len() + paths.len() + 2);
+    cmd.push("--literal-pathspecs");
+    cmd.extend_from_slice(args);
+    if !paths.is_empty() {
+        cmd.push("--");
+        for path in paths {
+            cmd.push(path.as_str());
+        }
+    }
+    git(dir, &cmd)
+}
+
+fn nul_stdout(out: &Output) -> Result<Vec<String>, String> {
+    if output_stalled(out) || !out.status.success() {
+        return Err(first_line(&output_text(out)));
+    }
+    Ok(nul_paths(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn literal_names(dir: &Path, args: &[&str], paths: &[String]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    if paths.is_empty() {
+        names.extend(nul_stdout(&git_literal(dir, args, &[]))?);
+        return Ok(names);
+    }
+    for chunk in paths.chunks(VAULT_PATH_CHUNK) {
+        names.extend(nul_stdout(&git_literal(dir, args, chunk))?);
+    }
+    Ok(names)
+}
+
+fn listed_set(dir: &Path, args: &[&str], paths: &[String]) -> Result<BTreeSet<String>, String> {
+    Ok(literal_names(dir, args, paths)?.into_iter().collect())
+}
+
+/// Paths whose work tree does not yet hold `tree`. A path absent from both
+/// `tree` and the index is already gone and is not listed: `git restore`
+/// rejects it. Every indexed path is compared with `git diff`, which omits
+/// a file already deleted on disk. `git restore --worktree` then removes a
+/// tracked file the tree lacks without staging that deletion.
+fn restore_sets(dir: &Path, tree: &str, paths: &[String]) -> Result<RestoreSets, String> {
+    if paths.is_empty() {
+        return Ok(RestoreSets {
+            stage: Vec::new(),
+            worktree: Vec::new(),
+        });
+    }
+    let in_tree = listed_set(dir, &["ls-tree", "-z", "--name-only", tree], paths)?;
+    let in_index = listed_set(dir, &["ls-files", "-z"], paths)?;
+    let mut stage = Vec::new();
+    let mut present = Vec::new();
+    for path in paths {
+        if in_index.contains(path) {
+            present.push(path.clone());
+        } else if in_tree.contains(path) {
+            stage.push(path.clone());
+        }
+    }
+    let worktree = if present.is_empty() {
+        Vec::new()
+    } else {
+        literal_names(dir, &["diff", "--name-only", "-z", tree], &present)?
+    };
+    Ok(RestoreSets { stage, worktree })
+}
+
+fn worktree_matches(dir: &Path, tree: &str, paths: &[String]) -> Result<bool, String> {
+    Ok(restore_sets(dir, tree, paths)?.is_empty())
+}
+
+fn merge_tree(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    snap: &str,
+) -> Result<(String, Vec<String>, bool), String> {
+    let out = git(
+        dir,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--no-messages",
+            "--merge-base",
+            base,
+            head,
+            snap,
+        ],
+    );
+    if output_stalled(&out) {
+        return Err(first_line(&output_text(&out)));
+    }
+    let code = out.status.code();
+    if code != Some(0) && code != Some(1) {
+        return Err(first_line(&output_text(&out)));
+    }
+    let fallback = first_line(&output_text(&out));
+    let raw = out.stdout;
+    let mut parts = raw.split(|byte| *byte == 0).filter(|part| !part.is_empty());
+    let Some(oid) = parts.next() else {
+        return Err(fallback);
+    };
+    let oid = String::from_utf8_lossy(oid).trim().to_string();
+    if oid.len() < 7 || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(fallback);
+    }
+    let mut conflicted = Vec::new();
+    for part in parts {
+        let text = String::from_utf8_lossy(part);
+        let Some((meta, path)) = text.split_once('\t') else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let stage = meta.split_whitespace().last().unwrap_or("");
+        if matches!(stage, "1" | "2" | "3") && !conflicted.iter().any(|have| have == path) {
+            conflicted.push(path.to_string());
+        }
+    }
+    Ok((oid, conflicted, code == Some(1)))
+}
+
+/// The work tree matches `snap` when a path the replay did not change
+/// still equals the pre-replay edit, and a path the replay also changed
+/// equals the clean 3-way merge of that edit with `HEAD`.
+fn vault_plan(dir: &Path, snap: &VaultSnap) -> Result<VaultPlan, String> {
+    let base = format!("{}^1", snap.commit);
+    if rev_hash(dir, &base).is_none() {
+        return Err(format!(
+            "git stash create {} has no parent to merge with the replay",
+            snap.commit
+        ));
+    }
+    let (tree, conflicted, merge_conflict) = merge_tree(dir, &base, "HEAD", &snap.commit)?;
+    if (merge_conflict && conflicted.is_empty())
+        || conflicted
+            .iter()
+            .any(|path| !crate::tracker_sync::is_tracker_managed_path(path))
+    {
+        return Ok(VaultPlan::Conflicted);
+    }
+    let mut check = snap.paths.clone();
+    for path in literal_names(dir, &["diff", "--name-only", "-z", "HEAD", &tree], &[])? {
+        if !crate::tracker_sync::is_tracker_managed_path(&path)
+            && !check.iter().any(|have| have == &path)
+        {
+            check.push(path);
+        }
+    }
+    if worktree_matches(dir, &tree, &check)? {
+        return Ok(VaultPlan::Matches);
+    }
+    Ok(VaultPlan::Restore { tree, paths: check })
+}
+
+fn rev_hash(dir: &Path, rev: &str) -> Option<String> {
+    let out = git(dir, &["rev-parse", "--verify", "--quiet", rev]);
+    if !out.status.success() {
+        return None;
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!hash.is_empty()).then_some(hash)
+}
+
+fn stash_lists(dir: &Path, commit: &str) -> bool {
+    let Some(want) = rev_hash(dir, commit) else {
+        return false;
+    };
+    let out = git(dir, &["stash", "list", "--format=%H"]);
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.trim() == want)
+}
+
+/// Put `commit` on the stash list when it is not already there, so a
+/// failed apply is not only a dangling object.
+fn keep_vault_stash(dir: &Path, commit: &str) -> bool {
+    if stash_lists(dir, commit) {
+        return true;
+    }
+    git(
+        dir,
+        &["stash", "store", "-q", "-m", "ljos: vault edits", commit],
+    )
+    .status
+    .success()
+}
+
+/// A stall line would make a later push report a clean checkout while the
+/// edits are still only in the stash.
+fn unstall(text: &str) -> String {
+    text.replace("did not answer in ", "stopped before answering in ")
+}
+
+fn autostash_tip(dir: &Path, before: &Option<String>) -> Option<String> {
+    let now = rev_hash(dir, "refs/stash")?;
+    if before.as_ref() == Some(&now) {
+        return None;
+    }
+    let reflog = git(
+        dir,
+        &["log", "-1", "--walk-reflogs", "--format=%gs", "refs/stash"],
+    );
+    let commit = git(dir, &["log", "-1", "--format=%s", "refs/stash"]);
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&reflog.stdout),
+        String::from_utf8_lossy(&commit.stdout)
+    );
+    text.to_ascii_lowercase()
+        .contains("autostash")
+        .then_some(now)
+}
+
+fn tip_applied(dir: &Path, tip: &str) -> bool {
+    let parent = format!("{tip}^1");
+    if rev_hash(dir, &parent).is_none() {
+        return false;
+    }
+    let Ok((tree, conflicted, merge_conflict)) = merge_tree(dir, &parent, "HEAD", tip) else {
+        return false;
+    };
+    if merge_conflict || !conflicted.is_empty() {
+        return false;
+    }
+    let Ok(mut check) = literal_names(dir, &["diff", "--name-only", "-z", &parent, tip], &[])
+    else {
+        return false;
+    };
+    let Ok(extra) = literal_names(dir, &["diff", "--name-only", "-z", "HEAD", &tree], &[]) else {
+        return false;
+    };
+    for path in extra {
+        if !check.iter().any(|have| have == &path) {
+            check.push(path);
+        }
+    }
+    if check.is_empty() {
+        return true;
+    }
+    worktree_matches(dir, &tree, &check).unwrap_or(false)
+}
+
+fn drop_autostash(dir: &Path, before: &Option<String>) {
+    let Some(tip) = autostash_tip(dir, before) else {
+        return;
+    };
+    if rev_hash(dir, "refs/stash").as_ref() != Some(&tip) {
+        return;
+    }
+    // The autostash also holds tracker edits. Drop it only when those are
+    // in the work tree too.
+    if !tip_applied(dir, &tip) {
+        return;
+    }
+    let dropped = git(dir, &["stash", "drop", "--quiet"]);
+    if !dropped.status.success() {
+        say!(
+            "ljos: autostash {tip} is back in the work tree, and `git stash drop` failed; \
+             it is also still in `git stash list`"
+        );
+    }
+}
+
+fn recovery_commit(dir: &Path, snap: &VaultSnap) -> (String, bool) {
+    if let Some(tip) = autostash_tip(dir, &snap.stash_before) {
+        return (tip, true);
+    }
+    let stored = stash_lists(dir, &snap.commit) || keep_vault_stash(dir, &snap.commit);
+    (snap.commit.clone(), stored)
+}
+
+fn vault_unapplied(dir: &Path, commit: &str, stored: bool, why: &str) -> String {
+    let kept = if stored {
+        format!("They are in `git stash` ({commit}) ")
+    } else {
+        format!(
+            "They are commit {commit}, and `git stash store` did not put that commit on the stash list "
+        )
+    };
+    format!(
+        "rebase left uncommitted edits outside the tracker unapplied ({why}). \
+         {kept}in {}. Run `git stash apply {commit}` and do not drop that stash until those files are back in the work tree.",
+        dir.display()
+    )
+}
+
+fn git_dir_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let out = git(dir, &["rev-parse", "--git-path", name]);
+    if !out.status.success() {
+        return Err(first_line(&output_text(&out)));
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rel.is_empty() {
+        return Err(format!("git did not name {name}"));
+    }
+    let path = PathBuf::from(&rel);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(dir.join(path))
+    }
+}
+
+/// `git restore` takes `--pathspec-from-file` and `--pathspec-file-nul`.
+/// The runner closes stdin, so the list is a file in the git directory
+/// rather than `-`. `--literal-pathspecs` keeps `[...]` and `:` names.
+fn git_pathspec(dir: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for chunk in paths.chunks(VAULT_PATH_CHUNK) {
+        let spec = git_dir_file(dir, "ljos-vault-pathspec")?;
+        let mut body = Vec::new();
+        for path in chunk {
+            body.extend(path.as_bytes());
+            body.push(0);
+        }
+        crate::write_file(&spec, &body).map_err(|err| err.to_string())?;
+        let out = match spec.to_str() {
+            Some(spec_arg) => {
+                let mut cmd = Vec::with_capacity(args.len() + 4);
+                cmd.push("--literal-pathspecs");
+                cmd.extend_from_slice(args);
+                cmd.push("--pathspec-from-file");
+                cmd.push(spec_arg);
+                cmd.push("--pathspec-file-nul");
+                git(dir, &cmd)
+            }
+            None => {
+                let _ = std::fs::remove_file(&spec);
+                return Err(format!("pathspec file {} is not utf-8", spec.display()));
+            }
+        };
+        let _ = std::fs::remove_file(&spec);
+        if output_stalled(&out) || !out.status.success() {
+            return Err(first_line(&output_text(&out)));
+        }
+    }
+    Ok(())
+}
+
+fn restore_paths(dir: &Path, tree: &str, paths: &[String]) -> Result<(), String> {
+    let sets = restore_sets(dir, tree, paths)?;
+    git_pathspec(
+        dir,
+        &["restore", "--source", tree, "--staged", "--worktree"],
+        &sets.stage,
+    )?;
+    git_pathspec(
+        dir,
+        &["restore", "--source", tree, "--worktree"],
+        &sets.worktree,
+    )
+}
+
+fn replay_idle(dir: &Path) -> bool {
+    !rebase_in_progress(dir) && !merge_in_progress(dir)
+}
+
+fn ensure_vault(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> {
+    let _window = abort_window_for_cleanup();
+    ensure_vault_now(dir, snap).map_err(|err| unstall(&err))
+}
+
+fn saved_vault(dir: &Path, snap: &VaultSnap, why: &str) -> String {
+    let (commit, stored) = recovery_commit(dir, snap);
+    vault_unapplied(dir, &commit, stored, why)
+}
+
+fn ensure_vault_now(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> {
+    // A spent push deadline makes `git rev-parse` fail closed, so this
+    // check is only meaningful under the abort window `ensure_vault` opened.
+    if !replay_idle(dir) {
+        return Err("rebase or merge still in progress".to_string());
+    }
+    if has_unmerged(dir) {
+        let (commit, stored) = match snap {
+            Some(snap) => recovery_commit(dir, snap),
+            None => (
+                rev_hash(dir, "refs/stash").unwrap_or_else(|| "unmerged".to_string()),
+                rev_hash(dir, "refs/stash").is_some(),
+            ),
+        };
+        return Err(vault_unapplied(
+            dir,
+            &commit,
+            stored,
+            "applying the edits left unmerged paths",
+        ));
+    }
+    let Some(snap) = snap else {
+        return Ok(());
+    };
+    let plan = match vault_plan(dir, snap) {
+        Ok(plan) => plan,
+        Err(err) => return Err(saved_vault(dir, snap, &err)),
+    };
+    match plan {
+        VaultPlan::Matches => {
+            drop_autostash(dir, &snap.stash_before);
+            Ok(())
+        }
+        VaultPlan::Conflicted => Err(saved_vault(
+            dir,
+            snap,
+            "the edits do not merge with the commits just replayed",
+        )),
+        VaultPlan::Restore { tree, paths } => {
+            if let Err(err) = restore_paths(dir, &tree, &paths) {
+                return Err(saved_vault(dir, snap, &err));
+            }
+            match vault_plan(dir, snap) {
+                Ok(VaultPlan::Matches) => {
+                    drop_autostash(dir, &snap.stash_before);
+                    Ok(())
+                }
+                Ok(_) => Err(saved_vault(
+                    dir,
+                    snap,
+                    "the work tree still differs from the edits taken before the rebase",
+                )),
+                Err(err) => Err(saved_vault(dir, snap, &err)),
+            }
+        }
+    }
+}
+
 fn rebase_onto(dir: &Path, onto: &str) -> Result<(), String> {
+    let snap = vault_snap(dir)?;
+    replay_with_vault(dir, onto, snap.as_ref())
+}
+
+fn replay_idle_now(dir: &Path) -> bool {
+    let _window = abort_window_for_cleanup();
+    replay_idle(dir)
+}
+
+/// Replay `onto`, and when that stops, abort and merge. Vault edits are
+/// checked once neither a rebase nor a merge is still in progress, so the
+/// fallback cannot leave them only in `refs/stash`.
+fn replay_with_vault(dir: &Path, onto: &str, snap: Option<&VaultSnap>) -> Result<(), String> {
+    let replayed = rebase_onto_now(dir, onto);
+    // The abort window is only for cleanup and the idle check after it.
+    // `merge_onto` keeps the push deadline; a window held across it would
+    // cut that merge down to the abort allowance.
+    if let Err(err) = replayed {
+        if crate::call_deadline::stalled(&err) {
+            let cleaned = {
+                let _window = abort_window_for_cleanup();
+                with_cleanup(dir, err)
+            };
+            if replay_idle_now(dir) {
+                ensure_vault(dir, snap)?;
+            }
+            return Err(cleaned);
+        }
+        let in_progress = {
+            let _window = abort_window_for_cleanup();
+            rebase_in_progress(dir) || merge_in_progress(dir)
+        };
+        if in_progress {
+            {
+                let _window = abort_window_for_cleanup();
+                clear_stopped(dir)?;
+            }
+            if push_spent() {
+                if replay_idle_now(dir) {
+                    ensure_vault(dir, snap)?;
+                }
+                return Err(deadline_line(&["merge"], Duration::ZERO));
+            }
+            if let Err(merge_err) = merge_onto(dir, onto) {
+                if replay_idle_now(dir) {
+                    ensure_vault(dir, snap)?;
+                }
+                return Err(merge_err);
+            }
+        } else if replay_idle_now(dir) {
+            let unmerged = {
+                let _window = abort_window_for_cleanup();
+                has_unmerged(dir)
+            };
+            if !unmerged {
+                ensure_vault(dir, snap)?;
+                return Err(err);
+            }
+        }
+    }
+    if !replay_idle_now(dir) {
+        return Err("rebase stopped before the replay finished".to_string());
+    }
+    ensure_vault(dir, snap)
+}
+
+fn rebase_onto_now(dir: &Path, onto: &str) -> Result<(), String> {
     let started = git(dir, &["rebase", "--autostash", onto]);
     if started.status.success() {
         return Ok(());
@@ -771,13 +1353,9 @@ fn rebase_onto(dir: &Path, onto: &str) -> Result<(), String> {
     let mut last = first_line(&output_text(&started));
     for _ in 0..12 {
         if !rebase_in_progress(dir) {
-            if has_unmerged(dir) {
-                resolve_unmerged(dir)?;
-                return Ok(());
-            }
-            // The rebase command failed and left nothing to finish. That is
-            // a refusal, not a clean replay: a missing onto used to look
-            // like success and the push then had nothing new to send.
+            // The replay is finished. Unmerged paths here are an autostash
+            // apply, not a commit conflict. Resolving them would rewrite a
+            // note that is not a tracker file. `ensure_vault` reports it.
             return Err(last);
         }
         if !has_unmerged(dir) {
@@ -786,7 +1364,7 @@ fn rebase_onto(dir: &Path, onto: &str) -> Result<(), String> {
         resolve_unmerged(dir)?;
         let cont = git(dir, &["rebase", "--continue"]);
         if cont.status.success() {
-            if has_unmerged(dir) {
+            if rebase_in_progress(dir) && has_unmerged(dir) {
                 resolve_unmerged(dir)?;
             }
             return Ok(());
@@ -1059,6 +1637,87 @@ const LIVE_REBASE_FILES: &[&str] = &[
 /// behind rather than driven by another process.
 const FINISHED_REBASE_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn rebase_merge_dir(dir: &Path) -> Option<PathBuf> {
+    let out = git(dir, &["rev-parse", "--git-path", "rebase-merge"]);
+    if !out.status.success() {
+        return None;
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rel.is_empty() {
+        return None;
+    }
+    let state = if Path::new(&rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        dir.join(rel)
+    };
+    Some(state)
+}
+
+fn autostash_hash(state: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(state.join("autostash")).ok()?;
+    let hash = text.split_whitespace().next()?;
+    if hash.len() < 7 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hash.to_string())
+}
+
+/// A rebase git finished replaying and then died before applying its
+/// autostash: `rebase-merge/` holds that file and no branch or todo.
+/// `None` for a live rebase, a conflict, or no autostash.
+fn finished_autostash(dir: &Path) -> Option<(PathBuf, String)> {
+    let state = rebase_merge_dir(dir)?;
+    if !state.join("autostash").is_file()
+        || LIVE_REBASE_FILES.iter().any(|f| state.join(f).exists())
+        || has_unmerged(dir)
+    {
+        return None;
+    }
+    let hash = autostash_hash(&state)?;
+    Some((state, hash))
+}
+
+/// `git rebase --quit` only parks the autostash on the stash list. Apply
+/// that commit into the work tree and drop it once the apply lands. An
+/// apply that does not land leaves the stash in place and returns the
+/// reason.
+fn restore_autostash(dir: &Path, hash: &str) -> Result<(), String> {
+    let _window = abort_window_for_cleanup();
+    restore_autostash_now(dir, hash).map_err(|err| unstall(&err))
+}
+
+fn restore_autostash_now(dir: &Path, hash: &str) -> Result<(), String> {
+    let quit = git(dir, &["rebase", "--quit"]);
+    if !quit.status.success() || rebase_in_progress(dir) {
+        return Err(format!(
+            "a finished rebase still holds autostash {hash} and `git rebase --quit` failed: {}",
+            first_line(&output_text(&quit))
+        ));
+    }
+    let applied = git(dir, &["stash", "apply", "--quiet", hash]);
+    if !applied.status.success() {
+        return Err(format!(
+            "uncommitted work from rebase autostash {hash} was not applied ({}). \
+             It is in `git stash list` in {}. Run `git stash apply {hash}` and do not drop it until those files are back in the work tree.",
+            first_line(&output_text(&applied)),
+            dir.display()
+        ));
+    }
+    if let (Some(tip), Some(want)) = (rev_hash(dir, "refs/stash"), rev_hash(dir, hash)) {
+        if tip == want {
+            let dropped = git(dir, &["stash", "drop", "--quiet"]);
+            if !dropped.status.success() {
+                say!(
+                    "ljos: autostash {hash} is back in the work tree, and `git stash drop` failed; \
+                     it is also still in `git stash list`"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Clear a rebase that finished replaying but died before git put its
 /// autostash back.
 ///
@@ -1069,47 +1728,30 @@ const FINISHED_REBASE_AGE: std::time::Duration = std::time::Duration::from_secs(
 /// behind it until someone clears it by hand.
 ///
 /// `git rebase --quit` removes that state without touching `HEAD` or the
-/// work tree, and saves the autostash to the stash list, so nothing is
-/// dropped. A directory that still names a branch or a todo list is a live
-/// rebase, and one touched within `min_age` may belong to another process;
-/// both are left alone. Returns whether a rebase was cleared.
-fn clear_finished_rebase(dir: &Path, min_age: std::time::Duration) -> bool {
-    let out = git(dir, &["rev-parse", "--git-path", "rebase-merge"]);
-    if !out.status.success() {
-        return false;
-    }
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if rel.is_empty() {
-        return false;
-    }
-    let state = if Path::new(&rel).is_absolute() {
-        PathBuf::from(&rel)
-    } else {
-        dir.join(&rel)
+/// work tree, and only saves the autostash to the stash list. The edits
+/// are applied back into the work tree. If that apply fails, the stash
+/// stays and this returns the error. A directory that still names a
+/// branch or a todo list is a live rebase, and one touched within
+/// `min_age` may belong to another process; both are left alone.
+/// `Ok(true)` when a rebase was cleared and its autostash applied.
+fn clear_finished_rebase(dir: &Path, min_age: std::time::Duration) -> Result<bool, String> {
+    // The age check and `restore_autostash` both run git. A push deadline
+    // that has already passed must not skip them or report a clean checkout.
+    let _window = abort_window_for_cleanup();
+    let Some((state, hash)) = finished_autostash(dir) else {
+        return Ok(false);
     };
-    if !state.join("autostash").is_file()
-        || LIVE_REBASE_FILES.iter().any(|f| state.join(f).exists())
-        || has_unmerged(dir)
-    {
-        return false;
-    }
     let untouched = std::fs::metadata(&state)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age >= min_age);
     if !untouched {
-        return false;
+        return Ok(false);
     }
-    let quit = git(dir, &["rebase", "--quit"]);
-    if !quit.status.success() || rebase_in_progress(dir) {
-        return false;
-    }
-    say!(
-        "ljos: cleared a finished rebase whose autostash was never restored; \
-         that autostash is now in `git stash list`"
-    );
-    true
+    restore_autostash(dir, &hash)?;
+    say!("ljos: restored uncommitted work that a finished rebase had left in autostash {hash}");
+    Ok(true)
 }
 
 fn output_stalled(out: &Output) -> bool {
@@ -1165,15 +1807,22 @@ fn abort_rebase(dir: &Path) -> Result<(), String> {
     }
     let out = git(dir, &["rebase", "--abort"]);
     if out.status.success() {
-        Ok(())
-    } else {
-        Err(first_line(&output_text(&out)))
+        return Ok(());
     }
+    // A killed autostash rebase has no `head-name`, so `--abort` cannot
+    // run and does not put the edits back. Apply them here.
+    if let Some((_, hash)) = finished_autostash(dir) {
+        return restore_autostash(dir, &hash);
+    }
+    Err(first_line(&output_text(&out)))
 }
 
 fn abort_merge(dir: &Path) -> Result<(), String> {
     let _window = abort_window_for_cleanup();
-    if !merge_in_progress(dir) && !has_unmerged(dir) {
+    // An autostash conflict leaves unmerged paths and no `MERGE_HEAD`.
+    // `git merge --abort` then fails with `MERGE_HEAD missing` and hides
+    // the stash the caller already reported.
+    if !merge_in_progress(dir) {
         return Ok(());
     }
     let out = git(dir, &["merge", "--abort"]);
@@ -1295,7 +1944,8 @@ fn first_line(text: &str) -> String {
 ///
 /// # Errors
 ///
-/// `git init` failed, the attributes could not be written, or the
+/// `git init` failed, a finished rebase autostash could not be applied
+/// back into the work tree, the attributes could not be written, or the
 /// attributes commit was refused.
 pub(crate) fn prepare_tracker(root: &Path, init: bool, commit: bool) -> Result<(), String> {
     // Before any write. A test whose tracker root falls back to the crate
@@ -1326,7 +1976,7 @@ pub(crate) fn prepare_tracker(root: &Path, init: bool, commit: bool) -> Result<(
     };
     // The lock can time out or fail to open; the live-file and mtime checks
     // below are what protect a rebase another process is still driving.
-    clear_finished_rebase(root, FINISHED_REBASE_AGE);
+    clear_finished_rebase(root, FINISHED_REBASE_AGE)?;
     write_attributes(root)?;
     register_driver(root)?;
     if commit {
@@ -1915,7 +2565,8 @@ mod tests {
 
     /// A checkout left the way a killed `git rebase --autostash` leaves it:
     /// the replay is done and `rebase-merge/` holds only `autostash`, naming
-    /// a stash of an edit that is no longer in the work tree.
+    /// a stash of edits that are no longer in the work tree. `note.md` is
+    /// not a tracker file.
     fn checkout_with_finished_rebase() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -1938,12 +2589,14 @@ mod tests {
             run(&["config", key, value]);
         }
         crate::write_file(repo.join("issues.org"), "#+TITLE: probe\n").unwrap();
-        run(&["add", "issues.org"]);
+        crate::write_file(repo.join("note.md"), "note\n").unwrap();
+        run(&["add", "issues.org", "note.md"]);
         run(&["commit", "-q", "-m", "seed"]);
         crate::write_file(repo.join("issues.org"), "#+TITLE: probe\nedited\n").unwrap();
+        crate::write_file(repo.join("note.md"), "note DIRTY\n").unwrap();
         let stash = run(&["stash", "create"]);
         assert!(!stash.is_empty());
-        run(&["checkout", "--", "issues.org"]);
+        run(&["checkout", "--", "issues.org", "note.md"]);
         let state = repo.join(".git/rebase-merge");
         std::fs::create_dir(&state).unwrap();
         crate::write_file(state.join("autostash"), format!("{stash}\n")).unwrap();
@@ -1956,17 +2609,68 @@ mod tests {
         let (dir, stash) = checkout_with_finished_rebase();
         let repo = dir.path();
         assert!(rebase_in_progress(repo));
-        assert!(clear_finished_rebase(repo, std::time::Duration::ZERO));
+        assert!(clear_finished_rebase(repo, std::time::Duration::ZERO).unwrap());
         assert!(!rebase_in_progress(repo));
-        // HEAD and the work tree are untouched; the edit waits in the stash.
         assert_eq!(
             std::fs::read_to_string(repo.join("issues.org")).unwrap(),
-            "#+TITLE: probe\n"
+            "#+TITLE: probe\nedited\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "note DIRTY\n"
         );
         let list = git(repo, &["stash", "list", "--format=%H"]);
+        let listed = String::from_utf8_lossy(&list.stdout);
         assert!(
-            String::from_utf8_lossy(&list.stdout).contains(&stash),
-            "autostash {stash} was not saved to the stash list"
+            !listed.contains(&stash),
+            "autostash {stash} is still unapplied:\n{listed}"
+        );
+    }
+
+    #[test]
+    fn a_finished_autostash_that_cannot_be_applied_stays_in_the_stash() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            let out = crate::git_at(repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("core.hooksPath", "/dev/null"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run(&["config", key, value]);
+        }
+        crate::write_file(repo.join("issues.org"), "#+TITLE: probe\n").unwrap();
+        crate::write_file(repo.join("note.md"), "note\n").unwrap();
+        run(&["add", "issues.org", "note.md"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), "note DIRTY\n").unwrap();
+        let stash = run(&["stash", "create"]);
+        assert!(!stash.is_empty());
+        run(&["checkout", "--", "note.md"]);
+        std::fs::remove_file(repo.join("note.md")).unwrap();
+        std::fs::create_dir(repo.join("note.md")).unwrap();
+        let state = repo.join(".git/rebase-merge");
+        std::fs::create_dir(&state).unwrap();
+        crate::write_file(state.join("autostash"), format!("{stash}\n")).unwrap();
+        let err = clear_finished_rebase(repo, std::time::Duration::ZERO).unwrap_err();
+        assert!(err.contains(&stash), "{err}");
+        assert!(repo.join("note.md").is_dir(), "{err}");
+        let list = git(repo, &["stash", "list", "--format=%H"]);
+        let listed = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            listed.contains(&stash),
+            "autostash {stash} was dropped:\n{listed}\n{err}"
         );
     }
 
@@ -1980,7 +2684,7 @@ mod tests {
             "refs/heads/main\n",
         )
         .unwrap();
-        assert!(!clear_finished_rebase(repo, std::time::Duration::ZERO));
+        assert!(!clear_finished_rebase(repo, std::time::Duration::ZERO).unwrap());
         assert!(rebase_in_progress(repo));
     }
 
@@ -1989,11 +2693,600 @@ mod tests {
         let _env = crate::test_env_lock();
         let (dir, _) = checkout_with_finished_rebase();
         let repo = dir.path();
-        assert!(!clear_finished_rebase(
-            repo,
-            std::time::Duration::from_secs(3600)
-        ));
+        assert!(!clear_finished_rebase(repo, std::time::Duration::from_secs(3600)).unwrap());
         assert!(rebase_in_progress(repo));
+    }
+
+    #[test]
+    fn a_rebase_puts_a_dirty_non_tracker_edit_back() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let repo = dir.path().join("work");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = crate::git_cmd()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+            ],
+        );
+        run(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            run(&repo, &["config", key, value]);
+        }
+        run(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        crate::write_file(repo.join("issues.org"), "* base\n").unwrap();
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        crate::write_file(repo.join("other.txt"), "a\n").unwrap();
+        run(&repo, &["add", "issues.org", "note.md", "other.txt"]);
+        run(&repo, &["commit", "-q", "-m", "seed"]);
+        run(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+        run(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                &remote.display().to_string(),
+                &other.display().to_string(),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            run(&other, &["config", key, value]);
+        }
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        run(&other, &["commit", "-q", "-am", "theirs"]);
+        run(&other, &["push", "-q"]);
+        crate::write_file(repo.join("issues.org"), "* ours\n").unwrap();
+        run(&repo, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(repo.join("note.md"), "DIRTY\n").unwrap();
+        run(&repo, &["fetch", "-q", "origin"]);
+        rebase_onto(&repo, "origin/main").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("issues.org")).unwrap(),
+            "* ours\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("other.txt")).unwrap(),
+            "b\n"
+        );
+        let list = git(&repo, &["stash", "list"]);
+        let listed = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            !listed.contains("autostash"),
+            "non-tracker edit left in an autostash:\n{listed}"
+        );
+    }
+
+    fn git_must(dir: &std::path::Path, args: &[&str]) {
+        let out = git(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn seat_config(dir: &std::path::Path) {
+        for (key, value) in [
+            ("user.email", "seat@example.invalid"),
+            ("user.name", "seat"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_must(dir, &["config", key, value]);
+        }
+    }
+
+    fn ten_line_note(first: &str, last: &str) -> String {
+        format!("{first}\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n{last}\n")
+    }
+
+    /// Bare `origin` plus `work` and `other`, both on `main`, with a ten-line
+    /// note, `issues.org`, and `other.txt`.
+    fn diverging_pair() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&work).unwrap();
+        git_must(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+            ],
+        );
+        git_must(&work, &["init", "-q", "-b", "main"]);
+        seat_config(&work);
+        git_must(
+            &work,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        crate::write_file(work.join("note.md"), ten_line_note("line1", "line10")).unwrap();
+        crate::write_file(work.join("issues.org"), "base\n").unwrap();
+        crate::write_file(work.join("other.txt"), "a\n").unwrap();
+        git_must(&work, &["add", "note.md", "issues.org", "other.txt"]);
+        git_must(&work, &["commit", "-q", "-m", "seed"]);
+        git_must(&work, &["push", "-q", "-u", "origin", "HEAD"]);
+        git_must(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                &remote.display().to_string(),
+                &other.display().to_string(),
+            ],
+        );
+        seat_config(&other);
+        (dir, work, other)
+    }
+
+    fn stash_hashes(dir: &std::path::Path) -> String {
+        let list = git(dir, &["stash", "list", "--format=%H"]);
+        String::from_utf8_lossy(&list.stdout).into_owned()
+    }
+
+    /// A remote edit on another line of a dirty vault file merges. The
+    /// pre-rebase snapshot differs on that line and must not count as loss.
+    #[test]
+    fn a_rebase_keeps_a_dirty_line_when_the_remote_edits_another() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("note.md"), ten_line_note("REMOTE", "line10")).unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join("note.md"), ten_line_note("line1", "DIRTY")).unwrap();
+        git_must(&work, &["fetch", "-q", "origin"]);
+        rebase_onto(&work, "origin/main").unwrap();
+        let note = std::fs::read_to_string(work.join("note.md")).unwrap();
+        assert_eq!(note, ten_line_note("REMOTE", "DIRTY"), "{note}");
+        let listed = stash_hashes(&work);
+        assert!(
+            !listed.contains("autostash") && listed.trim().is_empty(),
+            "clean merge left a stash:\n{listed}"
+        );
+    }
+
+    /// A conflicting autostash is `ensure_vault`'s error. It is not rewritten
+    /// into `MERGE_HEAD missing`.
+    #[test]
+    fn a_conflicted_autostash_returns_the_vault_error() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("note.md"), ten_line_note("REMOTE", "line10")).unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("note.md"), ten_line_note("LOCAL", "line10")).unwrap();
+        let err = integrate_from(&work, "origin", "origin/main").unwrap_err();
+        assert!(
+            err.contains("rebase left uncommitted edits outside the tracker unapplied"),
+            "{err}"
+        );
+        assert!(!err.contains("MERGE_HEAD"), "{err}");
+        assert!(
+            !err.contains(';'),
+            "vault error was joined with another failure: {err}"
+        );
+        let note = std::fs::read_to_string(work.join("note.md")).unwrap();
+        assert!(note.contains("<<<<<<<"), "{note}\n{err}");
+        let listed = stash_hashes(&work);
+        assert!(
+            listed
+                .lines()
+                .any(|hash| !hash.is_empty() && err.contains(hash.trim())),
+            "error does not name the stash:\n{err}\n{listed}"
+        );
+        assert!(!rebase_in_progress(&work), "{err}");
+        assert!(!merge_in_progress(&work), "{err}");
+    }
+
+    /// Glob and magic pathspecs (`note [2026].md`, `:weird.md`) stay literal,
+    /// so a wiped edit is put back instead of looking clean.
+    #[test]
+    fn a_rebase_keeps_a_dirty_vault_file_with_a_glob_name() {
+        let _env = crate::test_env_lock();
+        let (dir, work, other) = diverging_pair();
+        let bracket = "note [2026].md";
+        let colon = ":weird.md";
+        crate::write_file(work.join(bracket), "v1\n").unwrap();
+        crate::write_file(work.join(colon), "v1\n").unwrap();
+        git_must(&work, &["add", "-A"]);
+        git_must(&work, &["commit", "-q", "-m", "names"]);
+        git_must(&work, &["push", "-q"]);
+        git_must(&other, &["pull", "-q", "--ff-only"]);
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("issues.org"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join(bracket), "DIRTY\n").unwrap();
+        crate::write_file(work.join(colon), "DIRTY\n").unwrap();
+        git_must(&work, &["fetch", "-q", "origin"]);
+        rebase_onto(&work, "origin/main").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join(bracket)).unwrap(),
+            "DIRTY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join(colon)).unwrap(),
+            "DIRTY\n"
+        );
+        let snap = vault_snap(&work).unwrap().unwrap();
+        assert!(
+            snap.paths.iter().any(|path| path == bracket),
+            "{:?}",
+            snap.paths
+        );
+        assert!(
+            snap.paths.iter().any(|path| path == colon),
+            "{:?}",
+            snap.paths
+        );
+        git_must(
+            &work,
+            &["--literal-pathspecs", "checkout", "--", bracket, colon],
+        );
+        assert_eq!(std::fs::read_to_string(work.join(bracket)).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(work.join(colon)).unwrap(), "v1\n");
+        ensure_vault(&work, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join(bracket)).unwrap(),
+            "DIRTY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join(colon)).unwrap(),
+            "DIRTY\n"
+        );
+        drop(dir);
+    }
+
+    /// `vault_snap` is `Ok(None)` with nothing to protect, `Ok(Some)` for a
+    /// vault edit, and `Err` when git cannot inspect the tree. The rebase
+    /// does not run in that last case.
+    #[test]
+    fn vault_snap_refuses_a_rebase_when_the_snapshot_fails() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("issues.org"), "base\n").unwrap();
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "issues.org", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        assert!(vault_snap(repo).unwrap().is_none());
+        crate::write_file(repo.join("issues.org"), "tracker\n").unwrap();
+        assert!(
+            vault_snap(repo).unwrap().is_none(),
+            "a tracker edit is not a vault snapshot"
+        );
+        crate::write_file(repo.join("note.md"), "DIRTY\n").unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        assert_eq!(snap.paths, vec!["note.md".to_string()]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        crate::write_file(repo.join(".git/index.lock"), "locked\n").unwrap();
+        let err = rebase_onto(repo, "origin/main").unwrap_err();
+        assert!(err.contains("index.lock"), "{err}");
+        assert!(!rebase_in_progress(repo), "{err}");
+        std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
+        let after = git(repo, &["rev-parse", "HEAD"]);
+        let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
+        assert_eq!(after, head, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+        assert!(stash_hashes(repo).trim().is_empty(), "{err}");
+    }
+
+    /// A tracker edit that is not the one in the autostash stays on disk,
+    /// and that autostash is kept.
+    #[test]
+    fn a_recovered_vault_edit_keeps_the_autostash_when_tracker_edits_differ() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("issues.org"), "base\n").unwrap();
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "issues.org", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("issues.org"), "tracker dirty\n").unwrap();
+        crate::write_file(repo.join("note.md"), "DIRTY\n").unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        assert_eq!(snap.paths, vec!["note.md".to_string()]);
+        git_must(repo, &["checkout", "--", "note.md"]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "v1\n"
+        );
+        git_must(
+            repo,
+            &[
+                "stash",
+                "store",
+                "-q",
+                "-m",
+                "On main: autostash",
+                &snap.commit,
+            ],
+        );
+        crate::write_file(repo.join("issues.org"), "seat kept\n").unwrap();
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("issues.org")).unwrap(),
+            "seat kept\n"
+        );
+        let listed = stash_hashes(repo);
+        assert!(
+            listed.contains(snap.commit.trim()),
+            "autostash with an unapplied tracker edit was dropped:\n{listed}"
+        );
+    }
+
+    /// Once every path in the autostash matches the merged work tree, the
+    /// orphaned autostash is dropped. A remote edit on another line of the
+    /// same file still counts as applied.
+    #[test]
+    fn a_recovered_autostash_is_dropped_when_the_merge_matches() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), ten_line_note("line1", "line10")).unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), ten_line_note("line1", "DIRTY")).unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        git_must(repo, &["checkout", "--", "note.md"]);
+        crate::write_file(repo.join("note.md"), ten_line_note("REMOTE", "line10")).unwrap();
+        git_must(repo, &["commit", "-q", "-am", "onto"]);
+        git_must(
+            repo,
+            &[
+                "stash",
+                "store",
+                "-q",
+                "-m",
+                "On main: autostash",
+                &snap.commit,
+            ],
+        );
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            ten_line_note("REMOTE", "DIRTY")
+        );
+        let listed = stash_hashes(repo);
+        assert!(
+            !listed.contains(snap.commit.trim()),
+            "merged autostash stayed:\n{listed}"
+        );
+    }
+
+    /// Deleting a tracked vault file on disk, without staging it, stays an
+    /// unstaged deletion after a clean rebase.
+    #[test]
+    fn an_unstaged_deletion_stays_unstaged_after_a_clean_rebase() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(work.join("old.md"), "old\n").unwrap();
+        git_must(&work, &["add", "old.md"]);
+        git_must(&work, &["commit", "-q", "-m", "old"]);
+        git_must(&work, &["push", "-q"]);
+        git_must(&other, &["pull", "-q", "--ff-only"]);
+        crate::write_file(other.join("other.txt"), "b\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        std::fs::remove_file(work.join("old.md")).unwrap();
+        git_must(&work, &["fetch", "-q", "origin"]);
+        rebase_onto(&work, "origin/main").unwrap();
+        assert!(!work.join("old.md").exists());
+        let cached = git(&work, &["diff", "--cached", "--name-only", "-z"]);
+        assert!(
+            !String::from_utf8_lossy(&cached.stdout).contains("old.md"),
+            "deletion was staged:\n{}",
+            String::from_utf8_lossy(&cached.stdout)
+        );
+        let unstaged = git(&work, &["diff", "--name-only", "-z"]);
+        assert!(
+            String::from_utf8_lossy(&unstaged.stdout).contains("old.md"),
+            "unstaged deletion was lost:\n{}",
+            String::from_utf8_lossy(&unstaged.stdout)
+        );
+    }
+
+    /// A push deadline that has already passed still puts a finished
+    /// autostash back. The error must not look like a clean stall.
+    #[test]
+    fn a_spent_deadline_still_restores_a_finished_autostash() {
+        let _env = crate::test_env_lock();
+        let (dir, stash) = checkout_with_finished_rebase();
+        let repo = dir.path();
+        let _deadline = PushDeadline::arm(Instant::now());
+        assert!(clear_finished_rebase(repo, std::time::Duration::ZERO).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "note DIRTY\n"
+        );
+        assert!(
+            !stash_hashes(repo).contains(&stash),
+            "autostash {stash} stayed after a spent deadline"
+        );
+    }
+
+    /// `ensure_vault` runs its git commands after the push deadline, so the
+    /// edits are not left only in the snapshot.
+    #[test]
+    fn a_spent_deadline_still_puts_vault_edits_back() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("note.md"), "DIRTY\n").unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        git_must(repo, &["checkout", "--", "note.md"]);
+        let _deadline = PushDeadline::arm(Instant::now());
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+    }
+
+    /// A rebase that stops on a non-org file is aborted and merged. The
+    /// final trees merge cleanly, so one merge commit lands, and the dirty
+    /// vault file is still in the work tree.
+    #[test]
+    fn an_aborted_rebase_merge_keeps_the_dirty_vault_file() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, other) = diverging_pair();
+        crate::write_file(other.join("other.txt"), "theirs\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "theirs"]);
+        git_must(&other, &["push", "-q"]);
+        crate::write_file(work.join("other.txt"), "ours\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ours"]);
+        crate::write_file(work.join("other.txt"), "a\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "revert"]);
+        crate::write_file(work.join("note.md"), "DIRTY\n").unwrap();
+        integrate_from(&work, "origin", "origin/main").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("other.txt")).unwrap(),
+            "theirs\n"
+        );
+        let merges = git(&work, &["rev-list", "--count", "--merges", "HEAD"]);
+        assert!(merges.status.success(), "{}", output_text(&merges));
+        assert_eq!(String::from_utf8_lossy(&merges.stdout).trim(), "1");
+        let listed = stash_hashes(&work);
+        assert!(
+            listed.trim().is_empty(),
+            "abort left the vault edit in a stash:\n{listed}"
+        );
+        assert!(!rebase_in_progress(&work));
+        assert!(!merge_in_progress(&work));
+    }
+
+    /// A vault file that was staged but never committed is staged again.
+    /// Leaving it untracked makes the next diff look like a deletion.
+    #[test]
+    fn a_staged_vault_file_is_tracked_again() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        git_must(repo, &["add", "note.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        crate::write_file(repo.join("new.md"), "NEW\n").unwrap();
+        git_must(repo, &["add", "new.md"]);
+        let snap = vault_snap(repo).unwrap().unwrap();
+        assert!(snap.paths.iter().any(|path| path == "new.md"));
+        git_must(repo, &["rm", "-q", "--cached", "new.md"]);
+        std::fs::remove_file(repo.join("new.md")).unwrap();
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("new.md")).unwrap(),
+            "NEW\n"
+        );
+        let listed = git(repo, &["ls-files", "--", "new.md"]);
+        assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "new.md");
+        let same = git(
+            repo,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--quiet",
+                &snap.commit,
+                "--",
+                "new.md",
+            ],
+        );
+        assert!(same.status.success(), "{}", output_text(&same));
+    }
+
+    /// A tracked file both sides deleted is not given to `git restore`, so
+    /// the other dirty vault file still comes back.
+    #[test]
+    fn a_deleted_vault_file_does_not_block_restoring_another() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        seat_config(repo);
+        crate::write_file(repo.join("note.md"), "v1\n").unwrap();
+        crate::write_file(repo.join("old.md"), "old\n").unwrap();
+        git_must(repo, &["add", "note.md", "old.md"]);
+        git_must(repo, &["commit", "-q", "-m", "seed"]);
+        git_must(repo, &["rm", "-q", "old.md"]);
+        crate::write_file(repo.join("note.md"), "DIRTY\n").unwrap();
+        let snap = vault_snap(repo).unwrap().unwrap();
+        assert!(snap.paths.iter().any(|path| path == "old.md"));
+        git_must(repo, &["checkout", "--", "note.md"]);
+        git_must(repo, &["commit", "-q", "-am", "drop old"]);
+        ensure_vault(repo, Some(&snap)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.md")).unwrap(),
+            "DIRTY\n"
+        );
+        assert!(!repo.join("old.md").exists());
     }
 
     /// A failed `git rebase --abort` is named in the error.
