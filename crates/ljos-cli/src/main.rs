@@ -4932,7 +4932,7 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
             let shown = project_flag_shown(typed);
             return format!(
                 "ljos: {where_} has no flag {shown}. The verbs that take -p are {}.",
-                english_and(&here.project_verbs)
+                english_and(&here.project_verbs, CommaBeforeAnd::Omit)
             );
         }
     }
@@ -5209,22 +5209,13 @@ fn flag_token(name: &str) -> &str {
 /// The clause for a missing name other than `--encrypt`.
 ///
 /// `--deadline` and `--quorum` name the flag that required them. Any other
-/// name is printed as clap spelled it, so it is not dropped.
+/// name is printed as clap spelled it, so the value name is kept, and the
+/// repeat marker after a closing `>` is dropped.
 fn other_need(name: &str) -> String {
     match flag_token(name) {
         "--deadline" => "--quorum needs --deadline".to_string(),
         "--quorum" => "--deadline needs --quorum".to_string(),
-        _ => name.to_string(),
-    }
-}
-
-/// Join requirement clauses. Two clauses take a comma before `and`.
-fn and_clauses(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.clone(),
-        [one, two] => format!("{one}, and {two}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        _ => drop_repeat_marker(name),
     }
 }
 
@@ -5254,7 +5245,10 @@ fn scope_gap_line(args: &[String], names: &[String]) -> Option<String> {
     let mut clauses = Vec::with_capacity(others.len() + 1);
     clauses.push("--scope needs --encrypt".to_string());
     clauses.extend(others);
-    Some(format!("ljos file: {}.", and_clauses(&clauses)))
+    Some(format!(
+        "ljos file: {}.",
+        english_and(&clauses, CommaBeforeAnd::Keep)
+    ))
 }
 
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
@@ -5307,7 +5301,7 @@ fn sitting_project_line() -> String {
 }
 
 fn project_verbs_sentence() -> String {
-    english_and(&words_at(&[]).project_verbs)
+    english_and(&words_at(&[]).project_verbs, CommaBeforeAnd::Omit)
 }
 
 fn project_flag_typed(typed: &str) -> bool {
@@ -5324,12 +5318,29 @@ fn args_name_project(args: &[String]) -> bool {
     })
 }
 
-fn english_and(items: &[String]) -> String {
+/// Whether a list joined by `and` keeps the comma before `and`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommaBeforeAnd {
+    /// `A and B`, and `A, B and C`.
+    Omit,
+    /// `A, and B`, and `A, B, and C`.
+    Keep,
+}
+
+/// Join `items` with `and`. An empty list is `none`.
+///
+/// Two items and the last item of a longer list share one arm. `comma`
+/// is the only difference between the project-verb sentence and the
+/// scope refusal.
+fn english_and(items: &[String], comma: CommaBeforeAnd) -> String {
+    let before_and = match comma {
+        CommaBeforeAnd::Omit => "",
+        CommaBeforeAnd::Keep => ",",
+    };
     match items {
         [] => "none".to_string(),
         [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => format!("{}{before_and} and {last}", rest.join(", ")),
     }
 }
 
@@ -13544,6 +13555,54 @@ mod usage_hint {
         );
         assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
         assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
+
+    #[test]
+    fn english_and_joins_zero_to_four_items_in_both_comma_modes() {
+        let _env_read = crate::test_env_read_lock();
+        let list = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let rows: &[(CommaBeforeAnd, &[&str], &str)] = &[
+            (CommaBeforeAnd::Omit, &[], "none"),
+            (CommaBeforeAnd::Omit, &["A"], "A"),
+            (CommaBeforeAnd::Omit, &["A", "B"], "A and B"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C"], "A, B and C"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C", "D"], "A, B, C and D"),
+            (CommaBeforeAnd::Keep, &[], "none"),
+            (CommaBeforeAnd::Keep, &["A"], "A"),
+            (CommaBeforeAnd::Keep, &["A", "B"], "A, and B"),
+            (CommaBeforeAnd::Keep, &["A", "B", "C"], "A, B, and C"),
+            (
+                CommaBeforeAnd::Keep,
+                &["A", "B", "C", "D"],
+                "A, B, C, and D",
+            ),
+        ];
+        for &(comma, words, want) in rows {
+            assert_eq!(english_and(&list(words), comma), want, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn scope_gap_line_drops_the_repeat_marker_and_keeps_the_value_name() {
+        let _env_read = crate::test_env_read_lock();
+        let args = ["file", "--scope", "team"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "<TEXT>..."])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and <TEXT>.")
+        );
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "--type <KIND>"])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and --type <KIND>.")
+        );
     }
 
     #[test]
