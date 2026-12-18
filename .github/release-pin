@@ -5,8 +5,10 @@
 # .github/sibling-pin is the list of commits CI builds for the tests. The
 # two lists name the same tool at the same point in its history:
 # vissue 0.27.3 is the commit sibling-pin names, so the tests and the
-# install run the same vissue. claimdag 0.8.0 is that commit too. claimdag
-# has later releases, 0.9.0 and 0.9.1, that sibling-pin does not reach.
+# install run the same vissue.
+# claimdag 0.10.0 is the commit sibling-pin names, and it is the newest
+# published release. Later tags 0.10.1 and 0.11.0 are on the remote and
+# have no published release.
 # deedar 0.4.0 is the newest release at or below the sibling-pin commit.
 # The commit is on a side branch that 0.5.0 and later releases do not
 # contain. sibling-pin says deedar on main writes no bytes/ and no sources
@@ -20,5 +22,5 @@
 # a download that does not sit next to this tree. Change all three together.
 # scripts/release-install-check.sh fails when a copy differs.
 vissue 0.27.3
-claimdag 0.8.0
+claimdag 0.10.0
 deedar 0.4.0

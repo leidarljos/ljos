@@ -2687,7 +2687,7 @@ fn a_default_pin_installs_its_release_archive() {
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3117,7 +3117,7 @@ fn from_checkout_installs_ljos_and_the_sibling_tools() {
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3297,7 +3297,7 @@ fn a_missing_attestation_is_not_a_failed_check() {
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];

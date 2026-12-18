@@ -7,5 +7,5 @@
 # writes neither, so a carried deed from a bag that does not hold the source
 # cannot be imported.
 vissue https://github.com/leidarljos/vissue.git 84b975430189bf0c1a78c8e3bb65a558ef63b662 0.27.3
-claimdag https://github.com/leidarljos/claimdag.git e0f79d7ee343a74819ccb7421bc9ac644c1d8479 0.8.0
+claimdag https://github.com/leidarljos/claimdag.git b4b1395ce0b103b8299b1809b45f2214494c60e8 0.10.0
 deedar https://github.com/leidarljos/deedar.git 57a32369ca0ab64553ea81058886021c6c79e8a4 0.4.0
