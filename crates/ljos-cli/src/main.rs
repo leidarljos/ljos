@@ -8,8 +8,8 @@ mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
 use ljos_cli::public_text::{
-    empty_text_line, failure_time_line, not_word, note_break_line, note_id, quoted_word, reply_run,
-    send_run, shown_word, spaced_word,
+    block_issue_word, empty_text_line, failure_time_line, not_word, note_break_line, note_id,
+    quoted_word, reply_run, send_run, shown_word, spaced_word,
 };
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
@@ -6068,20 +6068,35 @@ fn warn_other_sitting(wrote: &str, quiet: bool, inferred: bool, finish: bool) {
     }
 }
 
-/// A `block` line that names the edge twice, or names a word that is not an
-/// id.
+/// A `block` line that names no other ticket, names the edge twice, or
+/// names a word that is not an id.
 ///
+/// A bare issue names the command that adds the edge and the one that
+/// drops it. A blank issue is left for the later empty-id check.
 /// Following ids are `--on`.
 /// `--on` or `--off` on the same line is the other way to name that edge.
 /// A word that is not an id and does not look like one is named as extra.
 fn block_usage_line(cmd: &Cmd) -> Option<String> {
-    let Cmd::Block { also, on, off, .. } = cmd else {
+    let Cmd::Block {
+        issue,
+        also,
+        on,
+        off,
+    } = cmd
+    else {
         return None;
     };
     if !also.is_empty() && (on.is_some() || off.is_some()) {
         return Some(
             "block: a following id stands in for --on, so drop --on and --off.".to_string(),
         );
+    }
+    if also.is_empty() && on.is_none() && off.is_none() && !issue.trim().is_empty() {
+        let word = block_issue_word(issue);
+        return Some(format!(
+            "block: name the ticket {word} waits on, so run `ljos block {word} OTHER`, \
+             or `ljos block {word} --off OTHER` to drop an edge."
+        ));
     }
     // A dash word is not taken as an id, though vissue keeps `--x` as one.
     let word = also

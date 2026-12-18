@@ -253,6 +253,14 @@ pub fn send_run(group: Option<&str>, seat: Option<&str>) -> String {
     }
 }
 
+/// The issue word a bare `block` line repeats.
+/// The word is trimmed, then kept only when [`shown_ident`] takes it.
+/// Any other word is `ISSUE`.
+#[must_use]
+pub fn block_issue_word(issue: &str) -> &str {
+    shown_ident(issue.trim()).unwrap_or("ISSUE")
+}
+
 /// The `reply` run text for an empty message.
 /// The id is kept only when [`shown_ident`] takes it.
 #[must_use]
@@ -4870,6 +4878,19 @@ mod tests {
         }
         let too_long = "a".repeat(SHOWN_IDENT_MAX + 1);
         assert_eq!(shown_ident(&too_long), None);
+    }
+
+    #[test]
+    fn a_bare_block_issue_word_keeps_a_plain_id_and_hides_the_rest() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(block_issue_word("probe-ab12"), "probe-ab12");
+        assert_eq!(block_issue_word("Software-62e0"), "Software-62e0");
+        assert_eq!(block_issue_word(" probe-abcd"), "probe-abcd");
+        assert_eq!(block_issue_word("tok_live_secret"), "ISSUE");
+        assert_eq!(block_issue_word(""), "ISSUE");
+        let long = "a".repeat(33);
+        assert_eq!(long.len(), 33);
+        assert_eq!(block_issue_word(&long), "ISSUE");
     }
 
     #[test]
