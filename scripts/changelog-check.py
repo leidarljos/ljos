@@ -803,6 +803,28 @@ showcontent = true
         f"{len(name_errors)} path problem(s)"
     )
 
+    # `find_fragments` adds the basename as written, so `Custom.md`
+    # never matches a lower-cased name. `load.py` anchors the resource
+    # pattern at both ends, so a `/` before or after the colon keeps the
+    # value a path.
+    found_case, case_errors = load_case(
+        header + 'template = "snippets/Custom.md"\n' + types,
+        {"custom.md": "Template body.\n", "4.bugfix.md": "A fix.\n"},
+    )
+    mark = (
+        "ok"
+        if plain_template_basename("pkg:dir/file.md") == "file.md"
+        and plain_template_basename("a/b:c.md") == "b:c.md"
+        and found_case == [("4.bugfix.md", "bugfix", "A fix.\n")]
+        and case_errors == ["changelog.d/custom.md: invalid news fragment name"]
+        else "WRONG"
+    )
+    bad += mark == "WRONG"
+    print(
+        f"selftest {mark}: template basename keeps its case and colon paths: "
+        f"{len(case_errors)} problem(s)"
+    )
+
     # `find_fragments` skips a directory whose name is in the skip set.
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -816,6 +838,30 @@ showcontent = true
         print(
             f"selftest {mark}: skip-set directory stays skipped: "
             f"{got} problem(s)"
+        )
+
+    # In strict mode `find_fragments` fails a directory whose name does
+    # not parse, and `int` fails on a digit it cannot read, before any
+    # read.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "notes").mkdir()
+        (root / "².feature.md").mkdir()
+        found, name_errors = collect(root)
+        mark = (
+            "ok"
+            if found == []
+            and sorted(name_errors)
+            == [
+                "changelog.d/notes: invalid news fragment name",
+                "changelog.d/².feature.md: a digit in this fragment name cannot be read",
+            ]
+            else "WRONG"
+        )
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: unparsed directory names are reported: "
+            f"{len(name_errors)} problem(s)"
         )
 
     # `find_fragments` raises `IsADirectoryError` when `Path.read_text`
