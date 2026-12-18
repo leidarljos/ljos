@@ -108427,6 +108427,21 @@ lesson, due yesterday, seat ada
         stat[open + 1..close].to_string()
     }
 
+    /// Wait briefly for a freshly spawned child to finish `exec` so
+    /// `/proc/<pid>/stat` carries the child's own command name rather than
+    /// the test binary's inherited name.
+    #[cfg(target_os = "linux")]
+    fn hold_stat_comm_after_exec(pid: u32, expected: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let comm = hold_stat_comm(pid);
+            if comm == expected || std::time::Instant::now() >= deadline {
+                return comm;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn seat_env(dir: &Path, seat: &str) {
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", dir);
@@ -109103,7 +109118,7 @@ lesson, due yesterday, seat ada
             .spawn()
             .unwrap();
         let live_pid = child.id();
-        let live_comm = hold_stat_comm(live_pid);
+        let live_comm = hold_stat_comm_after_exec(live_pid, "sleep");
         let _live_proc = StopChild(child);
 
         // R1. `same_seat_hold` releases the dead worker and a further gone tag.
@@ -109348,7 +109363,7 @@ lesson, due yesterday, seat ada
             .spawn()
             .unwrap();
         let live_pid = child.id();
-        let live_comm = hold_stat_comm(live_pid);
+        let live_comm = hold_stat_comm_after_exec(live_pid, "sleep");
         let _live_proc = StopChild(child);
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
