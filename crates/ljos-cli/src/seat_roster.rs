@@ -48,6 +48,7 @@ pub(crate) fn seat_list() -> SeatList {
 /// cannot be written.
 pub fn add(name: &str) -> Result<String> {
     let slug = seat_slug_of(name).context("seat add")?;
+    crate::validate_explicit_cli_seat().context("seat add")?;
     crate::tracker_place::aim_tracker().map_err(anyhow::Error::msg)?;
     refuse_guessed_tracker()?;
     let caller = crate::resolve_seat();
@@ -977,9 +978,9 @@ fn toml_str(value: &serde_json::Value) -> Option<&str> {
 }
 
 fn seat_slug_of(name: &str) -> Result<String> {
-    let held = crate::claim_holder(name)?;
-    let slug = crate::canonical_seat_name(&held);
-    if slug.is_empty() || slug == "runner" {
+    let valid = crate::validate_seat_name(name).map_err(anyhow::Error::msg)?;
+    let slug = crate::canonical_seat_name(&valid);
+    if slug.is_empty() || slug == "runner" || crate::omitted_actor_name(&slug) {
         bail!("pass a seat name, not {name:?}");
     }
     Ok(slug)
@@ -1564,5 +1565,82 @@ via = \"bea\"
         assert!(!super::ticket_id("my_-ab12"));
         assert!(!super::ticket_id("_proj-ab12"));
         assert!(!super::ticket_id("proj-ab_"));
+    }
+
+    #[test]
+    fn seat_add_and_registered_seat_reject_malformed_names() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "ada@example.invalid"]);
+        git(root, &["config", "user.name", "ada"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        std::env::set_var("VISSUE_ROOT", root);
+        std::env::set_var("ISSUE_ROOT", root);
+        std::env::set_var("VISSUE_NO_ROUTE", "1");
+        std::env::set_var("LJOS_SEAT", "alice");
+
+        let too_long = "a".repeat(65);
+        let malformed = [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "--flag",
+            "-lead",
+            "trail-",
+            "a--b",
+            "alice\nbob",
+            "alice\tfoo",
+            "alice bob",
+            "caf\u{00e9}",
+            "..",
+            ".",
+            "---",
+            "/",
+            "\u{1f980}",
+            "runner",
+            "agent",
+            "seat",
+            "you",
+            "every-seat",
+            "sand-subagent-1",
+            "example-host-sand-sub",
+            "alice@tag",
+            "alice:proj-aaaa",
+            too_long.as_str(),
+        ];
+        for bad in malformed {
+            assert!(
+                super::add(bad).is_err(),
+                "seat add accepted malformed name {bad:?}"
+            );
+            assert!(
+                crate::registered_seat(bad).is_err(),
+                "registered_seat accepted malformed name {bad:?}"
+            );
+        }
+        assert!(
+            !root.join("vissue.toml").exists(),
+            "malformed seat add wrote vissue.toml"
+        );
+
+        for good in [
+            "cursor",
+            "cursor-nrfrlk4f2u",
+            "impl-a",
+            "ttech-rev-a",
+            "rgplot-review-01",
+            "seat-7acf430",
+        ] {
+            assert!(
+                crate::registered_seat(good).is_ok(),
+                "registered_seat rejected valid name {good:?}"
+            );
+        }
+        let added = super::add("cursor-nrfrlk4f2u").unwrap();
+        assert!(added.contains("cursor-nrfrlk4f2u"), "{added}");
     }
 }

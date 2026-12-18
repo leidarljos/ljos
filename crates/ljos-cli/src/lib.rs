@@ -5034,7 +5034,10 @@ pub(crate) fn mapped_box_seat() -> Option<String> {
         if seat.is_empty() || omitted_actor_name(seat) || is_raw_subagent_name(seat) {
             continue;
         }
-        return Some(seat_for_env(seat));
+        let mapped = seat_for_env(seat);
+        if !mapped.is_empty() {
+            return Some(mapped);
+        }
     }
     None
 }
@@ -5182,15 +5185,18 @@ fn whoami_resolved() -> Seat {
     // record, then the one recent writer. A subagent id is not a seat,
     // so the next rule runs. VISSUE_AGENT is the same name from the
     // tracker when none of those matched.
-    let named = seat_resolve::named_from_env()
-        .or_else(|| named_var("VISSUE_AGENT").map(|n| (seat_for_env(&n), "VISSUE_AGENT")));
+    let named = seat_resolve::named_from_env().or_else(|| {
+        named_var("VISSUE_AGENT")
+            .and_then(|n| seat_resolve::usable(&n))
+            .map(|n| (n, "VISSUE_AGENT"))
+    });
     // A record filed under a conversation id this shell carries. The
     // process tree is not consulted for a seat.
     let record = seat_from_session_records().filter(|seat| !omitted_actor_name(&seat.seat));
     let program = announced_seat()
         .or_else(|| record.clone())
         .or_else(seat_from_runner_env);
-    let agent = named_var("VISSUE_AGENT");
+    let agent = named_var("VISSUE_AGENT").and_then(|n| seat_resolve::usable(&n));
     let seat_name = named
         .as_ref()
         .map(|(n, _)| n.clone())
@@ -5282,7 +5288,7 @@ fn whoami_resolved() -> Seat {
         (None, Some(p)) => p.clone(),
         (None, None) => {
             if let Some(name) = agent {
-                Seat::whole(&seat_for_env(&name), "VISSUE_AGENT")
+                Seat::whole(&name, "VISSUE_AGENT")
             } else {
                 Seat::whole(&login_user(), "the login user")
             }
@@ -5421,26 +5427,29 @@ fn insert_known_seat(seats: &mut std::collections::BTreeSet<String>, raw: &str) 
 /// replace that. A different worker named on the call still wins. With
 /// none of those, the call has to pass a seat.
 ///
-/// A name that passes the seat checks is the seat. It does not have to be
-/// listed in `vissue.toml`, announced at connect, or seen by a hook. A
+/// A name that passes [`validate_seat_name`] is the seat. It does not have
+/// to be listed in `vissue.toml`, announced at connect, or seen by a hook. A
 /// harness id the `seats` roster does not list is that harness's seat on
-/// the roster ([`listed_harness_seat`]). A raw subagent name, an empty
-/// slug, `runner`, or an omitted actor name is the unresolved seat.
+/// the roster ([`listed_harness_seat`]).
 ///
 /// # Errors
 ///
-/// Never. A missing seat is not an error: the read runs against every
-/// seat, and a write uses the login name, or a short stable name when
+/// `arg` was passed explicitly and is not a valid seat name (empty, overlong,
+/// non-ASCII, contains whitespace, control characters, path separators, or
+/// leading/trailing hyphens, or names a reserved placeholder or subagent).
+/// A missing seat (`arg` is `None`) is not an error: a read runs against
+/// every seat, and a write uses the login name, or a short stable name when
 /// that login is missing.
 pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     load_seat_env();
-    let from_call = arg
-        .map(str::trim)
-        .filter(|name| seat_resolve::usable(name).is_some());
+    let from_call = match arg {
+        Some(raw) => Some(validate_seat_name(raw).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let named = named_var("LJOS_SEAT")
         .or_else(|| named_var("VISSUE_AGENT"))
         .and_then(|name| seat_resolve::usable(&name));
-    let (raw, rule) = match (from_call, named.as_deref()) {
+    let (raw, rule) = match (from_call.as_deref(), named.as_deref()) {
         (Some(name), Some(seat))
             if is_harness_name(name)
                 || seat_slug(name) == seat_slug(seat)
@@ -5942,20 +5951,49 @@ pub fn derived_seat(who: &Seat) -> Option<Derived> {
     None
 }
 
+/// Validate an explicit CLI `--seat`, `LJOS_SEAT`, or `VISSUE_AGENT` value
+/// before a write falls back to another rule. An empty env var is treated as
+/// unset. The legacy subagent fallback `example-host-sand-sub` in `LJOS_SEAT`
+/// or `VISSUE_AGENT` still falls through to a fallback seat.
+pub(crate) fn validate_explicit_cli_seat() -> Result<()> {
+    if let Some(raw) = seat_resolve::raw_cli_seat_flag() {
+        validate_seat_name(&raw).map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
+    if let Ok(raw) = std::env::var("LJOS_SEAT") {
+        if !raw.is_empty() {
+            if raw.trim() != "example-host-sand-sub" {
+                validate_seat_name(&raw).map_err(anyhow::Error::msg)?;
+            }
+            return Ok(());
+        }
+    }
+    if let Ok(raw) = std::env::var("VISSUE_AGENT") {
+        if !raw.is_empty() && raw.trim() != "example-host-sand-sub" {
+            validate_seat_name(&raw).map_err(anyhow::Error::msg)?;
+        }
+    }
+    Ok(())
+}
+
 /// The seat a tracker write (`note`, `claim`, `sitting`, `finish`, `file`,
 /// `deed`) is made under. A seat taken from the login is that seat.
-/// Any valid seat may write. A `vissue.toml` that does not read refuses
-/// the write. `vote` records any name, and that check stays off that verb.
+/// Any valid seat may write. A malformed seat name or a `vissue.toml` that
+/// does not read refuses the write. `vote` records any valid seat name, and
+/// the `vissue.toml` check stays off that verb.
 ///
 /// The seat is [`resolve_seat`]'s, the one `ljos seat` prints.
 ///
 /// # Errors
 ///
-/// `vissue.toml` is present and does not read.
+/// The seat name is malformed or disallowed, or `vissue.toml` is present
+/// and does not read.
 pub fn write_seat(verb: &str) -> Result<Seat> {
     if let (Some(seat), Some(holder)) = (hook_actor(), hook_holder()) {
         if verb != "vote" {
             registered_seat(&seat)?;
+        } else {
+            validate_seat_name(&seat).map_err(anyhow::Error::msg)?;
         }
         return Ok(Seat {
             seat,
@@ -5963,19 +6001,35 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
             source: "the git hook".into(),
         });
     }
+    if call_seat_now().is_none() {
+        validate_explicit_cli_seat()?;
+    }
     // A commit hook books the product checkout it ran in. Tracker verbs
     // must not. `commit` is that hook's verb.
     if verb != "commit" {
         tracker_place::aim_tracker().map_err(anyhow::Error::msg)?;
     }
-    let who = resolve_seat();
+    let mut who = resolve_seat();
+    // Under Kind::Keep (for example `open-panel`), an unset USER or CI runner
+    // login falls back to `login_user()` ("seat" or "runner"). Replace that
+    // unusable login fallback with the deterministic write fallback so the
+    // check below validates a real seat and still fails closed on a broken
+    // `vissue.toml`.
+    if verb != "vote" && who.source == "the login user" && validate_seat_name(&who.seat).is_err() {
+        who = seat_resolve::unresolved_seat();
+    }
     // A seat taken from the process or the login is still the seat that
-    // writes. A `vissue.toml` that does not read refuses the write. A list
-    // that omits this seat does not. A write that had no seat is not
-    // refused for being missing. A vote records any name, and that check
-    // stays off that verb.
-    if verb != "vote" && !who.source.contains("unknown seat") {
+    // writes. A `vissue.toml` that does not read refuses the write, even on
+    // an unknown-seat fallback. A list that omits this seat does not. A vote
+    // records any valid seat name, and the `vissue.toml` check stays off
+    // that verb.
+    if verb != "vote" {
         registered_seat(&who.seat)?;
+    } else if !(who.source == "the login user" && matches!(who.seat.as_str(), "seat" | "runner")) {
+        validate_seat_name(&who.seat).map_err(anyhow::Error::msg)?;
+    }
+    if who.source == "LJOS_HOLD" {
+        validate_holder_name(&who.holder).map_err(anyhow::Error::msg)?;
     }
     Ok(who)
 }
@@ -6040,6 +6094,17 @@ pub fn write_assignee(
     assignee: String,
     delegates: bool,
 ) -> Result<String> {
+    if let Ok((head, _, _)) = split_holder_parts(&assignee) {
+        if is_valid_seat_syntax(head) && is_raw_subagent_name(head) {
+            return Err(keep_policy(
+                verb,
+                policy_label::labelled("seat-unresolved", SUBAGENT_NO_SEAT),
+            ));
+        }
+    }
+    if let Err(why) = validate_holder_name(&assignee) {
+        bail!("{verb}: {why}");
+    }
     let slug = canonical_seat_name(&assignee);
     if same_holder(&assignee, &checked.holder) || slug == canonical_seat_name(&checked.seat) {
         return Ok(assignee);
@@ -6056,7 +6121,7 @@ pub fn write_assignee(
             ),
         ));
     }
-    if let Err(err) = registered_seat(&assignee) {
+    if let Err(err) = registered_seat(&slug) {
         return Err(keep_policy(verb, err));
     }
     Ok(assignee)
@@ -6159,15 +6224,17 @@ fn protected_ballot_name(issue: Option<&str>, name: &str) -> bool {
     }
 }
 
-/// Refuse a tracker write when `vissue.toml` does not read. No `seats`
-/// key, an empty list, and a list that does not name this seat all allow
-/// the write. `vote` records any name and does not call this check.
+/// Refuse a tracker write when `seat` is not a valid seat name or when
+/// `vissue.toml` does not read. No `seats` key, an empty list, and a list
+/// that does not name this seat all allow the write. `vote` records any
+/// valid seat name and does not call this check.
 ///
 /// # Errors
 ///
-/// `vissue.toml` is there and does not read: it is not TOML, it is a
-/// dangling symlink, or it cannot be read.
-pub fn registered_seat(_seat: &str) -> Result<()> {
+/// `seat` is not a valid seat name, or `vissue.toml` is there and does not
+/// read: it is not TOML, it is a dangling symlink, or it cannot be read.
+pub fn registered_seat(seat: &str) -> Result<()> {
+    validate_seat_name(seat).map_err(anyhow::Error::msg)?;
     match seat_roster::seat_list() {
         seat_roster::SeatList::Absent | seat_roster::SeatList::Listed { .. } => Ok(()),
         seat_roster::SeatList::Broken { why } => Err(policy_label::labelled(
@@ -6271,7 +6338,8 @@ pub fn holder_name() -> String {
 /// box. A named worker is taken as given.
 #[must_use]
 pub fn resolve_assignee(passed: Option<&str>) -> String {
-    match passed.map(str::trim).filter(|s| !s.is_empty()) {
+    match passed.filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b' ')) {
+        Some(n) if n != n.trim() => n.to_string(),
         Some(n) if !omitted_actor_name(n) && !own_seat(n) => {
             claim_holder(n).unwrap_or_else(|_| n.to_string())
         }
@@ -6287,7 +6355,8 @@ pub fn resolve_assignee(passed: Option<&str>) -> String {
 /// echoing its own seat name means itself.
 #[must_use]
 pub fn cli_assignee(passed: Option<&str>) -> String {
-    match passed.map(str::trim).filter(|s| !s.is_empty()) {
+    match passed.filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b' ')) {
+        Some(n) if n != n.trim() => n.to_string(),
         Some(n) if !omitted_actor_name(n) => claim_holder(n).unwrap_or_else(|_| n.to_string()),
         _ => holder_name(),
     }
@@ -6827,6 +6896,162 @@ pub(crate) fn canonical_seat_name(name: &str) -> String {
     seat_slug(&seat)
 }
 
+/// Maximum byte length of a single bare seat name.
+const MAX_SEAT_NAME_LEN: usize = 64;
+
+/// Maximum byte length of a holder tag (`@tag`) or claim scope (`:scope`).
+const MAX_HOLDER_PART_LEN: usize = 64;
+
+/// Whether `raw` has the strict syntax of a bare seat name: 1..=64 ASCII bytes
+/// of `[A-Za-z0-9]` segments joined by single hyphens (`-`).
+fn is_valid_seat_syntax(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_SEAT_NAME_LEN
+        && raw.is_ascii()
+        && raw
+            .split('-')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Whether `raw` is a legacy multi-word display name (for example `Disk Saver`
+/// or `Dock Hand`): 1..=64 ASCII bytes of valid seat-syntax words joined by
+/// single ASCII spaces (` `), with no control characters, path separators, or
+/// leading/trailing whitespace.
+fn is_legacy_display_name(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_SEAT_NAME_LEN
+        && raw.is_ascii()
+        && raw.contains(' ')
+        && raw.split(' ').all(is_valid_seat_syntax)
+}
+
+/// Validate a holder tag (`@tag`): 1..=64 ASCII bytes starting and ending with
+/// an alphanumeric character, containing `[A-Za-z0-9_-]` with no consecutive
+/// hyphens, whitespace, path separators, or control characters.
+fn is_valid_holder_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_HOLDER_PART_LEN
+        && tag.is_ascii()
+        && tag
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && tag.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && !tag.contains("--")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validate a claim scope (`:scope`): one or more `:`-separated non-empty
+/// components, total length `<= 64` ASCII bytes, each component matching
+/// [`is_valid_holder_tag`].
+fn is_valid_holder_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= MAX_HOLDER_PART_LEN
+        && scope.is_ascii()
+        && scope.split(':').all(is_valid_holder_tag)
+}
+
+/// Split `raw` into `(seat, tag, scope)` without tolerating empty parts or
+/// extra `@` delimiters.
+fn split_holder_parts(
+    raw: &str,
+) -> std::result::Result<(&str, Option<&str>, Option<&str>), String> {
+    let (body, scope) = match raw.split_once(':') {
+        Some((body, scope)) => {
+            if body.is_empty() || scope.is_empty() {
+                return Err(format!(
+                    "invalid seat holder {raw:?}: scope after `:` must be non-empty"
+                ));
+            }
+            if !is_valid_holder_scope(scope) {
+                return Err(format!(
+                    "invalid seat holder {raw:?}: invalid scope {scope:?}"
+                ));
+            }
+            (body, Some(scope))
+        }
+        None => (raw, None),
+    };
+    let (head, tag) = match body.split_once('@') {
+        Some((head, tag)) => {
+            if head.is_empty() || tag.is_empty() || tag.contains('@') {
+                return Err(format!(
+                    "invalid seat holder {raw:?}: tag after `@` must be a single non-empty token"
+                ));
+            }
+            if !is_valid_holder_tag(tag) {
+                return Err(format!("invalid seat holder {raw:?}: invalid tag {tag:?}"));
+            }
+            (head, Some(tag))
+        }
+        None => (body, None),
+    };
+    Ok((head, tag, scope))
+}
+
+/// Validate a bare seat name: a single ASCII identifier of `[A-Za-z0-9]`
+/// segments joined by single hyphens (`-`), up to 64 bytes, with no
+/// whitespace, control characters, path separators, leading/trailing hyphens,
+/// or reserved/subagent names.
+///
+/// Returns the lowercase seat name on success, or a short reason explaining
+/// why `raw` is not a valid seat name.
+pub(crate) fn validate_seat_name(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty() {
+        return Err("seat name must not be empty".into());
+    }
+    if raw.len() > MAX_SEAT_NAME_LEN {
+        return Err(format!(
+            "seat name is too long ({} bytes; max {MAX_SEAT_NAME_LEN})",
+            raw.len()
+        ));
+    }
+    if !is_valid_seat_syntax(raw) {
+        return Err(format!(
+            "invalid seat name {raw:?}: use ASCII letters, digits, and single hyphens (for example `cursor` or `cursor-nrfrlk4f2u`)"
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if is_raw_subagent_name(&lower) {
+        return Err(SUBAGENT_NO_SEAT.into());
+    }
+    if lower == "runner" || lower == seat_resolve::EVERY_SEAT || omitted_actor_name(&lower) {
+        return Err(format!(
+            "invalid seat name {raw:?}: pass your own seat name, not a generic placeholder"
+        ));
+    }
+    let canonical = canonical_seat_name(&lower);
+    if canonical.is_empty()
+        || canonical == "runner"
+        || canonical == seat_resolve::EVERY_SEAT
+        || omitted_actor_name(&canonical)
+        || is_raw_subagent_name(&canonical)
+    {
+        return Err(format!(
+            "invalid seat name {raw:?}: pass your own seat name, not a generic placeholder"
+        ));
+    }
+    Ok(lower)
+}
+
+/// Validate a holder string (`seat`, `seat@tag`, `seat:scope`, or
+/// `seat@tag:scope`) strictly for writes (`--assignee`, [`write_assignee`]).
+pub(crate) fn validate_holder_name(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty() {
+        return Err("seat name must not be empty".into());
+    }
+    if !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!(
+            "invalid seat name {raw:?}: use ASCII letters, digits, and single hyphens"
+        ));
+    }
+    let (head, _, _) = split_holder_parts(raw)?;
+    validate_seat_name(head)?;
+    Ok(raw.to_string())
+}
+
 /// Whether `name` is a subagent standing in as a seat. Every subagent id
 /// starts `sand-sub`, and the old fallback of that prefix is the one name
 /// `example-host-sand-sub`.
@@ -6838,56 +7063,89 @@ pub(crate) fn is_raw_subagent_name(name: &str) -> bool {
     }
     let (body, _) = split_claim_scope(name);
     let head = body.split('@').next().unwrap_or(body).trim();
-    head.starts_with("sand-sub") || canonical_seat_name(name) == "example-host-sand-sub"
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with("sand-sub")
+        || lower.contains("-subagent-")
+        || lower.ends_with("-subagent")
+        || lower == "subagent"
+        || canonical_seat_name(name) == "example-host-sand-sub"
 }
 
-/// The seat to put in the environment for `name`. A display name whose
-/// slug is already the seat (`Disk Saver`, `INKY`) is kept. A legacy
-/// holder becomes the seat. A subagent name is kept, so the refusal can
-/// see it.
+/// The seat to put in the environment for `name`. A valid seat name whose
+/// slug is already the seat (`INKY`, `saddle`) is kept. A legacy holder
+/// becomes the seat. A valid-syntax subagent name is kept so the refusal
+/// can see it. Invalid strings return empty rather than passing through.
 #[must_use]
 pub(crate) fn seat_for_env(name: &str) -> String {
+    if name.bytes().any(|b| b.is_ascii_control()) {
+        return String::new();
+    }
     let name = name.trim();
-    if name.is_empty() || is_raw_subagent_name(name) {
+    if name.is_empty() {
+        return String::new();
+    }
+    if is_valid_seat_syntax(name) && is_raw_subagent_name(name) {
         return name.to_string();
     }
-    let mapped = canonical_seat_name(name);
-    let head = name.split(['@', ':']).next().unwrap_or(name);
-    if mapped == seat_slug(head) {
-        name.to_string()
-    } else {
-        mapped
+    if validate_seat_name(name).is_ok() {
+        let mapped = canonical_seat_name(name);
+        if mapped == seat_slug(name) {
+            return name.to_string();
+        }
+        return mapped;
     }
+    if validate_holder_name(name).is_ok() {
+        return canonical_seat_name(name);
+    }
+    if is_legacy_display_name(name) {
+        let mapped = canonical_seat_name(name);
+        if validate_seat_name(&mapped).is_ok() {
+            return mapped;
+        }
+    }
+    String::new()
 }
 
 /// A name a person set, as the seat that holds. A subagent name is refused.
-/// A legacy holder is the seat. A name whose slug is already that seat is
-/// returned as written, scope and conversation tag included.
+/// A legacy holder is the seat. A valid name whose slug is already that seat
+/// is returned as written, scope and conversation tag included.
 ///
 /// # Errors
 ///
-/// `name` is a subagent, empty, or a pronoun.
+/// `raw` is a subagent, empty, malformed, or a pronoun.
 pub(crate) fn claim_holder(raw: &str) -> Result<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
+    if raw.trim().is_empty() {
         return Err(policy_label::labelled(
             "seat-unresolved",
             "pass a seat name",
         ));
     }
+    if raw != raw.trim() || !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_control()) {
+        bail!("pass a valid seat name, not {raw:?}");
+    }
     if is_raw_subagent_name(raw) {
         return Err(policy_label::labelled("seat-unresolved", SUBAGENT_NO_SEAT));
     }
-    let (body, scope) = split_claim_scope(raw);
-    let (seat, tag) = holder_parts(body);
-    if seat.is_empty() || omitted_actor_name(&seat) {
+    let (head, tag, scope) = split_holder_parts(raw).map_err(anyhow::Error::msg)?;
+    if !is_valid_seat_syntax(head) && !is_legacy_display_name(head) {
+        bail!("pass a valid seat name, not {raw:?}");
+    }
+    let (seat, _) = holder_parts(head);
+    if seat.is_empty()
+        || omitted_actor_name(&seat)
+        || seat == seat_resolve::EVERY_SEAT
+        || is_raw_subagent_name(&seat)
+    {
         bail!("pass a seat name, not {raw:?}");
     }
     let mapped = seat_slug(&seat);
-    if omitted_actor_name(&mapped) {
+    if mapped.is_empty()
+        || omitted_actor_name(&mapped)
+        || mapped == seat_resolve::EVERY_SEAT
+        || is_raw_subagent_name(&mapped)
+    {
         bail!("pass a seat name, not {raw:?}");
     }
-    let head = body.split('@').next().unwrap_or(body);
     if seat_slug(head) == mapped {
         return Ok(raw.to_string());
     }
@@ -6925,13 +7183,13 @@ pub fn git_hook_seat() -> Option<String> {
         }
         let seat = seat_for_env(&name);
         let slug = seat_slug(&seat);
-        if slug != "runner" && !omitted_actor_name(&slug) {
+        if !seat.is_empty() && slug != "runner" && !omitted_actor_name(&slug) {
             return Some(seat);
         }
     }
     if let Some(seat) = mapped_box_seat() {
         let slug = seat_slug(&seat);
-        if slug != "runner" && !omitted_actor_name(&slug) {
+        if !seat.is_empty() && slug != "runner" && !omitted_actor_name(&slug) {
             return Some(seat);
         }
     }

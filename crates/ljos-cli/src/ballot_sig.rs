@@ -350,8 +350,8 @@ pub fn observe_pin(pins: &mut BTreeMap<String, String>, voter: &str, key: &str) 
     }
 }
 
-fn key_prefix(key: &str) -> &str {
-    &key[..12.min(key.len())]
+fn key_prefix(key: &str) -> String {
+    key.chars().take(12).collect()
 }
 
 pub(crate) fn key_from_file(path: &std::path::Path) -> Result<SigningKey> {
@@ -589,8 +589,9 @@ pub fn recorded_before_signing_in(
 }
 
 pub(crate) fn env_root() -> Option<PathBuf> {
-    std::env::var_os("VISSUE_ROOT")
+    std::env::var_os("ISSUE_ROOT")
         .filter(|r| !r.is_empty())
+        .or_else(|| std::env::var_os("VISSUE_ROOT").filter(|r| !r.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -1509,12 +1510,11 @@ fn signing_key(issue: &str, voter: &str) -> Result<(SigningKey, String)> {
         .get(voter.trim())
         .filter(|k| key_fingerprint(k) != mine_fp)
     {
-        let report =
-            unsigned_pin_line(issue).unwrap_or_else(|| unsigned_pin_report(voter, k, &mine));
+        let report = unsigned_pin_report(voter, k, &mine);
         let detail = format!(
             "seat {voter} is pinned to key {}…, and this key is {}…; the signature was not written",
-            &k[..12.min(k.len())],
-            &mine[..12]
+            key_prefix(k),
+            key_prefix(&mine),
         );
         return Err(PinMismatch { detail, report }.into());
     }
@@ -1850,25 +1850,6 @@ fn unsigned_note_line(err: &anyhow::Error) -> String {
         return mismatch.report.clone();
     }
     format!("ljos note: {err:#}\n")
-}
-
-/// The pin and the key at [`seat_key_path`] disagree.
-///
-/// `None` when this seat has no pin, the keys agree, or the only path on
-/// offer is the machine key. Nothing is written.
-fn unsigned_pin_line(issue: &str) -> Option<String> {
-    let voter = own_voter()?;
-    let path = seat_key_path(&voter)?;
-    if is_box_host_key(&path) {
-        return None;
-    }
-    let pinned = pins_for(issue).get(voter.trim())?.clone();
-    let key = key_from_file(&path).ok()?;
-    let mine = hex::encode(key.verifying_key().to_bytes());
-    if key_fingerprint(&pinned) == key_fingerprint(&mine) {
-        return None;
-    }
-    Some(unsigned_pin_report(&voter, &pinned, &mine))
 }
 
 /// Sign the ballot this process's seat cast on `issue`, when it has one.
@@ -2828,5 +2809,44 @@ Body.\n",
         assert_eq!(call(Some("thread-a")).await, "sess-mcp-0001:thread-a");
         assert_eq!(call(Some("thread-b")).await, "sess-mcp-0001:thread-b");
         assert_eq!(call(None).await, "sess-mcp-0001");
+    }
+
+    #[test]
+    fn key_prefix_handles_non_ascii_without_panicking() {
+        let _env_read = crate::test_env_read_lock();
+        // Byte offset 12 falls mid-codepoint in "a\u{1f980}" repeated.
+        let mid_char = "a\u{1f980}".repeat(10);
+        assert_eq!(key_prefix(&mid_char).chars().count(), 12);
+        let crabs = "\u{1f980}".repeat(20);
+        assert_eq!(key_prefix(&crabs).chars().count(), 12);
+        assert_eq!(key_prefix("caf\u{00e9}-key-12345"), "caf\u{00e9}-key-123");
+        assert_eq!(key_prefix("short"), "short");
+    }
+
+    #[test]
+    fn env_root_prefers_issue_root_over_vissue_root() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let saved_issue = std::env::var_os("ISSUE_ROOT");
+        let saved_vissue = std::env::var_os("VISSUE_ROOT");
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("ISSUE_ROOT", "/tmp/issue-root-first");
+            std::env::set_var("VISSUE_ROOT", "/tmp/vissue-root-second");
+        });
+        assert_eq!(env_root(), Some(PathBuf::from("/tmp/issue-root-first")));
+        crate::with_env_mutation(|| unsafe {
+            std::env::remove_var("ISSUE_ROOT");
+        });
+        assert_eq!(env_root(), Some(PathBuf::from("/tmp/vissue-root-second")));
+        crate::with_env_mutation(|| unsafe {
+            match saved_issue {
+                Some(v) => std::env::set_var("ISSUE_ROOT", v),
+                None => std::env::remove_var("ISSUE_ROOT"),
+            }
+            match saved_vissue {
+                Some(v) => std::env::set_var("VISSUE_ROOT", v),
+                None => std::env::remove_var("VISSUE_ROOT"),
+            }
+        });
     }
 }
