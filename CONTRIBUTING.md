@@ -21,7 +21,6 @@ A second fragment for the same number and type is
 `<PR number>.<type>.1.md`, then `.2`, and so on.
 Write the entry as one Markdown bullet body with no leading dash, and
 end it with a full stop.
-CI passes `-f markdown`, so these commands name that flag.
 All prose in this repository is wrapped with
 `snapper -w 72 -f markdown`, so it must pass
 `snapper --check -w 72 -f markdown <file>`.
@@ -36,6 +35,7 @@ Towncrier puts each fragment under a `- ` bullet.
 It indents every later line by two spaces.
 A 70 column line is then 72 columns in `CHANGELOG.md`.
 `snapper -w 70 -f markdown -i <fragment>` rewraps a fragment in place.
+CI passes `-f markdown`, so these commands name that flag.
 `scripts/changelog-template.md` is the towncrier template.
 It gives an entry's pull request links a line of their own, one link to
 a line.
@@ -43,7 +43,8 @@ Snapper puts them there after the full stop.
 The template is a Markdown code block, so the prose check leaves it
 alone.
 `python3 scripts/changelog-wrap-check.py` checks each fragment at 70
-columns and the draft at 72, and CI runs it.
+columns, the draft at 72, and each `snapper` command in this file for
+`-f markdown`, and CI runs it.
 CI runs `towncrier build --draft --version <version>` with the version
 from `[workspace.package]` in `Cargo.toml`.
 A malformed name or an unknown type fails that draft.

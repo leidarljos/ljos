@@ -5329,8 +5329,7 @@ enum CommaBeforeAnd {
 
 /// Join `items` with `and`.
 ///
-/// `comma` chooses between the two layouts of [`CommaBeforeAnd`]
-/// (`A and B` and `A, B and C` against `A, and B` and `A, B, and C`).
+/// `comma` picks the layout, as [`CommaBeforeAnd`] shows.
 /// A single item is returned as it is.
 /// An empty list is `none`.
 fn english_and(items: &[String], comma: CommaBeforeAnd) -> String {
