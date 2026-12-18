@@ -1,10 +1,10 @@
-//! On the pin, vissue refuses `--encrypt`.
+//! The pinned vissue 0.27.3 accepts `--encrypt` and `--scope`.
 //!
-//! The command exits 1, stdout is empty, and stderr is the refusal line.
-//! The tracker gets no commit. The title is not on
-//! `Software/demo/issues.org`.
 //! When `vissue create --help` lists `--encrypt`, the test enrolls a key
 //! and the new id is a directory ending in `.sealed`.
+//! A vissue without `--encrypt` makes the command exit 1, with an empty
+//! stdout and the refusal line on stderr. The tracker gets no commit, and
+//! the title is not on `Software/demo/issues.org`.
 
 ljos_test_boot::harness!();
 
@@ -13,7 +13,8 @@ mod deed_world;
 
 use deed_world::{said, World};
 
-/// The refusal line `ljos file --encrypt` prints on the pinned vissue.
+/// The refusal line `ljos file --encrypt` prints when `vissue create --help`
+/// lacks `--encrypt`, as vissue 0.25.0 does. The pinned 0.27.3 never prints it.
 /// The line names no path and no version, so the whole line is the check.
 const REFUSAL: &str = concat!(
     "vissue failed (exit 2): error: unexpected argument '--encrypt' found ",
@@ -22,13 +23,13 @@ const REFUSAL: &str = concat!(
     "For more information, try '--help'.\n",
 );
 
-/// On the pin, vissue refuses `--encrypt`.
+/// The pinned vissue 0.27.3 accepts `--encrypt` and `--scope`.
 ///
-/// The command exits 1, stdout is empty, and stderr is the refusal line.
-/// The tracker gets no commit. The title is not on
-/// `Software/demo/issues.org`.
 /// When `vissue create --help` lists `--encrypt`, the test enrolls a key
 /// and the new id is a directory ending in `.sealed`.
+/// A vissue without `--encrypt` makes the command exit 1, with an empty
+/// stdout and the refusal line on stderr. The tracker gets no commit, and
+/// the title is not on `Software/demo/issues.org`.
 #[test]
 fn an_encrypted_filing_never_leaves_its_title_on_the_plain_board() {
     let world = World::with_vissue_on_path();

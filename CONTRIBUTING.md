@@ -122,7 +122,7 @@ the packages `g++`, `meson`, `ninja-build`, `capnproto` and
 `apt-get install age` installs that package on Ubuntu 24.04, and
 `brew install age` installs it on macOS.
 The script does not build them.
-`source scripts/sibling-tools.sh` builds the pinned `vissue` 0.25.0 and
+`source scripts/sibling-tools.sh` builds the pinned `vissue` 0.27.3 and
 `packsetd` 0.19.1 and puts them on `PATH`.
 The release test is
 `LJOS_TEST_REQUIRE_TOOLS=1 cargo test --locked -p ljos`.

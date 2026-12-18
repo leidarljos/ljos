@@ -2544,7 +2544,7 @@ fn a_source_build_is_announced_on_one_line_per_crate() {
     assert!(
         built
             .iter()
-            .any(|line| line.contains("building vissue-cli 0.25.0 from source")),
+            .any(|line| line.contains("building vissue-cli 0.27.3 from source")),
         "{text}"
     );
     assert!(
@@ -2669,7 +2669,7 @@ fn a_bare_tag_without_a_release_does_not_start_a_source_build() {
     );
 }
 
-/// The release pin names vissue 0.25.0, and that version has a GitHub
+/// The release pin names vissue 0.27.3, and that version has a GitHub
 /// release. The script installs that archive. It does not build from
 /// source, and it does not fall back to another tag. Cargo is not started.
 #[test]
@@ -2684,7 +2684,7 @@ fn a_default_pin_installs_its_release_archive() {
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
         ("claimdag-v0.8.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
@@ -2822,7 +2822,7 @@ exit 0
         .unwrap();
     let text = said(&out);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("vissue v0.25.0"), "{text}");
+    assert!(text.contains("vissue v0.27.3"), "{text}");
     assert!(!text.contains("has no release archive"), "{text}");
     assert!(!text.contains("from source"), "{text}");
     assert!(!cargo_log.exists(), "cargo was started:\n{text}");
@@ -3114,7 +3114,7 @@ fn from_checkout_installs_ljos_and_the_sibling_tools() {
             "packset-v0.18.2",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
         ("claimdag-v0.8.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
@@ -3294,7 +3294,7 @@ fn a_missing_attestation_is_not_a_failed_check() {
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
         ("deedar-v0.4.0", &["deedar"][..]),
         ("claimdag-v0.8.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
