@@ -40303,7 +40303,10 @@ fn habitat_down_state(name: &str, err: &anyhow::Error) -> String {
         }
     }
     if name == "deed store" {
-        if let Some(dir) = state.split("no store at ").nth(1) {
+        if let Some(rest) = state.split("no store at ").nth(1) {
+            // deedar 0.7.0 and later follow the path with `; ` and a hint
+            // that names the same path again.
+            let dir = rest.split_once("; ").map_or(rest, |(dir, _)| dir);
             let named = std::env::var_os("DEEDAR_URL").is_some_and(|url| !url.is_empty());
             if !named {
                 return format!("{NO_DEED_STORE} {}, so run `ljos onboard`.", dir.trim());
@@ -87385,6 +87388,26 @@ mod tests {
         // SAFETY: as above.
         unsafe {
             std::env::remove_var("DEEDAR_URL");
+        }
+    }
+
+    #[test]
+    fn a_missing_deed_store_row_names_only_the_path() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        // SAFETY: the lock above is the only environment this test touches.
+        unsafe {
+            std::env::remove_var("DEEDAR_URL");
+        }
+        for said in [
+            "deedar failed (exit 1): set DEEDAR_URL or pass --url; no store at /s",
+            "deedar failed (exit 1): DEEDAR_URL is unset and there is no store at /s; \
+             `export DEEDAR_URL=file:///s` or `deedar --url file:///s`",
+        ] {
+            assert_eq!(
+                super::habitat_down_state("deed store", &anyhow::anyhow!("{said}")),
+                "no deed store at /s, so run `ljos onboard`."
+            );
         }
     }
 
