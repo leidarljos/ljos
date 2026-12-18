@@ -1,0 +1,17 @@
+# ljos — Full Documentation Index
+
+`ljos` is the seat CLI and MCP server over five distinct habitats (`cards`, `packset`, `deedar`, `vissue`, `claimdag`) plus argv guard checks (`policyd`).
+
+## Core Verbs
+
+- `ljos sitting ISSUE`: Run doctor, cards, due/graded, island, recall, timeline, and claim in order.
+- `ljos note ISSUE --text ...`: Record dated working notes on the active issue logbook.
+- `ljos deed`: Cite frozen deedar accessions from tracker nodes.
+- `ljos vote` / `ljos consensus`: Cast weighted ballots and settle decisions using consensus.
+- `ljos guard-check`: Validate destructive shell, commit, push, or merge commands against policy rules.
+- `ljos finish ISSUE --lesson ...`: Release or close a sitting with recorded lessons.
+
+## Links
+
+- Site: https://leidarljos.github.io/ljos/
+- Repository: https://github.com/leidarljos/ljos
