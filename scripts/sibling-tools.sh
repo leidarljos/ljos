@@ -59,7 +59,8 @@ pin=$root/.github/sibling-pin
 
 # The commit the cargo test job built for packset and packsetd.
 # install.sh installs the latest packset release when nobody passes --pin.
-# That release is v0.19.1. 0.17.3 and 0.18.0 published none.
+# That release is v0.19.1. 0.17.3, 0.18.0, 0.18.3, 0.19.2 and 0.19.3
+# published none, so the newer v0.19.2 and v0.19.3 tags are not the pin.
 packset_repo=https://github.com/leidarljos/packset.git
 packset_sha=06c8614fd376b98b4ac22e2180defefba585a571
 # workspace.package.version at that commit.
