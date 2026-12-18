@@ -2026,6 +2026,24 @@ pub(crate) fn hook_child_env(cmd: &mut Command) {
     }
 }
 
+/// [`hook_child_env`] for an environment list a follow-up `execve` builds
+/// itself. The list is `KEY` / `VALUE` pairs, not `KEY=VALUE` strings.
+pub(crate) fn apply_hook_child_pairs(pairs: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>) {
+    if !HOOK_CHILDREN.with(Cell::get) {
+        return;
+    }
+    let key = std::ffi::OsString::from("LJOS_GIT_HOOK");
+    if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &key) {
+        slot.1 = std::ffi::OsString::from("1");
+    } else {
+        pairs.push((key, std::ffi::OsString::from("1")));
+    }
+    for name in HOOK_GIT_ENV {
+        let name = std::ffi::OsString::from(*name);
+        pairs.retain(|(key, _)| key != &name);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_hook_children_for_test<T>(run: impl FnOnce() -> T) -> T {
     let _guard = HookChildren::enter();

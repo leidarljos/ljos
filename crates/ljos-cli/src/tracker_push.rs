@@ -341,6 +341,19 @@ pub(crate) fn publish_explicit(start: &Path, remote: &str, branch: &str) -> Resu
         let err = deadline_line(&["push"], Duration::ZERO);
         return Err(with_cleanup_if_unlocked(dir, err));
     }
+    // Same publication lock as a background push. Held for this whole
+    // publish, so the two cannot push one repository at the same time.
+    // The guard does not time out and push beside the other holder.
+    let _publication = match crate::hold_publication_by(dir, crate::publication_lock_deadline()) {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(with_cleanup_if_unlocked(
+                dir,
+                deadline_line(&["push"], Duration::ZERO),
+            ));
+        }
+        Err(err) => return Err(format!("publication lock: {err}")),
+    };
     if let Err(e) = prepare_for_push(dir) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup_if_unlocked(dir, e));

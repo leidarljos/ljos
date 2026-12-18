@@ -40539,6 +40539,31 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
+/// A live pid that is not a zombie. `kill(pid, 0)` is true for a zombie, and
+/// a killed holder stays visible that way until it is reaped.
+fn publication_pid_running(pid: u32) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/{pid}/stat");
+        if std::fs::read_to_string(&path).is_ok_and(|text| publication_stat_is_zombie(&text)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The state field of a `/proc/<pid>/stat` line is `Z` for a zombie.
+#[cfg(target_os = "linux")]
+fn publication_stat_is_zombie(stat: &str) -> bool {
+    let Some(end) = stat.rfind(')') else {
+        return false;
+    };
+    stat[end + 1..].split_whitespace().next() == Some("Z")
+}
+
 /// Sibling of `tracker-push-<launcher>.log` that holds the push shell's pid.
 /// The log name is the ljos process, which has exited once the push is the
 /// only thing left.
@@ -55600,6 +55625,45 @@ pub const TRACKER_LOCK: &str = ".ljos-commit.lock";
 /// `git status` the same way as [`TRACKER_LOCK`].
 pub const TRACKER_PENDING: &str = ".ljos-commit.pending";
 
+/// Exclusive publication lock for every worktree of one Git repository.
+/// It lives in the canonical common directory, so linked worktrees share it.
+/// Not the per-worktree [`TRACKER_LOCK`]: that file stays at the worktree top.
+const PUBLISH_LOCK_FILE: &str = ".ljos-publish.lock";
+
+/// NUL-delimited `dir\0remote\0refspec\0` records waiting for the holder of
+/// [`PUBLISH_LOCK_FILE`]. `refspec` is `HEAD:refs/heads/<branch>`, never a
+/// bare branch name. Appends and rewrites take the same inode-checked lock.
+const PUBLISH_PENDING_FILE: &str = ".ljos-publish.pending";
+
+/// Records this holder has taken out of [`PUBLISH_PENDING_FILE`] and not yet
+/// pushed. A holder killed after the take leaves them here. The next holder
+/// pushes them and does not unlink the file first.
+const PUBLISH_PENDING_WORK: &str = ".ljos-publish.pending.work";
+
+/// Four `AtomicU64` words: phase, pending flag, holder pid, identity hash.
+/// Shared by mmap.
+const PUBLISH_STATE_FILE: &str = ".ljos-publish.state";
+
+/// No holder is inside a push.
+const PUBLISH_IDLE: u64 = 0;
+/// The holder has not finished its post-push pending check.
+const PUBLISH_PUSHING: u64 = 1;
+/// The holder has finished the push and is re-checking the pending flag.
+const PUBLISH_EXITING: u64 = 2;
+
+/// Status of a push child that found the publication lock held and did not
+/// exec git. Callers treat it as "the holder will push", not as a refusal.
+const PUBLISH_COALESCED_EXIT: i32 = 251;
+
+/// Bytes of the publication state file: phase, flag, holder pid, identity,
+/// and a seqlock generation.
+const PUBLISH_STATE_BYTES: u64 = 40;
+
+/// The state words are `AtomicU64`. A target without 64-bit atomics cannot
+/// share them through the mmap.
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("publication state needs 64-bit atomics");
+
 /// Repository variables git follows instead of, or beside, the default
 /// `.git`. `GIT_DIR` names that directory even when the command also
 /// passes `-C`.
@@ -57589,21 +57653,33 @@ pub(crate) fn git_text_index_busy(said: &str) -> bool {
     said.contains("index.lock") || said.contains(".lock': File exists")
 }
 
-/// `git push` as its own process. The child takes [`TRACKER_LOCK`] with
-/// `flock(2)`, forks, and waits: git runs in the fork without the descriptor,
-/// so the lock covers the push and its hook and drops when git exits. A
-/// helper git leaves running, such as `git credential-cache--daemon` on an
-/// https remote, cannot keep the lock. macOS has the syscall and does not
-/// ship the `flock` command, which is why a shell `flock -w` held nothing
-/// there. The wait is [`TRACKER_FLOCK_WAIT_SECS`]. A lock that is still held
-/// when that wait ends does not stop the push.
+/// `git push` as its own process.
+///
+/// Worktrees of one repository share [`PUBLISH_LOCK_FILE`] in the canonical
+/// Git common directory. The waiter writes [`PUBLISH_PENDING_FILE`] before it
+/// tries that lock. It returns `Ok(None)` only when a live holder is already
+/// in [`PUBLISH_PUSHING`] for this same worktree, remote, and refspec: that
+/// holder pushes this `HEAD` again before it drops the lock. A different
+/// worktree does not coalesce. Its child waits for the lock and pushes
+/// itself, so a non-fast-forward is retried in that worktree.
+///
+/// The publication lock is not given up after [`TRACKER_FLOCK_WAIT_SECS`].
+/// The per-worktree [`TRACKER_LOCK`] is still held across this push, so a
+/// `pre-push` hook and the next commit do not meet on `index.lock`.
+///
+/// The pushing child reopens the publication lock on a private descriptor
+/// and closes it in the git process, so `git credential-cache--daemon`
+/// cannot inherit it. Outside a Git checkout there is no common directory:
+/// the push uses the per-worktree commit lock and the same private-descriptor
+/// wait.
 fn spawn_background_push(
     dir: &Path,
     remote: &str,
     branch: &str,
     out: std::fs::File,
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<Option<std::process::Child>> {
     use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let args = tracker_push::push_args_explicit(remote, branch);
     let mut push = git_cmd();
     push.current_dir(dir)
@@ -57615,26 +57691,1987 @@ fn spawn_background_push(
     // `unreached` and `rejected` match English git and ssh text.
     // `LC_ALL=C` keeps that text in one language, including on a French seat.
     push.env("LC_ALL", "C");
-    let lock_path = tracker_lock_path(dir);
+    if let Some(paths) = publication_paths(dir) {
+        let state = PublishState::map(&paths.state)?;
+        let own = canonical_worktree(dir);
+        let identity = publish_identity(&own, remote, &publish_refspec(branch));
+        match publish_admit(&paths.lock, &paths.pending, &state, &own, remote, branch)? {
+            PublishAdmit::Coalesced => return Ok(None),
+            PublishAdmit::Run => {
+                let exec = PushExec::prepare(remote, branch)?;
+                let lock_path = cstring_path(&paths.lock)?;
+                let pending_path = cstring_path(&paths.pending)?;
+                let work_path = cstring_path(&paths.work)?;
+                let own_path = cstring_path(&own)?;
+                let tracker_path = match tracker_lock_path(dir) {
+                    Some(path) => Some(cstring_path(&path)?),
+                    None => None,
+                };
+                let state_ptr = StatePtr(state.phase_ptr());
+                // SAFETY: `pre_exec` runs in the forked child before exec.
+                // The closure only issues syscalls and reads memory the fork
+                // copied. `state` stays mapped until `spawn` returns.
+                // `StatePtr` is `Copy`, so the closure is `FnMut`.
+                unsafe {
+                    push.pre_exec(move || {
+                        let ctx = PublishChildCtx {
+                            lock_path: &lock_path,
+                            pending_path: &pending_path,
+                            work_path: &work_path,
+                            own_dir: &own_path,
+                            tracker_path: tracker_path.as_ref(),
+                            state: state_ptr,
+                            identity,
+                        };
+                        publication_child_main(&ctx, &exec)
+                    });
+                }
+                let spawned = push.spawn();
+                drop(state);
+                return spawned.map(Some);
+            }
+        }
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "opens a path that is not a git hook"
     )]
-    let lock = lock_path.as_ref().and_then(|path| {
+    let lock = tracker_lock_path(dir).and_then(|path| {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .custom_flags(libc::O_CLOEXEC)
-            .open(path)
+            .open(&path)
             .ok()
+            .map(|file| (path, file))
     });
-    if let (Some(path), Some(file)) = (lock_path.as_ref(), lock.as_ref()) {
+    if let Some((path, file)) = &lock {
         hold_lock_while_child_runs(&mut push, path, file.as_raw_fd(), TRACKER_FLOCK_WAIT_SECS);
     }
     let spawned = push.spawn();
     drop(lock);
-    spawned
+    spawned.map(Some)
+}
+
+/// What [`publish_admit`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishAdmit {
+    /// This caller must run the push. It does not hold the lock: the child
+    /// reopens [`PUBLISH_LOCK_FILE`] and takes it.
+    Run,
+    /// A live holder is in [`PUBLISH_PUSHING`] for this same worktree, remote,
+    /// and refspec, and will see the pending record.
+    Coalesced,
+}
+
+/// Canonical `git rev-parse --git-common-dir` for `dir`.
+/// `None` when `dir` is not a Git checkout.
+fn canonical_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let common = git_common_dir(dir)?;
+    Some(std::fs::canonicalize(&common).unwrap_or(common))
+}
+
+/// Absolute worktree top stored in the pending file.
+///
+/// A note under `<wt>/Software/alpha` and a batch at `<wt>` are the same
+/// checkout. The identity hash uses this top, not the directory the write
+/// happened to name.
+fn canonical_worktree(dir: &Path) -> PathBuf {
+    let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    });
+    let top = tracker_place::work_tree(&abs).unwrap_or(abs);
+    std::fs::canonicalize(&top).unwrap_or_else(|_| std::path::absolute(&top).unwrap_or(top))
+}
+
+struct PublicationPaths {
+    lock: PathBuf,
+    pending: PathBuf,
+    work: PathBuf,
+    state: PathBuf,
+}
+
+/// Lock, pending list, and state file for `dir`'s repository.
+/// `None` outside a Git checkout.
+fn publication_paths(dir: &Path) -> Option<PublicationPaths> {
+    let lock = publication_lock_path(dir)?;
+    let root = lock.parent()?.to_path_buf();
+    Some(PublicationPaths {
+        lock,
+        pending: root.join(PUBLISH_PENDING_FILE),
+        work: root.join(PUBLISH_PENDING_WORK),
+        state: root.join(PUBLISH_STATE_FILE),
+    })
+}
+
+/// [`PUBLISH_LOCK_FILE`] under the canonical common directory of `dir`.
+fn publication_lock_path(dir: &Path) -> Option<PathBuf> {
+    Some(canonical_git_common_dir(dir)?.join(PUBLISH_LOCK_FILE))
+}
+
+/// Exclusive [`PUBLISH_LOCK_FILE`] held until drop.
+///
+/// Blocks until the background holder releases it. It does not set
+/// [`PUBLISH_PUSHING`], so a background waiter does not coalesce against
+/// this guard: that waiter waits, then pushes, and the two never overlap.
+/// `file` is empty outside a Git checkout.
+pub(crate) struct PublicationGuard {
+    file: Option<std::fs::File>,
+}
+
+impl Drop for PublicationGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(file) = &self.file {
+            // SAFETY: the descriptor is still open. Close releases the
+            // flock as well.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+/// Stop at `deadline` instead of pushing unlocked.
+///
+/// `Err(TimedOut)` when `deadline` passes while another holder has the lock.
+/// The caller turns that into a stall line and does not start `git push`.
+/// `None` waits until the holder releases the lock.
+pub(crate) fn hold_publication_by(
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<PublicationGuard> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let Some(path) = publication_lock_path(dir) else {
+        return Ok(PublicationGuard { file: None });
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a path that is not a git hook"
+    )]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(&path)?;
+    publication_lock_until(file.as_raw_fd(), deadline)?;
+    // This process is not a background holder. Clear a stale PUSHING word
+    // left by a killed holder before any waiter can treat it as live.
+    let state_path = path.with_file_name(PUBLISH_STATE_FILE);
+    if let Ok(state) = PublishState::map(&state_path) {
+        publication_mark_idle(&state);
+    }
+    Ok(PublicationGuard { file: Some(file) })
+}
+
+/// The sooner of the armed push deadline and [`wall_deadline`].
+///
+/// [`wall_deadline`] already includes the tool bound and `WALL_DEADLINE`.
+/// `None` when none of those are set.
+pub(crate) fn publication_lock_deadline() -> Option<std::time::Instant> {
+    match (tracker_push::push_until(), wall_deadline()) {
+        (Some(push), Some(wall)) => Some(push.min(wall)),
+        (Some(push), None) => Some(push),
+        (None, Some(wall)) => Some(wall),
+        (None, None) => None,
+    }
+}
+
+fn publication_lock_until(
+    fd: std::os::unix::io::RawFd,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<()> {
+    loop {
+        // SAFETY: `fd` belongs to the caller until this returns.
+        let locked = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 };
+        if locked {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                let Some(until) = deadline else {
+                    if flock_ex_retry(fd) {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::last_os_error());
+                };
+                if std::time::Instant::now() >= until {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "publication lock deadline",
+                    ));
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(std::time::Duration::from_millis(20).min(left));
+            }
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Seqlock around clearing the holder. An odd generation means a write is
+/// in progress, so a waiter does not coalesce on a torn pid and identity.
+/// A generation left odd by a killed holder is advanced to the next odd
+/// value, then stored even when the update finishes.
+fn publication_mark_idle(state: &PublishState) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // SAFETY: `generation_ptr` addresses the mapped generation word.
+    let odd = unsafe { publication_generation_begin(state.generation_ptr()) };
+    state.phase().store(PUBLISH_IDLE, SeqCst);
+    state.pid().store(0, SeqCst);
+    state.identity().store(0, SeqCst);
+    // SAFETY: same word as `publication_generation_begin`.
+    unsafe { publication_generation_end(state.generation_ptr(), odd) };
+}
+
+/// Next odd generation. An already-odd value advances by two, so a holder
+/// killed between the two stores does not leave later updates even.
+///
+/// # Safety
+///
+/// `genw` is the mapped generation word.
+unsafe fn publication_generation_begin(genw: *mut std::sync::atomic::AtomicU64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::SeqCst;
+    let cur = (*genw).load(Relaxed);
+    let odd = if cur & 1 == 0 {
+        cur.wrapping_add(1)
+    } else {
+        cur.wrapping_add(2)
+    };
+    (*genw).store(odd, SeqCst);
+    odd
+}
+
+/// # Safety
+///
+/// `genw` is the mapped generation word. `odd` came from
+/// [`publication_generation_begin`] on that word.
+unsafe fn publication_generation_end(genw: *mut std::sync::atomic::AtomicU64, odd: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    (*genw).store(odd.wrapping_add(1), SeqCst);
+}
+
+/// Mapped publication phase and pending flag. The mapping is `MAP_SHARED`,
+/// so a forked holder and later admitters see the same words.
+struct PublishState {
+    file: std::fs::File,
+    ptr: *mut std::sync::atomic::AtomicU64,
+}
+
+// SAFETY: the pointer addresses a shared mapping of five lock-free atomic
+// words. Copies of the pointer in forked children alias that mapping, not a
+// thread-local cell.
+unsafe impl Send for PublishState {}
+unsafe impl Sync for PublishState {}
+
+impl PublishState {
+    fn map(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path)?;
+        if file.metadata()?.len() < PUBLISH_STATE_BYTES {
+            file.set_len(PUBLISH_STATE_BYTES)?;
+        }
+        // SAFETY: `file` is open read-write for the length we map. The
+        // address is page-aligned, so the atomics are aligned.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PUBLISH_STATE_BYTES as libc::size_t,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            ptr: ptr.cast(),
+        })
+    }
+
+    fn phase_ptr(&self) -> *mut std::sync::atomic::AtomicU64 {
+        self.ptr
+    }
+
+    fn phase(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: `ptr` is the mapped phase word for the life of `self`.
+        unsafe { &*self.ptr }
+    }
+
+    fn flag(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: the mapping is five words. `add(1)` is the pending flag.
+        unsafe { &*self.ptr.add(1) }
+    }
+
+    fn pid(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: `add(2)` is the holder pid word.
+        unsafe { &*self.ptr.add(2) }
+    }
+
+    fn identity(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: `add(3)` is the identity hash word.
+        unsafe { &*self.ptr.add(3) }
+    }
+
+    fn generation(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: `add(4)` is the seqlock generation.
+        unsafe { &*self.ptr.add(4) }
+    }
+
+    fn generation_ptr(&self) -> *mut std::sync::atomic::AtomicU64 {
+        // SAFETY: `add(4)` is the seqlock generation.
+        unsafe { self.ptr.add(4) }
+    }
+}
+
+impl Drop for PublishState {
+    fn drop(&mut self) {
+        let _fd = std::os::unix::io::AsRawFd::as_raw_fd(&self.file);
+        // SAFETY: `ptr` came from mmap of `PUBLISH_STATE_BYTES` bytes.
+        unsafe {
+            libc::munmap(self.ptr.cast(), PUBLISH_STATE_BYTES as libc::size_t);
+        }
+    }
+}
+
+/// Pointer to the phase word. The flag, holder pid, and identity follow.
+#[derive(Clone, Copy)]
+struct StatePtr(*mut std::sync::atomic::AtomicU64);
+
+// SAFETY: see [`PublishState`]. The holder only uses this after fork, on the
+// mapping the parent created.
+unsafe impl Send for StatePtr {}
+unsafe impl Sync for StatePtr {}
+
+fn cstring_path(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+}
+
+/// `HEAD:refs/heads/<branch>`. Never a bare branch: a tag of the same name
+/// would otherwise win, and a linked worktree must not push the main
+/// worktree's `refs/heads/<branch>`.
+fn publish_refspec(branch: &str) -> String {
+    format!("HEAD:refs/heads/{branch}")
+}
+
+fn publish_identity_hash(dir: &[u8], remote: &[u8], refspec: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET;
+    for bytes in [dir, remote, refspec] {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn publish_identity(worktree: &Path, remote: &str, refspec: &str) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    publish_identity_hash(
+        worktree.as_os_str().as_bytes(),
+        remote.as_bytes(),
+        refspec.as_bytes(),
+    )
+}
+
+/// One `dir\0remote\0refspec\0` record. A field may contain tabs and newlines.
+/// A NUL cannot: it would end the `CString` the holder execs.
+fn publish_record(dir: &[u8], remote: &[u8], refspec: &[u8]) -> std::io::Result<Vec<u8>> {
+    if dir.contains(&0) || remote.contains(&0) || refspec.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a publication record field contains NUL",
+        ));
+    }
+    let mut out = Vec::with_capacity(dir.len() + remote.len() + refspec.len() + 3);
+    out.extend_from_slice(dir);
+    out.push(0);
+    out.extend_from_slice(remote);
+    out.push(0);
+    out.extend_from_slice(refspec);
+    out.push(0);
+    Ok(out)
+}
+
+/// End offset of the next complete record, or `None` when the bytes end
+/// mid-record. A partial tail is not a record.
+fn publish_next_record(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut nuls = 0u8;
+    let mut index = start;
+    while index < bytes.len() {
+        if bytes[index] == 0 {
+            nuls += 1;
+            if nuls == 3 {
+                return Some(index + 1);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn publish_has_record(bytes: &[u8], record: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(end) = publish_next_record(bytes, index) {
+        if &bytes[index..end] == record {
+            return true;
+        }
+        index = end;
+    }
+    false
+}
+
+/// Fields of one complete record: directory, remote, refspec.
+#[cfg(test)]
+fn publish_record_fields(record: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let first = record.iter().position(|byte| *byte == 0)?;
+    let second = record[first + 1..].iter().position(|byte| *byte == 0)? + first + 1;
+    let third = record[second + 1..].iter().position(|byte| *byte == 0)? + second + 1;
+    if third + 1 != record.len() {
+        return None;
+    }
+    Some((
+        &record[..first],
+        &record[first + 1..second],
+        &record[second + 1..third],
+    ))
+}
+
+#[cfg(test)]
+fn publish_parse_records(bytes: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(end) = publish_next_record(bytes, index) {
+        if let Some((dir, remote, spec)) = publish_record_fields(&bytes[index..end]) {
+            out.push((dir.to_vec(), remote.to_vec(), spec.to_vec()));
+        }
+        index = end;
+    }
+    out
+}
+
+/// Exclusive lock on the pending file's current inode. A rename that
+/// replaced the file is dropped and the path is opened again, which is the
+/// same rule as [`pending_lock`].
+fn lock_publish_pending(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)?;
+        if !flock_ex_retry(file.as_raw_fd()) {
+            return Err(std::io::Error::last_os_error());
+        }
+        let held = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(there) if held.dev() == there.dev() && held.ino() == there.ino() => return Ok(file),
+            _ => {}
+        }
+    }
+}
+
+fn read_publish_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Replace `file` in place. The caller holds its inode lock, so an append
+/// cannot land in a renamed-away inode.
+#[cfg(test)]
+fn publish_replace_contents(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Seek;
+    use std::io::Write;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn mark_publish_pending(
+    path: &Path,
+    worktree: &Path,
+    remote: &str,
+    refspec: &str,
+) -> std::io::Result<()> {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let record = publish_record(
+        worktree.as_os_str().as_bytes(),
+        remote.as_bytes(),
+        refspec.as_bytes(),
+    )?;
+    let mut file = lock_publish_pending(path)?;
+    let existing = read_publish_file(&mut file)?;
+    if publish_has_record(&existing, &record) {
+        return Ok(());
+    }
+    file.seek(std::io::SeekFrom::End(0))?;
+    file.write_all(&record)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// `Free` when no exclusive holder has the publication lock.
+/// The probe takes a shared lock, so two waiters do not exclude each other
+/// and a stale [`PUBLISH_PUSHING`] word cannot be blamed on the probe.
+enum PublishTry {
+    Free,
+    Busy,
+}
+
+fn publication_try_lock(path: &Path) -> std::io::Result<PublishTry> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a path that is not a git hook"
+    )]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` belongs to `file`. A shared try does not wait and
+        // does not take the exclusive lock the holder uses.
+        let locked = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) == 0 };
+        if locked {
+            // SAFETY: unlocking a descriptor this function holds.
+            unsafe { libc::flock(fd, libc::LOCK_UN) };
+            return Ok(PublishTry::Free);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                return Ok(PublishTry::Busy);
+            }
+            _ => return Err(err),
+        }
+    }
+}
+
+/// `true` when the mapped holder is alive, in [`PUBLISH_PUSHING`], and
+/// publishing this same identity. A dead pid or a different worktree is not
+/// a holder that will push this commit.
+fn publish_holder_matches(state: &PublishState, identity: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gen1 = state.generation().load(SeqCst);
+    // An odd generation is a writer in the middle of publishing a new holder.
+    if gen1 & 1 != 0 {
+        return false;
+    }
+    let phase1 = state.phase().load(SeqCst);
+    let pid = state.pid().load(SeqCst);
+    let id = state.identity().load(SeqCst);
+    let phase2 = state.phase().load(SeqCst);
+    let gen2 = state.generation().load(SeqCst);
+    gen1 == gen2
+        && phase1 == PUBLISH_PUSHING
+        && phase2 == PUBLISH_PUSHING
+        && id == identity
+        && u32::try_from(pid).is_ok_and(publication_pid_running)
+}
+
+/// Write the pending record, then try the publication lock.
+///
+/// The record is stored before the pending flag, and the flag before the
+/// try, all before this returns [`PublishAdmit::Coalesced`]. Coalesce only
+/// when the exclusive lock is busy and [`publish_holder_matches`] is true.
+/// A timeout, a lock error, a dead pid, or another worktree is
+/// [`PublishAdmit::Run`]: the child waits for the lock or fails, and does
+/// not claim that someone else will push.
+fn publish_admit(
+    lock: &Path,
+    pending: &Path,
+    state: &PublishState,
+    worktree: &Path,
+    remote: &str,
+    branch: &str,
+) -> std::io::Result<PublishAdmit> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let refspec = publish_refspec(branch);
+    mark_publish_pending(pending, worktree, remote, &refspec)?;
+    state.flag().store(1, SeqCst);
+    let identity = publish_identity(worktree, remote, &refspec);
+    match publication_try_lock(lock)? {
+        PublishTry::Free => Ok(PublishAdmit::Run),
+        PublishTry::Busy => {
+            if publish_holder_matches(state, identity) {
+                Ok(PublishAdmit::Coalesced)
+            } else {
+                Ok(PublishAdmit::Run)
+            }
+        }
+    }
+}
+
+/// Holder loop used by tests. The phase, pid, and identity are stored in
+/// the same order as [`publication_child_main`], and the pending file is
+/// cleared before the push callback.
+#[cfg(test)]
+fn publish_drive(
+    state: &PublishState,
+    pending: &Path,
+    worktree: &Path,
+    remote: &str,
+    branch: &str,
+    mut push: impl FnMut(),
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let identity = publish_identity(worktree, remote, &publish_refspec(branch));
+    loop {
+        state.pid().store(u64::from(std::process::id()), SeqCst);
+        state.identity().store(identity, SeqCst);
+        state.phase().store(PUBLISH_PUSHING, SeqCst);
+        let _ = std::fs::remove_file(pending);
+        state.flag().store(0, SeqCst);
+        push();
+        if state.flag().load(SeqCst) != 0 || pending.is_file() {
+            continue;
+        }
+        state.phase().store(PUBLISH_EXITING, SeqCst);
+        if state.flag().load(SeqCst) != 0 || pending.is_file() {
+            continue;
+        }
+        state.phase().store(PUBLISH_IDLE, SeqCst);
+        if state.flag().load(SeqCst) != 0 || pending.is_file() {
+            continue;
+        }
+        state.pid().store(0, SeqCst);
+        state.identity().store(0, SeqCst);
+        return;
+    }
+}
+
+/// `git` binary and the environment a follow-up `execve` must carry.
+/// Pointers in the lists address the owned strings. Moving the struct does
+/// not reallocate those strings.
+struct PushExec {
+    git: std::ffi::CString,
+    dash_c: std::ffi::CString,
+    /// Owns the bytes `argv_ptrs` addresses. Not read by name.
+    _argv: Vec<std::ffi::CString>,
+    /// Owns the bytes `envp_ptrs` addresses. Not read by name.
+    _envp: Vec<std::ffi::CString>,
+    argv_ptrs: Vec<*const libc::c_char>,
+    envp_ptrs: Vec<*const libc::c_char>,
+}
+
+// SAFETY: the raw pointers address the `CString` buffers inside this struct.
+// Those buffers stay put when the struct is moved. The holder only reads them.
+unsafe impl Send for PushExec {}
+unsafe impl Sync for PushExec {}
+
+impl PushExec {
+    fn prepare(remote: &str, branch: &str) -> std::io::Result<Self> {
+        let git_path = publication_git_exe().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "git was not on PATH")
+        })?;
+        let git = cstring_path(&git_path)?;
+        let dash_c = std::ffi::CString::new("-C")
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        let refspec = publish_refspec(branch);
+        let argv = vec![
+            std::ffi::CString::new("git").map_err(cstring_io)?,
+            std::ffi::CString::new("push").map_err(cstring_io)?,
+            std::ffi::CString::new("-q").map_err(cstring_io)?,
+            std::ffi::CString::new(remote).map_err(cstring_io)?,
+            std::ffi::CString::new(refspec).map_err(cstring_io)?,
+        ];
+        let envp = publication_envp();
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|arg| arg.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+        let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|arg| arg.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+        Ok(Self {
+            git,
+            dash_c,
+            _argv: argv,
+            _envp: envp,
+            argv_ptrs,
+            envp_ptrs,
+        })
+    }
+}
+
+fn cstring_io(err: std::ffi::NulError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, err)
+}
+
+fn publication_git_exe() -> Option<PathBuf> {
+    if let Some(path) = publication_stripped_path() {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("git");
+            let Ok(candidate) = std::path::absolute(&candidate) else {
+                continue;
+            };
+            if publication_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/bin/git");
+    publication_executable(&fallback).then_some(fallback)
+}
+
+fn publication_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(bytes) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `bytes` is a NUL-terminated path. `X_OK` does not follow a
+    // write. A relative `PATH` entry was absolutized before this call, so
+    // the later `chdir` in the child cannot retarget it.
+    unsafe { libc::access(bytes.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn publication_stripped_path() -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH")?;
+    let guard = guard_bin_dir();
+    let guard_real = std::fs::canonicalize(&guard).unwrap_or_else(|_| guard.clone());
+    let kept: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|dir| {
+            if dir == &guard {
+                return false;
+            }
+            std::fs::canonicalize(dir).ok().as_deref() != Some(guard_real.as_path())
+        })
+        .collect();
+    std::env::join_paths(kept).ok()
+}
+
+fn publication_env_set(
+    pairs: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    key: &str,
+    value: &str,
+) {
+    let key = std::ffi::OsString::from(key);
+    let value = std::ffi::OsString::from(value);
+    if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &key) {
+        slot.1 = value;
+    } else {
+        pairs.push((key, value));
+    }
+}
+
+fn publication_env_unset(pairs: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>, key: &str) {
+    let key = std::ffi::OsString::from(key);
+    pairs.retain(|(name, _)| name != &key);
+}
+
+fn publication_env_nonempty(pairs: &[(std::ffi::OsString, std::ffi::OsString)], key: &str) -> bool {
+    let key = std::ffi::OsString::from(key);
+    pairs
+        .iter()
+        .any(|(name, value)| name == &key && !value.is_empty())
+}
+
+/// Environment of a publication `git push`: the process environment, the
+/// guard directory removed from `PATH`, and the same prompt and hook
+/// settings [`git_cmd`] puts on the first push.
+fn publication_envp() -> Vec<std::ffi::CString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    if let Some(path) = publication_stripped_path() {
+        let key = std::ffi::OsString::from("PATH");
+        if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &key) {
+            slot.1 = path;
+        } else {
+            pairs.push((key, path));
+        }
+    }
+    publication_env_set(&mut pairs, "LC_ALL", "C");
+    publication_env_set(&mut pairs, "GIT_TERMINAL_PROMPT", "0");
+    publication_env_set(&mut pairs, "GIT_ASKPASS", "");
+    publication_env_unset(&mut pairs, "SSH_ASKPASS");
+    // `git -C <dir>` loses to an exported `GIT_DIR`. Drop those variables
+    // on every publication push, in a hook and out of one.
+    for key in GIT_REPO_ENV {
+        publication_env_unset(&mut pairs, key);
+    }
+    if !publication_env_nonempty(&pairs, "GIT_SSH_COMMAND")
+        && !publication_env_nonempty(&pairs, "GIT_SSH")
+    {
+        publication_env_set(&mut pairs, "GIT_SSH_COMMAND", BATCH_SSH);
+    }
+    git_hooks::apply_hook_child_pairs(&mut pairs);
+    pairs
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let mut bytes = key.into_vec();
+            if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'=') {
+                return None;
+            }
+            bytes.push(b'=');
+            let val = value.into_vec();
+            if val.contains(&0) {
+                return None;
+            }
+            bytes.extend(val);
+            std::ffi::CString::new(bytes).ok()
+        })
+        .collect()
+}
+
+/// Paths and holder identity for [`publication_child_main`].
+/// Grouped so the function stays within Clippy's argument limit.
+struct PublishChildCtx<'a> {
+    lock_path: &'a std::ffi::CString,
+    pending_path: &'a std::ffi::CString,
+    work_path: &'a std::ffi::CString,
+    own_dir: &'a std::ffi::CString,
+    tracker_path: Option<&'a std::ffi::CString>,
+    state: StatePtr,
+    identity: u64,
+}
+
+/// Run the publication pushes. Does not return.
+///
+/// Exits with the last git status. Exits [`PUBLISH_COALESCED_EXIT`] only
+/// when a live holder of this same identity is in [`PUBLISH_PUSHING`]. A
+/// lock error or a wait with no such holder exits `1` and does not claim
+/// that someone else will push.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate. Every
+/// pointer stays valid for the call. `state` is the phase word. The next
+/// words are the pending flag, the holder pid, the identity hash, and the
+/// seqlock generation.
+unsafe fn publication_child_main(ctx: &PublishChildCtx<'_>, exec: &PushExec) -> ! {
+    use std::sync::atomic::Ordering::SeqCst;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reopens the publication lock after fork; it does not publish a file"
+    )]
+    let fd = libc::open(
+        ctx.lock_path.as_ptr(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+        0o644,
+    );
+    if fd < 0 {
+        libc::_exit(1);
+    }
+    // Close the exec-error pipe before waiting on the lock. `Command::spawn`
+    // blocks until that pipe closes, and this function never returns to exec.
+    publication_close_inherited(fd);
+    let phase = ctx.state.0;
+    let flag = phase.add(1);
+    let pidw = phase.add(2);
+    let idw = phase.add(3);
+    let remote = exec.argv_ptrs[3];
+    let spec = exec.argv_ptrs[4];
+    match publication_acquire(fd, ctx.state, ctx.identity) {
+        0 => {
+            libc::close(fd);
+            libc::_exit(PUBLISH_COALESCED_EXIT);
+        }
+        1 => {}
+        _ => {
+            publication_fail_line(b"publication lock failed\n");
+            libc::close(fd);
+            libc::_exit(1);
+        }
+    }
+    let tracker_fd = match ctx.tracker_path {
+        Some(path) => publication_tracker_fd(path.as_ptr()),
+        None => -1,
+    };
+    let mut status = 0;
+    let mut rounds = 0u32;
+    let mut pushed = false;
+    loop {
+        rounds += 1;
+        if rounds > 1024 {
+            break;
+        }
+        (*phase).store(PUBLISH_PUSHING, SeqCst);
+        // Take our records into `.work` before the push. A pre-existing
+        // `.work` from a killed holder is pushed, not unlinked.
+        let owed = publication_snapshot_own(
+            ctx.pending_path.as_ptr(),
+            ctx.work_path.as_ptr(),
+            ctx.own_dir.as_ptr(),
+            remote,
+            spec,
+        );
+        (*flag).store(0, SeqCst);
+        if owed < 0 {
+            publication_fail_line(b"publication queue failed\n");
+            if !pushed {
+                status = publication_exec_prepared(fd, tracker_fd, ctx.own_dir.as_ptr(), exec);
+            } else {
+                status = 1;
+            }
+            break;
+        }
+        if owed > 0 || !pushed {
+            pushed = true;
+            let queued = publication_push_others(
+                fd,
+                tracker_fd,
+                ctx.work_path.as_ptr(),
+                ctx.own_dir.as_ptr(),
+                remote,
+                spec,
+                exec,
+            );
+            status = if queued == PUBLISH_PUSH_NONE {
+                publication_exec_prepared(fd, tracker_fd, ctx.own_dir.as_ptr(), exec)
+            } else {
+                queued
+            };
+            if status == 0 {
+                publication_drop_own(ctx.work_path.as_ptr(), ctx.own_dir.as_ptr(), remote, spec);
+            } else {
+                break;
+            }
+        }
+        if publication_still_owed(
+            ctx.pending_path.as_ptr(),
+            ctx.work_path.as_ptr(),
+            flag,
+            ctx.own_dir.as_ptr(),
+            remote,
+            spec,
+        ) {
+            continue;
+        }
+        (*phase).store(PUBLISH_EXITING, SeqCst);
+        if publication_still_owed(
+            ctx.pending_path.as_ptr(),
+            ctx.work_path.as_ptr(),
+            flag,
+            ctx.own_dir.as_ptr(),
+            remote,
+            spec,
+        ) {
+            continue;
+        }
+        (*phase).store(PUBLISH_IDLE, SeqCst);
+        if publication_still_owed(
+            ctx.pending_path.as_ptr(),
+            ctx.work_path.as_ptr(),
+            flag,
+            ctx.own_dir.as_ptr(),
+            remote,
+            spec,
+        ) {
+            continue;
+        }
+        break;
+    }
+    (*phase).store(PUBLISH_IDLE, SeqCst);
+    (*pidw).store(0, SeqCst);
+    (*idw).store(0, SeqCst);
+    if tracker_fd >= 0 {
+        libc::close(tracker_fd);
+    }
+    libc::close(fd);
+    libc::_exit(status);
+}
+
+/// Close every descriptor from 3 up except `keep`, so the parent's
+/// `spawn` pipe does not stay open across the lock wait.
+///
+/// # Safety
+///
+/// Called after `fork`. `keep` is open.
+unsafe fn publication_close_inherited(keep: libc::c_int) {
+    if close_all_but(keep) {
+        return;
+    }
+    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
+        n if n > 0 && n < 65_536 => n as libc::c_int,
+        _ => 65_536,
+    };
+    let mut other = 3;
+    while other < limit {
+        if other != keep {
+            libc::close(other);
+        }
+        other += 1;
+    }
+}
+
+/// `1` when this process holds the lock. `0` when a live same-identity
+/// holder is in [`PUBLISH_PUSHING`]. `-1` on a lock error.
+///
+/// A busy lock that is not that holder is waited out with `nanosleep`.
+/// There is no spin cap that reports coalesce or that pushes without the
+/// lock.
+///
+/// On acquire the phase is cleared to [`PUBLISH_IDLE`] before the pid and
+/// identity are published, inside an odd seqlock generation, and
+/// [`PUBLISH_PUSHING`] is stored only after that generation is even again.
+///
+/// # Safety
+///
+/// `state` is the mapped phase word. `fd` is open.
+unsafe fn publication_acquire(fd: libc::c_int, state: StatePtr, identity: u64) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let phase = state.0;
+    let pidw = phase.add(2);
+    let idw = phase.add(3);
+    let genw = phase.add(4);
+    loop {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            let odd = publication_generation_begin(genw);
+            (*phase).store(PUBLISH_IDLE, SeqCst);
+            (*pidw).store(libc::getpid() as u64, SeqCst);
+            (*idw).store(identity, SeqCst);
+            (*phase).store(PUBLISH_PUSHING, SeqCst);
+            publication_generation_end(genw, odd);
+            return 1;
+        }
+        let err = publication_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err != libc::EWOULDBLOCK && err != libc::EAGAIN {
+            return -1;
+        }
+        if publication_holder_live(state, identity) {
+            return 0;
+        }
+        let req = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        libc::nanosleep(&req, std::ptr::null_mut());
+    }
+}
+
+/// # Safety
+///
+/// `state` is the mapped phase word.
+unsafe fn publication_holder_live(state: StatePtr, identity: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let phase = state.0;
+    let pidw = phase.add(2);
+    let idw = phase.add(3);
+    let genw = phase.add(4);
+    let gen1 = (*genw).load(SeqCst);
+    if gen1 & 1 != 0 {
+        return false;
+    }
+    let phase1 = (*phase).load(SeqCst);
+    let pid = (*pidw).load(SeqCst);
+    let id = (*idw).load(SeqCst);
+    let phase2 = (*phase).load(SeqCst);
+    let gen2 = (*genw).load(SeqCst);
+    if gen1 != gen2 || phase1 != PUBLISH_PUSHING || phase2 != PUBLISH_PUSHING || id != identity {
+        return false;
+    }
+    publication_pid_live(pid)
+}
+
+/// `kill(pid, 0)` is true for a zombie. On Linux a `Z` in `/proc/<pid>/stat`
+/// is not a holder that will push.
+///
+/// # Safety
+///
+/// Called after `fork`. It does not allocate.
+unsafe fn publication_pid_live(pid: u64) -> bool {
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
+    }
+    if libc::kill(pid as libc::pid_t, 0) != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if publication_linux_zombie(pid) {
+            return false;
+        }
+    }
+    true
+}
+
+/// # Safety
+///
+/// Called after `fork`. It does not allocate.
+#[cfg(target_os = "linux")]
+unsafe fn publication_linux_zombie(pid: u64) -> bool {
+    let mut path = [0u8; 32];
+    if !publication_proc_stat_path(pid, &mut path) {
+        return false;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads a process state after fork; it does not publish a file"
+    )]
+    let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let n = loop {
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        if n < 0 && publication_errno() == libc::EINTR {
+            continue;
+        }
+        break n;
+    };
+    libc::close(fd);
+    if n <= 0 {
+        return false;
+    }
+    let n = n as usize;
+    let mut end = None;
+    let mut index = 0usize;
+    while index < n {
+        if buf[index] == b')' {
+            end = Some(index);
+        }
+        index += 1;
+    }
+    let Some(end) = end else {
+        return false;
+    };
+    index = end + 1;
+    while index < n && buf[index] == b' ' {
+        index += 1;
+    }
+    index < n && buf[index] == b'Z'
+}
+
+/// # Safety
+///
+/// `buf` is writable. The written path is NUL-terminated on success.
+#[cfg(target_os = "linux")]
+unsafe fn publication_proc_stat_path(pid: u64, buf: &mut [u8]) -> bool {
+    let prefix = b"/proc/";
+    let suffix = b"/stat\0";
+    if buf.len() < prefix.len() + 20 + suffix.len() {
+        return false;
+    }
+    let mut n = 0usize;
+    while n < prefix.len() {
+        buf[n] = prefix[n];
+        n += 1;
+    }
+    let mut digits = [0u8; 20];
+    let mut value = pid;
+    let mut count = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while value > 0 && count < digits.len() {
+            digits[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        buf[n] = digits[count];
+        n += 1;
+    }
+    let mut s = 0usize;
+    while s < suffix.len() {
+        buf[n] = suffix[s];
+        n += 1;
+        s += 1;
+    }
+    true
+}
+
+unsafe fn publication_errno() -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        *libc::__errno_location()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        *libc::__error()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        *libc::__errno_location()
+    }
+}
+
+/// `true` when this identity still owes a push: the flag is set, or
+/// `pending` or `work` still holds one of its records. Another worktree's
+/// records do not count. Those waiters take the lock and push themselves.
+///
+/// # Safety
+///
+/// `flag` is the pending word. The paths are NUL-terminated.
+unsafe fn publication_still_owed(
+    pending: *const libc::c_char,
+    work: *const libc::c_char,
+    flag: *const std::sync::atomic::AtomicU64,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if (*flag).load(SeqCst) != 0 {
+        return true;
+    }
+    publication_path_has_own(pending, dir, remote, spec)
+        || publication_path_has_own(work, dir, remote, spec)
+}
+
+/// Fork, exec `git`, and return its status. The child closes `lock_fd` and
+/// `tracker_fd` before exec so a credential helper cannot inherit either
+/// flock. A negative descriptor is not open.
+///
+/// # Safety
+///
+/// Called after `fork` in the holder. `argv` and `envp` are NULL-terminated.
+unsafe fn publication_exec_wait(
+    lock_fd: libc::c_int,
+    tracker_fd: libc::c_int,
+    git: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) -> i32 {
+    let pid = libc::fork();
+    if pid < 0 {
+        return 1;
+    }
+    if pid == 0 {
+        if lock_fd >= 0 {
+            libc::close(lock_fd);
+        }
+        if tracker_fd >= 0 {
+            libc::close(tracker_fd);
+        }
+        libc::execve(git, argv, envp);
+        libc::_exit(127);
+    }
+    publication_reap(pid)
+}
+
+unsafe fn publication_reap(pid: libc::pid_t) -> i32 {
+    let mut status: libc::c_int = 0;
+    loop {
+        let done = libc::waitpid(pid, &mut status, 0);
+        if done == pid {
+            break;
+        }
+        if done < 0 && publication_errno() != libc::EINTR {
+            return 1;
+        }
+    }
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        128 + libc::WTERMSIG(status)
+    }
+}
+
+/// No matching queued record. The caller pushes the prepared refspec.
+const PUBLISH_PUSH_NONE: i32 = -2;
+
+/// Push one queued record whose directory, remote, and refspec match this
+/// holder. The refspec is the queued `HEAD:refs/heads/<branch>`, never a
+/// bare branch. A different worktree is left in the file: its own child
+/// pushes it, so a non-fast-forward is retried there.
+///
+/// Returns [`PUBLISH_PUSH_NONE`] when this identity has nothing queued.
+///
+/// # Safety
+///
+/// Called in the holder after `fork`. The paths and field pointers are
+/// NUL-terminated. `exec` outlives the call.
+unsafe fn publication_push_others(
+    lock_fd: libc::c_int,
+    tracker_fd: libc::c_int,
+    work: *const libc::c_char,
+    own: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+    exec: &PushExec,
+) -> i32 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the publication queue after fork; it does not publish a file"
+    )]
+    let fd = libc::open(work, libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return PUBLISH_PUSH_NONE;
+    }
+    let Some(map) = publication_map_fd(fd) else {
+        libc::close(fd);
+        return PUBLISH_PUSH_NONE;
+    };
+    let mut status = PUBLISH_PUSH_NONE;
+    if !map.ptr.is_null() {
+        let bytes = map.ptr.cast::<u8>();
+        let mut index = 0usize;
+        while let Some((start, end)) = publication_next(bytes, map.len, index) {
+            let rec = bytes.add(start);
+            let len = end - start;
+            if publication_is_own(rec, len, own, remote, spec) {
+                if let Some((dir_ptr, remote_ptr, spec_ptr)) = publication_field_ptrs(rec, len) {
+                    status = publication_exec_fields(
+                        lock_fd, tracker_fd, dir_ptr, remote_ptr, spec_ptr, exec,
+                    );
+                }
+                break;
+            }
+            index = end;
+        }
+    }
+    publication_unmap(map);
+    libc::close(fd);
+    status
+}
+
+/// # Safety
+///
+/// Pointers are NUL-terminated and `exec` outlives the call.
+unsafe fn publication_exec_prepared(
+    lock_fd: libc::c_int,
+    tracker_fd: libc::c_int,
+    dir: *const libc::c_char,
+    exec: &PushExec,
+) -> i32 {
+    publication_exec_fields(
+        lock_fd,
+        tracker_fd,
+        dir,
+        exec.argv_ptrs[3],
+        exec.argv_ptrs[4],
+        exec,
+    )
+}
+
+/// # Safety
+///
+/// `dir`, `remote`, and `spec` are NUL-terminated. `spec` is
+/// `HEAD:refs/heads/<branch>`.
+unsafe fn publication_exec_fields(
+    lock_fd: libc::c_int,
+    tracker_fd: libc::c_int,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+    exec: &PushExec,
+) -> i32 {
+    let argv = [
+        exec.argv_ptrs[0],
+        exec.dash_c.as_ptr(),
+        dir,
+        exec.argv_ptrs[1],
+        exec.argv_ptrs[2],
+        remote,
+        spec,
+        std::ptr::null(),
+    ];
+    publication_exec_wait(
+        lock_fd,
+        tracker_fd,
+        exec.git.as_ptr(),
+        argv.as_ptr(),
+        exec.envp_ptrs.as_ptr(),
+    )
+}
+
+unsafe fn publication_fail_line(line: &[u8]) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a failure line after fork; it does not publish a file"
+    )]
+    let _wrote = libc::write(2, line.as_ptr().cast(), line.len());
+}
+
+/// Reopen [`TRACKER_LOCK`] and wait up to [`TRACKER_FLOCK_WAIT_SECS`].
+/// `-1` when the push should go on without it. The publication lock is
+/// not dropped on that timeout.
+///
+/// # Safety
+///
+/// `path` is NUL-terminated. Called after `fork`.
+unsafe fn publication_tracker_fd(path: *const libc::c_char) -> libc::c_int {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reopens the tracker lock after fork; it does not publish a file"
+    )]
+    let mut fd = libc::open(path, libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o644);
+    if fd < 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reopens the tracker lock read-only after fork; it does not publish a file"
+        )]
+        let readonly = libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC);
+        fd = readonly;
+    }
+    if fd < 0 {
+        return -1;
+    }
+    let mut left_ms = TRACKER_FLOCK_WAIT_SECS.saturating_mul(1_000);
+    loop {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            return fd;
+        }
+        let err = publication_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err != libc::EWOULDBLOCK && err != libc::EAGAIN {
+            libc::close(fd);
+            return -1;
+        }
+        if left_ms == 0 {
+            libc::close(fd);
+            return -1;
+        }
+        let step = FLOCK_POLL_MS.min(left_ms);
+        let req = libc::timespec {
+            tv_sec: (step / 1_000) as libc::time_t,
+            tv_nsec: ((step % 1_000) * 1_000_000) as libc::c_long,
+        };
+        libc::nanosleep(&req, std::ptr::null_mut());
+        left_ms -= step;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PublishMap {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+/// # Safety
+///
+/// `fd` is open.
+unsafe fn publication_map_fd(fd: libc::c_int) -> Option<PublishMap> {
+    let mut st: libc::stat = std::mem::zeroed();
+    if libc::fstat(fd, &mut st) != 0 {
+        return None;
+    }
+    if st.st_size <= 0 {
+        return Some(PublishMap {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        });
+    }
+    let len = st.st_size as usize;
+    let ptr = libc::mmap(
+        std::ptr::null_mut(),
+        len,
+        libc::PROT_READ,
+        libc::MAP_PRIVATE,
+        fd,
+        0,
+    );
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    Some(PublishMap { ptr, len })
+}
+
+/// # Safety
+///
+/// `map` came from [`publication_map_fd`].
+unsafe fn publication_unmap(map: PublishMap) {
+    if !map.ptr.is_null() && map.len > 0 {
+        libc::munmap(map.ptr, map.len);
+    }
+}
+
+/// Next complete `dir\0remote\0refspec\0` record. A partial tail is not one.
+///
+/// # Safety
+///
+/// `bytes` points at `len` readable bytes.
+unsafe fn publication_next(bytes: *const u8, len: usize, index: usize) -> Option<(usize, usize)> {
+    if index >= len {
+        return None;
+    }
+    let mut nuls = 0u8;
+    let mut cursor = index;
+    while cursor < len {
+        if *bytes.add(cursor) == 0 {
+            nuls += 1;
+            if nuls == 3 {
+                return Some((index, cursor + 1));
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// # Safety
+///
+/// `rec` points at `len` bytes. The three strings are NUL-terminated.
+unsafe fn publication_is_own(
+    rec: *const u8,
+    len: usize,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) -> bool {
+    let Some((dir_ptr, remote_ptr, spec_ptr)) = publication_field_ptrs(rec, len) else {
+        return false;
+    };
+    libc::strcmp(dir_ptr, dir) == 0
+        && libc::strcmp(remote_ptr, remote) == 0
+        && libc::strcmp(spec_ptr, spec) == 0
+}
+
+/// Field starts inside `rec`. Each is NUL-terminated by the record.
+///
+/// # Safety
+///
+/// `rec` points at `len` bytes.
+unsafe fn publication_field_ptrs(
+    rec: *const u8,
+    len: usize,
+) -> Option<(
+    *const libc::c_char,
+    *const libc::c_char,
+    *const libc::c_char,
+)> {
+    let mut marks = [0usize; 3];
+    let mut seen = 0usize;
+    let mut index = 0usize;
+    while index < len && seen < 3 {
+        if *rec.add(index) == 0 {
+            marks[seen] = index;
+            seen += 1;
+        }
+        index += 1;
+    }
+    if seen != 3 || marks[2] + 1 != len {
+        return None;
+    }
+    Some((
+        rec.cast(),
+        rec.add(marks[0] + 1).cast(),
+        rec.add(marks[1] + 1).cast(),
+    ))
+}
+
+/// # Safety
+///
+/// `fd` is open. `rec` points at `len` bytes.
+unsafe fn publication_fd_has_record(fd: libc::c_int, rec: *const u8, len: usize) -> bool {
+    let Some(map) = publication_map_fd(fd) else {
+        return false;
+    };
+    let mut found = false;
+    if !map.ptr.is_null() {
+        let bytes = map.ptr.cast::<u8>();
+        let mut index = 0usize;
+        while let Some((start, end)) = publication_next(bytes, map.len, index) {
+            if end - start == len && libc::memcmp(bytes.add(start).cast(), rec.cast(), len) == 0 {
+                found = true;
+                break;
+            }
+            index = end;
+        }
+    }
+    publication_unmap(map);
+    found
+}
+
+/// # Safety
+///
+/// `buf` is writable for `len` bytes. `fd` is open.
+unsafe fn publication_write_all(fd: libc::c_int, mut buf: *const u8, mut len: usize) -> bool {
+    while len > 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes the publication queue after fork; it does not publish a file"
+        )]
+        let n = libc::write(fd, buf.cast(), len);
+        if n < 0 {
+            if publication_errno() == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        buf = buf.add(n as usize);
+        len -= n as usize;
+    }
+    true
+}
+
+/// Copy `from` onto `to` and truncate `to` to that length.
+///
+/// # Safety
+///
+/// Both descriptors are open.
+unsafe fn publication_copy_fd(from: libc::c_int, to: libc::c_int) -> bool {
+    if libc::lseek(from, 0, libc::SEEK_SET) < 0 || libc::lseek(to, 0, libc::SEEK_SET) < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    loop {
+        let n = libc::read(from, buf.as_mut_ptr().cast(), buf.len());
+        if n < 0 {
+            if publication_errno() == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            break;
+        }
+        if !publication_write_all(to, buf.as_ptr(), n as usize) {
+            return false;
+        }
+        total += n as usize;
+    }
+    libc::ftruncate(to, total as libc::off_t) == 0
+}
+
+/// # Safety
+///
+/// `path` is NUL-terminated. `buf` holds the path plus `.tmp`.
+unsafe fn publication_temp_path(path: *const libc::c_char, buf: &mut [u8]) -> bool {
+    let suffix = b".tmp\0";
+    let mut n = 0usize;
+    while *path.add(n) != 0 {
+        if n + suffix.len() >= buf.len() {
+            return false;
+        }
+        buf[n] = *path.add(n) as u8;
+        n += 1;
+    }
+    let mut s = 0usize;
+    while s < suffix.len() {
+        buf[n + s] = suffix[s];
+        s += 1;
+    }
+    true
+}
+
+/// # Safety
+///
+/// `fd` is open. `path` is NUL-terminated.
+unsafe fn publication_fd_is_path(fd: libc::c_int, path: *const libc::c_char) -> bool {
+    let mut held: libc::stat = std::mem::zeroed();
+    let mut there: libc::stat = std::mem::zeroed();
+    if libc::fstat(fd, &mut held) != 0 || libc::stat(path, &mut there) != 0 {
+        return false;
+    }
+    held.st_dev == there.st_dev && held.st_ino == there.st_ino
+}
+
+/// Exclusive lock on the current inode at `path`.
+///
+/// # Safety
+///
+/// `path` is NUL-terminated. Called after `fork`.
+unsafe fn publication_open_locked(path: *const libc::c_char) -> libc::c_int {
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        if tries > 1000 {
+            return -1;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens the publication queue after fork; it does not publish a file"
+        )]
+        let fd = libc::open(path, libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o644);
+        if fd < 0 {
+            return -1;
+        }
+        loop {
+            if libc::flock(fd, libc::LOCK_EX) == 0 {
+                break;
+            }
+            if publication_errno() != libc::EINTR {
+                libc::close(fd);
+                return -1;
+            }
+        }
+        if publication_fd_is_path(fd, path) {
+            return fd;
+        }
+        libc::close(fd);
+    }
+}
+
+/// Move this identity's pending records onto `work`, leaving every other
+/// identity in `pending`. Does not unlink a `work` file that already holds
+/// records from a killed holder.
+///
+/// `1` when this identity owes a push, `0` when it does not, `-1` on error.
+///
+/// # Safety
+///
+/// Paths and fields are NUL-terminated. Called after `fork`.
+unsafe fn publication_snapshot_own(
+    pending: *const libc::c_char,
+    work: *const libc::c_char,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) -> i32 {
+    let pending_fd = publication_open_locked(pending);
+    if pending_fd < 0 {
+        return -1;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens the publication work file after fork; it does not publish a file"
+    )]
+    let work_fd = libc::open(work, libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o644);
+    if work_fd < 0 {
+        libc::close(pending_fd);
+        return -1;
+    }
+    let mut owed = publication_fd_has_own(work_fd, dir, remote, spec);
+    let Some(pending_map) = publication_map_fd(pending_fd) else {
+        libc::close(work_fd);
+        libc::close(pending_fd);
+        return -1;
+    };
+    let mut temp_buf = [0u8; 4608];
+    if !publication_temp_path(pending, &mut temp_buf) {
+        publication_unmap(pending_map);
+        libc::close(work_fd);
+        libc::close(pending_fd);
+        return -1;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a publication queue temp after fork; it does not publish a file"
+    )]
+    let temp_fd = libc::open(
+        temp_buf.as_ptr().cast(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+        0o644,
+    );
+    if temp_fd < 0 {
+        publication_unmap(pending_map);
+        libc::close(work_fd);
+        libc::close(pending_fd);
+        return -1;
+    }
+    let mut ok = true;
+    if !pending_map.ptr.is_null() {
+        let bytes = pending_map.ptr.cast::<u8>();
+        let mut index = 0usize;
+        while let Some((start, end)) = publication_next(bytes, pending_map.len, index) {
+            let rec = bytes.add(start);
+            let len = end - start;
+            if publication_is_own(rec, len, dir, remote, spec) {
+                owed = true;
+                if !publication_fd_has_record(work_fd, rec, len)
+                    && (libc::lseek(work_fd, 0, libc::SEEK_END) < 0
+                        || !publication_write_all(work_fd, rec, len))
+                {
+                    ok = false;
+                    break;
+                }
+            } else if !publication_write_all(temp_fd, rec, len) {
+                ok = false;
+                break;
+            }
+            index = end;
+        }
+    }
+    publication_unmap(pending_map);
+    if ok {
+        let _ = libc::fsync(work_fd);
+        ok = publication_copy_fd(temp_fd, pending_fd);
+    }
+    libc::close(temp_fd);
+    libc::unlink(temp_buf.as_ptr().cast());
+    libc::close(work_fd);
+    libc::close(pending_fd);
+    if !ok {
+        -1
+    } else if owed {
+        1
+    } else {
+        0
+    }
+}
+
+/// # Safety
+///
+/// `fd` is open. The strings are NUL-terminated.
+unsafe fn publication_fd_has_own(
+    fd: libc::c_int,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) -> bool {
+    let Some(map) = publication_map_fd(fd) else {
+        return false;
+    };
+    let mut found = false;
+    if !map.ptr.is_null() {
+        let bytes = map.ptr.cast::<u8>();
+        let mut index = 0usize;
+        while let Some((start, end)) = publication_next(bytes, map.len, index) {
+            if publication_is_own(bytes.add(start), end - start, dir, remote, spec) {
+                found = true;
+                break;
+            }
+            index = end;
+        }
+    }
+    publication_unmap(map);
+    found
+}
+
+/// # Safety
+///
+/// `path` is NUL-terminated. Missing is not ours. A shared lock waits out
+/// an append so a torn record is not read. Called after `fork`.
+unsafe fn publication_path_has_own(
+    path: *const libc::c_char,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the publication queue after fork; it does not publish a file"
+    )]
+    let fd = libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    loop {
+        if libc::flock(fd, libc::LOCK_SH) == 0 {
+            break;
+        }
+        if publication_errno() != libc::EINTR {
+            libc::close(fd);
+            return false;
+        }
+    }
+    let found = publication_fd_has_own(fd, dir, remote, spec);
+    libc::close(fd);
+    found
+}
+
+/// Drop this identity's records from `work` after a successful push.
+/// Other identities stay. An empty file is unlinked. A pre-existing file
+/// is not unlinked before the push.
+///
+/// # Safety
+///
+/// The path and the strings are NUL-terminated. Called after `fork`.
+unsafe fn publication_drop_own(
+    work: *const libc::c_char,
+    dir: *const libc::c_char,
+    remote: *const libc::c_char,
+    spec: *const libc::c_char,
+) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rewrites the publication work file after fork; it does not publish a file"
+    )]
+    let fd = libc::open(work, libc::O_RDWR | libc::O_CLOEXEC);
+    if fd < 0 {
+        return;
+    }
+    let Some(map) = publication_map_fd(fd) else {
+        libc::close(fd);
+        return;
+    };
+    let mut temp_buf = [0u8; 4608];
+    if !publication_temp_path(work, &mut temp_buf) {
+        publication_unmap(map);
+        libc::close(fd);
+        return;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a publication work temp after fork; it does not publish a file"
+    )]
+    let temp_fd = libc::open(
+        temp_buf.as_ptr().cast(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+        0o644,
+    );
+    if temp_fd < 0 {
+        publication_unmap(map);
+        libc::close(fd);
+        return;
+    }
+    let mut kept = 0usize;
+    let mut ok = true;
+    if !map.ptr.is_null() {
+        let bytes = map.ptr.cast::<u8>();
+        let mut index = 0usize;
+        while let Some((start, end)) = publication_next(bytes, map.len, index) {
+            let rec = bytes.add(start);
+            let len = end - start;
+            if !publication_is_own(rec, len, dir, remote, spec) {
+                kept += len;
+                if !publication_write_all(temp_fd, rec, len) {
+                    ok = false;
+                    break;
+                }
+            }
+            index = end;
+        }
+    }
+    publication_unmap(map);
+    if ok {
+        ok = publication_copy_fd(temp_fd, fd);
+    }
+    libc::close(temp_fd);
+    libc::unlink(temp_buf.as_ptr().cast());
+    libc::close(fd);
+    if ok && kept == 0 {
+        libc::unlink(work);
+    }
 }
 
 /// Make `cmd` run under an exclusive `flock(2)` on a private open file
@@ -59674,11 +61711,20 @@ fn persist_one_tracker_file(
     // retries to the same checked destination.
     let mut child = match spawn_background_push(dir, &destination.remote, &destination.branch, out)
     {
-        Ok(c) => c,
+        Ok(Some(child)) => child,
+        Ok(None) => {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(push_child_record(&log));
+            return say(format!(
+                "tracker git: committed {message}; publication for this repository is already running and will push this commit\n"
+            ));
+        }
         Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(push_child_record(&log));
             return say(format!(
                 "tracker git: committed {message}; push failed: {e}\n"
-            ))
+            ));
         }
     };
     #[expect(
@@ -59705,6 +61751,13 @@ fn persist_one_tracker_file(
     };
     loop {
         match child.try_wait() {
+            Ok(Some(status)) if status.code() == Some(PUBLISH_COALESCED_EXIT) => {
+                let _ = std::fs::remove_file(&log);
+                let _ = std::fs::remove_file(push_child_record(&log));
+                return say(format!(
+                    "tracker git: committed {message}; publication for this repository is already running and will push this commit\n"
+                ));
+            }
             Ok(Some(status)) if status.success() => {
                 let _ = std::fs::remove_file(&log);
                 let _ = std::fs::remove_file(push_child_record(&log));
@@ -80656,6 +82709,540 @@ Body.\n",
         assert_eq!(
             child_env(&miss, "LJOS_HARNESS_SESSION").as_deref(),
             Some("sess-review-81lq")
+        );
+    }
+
+    /// Two worktrees of one repository use one canonical common-dir lock.
+    /// A path that is not a checkout has no publication lock.
+    #[test]
+    fn linked_worktrees_share_one_publication_lock() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&main, &["init", "-b", "main"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.email=publication@example.com",
+                "-c",
+                "user.name=Publication",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            &main,
+            &["worktree", "add", "-b", "side", linked.to_str().unwrap()],
+        );
+        let main_lock = publication_lock_path(&main).expect("main lock");
+        let linked_lock = publication_lock_path(&linked).expect("linked lock");
+        assert_eq!(main_lock, linked_lock);
+        let common = std::fs::canonicalize(main.join(".git")).unwrap();
+        assert_eq!(main_lock, common.join(".ljos-publish.lock"));
+        assert!(publication_lock_path(&dir.path().join("missing")).is_none());
+    }
+
+    /// A held publication lock does not wait out `TRACKER_FLOCK_WAIT_SECS`
+    /// and then start another push. The waiter leaves the pending marker.
+    #[test]
+    fn a_held_publication_lock_does_not_time_out_into_a_second_push() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join(".ljos-publish.lock");
+        let pending = root.join(".ljos-publish.pending");
+        let state = PublishState::map(&root.join(".ljos-publish.state")).unwrap();
+        state.pid().store(u64::from(std::process::id()), SeqCst);
+        state.identity().store(
+            publish_identity(root, "origin", &publish_refspec("main")),
+            SeqCst,
+        );
+        state.phase().store(PUBLISH_PUSHING, SeqCst);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .unwrap();
+        let fd = held.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let admit = publish_admit(&lock, &pending, &state, root, "origin", "main").unwrap();
+        assert_eq!(admit, PublishAdmit::Coalesced);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "coalesce waited {:?}, the old path waited 20s then pushed anyway",
+            started.elapsed()
+        );
+        assert!(
+            pending.is_file(),
+            "the waiter did not leave a pending marker"
+        );
+        let text = std::fs::read_to_string(&pending).unwrap();
+        assert!(text.contains("origin"), "{text}");
+        assert!(text.contains("main"), "{text}");
+    }
+
+    /// While the holder is pushing, a second admit does not run a push.
+    /// The pending flag makes the holder push once more, and the two pushes
+    /// do not overlap.
+    #[test]
+    fn a_pending_marker_triggers_one_follow_up_push() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let lock = root.join(".ljos-publish.lock");
+        let pending = root.join(".ljos-publish.pending");
+        let state = Arc::new(PublishState::map(&root.join(".ljos-publish.state")).unwrap());
+        let inside = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        let holder_state = Arc::clone(&state);
+        let holder_inside = Arc::clone(&inside);
+        let holder_release = Arc::clone(&release);
+        let holder_pushes = Arc::clone(&pushes);
+        let holder_overlap = Arc::clone(&overlap);
+        let holder_max = Arc::clone(&max_overlap);
+        let holder_lock = lock.clone();
+        let holder_pending = pending.clone();
+        let holder_root = root.clone();
+        let holder = std::thread::spawn(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opens a path that is not a git hook"
+            )]
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&holder_lock)
+                .unwrap();
+            let fd = held.as_raw_fd();
+            assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+            publish_drive(
+                &holder_state,
+                &holder_pending,
+                &holder_root,
+                "origin",
+                "main",
+                || {
+                    let now = holder_overlap.fetch_add(1, SeqCst) + 1;
+                    holder_max.fetch_max(now, SeqCst);
+                    let n = holder_pushes.fetch_add(1, SeqCst);
+                    if n == 0 {
+                        holder_inside.store(true, SeqCst);
+                        while !holder_release.load(SeqCst) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    holder_overlap.fetch_sub(1, SeqCst);
+                },
+            );
+            drop(held);
+        });
+        assert!(
+            wait_until(std::time::Duration::from_secs(2), || inside.load(SeqCst)),
+            "the holder did not enter its first push"
+        );
+        let started = std::time::Instant::now();
+        let admit = publish_admit(&lock, &pending, &state, &root, "origin", "main").unwrap();
+        assert_eq!(admit, PublishAdmit::Coalesced);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "admit waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pushes.load(SeqCst), 1, "the waiter started its own push");
+        release.store(true, SeqCst);
+        holder.join().unwrap();
+        assert_eq!(
+            pushes.load(SeqCst),
+            2,
+            "the holder did not push the pending mark"
+        );
+        assert_eq!(max_overlap.load(SeqCst), 1, "two pushes overlapped");
+        assert!(!pending.is_file(), "the pending marker was left behind");
+    }
+
+    /// A stale `PUSHING` word from a dead holder is not a promise to push.
+    /// The waiter runs (its child takes the lock) and does not wait 20s.
+    #[test]
+    fn a_dead_holder_does_not_coalesce_or_time_out() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join(".ljos-publish.lock");
+        let pending = root.join(".ljos-publish.pending");
+        let state = PublishState::map(&root.join(".ljos-publish.state")).unwrap();
+        let mut dead = 2_100_000_001u32;
+        while pid_alive(dead) {
+            dead = dead.saturating_add(2);
+        }
+        state.pid().store(u64::from(dead), SeqCst);
+        state.identity().store(
+            publish_identity(root, "origin", &publish_refspec("main")),
+            SeqCst,
+        );
+        state.phase().store(PUBLISH_PUSHING, SeqCst);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .unwrap();
+        let fd = held.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let admit = publish_admit(&lock, &pending, &state, root, "origin", "main").unwrap();
+        assert_eq!(admit, PublishAdmit::Run);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "admit waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A live holder of another worktree does not swallow this push.
+    /// This worktree's child takes the lock and pushes, so a non-fast-forward
+    /// is retried here.
+    #[test]
+    fn a_different_worktree_does_not_coalesce() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join(".ljos-publish.lock");
+        let pending = root.join(".ljos-publish.pending");
+        let state = PublishState::map(&root.join(".ljos-publish.state")).unwrap();
+        state.pid().store(u64::from(std::process::id()), SeqCst);
+        state.identity().store(
+            publish_identity(
+                std::path::Path::new("/worktree-a"),
+                "origin",
+                &publish_refspec("main"),
+            ),
+            SeqCst,
+        );
+        state.phase().store(PUBLISH_PUSHING, SeqCst);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .unwrap();
+        let fd = held.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let admit = publish_admit(
+            &lock,
+            &pending,
+            &state,
+            std::path::Path::new("/worktree-b"),
+            "origin",
+            "main",
+        )
+        .unwrap();
+        assert_eq!(admit, PublishAdmit::Run);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "admit waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// An idle lock holder is not reported as a pusher, and the try does
+    /// not wait out `TRACKER_FLOCK_WAIT_SECS`.
+    #[test]
+    fn a_busy_lock_without_a_pushing_holder_does_not_coalesce() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join(".ljos-publish.lock");
+        let pending = root.join(".ljos-publish.pending");
+        let state = PublishState::map(&root.join(".ljos-publish.state")).unwrap();
+        state.phase().store(PUBLISH_IDLE, SeqCst);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .unwrap();
+        let fd = held.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let admit = publish_admit(&lock, &pending, &state, root, "origin", "main").unwrap();
+        assert_eq!(admit, PublishAdmit::Run);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "admit waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Tabs and newlines stay inside one record, and a second identical
+    /// mark does not append again.
+    #[test]
+    fn a_pending_record_keeps_a_tab_and_a_newline() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join(".ljos-publish.pending");
+        let weird = std::path::PathBuf::from("/tmp/we\tird\nname");
+        mark_publish_pending(&pending, &weird, "ori\tgin", "HEAD:refs/heads/ma\nin").unwrap();
+        mark_publish_pending(&pending, &weird, "ori\tgin", "HEAD:refs/heads/ma\nin").unwrap();
+        let records = publish_parse_records(&std::fs::read(&pending).unwrap());
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].0, b"/tmp/we\tird\nname");
+        assert_eq!(records[0].1, b"ori\tgin");
+        assert_eq!(records[0].2, b"HEAD:refs/heads/ma\nin");
+    }
+
+    /// An append blocks on the pending inode lock, so a rewrite cannot
+    /// drop it into a replaced file.
+    #[test]
+    fn a_pending_mark_waits_out_an_in_place_rewrite() {
+        let _env_read = crate::test_env_read_lock();
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join(".ljos-publish.pending");
+        let mut held = lock_publish_pending(&pending).unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&started);
+        let path = pending.clone();
+        let writer = std::thread::spawn(move || {
+            flag.store(true, SeqCst);
+            mark_publish_pending(
+                &path,
+                std::path::Path::new("/worktree-b"),
+                "origin",
+                "HEAD:refs/heads/side",
+            )
+            .unwrap();
+        });
+        assert!(
+            wait_until(std::time::Duration::from_secs(2), || started.load(SeqCst)),
+            "the writer did not start"
+        );
+        assert!(
+            !wait_until(std::time::Duration::from_millis(200), || {
+                writer.is_finished()
+            }),
+            "the mark did not wait for the pending lock"
+        );
+        let record = publish_record(b"/worktree-a", b"origin", b"HEAD:refs/heads/main").unwrap();
+        publish_replace_contents(&mut held, &record).unwrap();
+        drop(held);
+        writer.join().unwrap();
+        let records = publish_parse_records(&std::fs::read(&pending).unwrap());
+        assert!(
+            records.iter().any(|rec| rec.0 == b"/worktree-a"),
+            "{records:?}"
+        );
+        assert!(
+            records.iter().any(|rec| rec.0 == b"/worktree-b"),
+            "{records:?}"
+        );
+    }
+
+    /// A project subdirectory and the worktree root share one identity, so
+    /// they coalesce onto the same holder.
+    #[test]
+    fn a_subdirectory_matches_the_worktree_publication_identity() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("Software/alpha")).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = git_cmd().arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&root, &["init", "-b", "main"]);
+        let sub = root.join("Software/alpha");
+        let from_root = canonical_worktree(&root);
+        let from_sub = canonical_worktree(&sub);
+        assert_eq!(from_root, from_sub);
+        let spec = publish_refspec("main");
+        assert_eq!(
+            publish_identity(&from_root, "origin", &spec),
+            publish_identity(&from_sub, "origin", &spec)
+        );
+    }
+
+    /// A directory named `git` is not an executable, even when it is searchable.
+    #[test]
+    fn publication_executable_rejects_a_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("git");
+        std::fs::create_dir(&git_dir).unwrap();
+        assert!(!publication_executable(&git_dir));
+        let plain = dir.path().join("git-file");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&plain)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(b"#!/bin/sh\n").unwrap();
+        drop(file);
+        assert!(plain.is_file());
+        assert!(!publication_executable(&plain));
+    }
+
+    /// A held publication lock stops `hold_publication_by` at its deadline.
+    #[test]
+    fn hold_publication_by_stops_at_the_deadline() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let out = git_cmd()
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lock = publication_lock_path(&repo).expect("publication lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .unwrap();
+        let fd = held.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let err = hold_publication_by(&repo, Some(started + std::time::Duration::from_millis(150)))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "deadline wait took {:?}",
+            started.elapsed()
+        );
+        drop(held);
+    }
+
+    /// A generation left odd by a killed holder becomes even on the next idle
+    /// transition, and it moves forward.
+    #[test]
+    fn a_stale_odd_generation_becomes_even() {
+        let _env_read = crate::test_env_read_lock();
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let state = PublishState::map(&dir.path().join(".ljos-publish.state")).unwrap();
+        state.generation().store(1, SeqCst);
+        state.phase().store(PUBLISH_PUSHING, SeqCst);
+        publication_mark_idle(&state);
+        let gen = state.generation().load(SeqCst);
+        assert_eq!(gen & 1, 0, "generation stayed odd: {gen}");
+        assert!(gen > 1, "generation did not advance: {gen}");
+        assert_eq!(state.phase().load(SeqCst), PUBLISH_IDLE);
+        assert_eq!(state.pid().load(SeqCst), 0);
+    }
+
+    /// An unreaped child is not a holder that will push.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_is_not_a_live_publication_holder() {
+        let _env_read = crate::test_env_read_lock();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut zombie = false;
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(2) {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if publication_stat_is_zombie(&text) {
+                zombie = true;
+                assert!(
+                    !publication_pid_running(pid),
+                    "zombie pid {pid} counted as a live holder"
+                );
+                break;
+            }
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let _ = child.wait();
+        assert!(
+            zombie,
+            "the exited child was not visible as a zombie before it was reaped"
         );
     }
 
