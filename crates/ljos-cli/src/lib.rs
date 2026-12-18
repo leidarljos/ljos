@@ -69958,13 +69958,28 @@ mod tests {
         );
     }
 
-    /// One git process a trace2 file recorded: its `cmd_name` and the argv it started with.
+    /// One traced process: a git `cmd_name`, or the ssh transport child, and its argv.
     struct TracedGit {
         name: String,
         argv: Vec<String>,
     }
 
+    /// The argv array on a trace2 event, or an empty list when the event has none.
+    fn trace_argv(value: &serde_json::Value) -> Vec<String> {
+        value
+            .get("argv")
+            .and_then(|item| item.as_array())
+            .map(|items| {
+                let words = items.iter().filter_map(|item| item.as_str());
+                words.map(str::to_string).collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Read the git processes from a git trace2 file in the order git wrote them.
+    /// An ssh URL starts no git process. A `child_start` whose `child_class` is
+    /// `transport/ssh` is pushed as a process named `ssh`, with that event's argv.
+    /// The ssh probe child, class `?`, is not one.
     fn git_trace_processes(path: &std::path::Path) -> Vec<TracedGit> {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let mut argvs = std::collections::HashMap::new();
@@ -69978,15 +69993,7 @@ mod tests {
             };
             match value.get("event").and_then(|item| item.as_str()) {
                 Some("start") => {
-                    let argv: Vec<String> = value
-                        .get("argv")
-                        .and_then(|item| item.as_array())
-                        .map(|items| {
-                            let words = items.iter().filter_map(|item| item.as_str());
-                            words.map(str::to_string).collect()
-                        })
-                        .unwrap_or_default();
-                    argvs.insert(sid.to_string(), argv);
+                    argvs.insert(sid.to_string(), trace_argv(&value));
                 }
                 Some("cmd_name") => {
                     let Some(name) = value.get("name").and_then(|item| item.as_str()) else {
@@ -69995,6 +70002,16 @@ mod tests {
                     processes.push(TracedGit {
                         name: name.to_string(),
                         argv: argvs.remove(sid).unwrap_or_default(),
+                    });
+                }
+                Some("child_start") => {
+                    let class = value.get("child_class").and_then(|item| item.as_str());
+                    if class != Some("transport/ssh") {
+                        continue;
+                    }
+                    processes.push(TracedGit {
+                        name: "ssh".to_string(),
+                        argv: trace_argv(&value),
                     });
                 }
                 _ => {}
@@ -70011,7 +70028,8 @@ mod tests {
 
     /// Whether a git command reads a remote.
     /// A raw-URL `remote show` or `archive --remote` shows as the `upload-pack` or
-    /// `upload-archive` child it starts, so those two count as well.
+    /// `upload-archive` child of a local path, as an `ssh` child of an ssh URL, or as
+    /// `remote-curl` for http, so those count as well.
     fn reads_a_remote(name: &str) -> bool {
         matches!(
             name,
@@ -70022,45 +70040,76 @@ mod tests {
                 | "pull"
                 | "upload-pack"
                 | "upload-archive"
+                | "ssh"
+                | "remote-curl"
         )
     }
 
     /// A raw-URL `git remote show` and `git archive --remote` both read a remote.
-    /// The trace sees each as an `upload-pack` or `upload-archive` process.
+    /// A local path shows as `upload-pack` or `upload-archive`, an ssh URL as an
+    /// `ssh` child and http as `remote-curl`.
     #[test]
     fn reads_a_remote_sees_a_raw_url_remote_show_and_archive() {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let (root, remote) = drain_attributes_order_fixture(dir.path());
-        let url = remote.to_str().unwrap();
-        let cases: [(&str, &[&str]); 2] = [
-            ("remote-show", &["remote", "show", url]),
-            (
-                "archive",
-                &["archive", "--format=tar", "--remote", url, "main"],
-            ),
+        let ssh_stub = dir.path().join("refuse-ssh.sh");
+        crate::exe_publish::publish(
+            &ssh_stub,
+            crate::exe_publish::Content::Bytes(b"#!/bin/sh\nexit 1\n"),
+            crate::exe_publish::Mode::Exactly(0o755),
+        )
+        .unwrap();
+        // Bind and drop, so the http connect is refused and no listener stays up.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let local = remote.to_str().unwrap().to_string();
+        let http = format!("http://127.0.0.1:{port}/r.git");
+        // label, url, use the ssh stub, expect git to succeed
+        let forms = [
+            ("local", local.as_str(), false, true),
+            ("http", http.as_str(), false, false),
+            ("ssh-url", "ssh://nohost.invalid/r.git", true, false),
+            ("scp", "nohost.invalid:r.git", true, false),
         ];
-        for (label, args) in cases {
-            let trace = dir.path().join(format!("{label}.event"));
-            let out = git_cmd()
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .env("GIT_TRACE2_EVENT", &trace)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let traced = git_trace_processes(&trace);
-            let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
-            assert!(
-                traced.iter().any(|git| reads_a_remote(&git.name)),
-                "the trace of `git {args:?}` shows no remote read: {}",
-                order.join(" ")
-            );
+        let commands = [("remote-show", true), ("archive", false)];
+        for (form, url, ssh, expect_ok) in forms {
+            for (command, remote_show) in commands {
+                let label = format!("{form}-{command}");
+                let trace = dir.path().join(format!("{label}.event"));
+                let mut cmd = git_cmd();
+                cmd.arg("-C").arg(&root).env("GIT_TRACE2_EVENT", &trace);
+                if remote_show {
+                    cmd.args(["remote", "show", url]);
+                } else {
+                    cmd.args(["archive", "--format=tar", "--remote", url, "main"]);
+                }
+                if ssh {
+                    // `git_cmd` sets `GIT_SSH_COMMAND`, which outranks `GIT_SSH`.
+                    cmd.env("GIT_SSH", &ssh_stub);
+                    cmd.env_remove("GIT_SSH_COMMAND");
+                }
+                let out = cmd.output().unwrap();
+                // The ssh stub exits 1 and nothing listens on the http port, so
+                // those commands exit non-zero before a pack is read. That status
+                // is the refusal, not a missing read, so it is not checked. The
+                // two local-path commands are the ones that must succeed.
+                if expect_ok {
+                    assert!(
+                        out.status.success(),
+                        "git {label}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                let traced = git_trace_processes(&trace);
+                let order: Vec<&str> = traced.iter().map(|git| git.name.as_str()).collect();
+                assert!(
+                    traced.iter().any(|git| reads_a_remote(&git.name)),
+                    "the trace of `{label}` shows no remote read: {}",
+                    order.join(" ")
+                );
+            }
         }
     }
 
@@ -70188,8 +70237,9 @@ mod tests {
     /// The live stall test now commits that file in its setup, so it no longer holds this order.
     /// The stub covers fetches through `origin` and records the attribute commits each one saw.
     /// The trace covers any `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
-    /// and the `upload-pack` or `upload-archive` child a raw URL read starts,
-    /// and orders them against the `.gitattributes` commit.
+    /// the `upload-pack` or `upload-archive` child a local path starts, the `ssh`
+    /// child of an ssh URL and `remote-curl` for http, and orders them against
+    /// the `.gitattributes` commit.
     /// The remote text covers an empty file: `.gitattributes` must hold a `*.org` merge rule.
     #[test]
     fn a_drain_commits_the_attributes_before_it_fetches() {
@@ -70275,39 +70325,21 @@ mod tests {
         assert!(has_merge, "remote .gitattributes has no merge rule: {text}");
     }
 
-    /// A setup error stops the push before the drain fetches.
-    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
-    /// The setup writes `.gitattributes` and then makes signing fail, so the commit itself fails.
-    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull` of a raw URL,
-    /// and the `upload-pack` or `upload-archive` child of a `remote show` or `archive --remote`,
-    /// which the stub never sees.
-    #[test]
-    fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
-        let _env_read = crate::test_env_read_lock();
-        let _env = env_guard();
+    /// Run the drain after `fail` has made the `.gitattributes` commit refuse.
+    /// `fail` is given the repo root and the temp directory. `said` is text from
+    /// the commit's own refusal that the drain must report.
+    fn attributes_commit_failure_stops_the_drain(
+        fail: impl FnOnce(&std::path::Path, &std::path::Path),
+        said: &str,
+    ) {
+        // The caller holds `test_env_read_lock` and `env_guard`. The guard
+        // scan reads those bindings in the test itself, not in this helper.
         let dir = tempfile::tempdir().unwrap();
         let run = dir.path().join("run");
         std::fs::create_dir_all(&run).unwrap();
         let (root, remote) = drain_attributes_order_fixture(dir.path());
         let counts = dir.path().join("fetch-attr-counts");
-        // The drain writes and stages `.gitattributes`, then `git commit` cannot sign.
-        let no_gpg = dir.path().join("no-such-gpg");
-        for (key, value) in [
-            ("commit.gpgsign", "true"),
-            ("gpg.program", no_gpg.to_str().unwrap()),
-        ] {
-            let out = git_cmd()
-                .arg("-C")
-                .arg(&root)
-                .args(["config", key, value])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git config {key}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        fail(&root, dir.path());
         let main_at = |when: &str| -> String {
             let out = git_cmd()
                 .arg("--git-dir")
@@ -70346,6 +70378,10 @@ mod tests {
             "the drain stopped before the attributes commit: {drained}"
         );
         assert!(
+            drained.contains(said),
+            "the drain did not report `{said}`: {drained}"
+        );
+        assert!(
             root.join(".gitattributes").is_file(),
             "the drain did not write `.gitattributes`"
         );
@@ -70368,6 +70404,86 @@ mod tests {
         );
         let after = main_at("after");
         assert_eq!(after, before, "the remote main moved: {after}");
+    }
+
+    /// A setup error stops the push before the drain fetches.
+    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// Signing is on, `gpg.format` is `openpgp` and `gpg.program` names a
+    /// missing file, so the commit fails.
+    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
+    /// an `upload-pack` or `upload-archive` child, an `ssh` child and `remote-curl`,
+    /// which the stub never sees.
+    #[test]
+    fn a_failed_attributes_commit_stops_the_drain_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        attributes_commit_failure_stops_the_drain(
+            |root, dir| {
+                // The drain writes and stages `.gitattributes`, then `git commit` cannot sign.
+                // `gpg.format` is set here so a global ssh format cannot sign the commit.
+                let no_gpg = dir.join("no-such-gpg");
+                for (key, value) in [
+                    ("commit.gpgsign", "true"),
+                    ("gpg.format", "openpgp"),
+                    ("gpg.program", no_gpg.to_str().unwrap()),
+                ] {
+                    let out = git_cmd()
+                        .arg("-C")
+                        .arg(root)
+                        .args(["config", key, value])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "git config {key}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            },
+            "cannot exec",
+        );
+    }
+
+    /// A setup error stops the push before the drain fetches.
+    /// `prepare_for_push` says other setup errors stop the push, and the remote stays put.
+    /// A pre-commit hook refuses the commit, and signing stays off so the
+    /// failure does not depend on it.
+    /// The trace covers a `fetch`, `fetch-pack`, `clone`, `ls-remote` or `pull`,
+    /// an `upload-pack` or `upload-archive` child, an `ssh` child and `remote-curl`,
+    /// which the stub never sees.
+    #[test]
+    fn a_refused_attributes_commit_stops_the_drain_before_it_fetches() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        attributes_commit_failure_stops_the_drain(
+            |root, dir| {
+                // The fixture leaves `commit.gpgsign` false. This directory replaces
+                // its `/dev/null` hooks path. A repo-local setting wins over the global one.
+                let hooks = dir.join("refuse-hooks");
+                let hook = hooks.join("pre-commit");
+                crate::exe_publish::publish(
+                    &hook,
+                    crate::exe_publish::Content::Bytes(
+                        b"#!/bin/sh\necho 'refused by the test hook' >&2\nexit 1\n",
+                    ),
+                    crate::exe_publish::Mode::Exactly(0o755),
+                )
+                .unwrap();
+                let path = hooks.to_str().unwrap();
+                let out = git_cmd()
+                    .arg("-C")
+                    .arg(root)
+                    .args(["config", "core.hooksPath", path])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git config hooks path: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            },
+            "refused by the test hook",
+        );
     }
 
     /// A concurrent session holding the tracker commit lock bounds
