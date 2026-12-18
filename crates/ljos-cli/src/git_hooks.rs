@@ -2663,7 +2663,10 @@ mod tests {
         let bad_local = super::push_commits(missing_remote, missing_remote);
         std::env::set_current_dir(cwd).unwrap();
 
-        assert!(clean_res.is_ok(), "unfetched remote sha should fall back cleanly: {clean_res:?}");
+        assert!(
+            clean_res.is_ok(),
+            "unfetched remote sha should fall back cleanly: {clean_res:?}"
+        );
         assert_eq!(fallback_commits.unwrap(), vec![clean_sha.clone()]);
         assert_eq!(present_commits.unwrap(), vec![second_sha.clone()]);
         assert_eq!(fallback_two.unwrap(), vec![second_sha, clean_sha]);
