@@ -111815,7 +111815,9 @@ lesson, due yesterday, seat ada
         let runtime = dir.path().join("run");
         let state = dir.path().join("state");
         let key_path = dir.path().join("host.key");
-        for path in [&project, &home, &config, &runtime, &state] {
+        // deedar 0.8.1 answers `host` only after the store directory
+        // exists. create makes that directory; this test asks host first.
+        for path in [&project, &home, &config, &runtime, &state, &store] {
             std::fs::create_dir_all(path).unwrap();
         }
         // A 32-byte seed, outside the store. `off` is what the unsigned test
@@ -111974,8 +111976,10 @@ lesson, due yesterday, seat ada
         let recv_url = format!("file://{}", recv.display());
         let side = dir.path().join("base-bag");
         deedar(&["export", "--into", side.to_str().unwrap(), &base_id]);
-        // The receiver is a fresh store opened with the same key, so its
-        // layout lists that signer. Import then needs no unsigned flag.
+        // The receiver is a fresh store with the same key. Its directory
+        // has to exist before `host`, which then lists that signer.
+        // Import needs no unsigned flag.
+        std::fs::create_dir_all(&recv).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"

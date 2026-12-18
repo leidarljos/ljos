@@ -2686,7 +2686,7 @@ fn a_default_pin_installs_its_release_archive() {
             &["packset", "packsetd", "packset-mcp"][..],
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
         ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
@@ -3116,7 +3116,7 @@ fn from_checkout_installs_ljos_and_the_sibling_tools() {
             &["packset", "packsetd", "packset-mcp"][..],
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
         ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
@@ -3296,7 +3296,7 @@ fn a_missing_attestation_is_not_a_failed_check() {
             &["packset", "packsetd", "packset-mcp"][..],
         ),
         ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
         ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
@@ -3436,7 +3436,7 @@ exit 1
         "{text}"
     );
     assert!(
-        text.contains("deedar-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"),
+        text.contains("deedar-v0.8.1-x86_64-unknown-linux-gnu.tar.gz"),
         "{text}"
     );
     assert!(
