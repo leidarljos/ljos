@@ -37,7 +37,7 @@ checks:
    the lower-cased name, for files and directories alike. Any other
    directory from `os.listdir` is an error that names it. A parsed
    directory is a read error, and the fragment key map records the
-   neighbouring files. A plain string `template` adds
+   neighboring files. A plain string `template` adds
    `os.path.basename` of that path to the skip set.
 
 Releases up to and including BASELINE shipped before this check and are not
@@ -284,11 +284,11 @@ def collect(directory: Path):
 
     The walk order is `os.listdir`, the order `find_fragments` uses.
     Fragment text uses `encoding="utf-8"` and `errors="replace"`.
-    A parsed directory is a read error, and the fragment key map
-    records the neighbouring files: `Path.read_text` raises
-    `IsADirectoryError` on that directory. A directory with a skipped
-    name, such as `.gitkeep` or `readme`, stays skipped as
-    `find_fragments` skips it.
+    `find_fragments` raises `IsADirectoryError` when `Path.read_text`
+    reads a parsed directory. Here `is_dir()` finds that directory, it
+    adds a read error, and the fragment key map records the
+    neighboring files. A directory with a skipped name, such as
+    `.gitkeep` or `readme`, stays skipped as `find_fragments` skips it.
     """
     if not directory.is_dir():
         return [], []
@@ -818,8 +818,9 @@ showcontent = true
             f"{got} problem(s)"
         )
 
-    # `Path.read_text` raises `IsADirectoryError` for a parsed directory.
-    # The fragment key map records the neighbouring file.
+    # `find_fragments` raises `IsADirectoryError` when `Path.read_text`
+    # reads a parsed directory. `collect` reports it through `is_dir()`,
+    # and the fragment key map records the neighboring file.
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "7.feature.md").mkdir()
@@ -834,7 +835,7 @@ showcontent = true
         )
         bad += mark == "WRONG"
         print(
-            f"selftest {mark}: directory read error keeps the neighbouring file: "
+            f"selftest {mark}: directory read error keeps the neighboring file: "
             f"{len(name_errors)} problem(s)"
         )
     return 1 if bad else 0
