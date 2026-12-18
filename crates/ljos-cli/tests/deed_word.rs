@@ -1,7 +1,7 @@
 //! `ljos evidence` and `ljos current` name a command when a word is not a deed id.
 //!
 //! A stored deed prints `deedar`'s own text, and `ljos evidence` adds its `at=` lines.
-//! A missing deed keeps `deedar`'s own text.
+//! A missing deed keeps `deedar`'s own text, also when the store path holds the phrase.
 //! `record` with no command, and two words, keep the lines they already print.
 
 ljos_test_boot::harness!();
@@ -42,6 +42,10 @@ fn speak_invalid(world: &World) -> PathBuf {
          word=$2\n\
          if [ \"$DEED_SHIM\" = missing ]; then\n\
            printf 'deedar: deed not found: %s\\n' \"$word\" >&2\n\
+           exit 1\n\
+         fi\n\
+         if [ \"$DEED_SHIM\" = store ]; then\n\
+           printf '%s\\n' 'deedar: store io: open /tmp/invalid deed id: denied' >&2\n\
            exit 1\n\
          fi\n\
          printf 'deedar: invalid deed id: %s\\n' \"$word\" >&2\n\
@@ -165,6 +169,43 @@ fn a_missing_deed_keeps_deedar_not_found() {
 }
 
 #[test]
+fn a_store_path_with_the_phrase_keeps_deedar_text() {
+    let world = World::new();
+    let dir = speak_invalid(&world);
+    for verb in ["evidence", "current"] {
+        let out = ljos_shim(&world, &dir, Some("store"), &[verb, "proj-1a2b"]);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        let err = stderr(&out);
+        assert!(err.contains("deedar failed (exit 1): store io"), "{err}");
+        assert!(!err.contains("is not a deed accession"), "{err}");
+    }
+}
+
+#[test]
+fn a_store_url_with_the_phrase_keeps_unknown_accession() {
+    let world = World::new();
+    let store = world.dir().join("invalid deed id");
+    std::fs::create_dir_all(&store).unwrap();
+    let word = "deed-file-nosuch-v1";
+    for verb in ["evidence", "current"] {
+        let out = world
+            .command(env!("CARGO_BIN_EXE_ljos"))
+            .env("DEEDAR_URL", format!("file://{}", store.display()))
+            .args([verb, word])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("deedar failed (exit 1): unknown accession"),
+            "{err}"
+        );
+        assert!(err.contains(word), "{err}");
+        assert!(!err.contains("is not a deed accession"), "{err}");
+    }
+}
+
+#[test]
 fn a_missing_accession_on_the_pinned_deedar_is_not_rewritten() {
     let world = World::new();
     let word = "deed-file-nosuch-v1";
@@ -249,4 +290,13 @@ fn the_helper_rewrites_an_invalid_deed_id_only() {
     assert!(got
         .to_string()
         .starts_with("evidence: -show is not a deed accession"));
+
+    for line in [
+        "deedar failed (exit 1): unknown accession proj-1a2b; \
+         `deedar --url file:///tmp/invalid deed id list`",
+        "deedar failed (exit 1): store io: open /tmp/invalid deed id/store: permission denied",
+    ] {
+        let got = ljos_cli::deed_id_refusal("current", "proj-1a2b", anyhow::anyhow!("{line}"));
+        assert_eq!(format!("{got:#}"), line);
+    }
 }

@@ -34658,17 +34658,31 @@ pub fn deed_token(raw: &str) -> String {
 /// The line a seat gets when `deedar` refuses `word` as a deed id.
 ///
 /// The text names `verb`, the word as it was typed, and `ljos deed ISSUE`.
-/// `deedar` marks that case with the phrase `invalid deed id`.
+/// `deedar` marks that case by starting its reason with `invalid deed id`.
 /// Pinned `deedar` 0.8.1 says `unknown accession` for an unmatched word,
 /// so the helper leaves that word's error alone.
-/// Any other error is returned unchanged.
+/// Any other error is returned unchanged, also when the store URL or the
+/// word carries the phrase somewhere else in the line.
 #[must_use]
 pub fn deed_id_refusal(verb: &str, word: &str, err: anyhow::Error) -> anyhow::Error {
-    if format!("{err:#}").contains("invalid deed id") {
+    if names_invalid_deed_id(&err) {
         anyhow::Error::msg(deed_id_refusal_line(verb, word))
     } else {
         err
     }
+}
+
+/// Whether one link of `err` is `deedar`'s own `invalid deed id` reason,
+/// bare or after the `deedar failed (exit N): ` that [`run_captured`] adds.
+fn names_invalid_deed_id(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        let why = text
+            .strip_prefix("deedar failed (")
+            .and_then(|rest| rest.split_once("): "))
+            .map_or(text.as_str(), |(_, why)| why);
+        why.starts_with("invalid deed id")
+    })
 }
 
 fn deed_id_refusal_line(verb: &str, word: &str) -> String {
