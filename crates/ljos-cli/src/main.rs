@@ -4932,7 +4932,18 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
         }
     }
     let shown = flag_shown(typed);
-    let near = closest(&stem, &names);
+    // After a flag that takes no dash word, a word that starts with two
+    // dashes and is no flag of the verb gets the unknown-flag line, even
+    // one close to a real flag. The closest arm would repeat the command
+    // without the value, so `near` is none.
+    let near =
+        if args.iter().position(|arg| arg == typed).is_some_and(|at| {
+            long_value_before(at, args, &here).is_some_and(|(_, no_dash)| no_dash)
+        }) {
+            None
+        } else {
+            closest(&stem, &names)
+        };
     // `--hello` is two edits from `--help`, so that closest line would hide this one.
     // A flag closer than `help` keeps the closest line.
     if matches!(near, None | Some("help")) {
@@ -4983,22 +4994,11 @@ fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<St
     dash_value_line_at(at, args, here)
 }
 
-/// Flags whose value never starts with two dashes.
-/// A dash word after one of them is a value left out, not a value to join.
-const NO_DASH_WORD: &[&str] = &[
-    "--priority",
-    "--type",
-    "--kind",
-    "--quorum",
-    "--deadline",
-    "--limit",
-];
-
-/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
-/// A flag in [`NO_DASH_WORD`] gets no line. Its value is a count, a time, a
-/// priority or a short set, and none of those starts with two dashes.
-/// The caller then keeps clap's error, or the unknown-flag line.
-fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+/// The long flag just before the word at `at`, when that flag takes the next
+/// word and no earlier word is `--`.
+/// The bool is true when the flag takes no dash word.
+/// `None` when the word at `at` does not follow such a flag.
+fn long_value_before(at: usize, args: &[String], here: &UsageWords) -> Option<(String, bool)> {
     let typed = args.get(at)?;
     if !typed.starts_with("--") {
         return None;
@@ -5011,9 +5011,24 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
     if !takes_next || !flag.starts_with("--") {
         return None;
     }
-    if NO_DASH_WORD.contains(&flag_name(flag)) {
+    let no_dash = here
+        .no_dash_flags
+        .iter()
+        .any(|name| name == flag_name(flag));
+    Some((shown, no_dash))
+}
+
+/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+/// A flag that takes no dash word gets no line. After it, a word that starts
+/// with two dashes and is no flag of the verb gets the unknown-flag line,
+/// even a word close to a real flag.
+/// A switch after it keeps clap's missing-value error.
+fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+    let (shown, no_dash) = long_value_before(at, args, here)?;
+    if no_dash {
         return None;
     }
+    let typed = args.get(at)?;
     Some(format!(
         "ljos: {} read {typed} as a flag, so write `{shown}={typed}` to give {shown} that value.",
         here.at.join(" ")
@@ -5028,10 +5043,12 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
 /// error stays.
 /// So does a flag with a value of its own, as in
 /// `ljos file --priority --body text title`: the value was left out.
-/// A switch after a flag in [`NO_DASH_WORD`], as in
-/// `ljos file --priority --json title` or `ljos list --limit --json`, is
-/// the same: [`dash_value_line_at`] builds no joined form, so clap's error
-/// stays.
+/// A switch after a flag that takes no dash word, as in
+/// `ljos file --priority --json title` or `ljos list --limit --json`, keeps
+/// clap's error: [`dash_value_line_at`] builds no joined form.
+/// A word that starts with two dashes and is no flag of the verb is not this
+/// case. [`flag_sentence_with`] prints the unknown-flag line for it, even
+/// when the word is close to a real flag.
 fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
     let named = named.split_whitespace().next()?;
@@ -5286,6 +5303,10 @@ struct UsageWords {
     flags: Vec<String>,
     /// The flag spellings that take a value, as `--parent` or `-p`.
     value_flags: Vec<String>,
+    /// The flag spellings that take no joined form: those whose parser reads
+    /// a number, and the four in [`LEFT_OUT_FLAGS`], where a value left out
+    /// is likelier than a value that starts with two dashes.
+    no_dash_flags: Vec<String>,
     /// How many words the verb takes by place.
     slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
@@ -5322,6 +5343,7 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         commands: child_names(&cmd),
         flags: flag_spellings(&cmd),
         value_flags: value_flag_spellings(&cmd),
+        no_dash_flags: no_dash_flag_spellings(&cmd),
         slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
@@ -5444,6 +5466,62 @@ fn flag_spellings(cmd: &clap::Command) -> Vec<String> {
 /// The spellings of the flags that take a value.
 fn value_flag_spellings(cmd: &clap::Command) -> Vec<String> {
     spellings_where(cmd, |arg| arg.get_action().takes_values())
+}
+
+/// Text flags kept with the numeric parsers.
+/// A value left out is likelier than a value that starts with two dashes.
+/// `--priority` is a letter. `--type` and `--kind` are text, and so is
+/// `--deadline`.
+const LEFT_OUT_FLAGS: &[&str] = &["--priority", "--type", "--kind", "--deadline"];
+
+/// Spellings of the flags that take a value and take no dash word.
+/// A numeric parser is one of those flags. [`LEFT_OUT_FLAGS`] names the rest.
+fn no_dash_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && (parser_reads_a_number(arg) || left_out_flag(arg))
+    })
+}
+
+fn left_out_flag(arg: &clap::Arg) -> bool {
+    if let Some(long) = arg.get_long() {
+        let spelling = format!("--{long}");
+        if LEFT_OUT_FLAGS.contains(&spelling.as_str()) {
+            return true;
+        }
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            let spelling = format!("--{alias}");
+            if LEFT_OUT_FLAGS.contains(&spelling.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the value parser's type is a number.
+fn parser_reads_a_number(arg: &clap::Arg) -> bool {
+    let id = arg.get_value_parser().type_id();
+    numeric_type_ids().iter().any(|want| id == *want)
+}
+
+fn numeric_type_ids() -> [std::any::TypeId; 12] {
+    use std::any::TypeId;
+    [
+        TypeId::of::<u8>(),
+        TypeId::of::<u16>(),
+        TypeId::of::<u32>(),
+        TypeId::of::<u64>(),
+        TypeId::of::<usize>(),
+        TypeId::of::<i8>(),
+        TypeId::of::<i16>(),
+        TypeId::of::<i32>(),
+        TypeId::of::<i64>(),
+        TypeId::of::<isize>(),
+        TypeId::of::<f32>(),
+        TypeId::of::<f64>(),
+    ]
 }
 
 fn spellings_where(cmd: &clap::Command, keep: impl Fn(&clap::Arg) -> bool) -> Vec<String> {
@@ -13781,6 +13859,84 @@ mod usage_hint {
             "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
         ] {
             assert_eq!(listing_sentence(word), None, "{word}");
+        }
+    }
+
+    /// Each numeric parser, and the text flags a value is likelier left out
+    /// of, is read from the clap command.
+    /// `--tags`, `--parent`, `--body` and `--seat` are not in that list.
+    #[test]
+    fn the_no_dash_list_is_read_from_the_clap_parsers() {
+        let _env_read = crate::test_env_read_lock();
+        let has: &[(&[&str], &[&str])] = &[
+            (&["list"], &["--limit"]),
+            (&["search"], &["--limit", "--min-score"]),
+            (&["wake"], &["--timeout"]),
+            (&["mesh", "up"], &["--socks-port"]),
+            (&["memories", "prune"], &["--days"]),
+            (&["claims"], &["--days"]),
+            (&["release"], &["--days"]),
+            (&["flow"], &["--window"]),
+            (&["schedule"], &["--workers"]),
+            (&["hook"], &["--limit", "--budget-tokens"]),
+            (&["tracker", "log"], &["--limit"]),
+            (
+                &["file"],
+                &["--quorum", "--priority", "--type", "--deadline"],
+            ),
+            (&["consensus"], &["--quorum", "--deadline"]),
+            (&["note"], &["--kind"]),
+            (&["vote"], &["--confidence"]),
+            (&["finish"], &["--beta", "--gen"]),
+            (&["learn"], &["--beta", "--share"]),
+            (&["calibrate"], &["--rounds", "--splits"]),
+            (&["complete"], &["--gen"]),
+            (&["claim"], &["--slack"]),
+            (&["persona"], &["--anchor"]),
+            (&["panel"], &["--designers"]),
+            (&["handover"], &["--since-size"]),
+            (&["table"], &["--version"]),
+            (&["supervise"], &["--max-restarts", "--window", "--at"]),
+        ];
+        let absent: &[(&[&str], &[&str])] = &[
+            (&["file"], &["--tags", "--parent", "--body"]),
+            (&["log"], &["--seat"]),
+            (&["mesh", "pull"], &["--seat"]),
+            (&["mesh", "push"], &["--seat"]),
+            (&["proposals"], &["--seat"]),
+            (&["memories", "list"], &["--seat"]),
+            (&["memories", "review"], &["--seat"]),
+            (&["memories", "tui"], &["--seat"]),
+            (&["bump-plan"], &["--parent"]),
+        ];
+        let words = |path: &[&str]| {
+            path.iter()
+                .map(|word| (*word).to_string())
+                .collect::<Vec<_>>()
+        };
+        for (path, flags) in has {
+            let here = words_at(&words(path));
+            for flag in *flags {
+                assert!(
+                    here.no_dash_flags.iter().any(|name| name == *flag),
+                    "{path:?} missing {flag}: {:?}",
+                    here.no_dash_flags
+                );
+            }
+        }
+        for (path, flags) in absent {
+            let here = words_at(&words(path));
+            for flag in *flags {
+                assert!(
+                    here.flags.iter().any(|name| name == *flag),
+                    "{path:?} has no {flag}"
+                );
+                assert!(
+                    !here.no_dash_flags.iter().any(|name| name == *flag),
+                    "{path:?} includes {flag}: {:?}",
+                    here.no_dash_flags
+                );
+            }
         }
     }
 }
