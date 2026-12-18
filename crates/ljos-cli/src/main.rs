@@ -4581,7 +4581,7 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     });
     match picked {
         Some(name) => {
-            let rewritten = rewrite_arg(args, typed, &name, &here.at);
+            let rewritten = rewrite_arg(args, typed, &name, &here);
             let word = spaced_word(typed);
             if rewritten.split(' ').any(|word| word == "--") && !line_parses(&rewritten) {
                 // A `--` before the command makes clap read it as a value.
@@ -4965,9 +4965,9 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
                         }
                     })
                     .collect();
-                rewrite_arg(&plain, flag_name(typed), flag, &here.at)
+                rewrite_arg(&plain, flag_name(typed), flag, &here)
             } else {
-                rewrite_arg(args, typed, flag, &here.at)
+                rewrite_arg(args, typed, flag, &here)
             };
             format!(
                 "ljos: {where_} has no flag {shown}, and the closest is {flag}, so run `{rewritten}`."
@@ -5098,14 +5098,15 @@ fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
         .filter(|name| options.iter().any(|have| have == *name))
         .map(str::to_string)
         .or_else(|| closest(&typed, &options).map(str::to_string));
+    let here = words_at(&path);
     let line = match picked {
         Some(name) => {
-            let rewritten = rewrite_arg(args, &typed, &name, &path);
+            let rewritten = rewrite_arg(args, &typed, &name, &here);
             let word = spaced_word(&typed);
             format!("ljos: no shell{word}, and the closest is {name}, so run `{rewritten}`.")
         }
         None => {
-            let rewritten = rewrite_arg(args, &typed, "bash", &path);
+            let rewritten = rewrite_arg(args, &typed, "bash", &here);
             format!("ljos: that is not a shell, so run `{rewritten}`.")
         }
     };
@@ -5709,7 +5710,10 @@ fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
 /// The command with `from` swapped for `to`. Every other word the person
 /// typed is kept only when it is a command word or a flag name. A value
 /// stays out of the line, since it may be private.
-fn rewrite_arg(args: &[String], from: &str, to: &str, known: &[String]) -> String {
+/// A short word with more than one letter is shown as [`flag_word`] shows
+/// it, so `-n5` stays `-n<value>` and `-qp` keeps its `p`.
+fn rewrite_arg(args: &[String], from: &str, to: &str, here: &UsageWords) -> String {
+    let known = &here.at;
     let mut words = vec!["ljos".to_string()];
     let mut replaced = false;
     let mut literal = false;
@@ -5725,13 +5729,20 @@ fn rewrite_arg(args: &[String], from: &str, to: &str, known: &[String]) -> Strin
             literal = true;
             words.push(arg.clone());
         } else if arg.starts_with('-') {
-            let name = flag_shown(arg);
-            let value = arg.contains('=');
-            words.push(if value {
-                format!("{name}=<value>")
-            } else {
-                name
-            });
+            let short = (!arg.starts_with("--") && arg.chars().count() > 2)
+                .then(|| flag_word(arg, here))
+                .flatten();
+            words.push(short.map_or_else(
+                || {
+                    let name = flag_shown(arg);
+                    if arg.contains('=') {
+                        format!("{name}=<value>")
+                    } else {
+                        name
+                    }
+                },
+                |(shown, _)| shown,
+            ));
         } else if known.contains(arg) || arg == to {
             words.push(shell_word(arg));
         } else {

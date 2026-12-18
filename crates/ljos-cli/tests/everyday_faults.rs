@@ -2017,6 +2017,7 @@ fn a_switch_after_a_short_no_dash_flag_keeps_clap() {
 /// A short flag that does take a dash word still names the closest flag.
 /// A value joined onto a short no-dash flag was supplied, so the closest
 /// line stays for the word after it.
+/// The line keeps that value as `<value>`, so it does not drop the count.
 #[test]
 fn a_short_flag_that_takes_a_dash_word_keeps_the_closest_line() {
     let home = Home::new();
@@ -2029,12 +2030,39 @@ fn a_short_flag_that_takes_a_dash_word_keeps_the_closest_line() {
         (
             &["list", "-n5", "--hello"],
             "ljos: list has no flag --hello, and the closest is --help, \
-             so run `ljos list -n --help`.",
+             so run `ljos list -n<value> --help`.",
         ),
         (
             &["file", "-p", "demo", "-t5", "--hello", "t"],
             "ljos: file has no flag --hello, and the closest is --help, \
-             so run `ljos file -p <value> -t --help <value>`.",
+             so run `ljos file -p <value> -t<value> --help <value>`.",
+        ),
+    ];
+    for (args, line) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+    }
+}
+
+/// A closest-flag line keeps every letter of a short cluster it repeats.
+/// `-qp demo` stays `-qp <value>`, and a value joined with `=` stays
+/// `-p=<value>`.
+#[test]
+fn a_closest_line_keeps_a_short_cluster_whole() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["file", "-qp", "demo", "--bodi", "x", "t"],
+            "ljos: file has no flag --bodi, and the closest is --body, \
+             so run `ljos file -qp <value> --body <value>`.",
+        ),
+        (
+            &["file", "-p=demo", "--bodi", "x", "t"],
+            "ljos: file has no flag --bodi, and the closest is --body, \
+             so run `ljos file -p=<value> --body <value>`.",
         ),
     ];
     for (args, line) in rows {
