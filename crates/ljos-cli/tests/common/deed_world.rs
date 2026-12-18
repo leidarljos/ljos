@@ -247,6 +247,18 @@ pub fn stderr(out: &Output) -> String {
 /// Send `calls` to `ljos-mcp` with every tool listed, and return the
 /// answers by id.
 pub fn mcp(world: &World, calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    mcp_with_path(world, calls, None)
+}
+
+/// [`mcp`] with `front` ahead of the `ljos` directory on `PATH`.
+///
+/// A `vissue` shim placed there reads `VISSUE_RAN_MARKER` and writes
+/// `vissue-ran` in the world directory.
+pub fn mcp_with_path(
+    world: &World,
+    calls: &[serde_json::Value],
+    front: Option<&Path>,
+) -> Vec<serde_json::Value> {
     use std::io::Write as _;
     let mut lines = vec![
         serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -256,16 +268,25 @@ pub fn mcp(world: &World, calls: &[serde_json::Value]) -> Vec<serde_json::Value>
     ];
     lines.extend(calls.iter().cloned());
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_ljos"));
-    let path = format!("{}:{}", bin.parent().unwrap().display(), world.path);
-    let mut child = world
-        .command(env!("CARGO_BIN_EXE_ljos-mcp"))
-        .env("PATH", path)
+    let path = match front {
+        Some(dir) => format!(
+            "{}:{}:{}",
+            dir.display(),
+            bin.parent().unwrap().display(),
+            world.path
+        ),
+        None => format!("{}:{}", bin.parent().unwrap().display(), world.path),
+    };
+    let mut cmd = world.command(env!("CARGO_BIN_EXE_ljos-mcp"));
+    cmd.env("PATH", &path)
         .env("LJOS_MCP_TOOLS", "all")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if front.is_some() {
+        cmd.env("VISSUE_RAN_MARKER", world.dir().join("vissue-ran"));
+    }
+    let mut child = cmd.spawn().unwrap();
     let pid = child.id();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(120));

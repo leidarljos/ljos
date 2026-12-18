@@ -1798,7 +1798,7 @@ enum Cmd {
         #[arg(long, conflicts_with = "from")]
         encrypt: bool,
         /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
-        /// Needs vissue 0.26.0 or later.
+        /// Needs `--encrypt`. Needs vissue 0.26.0 or later.
         #[arg(
             long,
             value_name = "NAME",
@@ -5181,32 +5181,87 @@ fn group_flag_before_separator(args: &[String]) -> Option<String> {
     None
 }
 
-/// `--scope` on `file` with no `--encrypt`.
+/// `--scope` on `file` before a bare `--`.
 ///
-/// `--encrypt` alone stays valid. A word after `--` is a title, not a flag.
-fn scope_without_encrypt(args: &[String]) -> bool {
-    let mut saw_scope = false;
-    let mut saw_encrypt = false;
+/// clap's missing list names `--encrypt`, not the flag that required it.
+/// A word after `--` is a title, not a flag.
+fn file_saw_scope(args: &[String]) -> bool {
+    if command_path_head(args) != "file" {
+        return false;
+    }
     for arg in args {
         if arg == "--" {
-            break;
+            return false;
         }
         let name = arg.split('=').next().unwrap_or(arg.as_str());
         if name == "--scope" {
-            saw_scope = true;
-        } else if name == "--encrypt" {
-            saw_encrypt = true;
+            return true;
         }
     }
-    saw_scope && !saw_encrypt && command_path_head(args) == "file"
+    false
+}
+
+/// The first word of a clap missing-argument name, such as `--deadline`.
+fn flag_token(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+/// The clause for a missing name other than `--encrypt`.
+///
+/// `--deadline` and `--quorum` name the flag that required them. Any other
+/// name is printed as clap spelled it, so it is not dropped.
+fn other_need(name: &str) -> String {
+    match flag_token(name) {
+        "--deadline" => "--quorum needs --deadline".to_string(),
+        "--quorum" => "--deadline needs --quorum".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Join requirement clauses. Two clauses take a comma before `and`.
+fn and_clauses(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one}, and {two}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+/// One line when `file` was given `--scope` and `--encrypt` is missing.
+///
+/// `--encrypt` alone stays `ljos file: --scope needs --encrypt.`.
+/// Each other missing name is named on that same line.
+fn scope_gap_line(args: &[String], names: &[String]) -> Option<String> {
+    if !file_saw_scope(args) {
+        return None;
+    }
+    let mut saw_encrypt = false;
+    let mut others = Vec::new();
+    for name in names {
+        if flag_token(name) == "--encrypt" {
+            saw_encrypt = true;
+        } else {
+            others.push(other_need(name));
+        }
+    }
+    if !saw_encrypt {
+        return None;
+    }
+    if others.is_empty() {
+        return Some("ljos file: --scope needs --encrypt.".to_string());
+    }
+    let mut clauses = Vec::with_capacity(others.len() + 1);
+    clauses.push("--scope needs --encrypt".to_string());
+    clauses.extend(others);
+    Some(format!("ljos file: {}.", and_clauses(&clauses)))
 }
 
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     use clap::error::ContextKind;
-    // clap's line names only the missing `--encrypt`. This one names both
-    // flags and is ljos's refusal, printed before vissue runs.
-    if scope_without_encrypt(args) {
-        return Some("ljos file: --scope needs --encrypt.".to_string());
+    let names = context_list(err, ContextKind::InvalidArg);
+    if let Some(line) = scope_gap_line(args, &names) {
+        return Some(line);
     }
     let missing = context_one(err, ContextKind::InvalidArg)
         .or_else(|| {

@@ -1289,7 +1289,7 @@ pub struct FileArgs {
     #[serde(default)]
     pub encrypt: bool,
     /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
-    /// Needs vissue 0.26.0 or later.
+    /// A scope needs `encrypt` set. Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub scope: Option<String>,
 }
