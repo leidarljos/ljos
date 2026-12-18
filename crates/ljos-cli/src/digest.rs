@@ -281,7 +281,43 @@ const SINCE_SHAPES: [(&str, usize); 3] = [
     ("%Y-%m-%dT%H:%M:%S", 19),
 ];
 
+/// Whether the day and clock fields of a `--since` value are digits.
+/// The day is four digits, a hyphen, two digits, a hyphen and two digits.
+/// When a clock follows, its hours and minutes are two digits each.
+/// When seconds follow the minutes, they are two digits and at most 59.
+/// The mark between the day and the clock, and any tail, stay unchecked.
+fn since_shape_ok(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let digit = |byte: u8| byte.is_ascii_digit();
+    if bytes.len() < 10
+        || !bytes[0..4].iter().copied().all(digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().copied().all(digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().copied().all(digit)
+    {
+        return false;
+    }
+    if bytes.len() < 16 || bytes.get(13) != Some(&b':') {
+        return true;
+    }
+    if !bytes[11..13].iter().copied().all(digit) || !bytes[14..16].iter().copied().all(digit) {
+        return false;
+    }
+    if bytes.get(16) != Some(&b':') {
+        return true;
+    }
+    if bytes.len() < 19 || !bytes[17..19].iter().copied().all(digit) {
+        return false;
+    }
+    let seconds = (bytes[17] - b'0') * 10 + (bytes[18] - b'0');
+    seconds <= 59
+}
+
 fn since_unix(raw: &str) -> Option<i64> {
+    if !since_shape_ok(raw) {
+        return None;
+    }
     if let Ok(zoned) = chrono::DateTime::parse_from_rfc3339(raw) {
         return Some(zoned.timestamp());
     }
@@ -1605,11 +1641,14 @@ mod tests {
             "last",
             " last ",
             "2026-12-13",
+            "2026-12-03",
             "2026-12-13T09:00",
             "2026-12-13T09:00:00Z",
             "2026-12-13T09:00:30",
+            "2026-12-13T09:00:59",
             "2026-12-13T09:00Z",
             "2026-12-13T09:00:30Z",
+            "2026-12-13T23:59:59Z",
             "2026-12-13T09:00:00-06:00",
             "2026-12-13T09:00:00+02:00",
         ] {
@@ -1633,6 +1672,15 @@ mod tests {
             "2026-12-13t09:00",
             "2026-12-13T09:00:00-0600",
             "2026-12-13T09:00:00+0200",
+            "2026-12- 3",
+            "2026- 1-05",
+            "2026-12-13T 9:00",
+            "2026-12-13T09: 0",
+            "2026-12-13T09:00: 5",
+            "2026-12-13T09:00:60",
+            "2026-12-13T09:00:60Z",
+            "2026-12-13T09:00:60-06:00",
+            "2026-12-13T23:59:60",
         ] {
             assert!(!since_reads(raw), "{raw:?}");
         }
@@ -1670,6 +1718,11 @@ mod tests {
             since_unix("2026-12-13T09:00:00+02:00"),
             Some(utc_at(2026, 12, 13, 7, 0, 0))
         );
+        assert_eq!(
+            since_unix("2026-12-13T09:00:59"),
+            Some(utc_at(2026, 12, 13, 9, 0, 59))
+        );
+        assert_eq!(since_unix("2026-12-03"), Some(utc_at(2026, 12, 3, 0, 0, 0)));
     }
 
     #[test]
@@ -1703,6 +1756,15 @@ mod tests {
             "2026-12-13t09:00",
             "2026-12-13T09:00:00-0600",
             "2026-12-13T09:00:00+0200",
+            "2026-12- 3",
+            "2026- 1-05",
+            "2026-12-13T 9:00",
+            "2026-12-13T09: 0",
+            "2026-12-13T09:00: 5",
+            "2026-12-13T09:00:60",
+            "2026-12-13T09:00:60Z",
+            "2026-12-13T09:00:60-06:00",
+            "2026-12-13T23:59:60",
         ] {
             assert_eq!(since_unix(raw), None, "{raw}");
         }
@@ -1716,6 +1778,13 @@ mod tests {
             Ok(_) => panic!("an offset without seconds was read"),
         };
         assert_eq!(err.to_string(), SINCE_LINE);
+        for raw in ["2026-12- 3", "2026-12-13T09:00:60"] {
+            let err = match parse_since(Some(raw)) {
+                Err(err) => err,
+                Ok(_) => panic!("{raw} was read"),
+            };
+            assert_eq!(err.to_string(), SINCE_LINE, "{raw}");
+        }
         let (window, label, prelude) = parse_since(Some("2026-12-13T09:00:00-06:00")).unwrap();
         assert_eq!(window.start, since_unix("2026-12-13T15:00:00Z"));
         assert_eq!(label.as_deref(), Some("2026-12-13T09:00:00-06:00"));
