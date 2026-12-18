@@ -1799,7 +1799,12 @@ enum Cmd {
         encrypt: bool,
         /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
         /// Needs vissue 0.26.0 or later.
-        #[arg(long, value_name = "NAME", conflicts_with = "from")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with = "from",
+            requires = "encrypt"
+        )]
         scope: Option<String>,
     },
     /// Append `Options: A, B` to an issue. Two or more, separated by commas.
@@ -5176,8 +5181,33 @@ fn group_flag_before_separator(args: &[String]) -> Option<String> {
     None
 }
 
+/// `--scope` on `file` with no `--encrypt`.
+///
+/// `--encrypt` alone stays valid. A word after `--` is a title, not a flag.
+fn scope_without_encrypt(args: &[String]) -> bool {
+    let mut saw_scope = false;
+    let mut saw_encrypt = false;
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        let name = arg.split('=').next().unwrap_or(arg.as_str());
+        if name == "--scope" {
+            saw_scope = true;
+        } else if name == "--encrypt" {
+            saw_encrypt = true;
+        }
+    }
+    saw_scope && !saw_encrypt && command_path_head(args) == "file"
+}
+
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     use clap::error::ContextKind;
+    // clap's line names only the missing `--encrypt`. This one names both
+    // flags and is ljos's refusal, printed before vissue runs.
+    if scope_without_encrypt(args) {
+        return Some("ljos file: --scope needs --encrypt.".to_string());
+    }
     let missing = context_one(err, ContextKind::InvalidArg)
         .or_else(|| {
             context_list(err, ContextKind::InvalidArg)
@@ -13125,8 +13155,8 @@ mod usage_hint {
         let _env_read = crate::test_env_read_lock();
         let plain = "ljos: file got the extra word extra, so run `ljos file --help`.";
         // Each of these conflicts with the title or needs another flag.
-        // The body line would not run with it.
-        let refused = ["--from", "--quorum", "--deadline"];
+        // The body line would not run with it. `--scope` needs `--encrypt`.
+        let refused = ["--from", "--quorum", "--deadline", "--scope"];
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         // A number is a valid quorum, and `--deadline` needs `--quorum`.
         // A word in place of the quorum would not run.
