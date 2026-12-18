@@ -9,8 +9,8 @@
 # claimdag 0.10.0 is the commit sibling-pin names, so the tests and the install
 # run the same claimdag. The 0.10.1 and 0.11.0 tags come after that commit.
 # deedar 0.8.1 is the release at the sibling-pin commit. That commit
-# writes bytes/ and a sources sidecar. v0.8.2 is a later commit, so this
-# row stays on 0.8.1.
+# writes bytes/ and a sources sidecar. v0.8.2 has no published release,
+# so this row stays on 0.8.1 until it has one.
 # Move a line here only together with its line in sibling-pin.
 # This file is the source. Two copies of the list follow it:
 # crates/ljos-cli/release-pin is the whole file, comments included, because

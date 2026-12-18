@@ -111838,7 +111838,7 @@ lesson, due yesterday, seat ada
         let runtime = dir.path().join("run");
         let state = dir.path().join("state");
         let key_path = dir.path().join("host.key");
-        // deedar 0.8.1 answers `host` only after the store directory
+        // deedar 0.7.1 and later answer `host` only after the store directory
         // exists. create makes that directory; this test asks host first.
         for path in [&project, &home, &config, &runtime, &state, &store] {
             std::fs::create_dir_all(path).unwrap();
