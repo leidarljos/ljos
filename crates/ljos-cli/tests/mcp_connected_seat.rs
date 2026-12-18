@@ -1,8 +1,8 @@
 //! A connected seat reaches command policy without a prior tracker claim.
 //!
 //! The guard's verdict does not depend on which seat the call names. A
-//! write on the announced connection keeps that seat. A name the call
-//! made up is still refused on a writer, in one short line.
+//! write keeps the seat the call names, including one the roster does not
+//! list. The roster file is not rewritten.
 
 ljos_test_boot::harness!();
 
@@ -101,8 +101,8 @@ fn the_connected_seat_reaches_policy_without_borrowing_a_historical_holder() {
         "{listed}"
     );
 
-    // The announced connection is the seat for a write. A made-up name is
-    // refused, with the short hint and none of the historical holder ids.
+    // The announced connection is the seat for a write. A name the roster
+    // does not list is accepted too, and the historical holder ids stay out.
     let wrote = call(
         "ljos_claim",
         serde_json::json!({"seat": "connected-runner", "node": "probe-abcd"}),
@@ -115,19 +115,12 @@ fn the_connected_seat_reaches_policy_without_borrowing_a_historical_holder() {
         "ljos_claim",
         serde_json::json!({"seat": "connected-runer", "node": "probe-abcd"}),
     );
-    assert_eq!(missed_write["result"]["isError"], true, "{missed_write}");
     let said = missed_write.to_string();
     assert!(
-        said.contains("no seat named connected-runer"),
-        "{missed_write}"
+        !said.contains("no seat named"),
+        "a fresh name was refused: {missed_write}"
     );
-    assert!(
-        said.contains("Did you mean connected-runner?"),
-        "{missed_write}"
-    );
-    assert!(said.contains("connected-runner-other"), "{missed_write}");
-    assert!(said.contains("reviewer"), "{missed_write}");
-    assert!(said.contains("LJOS_SEAT"), "{missed_write}");
+    assert!(!said.contains("seat-unlisted"), "{missed_write}");
     assert!(!said.contains("01a0dab3"), "{missed_write}");
 
     assert_eq!(

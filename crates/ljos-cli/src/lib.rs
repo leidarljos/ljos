@@ -5309,19 +5309,22 @@ pub fn tracker_known_seats() -> std::collections::BTreeSet<String> {
 /// [`tracker_known_seats`] adds. These are the active seats a protected
 /// push counts.
 pub fn tracker_roster_names() -> Vec<String> {
-    let mut names: Vec<String> = tracker_roster().into_iter().collect();
-    names.sort();
-    names
+    vissue_core::Layout::resolve(None, None)
+        .map(|layout| tracker_roster_names_in(layout.root()))
+        .unwrap_or_default()
+}
+
+/// [`tracker_roster_names`] for the `vissue.toml` at `root`.
+pub(crate) fn tracker_roster_names_in(root: &Path) -> Vec<String> {
+    let mut seats = std::collections::BTreeSet::new();
+    collect_configured_seats(root, &mut seats);
+    seats.into_iter().collect()
 }
 
 /// The tracker's `seats` roster alone, without the past claim holders
 /// [`tracker_known_seats`] adds.
 fn tracker_roster() -> std::collections::BTreeSet<String> {
-    let mut seats = std::collections::BTreeSet::new();
-    if let Ok(layout) = vissue_core::Layout::resolve(None, None) {
-        collect_configured_seats(layout.root(), &mut seats);
-    }
-    seats
+    tracker_roster_names().into_iter().collect()
 }
 
 fn collect_configured_seats(root: &Path, seats: &mut std::collections::BTreeSet<String>) {
@@ -5411,25 +5414,6 @@ fn insert_known_seat(seats: &mut std::collections::BTreeSet<String>, raw: &str) 
     seats.insert(slug);
 }
 
-/// The roster [`resolve_call_seat`] checks. A tracker that names no seats
-/// takes `slug` as the roster for this call, with a note in the book log,
-/// so a start is not a refusal a weak model cannot get past. Nothing is
-/// written: the roster is the person's decision in `vissue.toml`, and a
-/// file a tool call wrote would sit untracked in the checkout and lock
-/// every other seat out of the tracker.
-fn seat_roster(slug: &str) -> std::collections::BTreeSet<String> {
-    let known = tracker_known_seats();
-    if !known.is_empty() {
-        return known;
-    }
-    bookkeep::log_line(&format!(
-        "note: this tracker named no seats; sitting {slug}"
-    ));
-    let mut known = std::collections::BTreeSet::new();
-    known.insert(slug.to_string());
-    known
-}
-
 /// The seat for one tool call, resolved the way the hooks resolve it.
 /// `LJOS_SEAT` in the process or in `~/.config/ljos/env` is the seat.
 /// `VISSUE_AGENT` is the same name from the tracker. A `seat` argument
@@ -5437,26 +5421,17 @@ fn seat_roster(slug: &str) -> std::collections::BTreeSet<String> {
 /// replace that. A different worker named on the call still wins. With
 /// none of those, the call has to pass a seat.
 ///
-/// Only a name the call passed is checked against the tracker's seats,
-/// to catch a typo. A name from the environment was set by the person
-/// or by `ljos onboard`, and is the seat even when no claim names it
-/// yet. A harness id the `seats` roster does not list is that harness's
-/// seat on the roster ([`listed_harness_seat`]), even when an old claim
-/// still names the harness id; with none, the harness's one seat among
-/// the seats the tracker knows, else the harness id itself.
-/// The initialized connection is recognised when it matches the seat
-/// announced at connect, so a write on that connection keeps its seat
-/// when the tracker has only historical holders. A different name still
-/// needs the roster, the harness rule or `LJOS_SEAT`.
-/// A tracker with no `seats` list gains this seat. Each case logs a
-/// note; none is refused.
+/// A name that passes the seat checks is the seat. It does not have to be
+/// listed in `vissue.toml`, announced at connect, or seen by a hook. A
+/// harness id the `seats` roster does not list is that harness's seat on
+/// the roster ([`listed_harness_seat`]). A raw subagent name, an empty
+/// slug, `runner`, or an omitted actor name is the unresolved seat.
 ///
 /// # Errors
 ///
-/// The call passed a name that is neither the announced seat, a harness
-/// id, nor a seat the tracker knows. A missing seat is not an error: the
-/// read runs against every seat, and a write uses the login name, or a
-/// short stable name when that login is missing.
+/// Never. A missing seat is not an error: the read runs against every
+/// seat, and a write uses the login name, or a short stable name when
+/// that login is missing.
 pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     load_seat_env();
     let from_call = arg
@@ -5465,19 +5440,19 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     let named = named_var("LJOS_SEAT")
         .or_else(|| named_var("VISSUE_AGENT"))
         .and_then(|name| seat_resolve::usable(&name));
-    let (raw, from_env, rule) = match (from_call, named.as_deref()) {
+    let (raw, rule) = match (from_call, named.as_deref()) {
         (Some(name), Some(seat))
             if is_harness_name(name)
                 || seat_slug(name) == seat_slug(seat)
                 || canonical_seat_name(name) == canonical_seat_name(seat) =>
         {
-            (seat.to_string(), true, "LJOS_SEAT")
+            (seat.to_string(), "LJOS_SEAT")
         }
-        (Some(name), _) => (name.to_string(), false, "--seat"),
-        (None, Some(seat)) => (seat.to_string(), true, "LJOS_SEAT"),
+        (Some(name), _) => (name.to_string(), "--seat"),
+        (None, Some(seat)) => (seat.to_string(), "LJOS_SEAT"),
         (None, None) => {
             if let Some((seat, rule)) = seat_resolve::named_from_env() {
-                (seat, true, rule)
+                (seat, rule)
             } else {
                 return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
             }
@@ -5494,46 +5469,13 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     if named_slug.is_empty() || named_slug == "runner" || omitted_actor_name(&named_slug) {
         return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
     }
-    // A seat in the configured roster already has an authoritative name.
-    // Only an unlisted seat needs the historical claim holders.
-    let roster = tracker_roster();
-    let known = if roster.contains(&named_slug) {
-        roster
-    } else {
-        seat_roster(&named_slug)
-    };
-    // The initialized connection names its own seat even when this tracker
-    // has only historical holders. A different name still needs the roster.
     let slug = if let Some(seat) = listed_harness_seat(&named_slug) {
         bookkeep::log_line(&format!(
             "note: the roster lists no seat {named_slug}; sitting {seat} for that harness"
         ));
         seat
-    } else if known.contains(&named_slug) {
-        named_slug
-    } else if announced_seat().is_some_and(|seat| seat.seat == named_slug) {
-        bookkeep::log_line(&format!(
-            "note: the tracker lists no seat {named_slug}; sitting it as the seat this server was given"
-        ));
-        named_slug
-    } else if waiting_session_seat(&named_slug) {
-        bookkeep::log_line(&format!(
-            "note: the tracker lists no seat {named_slug}; sitting it as the session the hook saw call this server"
-        ));
-        named_slug
-    } else if is_harness_name(&named_slug) {
-        let seat = harness_seat(&named_slug, &known).unwrap_or_else(|| named_slug.clone());
-        bookkeep::log_line(&format!(
-            "note: the tracker lists no seat {named_slug}; sitting {seat} for that harness"
-        ));
-        seat
-    } else if from_env {
-        bookkeep::log_line(&format!(
-            "note: the tracker lists no seat {named_slug}; sitting it as LJOS_SEAT names it"
-        ));
-        named_slug
     } else {
-        bail!("{}", unknown_seat_error(&named_slug, &known));
+        named_slug
     };
     let (holder, source) = match session_holder(&slug) {
         Some((holder, keys)) => (holder, format!("{rule}; session {keys}")),
@@ -5588,27 +5530,6 @@ fn listed_harness_seat(name: &str) -> Option<String> {
         return None;
     }
     harness_seat(name, &roster)
-}
-
-/// Whether `slug` is the seat a hook recorded with a conversation's MCP
-/// call for a server ([`subagent::waiting_mcp_seats`]): the session under
-/// the family of the runner that ran the hook. A new conversation is on no
-/// roster yet, and its seat is a hash of a session the runner gave the
-/// hook, so a mistyped name does not match.
-fn waiting_session_seat(slug: &str) -> bool {
-    subagent::waiting_mcp_seats()
-        .iter()
-        .any(|seat| seat == slug)
-}
-
-/// What a call that named an unknown seat is told: the name, the seat
-/// it most likely meant and a few others, and the two ways to name it.
-#[must_use]
-pub fn unknown_seat_error(slug: &str, known: &std::collections::BTreeSet<String>) -> String {
-    format!(
-        "no seat named {slug} on this tracker. {} Pass your own seat name, or set LJOS_SEAT in this server's environment",
-        mail::seat_hint(slug, known)
-    )
 }
 
 /// One live session of a harness, taken from the id the runner stamped.
@@ -6023,14 +5944,14 @@ pub fn derived_seat(who: &Seat) -> Option<Derived> {
 
 /// The seat a tracker write (`note`, `claim`, `sitting`, `finish`, `file`,
 /// `deed`) is made under. A seat taken from the login is that seat.
-/// The tracker's roster, when it lists seats, has to name that seat.
-/// `vote` records any name, and the roster check stays off that verb.
+/// Any valid seat may write. A `vissue.toml` that does not read refuses
+/// the write. `vote` records any name, and that check stays off that verb.
 ///
 /// The seat is [`resolve_seat`]'s, the one `ljos seat` prints.
 ///
 /// # Errors
 ///
-/// A seats file is present and does not list this seat.
+/// `vissue.toml` is present and does not read.
 pub fn write_seat(verb: &str) -> Result<Seat> {
     if let (Some(seat), Some(holder)) = (hook_actor(), hook_holder()) {
         if verb != "vote" {
@@ -6049,9 +5970,10 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
     }
     let who = resolve_seat();
     // A seat taken from the process or the login is still the seat that
-    // writes. The tracker roster, when it lists seats, is a separate check.
-    // A write that had no seat is not refused for being missing.
-    // A vote records any name. The roster check stays on the other writes.
+    // writes. A `vissue.toml` that does not read refuses the write. A list
+    // that omits this seat does not. A write that had no seat is not
+    // refused for being missing. A vote records any name, and that check
+    // stays off that verb.
     if verb != "vote" && !who.source.contains("unknown seat") {
         registered_seat(&who.seat)?;
     }
@@ -6096,13 +6018,13 @@ fn seated() -> Option<Seat> {
 /// The name a write under `checked` records for an assignee a caller
 /// passed, already resolved to `assignee`. This seat's own name or holder
 /// is kept. Another name is refused, unless the verb hands work to
-/// another name (`delegates`), and then it has to be a seat the tracker's
-/// `vissue.toml` lists.
+/// another name (`delegates`). A delegated name does not have to be listed
+/// in `vissue.toml`. A file that does not read still refuses it.
 ///
 /// # Errors
 ///
 /// `assignee` is another seat and the verb does not delegate, or
-/// `vissue.toml` does not list it.
+/// `vissue.toml` does not read.
 /// Keep a policy label on `err`. A plain failure is named with `verb`.
 fn keep_policy(verb: &str, err: anyhow::Error) -> anyhow::Error {
     if policy_label::as_policy(&err).is_some() {
@@ -6150,6 +6072,10 @@ pub fn write_assignee(
 ///
 /// Never. The result stays a [`Result`] so callers keep one shape.
 pub fn ballot_voter(_verb: &str, named: Option<&str>) -> Result<String> {
+    ballot_voter_named(None, named)
+}
+
+fn ballot_voter_named(issue: Option<&str>, named: Option<&str>) -> Result<String> {
     let seat = seat_name();
     let Some(name) = named.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(seat);
@@ -6160,7 +6086,7 @@ pub fn ballot_voter(_verb: &str, named: Option<&str>) -> Result<String> {
     if canonical_seat_name(name) == canonical_seat_name(&seat) {
         return Ok(seat);
     }
-    if protected_ballot_name(name) {
+    if protected_ballot_name(issue, name) {
         return Ok(ballot_sig::caster_persona_voter(&seat, name));
     }
     Ok(name.to_string())
@@ -6170,7 +6096,7 @@ pub fn ballot_voter(_verb: &str, named: Option<&str>) -> Result<String> {
 /// here keeps that drawer name, so a later ballot from that name replaces
 /// the row.
 pub fn ballot_voter_on(issue: &str, named: Option<&str>) -> Result<String> {
-    let who = ballot_voter("vote", named)?;
+    let who = ballot_voter_named(Some(issue), named)?;
     let Some(name) = named.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(who);
     };
@@ -6201,7 +6127,7 @@ pub fn ballot_voter_on(issue: &str, named: Option<&str>) -> Result<String> {
 /// Whether `--as name` must not be written as that seat's own ballot.
 /// A standing seat, on the frozen list or by a pin that stood, and the
 /// account that owns this process, are that set.
-fn protected_ballot_name(name: &str) -> bool {
+fn protected_ballot_name(issue: Option<&str>, name: &str) -> bool {
     let slug = canonical_seat_name(name);
     if slug.is_empty() {
         return false;
@@ -6212,11 +6138,18 @@ fn protected_ballot_name(name: &str) -> bool {
     if slot::standing(&slug) {
         return true;
     }
-    match slot::starts() {
+    let root = match issue {
+        Some(issue) => ballot_sig::pin_root_for(issue),
+        None => ballot_sig::env_root(),
+    };
+    let Some(root) = root else {
+        return false;
+    };
+    match slot::starts_in(&root) {
         Ok(Some(starts)) => {
-            let pins = ballot_sig::pins();
+            let pins = ballot_sig::pins_in(&root);
             let key = pins.get(&slug).map(String::as_str);
-            slot::stands(&slug, key, Some(starts.as_slice())).unwrap_or(false)
+            slot::stands_in(&root, &slug, key, Some(starts.as_slice())).unwrap_or(false)
         }
         // Not a git tracker: a name is not protected by pin order.
         Ok(None) => false,
@@ -6226,46 +6159,21 @@ fn protected_ballot_name(name: &str) -> bool {
     }
 }
 
-/// Refuse a tracker write from a seat the tracker's `vissue.toml` does not
-/// list. No `seats` key, as on a fresh tracker, refuses nothing. A list
-/// that names no seat refuses the writes that call this check. `vote`
-/// records any name and does not call it.
+/// Refuse a tracker write when `vissue.toml` does not read. No `seats`
+/// key, an empty list, and a list that does not name this seat all allow
+/// the write. `vote` records any name and does not call this check.
 ///
 /// # Errors
 ///
-/// `vissue.toml` lists seats and `seat` is not one of them, or the file
-/// does not read.
-pub fn registered_seat(seat: &str) -> Result<()> {
-    let slug = canonical_seat_name(seat);
+/// `vissue.toml` is there and does not read: it is not TOML, it is a
+/// dangling symlink, or it cannot be read.
+pub fn registered_seat(_seat: &str) -> Result<()> {
     match seat_roster::seat_list() {
-        seat_roster::SeatList::Absent => Ok(()),
+        seat_roster::SeatList::Absent | seat_roster::SeatList::Listed { .. } => Ok(()),
         seat_roster::SeatList::Broken { why } => Err(policy_label::labelled(
             "seat-unlisted",
             format!("{why}, and no seat may write and nothing was written, so run `ljos doctor`."),
         )),
-        seat_roster::SeatList::Listed { path, seats } => {
-            if seats.contains(&slug) || seats.iter().any(|listed| same_memory_family(listed, &slug))
-            {
-                return Ok(());
-            }
-            if seats.is_empty() {
-                return Err(policy_label::labelled(
-                    "seat-unlisted",
-                    format!(
-                        "{} lists no seat and nothing was written, so run `ljos seat add NAME`.",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(policy_label::labelled(
-                "seat-unlisted",
-                format!(
-                    "no seat named {slug} in {}, which lists {}, and nothing was written, so run `ljos seat add {slug}`.",
-                    path.display(),
-                    seats.into_iter().collect::<Vec<_>>().join(", ")
-                ),
-            ))
-        }
     }
 }
 
@@ -27033,18 +26941,26 @@ fn atom_stored_seat(atom: &Value) -> String {
         .unwrap_or_else(|| atom_tag(atom, "seat:"))
 }
 
-fn same_id_list(left: &[String], right: &[String]) -> bool {
-    let mut left: Vec<&str> = left.iter().map(String::as_str).collect();
-    let mut right: Vec<&str> = right.iter().map(String::as_str).collect();
-    left.sort_unstable();
-    right.sort_unstable();
-    left == right
+/// Whether every id `note` closes is already on `atom`.
+///
+/// packset's `same_claim` dedupes on text, kind, set, pattern, verdict and
+/// identity (including issue) and ignores `supersedes`. The atom it returns
+/// can already list ids the queued row did not name, and it does not set
+/// `duplicate`. An empty queued list matches that pack-owned list. A row
+/// that names an id the stored atom lacks is a different lesson. Order does
+/// not matter.
+fn queued_supersedes_fit(note: &note_queue::Queued, atom: &Value) -> bool {
+    let stored = atom_supersedes(atom);
+    note.supersedes
+        .iter()
+        .all(|id| stored.iter().any(|got| got == id))
 }
 
 /// Whether `atom` is the lesson `note` would post.
 ///
 /// Text, issue and project are not enough: the same trimmed text for
-/// another seat, persona or horizon is a different lesson.
+/// another seat, persona or horizon is a different lesson. `supersedes` on
+/// the stored atom may be a superset of the row's list.
 fn queued_row_is_atom(note: &note_queue::Queued, atom: &Value) -> bool {
     let text = note.text.trim();
     let (peeled, _) = peel_citations(text);
@@ -27096,15 +27012,17 @@ fn queued_row_is_atom(note: &note_queue::Queued, atom: &Value) -> bool {
     if !workspace.is_empty() && workspace != note.workspace.trim() {
         return false;
     }
-    same_id_list(&atom_supersedes(atom), &note.supersedes)
+    queued_supersedes_fit(note, atom)
 }
 
 /// The id of a lesson the pack already stores for this queued row.
 ///
 /// A replay that lost the first answer must not store that same row again.
 /// The same trimmed text with a different seat, home, persona, horizon,
-/// project, issue or supersedes list is posted on its own. A listing that
-/// does not answer is not a miss: the post that follows is what reports that.
+/// project or issue is posted on its own. A stored `supersedes` list that
+/// contains every id the row names, including a row that names none, is
+/// this lesson. A listing that does not answer is not a miss: the post
+/// that follows is what reports that.
 fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> Option<String> {
     if pack_link::clock_left().is_some_and(|left| left < std::time::Duration::from_millis(50)) {
         return None;
@@ -57399,61 +57317,108 @@ fn spawn_background_push(
     // `unreached` and `rejected` match English git and ssh text.
     // `LC_ALL=C` keeps that text in one language, including on a French seat.
     push.env("LC_ALL", "C");
+    let lock_path = tracker_lock_path(dir);
     #[expect(
         clippy::disallowed_methods,
         reason = "opens a path that is not a git hook"
     )]
-    let lock = tracker_lock_path(dir).and_then(|path| {
+    let lock = lock_path.as_ref().and_then(|path| {
+        use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_CLOEXEC)
             .open(path)
             .ok()
     });
-    if let Some(file) = &lock {
-        hold_lock_while_child_runs(&mut push, file.as_raw_fd(), TRACKER_FLOCK_WAIT_SECS);
+    if let (Some(path), Some(file)) = (lock_path.as_ref(), lock.as_ref()) {
+        hold_lock_while_child_runs(&mut push, path, file.as_raw_fd(), TRACKER_FLOCK_WAIT_SECS);
     }
     let spawned = push.spawn();
     drop(lock);
     spawned
 }
 
-/// Make `cmd` run under an exclusive `flock(2)` on `fd`, a descriptor open in
-/// this process until `cmd` is spawned. The process `spawn` returns is the
-/// holder: it exits with the command's status.
-fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, wait_secs: u64) {
+/// Make `cmd` run under an exclusive `flock(2)` on a private open file
+/// description of `lock_path`. `inherited` is the parent's descriptor, open
+/// until `spawn` returns. The process `spawn` returns is the holder: it
+/// exits with the command's status.
+///
+/// The lock is not taken on `inherited`. `flock(2)` stays while any
+/// descriptor of that open file description is open, including one a fork
+/// inherited and has not exec'd yet. The holder reopens `lock_path`, so the
+/// lock dies with the command even if that other descriptor is still open.
+///
+/// `std::path::absolute` resolves `lock_path` before the `CString` is built.
+/// The command's `current_dir` changes directory before `pre_exec`, and a
+/// relative path would then be opened in the child's directory.
+fn hold_lock_while_child_runs(
+    cmd: &mut std::process::Command,
+    lock_path: &Path,
+    inherited: libc::c_int,
+    wait_secs: u64,
+) {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
+    let lock_path = std::path::absolute(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
+    let path = std::ffi::CString::new(lock_path.as_os_str().as_bytes()).ok();
     // SAFETY: `pre_exec` runs in the forked child before exec. The closure
-    // only issues syscalls. `fd` is open in this process until `spawn`
-    // returns, so the child inherits it.
+    // only issues syscalls. `path` is owned by the closure. `inherited` is
+    // open in this process until `spawn` returns, so the child inherits it.
     unsafe {
         cmd.pre_exec(move || {
-            hold_inherited_lock(fd, wait_secs);
+            match path.as_ref() {
+                Some(path) => hold_private_lock(path.as_ptr(), inherited, wait_secs),
+                None => {
+                    libc::close(inherited);
+                }
+            }
             Ok(())
         });
     }
 }
 
-/// Take an exclusive `flock(2)` on `fd`, then fork. The fork returns and goes
-/// on to exec with `fd` closed. This process keeps `fd`, waits for the fork,
-/// and exits with its status, so the lock lasts exactly as long as the
-/// command and no process the command starts can inherit it. After
-/// `wait_secs` without the lock the descriptor is closed and the command
+/// Reopen `path` for a new open file description, take an exclusive
+/// `flock(2)` on that description, and close `inherited` before the command
+/// execs. The fork returns and goes on to exec with the private descriptor
+/// closed. This process keeps it, waits for the fork, and exits with its
+/// status, so the lock lasts exactly as long as the command. After
+/// `wait_secs` without the lock both descriptors are closed and the command
 /// runs unlocked.
 ///
 /// # Safety
 ///
-/// Called after `fork` and before `exec`. It must not allocate. `fd` is a
+/// Called after `fork` and before `exec`. It must not allocate. `path` is a
+/// NUL-terminated path that stays alive for this call. `inherited` is a
 /// descriptor inherited from the parent.
-unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
+unsafe fn hold_private_lock(path: *const libc::c_char, inherited: libc::c_int, wait_secs: u64) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reopens the lock after fork; it does not publish a file"
+    )]
+    let mut private = libc::open(path, libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o644);
+    if private < 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reopens the lock read-only after fork; it does not publish a file"
+        )]
+        let readonly = libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC);
+        private = readonly;
+    }
+    if private < 0 {
+        libc::close(inherited);
+        return;
+    }
     let mut left_ms = wait_secs.saturating_mul(1_000);
     loop {
-        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
-            wait_holding(fd);
+        if libc::flock(private, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            libc::close(inherited);
+            wait_holding(private);
             return;
         }
         if left_ms == 0 {
-            libc::close(fd);
+            libc::close(private);
+            libc::close(inherited);
             return;
         }
         let step = FLOCK_POLL_MS.min(left_ms);
@@ -80089,6 +80054,7 @@ mod tests {
     #[test]
     fn a_helper_the_command_leaves_running_does_not_keep_the_lock() {
         let _env_read = crate::test_env_read_lock();
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ljos-commit.lock");
@@ -80099,8 +80065,13 @@ mod tests {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_CLOEXEC)
             .open(&path)
             .unwrap();
+        // Another holder of this open file description stays open across the
+        // command. A lock taken on it would outlive the exit. The holder
+        // reopens the path, so this copy does not keep the flock.
+        let inherited = file.try_clone().unwrap();
         // The command leaves a child running, as git leaves its credential
         // cache daemon, and exits 7.
         #[expect(
@@ -80110,7 +80081,7 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & exit 7"])
             .stdin(std::process::Stdio::null());
-        hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 5);
+        super::hold_lock_while_child_runs(&mut cmd, &path, file.as_raw_fd(), 5);
         let started = std::time::Instant::now();
         let mut child = cmd.spawn().unwrap();
         drop(file);
@@ -80132,15 +80103,262 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        // A fork another test thread has not exec'd yet still has a copy of
-        // the descriptor of `file`, and a `flock` lock stays while any copy
-        // is open. So the check waits up to 5 s; the helper sleeps for 30 s.
         let fd = again.as_raw_fd();
-        let free = wait_until(std::time::Duration::from_secs(5), || {
-            // SAFETY: flock on a descriptor this test owns.
-            unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 }
-        });
+        // SAFETY: flock on a descriptor this test owns. `inherited` is still
+        // open, and the command's helper is still sleeping.
+        let free = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 };
         assert!(free, "the helper still holds the lock");
+        drop(inherited);
+    }
+
+    /// A relative lock path is absolute before the child runs. `current_dir`
+    /// changes directory before `pre_exec`, so the holder must open the path
+    /// this process meant, not a file of the same name in the child's directory.
+    #[test]
+    fn a_relative_lock_path_is_resolved_before_the_child_chdirs() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let abs_given = std::env::temp_dir().join("ljos-absolute.lock");
+        assert_eq!(std::path::absolute(&abs_given).unwrap(), abs_given);
+        let rel = Path::new("ljos-relative.lock");
+        assert_eq!(
+            std::path::absolute(rel).unwrap(),
+            std::env::current_dir().unwrap().join(rel)
+        );
+        let dotted = Path::new(".").join("ljos-dot-relative.lock");
+        assert_eq!(
+            std::path::absolute(&dotted).unwrap(),
+            std::env::current_dir().unwrap().join(&dotted)
+        );
+
+        let away = tempfile::tempdir().unwrap();
+        let name = format!(
+            "ljos-rel-lock-{}-{}.lock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let rel_lock = PathBuf::from(&name);
+        let abs = std::path::absolute(&rel_lock).unwrap();
+        assert!(abs.is_absolute(), "{abs:?}");
+        assert_eq!(abs, std::env::current_dir().unwrap().join(&rel_lock));
+        let decoy = away.path().join(&name);
+        crate::write_file(&abs, "").unwrap();
+        crate::write_file(&decoy, "").unwrap();
+        struct Stop {
+            file: PathBuf,
+            child: Option<std::process::Child>,
+        }
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let pid = i32::try_from(child.id()).unwrap_or(0);
+                    if pid > 0 {
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_file(&self.file);
+            }
+        }
+        let mut held = Stop {
+            file: abs.clone(),
+            child: None,
+        };
+        let file = std::fs::File::open(&abs).unwrap();
+        let mut cmd = crate::program("sh").unwrap_or_else(|err| panic!("{err}"));
+        cmd.args(["-c", "sleep 60"])
+            .current_dir(away.path())
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        super::hold_lock_while_child_runs(&mut cmd, &rel_lock, file.as_raw_fd(), 5);
+        held.child = Some(cmd.spawn().unwrap());
+        drop(file);
+        let lock_is_free = |path: &Path| {
+            let opened = std::fs::File::open(path).unwrap();
+            let fd = opened.as_raw_fd();
+            let free = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 };
+            if free {
+                unsafe { libc::flock(fd, libc::LOCK_UN) };
+            }
+            free
+        };
+        assert!(
+            wait_until(std::time::Duration::from_secs(2), || !lock_is_free(&abs)),
+            "the holder did not lock {}",
+            abs.display()
+        );
+        assert!(
+            lock_is_free(&decoy),
+            "a relative open after chdir locked {}",
+            decoy.display()
+        );
+    }
+
+    /// A review packet's `VISSUE_ROOT` does not hold the ticket. The vote
+    /// child is pointed at the configured tracker, with routing off only
+    /// once that layout is found. The seat, the agent, and the harness
+    /// session stay on the command.
+    #[test]
+    fn a_packet_root_registers_a_ballot_on_the_configured_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = super::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let packet = dir.path().join("packet");
+        let tasks = tracker.join("Software/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::create_dir_all(packet.join("Packet/reviews")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                tasks.join("issues.org"),
+                "#+TODO: TODO STARTED | DONE CANCELLED\n\n\
+* TODO [#C] Scoped review\n\
+:PROPERTIES:\n\
+:ID:         tasks-6mjp\n\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n",
+            )
+            .unwrap();
+            std::fs::write(packet.join("vissue.toml"), "prefix = \"Packet\"\n").unwrap();
+            std::fs::write(
+                packet.join("Packet/reviews/issues.org"),
+                "#+TODO: TODO | DONE\n\n\
+* TODO [#C] Packet\n\
+:PROPERTIES:\n\
+:ID:         reviews-aaaa\n\
+:END:\n",
+            )
+            .unwrap();
+        }
+        let cfg = dir.path().join("config.toml");
+        let tracker_s = tracker.display().to_string();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let packet_s = packet.display().to_string();
+        let cfg_s = cfg.display().to_string();
+        let _env = HoldEnv::set(&[
+            ("VISSUE_ROOT", packet_s.as_str()),
+            ("ISSUE_ROOT", packet_s.as_str()),
+            ("VISSUE_CONFIG", cfg_s.as_str()),
+            ("VISSUE_PREFIX", "Packet"),
+            ("VISSUE_NO_ROUTE", ""),
+            ("LJOS_IN_REPO", ""),
+            ("VISSUE_IN_REPO", ""),
+            ("LJOS_HARNESS_SESSION", "sess-review-81lq"),
+            ("LJOS_SEAT", "ada"),
+            ("VISSUE_AGENT", "reviewer"),
+        ]);
+
+        let spot = super::issue_spot::find("tasks-6mjp").expect("ticket in the configured tracker");
+        assert_eq!(spot.layout.root(), tracker.as_path());
+        assert_eq!(spot.layout.prefix(), "Software");
+        let pointed = super::issue_spot::route_env(&[
+            "vote",
+            "tasks-6mjp",
+            "--for",
+            "ship",
+            "--used",
+            "none",
+        ]);
+        assert!(pointed
+            .iter()
+            .any(|(k, v)| *k == "VISSUE_ROOT" && v == &tracker_s));
+        assert!(pointed
+            .iter()
+            .any(|(k, v)| *k == "ISSUE_ROOT" && v == &tracker_s));
+        assert!(pointed
+            .iter()
+            .any(|(k, v)| *k == "VISSUE_PREFIX" && v == "Software"));
+        assert!(pointed
+            .iter()
+            .any(|(k, v)| *k == "VISSUE_NO_ROUTE" && v == "1"));
+        assert!(
+            super::issue_spot::route_env(&["vote", "tasks-missing"]).is_empty(),
+            "a missing id does not set VISSUE_NO_ROUTE"
+        );
+
+        let child_env = |cmd: &std::process::Command, key: &str| -> Option<String> {
+            let key = std::ffi::OsStr::new(key);
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "builds a command that is not started"
+        )]
+        let mut cmd = std::process::Command::new("vissue");
+        cmd.env("LJOS_SEAT", "ada");
+        cmd.env("VISSUE_AGENT", "reviewer");
+        cmd.env("LJOS_HARNESS_SESSION", "sess-review-81lq");
+        super::bind_connection_env(&mut cmd);
+        super::route_vissue(
+            &mut cmd,
+            "vissue",
+            &["vote", "tasks-6mjp", "--for", "ship", "--used", "none"],
+        );
+        assert_eq!(
+            child_env(&cmd, "VISSUE_ROOT").as_deref(),
+            Some(tracker_s.as_str())
+        );
+        assert_eq!(
+            child_env(&cmd, "ISSUE_ROOT").as_deref(),
+            Some(tracker_s.as_str())
+        );
+        assert_eq!(
+            child_env(&cmd, "VISSUE_PREFIX").as_deref(),
+            Some("Software")
+        );
+        assert_eq!(child_env(&cmd, "VISSUE_NO_ROUTE").as_deref(), Some("1"));
+        assert_eq!(child_env(&cmd, "LJOS_SEAT").as_deref(), Some("ada"));
+        assert_eq!(child_env(&cmd, "VISSUE_AGENT").as_deref(), Some("reviewer"));
+        assert_eq!(
+            child_env(&cmd, "LJOS_HARNESS_SESSION").as_deref(),
+            Some("sess-review-81lq")
+        );
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "builds a command that is not started"
+        )]
+        let mut miss = std::process::Command::new("vissue");
+        miss.env("LJOS_SEAT", "ada");
+        miss.env("VISSUE_AGENT", "reviewer");
+        miss.env("LJOS_HARNESS_SESSION", "sess-review-81lq");
+        super::bind_connection_env(&mut miss);
+        super::route_vissue(
+            &mut miss,
+            "vissue",
+            &["vote", "tasks-missing", "--for", "ship"],
+        );
+        assert!(child_env(&miss, "VISSUE_NO_ROUTE").is_none());
+        assert_eq!(child_env(&miss, "LJOS_SEAT").as_deref(), Some("ada"));
+        assert_eq!(
+            child_env(&miss, "VISSUE_AGENT").as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            child_env(&miss, "LJOS_HARNESS_SESSION").as_deref(),
+            Some("sess-review-81lq")
+        );
     }
 
     #[test]
@@ -85917,17 +86135,24 @@ mod tests {
         let id = "5ba65bcd-6c2a-4eb0-812b-d9cf49bd175a";
         let seat = session_seat_name("cursor", id);
         std::env::set_var("GROK_HOOK_EVENT", "pre_tool_use");
-        assert!(!waiting_session_seat(&seat), "no call is waiting yet");
+        assert!(
+            !subagent::waiting_mcp_seats()
+                .iter()
+                .any(|name| name == &seat),
+            "no call is waiting yet"
+        );
         let payload = format!(
             r#"{{"hook_event_name":"PreToolUse","session_id":"{id}","tool_name":"ljos__ljos_note","tool_use_id":"0_tool_1cc4d9fe","tool_input":{{"issue":"proj-aaaa","text":"x","seat":"{seat}"}}}}"#
         );
         subagent::note_hook_call(&payload, "PreToolUse");
-        assert!(waiting_session_seat(&seat));
-        assert!(!waiting_session_seat("cursor-zzzzzzzzzz"));
-        assert!(!waiting_session_seat(&session_seat_name(
-            "cursor",
-            "another-0000-4000-8000-000000000001"
-        )));
+        let waiting = subagent::waiting_mcp_seats();
+        assert!(
+            waiting.iter().any(|name| name == &seat),
+            "the hook's seat is waiting: {waiting:?}"
+        );
+        assert!(!waiting.iter().any(|name| name == "cursor-zzzzzzzzzz"));
+        let other = session_seat_name("cursor", "another-0000-4000-8000-000000000001");
+        assert!(!waiting.iter().any(|name| name == &other));
         std::env::remove_var("GROK_HOOK_EVENT");
     }
 
@@ -93363,6 +93588,133 @@ lesson, due yesterday, seat ada
             panic!("{done:?}");
         };
         assert_eq!(std::fs::read_to_string(&aside.path).unwrap(), new);
+    }
+
+    /// packset returns the atom it already stored, with its own `supersedes`
+    /// list and without `duplicate`. A queued lesson whose list is a subset
+    /// is that atom, so the row is not "not this queued lesson" and the
+    /// drain keeps it. Text, issue, kind, seat, horizon, persona, project,
+    /// home and set still have to match. `pattern` and `verdict` are claim
+    /// keys packset may carry; a lesson row does not, so they do not split
+    /// the match.
+    #[test]
+    fn a_queued_lesson_matches_when_stored_supersedes_is_a_superset() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "The shelf cools before the door opens.";
+        let row = |supersedes: &[&str]| crate::note_queue::Queued {
+            issue: "ljos-87uf".into(),
+            text: text.into(),
+            workspace: "seat".into(),
+            at: 1,
+            kind: "lesson".into(),
+            supersedes: supersedes.iter().copied().map(str::to_string).collect(),
+            seat: "ada".into(),
+            home: "/mem/a".into(),
+            project: "ljos".into(),
+            persona: String::new(),
+            transient: false,
+            valid_from: String::new(),
+            valid_to: String::new(),
+            body: serde_json::Value::Null,
+            next_retry_at: None,
+            wait_count: 0,
+        };
+        let atom = |text: &str, issue: &str, kind: &str, supersedes: &[&str]| {
+            serde_json::json!({
+                "id": "atom-stored",
+                "kind": kind,
+                "text": text,
+                "issue": issue,
+                "workspace": "seat",
+                "entities": ["horizon:standing", "project:ljos", "seat:ada"],
+                "source": {"seat": "ada", "home": "/mem/a"},
+                "supersedes": supersedes,
+            })
+        };
+
+        let empty = row(&[]);
+        let packed = atom(text, "ljos-87uf", "lesson", &["abc123"]);
+        assert!(super::queued_row_is_atom(&empty, &packed));
+        assert!(
+            !super::returned_atom_is_other(&empty, &packed),
+            "an empty queued supersedes list is this stored lesson, so the queue drains it"
+        );
+
+        let names_a = row(&["a"]);
+        let superset = atom(text, "ljos-87uf", "lesson", &["b", "a"]);
+        assert!(super::queued_row_is_atom(&names_a, &superset));
+        assert!(!super::returned_atom_is_other(&names_a, &superset));
+        let reversed = row(&["b", "a"]);
+        assert!(super::queued_row_is_atom(&reversed, &superset));
+        let missing = atom(text, "ljos-87uf", "lesson", &["b"]);
+        assert!(!super::queued_row_is_atom(&names_a, &missing));
+        assert!(super::returned_atom_is_other(&names_a, &missing));
+        let line = super::other_atom_line(&missing);
+        assert!(line.contains("not this queued lesson"), "{line}");
+
+        let mut with_pattern = superset.clone();
+        with_pattern["pattern"] = serde_json::json!("ask pack: cloud");
+        with_pattern["verdict"] = serde_json::json!("allow");
+        assert!(super::queued_row_is_atom(&names_a, &with_pattern));
+
+        for (label, other) in [
+            (
+                "text",
+                atom(
+                    "The cone bends when the shelf is hot.",
+                    "ljos-87uf",
+                    "lesson",
+                    &["a"],
+                ),
+            ),
+            ("issue", atom(text, "ljos-other", "lesson", &["a"])),
+            ("kind", atom(text, "ljos-87uf", "preference", &["a"])),
+        ] {
+            assert!(
+                !super::queued_row_is_atom(&names_a, &other),
+                "{label} must not match"
+            );
+            assert!(
+                super::returned_atom_is_other(&names_a, &other),
+                "{label} must stay queued"
+            );
+            assert!(
+                super::other_atom_line(&other).contains("not this queued lesson"),
+                "{label}"
+            );
+        }
+
+        let mut other_seat = superset.clone();
+        other_seat["source"]["seat"] = serde_json::json!("bea");
+        assert!(!super::queued_row_is_atom(&names_a, &other_seat));
+        let mut other_home = superset.clone();
+        other_home["source"]["home"] = serde_json::json!("/mem/b");
+        assert!(!super::queued_row_is_atom(&names_a, &other_home));
+        let mut other_project = superset.clone();
+        other_project["entities"] =
+            serde_json::json!(["horizon:standing", "project:other", "seat:ada"]);
+        assert!(!super::queued_row_is_atom(&names_a, &other_project));
+        let mut other_horizon = superset.clone();
+        other_horizon["entities"] =
+            serde_json::json!(["horizon:transient", "project:ljos", "seat:ada"]);
+        assert!(!super::queued_row_is_atom(&names_a, &other_horizon));
+        let mut other_persona = superset.clone();
+        other_persona["entities"] = serde_json::json!([
+            "horizon:standing",
+            "project:ljos",
+            "seat:ada",
+            "persona:bea"
+        ]);
+        let mut named = names_a.clone();
+        named.persona = "ada".into();
+        assert!(!super::queued_row_is_atom(&named, &other_persona));
+        let mut with_set = names_a.clone();
+        with_set.body = serde_json::json!({"set": "persona.ada"});
+        let mut other_set = superset.clone();
+        other_set["set"] = serde_json::json!("persona.bea");
+        assert!(!super::queued_row_is_atom(&with_set, &other_set));
+        other_set["set"] = serde_json::json!("persona.ada");
+        assert!(super::queued_row_is_atom(&with_set, &other_set));
     }
 
     /// A lesson queued while the pack is down still names the atom it closes.

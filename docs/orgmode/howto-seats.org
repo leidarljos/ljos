@@ -3,8 +3,9 @@
 #+options: toc:nil num:nil
 
 The tracker's =vissue.toml= lists the seats. =ljos seat add NAME= writes the row,
-so nobody edits the file by hand. With no list, any seat can write. The first
-=seat add= starts the list, and a seat that is not on it cannot write.
+so nobody edits the file by hand. Any valid seat can write, listed or not.
+The first =seat add= starts the list. A =vissue.toml= that does not read
+refuses every write.
 
 Name the seat you are, and add it before any other:
 
@@ -17,8 +18,7 @@ $ ljos seat add carol
 =ljos seat= prints the name in use, or =none= when no seat is set and reads use every seat.
 A write with no name set uses the login name, or a short stable name when that login is missing, and the first write says so.
 The recent-write fallback applies only to a session id recorded with that write; it does not give the seat to a later session with another id.
-If you added another seat first, the next line tells you to run =ljos seat add= for your own seat.
-That row is how you get back on the list.
+Adding a seat while the list is empty also lists the seat that ran =ljos seat add=.
 
 A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Any seat closes a non-checklist ticket with =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) once a verified deed and settled consensus are in place (or with =--status cancelled --close= when no child is open and ballots are not split).
 Standing grants in =vissue.toml= govern protected pushes (legacy =close== rows remain parseable). Here a person says in their own words that carol may push

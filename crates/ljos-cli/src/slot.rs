@@ -1249,10 +1249,30 @@ pub fn stands(
     key: Option<&str>,
     starts: Option<&[Vec<String>]>,
 ) -> std::result::Result<bool, String> {
+    match ballot_sig::env_root() {
+        Some(root) => stands_in(&root, seat, key, starts),
+        None => match starts {
+            None => Ok(standing(seat)),
+            Some(_) => Ok(false),
+        },
+    }
+}
+
+/// [`stands`] in the tracker at `root`.
+///
+/// # Errors
+///
+/// As [`stands`].
+pub fn stands_in(
+    root: &Path,
+    seat: &str,
+    key: Option<&str>,
+    starts: Option<&[Vec<String>]>,
+) -> std::result::Result<bool, String> {
     match starts {
         None => Ok(standing(seat)),
         Some(at) => match key {
-            Some(key) => stood(at, seat, key),
+            Some(key) => stood_in(root, at, seat, key),
             None => Ok(false),
         },
     }
@@ -1506,7 +1526,25 @@ pub struct Slot {
 /// with `,`. `-` on a tracker that is not a git repository.
 #[must_use]
 pub fn tracker_id() -> String {
-    let roots = ballot_sig::tracker_git(&["rev-list", "--max-parents=0", "HEAD"]);
+    match ballot_sig::env_root() {
+        Some(root) => tracker_id_in(&root),
+        None => "-".into(),
+    }
+}
+
+/// [`tracker_id`] for the tracker that holds `issue`.
+#[must_use]
+pub fn tracker_id_for(issue: &str) -> String {
+    match ballot_sig::pin_root_for(issue) {
+        Some(root) => tracker_id_in(&root),
+        None => "-".into(),
+    }
+}
+
+/// [`tracker_id`] for the tracker at `root`.
+#[must_use]
+pub fn tracker_id_in(root: &Path) -> String {
+    let roots = ballot_sig::tracker_git_in(root, &["rev-list", "--max-parents=0", "HEAD"]);
     let mut roots: Vec<&str> = roots.as_deref().unwrap_or("").split_whitespace().collect();
     roots.sort_unstable();
     if roots.is_empty() {
@@ -1632,7 +1670,8 @@ pub fn write(issue: &str, seat: &str, model: &str, run: &str, run_key: &str) -> 
     if seat == launcher {
         bail!("slot: {seat} is the launching seat, and a seat does not slot itself");
     }
-    let pins = ballot_sig::pins();
+    let root = ballot_sig::pin_root_for(issue);
+    let pins = root.as_deref().map(ballot_sig::pins_in).unwrap_or_default();
     let Some(pinned) = pins.get(&launcher) else {
         bail!(
             "slot: {launcher} has no pinned key on this tracker; a slot is signed under the key its ballots pinned"
@@ -1654,15 +1693,12 @@ pub fn write(issue: &str, seat: &str, model: &str, run: &str, run_key: &str) -> 
             &mine[..12]
         );
     }
+    let tracker = root
+        .as_deref()
+        .map(tracker_id_in)
+        .unwrap_or_else(|| "-".to_string());
     let note = sign(
-        &key,
-        &tracker_id(),
-        issue,
-        &seat,
-        model,
-        run,
-        &run_key,
-        &launcher,
+        &key, &tracker, issue, &seat, model, run, &run_key, &launcher,
     );
     if ballot_sig::write_sig_note(issue, &note).is_err() {
         crate::run_captured("vissue", &["note", issue, &note])?;
@@ -1746,10 +1782,17 @@ pub fn ballot_families(
     // The tracker's root commits and the pins are read only when a slot
     // is on the issue to verify.
     let slots = notes.iter().any(|n| parse(n).is_some()).then(|| {
-        let pins = ballot_sig::pins_for_check()
+        let root = ballot_sig::pin_root_for(issue);
+        let pins = root
+            .as_deref()
+            .and_then(|root| ballot_sig::pins_for_check_in(root).ok())
             .map(|(pins, _)| pins)
             .unwrap_or_default();
-        (tracker_id(), pins)
+        let tracker = root
+            .as_deref()
+            .map(tracker_id_in)
+            .unwrap_or_else(|| "-".to_string());
+        (tracker, pins)
     });
     let voters: std::collections::BTreeSet<String> = crate::voters_of(rows).into_iter().collect();
     let mut out = Families::new();
@@ -1916,42 +1959,57 @@ pub fn recorded_before_pin(
     seat: &str,
     key: &str,
 ) -> std::result::Result<Option<bool>, String> {
-    if ballot_sig::tracker_git(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+    match ballot_sig::env_root() {
+        Some(root) => recorded_before_pin_in(&root, issue, note, seat, key),
+        None => Ok(None),
+    }
+}
+
+/// [`recorded_before_pin`] in the tracker at `root`.
+///
+/// # Errors
+///
+/// As [`recorded_before_pin`].
+pub fn recorded_before_pin_in(
+    root: &Path,
+    issue: &str,
+    note: &str,
+    seat: &str,
+    key: &str,
+) -> std::result::Result<Option<bool>, String> {
+    if !ballot_sig::tracker_is_git_checkout_in(root) {
         return Ok(None);
     }
-    if let Some(root) = ballot_sig::env_root() {
-        require_tracker_history(&root)?;
-    }
+    require_tracker_history(root)?;
     let note = note.trim();
     if note.is_empty() || seat.trim().is_empty() || key.trim().is_empty() {
         return Ok(Some(false));
     }
-    let found = pin_introductions(seat, key)?;
+    let found = pin_introductions_in(root, seat, key)?;
     // No introduction means the pin is not in history. `all` of an empty
     // set is true, and an uncommitted pin would then count.
     if found.is_empty() {
         return Ok(Some(false));
     }
-    Ok(Some(
-        found
-            .iter()
-            .all(|commit| note_on_issue_at(commit, issue, note)),
-    ))
+    Ok(Some(found.iter().all(|commit| {
+        note_on_issue_at_in(root, commit, issue, note)
+    })))
 }
 
 /// Commits that added the exact pin line `seat key`, whose parent trees
 /// do not already hold it. Every branch is read: a merge that kept the
 /// same line from both sides would otherwise hide one introduction.
-fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, String> {
-    let Some(root) = ballot_sig::env_root() else {
-        return Ok(Vec::new());
-    };
-    require_tracker_history(&root)?;
+fn pin_introductions_in(
+    root: &Path,
+    seat: &str,
+    key: &str,
+) -> std::result::Result<Vec<String>, String> {
+    require_tracker_history(root)?;
     // Commits that touch the pin file, on every branch. A content pickaxe
     // of that line would diff the file at each of them anyway; reading the
     // file is the same answer and does not scan the rest of the tree.
-    let log = ballot_sig::git_in(
-        &root,
+    let log = ballot_sig::tracker_git_in(
+        root,
         &[
             "rev-list",
             "--full-history",
@@ -1981,7 +2039,7 @@ fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, 
         }
         rows.push((commit, parents));
     }
-    let files = read_path_map_at_commits(&root, &unique_commits, ballot_sig::PIN_FILE);
+    let files = read_path_map_at_commits(root, &unique_commits, ballot_sig::PIN_FILE);
     let has_pin = |c: &str| {
         files
             .get(c)
@@ -2003,11 +2061,17 @@ fn pin_introductions(seat: &str, key: &str) -> std::result::Result<Vec<String>, 
 /// Empty on a tracker that is not a git repository.
 #[must_use]
 pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
-    let Some(root) = ballot_sig::env_root() else {
-        return Vec::new();
-    };
-    let log = ballot_sig::git_in(
-        &root,
+    match ballot_sig::env_root() {
+        Some(root) => dropped_pins_in(&root, pins),
+        None => Vec::new(),
+    }
+}
+
+/// [`dropped_pins`] in the tracker at `root`.
+#[must_use]
+pub fn dropped_pins_in(root: &Path, pins: &BTreeMap<String, String>) -> Vec<String> {
+    let log = ballot_sig::tracker_git_in(
+        root,
         &[
             "--no-pager",
             "log",
@@ -2026,7 +2090,7 @@ pub fn dropped_pins(pins: &BTreeMap<String, String>) -> Vec<String> {
     if commits.is_empty() {
         return Vec::new();
     }
-    let texts = read_path_at_commits(&root, &commits, ballot_sig::PIN_FILE);
+    let texts = read_path_at_commits(root, &commits, ballot_sig::PIN_FILE);
     let mut out = std::collections::BTreeSet::new();
     for text in texts {
         for line in text.lines() {
@@ -2158,10 +2222,6 @@ pub(crate) fn file_at_in(root: &Path, commit: &str, path: &str) -> Option<String
         return None;
     }
     ballot_sig::git_in(root, &["--no-pager", "show", &format!("{commit}:{path}")])
-}
-
-fn note_on_issue_at(commit: &str, issue: &str, note: &str) -> bool {
-    ballot_sig::env_root().is_some_and(|root| note_on_issue_at_in(&root, commit, issue, note))
 }
 
 pub(crate) fn note_on_issue_at_in(root: &Path, commit: &str, issue: &str, note: &str) -> bool {

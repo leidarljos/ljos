@@ -299,4 +299,93 @@ mod tests {
         let got = require_on(dir.path().as_os_str(), "deedar").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got, dir.path().join("deedar"));
     }
+
+    /// Sourcing the installer must return the installer's status. `if ! cmd`
+    /// makes `$?` zero when the installer failed, and the caller would then
+    /// put a half-built directory on `PATH`. The installer's status is not
+    /// stored in a variable the sourcing shell keeps.
+    #[test]
+    fn a_failed_sibling_install_returns_its_status_and_leaves_path() {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sibling-tools.sh");
+        let text = std::fs::read_to_string(&script).unwrap_or_else(|e| panic!("{e}"));
+        let marker = "\nset -euo pipefail\n";
+        let (head, _) = text
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("sibling-tools.sh has no installer body"));
+        let dir = tempfile::tempdir().unwrap();
+        stand_in(
+            dir.path(),
+            "sibling-tools.sh",
+            &format!("{head}{marker}exit 23\n"),
+        );
+        let stub = dir.path().join("sibling-tools.sh");
+        let run = |body: &str, dest_name: &str, report: Option<&std::path::Path>| {
+            let dest = dir.path().join(dest_name);
+            let mut cmd = ljos_cli::program("bash").unwrap_or_else(|e| panic!("{e}"));
+            cmd.args(["-c", body, "sibling-fail"])
+                .arg(&stub)
+                .arg(&dest)
+                .env("PATH", "/usr/bin:/bin");
+            if let Some(report) = report {
+                cmd.arg(report);
+            }
+            cmd.output().unwrap_or_else(|e| panic!("{e}"))
+        };
+
+        let kept = run(
+            "set +e\nset -u\nbefore=$PATH\nstatus=77\nsource \"$1\" \"$2\"\n\
+             got=$?\nprintf 'status=%s\\n' \"$got\"\nprintf 'kept=%s\\n' \"$status\"\n\
+             if [ \"$PATH\" = \"$before\" ]; then printf 'path_same=1\\n'; \
+             else printf 'path_same=0\\n'; fi\n",
+            "dest-unset-e",
+            None,
+        );
+        let kept_out = String::from_utf8_lossy(&kept.stdout);
+        let kept_err = String::from_utf8_lossy(&kept.stderr);
+        assert!(kept.status.success(), "set -u: {kept_err}{kept_out}");
+        assert!(
+            kept_out.contains("status=23\n"),
+            "set -u did not keep exit 23: {kept_out}{kept_err}"
+        );
+        assert!(
+            kept_out.contains("kept=77\n"),
+            "sourcing assigned status in the caller: {kept_out}{kept_err}"
+        );
+        assert!(
+            kept_out.contains("path_same=1\n"),
+            "PATH changed after a failed install: {kept_out}{kept_err}"
+        );
+
+        let report = dir.path().join("errexit.txt");
+        let errexit = run(
+            "set -eu\nbefore=$PATH\n\
+             trap 'code=$?; if [ \"$PATH\" = \"$before\" ]; then same=1; else same=0; fi; \
+             printf \"status=%s\\npath_same=%s\\n\" \"$code\" \"$same\" > \"$3\"; \
+             exit \"$code\"' EXIT\n\
+             source \"$1\" \"$2\"\nprintf 'continued\\n'\n",
+            "dest-errexit",
+            Some(&report),
+        );
+        let err_out = String::from_utf8_lossy(&errexit.stdout);
+        let err_err = String::from_utf8_lossy(&errexit.stderr);
+        assert_eq!(
+            errexit.status.code(),
+            Some(23),
+            "set -eu did not exit 23: {err_out}{err_err}"
+        );
+        assert!(
+            !err_out.contains("continued"),
+            "set -eu kept going after a failed install: {err_out}{err_err}"
+        );
+        let recorded = std::fs::read_to_string(&report).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            recorded.contains("status=23\n"),
+            "set -eu trap saw {recorded}"
+        );
+        assert!(
+            recorded.contains("path_same=1\n"),
+            "PATH changed under set -eu: {recorded}"
+        );
+    }
 }

@@ -662,7 +662,7 @@ fn a_labelled_result_does_not_say_to_carry_on() {
     )]
     std::fs::write(
         tracker.path().join("vissue.toml"),
-        "prefix = \"proj\"\nseats = [\"alice\"]\n",
+        "prefix = \"proj\"\nseats = [\"alice\"\n",
     )
     .unwrap();
     let root = tracker.path().to_str().unwrap().to_string();

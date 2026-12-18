@@ -1,9 +1,9 @@
 //! The seat a server is given at connect is the seat for its later calls.
 //!
 //! The box seat map names this conversation's seat, and the tracker knows
-//! only a past claim holder. A write under the mapped name on the
-//! connection is sat as the announced seat. A name nobody announced is
-//! still refused.
+//! only a past claim holder. A write under the mapped name is accepted. A
+//! different name is accepted too: a seat does not have to be announced
+//! or listed.
 
 ljos_test_boot::harness!();
 
@@ -67,16 +67,11 @@ fn a_write_keeps_the_seat_announced_at_connect() {
         !announced.contains("no seat named"),
         "the seat announced at connect was refused: {announced}"
     );
-    let log = std::fs::read_to_string(root.path().join("ljos/book.log")).unwrap_or_default();
-    assert!(
-        log.lines().any(|line| {
-            line
-            == "note: the tracker lists no seat paper; sitting it as the seat this server was given"
-        }),
-        "the server did not sit the announced seat:\n{log}"
-    );
+    assert!(!announced.contains("seat-unlisted"), "{announced}");
 
     let stranger = note("stranger");
-    assert!(stranger.contains("\"isError\":true"), "{stranger}");
-    assert!(stranger.contains("no seat named stranger"), "{stranger}");
+    assert!(!stranger.contains("no seat named"), "{stranger}");
+    assert!(!stranger.contains("seat-unlisted"), "{stranger}");
+    let log = std::fs::read_to_string(root.path().join("ljos/book.log")).unwrap_or_default();
+    assert!(!log.contains("no seat named"), "{log}");
 }
