@@ -21,7 +21,6 @@ pub(crate) enum SeatList {
     Absent,
     /// The file names a list. It may be empty.
     Listed {
-        path: PathBuf,
         seats: std::collections::BTreeSet<String>,
     },
     /// The file is there and does not read.
@@ -35,7 +34,7 @@ pub(crate) fn seat_list() -> SeatList {
     };
     match read_list(&path) {
         Ok(None) => SeatList::Absent,
-        Ok(Some(seats)) => SeatList::Listed { path, seats },
+        Ok(Some(seats)) => SeatList::Listed { seats },
         Err(why) => SeatList::Broken { why },
     }
 }
@@ -45,8 +44,8 @@ pub(crate) fn seat_list() -> SeatList {
 ///
 /// # Errors
 ///
-/// No seat is named, this seat may not write, `name` is not a seat, or
-/// the tracker file cannot be written.
+/// `name` is not a seat, `vissue.toml` does not read, or the tracker file
+/// cannot be written.
 pub fn add(name: &str) -> Result<String> {
     let slug = seat_slug_of(name).context("seat add")?;
     crate::tracker_place::aim_tracker().map_err(anyhow::Error::msg)?;
@@ -57,23 +56,12 @@ pub fn add(name: &str) -> Result<String> {
     let root = path.parent().unwrap_or(Path::new("."));
     let _held = crate::tracker_commit_lock(root);
     let listed = match seat_list() {
-        SeatList::Listed { seats, .. } => seats,
+        SeatList::Listed { seats } => seats,
         SeatList::Absent => std::collections::BTreeSet::new(),
         SeatList::Broken { why } => bail!("seat add: {why}"),
     };
-    // A list that does not name this seat still accepts a row for this seat.
-    // That is how a seat that added someone else first gets back on the list.
-    // Adding a different name is the same roster refusal as any other write.
-    if caller_slug != slug && !listed.contains(&caller_slug) && !listed.is_empty() {
-        return Err(crate::policy_label::labelled(
-            "seat-unlisted",
-            format!(
-                "seat add: this seat is {caller_slug}, and it is not on the list in {}. \
-                 `ljos seat add {caller_slug}` lists it, then add {slug}. Nothing was written",
-                path.display()
-            ),
-        ));
-    }
+    // Any valid seat may add a name. An empty list also records the caller,
+    // so the first add of another name does not leave that seat unlisted.
     let prior = std::fs::read(&path).ok();
     let mut doc = load_doc(&path).context("seat add")?;
     let fresh = insert_seat(&mut doc, &slug);
@@ -1418,9 +1406,10 @@ via = \"bea\"
         );
     }
 
-    /// The first `seat add` of another name starts the list and names this
     /// Bootstrapping a roster by adding another seat keeps the calling seat
-    /// listed too so the caller does not lock itself out (ljos-8q25).
+    /// listed too so the caller does not lock itself out (ljos-8q25). A
+    /// name that is not on the list may still write. A file that does not
+    /// read is `seat-unlisted`.
     #[test]
     fn adding_another_seat_first_names_this_one() {
         let _env_read = crate::test_env_read_lock();
@@ -1442,9 +1431,17 @@ via = \"bea\"
         assert!(crate::registered_seat("carol").is_ok());
         let again = super::add("alice").unwrap();
         assert!(again.contains("already"), "{again}");
-        let err = crate::registered_seat("bob").unwrap_err().to_string();
-        assert!(err.contains("`ljos seat add bob`"), "{err}");
-        assert!(err.contains("nothing was written"), "{err}");
+        assert!(crate::registered_seat("bob").is_ok());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(root.join("vissue.toml"), "seats = [\"alice\"\n").unwrap();
+        let err = crate::registered_seat("bob").unwrap_err();
+        let label = crate::policy_label::as_policy(&err).expect("a broken roster is a label");
+        assert_eq!(label.label, "seat-unlisted");
+        assert!(label.detail.contains("is not TOML"), "{}", label.detail);
+        assert!(label.detail.contains("ljos doctor"), "{}", label.detail);
     }
 
     /// A failed git commit during `seat add` rolls back `vissue.toml` so no
@@ -1483,10 +1480,10 @@ via = \"bea\"
         );
     }
 
-    /// Adding another name while this seat is off the list is `seat-unlisted`.
-    /// The line names the file and still says to add this seat first.
+    /// An unlisted seat can add another name. A corrupt file still fails
+    /// closed, and a write against that file is `seat-unlisted`.
     #[test]
-    fn an_unlisted_seat_that_adds_another_name_is_seat_unlisted() {
+    fn an_unlisted_seat_can_add_another_name() {
         let _env_read = crate::test_env_read_lock();
         let _lock = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -1501,16 +1498,21 @@ via = \"bea\"
         std::env::set_var("LJOS_SEAT", "alice");
         super::add("alice").unwrap();
         std::env::set_var("LJOS_SEAT", "bob");
-        let err = super::add("dave").unwrap_err();
-        let label = crate::policy_label::as_policy(&err).expect("a roster refusal is a label");
-        assert_eq!(label.label, "seat-unlisted");
-        let said = &label.detail;
-        assert!(said.contains("vissue.toml"), "{said}");
-        assert!(said.contains("`ljos seat add bob`"), "{said}");
-        assert!(said.contains("then add dave"), "{said}");
-        assert!(said.contains("Nothing was written"), "{said}");
+        let said = super::add("dave").unwrap();
+        assert!(said.contains("added dave"), "{said}");
         let roster = std::fs::read_to_string(root.join("vissue.toml")).unwrap();
-        assert!(!roster.contains("dave"), "{roster}");
+        assert!(roster.contains("dave"), "{roster}");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(root.join("vissue.toml"), "seats = [\"alice\"\n").unwrap();
+        let err = super::add("erin").unwrap_err().to_string();
+        assert!(err.contains("seat add:"), "{err}");
+        assert!(err.contains("is not TOML"), "{err}");
+        let err = crate::registered_seat("bob").unwrap_err();
+        let label = crate::policy_label::as_policy(&err).expect("a broken roster is a label");
+        assert_eq!(label.label, "seat-unlisted");
     }
 
     /// `vissue show` fails without the missing-id sentence. The crate's

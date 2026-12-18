@@ -562,8 +562,29 @@ fn a_write_with_no_seat_names_the_export() {
 }
 
 #[test]
-fn a_missing_seat_name_names_seat_add_and_exits_2() {
+fn a_broken_roster_exits_2_and_an_unlisted_seat_writes() {
     let home = Home::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        home.root.join("tracker/vissue.toml"),
+        "prefix = \"Software\"\nseats = [\"alice\"\n",
+    )
+    .unwrap();
+    let broken = home.run(
+        &["note", "demo-kiln", "the glaze crawled"],
+        &[("LJOS_SEAT", "stranger")],
+    );
+    let said = text(&broken);
+    assert_eq!(broken.status.code(), Some(2), "{said}");
+    let line = String::from_utf8_lossy(&broken.stdout);
+    assert!(line.contains("label seat-unlisted: "), "{line}");
+    assert!(line.contains("is not TOML"), "{line}");
+    assert!(line.contains("ljos doctor"), "{line}");
+    assert!(broken.stderr.is_empty(), "{said}");
+
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
@@ -573,21 +594,28 @@ fn a_missing_seat_name_names_seat_add_and_exits_2() {
         "prefix = \"Software\"\nseats = [\"alice\"]\n",
     )
     .unwrap();
-    let out = home.run(&["note", "the glaze crawled"], &[("LJOS_SEAT", "stranger")]);
-    let said = text(&out);
-    assert_eq!(out.status.code(), Some(2), "{said}");
-    let line = one_line(&out.stdout);
-    assert!(
-        line.contains("label seat-unlisted: no seat named stranger in "),
-        "{line}"
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = home.root.join("noted");
+    ljos_cli::install_executable(
+        &bin.join("vissue"),
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let wrote = home.run(
+        &["note", "demo-kiln", "the glaze crawled"],
+        &[("LJOS_SEAT", "stranger"), ("PATH", path.as_str())],
     );
-    assert!(
-        line.contains(
-            ", which lists alice, and nothing was written, so run `ljos seat add stranger`."
-        ),
-        "{line}"
+    let said = text(&wrote);
+    let both = format!(
+        "{}{}",
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
     );
-    assert!(out.stderr.is_empty(), "{said}");
+    assert!(!both.contains("label seat-unlisted"), "{said}");
+    assert!(!both.contains("no seat named"), "{said}");
+    assert!(marker.is_file(), "an unlisted seat did not write: {said}");
 }
 
 /// The review clock names the next review as `remember` does, in local

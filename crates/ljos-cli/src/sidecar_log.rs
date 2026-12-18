@@ -1103,6 +1103,17 @@ fn sanitize_origin_segment(raw: &str) -> String {
     }
 }
 
+/// Whether `msg` is the tile store refusing because a writer lock is held.
+///
+/// `rfc9162-tiles` 0.14.1 displays `Error::Locked` as
+/// `another writer holds .state/treeState.lock` (or `publish.lock`). That
+/// text does not contain the substring `locked`, so a check for `locked`
+/// alone never recovers a stale lock. `tiles: locked` still matches.
+fn is_tiles_lock_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("locked") || lower.contains("another writer holds") || lower.contains(".lock")
+}
+
 /// Open [`Sidecar`] on `store`, clearing a dead same-host process's stale
 /// `.state/treeState.lock` or `.state/publish.lock` when this caller already
 /// holds `.sidecar/ljos-pack.lock`.
@@ -1111,7 +1122,7 @@ fn open_sidecar_recovering_stale_lock(
 ) -> std::result::Result<Sidecar<&PackStore>, rfc9162_log::Error> {
     match Sidecar::open(store) {
         Ok(sidecar) => Ok(sidecar),
-        Err(rfc9162_log::Error::Tiles(msg)) if msg.contains("locked") => {
+        Err(rfc9162_log::Error::Tiles(msg)) if is_tiles_lock_error(&msg) => {
             let mut cleared = false;
             for lock_key in [".state/treeState.lock", ".state/publish.lock"] {
                 if clear_dead_pid_lock(store, lock_key) {
@@ -1128,6 +1139,10 @@ fn open_sidecar_recovering_stale_lock(
     }
 }
 
+/// Delete `lock_key` only when its payload is `<pid>\n` and that pid is
+/// gone (`kill(pid, 0)` returns `ESRCH`). A live pid, `EPERM` (the pid
+/// exists and belongs to someone else), and an empty or corrupt payload
+/// are left in place.
 fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
     let Ok(Some(bytes)) = store.get(lock_key) else {
         return false;
@@ -1138,18 +1153,20 @@ fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
     let Ok(pid) = text.trim().parse::<i32>() else {
         return false;
     };
-    if pid <= 1 {
+    if pid <= 0 {
         return false;
     }
     #[cfg(unix)]
     {
         // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
         let rc = unsafe { libc::kill(pid, 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                return store.delete(lock_key).is_ok();
-            }
+        if rc == 0 {
+            return false;
+        }
+        let err = std::io::Error::last_os_error();
+        // `EPERM` means the pid is alive. Only `ESRCH` is a dead pid.
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return store.delete(lock_key).is_ok();
         }
     }
     false
@@ -2419,6 +2436,122 @@ mod tests {
                 Some(val) => std::env::set_var(k, val),
                 None => std::env::remove_var(k),
             }
+        }
+    }
+
+    #[test]
+    fn tiles_lock_errors_name_the_writer_lock() {
+        let _env_read = crate::test_env_read_lock();
+        for msg in [
+            "another writer holds .state/treeState.lock",
+            "another writer holds .state/publish.lock",
+            "Another Writer Holds .state/treeState.lock",
+            "tiles: locked",
+            "LOCKED",
+        ] {
+            assert!(is_tiles_lock_error(msg), "{msg}");
+        }
+        for msg in [
+            "store: disk full",
+            "format: bad checkpoint",
+            "Software/demo.org: root mismatch",
+            "signature: note was not signed",
+            "out of range: tile 4",
+        ] {
+            assert!(!is_tiles_lock_error(msg), "{msg}");
+        }
+    }
+
+    /// A pid that has exited, planted as `.state/treeState.lock`, is removed
+    /// and the sidecar opens and appends. The lock the new writer holds is
+    /// this process, not the dead one.
+    #[test]
+    fn a_dead_pid_lock_is_cleared_and_the_sidecar_appends() {
+        let _env_read = crate::test_env_read_lock();
+        let mut child = crate::program("true")
+            .expect("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let reaped = i32::try_from(child.id()).expect("pid fits");
+        assert!(child.wait().expect("wait").success());
+        // SAFETY: signal 0 probes existence and does not deliver a signal.
+        // Read errno before any later call: a live pid returns 0, `ESRCH` is gone.
+        let rc = unsafe { libc::kill(reaped, 0) };
+        let gone = std::io::Error::last_os_error();
+        assert_ne!(rc, 0, "reaped pid {reaped} is still alive");
+        assert_eq!(
+            gone.raw_os_error(),
+            Some(libc::ESRCH),
+            "reaped pid {reaped} was reused"
+        );
+        let payloads = [format!("{reaped}\n"), format!("{}\n", 999_999_999i32)];
+        for payload in payloads {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PackStore::open(dir.path().join("pack")).unwrap();
+            store
+                .put(".state/treeState.lock", payload.as_bytes())
+                .unwrap();
+            let mut sidecar = open_sidecar_recovering_stale_lock(&store).unwrap_or_else(|err| {
+                panic!("stale lock {payload:?} was not cleared: {err}");
+            });
+            sidecar
+                .put("issues/demo.org", b"* TODO\n", BTreeMap::new())
+                .expect("append");
+            let held = store
+                .get(".state/treeState.lock")
+                .unwrap()
+                .expect("the new writer holds the lock");
+            let text = String::from_utf8(held).unwrap();
+            assert_eq!(text.trim(), std::process::id().to_string(), "{payload}");
+            assert_ne!(text.trim(), payload.trim(), "{payload}");
+        }
+    }
+
+    /// The current process's lock is a live writer. Opening must fail and
+    /// the payload must stay. Empty, corrupt, non-positive and init payloads
+    /// are not a dead pid either, including `EPERM` from `kill(1, 0)`.
+    #[test]
+    fn a_live_or_unreadable_lock_is_not_cleared() {
+        let _env_read = crate::test_env_read_lock();
+        let live = format!("{}\n", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackStore::open(dir.path().join("pack")).unwrap();
+        store.put(".state/treeState.lock", live.as_bytes()).unwrap();
+        let err = open_sidecar_recovering_stale_lock(&store)
+            .err()
+            .expect("live lock");
+        let rfc9162_log::Error::Tiles(msg) = &err else {
+            panic!("expected a tiles lock error, got {err}");
+        };
+        assert!(is_tiles_lock_error(msg), "{msg}");
+        assert!(msg.contains("treeState.lock"), "{msg}");
+        let still = store.get(".state/treeState.lock").unwrap().unwrap();
+        assert_eq!(still, live.as_bytes());
+
+        let kept: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"nope\n",
+            b"12\n34",
+            b"-4\n",
+            b"0\n",
+            b"1\n",
+            b"\xFFpid\n",
+        ];
+        for &payload in kept {
+            store.put(".state/treeState.lock", payload).unwrap();
+            assert!(
+                !clear_dead_pid_lock(&store, ".state/treeState.lock"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+            assert_eq!(
+                store.get(".state/treeState.lock").unwrap().unwrap(),
+                payload
+            );
         }
     }
 }

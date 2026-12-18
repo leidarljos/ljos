@@ -63,7 +63,10 @@ pub fn check_seat_signatures(
     if seats.is_empty() {
         return Ok(SeatSignatures::default());
     }
-    let tracker_is_git = ballot_sig::tracker_is_git_checkout();
+    let tracker_root = ballot_sig::pin_root_for(issue);
+    let tracker_is_git = tracker_root
+        .as_deref()
+        .map(ballot_sig::tracker_is_git_checkout_in);
     let can_date_legacy = tracker_is_git == Some(true);
     let v = issue_record(issue).map_err(|e| format!("{issue}: not readable: {e:#}"))?;
     let legacy_cache: std::cell::RefCell<std::collections::HashMap<(String, String), bool>> =
@@ -76,45 +79,74 @@ pub fn check_seat_signatures(
         if let Some(&cached) = legacy_cache.borrow().get(&key) {
             return cached;
         }
-        let res = ballot_sig::recorded_before_signing(issue, voter, choice).unwrap_or(false);
+        let res = tracker_root.as_deref().is_some_and(|root| {
+            ballot_sig::recorded_before_signing_in(root, issue, voter, choice).unwrap_or(false)
+        });
         legacy_cache.borrow_mut().insert(key, res);
         res
     };
     let notes = ballot_sig::notes_of(&v);
-    let (pins, _) = ballot_sig::pins_for_check().map_err(|e| {
-        format!("{issue}: the seat pins are not one key per seat, so it decides nothing for a push: {e:#}")
-    })?;
+    let pins = match tracker_root.as_deref() {
+        Some(root) => ballot_sig::pins_for_check_in(root)
+            .map(|(pins, _)| pins)
+            .map_err(|e| {
+                format!(
+                    "{issue}: the seat pins are not one key per seat, so it decides nothing for a push: {e:#}"
+                )
+            })?,
+        None => std::collections::BTreeMap::new(),
+    };
     if can_date_legacy {
-        if let Some(root) = ballot_sig::env_root() {
-            slot::require_tracker_history(&root)?;
+        if let Some(root) = tracker_root.as_deref() {
+            slot::require_tracker_history(root)?;
         }
     }
-    let dropped = slot::dropped_pins(&pins);
+    let dropped = match tracker_root.as_deref() {
+        Some(root) => slot::dropped_pins_in(root, &pins),
+        None => Vec::new(),
+    };
     if !dropped.is_empty() {
         return Err(format!(
             "{issue}: the tracker committed the pin {} and the pin file no longer holds it, so it decides nothing for a push; a pin once committed stays",
             dropped.join(", ")
         ));
     }
-    let starts = slot::starts()?;
+    let starts = match tracker_root.as_deref() {
+        Some(root) => slot::starts_in(root)?,
+        None => None,
+    };
     let stands_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     let stands = |seat: &str| {
         if let Some(&cached) = stands_cache.borrow().get(seat) {
             return cached;
         }
-        let res = slot::stands(seat, pins.get(seat).map(String::as_str), starts.as_deref())
-            .unwrap_or(false);
+        let res = match tracker_root.as_deref() {
+            Some(root) => slot::stands_in(
+                root,
+                seat,
+                pins.get(seat).map(String::as_str),
+                starts.as_deref(),
+            )
+            .unwrap_or(false),
+            None => match starts.as_deref() {
+                None => slot::standing(seat),
+                Some(_) => false,
+            },
+        };
         stands_cache.borrow_mut().insert(seat.to_string(), res);
         res
     };
     let before_pin = |note: &str, voter: &str| match pins.get(voter) {
-        Some(key) => match slot::recorded_before_pin(issue, note, voter, key) {
-            Ok(Some(before)) => before,
-            // Not a git checkout: there is no commit order to refuse on.
-            Ok(None) => true,
-            // Incomplete history must not count the slot.
-            Err(_) => false,
+        Some(key) => match tracker_root.as_deref() {
+            Some(root) => match slot::recorded_before_pin_in(root, issue, note, voter, key) {
+                Ok(Some(before)) => before,
+                // Not a git checkout: there is no commit order to refuse on.
+                Ok(None) => true,
+                // Incomplete history must not count the slot.
+                Err(_) => false,
+            },
+            None => true,
         },
         None => false,
     };
@@ -124,7 +156,10 @@ pub fn check_seat_signatures(
             .filter_map(|n| ballot_sig::parse_note(n))
             .any(|n| n.voter == voter)
     };
-    let tracker = slot::tracker_id();
+    let tracker = tracker_root
+        .as_deref()
+        .map(slot::tracker_id_in)
+        .unwrap_or_else(|| "-".to_string());
     let mut left_out = Vec::new();
     let mut kept = Vec::new();
     for (voter, choice) in seats {
@@ -256,7 +291,13 @@ pub(super) fn decision(
     pusher: &str,
     quorum: usize,
 ) -> std::result::Result<(), String> {
-    let roster = hook_timed("cleared_roster", tracker_roster_names);
+    let tracker_root = ballot_sig::pin_root_for(issue);
+    let roster = hook_timed("cleared_roster", || {
+        tracker_root
+            .as_deref()
+            .map(crate::tracker_roster_names_in)
+            .unwrap_or_else(crate::tracker_roster_names)
+    });
     let (rows, personas) = hook_timed("cleared_cite", || cite_ballots(issue))?;
     let rows = {
         if roster.len() != 1 {
@@ -294,10 +335,18 @@ pub(super) fn decision(
     };
     let card = hook_timed("cleared_card", || issue_record(issue).ok());
     let notes = card.as_ref().map(ballot_sig::notes_of).unwrap_or_default();
-    let pins = hook_timed("cleared_pins", ballot_sig::pins_for_check)
-        .map(|(pins, _)| pins)
-        .unwrap_or_default();
-    let tracker = hook_timed("cleared_tracker", slot::tracker_id);
+    let pins = hook_timed("cleared_pins", || match tracker_root.as_deref() {
+        Some(root) => ballot_sig::pins_for_check_in(root)
+            .map(|(pins, _)| pins)
+            .unwrap_or_default(),
+        None => std::collections::BTreeMap::new(),
+    });
+    let tracker = hook_timed("cleared_tracker", || {
+        tracker_root
+            .as_deref()
+            .map(slot::tracker_id_in)
+            .unwrap_or_else(|| "-".to_string())
+    });
     let family = |voter: &str| slot::family_of(&tracker, issue, voter, &notes, &pins);
     hook_timed("cleared_settle", || {
         protected_push_outcome(issue, &roster, &rows, &personas, pusher, quorum, &family)
@@ -511,5 +560,316 @@ mod signed_quorum_tests {
         assert!(decide(&["alpha", "gamma"], "hold").is_err());
         assert!(decide(&["alpha", "beta"], "approve").is_err());
         assert!(decide(&["alpha", "adviser", "judge:third", "other"], "approve").is_err());
+    }
+}
+
+#[cfg(test)]
+mod packet_root_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn write_text(path: &Path, body: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut cmd = crate::git_cmd();
+        let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = crate::git_cmd();
+        let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn set_env(key: &str, value: &str) {
+        crate::with_env_mutation(|| unsafe { std::env::set_var(key, value) });
+    }
+
+    fn unset_env(key: &str) {
+        crate::with_env_mutation(|| unsafe { std::env::remove_var(key) });
+    }
+
+    fn note_line(text: &str) -> String {
+        format!("- Note: \"{text}\" [2026-12-18 Fri 09:00]\n")
+    }
+
+    fn board(notes: &str) -> String {
+        format!(
+            "\
+#+TODO: TODO STARTED | DONE CANCELLED\n\
+\n\
+* TODO [#C] Rooted\n\
+:PROPERTIES:\n\
+:ID:         tasks-root1\n\
+:END:\n\
+:LOGBOOK:\n\
+{notes}\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+[2026-12-18 Fri 09:01] bea: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n"
+        )
+    }
+
+    fn empty_pack() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let body = r#"{"version":"0.13.0","atoms":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A review packet is `VISSUE_ROOT` and is not a git checkout. The issue
+    /// lives in the configured git tracker. Pin order, the tracker id, the
+    /// seat pins, and the seat roster are read there. A packet `seats` list
+    /// does not replace that roster. A missing issue does not plant
+    /// `.ljos-seat-keys` in the packet, and a guessed working directory is
+    /// not a tracker root. A script `vissue` that prints the issue counts;
+    /// an executable `vissue` still fails before a key is pinned when the
+    /// files do not hold the id.
+    #[test]
+    fn a_packet_root_reads_the_configured_git_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let packet = dir.path().join("packet");
+        let tasks = tracker.join("Software/tasks");
+        let reviews = packet.join("Packet/reviews");
+        let home = dir.path().join("home");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::create_dir_all(&reviews).unwrap();
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let launcher = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+        let ada = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let bea = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]);
+        let launcher_hex = hex::encode(launcher.verifying_key().to_bytes());
+        let ada_hex = hex::encode(ada.verifying_key().to_bytes());
+        let bea_hex = hex::encode(bea.verifying_key().to_bytes());
+        let ada_sig = ballot_sig::sign_with(&ada, "tasks-root1", "ada", "ship");
+        let bea_sig = ballot_sig::sign_with(&bea, "tasks-root1", "bea", "ship");
+        let signed = format!("{}{}", note_line(&ada_sig), note_line(&bea_sig));
+        let issues = tasks.join("issues.org");
+        write_text(
+            &tracker.join("vissue.toml"),
+            "prefix = \"Software\"\nseats = [\"ada\", \"bea\"]\n",
+        );
+        write_text(&issues, &board(&signed));
+        write_text(
+            &tracker.join(ballot_sig::PIN_FILE),
+            &format!("ljosbot {launcher_hex}\nada {ada_hex}\nbea {bea_hex}\n"),
+        );
+        write_text(
+            &packet.join("vissue.toml"),
+            "prefix = \"Packet\"\nseats = [\"solo\"]\n",
+        );
+        write_text(
+            &reviews.join("issues.org"),
+            "\
+#+TODO: TODO | DONE\n\
+\n\
+* TODO [#C] Packet\n\
+:PROPERTIES:\n\
+:ID:         reviews-aaaa\n\
+:END:\n",
+        );
+        git(&tracker, &["init"]);
+        git(&tracker, &["config", "user.name", "Ada Tester"]);
+        git(&tracker, &["config", "user.email", "ada@example.com"]);
+        git(&tracker, &["add", "."]);
+        git(&tracker, &["commit", "-m", "pins and ballots"]);
+        let root_sha = git_stdout(&tracker, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_ne!(root_sha, "-");
+        let ada_slot = slot::sign(
+            &launcher,
+            &root_sha,
+            "tasks-root1",
+            "ada",
+            "grok",
+            "run-ada",
+            &ada_hex,
+            "ljosbot",
+        );
+        let bea_slot = slot::sign(
+            &launcher,
+            &root_sha,
+            "tasks-root1",
+            "bea",
+            "grok",
+            "run-bea",
+            &bea_hex,
+            "ljosbot",
+        );
+        let with_slots = format!("{}{}{}", signed, note_line(&ada_slot), note_line(&bea_slot));
+        write_text(&issues, &board(&with_slots));
+        git(&tracker, &["add", "."]);
+        git(&tracker, &["commit", "-m", "slots"]);
+
+        let seat_key = dir.path().join("ada.key");
+        write_text(&seat_key, core::str::from_utf8(&[7u8; 32]).unwrap());
+        crate::install_executable(
+            &bin.join("vissue"),
+            "#!/bin/sh\ncase \"$1\" in\n  vote) printf '%s\\n' '[{\"agent\":\"ada\",\"choice\":\"ship\"},{\"agent\":\"bea\",\"choice\":\"ship\"}]' ;;\n  children) printf '%s\\n' '[]' ;;\n  show)\n    if [ \"$2\" = \"tasks-stub1\" ]; then printf '%s\\n' '{\"id\":\"tasks-stub1\",\"title\":\"Stub\"}'; else exit 1; fi\n    ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        let elf_bin = dir.path().join("elf-bin");
+        std::fs::create_dir_all(&elf_bin).unwrap();
+        crate::install_executable(&elf_bin.join("vissue"), "\x7fELF").unwrap();
+        let pack = empty_pack();
+        let tracker_s = tracker.display().to_string();
+        let packet_s = packet.display().to_string();
+        let cfg = dir.path().join("config.toml");
+        write_text(&cfg, &format!("root = \"{tracker_s}\"\n"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined =
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let cfg_s = cfg.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let home_s = home.display().to_string();
+        let joined_s = joined.to_string_lossy().into_owned();
+        set_env("VISSUE_ROOT", &packet_s);
+        set_env("ISSUE_ROOT", &packet_s);
+        set_env("VISSUE_CONFIG", &cfg_s);
+        set_env("VISSUE_PREFIX", "Packet");
+        set_env("VISSUE_NO_ROUTE", "");
+        set_env("LJOS_IN_REPO", "");
+        set_env("VISSUE_IN_REPO", "");
+        set_env("LJOS_SEAT", "ada");
+        set_env("VISSUE_AGENT", "ada");
+        set_env("LJOS_SEAT_KEY", &key_s);
+        set_env("HOME", &home_s);
+        set_env("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap());
+        set_env("XDG_DATA_HOME", home.join(".local/share").to_str().unwrap());
+        set_env("PATH", &joined_s);
+        set_env("PACKSET_URL", &pack);
+
+        assert_eq!(slot::tracker_id(), "-");
+        assert_eq!(slot::tracker_id_for("tasks-root1"), root_sha);
+        assert_eq!(
+            ballot_sig::pin_root_for("tasks-root1").as_deref(),
+            Some(tracker.as_path())
+        );
+        let card = issue_record("tasks-root1").expect("issue in the configured tracker");
+        let notes = ballot_sig::notes_of(&card);
+        assert!(
+            notes.iter().any(|note| note.starts_with("slot: ada")),
+            "{notes:?}"
+        );
+        let rows = vec![
+            serde_json::json!({"agent": "ada", "choice": "ship"}),
+            serde_json::json!({"agent": "bea", "choice": "ship"}),
+        ];
+        let families = slot::ballot_families("tasks-root1", &rows, &[]);
+        let grok: std::collections::BTreeSet<_> = families
+            .get("grok")
+            .map(|names| names.iter().cloned().collect())
+            .unwrap_or_default();
+        assert_eq!(
+            grok,
+            ["ada".to_string(), "bea".to_string()].into(),
+            "{families:?}"
+        );
+        let signatures =
+            check_seat_signatures("tasks-root1", &rows, &std::collections::BTreeSet::new())
+                .unwrap_or_else(|err| panic!("{err}"));
+        assert!(signatures.legacy.is_empty(), "{signatures:?}");
+        assert!(signatures.left_out.is_empty(), "{signatures:?}");
+        let err = decision("tasks-root1", "ada", 2).unwrap_err();
+        assert!(err.contains("runs grok"), "{err}");
+        assert!(
+            !err.contains("solo"),
+            "packet seats overrode the configured tracker roster: {err}"
+        );
+        assert!(!packet.join(ballot_sig::PIN_FILE).exists());
+
+        let missing = ballot_sig::sign_ballot("tasks-missing", "ada", "ship").unwrap_err();
+        let missing = format!("{missing:#}");
+        assert!(missing.contains("not in the tracker"), "{missing}");
+        assert!(
+            !packet.join(ballot_sig::PIN_FILE).exists(),
+            "a missing issue planted a pin file in the packet"
+        );
+
+        let elf_joined =
+            std::env::join_paths(std::iter::once(elf_bin).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let pins_before = std::fs::read(tracker.join(ballot_sig::PIN_FILE)).unwrap();
+        set_env("PATH", &elf_joined.to_string_lossy());
+        let executable = ballot_sig::sign_ballot("tasks-stub1", "ada", "ship").unwrap_err();
+        let executable = format!("{executable:#}");
+        assert!(executable.contains("not in the tracker"), "{executable}");
+        assert!(
+            !packet.join(ballot_sig::PIN_FILE).exists(),
+            "an executable vissue pinned a key for an issue the files do not hold"
+        );
+        assert_eq!(
+            std::fs::read(tracker.join(ballot_sig::PIN_FILE)).unwrap(),
+            pins_before
+        );
+        set_env("PATH", &joined_s);
+        let stubbed = ballot_sig::sign_ballot("tasks-stub1", "ada", "ship");
+        let stubbed = stubbed
+            .as_ref()
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
+        assert!(
+            !stubbed.contains("not in the tracker"),
+            "a stub that prints the issue was refused before signing: {stubbed}"
+        );
+
+        let bare = dir.path().join("bare.toml");
+        write_text(&bare, "prefix = \"Nope\"\n");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let back = crate::process_cwd().unwrap();
+        std::env::set_current_dir(&empty).unwrap();
+        struct Back(std::path::PathBuf);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _back = Back(back);
+        set_env("VISSUE_CONFIG", bare.to_str().unwrap());
+        unset_env("VISSUE_ROOT");
+        unset_env("ISSUE_ROOT");
+        unset_env("VISSUE_PREFIX");
+        unset_env("LJOS_IN_REPO");
+        unset_env("VISSUE_IN_REPO");
+        assert_eq!(ballot_sig::pin_root_for("tasks-guess1"), None);
     }
 }

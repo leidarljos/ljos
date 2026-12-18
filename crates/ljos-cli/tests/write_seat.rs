@@ -1,7 +1,7 @@
 //! A tracker write uses the seat this process already is, including the
 //! login when nobody named a seat. The process tree does not name one.
-//! A vote records any name. The other writes use the roster, when it
-//! lists seats.
+//! A vote records any name. Any other valid seat may write. A
+//! `vissue.toml` that does not read refuses the write.
 
 ljos_test_boot::harness!();
 
@@ -184,7 +184,7 @@ fn a_named_seat_writes_and_a_read_needs_no_seat() {
 }
 
 #[test]
-fn with_no_roster_any_named_seat_writes_and_a_list_keeps_the_rest_out() {
+fn any_named_seat_writes_with_or_without_a_roster() {
     let b = Bench::new();
     let note = ["note", "proj-aaaa", "progress"];
     let open = b.ljos(Some("stranger"), &note);
@@ -195,20 +195,17 @@ fn with_no_roster_any_named_seat_writes_and_a_list_keeps_the_rest_out() {
     assert!(b.calls().contains("vissue note"), "{}", b.calls());
 
     let b = Bench::new();
-    let path = b.roster("seats = [\"saddle\"]\n");
-    let refused = b.ljos(Some("stranger"), &note);
+    b.roster("seats = [\"saddle\"]\n");
+    let wrote = b.ljos(Some("stranger"), &note);
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
     );
-    assert_eq!(refused.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
-    assert!(err.contains(&path.display().to_string()), "{err}");
-    assert!(err.contains("saddle"), "names the seats it lists: {err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(wrote.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named"), "{err}");
+    assert!(b.calls().contains("vissue note"), "{}", b.calls());
 
     let listed = b.ljos(Some("saddle"), &note);
     assert!(
@@ -322,7 +319,7 @@ fn open_panel(b: &Bench, env: &[(&str, &str)]) -> Output {
 }
 
 #[test]
-fn a_panel_opened_by_an_unnamed_or_unlisted_seat_files_nothing() {
+fn a_panel_opened_by_an_unnamed_or_unlisted_seat_files() {
     let b = Bench::new();
     let unnamed = open_panel(&b, &[]);
     let err = String::from_utf8_lossy(&unnamed.stderr);
@@ -343,10 +340,9 @@ fn a_panel_opened_by_an_unnamed_or_unlisted_seat_files_nothing() {
         String::from_utf8_lossy(&unlisted.stdout),
         String::from_utf8_lossy(&unlisted.stderr)
     );
-    assert_eq!(unlisted.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert_eq!(b.calls(), before, "an unlisted seat adds nothing");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named stranger"), "{err}");
+    assert_ne!(b.calls(), before, "an unlisted seat files the decision");
 }
 
 #[test]
@@ -386,7 +382,7 @@ fn one_module_bundle(b: &Bench) -> String {
 }
 
 #[test]
-fn a_bump_plan_is_filed_only_as_a_listed_seat() {
+fn a_bump_plan_is_filed_as_the_seat_the_check_named() {
     let b = Bench::new();
     let bundle = one_module_bundle(&b);
     // No issue is on the tracker yet, so the plan creates it.
@@ -418,16 +414,15 @@ fn a_bump_plan_is_filed_only_as_a_listed_seat() {
         String::from_utf8_lossy(&unlisted.stdout),
         String::from_utf8_lossy(&unlisted.stderr)
     );
-    assert_eq!(unlisted.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named stranger"), "{err}");
+    assert!(b.calls().contains("VISSUE_AGENT=stranger"), "{}", b.calls());
 
     b.ljos_env(&[("LJOS_SEAT", "saddle"), ("VISSUE_AGENT", "inky")], &plan);
     let calls = b.calls();
     let create = calls
         .lines()
-        .find(|l| l.starts_with("vissue create"))
+        .find(|l| l.starts_with("vissue create") && l.ends_with("VISSUE_AGENT=saddle"))
         .unwrap_or_else(|| panic!("no create: {calls}"));
     assert!(create.ends_with("VISSUE_AGENT=saddle"), "{create}");
 }
@@ -504,22 +499,22 @@ fn an_assignee_that_is_another_seat_is_refused() {
 }
 
 #[test]
-fn release_hands_back_only_to_a_seat_vissue_toml_lists() {
+fn release_hands_a_ticket_to_another_named_seat() {
     let b = Bench::new();
     b.roster("seats = [\"saddle\", \"helper\"]\n");
-    let refused = b.ljos(
+    let handed_stranger = b.ljos(
         Some("saddle"),
         &["release", "proj-aaaa", "--assignee", "stranger"],
     );
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&handed_stranger.stdout),
+        String::from_utf8_lossy(&handed_stranger.stderr)
     );
-    assert_eq!(refused.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named stranger"), "{err}");
+    assert!(!err.contains("is not this seat"), "{err}");
+    assert!(b.calls().contains("vissue release"), "{}", b.calls());
 
     let handed = b.ljos(
         Some("saddle"),
@@ -531,42 +526,39 @@ fn release_hands_back_only_to_a_seat_vissue_toml_lists() {
 }
 
 #[test]
-fn a_vissue_seats_array_is_the_list_of_seats() {
+fn a_vissue_seats_array_does_not_block_a_write() {
     let b = Bench::new();
     let note = ["note", "proj-aaaa", "progress"];
     b.roster("seats = [\"saddle\"]\n");
-    let refused = b.ljos(Some("stranger"), &note);
+    let wrote = b.ljos(Some("stranger"), &note);
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
     );
-    assert_eq!(refused.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert!(err.contains("which lists saddle"), "{err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(wrote.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named stranger"), "{err}");
+    assert!(b.calls().contains("vissue note"), "{}", b.calls());
 
     b.ljos(Some("saddle"), &note);
     assert!(b.calls().contains("vissue note"), "{}", b.calls());
 }
 
 #[test]
-fn a_vissue_list_that_names_no_seat_refuses_a_note_and_records_a_vote() {
+fn a_vissue_list_that_names_no_seat_records_a_note_and_a_vote() {
     let b = Bench::new();
-    let path = b.roster("seats = []\n");
+    b.roster("seats = []\n");
     let out = b.ljos(Some("saddle"), &["note", "proj-aaaa", "progress"]);
     let err = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("lists no seat"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
-    assert!(err.contains(&path.display().to_string()), "{err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named"), "{err}");
+    assert!(b.calls().contains("vissue note"), "{}", b.calls());
     let vote = b.ljos(
         Some("saddle"),
         &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
@@ -746,13 +738,17 @@ fn ljos_seats_does_not_point_the_check_at_another_file() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
-    assert!(err.contains(&path.display().to_string()), "{err}");
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named"), "{err}");
     assert!(!err.contains(own.to_str().unwrap()), "{err}");
-    assert_eq!(b.calls(), "", "nothing reached the tracker");
+    assert!(b.calls().contains("vissue note"), "{}", b.calls());
+    let roster = std::fs::read_to_string(&path).unwrap();
+    assert!(roster.contains("saddle"), "{roster}");
+    assert!(
+        !roster.contains("stranger"),
+        "LJOS_SEATS must not rewrite vissue.toml: {roster}"
+    );
 }
 
 #[test]
@@ -918,29 +914,27 @@ fn seat_add_writes_the_roster_row_and_that_seat_can_file_and_note() {
         b.calls()
     );
 
-    let refused = b.ljos(Some("stranger"), &["note", "proj-aaaa", "left out"]);
+    let noted_stranger = b.ljos(Some("stranger"), &["note", "proj-aaaa", "left out"]);
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&noted_stranger.stdout),
+        String::from_utf8_lossy(&noted_stranger.stderr)
     );
-    assert_eq!(refused.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("no seat named stranger"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
-    assert!(!b.calls().contains("left out"), "{}", b.calls());
+    assert!(noted_stranger.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named stranger"), "{err}");
+    assert!(b.calls().contains("left out"), "{}", b.calls());
 
-    let blocked = b.ljos(Some("stranger"), &["seat", "add", "inky"]);
+    let added = b.ljos(Some("stranger"), &["seat", "add", "inky"]);
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&blocked.stdout),
-        String::from_utf8_lossy(&blocked.stderr)
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
     );
-    assert_eq!(blocked.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
+    assert!(added.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
     let roster = std::fs::read_to_string(b.tracker.join("vissue.toml")).unwrap();
-    assert!(!roster.contains("inky"), "{roster}");
+    assert!(roster.contains("inky"), "{roster}");
 }
 
 /// A table row is the same list as `seats = ["papers"]`.
@@ -955,14 +949,14 @@ fn a_seat_table_in_vissue_toml_is_the_list() {
         String::from_utf8_lossy(&noted.stderr)
     );
     assert!(b.calls().contains("vissue note"), "{}", b.calls());
-    let refused = b.ljos(Some("stranger"), &["file", "nope", "--top", "-p", "proj"]);
+    let filed = b.ljos(Some("stranger"), &["file", "nope", "--top", "-p", "proj"]);
     let err = format!(
         "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
+        String::from_utf8_lossy(&filed.stdout),
+        String::from_utf8_lossy(&filed.stderr)
     );
-    assert_eq!(refused.status.code(), Some(2), "{err}");
-    assert!(err.contains("label seat-unlisted"), "{err}");
-    assert!(err.contains("vissue.toml"), "{err}");
-    assert!(!b.calls().contains("vissue create"), "{}", b.calls());
+    assert!(filed.status.success(), "{err}");
+    assert!(!err.contains("label seat-unlisted"), "{err}");
+    assert!(!err.contains("no seat named"), "{err}");
+    assert!(b.calls().contains("vissue create"), "{}", b.calls());
 }

@@ -160,7 +160,7 @@ fn a_mapped_main_conversation_sits_and_an_unresolved_one_exits_2() {
 }
 
 #[test]
-fn an_unlisted_seat_exits_2() {
+fn a_broken_roster_exits_2_and_an_unlisted_seat_writes() {
     let world = World::new();
     let tracker = world.home.join("tracker");
     std::fs::create_dir_all(&tracker).unwrap();
@@ -168,23 +168,51 @@ fn an_unlisted_seat_exits_2() {
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
-    std::fs::write(tracker.join("vissue.toml"), "seats = [\"saddle\"]\n").unwrap();
-    let out = world.ljos(
+    std::fs::write(tracker.join("vissue.toml"), "seats = [\"saddle\"\n").unwrap();
+    let broken = world.ljos(
         &["note", "proj-aaaa", "progress"],
         &[
             ("LJOS_SEAT", "stranger"),
             ("VISSUE_ROOT", tracker.to_str().unwrap()),
         ],
     );
-    let said = text(&out);
-    assert_eq!(out.status.code(), Some(2), "{said}");
+    let said = text(&broken);
+    assert_eq!(broken.status.code(), Some(2), "{said}");
     let both = format!(
         "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&broken.stdout),
+        String::from_utf8_lossy(&broken.stderr)
     );
     assert!(both.contains("label seat-unlisted"), "{said}");
-    assert!(both.contains("stranger"), "{said}");
+    assert!(both.contains("is not TOML"), "{said}");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "seats = [\"saddle\"]\n").unwrap();
+    let marker = world.home.join("noted");
+    ljos_cli::install_executable(
+        &world.home.parent().unwrap().join("bin/vissue"),
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    let wrote = world.ljos(
+        &["note", "proj-aaaa", "progress"],
+        &[
+            ("LJOS_SEAT", "stranger"),
+            ("VISSUE_ROOT", tracker.to_str().unwrap()),
+        ],
+    );
+    let said = text(&wrote);
+    let both = format!(
+        "{}{}",
+        String::from_utf8_lossy(&wrote.stdout),
+        String::from_utf8_lossy(&wrote.stderr)
+    );
+    assert!(!both.contains("label seat-unlisted"), "{said}");
+    assert!(!both.contains("no seat named"), "{said}");
+    assert!(marker.is_file(), "an unlisted seat did not write: {said}");
 }
 
 #[test]

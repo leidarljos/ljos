@@ -3,9 +3,11 @@
 //! `$XDG_DATA_HOME/ljos/seats/SEAT/ballot.key` (or `LJOS_SEAT_KEY`), so
 //! seats sharing one HOME still sign apart. The signature rides on the
 //! issue as a `ballot-sig:` note. The tracker pins each seat's public key
-//! the first time it signs (`.ljos-seat-keys` at the tracker root,
-//! committed). Another key is refused with `will not re-sign`. A mismatched
-//! pin stops before a signature note (`the signature was not written`).
+//! the first time it signs (`.ljos-seat-keys` on the tracker that holds the
+//! issue, committed). A packet `VISSUE_ROOT` that does not hold the issue
+//! is not that tracker. Another key is refused with `will not re-sign`.
+//! A mismatched pin stops before a signature note
+//! (`the signature was not written`).
 //! The drawer row stays. The count reads the drawer agent.
 //! Each voter name counts once, and that name's newest row is the one
 //! that counts.
@@ -533,7 +535,7 @@ pub fn load_or_create(path: &std::path::Path) -> Result<SigningKey> {
 /// [`crate::slot::require_tracker_history`] could not make the history
 /// readable. A missing parent is not "the ballot was not there yet".
 pub fn recorded_before_signing(issue: &str, voter: &str, choice: &str) -> Result<bool, String> {
-    let Some(root) = env_root() else {
+    let Some(root) = pin_root_for(issue) else {
         return Ok(false);
     };
     recorded_before_signing_in(&root, issue, voter, choice)
@@ -592,10 +594,10 @@ pub(crate) fn env_root() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// What `git ARGS` prints in the tracker at `VISSUE_ROOT`, trimmed, when
-/// it succeeds. Replacements and grafts are off ([`git_history`]).
-pub(crate) fn tracker_git(args: &[&str]) -> Option<String> {
-    git_in(&env_root()?, args)
+/// What `git ARGS` prints in `root`, trimmed, when it succeeds.
+/// Replacements and grafts are off ([`git_history`]).
+pub(crate) fn tracker_git_in(root: &Path, args: &[&str]) -> Option<String> {
+    git_in(root, args)
 }
 
 /// Whether `VISSUE_ROOT` names a git checkout. `None` when no tracker root is
@@ -611,6 +613,12 @@ pub fn tracker_is_git_checkout() -> Option<bool> {
         return Some(false);
     }
     Some(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Whether `root` is a git work tree. False when git did not say so.
+#[must_use]
+pub(crate) fn tracker_is_git_checkout_in(root: &Path) -> bool {
+    tracker_git_in(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
 }
 
 /// `git` in `root` with replacements and grafts off. Pin order is the
@@ -774,9 +782,75 @@ pub fn verifies(issue: &str, note: &SigNote) -> bool {
     signature_ok(&note.key, &note.sig, &covered(issue, note))
 }
 
-/// The tracker root the pins live at.
-fn pin_path() -> Option<PathBuf> {
-    Some(env_root()?.join(PIN_FILE))
+/// Root whose `.ljos-seat-keys` belongs to `issue`.
+///
+/// [`crate::issue_spot::find`] names the tracker that holds `issue`, so a
+/// packet `VISSUE_ROOT` is not where the pin is read or written. When the
+/// id is not found, [`vissue_core::Layout::resolve`] is used only when that
+/// layout has a tracker. A guessed working directory that is not a tracker
+/// is refused, and [`env_root`] is the fallback.
+pub(crate) fn pin_root_for(issue: &str) -> Option<PathBuf> {
+    if let Some(spot) = crate::issue_spot::find(issue) {
+        return Some(spot.layout.root().to_path_buf());
+    }
+    vissue_core::Layout::resolve(None, None)
+        .ok()
+        .filter(|layout| layout.require_tracker().is_ok())
+        .map(|layout| layout.root().to_path_buf())
+        .or_else(env_root)
+}
+
+/// `.ljos-seat-keys` for [`pin_root_for`].
+fn pin_path_for(issue: &str) -> Option<PathBuf> {
+    Some(pin_root_for(issue)?.join(PIN_FILE))
+}
+
+/// Pinned keys on [`pin_root_for`], empty when that file is absent.
+fn pins_for(issue: &str) -> BTreeMap<String, String> {
+    pin_root_for(issue)
+        .as_deref()
+        .map(pins_in)
+        .unwrap_or_default()
+}
+
+/// The issue is in the tracker [`pin_root_for`] would pin. A missing id
+/// must fail before [`signing_key`] writes `.ljos-seat-keys`.
+///
+/// [`crate::issue_spot::find`] already searches the process layout and the
+/// configured tracker. A miss falls through to [`vissue_core::ops::ballots`],
+/// which is `IssueNotFound` when the resolved layout does not hold the id.
+/// When that also misses and the `vissue` on `PATH` is a script, a record
+/// [`crate::issue_record`] reads from that script counts. The tracker's own
+/// executable is not asked, and a script that does not print the issue
+/// still fails here, before a key is pinned.
+fn require_recorded_issue(issue: &str) -> Result<()> {
+    if crate::issue_spot::find(issue).is_some() {
+        return Ok(());
+    }
+    let layout = layout_for_issue(issue).with_context(|| {
+        format!("issue {issue} is not in the tracker; the signature was not written")
+    })?;
+    if let Err(err) = vissue_core::ops::ballots(&layout, issue) {
+        // A real `vissue` is not asked: the short-circuit skips `issue_record`.
+        if !crate::issue_spot::tracker_is_executable() && crate::issue_record(issue).is_ok() {
+            return Ok(());
+        }
+        return Err(err).with_context(|| {
+            format!("issue {issue} is not in the tracker; the signature was not written")
+        });
+    }
+    Ok(())
+}
+
+/// Layout that holds `issue`.
+///
+/// [`crate::issue_spot::find`] wins over the process root. When the id is
+/// not found, [`vissue_core::Layout::resolve`] is the fallback.
+fn layout_for_issue(issue: &str) -> Result<vissue_core::Layout> {
+    if let Some(spot) = crate::issue_spot::find(issue) {
+        return Ok(spot.layout);
+    }
+    vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)
 }
 
 /// `voter keyhex` lines.
@@ -816,11 +890,30 @@ fn parse_pins_strict(text: &str) -> Result<BTreeMap<String, String>> {
 
 /// The pinned keys for record checking, and where they came from.
 ///
+/// This is the process root (`VISSUE_ROOT`). A check that names an issue
+/// uses [`pins_for_check_of`], so a packet root does not stand in for the
+/// tracker that holds the issue.
+///
 /// When there is no pin file, checking starts with no pins and the source is
 /// `none: first-seen in this check`. A link to a missing file is a pin file
 /// that cannot be read, not an absent one.
 pub fn pins_for_check() -> Result<(BTreeMap<String, String>, String)> {
     match env_root() {
+        Some(root) => pins_for_check_in(&root),
+        None => Ok((BTreeMap::new(), NO_PIN_FILE.into())),
+    }
+}
+
+/// [`pins_for_check`] for the tracker that holds `issue`.
+///
+/// [`crate::issue_spot::find`] names that tracker. When the id is not found,
+/// a resolved layout is used only when it has a tracker, and then [`env_root`].
+///
+/// # Errors
+///
+/// The pin file exists and cannot be read, or a line is not `voter key`.
+pub fn pins_for_check_of(issue: &str) -> Result<(BTreeMap<String, String>, String)> {
+    match pin_root_for(issue) {
         Some(root) => pins_for_check_in(&root),
         None => Ok((BTreeMap::new(), NO_PIN_FILE.into())),
     }
@@ -848,9 +941,15 @@ pub fn pins_for_check_in(root: &Path) -> Result<(BTreeMap<String, String>, Strin
 /// The pinned keys, empty when there is no pin file.
 #[must_use]
 pub fn pins() -> BTreeMap<String, String> {
-    pin_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_pins(&t))
+    env_root().map(|root| pins_in(&root)).unwrap_or_default()
+}
+
+/// The pinned keys at `root`, empty when that file is absent.
+#[must_use]
+pub(crate) fn pins_in(root: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(root.join(PIN_FILE))
+        .ok()
+        .map(|text| parse_pins(&text))
         .unwrap_or_default()
 }
 
@@ -1359,26 +1458,65 @@ pub fn identity() -> SessionIdentity {
     claimed
 }
 
+/// A seat key that is not the key pinned for that seat on this issue's tracker.
+///
+/// The note confirmation uses `report` (`note stored unsigned`). Other callers
+/// see `detail` (`the signature was not written`). A missing issue, or a
+/// ballot read that failed, is not this error.
+#[derive(Debug)]
+struct PinMismatch {
+    detail: String,
+    report: String,
+}
+
+impl std::fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for PinMismatch {}
+
+fn unsigned_pin_report(voter: &str, pinned: &str, mine: &str) -> String {
+    format!(
+        "note stored unsigned: seat {voter} is pinned to key {}…, and this machine's key is {}…; .ljos-seat-keys was left unchanged\n",
+        key_prefix(pinned),
+        key_prefix(mine),
+    )
+}
+
 /// The key `voter` signs with, pinned on first use.
-fn signing_key(voter: &str) -> Result<(SigningKey, String)> {
+fn signing_key(issue: &str, voter: &str) -> Result<(SigningKey, String)> {
     let path = seat_key_path(voter)
         .ok_or_else(|| anyhow::anyhow!("no place for a seat key: HOME and XDG_DATA_HOME are unset; the signature was not written"))?;
     let key = load_or_create(&path)?;
     let mine = hex::encode(key.verifying_key().to_bytes());
-    let pinned = match pin_path() {
-        Some(p) if !pins().contains_key(voter.trim()) => pin_first(&p, voter.trim(), &mine)?,
-        _ => pins(),
+    let pinned = match pin_path_for(issue) {
+        Some(path) => {
+            let held = std::fs::read_to_string(&path)
+                .map(|text| parse_pins(&text))
+                .unwrap_or_default();
+            if held.contains_key(voter.trim()) {
+                held
+            } else {
+                pin_first(&path, voter.trim(), &mine)?
+            }
+        }
+        None => BTreeMap::new(),
     };
     let mine_fp = key_fingerprint(&mine);
     if let Some(k) = pinned
         .get(voter.trim())
         .filter(|k| key_fingerprint(k) != mine_fp)
     {
-        bail!(
+        let report =
+            unsigned_pin_line(issue).unwrap_or_else(|| unsigned_pin_report(voter, k, &mine));
+        let detail = format!(
             "seat {voter} is pinned to key {}…, and this key is {}…; the signature was not written",
             &k[..12.min(k.len())],
             &mine[..12]
         );
+        return Err(PinMismatch { detail, report }.into());
     }
     Ok((key, mine))
 }
@@ -1530,6 +1668,7 @@ pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
         }
     }
     let _clear = ClearCast;
+    require_recorded_issue(issue)?;
     // A protected name is signed by the caster embedded in the agent.
     // The named seat's key is never loaded.
     let (signer, persona) = match parse_caster_persona_voter(voter) {
@@ -1549,7 +1688,7 @@ pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
             }
         }
     }
-    let (key, mine) = signing_key(&signer)?;
+    let (key, mine) = signing_key(issue, &signer)?;
     let bind = current_bind();
     let id = identity();
     let note = if let Some(bind) = &bind {
@@ -1640,7 +1779,7 @@ fn same_voter(signed: &str, voter: &str) -> bool {
 }
 
 fn newest_sig(issue: &str, voter: &str) -> Option<(SigNote, bool)> {
-    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let layout = layout_for_issue(issue).ok()?;
     let heading = match crate::issue_spot::in_layout(&layout, issue) {
         Some(spot) => spot.rec().heading.clone(),
         None => vissue_core::store::find_by_id(&layout, issue).ok()??.0,
@@ -1676,9 +1815,60 @@ fn newest_sig(issue: &str, voter: &str) -> Option<(SigNote, bool)> {
 }
 
 pub(crate) fn write_sig_note(issue: &str, note: &str) -> Result<()> {
-    let layout = vissue_core::Layout::resolve(None, None)?;
+    let layout = layout_for_issue(issue)?;
     vissue_core::ops::note(&layout, issue, note)?;
     Ok(())
+}
+
+/// What a stored note adds when signing its seat's ballot.
+///
+/// Success is the signature line. A pin mismatch names the seat, the pinned
+/// key prefix, and this machine's key prefix from [`seat_key_path`], and
+/// says the note was stored unsigned. `.ljos-seat-keys` is not rewritten.
+/// `deedar/host.key` is not read.
+///
+/// The returned line is the whole report. The caller prints it once.
+/// This function does not write it to stderr as well.
+///
+/// `"note stored unsigned"` is only the line when the seat key does not match
+/// its pin. A missing issue, or a ballot read that failed, is `ljos note:`
+/// plus that error.
+#[must_use]
+pub fn note_sign_suffix(issue: &str) -> String {
+    match sign_own_ballot(issue) {
+        Ok(line) => line,
+        Err(err) => unsigned_note_line(&err),
+    }
+}
+
+/// The line a signing failure adds to the note confirmation.
+///
+/// A pin mismatch contributes its stored-unsigned report. Any other error is
+/// named as itself, even when this seat's pin would also disagree.
+fn unsigned_note_line(err: &anyhow::Error) -> String {
+    if let Some(mismatch) = err.downcast_ref::<PinMismatch>() {
+        return mismatch.report.clone();
+    }
+    format!("ljos note: {err:#}\n")
+}
+
+/// The pin and the key at [`seat_key_path`] disagree.
+///
+/// `None` when this seat has no pin, the keys agree, or the only path on
+/// offer is the machine key. Nothing is written.
+fn unsigned_pin_line(issue: &str) -> Option<String> {
+    let voter = own_voter()?;
+    let path = seat_key_path(&voter)?;
+    if is_box_host_key(&path) {
+        return None;
+    }
+    let pinned = pins_for(issue).get(voter.trim())?.clone();
+    let key = key_from_file(&path).ok()?;
+    let mine = hex::encode(key.verifying_key().to_bytes());
+    if key_fingerprint(&pinned) == key_fingerprint(&mine) {
+        return None;
+    }
+    Some(unsigned_pin_report(&voter, &pinned, &mine))
 }
 
 /// Sign the ballot this process's seat cast on `issue`, when it has one.
@@ -1690,7 +1880,7 @@ pub fn sign_own_ballot(issue: &str) -> Result<String> {
     let Some(voter) = own_voter() else {
         return Ok(String::new());
     };
-    let layout = vissue_core::Layout::resolve(None, None)?;
+    let layout = layout_for_issue(issue)?;
     // The id's own project first; the whole tracker only when it is not there.
     let ballots = match crate::issue_spot::ballots_in(&layout, issue) {
         Some(ballots) => ballots,
@@ -1844,14 +2034,16 @@ pub fn candidate_verifies(note: &CandidateNote) -> bool {
 ///
 /// # Errors
 ///
-/// No seat key, or a key that does not match the pin.
+/// No seat key, a key that does not match the pin, or an issue the tracker
+/// does not hold. A missing issue writes no `.ljos-seat-keys`.
 pub fn sign_candidate(
     issue: &str,
     seat: &str,
     id: &SessionIdentity,
     saw: &[String],
 ) -> Result<String> {
-    let (key, _) = signing_key(seat)?;
+    require_recorded_issue(issue)?;
+    let (key, _) = signing_key(issue, seat)?;
     let harness = field(&id.harness);
     let nonce = field(&id.nonce);
     let saw_tok = saw_token(saw);
@@ -2306,6 +2498,318 @@ mod tests {
         )]
         .into();
         assert!(seat_problems("d-1", &[("alice", "ship")], &[note], &pins).is_empty());
+    }
+
+    /// A note is stored, then signing refuses a pinned key. The confirmation
+    /// names both key prefixes and says the note is unsigned. The pin file
+    /// and the machine key are left as they were.
+    #[test]
+    fn a_pinned_key_mismatch_on_a_note_reports_unsigned_and_keeps_the_pin() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let project = tracker.join("Software/probe");
+        std::fs::create_dir_all(&project).unwrap();
+        let home = dir.path().join("home");
+        let host = home.join(".config/deedar/host.key");
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let mine = key(1);
+        let pinned_key = key(2);
+        let decoy = key(9);
+        let mine_hex = hex::encode(mine.verifying_key().to_bytes());
+        let pin_hex = hex::encode(pinned_key.verifying_key().to_bytes());
+        let decoy_hex = hex::encode(decoy.verifying_key().to_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                project.join("issues.org"),
+                "#+TODO: TODO STARTED | DONE CANCELLED\n\n\
+* TODO [#C] Probe\n\
+:PROPERTIES:\n\
+:ID:         probe-nyi1\n\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n",
+            )
+            .unwrap();
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {pin_hex}\n")).unwrap();
+            std::fs::write(&seat_key, [1u8; 32]).unwrap();
+            std::fs::write(&host, [9u8; 32]).unwrap();
+        }
+        let pins_before = std::fs::read(tracker.join(PIN_FILE)).unwrap();
+        let host_before = std::fs::read(&host).unwrap();
+        let tracker_s = tracker.display().to_string();
+        let home_s = home.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let cfg = dir.path().join("config.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let cfg_s = cfg.display().to_string();
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Restore {
+            fn set(pairs: &[(&'static str, &str)]) -> Self {
+                let saved = pairs
+                    .iter()
+                    .map(|(key, value)| {
+                        let prev = std::env::var_os(key);
+                        unsafe { std::env::set_var(key, value) };
+                        (*key, prev)
+                    })
+                    .collect();
+                Self(saved)
+            }
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, prev) in &self.0 {
+                    unsafe {
+                        match prev {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _env = crate::with_env_mutation(|| {
+            Restore::set(&[
+                ("VISSUE_ROOT", tracker_s.as_str()),
+                ("ISSUE_ROOT", tracker_s.as_str()),
+                ("VISSUE_PREFIX", "Software"),
+                ("VISSUE_NO_ROUTE", "1"),
+                ("VISSUE_CONFIG", cfg_s.as_str()),
+                ("LJOS_SEAT", "ada"),
+                ("VISSUE_AGENT", "ada"),
+                ("LJOS_SEAT_KEY", key_s.as_str()),
+                ("HOME", home_s.as_str()),
+                ("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap()),
+            ])
+        });
+        let layout = vissue_core::Layout::new(&tracker, "Software");
+        let noted = crate::note_keeping_claim_stamps(&layout, "probe-nyi1", "pinned key mismatch")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(noted.contains("probe-nyi1: noted"), "{noted}");
+        let board = std::fs::read_to_string(project.join("issues.org")).unwrap();
+        assert!(board.contains("pinned key mismatch"), "{board}");
+        let mut said = String::from("probe-nyi1: noted\n");
+        said.push_str(&note_sign_suffix("probe-nyi1"));
+        assert!(said.contains("note stored unsigned"), "{said}");
+        assert!(said.contains("seat ada"), "{said}");
+        assert!(said.contains(&pin_hex[..12]), "{said}");
+        assert!(said.contains(&mine_hex[..12]), "{said}");
+        assert!(
+            said.contains(".ljos-seat-keys was left unchanged"),
+            "{said}"
+        );
+        assert!(!said.contains(&decoy_hex), "{said}");
+        assert_ne!(&pin_hex[..12], &mine_hex[..12]);
+        assert_eq!(std::fs::read(tracker.join(PIN_FILE)).unwrap(), pins_before);
+        assert_eq!(std::fs::read(&host).unwrap(), host_before);
+    }
+
+    /// A review packet is `VISSUE_ROOT` and does not hold the issue. A pin
+    /// that does not match this seat is enforced on the configured tracker:
+    /// `sign_ballot`, `sign_own_ballot`, and `note_sign_suffix` refuse, and
+    /// the packet gains no `.ljos-seat-keys`. After that pin is removed, the
+    /// same three calls sign on the configured tracker and still leave the
+    /// packet untouched.
+    #[test]
+    fn a_packet_root_pins_the_seat_on_the_configured_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let packet = dir.path().join("packet");
+        let tasks = tracker.join("Software/tasks");
+        let reviews = packet.join("Packet/reviews");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::create_dir_all(&reviews).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let mine = key(4);
+        let public = hex::encode(mine.verifying_key().to_bytes());
+        let packet_board = "\
+#+TODO: TODO | DONE\n\n\
+* TODO [#C] Packet\n\
+:PROPERTIES:\n\
+:ID:         reviews-aaaa\n\
+:END:\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                tasks.join("issues.org"),
+                "#+TODO: TODO STARTED | DONE CANCELLED\n\n\
+* TODO [#C] Held elsewhere\n\
+:PROPERTIES:\n\
+:ID:         tasks-pin1\n\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n",
+            )
+            .unwrap();
+            std::fs::write(packet.join("vissue.toml"), "prefix = \"Packet\"\n").unwrap();
+            std::fs::write(reviews.join("issues.org"), packet_board).unwrap();
+            std::fs::write(&seat_key, [4u8; 32]).unwrap();
+            let wrong = key(9);
+            let wrong_hex = hex::encode(wrong.verifying_key().to_bytes());
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {wrong_hex}\n")).unwrap();
+        }
+        let packet_before = std::fs::read(reviews.join("issues.org")).unwrap();
+        let cfg = dir.path().join("config.toml");
+        let tracker_s = tracker.display().to_string();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let packet_s = packet.display().to_string();
+        let cfg_s = cfg.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let home_s = home.display().to_string();
+        let set = |key: &str, value: &str| {
+            crate::with_env_mutation(|| unsafe { std::env::set_var(key, value) });
+        };
+        set("VISSUE_ROOT", &packet_s);
+        set("ISSUE_ROOT", &packet_s);
+        set("VISSUE_CONFIG", &cfg_s);
+        set("VISSUE_PREFIX", "Packet");
+        set("VISSUE_NO_ROUTE", "");
+        set("LJOS_IN_REPO", "");
+        set("VISSUE_IN_REPO", "");
+        set("LJOS_SEAT", "ada");
+        set("VISSUE_AGENT", "ada");
+        set("LJOS_SEAT_KEY", &key_s);
+        set("HOME", &home_s);
+        set("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap());
+        set("XDG_DATA_HOME", home.join(".local/share").to_str().unwrap());
+        let wrong_hex = hex::encode(key(9).verifying_key().to_bytes());
+        let pin_file = tracker.join(PIN_FILE);
+        let pinned = std::fs::read(&pin_file).unwrap();
+        let (checked, source) = pins_for_check_of("tasks-pin1").unwrap();
+        assert_eq!(
+            checked.get("ada").map(String::as_str),
+            Some(wrong_hex.as_str())
+        );
+        assert!(source.starts_with(&tracker_s), "{source}");
+        assert!(!source.starts_with(&packet_s), "{source}");
+        assert!(!packet.join(PIN_FILE).exists());
+        let denied = sign_ballot("tasks-pin1", "ada", "ship").unwrap_err();
+        assert!(denied.downcast_ref::<PinMismatch>().is_some(), "{denied:#}");
+        let denied = sign_own_ballot("tasks-pin1").unwrap_err();
+        assert!(denied.downcast_ref::<PinMismatch>().is_some(), "{denied:#}");
+        let said = note_sign_suffix("tasks-pin1");
+        assert!(said.contains("note stored unsigned"), "{said}");
+        assert!(said.contains(&wrong_hex[..12]), "{said}");
+        assert!(said.contains(&public[..12]), "{said}");
+        assert!(!said.contains("ljos note:"), "{said}");
+        assert_eq!(std::fs::read(&pin_file).unwrap(), pinned);
+        assert!(!std::fs::read_to_string(tasks.join("issues.org"))
+            .unwrap()
+            .contains("ballot-sig:"));
+        assert!(!packet.join(PIN_FILE).exists());
+        assert_eq!(
+            std::fs::read(reviews.join("issues.org")).unwrap(),
+            packet_before
+        );
+        std::fs::remove_file(&pin_file).unwrap();
+        let signed = sign_ballot("tasks-pin1", "ada", "ship").unwrap();
+        assert!(signed.contains("ballot signed by ada"), "{signed}");
+        let own = sign_own_ballot("tasks-pin1").unwrap();
+        assert!(own.contains("ballot already signed by ada"), "{own}");
+        let again = note_sign_suffix("tasks-pin1");
+        assert!(again.contains("ballot already signed by ada"), "{again}");
+        assert_eq!(
+            std::fs::read_to_string(&pin_file).unwrap(),
+            format!("ada {public}\n")
+        );
+        assert!(!packet.join(PIN_FILE).exists());
+        assert_eq!(
+            std::fs::read(reviews.join("issues.org")).unwrap(),
+            packet_before
+        );
+    }
+
+    /// A missing issue is not reported as an unsigned pin, even when this
+    /// seat's key disagrees with the pin on the tracker the lookup reached.
+    #[test]
+    fn a_missing_issue_is_not_an_unsigned_pin() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        std::fs::create_dir_all(tracker.join("Software/tasks")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let pinned_key = key(2);
+        let pin_hex = hex::encode(pinned_key.verifying_key().to_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                tracker.join("Software/tasks/issues.org"),
+                "#+TODO: TODO | DONE\n\n\
+* TODO [#C] Other\n\
+:PROPERTIES:\n\
+:ID:         tasks-keep\n\
+:END:\n",
+            )
+            .unwrap();
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {pin_hex}\n")).unwrap();
+            std::fs::write(&seat_key, [1u8; 32]).unwrap();
+        }
+        let pins_before = std::fs::read(tracker.join(PIN_FILE)).unwrap();
+        let tracker_s = tracker.display().to_string();
+        let cfg = dir.path().join("config.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let cfg_s = cfg.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let home_s = home.display().to_string();
+        let set = |key: &str, value: &str| {
+            crate::with_env_mutation(|| unsafe { std::env::set_var(key, value) });
+        };
+        set("VISSUE_ROOT", &tracker_s);
+        set("ISSUE_ROOT", &tracker_s);
+        set("VISSUE_CONFIG", &cfg_s);
+        set("VISSUE_PREFIX", "Software");
+        set("VISSUE_NO_ROUTE", "1");
+        set("LJOS_IN_REPO", "");
+        set("VISSUE_IN_REPO", "");
+        set("LJOS_SEAT", "ada");
+        set("VISSUE_AGENT", "ada");
+        set("LJOS_SEAT_KEY", &key_s);
+        set("HOME", &home_s);
+        let err = sign_own_ballot("tasks-miss1").unwrap_err();
+        assert!(err.downcast_ref::<PinMismatch>().is_none(), "{err:#}");
+        let said = note_sign_suffix("tasks-miss1");
+        assert!(said.starts_with("ljos note:"), "{said}");
+        assert!(!said.contains("note stored unsigned"), "{said}");
+        assert_eq!(std::fs::read(tracker.join(PIN_FILE)).unwrap(), pins_before);
     }
 
     /// One server answers a parent and its subagents: each call is the

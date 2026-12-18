@@ -777,7 +777,7 @@ enum RecordCmd {
 enum SeatAction {
     /// Add a seat name to the tracker's seat list.
     ///
-    /// The list is the `seats` table in the tracker's `vissue.toml`. A seat that is not on it cannot write once the list exists.
+    /// The list is the `seats` table in the tracker's `vissue.toml`. Any valid seat can write, listed or not. A file that does not read refuses the write.
     ///
     /// Example: `LJOS_SEAT=alice ljos seat add alice`
     Add {
@@ -2975,7 +2975,8 @@ enum Cmd {
     /// when that login is missing. A session with no id that would share the
     /// bare runner name says so.
     /// `add` writes a row in the tracker's vissue.toml. The first `add`
-    /// starts the list, and a seat that is not on it cannot write.
+    /// starts the list. A seat that is not on it can still write.
+    /// A file that does not read refuses the write.
     /// `grant` records a quoted yes to close. `--via` has to be this
     /// process's seat.
     ///
@@ -6318,12 +6319,12 @@ fn main() {
             } else {
                 ljos_cli::emit!("label {}: {}", label.label, label.detail);
             }
-            // A seat that was not resolved or is not on the roster, and
-            // an unseen mail recipient, are failed commands. 2 is the
-            // status a bad invocation already uses, so a script that
-            // checks the status sees the failure. Every workflow warning,
-            // a passed round and a Hold included, wrote nothing and exits
-            // 1. Other labels are notes and still exit 0.
+            // A seat that was not resolved, a roster file that does not
+            // read, and an unseen mail recipient, are failed commands. 2
+            // is the status a bad invocation already uses, so a script
+            // that checks the status sees the failure. Every workflow
+            // warning, a passed round and a Hold included, wrote nothing
+            // and exits 1. Other labels are notes and still exit 0.
             if matches!(
                 label.label,
                 "seat-unresolved" | "seat-unlisted" | "recipient-unseen"
@@ -9357,9 +9358,10 @@ fn run_command() -> Result<()> {
                 stop_ticket(&issue);
                 // The note is the tracker write. Reconciling a claim the
                 // graph did not take waits until that write has landed, and
-                // only for a short bound. The tracker prints `{id}: noted`
-                // and nothing else is added to that confirmation: a second
-                // `noted on` line used to follow it.
+                // only for a short bound. The tracker prints `{id}: noted`.
+                // A pin that refuses the signature is part of that
+                // confirmation: the note was stored unsigned. A second
+                // `noted on` line used to follow the confirmation.
                 // Text that starts with a dash goes after `--`, so vissue
                 // does not read it as a flag.
                 let guard: &[&str] = if text.starts_with('-') { &["--"] } else { &[] };
@@ -9374,10 +9376,7 @@ fn run_command() -> Result<()> {
                 if let Some(line) = ljos_cli::assist_note_line(&issue) {
                     said.push_str(&line);
                 }
-                match ljos_cli::ballot_sig::sign_own_ballot(&issue) {
-                    Ok(line) => said.push_str(&line),
-                    Err(e) => ljos_cli::say!("ljos note: {e:#}"),
-                }
+                said.push_str(&ljos_cli::ballot_sig::note_sign_suffix(&issue));
                 said.push_str(&ljos_cli::persist_tracker(&issue, "noted"));
                 ljos_cli::stamp_note_seat(&issue);
                 ljos_cli::seat_resolve::note_seat_write(&ljos_cli::seat_name());

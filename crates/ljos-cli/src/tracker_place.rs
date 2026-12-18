@@ -334,8 +334,11 @@ pub fn configured() -> Option<PathBuf> {
     (!named.is_empty()).then(|| crate::expand(named))
 }
 
-/// Whether `ISSUE_ROOT` or `VISSUE_ROOT` already names a tracker, which
-/// every child inherits and which outranks everything below it.
+/// Whether `ISSUE_ROOT` or `VISSUE_ROOT` already names a root, which every
+/// child inherits and which outranks the configured tracker here. A review
+/// packet can be that root and still not hold the id. [`crate::issue_spot::route_env`]
+/// points that id's `vissue` child at the configured tracker once the id
+/// is found there.
 #[must_use]
 pub fn named_in_env() -> bool {
     ["ISSUE_ROOT", "VISSUE_ROOT"]
@@ -350,7 +353,10 @@ pub fn named_in_env() -> bool {
 /// child inherits that one, nor when the working directory is a tracker
 /// that carries a `vissue.toml`: standing in a tracker means that tracker,
 /// and this keeps vissue's own rule. Nothing is set either when the seat
-/// configured no root, where there is nothing to name.
+/// configured no root, where there is nothing to name. An id the inherited
+/// root does not hold is retargeted later by [`crate::issue_spot::route_env`],
+/// which sets `VISSUE_NO_ROUTE` only after the configured layout is found
+/// and does not clear `LJOS_SEAT`, `VISSUE_AGENT`, or the harness session.
 pub fn bind_root(cmd: &mut std::process::Command) {
     if in_repo_requested() {
         if let Ok(here) = crate::process_cwd() {

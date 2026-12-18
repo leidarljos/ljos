@@ -41,9 +41,12 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
   dest=${1:-${LJOS_SIBLING_DEST:-${XDG_CACHE_HOME:-$HOME/.cache}/ljos/sibling-bin}}
   mkdir -p "$dest" || return $?
   dest=$(CDPATH= cd -- "$dest" && pwd) || return $?
-  if ! "$script_path" "$dest"; then
-    return $?
-  fi
+  # `if ! cmd` makes `$?` the status of the negation, which is 0 when
+  # the installer failed. Keep the installer's status, including under
+  # `set -e`, and leave PATH unchanged until the install succeeds.
+  # Do not store that status in a variable: the sourcing shell would
+  # keep the name.
+  if "$script_path" "$dest"; then :; else return $?; fi
   case ":${PATH}:" in
     *":${dest}:"*) ;;
     *) PATH="${dest}:${PATH}" ;;

@@ -1,5 +1,5 @@
-//! A tracker write through the server is refused for a seat vissue.toml
-//! does not list, once that file lists seats. Reads stay open.
+//! A tracker write through the server accepts any valid seat name, including
+//! one `vissue.toml` does not list. Reads stay open.
 
 ljos_test_boot::harness!();
 use std::path::Path;
@@ -12,7 +12,11 @@ fn server(root: &Path) -> impl Fn(&str, serde_json::Value) -> String {
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
-    std::fs::write(tracker.join("vissue.toml"), "seats = [\"saddle\"]\n").unwrap();
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "seats = [\"cursor\", \"saddle\"]\n",
+    )
+    .unwrap();
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
     let server = root.join("server");
     let body = format!(
@@ -42,7 +46,7 @@ fn server(root: &Path) -> impl Fn(&str, serde_json::Value) -> String {
 }
 
 #[test]
-fn vissue_toml_keeps_unlisted_seats_off_the_tracker() {
+fn any_named_seat_writes_even_when_vissue_toml_lists_other_seats() {
     let root = tempfile::tempdir().unwrap();
     let call = server(root.path());
     let note = |seat: &str| {
@@ -52,43 +56,43 @@ fn vissue_toml_keeps_unlisted_seats_off_the_tracker() {
         )
     };
 
-    let refused = note("stranger");
-    assert!(refused.contains("\"isError\":true"), "{refused}");
-    assert!(refused.contains("no seat named stranger"), "{refused}");
-    assert!(
-        refused.contains("vissue.toml") || refused.contains("saddle"),
-        "{refused}"
-    );
-    let claim = call(
-        "ljos_claim",
-        serde_json::json!({"seat": "stranger", "node": "proj-aaaa"}),
-    );
-    assert!(claim.contains("no seat named stranger"), "{claim}");
-    let bound = call(
-        "ljos_playbook",
-        serde_json::json!({"seat": "stranger", "issue": "proj-aaaa", "name": "sit"}),
-    );
-    assert!(bound.contains("no seat named stranger"), "{bound}");
-    for (tool, args) in [
-        (
-            "ljos_vote",
-            serde_json::json!({"seat": "stranger", "issue": "proj-aaaa", "choice": "accept", "used": "none"}),
-        ),
-        (
-            "ljos_vote",
-            serde_json::json!({"seat": "stranger", "issue": "proj-aaaa", "withdraw": true}),
-        ),
-        (
-            "ljos_predict",
-            serde_json::json!({"seat": "stranger", "issue": "proj-aaaa", "expect": "accept"}),
-        ),
-        (
-            "ljos_bump_plan",
-            serde_json::json!({"seat": "stranger", "bundle": "bundle", "project": "proj", "parent": "proj-aaaa"}),
-        ),
-    ] {
-        let said = call(tool, args);
-        assert!(said.contains("no seat named stranger"), "{tool}: {said}");
+    for seat in ["cursor-nrfrlk4f2u", "stranger"] {
+        for (tool, mut args) in [
+            (
+                "ljos_finish",
+                serde_json::json!({"issue": "proj-aaaa", "lesson": "x"}),
+            ),
+            (
+                "ljos_note",
+                serde_json::json!({"issue": "proj-aaaa", "text": "progress"}),
+            ),
+            ("ljos_claim", serde_json::json!({"node": "proj-aaaa"})),
+            (
+                "ljos_playbook",
+                serde_json::json!({"issue": "proj-aaaa", "name": "sit"}),
+            ),
+            (
+                "ljos_vote",
+                serde_json::json!({"issue": "proj-aaaa", "choice": "accept", "used": "none"}),
+            ),
+            (
+                "ljos_vote",
+                serde_json::json!({"issue": "proj-aaaa", "withdraw": true}),
+            ),
+            (
+                "ljos_predict",
+                serde_json::json!({"issue": "proj-aaaa", "expect": "accept"}),
+            ),
+            (
+                "ljos_bump_plan",
+                serde_json::json!({"bundle": "bundle", "project": "proj", "parent": "proj-aaaa"}),
+            ),
+        ] {
+            args["seat"] = serde_json::Value::from(seat);
+            let said = call(tool, args);
+            assert!(!said.contains("no seat named"), "{seat} {tool}: {said}");
+            assert!(!said.contains("seat-unlisted"), "{seat} {tool}: {said}");
+        }
     }
     let tally = call(
         "ljos_vote",
