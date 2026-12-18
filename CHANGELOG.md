@@ -10,6 +10,47 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.3.2 (2026-12-17)
+
+### Fixes
+
+- A closest-flag line kept only the first letter of a short word it
+  repeated.
+  `ljos list -n5 --hello` told the person to run `ljos list -n --help`,
+  which drops the count.
+  It now says `ljos list -n<value> --help`.
+  A cluster such as `-qp` keeps every letter.
+- A short spelling of a flag that takes no dash word was still the
+  closest-flag line.
+  `ljos list -n --hello` named `--help` and told the person to run
+  `ljos list -n --help`, which still lacks the count.
+  That word now gets the unknown-flag line, as it does after `--limit`.
+  The same line is used for `-t` on `file`, including a cluster whose
+  last letter is that flag.
+  A short flag that does take a dash word still names the closest flag.
+  `ljos file -p --hello title` is that case.
+  A switch after the short flag still keeps clap's missing-value error.
+- After a flag that needs a count, a time or a priority, an unknown word
+  that starts with two dashes gets the unknown-flag line.
+  A word close to a real flag gets it too.
+  `ljos list --limit --hello` no longer names `--help` as the closest
+  flag, which would repeat the command without the count.
+  This covers every numeric flag, and `--priority`, `--type`, `--kind`
+  and `--deadline`.
+  A switch after one of them keeps clap's missing-value error.
+
+### Miscellaneous
+
+- A test pins the closest-flag line after a joined value or a switch, as
+  in `ljos list --limit=5 --hello` and `ljos list --json --hello`.
+- A test reads valid text, a byte that is not UTF-8 and a torn
+  character.
+  The read fails with InvalidData.
+- The encrypt-filing test asserts the pin's refusal line.
+  When vissue takes `--encrypt`, it also asserts the sealed directory.
+  The held-note tests assert the target issue.
+
+
 ## 1.3.1 (2026-12-17)
 
 ### Fixes
