@@ -1,10 +1,11 @@
-//! The pinned vissue 0.27.3 accepts `--encrypt` and `--scope`.
-//!
-//! When `vissue create --help` lists `--encrypt`, the test enrolls a key
-//! and the new id is a directory ending in `.sealed`.
-//! A vissue without `--encrypt` makes the command exit 1, with an empty
-//! stdout and the refusal line on stderr. The tracker gets no commit, and
-//! the title is not on `Software/demo/issues.org`.
+//! When `vissue create --help` lists `--encrypt`, the test enrolls a key,
+//! `ljos file --encrypt` exits 0, and stdout is one non-empty line, the id.
+//! The tracker gains one commit, `Software/demo/issues/<id>.sealed` is a
+//! directory, the title is not on `Software/demo/issues.org`, and no file
+//! the tracker holds contains the title bytes in the clear.
+//! When that help does not list `--encrypt`, the command exits 1 with an
+//! empty stdout and the refusal line on stderr, the commit count is
+//! unchanged, and the title is not on `Software/demo/issues.org`.
 
 ljos_test_boot::harness!();
 
@@ -23,17 +24,19 @@ const REFUSAL: &str = concat!(
     "For more information, try '--help'.\n",
 );
 
-/// The pinned vissue 0.27.3 accepts `--encrypt` and `--scope`.
-///
-/// When `vissue create --help` lists `--encrypt`, the test enrolls a key
-/// and the new id is a directory ending in `.sealed`.
-/// A vissue without `--encrypt` makes the command exit 1, with an empty
-/// stdout and the refusal line on stderr. The tracker gets no commit, and
-/// the title is not on `Software/demo/issues.org`.
+/// When `vissue create --help` lists `--encrypt`, the test enrolls a key,
+/// `ljos file --encrypt` exits 0, and stdout is one non-empty line, the id.
+/// The tracker gains one commit, `Software/demo/issues/<id>.sealed` is a
+/// directory, the title is not on `Software/demo/issues.org`, and no file
+/// the tracker holds contains the title bytes in the clear.
+/// When that help does not list `--encrypt`, the command exits 1 with an
+/// empty stdout and the refusal line on stderr, the commit count is
+/// unchanged, and the title is not on `Software/demo/issues.org`.
 #[test]
 fn an_encrypted_filing_never_leaves_its_title_on_the_plain_board() {
     let world = World::with_vissue_on_path();
-    if create_help_lists_encrypt(&world) {
+    let lists_encrypt = create_help_lists_encrypt(&world);
+    if lists_encrypt {
         let enrolled = world
             .command("vissue")
             .args(["secret", "keygen", "--enroll"])
@@ -45,22 +48,39 @@ fn an_encrypted_filing_never_leaves_its_title_on_the_plain_board() {
     let title = "Rotate the signing keys";
     let filed = world.ljos(&["file", "--encrypt", "-p", "demo", "--top", title]);
     let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
-    assert!(!org.contains(title), "{org}\n{}", said(&filed));
-    if !filed.status.success() {
-        assert_eq!(filed.status.code(), Some(1), "{}", said(&filed));
-        assert!(filed.stdout.is_empty(), "{}", said(&filed));
-        let err = String::from_utf8_lossy(&filed.stderr);
-        assert_eq!(err.as_ref(), REFUSAL, "{}", said(&filed));
-        assert_eq!(world.commits(), before, "{}", said(&filed));
-    } else {
+    if lists_encrypt {
+        assert_eq!(filed.status.code(), Some(0), "{}", said(&filed));
+        assert!(!org.contains(title), "{org}\n{}", said(&filed));
         let stdout = String::from_utf8_lossy(&filed.stdout);
-        let id = stdout.lines().next().unwrap_or("").trim();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "{}", said(&filed));
+        let id = lines[0];
         assert!(!id.is_empty(), "{}", said(&filed));
+        assert_eq!(world.commits(), before + 1, "{}", said(&filed));
         let sealed = world
             .tracker()
             .join("Software/demo/issues")
             .join(format!("{id}.sealed"));
         assert!(sealed.is_dir(), "{}\n{}", sealed.display(), said(&filed));
+        let title_bytes = title.as_bytes();
+        for (path, bytes) in world.tracker_files() {
+            let clear = bytes
+                .windows(title_bytes.len())
+                .any(|window| window == title_bytes);
+            assert!(
+                !clear,
+                "{} holds the title in the clear\n{}",
+                path.display(),
+                said(&filed)
+            );
+        }
+    } else {
+        assert_eq!(filed.status.code(), Some(1), "{}", said(&filed));
+        assert!(filed.stdout.is_empty(), "{}", said(&filed));
+        let err = String::from_utf8_lossy(&filed.stderr);
+        assert_eq!(err.as_ref(), REFUSAL, "{}", said(&filed));
+        assert_eq!(world.commits(), before, "{}", said(&filed));
+        assert!(!org.contains(title), "{org}\n{}", said(&filed));
     }
 }
 
