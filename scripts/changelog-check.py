@@ -35,7 +35,10 @@ checks:
    `.gitignore`, `.gitkeep`, `.keep`, `readme`, `readme.md`,
    `readme.rst` and each `ignore` entry, matched through `fnmatch` on
    the lower-cased name, for files and directories alike. Any other
-   directory from `os.listdir` is an error that names it.
+   directory from `os.listdir` is an error that names it. A parsed
+   directory is a read error, and the fragment key map records the
+   neighbouring files. A plain string `template` adds
+   `os.path.basename` of that path to the skip set.
 
 Releases up to and including BASELINE shipped before this check and are not
 held to rule 1. Many of them, 0.45.4 among them, have a Features section
@@ -70,10 +73,34 @@ CITATION_VERSION = re.compile(r'^version:\s*"([^"]+)"\s*$', re.M)
 CITATION_DATE = re.compile(r"^date-released:\s*(\S+)\s*$", re.M)
 SECTION = re.compile(r"^### (.+?)\s*$")
 ADVISORY = re.compile(r"\b(RUSTSEC-\d{4}-\d{4}|GHSA(?:-[0-9a-z]{4}){3}|CVE-\d{4}-\d{4,})\b", re.I)
+# `load.py` uses `[-\w.]+:[-\w.]+` for a `package:resource` template.
+RESOURCE_TEMPLATE = re.compile(r"[-\w.]+:[-\w.]+$")
 
 
-def load_fragment_config() -> tuple[tuple[str, ...], str, set[str], bool]:
-    with open(ROOT / "towncrier.toml", "rb") as handle:
+def plain_template_basename(template: object) -> str | None:
+    """`os.path.basename` when `config.template` stays a `str`.
+
+    `load.py` turns a `package:resource` value into a tuple and leaves
+    any other string as a path. `find_fragments` adds
+    `os.path.basename` of that path to the skip set.
+    """
+    if not isinstance(template, str):
+        return None
+    if RESOURCE_TEMPLATE.match(template):
+        return None
+    return os.path.basename(template)
+
+
+def load_fragment_config(
+    path: Path | None = None,
+) -> tuple[tuple[str, ...], str, set[str], bool]:
+    """Types, orphan prefix, skip set and strict flag from `towncrier.toml`.
+
+    `path` selects another file for `--selftest`. The default is the
+    checkout `towncrier.toml`.
+    """
+    source = ROOT / "towncrier.toml" if path is None else path
+    with open(source, "rb") as handle:
         loaded = tomllib.load(handle)
     tool = loaded["tool"]["towncrier"]
     names = tuple(entry["directory"] for entry in tool["type"])
@@ -86,6 +113,12 @@ def load_fragment_config() -> tuple[tuple[str, ...], str, set[str], bool]:
         "readme.md",
         "readme.rst",
     }
+    # A plain string `template` is a path. `find_fragments` adds
+    # `os.path.basename` of that path as written, and `fnmatch` compares
+    # the lower-cased filename with that pattern.
+    basename = plain_template_basename(tool.get("template"))
+    if basename is not None:
+        skip.add(basename)
     # `build.py` sets `strict=(config.ignore is not None)`. An empty
     # `ignore` list leaves the skip set unchanged and turns strict on.
     ignore = tool["ignore"] if "ignore" in tool else None
@@ -101,7 +134,9 @@ TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT = load_fragment_config()
 def skipped(name: str) -> bool:
     """`.gitignore`, `.gitkeep`, `.keep`, `readme`, `readme.md` and `readme.rst`.
 
-    Towncrier matches these in any letter case before it parses a name.
+    Towncrier matches these six in any letter case before it parses a name.
+    A plain string `template` adds its basename as written, and `fnmatch`
+    compares that entry with the lower-cased name.
     """
     lowered = name.lower()
     return any(fnmatch(lowered, pattern) for pattern in SKIP_NAMES)
@@ -135,6 +170,25 @@ def parse_fragment_basename(basename: str) -> tuple[str, str, int] | None:
     return None
 
 
+def classify_basename(
+    name: str,
+) -> tuple[tuple[str, str, int] | None, str | None]:
+    """Return `(record, error)` for one basename.
+
+    A digit `int` cannot read, or a strict-mode name whose category is
+    absent, sets `error`. A parsed name returns the record.
+    """
+    try:
+        record = parse_fragment_basename(name)
+    except ValueError:
+        return None, (
+            f"changelog.d/{name}: a digit in this fragment name cannot be read"
+        )
+    if record is None and STRICT:
+        return None, f"changelog.d/{name}: invalid news fragment name"
+    return record, None
+
+
 def fragment_index(
     names: list[str],
 ) -> tuple[dict[str, tuple[str, str, int]], list[str]]:
@@ -155,16 +209,11 @@ def fragment_index(
     for name in names:
         if skipped(name):
             continue
-        try:
-            record = parse_fragment_basename(name)
-        except ValueError:
-            errors.append(
-                f"changelog.d/{name}: a digit in this fragment name cannot be read"
-            )
+        record, error = classify_basename(name)
+        if error is not None:
+            errors.append(error)
             continue
         if record is None:
-            if STRICT:
-                errors.append(f"changelog.d/{name}: invalid news fragment name")
             continue
         issue, category, counter = record
         if ORPHAN_PREFIX and issue.startswith(ORPHAN_PREFIX):
@@ -234,25 +283,40 @@ def collect(directory: Path):
     """Fragments as `(name, type, text)`, plus key, digit and name errors.
 
     The walk order is `os.listdir`, the order `find_fragments` uses.
-    A directory whose name parses to a key is an error that names
-    it. A directory with a skipped name, such as `.gitkeep` or
-    `README.md`, stays skipped as `find_fragments` skips it.
+    Fragment text uses `encoding="utf-8"` and `errors="replace"`.
+    A parsed directory is a read error, and the fragment key map
+    records the neighbouring files: `Path.read_text` raises
+    `IsADirectoryError` on that directory. A directory with a skipped
+    name, such as `.gitkeep` or `readme`, stays skipped as
+    `find_fragments` skips it.
     """
     if not directory.is_dir():
         return [], []
     names = list(os.listdir(directory))
-    keys, errors = fragment_index(names)
-    fragments = []
+    errors: list[str] = []
+    indexed: list[str] = []
     for name in names:
         path = directory / name
-        key = keys.get(name)
-        if path.is_dir():
-            if key is not None:
-                errors.append(f"changelog.d/{name}: reading this directory fails")
+        if not path.is_dir():
+            indexed.append(name)
             continue
+        if skipped(name):
+            continue
+        record, error = classify_basename(name)
+        if error is not None:
+            errors.append(error)
+            continue
+        if record is None:
+            continue
+        errors.append(f"changelog.d/{name}: reading this directory fails")
+    keys, key_errors = fragment_index(indexed)
+    errors.extend(key_errors)
+    fragments = []
+    for name in indexed:
+        key = keys.get(name)
         if key is None:
             continue
-        text = path.read_text(encoding="utf-8")
+        text = (directory / name).read_text(encoding="utf-8", errors="replace")
         fragments.append((name, key[1], text))
     return fragments, errors
 
@@ -639,6 +703,140 @@ def selftest() -> int:
         mark = "ok" if keys == want_keys and len(errors) == want_errors else "WRONG"
         bad += mark == "WRONG"
         print(f"selftest {mark}: {label}: {len(errors)} problem(s)")
+
+    # `Path.read_text` in `find_fragments` uses `errors="replace"`.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "9.bugfix.md").write_bytes(b"caf\xe9\n")
+        try:
+            found, name_errors = collect(root)
+        except UnicodeDecodeError:
+            found, name_errors = [], ["UnicodeDecodeError"]
+        mark = (
+            "ok"
+            if found == [("9.bugfix.md", "bugfix", "caf\ufffd\n")]
+            and name_errors == []
+            else "WRONG"
+        )
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: non-utf-8 fragment bytes are replaced: "
+            f"{len(name_errors)} problem(s)"
+        )
+
+    # A `str` `config.template` adds `os.path.basename` to the skip set.
+    # A `package:resource` value stays a tuple.
+    def load_case(toml_text: str, files: dict[str, str]):
+        global TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT
+        saved = (TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragments = root / "changelog.d"
+            fragments.mkdir()
+            (root / "towncrier.toml").write_text(toml_text, encoding="utf-8")
+            for name, text in files.items():
+                (fragments / name).write_text(text, encoding="utf-8")
+            TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT = load_fragment_config(
+                root / "towncrier.toml"
+            )
+            try:
+                return collect(fragments)
+            finally:
+                TYPE_NAMES, ORPHAN_PREFIX, SKIP_NAMES, STRICT = saved
+
+    types = """
+[[tool.towncrier.type]]
+directory = "feature"
+name = "Features"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "bugfix"
+name = "Fixes"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "doc"
+name = "Documentation"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "removal"
+name = "Removals"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "misc"
+name = "Miscellaneous"
+showcontent = true
+"""
+    header = (
+        '[tool.towncrier]\nname = "ljos"\ndirectory = "changelog.d"\n'
+        'filename = "CHANGELOG.md"\nignore = []\n'
+    )
+    found, name_errors = load_case(
+        header + 'template = "snippets/custom.md"\n' + types,
+        {"custom.md": "Template body.\n", "4.bugfix.md": "A fix.\n"},
+    )
+    found_resource, resource_errors = load_case(
+        header + 'template = "towncrier:default"\n' + types,
+        {"default.md": "Builtin name.\n", "4.bugfix.md": "A fix.\n"},
+    )
+    resource_text = "\n".join(resource_errors)
+    mark = (
+        "ok"
+        if plain_template_basename("snippets/custom.md") == "custom.md"
+        and plain_template_basename("towncrier:default") is None
+        and plain_template_basename("towncrier.templates:default.md") is None
+        and plain_template_basename(None) is None
+        and found == [("4.bugfix.md", "bugfix", "A fix.\n")]
+        and name_errors == []
+        and ("4.bugfix.md", "bugfix", "A fix.\n") in found_resource
+        and len(resource_errors) == 1
+        and "default.md" in resource_text
+        and "invalid news fragment name" in resource_text
+        else "WRONG"
+    )
+    bad += mark == "WRONG"
+    print(
+        f"selftest {mark}: string template basename is skipped: "
+        f"{len(name_errors)} path problem(s)"
+    )
+
+    # `find_fragments` skips a directory whose name is in the skip set.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / ".gitkeep").mkdir()
+        (root / "readme").mkdir()
+        (root / "README.md").mkdir()
+        found, name_errors = collect(root)
+        got = len(found) + len(name_errors)
+        mark = "ok" if got == 0 else "WRONG"
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: skip-set directory stays skipped: "
+            f"{got} problem(s)"
+        )
+
+    # `Path.read_text` raises `IsADirectoryError` for a parsed directory.
+    # The fragment key map records the neighbouring file.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "7.feature.md").mkdir()
+        (root / "7.feature.rst").write_text("A feature.\n", encoding="utf-8")
+        found, name_errors = collect(root)
+        mark = (
+            "ok"
+            if found == [("7.feature.rst", "feature", "A feature.\n")]
+            and name_errors
+            == ["changelog.d/7.feature.md: reading this directory fails"]
+            else "WRONG"
+        )
+        bad += mark == "WRONG"
+        print(
+            f"selftest {mark}: directory read error keeps the neighbouring file: "
+            f"{len(name_errors)} problem(s)"
+        )
     return 1 if bad else 0
 
 
