@@ -178,9 +178,10 @@ fn print_assets_uses_the_release_pin_unless_latest() {
             .any(|line| line == "vissue-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"),
         "{text}"
     );
+    let (_, vissue_pin) = pinned.iter().find(|(name, _)| name == "vissue").unwrap();
+    let pinned_stem = format!("vissue-v{vissue_pin}-");
     assert!(
-        text.lines()
-            .all(|line| !line.starts_with("vissue-v0.25.0-")),
+        text.lines().all(|line| !line.starts_with(&pinned_stem)),
         "{text}"
     );
 }
