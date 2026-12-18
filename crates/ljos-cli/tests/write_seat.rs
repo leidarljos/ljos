@@ -960,3 +960,225 @@ fn a_seat_table_in_vissue_toml_is_the_list() {
     assert!(!err.contains("no seat named"), "{err}");
     assert!(b.calls().contains("vissue create"), "{}", b.calls());
 }
+
+#[test]
+fn a_broken_vissue_toml_fails_closed_even_without_ljos_seat() {
+    let b = Bench::new();
+    let path = b.roster("seats = [\"saddle\"\n");
+    for args in WRITES {
+        if args[0] == "vote" {
+            continue;
+        }
+        let out = b.ljos(None, args);
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("label seat-unlisted"), "{args:?}: {err}");
+        assert!(err.contains("vissue.toml"), "{args:?}: {err}");
+        assert!(
+            err.contains(&format!("{} is not TOML", path.display())),
+            "{args:?}: {err}"
+        );
+    }
+    let panel = open_panel(&b, &[]);
+    let panel_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&panel.stdout),
+        String::from_utf8_lossy(&panel.stderr)
+    );
+    assert_eq!(panel.status.code(), Some(2), "open-panel: {panel_err}");
+    assert!(panel_err.contains("label seat-unlisted"), "{panel_err}");
+    assert_eq!(b.calls(), "", "nothing reached the tracker");
+
+    let vote = b.ljos(
+        None,
+        &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
+    );
+    let vote_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&vote.stdout),
+        String::from_utf8_lossy(&vote.stderr)
+    );
+    assert!(
+        !vote_err.contains("label seat-unlisted"),
+        "a vote still records on a broken roster: {vote_err}"
+    );
+    assert!(b.calls().contains("vissue vote proj-aaaa"), "{}", b.calls());
+
+    // Dangling symlink with no LJOS_SEAT also fails closed.
+    let linked = Bench::new();
+    let link_path = linked.roster("");
+    std::fs::remove_file(&link_path).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "links a path that is not a git hook"
+    )]
+    std::os::unix::fs::symlink(linked.root.join("gone.toml"), &link_path).unwrap();
+    let out = linked.ljos(None, &["note", "proj-aaaa", "progress"]);
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("label seat-unlisted"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "{} links to a file that is not there",
+            link_path.display()
+        )),
+        "{err}"
+    );
+    assert_eq!(linked.calls(), "", "nothing reached the tracker");
+}
+
+#[test]
+fn malformed_seat_names_are_rejected_on_all_cli_writes() {
+    let b = Bench::new();
+    let too_long = "a".repeat(65);
+    let malformed = [
+        "../evil",
+        "a/b",
+        "a\\b",
+        "--flag",
+        "alice\nbob",
+        "alice\tfoo",
+        "alice bob",
+        "caf\u{00e9}",
+        "..",
+        "---",
+        "/",
+        "\u{1f980}",
+        "runner",
+        "agent",
+        "sand-subagent-1",
+        too_long.as_str(),
+    ];
+
+    for bad in malformed {
+        // Explicit LJOS_SEAT on tracker write and vote.
+        let note = b.ljos(Some(bad), &["note", "proj-aaaa", "progress"]);
+        let note_err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&note.stdout),
+            String::from_utf8_lossy(&note.stderr)
+        );
+        assert!(
+            !note.status.success(),
+            "LJOS_SEAT={bad:?} unexpectedly succeeded on note: {note_err}"
+        );
+
+        let vote = b.ljos(
+            Some(bad),
+            &["vote", "proj-aaaa", "--for", "accept", "--used", "none"],
+        );
+        let vote_err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&vote.stdout),
+            String::from_utf8_lossy(&vote.stderr)
+        );
+        assert!(
+            !vote.status.success(),
+            "LJOS_SEAT={bad:?} unexpectedly succeeded on vote: {vote_err}"
+        );
+
+        // Explicit --seat flag on tracker write.
+        let flagged = b.ljos(None, &["--seat", bad, "note", "proj-aaaa", "progress"]);
+        let flag_err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&flagged.stdout),
+            String::from_utf8_lossy(&flagged.stderr)
+        );
+        assert!(
+            !flagged.status.success(),
+            "--seat {bad:?} unexpectedly succeeded on note: {flag_err}"
+        );
+
+        // `seat add` must reject malformed names without mangling or writing vissue.toml.
+        let added = b.ljos(Some("saddle"), &["seat", "add", "--", bad]);
+        let add_err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&added.stdout),
+            String::from_utf8_lossy(&added.stderr)
+        );
+        assert!(
+            !added.status.success(),
+            "seat add {bad:?} unexpectedly succeeded: {add_err}"
+        );
+    }
+
+    // Malformed `--assignee` values on claim and release (including traversal disguised
+    // as the calling seat, and malformed `@tag` / `:scope` suffixes).
+    let bad_assignees = [
+        "../evil",
+        "../saddle",
+        "a/b",
+        "a\\b",
+        "--flag",
+        "alice\nbob",
+        "alice\tfoo",
+        "alice bob",
+        "saddle\n",
+        "caf\u{00e9}",
+        "..",
+        "---",
+        "/",
+        "\u{1f980}",
+        "runner",
+        "sand-subagent-1",
+        "saddle@../evil",
+        "saddle:../evil",
+        "saddle@",
+        "@tag",
+        "saddle:",
+        too_long.as_str(),
+    ];
+    for bad in bad_assignees {
+        let arg = format!("--assignee={bad}");
+        for cmd in [
+            &["claim", "proj-aaaa", arg.as_str()][..],
+            &["release", "proj-aaaa", arg.as_str()][..],
+        ] {
+            let out = b.ljos(Some("saddle"), cmd);
+            let err = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !out.status.success(),
+                "{cmd:?} unexpectedly succeeded for bad assignee {bad:?}: {err}"
+            );
+        }
+    }
+
+    assert_eq!(
+        b.calls(),
+        "",
+        "no malformed seat or assignee may reach the tracker"
+    );
+    assert!(
+        !b.tracker.join("vissue.toml").exists(),
+        "malformed seat add must not create vissue.toml"
+    );
+
+    // Valid single names and name-hash forms still succeed cleanly.
+    for good in [
+        "cursor",
+        "cursor-nrfrlk4f2u",
+        "impl-a",
+        "ttech-rev-a",
+        "rgplot-review-01",
+        "seat-7acf430",
+    ] {
+        let out = b.ljos(Some(good), &["note", "proj-aaaa", "progress"]);
+        assert!(
+            out.status.success(),
+            "valid seat {good:?} was rejected: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

@@ -721,11 +721,10 @@ fn seat_argument(
     match args.get("seat") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(text)) => {
-            let text = text.trim();
             if text.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(text.to_string()))
+                Ok(Some(text.clone()))
             }
         }
         Some(_) => Err("pass seat as the name `ljos seat` prints".into()),

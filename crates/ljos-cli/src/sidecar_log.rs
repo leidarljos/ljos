@@ -1111,7 +1111,10 @@ fn sanitize_origin_segment(raw: &str) -> String {
 /// alone never recovers a stale lock. `tiles: locked` still matches.
 fn is_tiles_lock_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("locked") || lower.contains("another writer holds") || lower.contains(".lock")
+    lower.contains("locked")
+        || lower.contains("another writer holds")
+        || lower.contains("treestate.lock")
+        || lower.contains("publish.lock")
 }
 
 /// Open [`Sidecar`] on `store`, clearing a dead same-host process's stale
@@ -2446,6 +2449,8 @@ mod tests {
             "another writer holds .state/treeState.lock",
             "another writer holds .state/publish.lock",
             "Another Writer Holds .state/treeState.lock",
+            "store: .state/treeState.lock busy",
+            "store: .state/publish.lock busy",
             "tiles: locked",
             "LOCKED",
         ] {
@@ -2457,6 +2462,8 @@ mod tests {
             "Software/demo.org: root mismatch",
             "signature: note was not signed",
             "out of range: tile 4",
+            "Cargo.lock: parse error",
+            "other.lock: permission denied",
         ] {
             assert!(!is_tiles_lock_error(msg), "{msg}");
         }

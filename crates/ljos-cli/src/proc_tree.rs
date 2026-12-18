@@ -2116,8 +2116,7 @@ fn confirm_runner_at(
     chain: &[Proc],
 ) -> Result<(), String> {
     let above = ancestors_above(runner, chain);
-    let walk_truncated = chain.len() >= DEPTH && !chain.iter().any(|proc| proc.pid == 1);
-    let incomplete = walk_truncated || chain.last().is_none_or(|proc| proc.pid != 1);
+    let incomplete = chain.last().is_none_or(|proc| proc.pid != 1);
     let below = below_init(above);
 
     for mark in marks {

@@ -6,17 +6,21 @@ use std::path::Path;
 
 /// A server under `root` with a cleared environment, and a way to call it.
 fn server(root: &Path) -> impl Fn(&str, serde_json::Value) -> String {
+    server_with(root, "seats = [\"cursor\", \"saddle\"]\n", "")
+}
+
+fn server_with(
+    root: &Path,
+    vissue_toml: &str,
+    extra_env: &str,
+) -> impl Fn(&str, serde_json::Value) -> String {
     let tracker = root.join("tracker");
-    std::fs::create_dir(&tracker).unwrap();
+    std::fs::create_dir_all(&tracker).unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
-    std::fs::write(
-        tracker.join("vissue.toml"),
-        "seats = [\"cursor\", \"saddle\"]\n",
-    )
-    .unwrap();
+    std::fs::write(tracker.join("vissue.toml"), vissue_toml).unwrap();
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
     let server = root.join("server");
     let body = format!(
@@ -24,7 +28,8 @@ fn server(root: &Path) -> impl Fn(&str, serde_json::Value) -> String {
          XDG_CONFIG_HOME={home}/config XDG_RUNTIME_DIR={home} \
          XDG_STATE_HOME={home}/state XDG_DATA_HOME={home}/data \
          VISSUE_ROOT={tracker} ISSUE_ROOT={tracker} VISSUE_NO_ROUTE=1 \
-         LJOS_TRACKER_GIT=off PACKSET_URL=off LJOS_ASK_PACK=off LJOS_MCP_TOOLS=all {binary}\n",
+         LJOS_TRACKER_GIT=off PACKSET_URL=off LJOS_ASK_PACK=off LJOS_MCP_TOOLS=all \
+         {extra_env} {binary}\n",
         home = quote(root.to_str().unwrap()),
         tracker = quote(tracker.to_str().unwrap()),
         binary = quote(env!("CARGO_BIN_EXE_ljos-mcp")),
@@ -176,4 +181,144 @@ fn a_listed_seat_forecasts_as_a_persona() {
         serde_json::json!({"seat": "saddle", "issue": "proj-aaaa", "expect": "accept", "as": "stranger"}),
     );
     assert!(!said.contains("not this seat"), "{said}");
+}
+
+#[test]
+fn malformed_seat_names_are_refused_on_mcp_writes_without_fallback() {
+    let too_long = "a".repeat(65);
+    let malformed = [
+        "../evil",
+        "a/b",
+        "a\\b",
+        "--flag",
+        "alice\nbob",
+        "alice\tfoo",
+        "alice bob",
+        "alice\n",
+        "caf\u{00e9}",
+        "..",
+        "---",
+        "/",
+        "\u{1f980}",
+        "runner",
+        "agent",
+        "seat",
+        "you",
+        "every-seat",
+        "sand-subagent-1",
+        "example-host-sand-sub",
+        too_long.as_str(),
+    ];
+
+    for extra_env in ["", "LJOS_SEAT=saddle"] {
+        let root = tempfile::tempdir().unwrap();
+        let call = server_with(root.path(), "seats = [\"cursor\", \"saddle\"]\n", extra_env);
+        for bad in malformed {
+            let said = call(
+                "ljos_note",
+                serde_json::json!({"seat": bad, "issue": "proj-aaaa", "text": "progress"}),
+            );
+            assert!(
+                said.contains("\"isError\":true"),
+                "env={extra_env:?} ljos_note seat={bad:?} was not refused as error: {said}"
+            );
+            assert!(
+                !said.contains("proj-aaaa"),
+                "env={extra_env:?} ljos_note seat={bad:?} reached tracker handler: {said}"
+            );
+        }
+        for bad in [
+            "../evil",
+            "--flag",
+            "alice\nbob",
+            "alice bob",
+            "runner",
+            "agent",
+            "sand-subagent-1",
+        ] {
+            for (tool, mut args) in [
+                ("ljos_claim", serde_json::json!({"node": "proj-aaaa"})),
+                (
+                    "ljos_vote",
+                    serde_json::json!({"issue": "proj-aaaa", "choice": "accept", "used": "none"}),
+                ),
+                ("ljos_remember", serde_json::json!({"text": "some lesson"})),
+            ] {
+                args["seat"] = serde_json::Value::from(bad);
+                let said = call(tool, args);
+                assert!(
+                    said.contains("\"isError\":true"),
+                    "env={extra_env:?} {tool} seat={bad:?} was not refused as error: {said}"
+                );
+                assert!(
+                    !said.contains("proj-aaaa"),
+                    "env={extra_env:?} {tool} seat={bad:?} reached tracker handler: {said}"
+                );
+            }
+        }
+    }
+
+    // Malformed `assignee` on MCP claim is rejected with isError:true, including
+    // traversal disguised as the calling seat and malformed `@tag` / `:scope`.
+    let root = tempfile::tempdir().unwrap();
+    let call = server(root.path());
+    for bad in [
+        "../evil",
+        "../saddle",
+        "a/b",
+        "--flag",
+        "alice\nbob",
+        "alice\tfoo",
+        "alice bob",
+        "saddle\n",
+        "caf\u{00e9}",
+        "\u{1f980}",
+        "runner",
+        "saddle@../evil",
+        "saddle:../evil",
+    ] {
+        let said = call(
+            "ljos_claim",
+            serde_json::json!({"seat": "saddle", "node": "proj-aaaa", "assignee": bad}),
+        );
+        assert!(
+            said.contains("\"isError\":true"),
+            "ljos_claim assignee={bad:?} was not refused as error: {said}"
+        );
+        assert!(
+            !said.contains("proj-aaaa"),
+            "ljos_claim assignee={bad:?} reached claim handler: {said}"
+        );
+    }
+
+    // Valid single-name and name-hash seats still pass seat validation.
+    for good in [
+        "cursor",
+        "cursor-nrfrlk4f2u",
+        "impl-a",
+        "ttech-rev-a",
+        "rgplot-review-01",
+        "seat-7acf430",
+    ] {
+        let said = call(
+            "ljos_note",
+            serde_json::json!({"seat": good, "issue": "proj-aaaa", "text": "progress"}),
+        );
+        assert!(
+            !said.contains("invalid seat name") && !said.contains("seat-unlisted"),
+            "valid seat {good:?} failed validation: {said}"
+        );
+    }
+}
+
+#[test]
+fn corrupt_vissue_toml_refuses_mcp_tracker_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let call = server_with(root.path(), "seats = [\"saddle\"\n", "");
+    let said = call(
+        "ljos_note",
+        serde_json::json!({"seat": "saddle", "issue": "proj-aaaa", "text": "progress"}),
+    );
+    assert!(said.contains("label seat-unlisted"), "{said}");
+    assert!(said.contains("is not TOML"), "{said}");
 }
