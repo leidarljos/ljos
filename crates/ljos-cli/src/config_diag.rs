@@ -753,6 +753,13 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_REMEMBER_SPLIT",
+        default: "split; split cuts a long lesson into pieces on a later call, \
+                  and refuse prints the pack refusal and queues nothing when \
+                  the lesson would be split into pieces",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_RELEASE_DIR",
         default: "unset",
         group: "ljos",

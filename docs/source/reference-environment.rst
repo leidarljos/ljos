@@ -190,6 +190,7 @@ LJOS variables
 - ``LJOS_PROGRAMS`` default unset
 - ``LJOS_PROJECT`` default unset
 - ``LJOS_REGISTRY_CHECK`` default unset; --check-crates skips CI, cloud automation and temporary cache directories unless set to on, and off blocks all registry lookups
+- ``LJOS_REMEMBER_SPLIT`` default split; split cuts a long lesson into pieces on a later call, and refuse prints the pack refusal and queues nothing when the lesson would be split into pieces
 - ``LJOS_RELEASE_DIR`` default unset
 - ``LJOS_SEARCH_BUSY_WAIT`` default 2 seconds
 - ``LJOS_SEARCH_WAIT`` default 3 seconds

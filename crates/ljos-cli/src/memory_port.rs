@@ -620,12 +620,18 @@ pub fn label_for_gate(why: &str) -> &'static str {
 /// Keep `text` whole. A later search finds it even when the pack stored
 /// only a fitted copy, or stored nothing.
 pub fn keep_prose(text: &str, kind: &str, why: &str) {
+    keep_prose_for("", text, kind, why);
+}
+
+/// Keep `text` whole under `seat`.
+/// An empty seat is the seat this process is running as.
+pub fn keep_prose_for(seat: &str, text: &str, kind: &str, why: &str) {
     let text = text.trim();
     if text.is_empty() {
-        keep_empty(kind);
+        keep_empty_at(&Place::for_seat(seat), kind);
         return;
     }
-    let place = Place::current();
+    let place = Place::for_seat(seat);
     let _ = write_kept(&place, text, kind, label_for_gate(why), why, "stored-local");
 }
 

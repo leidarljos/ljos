@@ -6697,7 +6697,7 @@ fn main() {
             let line = if ljos_cli::is_write_shed(e) {
                 ljos_cli::shed_queue_line(&ljos_cli::pack_fault_line(e))
             } else if let Some(line) = ljos_cli::busy_queue_line() {
-                line.to_string()
+                line
             } else {
                 ljos_cli::PACK_BUSY_LINE.to_string()
             };
@@ -8358,11 +8358,11 @@ fn run_command() -> Result<()> {
                     continue;
                 }
                 if body["indexing"].as_str() == Some("waits") {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_INDEX_WAITS_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if body["queued"].as_bool() == Some(true) {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_QUEUED_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if json {

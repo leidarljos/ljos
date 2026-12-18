@@ -175,14 +175,18 @@ impl Seat {
     }
 
     fn run(&self, pack: &str, args: &[&str]) -> std::process::Output {
+        self.run_extra(pack, args, &[])
+    }
+
+    fn run_extra(&self, pack: &str, args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
         let home = self.root.path().join("home");
         let path = format!("{}:/usr/bin:/bin", self.root.path().display());
         #[expect(
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"
         )]
-        return Command::new(env!("CARGO_BIN_EXE_ljos"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+        cmd.args(args)
             .current_dir(self.root.path())
             .env_clear()
             .env("PATH", path)
@@ -198,12 +202,15 @@ impl Seat {
             .env("PACKSET_URL", pack)
             .env("PACKSET_WORKSPACE", "seat")
             .env("PACKSET_AUTH", "off")
-            .env("PACKSET_TIMEOUT_MS", "2000")
-            .stdin(Stdio::null())
+            .env("PACKSET_TIMEOUT_MS", "2000");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .unwrap();
+            .unwrap()
     }
 
     fn queue(&self) -> String {
@@ -336,6 +343,171 @@ fn a_busy_pack_queues_the_lesson_and_a_healthy_pack_saves_it_once() {
     assert!(
         !seat.queue().contains(LESSON),
         "the second replay left the lesson queued:\n{}\n{said}",
+        seat.queue()
+    );
+}
+
+/// A port nothing answers on. A remember against it queues one lesson.
+fn closed_pack() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}")
+}
+
+/// One sentence of 40 words. The pack's atom gate refuses it as one lesson,
+/// and the fitted copies are more than one.
+fn forty_words() -> String {
+    let text = "memory ".repeat(40);
+    text.trim().to_string()
+}
+
+fn queue_rows(seat: &Seat) -> Vec<String> {
+    seat.queue()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn kept_rows(seat: &Seat) -> Vec<serde_json::Value> {
+    let dir = seat
+        .root
+        .path()
+        .join("tracker")
+        .join(".ljos")
+        .join("memory")
+        .join("kept");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if let Ok(row) = serde_json::from_slice(&bytes) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_busy_pack_names_the_pieces_of_a_long_lesson() {
+    let seat = Seat::open();
+    let pack = closed_pack();
+    let text = forty_words();
+    assert_eq!(text.split_whitespace().count(), 40);
+    assert!(
+        !ljos_cli::pack_copy::pack_copy_ok(&text),
+        "the gate took a 40-word sentence as one lesson"
+    );
+    let pieces = ljos_cli::pack_copy::pack_copies(&text).len();
+    assert!(pieces > 1, "a 40-word sentence was one copy");
+    let out = seat.run(&pack, &["remember", &text]);
+    let said = text_of(&out);
+    assert!(out.status.success(), "{said}");
+    let lines: Vec<&str> = said.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.first().copied(), Some(QUEUED), "{said}");
+    assert!(
+        said.contains(&format!("{pieces} pieces")),
+        "the piece count was not {pieces}:\n{said}"
+    );
+    assert!(
+        said.find(QUEUED)
+            .is_some_and(|at| said[at..].contains("pieces")),
+        "the queued line did not come before the pieces sentence:\n{said}"
+    );
+    let rows = queue_rows(&seat);
+    assert_eq!(rows.len(), 1, "the queue was not one row:\n{rows:?}");
+    assert!(
+        rows[0].contains(&text),
+        "the queue dropped the lesson:\n{rows:?}"
+    );
+}
+
+#[test]
+fn a_busy_pack_leaves_a_short_lesson_on_the_queued_line() {
+    let seat = Seat::open();
+    let pack = closed_pack();
+    let out = seat.run(&pack, &["remember", LESSON]);
+    let said = text_of(&out);
+    assert!(out.status.success(), "{said}");
+    let lines: Vec<&str> = said.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines, [QUEUED], "{said}");
+    assert!(!said.contains("pieces"), "{said}");
+    let rows = queue_rows(&seat);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains(LESSON), "{rows:?}");
+}
+
+#[test]
+fn refuse_keeps_a_long_lesson_and_still_queues_a_short_one() {
+    let seat = Seat::open();
+    let pack = closed_pack();
+    let text = forty_words();
+    let why = ljos_cli::pack_copy::gate_refusal(&text).expect("the gate accepts the long lesson");
+    let out = seat.run_extra(
+        &pack,
+        &["remember", &text],
+        &[("LJOS_REMEMBER_SPLIT", "refuse")],
+    );
+    let said = text_of(&out);
+    assert!(
+        said.contains(&why),
+        "the gate refusal was not printed:\n{said}"
+    );
+    assert!(!out.status.success(), "a refused lesson exited 0:\n{said}");
+    assert!(
+        queue_rows(&seat).is_empty(),
+        "refuse queued the lesson:\n{}",
+        seat.queue()
+    );
+    let kept = kept_rows(&seat);
+    assert!(
+        kept.iter()
+            .any(|row| row["text"].as_str() == Some(text.as_str())),
+        "the seat slot does not have the whole text:\n{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|row| row["text"].as_str() == Some(text.as_str())
+                && row["seat"].as_str() == Some("ada")),
+        "the kept row is not this seat's:\n{kept:?}"
+    );
+
+    let short = seat.run_extra(
+        &pack,
+        &["remember", LESSON],
+        &[("LJOS_REMEMBER_SPLIT", "refuse")],
+    );
+    let said = text_of(&short);
+    assert!(short.status.success(), "{said}");
+    assert!(said.contains(QUEUED), "{said}");
+    assert!(!said.contains("pieces"), "{said}");
+    let rows = queue_rows(&seat);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains(LESSON), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains(&text)), "{rows:?}");
+}
+
+#[test]
+fn a_bad_remember_split_value_names_the_two_values_and_queues_nothing() {
+    let seat = Seat::open();
+    let pack = closed_pack();
+    let out = seat.run_extra(
+        &pack,
+        &["remember", &forty_words()],
+        &[("LJOS_REMEMBER_SPLIT", "sideways")],
+    );
+    let said = text_of(&out);
+    assert!(said.contains("split"), "{said}");
+    assert!(said.contains("refuse"), "{said}");
+    assert!(!said.contains(QUEUED), "{said}");
+    assert!(
+        queue_rows(&seat).is_empty(),
+        "a bad value queued a lesson:\n{}",
         seat.queue()
     );
 }

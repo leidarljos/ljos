@@ -26741,7 +26741,7 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
         if !intact {
             let why = pack_copy::gate_refusal(trimmed)
                 .unwrap_or_else(|| "the pack would refuse this copy".into());
-            memory_port::keep_prose(trimmed, &note.kind, &why);
+            memory_port::keep_prose_for(&note.seat, trimmed, &note.kind, &why);
         }
         for text in copies {
             let mut item = note_queue::Queued {
@@ -27554,9 +27554,7 @@ pub fn user_fault_for(err: &anyhow::Error, again: &str) -> String {
     if busy_queue_line().is_some()
         && (is_pack_busy(err) || is_write_shed(err) || pack_under_load(err))
     {
-        return busy_queue_line()
-            .unwrap_or("pack busy, try again")
-            .to_string();
+        return busy_queue_line().unwrap_or_else(|| "pack busy, try again".to_string());
     }
     // A file the person named with `--out` is not the store.
     if top.contains("--out ") {
@@ -27792,15 +27790,12 @@ pub fn prompt_hook_wired() -> bool {
 }
 
 /// The lines `ljos remember` prints, for `ljos_remember` to return.
-/// A queued write is the one busy line. Anything stored is the plain
-/// acknowledgement and [`remember_note`].
+/// A queued write is the busy line, and a long lesson adds its piece count.
+/// Anything stored is the plain acknowledgement and [`remember_note`].
 #[must_use]
 pub fn remember_mcp_text(body: &Value) -> String {
-    if body["indexing"].as_str() == Some("waits") {
-        return REMEMBER_INDEX_WAITS_LINE.to_string();
-    }
-    if body["queued"].as_bool() == Some(true) {
-        return REMEMBER_QUEUED_LINE.to_string();
+    if body["indexing"].as_str() == Some("waits") || body["queued"].as_bool() == Some(true) {
+        return remember_queue_lines(body);
     }
     let mut text = format!(
         "{}\n{}",
@@ -27858,20 +27853,66 @@ pub fn memory_busy_line(n: usize) -> String {
 }
 
 fn remember_queued_body(text: &str) -> Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "queued": true,
         "kind": "lesson",
         "text": text,
-    })
+    });
+    attach_piece_count(&mut body, text);
+    body
 }
 
 fn remember_indexing_waits(text: &str) -> Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "indexing": "waits",
         "queued": true,
         "kind": "lesson",
         "text": text,
-    })
+    });
+    attach_piece_count(&mut body, text);
+    body
+}
+
+/// How many pieces a later drain saves `text` as.
+/// A text the pack accepts as one copy is one piece.
+fn lesson_piece_count(text: &str) -> usize {
+    let text = text.trim();
+    if text.is_empty() || pack_copy::pack_copy_ok(text) {
+        return 1;
+    }
+    pack_copy::pack_copies(text).len()
+}
+
+/// Record the piece count on a queued body when the text is more than one.
+fn attach_piece_count(body: &mut Value, text: &str) {
+    let pieces = lesson_piece_count(text);
+    if pieces > 1 {
+        body["pieces"] = Value::from(pieces as u64);
+    }
+}
+
+/// The extra sentence when a queued lesson is more than one piece.
+fn piece_warning(n: usize) -> String {
+    format!(
+        "This text is too long for one memory, so a later call saves it as {n} pieces. \
+         Shorter sentences keep it whole."
+    )
+}
+
+/// The lines a queued remember prints.
+/// One piece is the existing line alone.
+/// More than one piece adds how many a later call saves.
+#[must_use]
+pub fn remember_queue_lines(body: &Value) -> String {
+    let base = if body["indexing"].as_str() == Some("waits") {
+        REMEMBER_INDEX_WAITS_LINE
+    } else {
+        REMEMBER_QUEUED_LINE
+    };
+    match body["pieces"].as_u64() {
+        Some(n) if n > 1 => format!("{base}\n{}", piece_warning(n as usize)),
+        _ => base.to_string(),
+    }
 }
 
 /// Whether the spooled lesson stays on disk after `outcome`.
@@ -27916,6 +27957,31 @@ fn remember_should_queue(err: &anyhow::Error) -> bool {
         || text.contains("another memory call is in flight")
 }
 
+/// What `LJOS_REMEMBER_SPLIT` asks a long lesson to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RememberSplit {
+    /// Cut the lesson on a later call. This is the default.
+    Split,
+    /// Print the pack refusal and queue nothing.
+    Refuse,
+}
+
+/// Read `LJOS_REMEMBER_SPLIT`.
+/// Spaces around the value are ignored, and an empty value is unset.
+/// An unknown value is an error that names `split` and `refuse`.
+fn remember_split_setting() -> Result<RememberSplit> {
+    let Ok(raw) = std::env::var("LJOS_REMEMBER_SPLIT") else {
+        return Ok(RememberSplit::Split);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "split" => Ok(RememberSplit::Split),
+        "refuse" => Ok(RememberSplit::Refuse),
+        _ => Err(anyhow::Error::msg(
+            "LJOS_REMEMBER_SPLIT takes split or refuse.",
+        )),
+    }
+}
+
 /// Post one lesson. The text is written to the note queue before the pack
 /// is called, unless the lesson is public. The client then asks a busy
 /// pack again inside [`search_busy_wait`]. When it stays busy, the copy
@@ -27923,6 +27989,7 @@ fn remember_should_queue(err: &anyhow::Error) -> bool {
 /// that is not answering, and packs turned off, leave that copy. A public
 /// lesson that stays busy is [`REMEMBER_NOT_STORED_LINE`]. A refusal of
 /// the text stays an error and drops the copy.
+/// `LJOS_REMEMBER_SPLIT=refuse` keeps a long lesson and queues nothing.
 ///
 /// # Errors
 ///
@@ -27933,6 +28000,14 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let split = remember_split_setting()?;
+    let trimmed = text.trim();
+    if split == RememberSplit::Refuse && !trimmed.is_empty() && !pack_copy::pack_copy_ok(trimmed) {
+        let why = pack_copy::gate_refusal(trimmed)
+            .unwrap_or_else(|| "the pack would refuse this copy".into());
+        memory_port::keep_prose(trimmed, "lesson", &why);
+        return Err(anyhow::Error::msg(why));
+    }
     // One body for the spool and the post. Building it twice would take
     // the validity window on the first call and send the second without it.
     let claim = remember_claim_body(text)?;
@@ -27989,7 +28064,7 @@ pub fn remember_with_retry(
                 }
                 // The spool already wrote this body. Queueing again is the
                 // same row, and the flag still says the write is waiting.
-                note_busy_queue(queue_remember_body("", &claim));
+                note_busy_queue(queue_remember_body("", &claim), lesson_piece_count(text));
                 Ok(remember_queued_body(text))
             }
             Err(err) => Err(err),
@@ -28127,7 +28202,11 @@ fn pack_under_load(err: &anyhow::Error) -> bool {
 /// `1` when a busy writer queued the lesson, `2` when the queue refused it.
 static BUSY_QUEUE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn note_busy_queue(queued: Result<bool>) {
+/// How many pieces the queued lesson will make. One piece stays one copy.
+static QUEUED_PIECES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_busy_queue(queued: Result<bool>, pieces: usize) {
+    QUEUED_PIECES.store(pieces, std::sync::atomic::Ordering::Relaxed);
     let mark = if queued.is_ok() { 1 } else { 2 };
     BUSY_QUEUE.store(mark, std::sync::atomic::Ordering::Relaxed);
 }
@@ -28138,7 +28217,7 @@ fn note_busy_queue(queued: Result<bool>) {
 #[must_use]
 pub fn shed_queue_line(fault: &str) -> String {
     match busy_queue_line() {
-        Some(line) if !line.contains("was not queued") => line.to_string(),
+        Some(line) if !line.contains("was not queued") => line,
         Some(line) => format!("{fault}. {line}"),
         None => fault.to_string(),
     }
@@ -28146,12 +28225,24 @@ pub fn shed_queue_line(fault: &str) -> String {
 
 /// The one line for a lesson queued while the writer was busy.
 /// `None` when this process did not queue one.
+/// A long lesson adds how many pieces a later call saves.
 #[must_use]
-pub fn busy_queue_line() -> Option<&'static str> {
+pub fn busy_queue_line() -> Option<String> {
     match BUSY_QUEUE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Some(REMEMBER_QUEUED_LINE),
+        1 => {
+            let mut body = remember_queued_body("");
+            let pieces = QUEUED_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+            if pieces > 1 {
+                body["pieces"] = Value::from(pieces as u64);
+            }
+            Some(remember_queue_lines(&body))
+        }
         2 => Some(
-            "pack busy: the lesson was not queued. Retry later with `ljos remember` once the writer answers.",
+            concat!(
+                "pack busy: the lesson was not queued. ",
+                "Retry later with `ljos remember` once the writer answers."
+            )
+            .to_string(),
         ),
         _ => None,
     }
@@ -93536,6 +93627,127 @@ lesson, due yesterday, seat ada
         assert!(sent.contains("seat:fortranbot"), "{sent}");
         assert!(!sent.contains("seat:inky"), "{sent}");
         assert!(sent.contains("writer-pack"), "{sent}");
+    }
+
+    /// `LJOS_REMEMBER_SPLIT` trims, treats empty as unset, and names both values.
+    #[test]
+    fn remember_split_setting_reads_trim_and_rejects_a_bad_value() {
+        let _lock = crate::test_env_lock();
+        unsafe { std::env::remove_var("LJOS_REMEMBER_SPLIT") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", "") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", " refuse ") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Refuse);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", " split ") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", "sideways") };
+        let err = remember_split_setting().unwrap_err().to_string();
+        assert!(err.contains("split"), "{err}");
+        assert!(err.contains("refuse"), "{err}");
+    }
+
+    /// Seat B drains a long lesson seat A queued. The whole text stays in
+    /// A's slot, and the pieces are what the pack is given.
+    #[test]
+    fn flush_note_queue_keeps_a_long_lesson_for_the_seat_that_queued_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let long = "memory ".repeat(40);
+        let long = long.trim().to_string();
+        assert_eq!(long.split_whitespace().count(), 40);
+        assert!(!pack_copy::pack_copy_ok(&long), "{long}");
+        let pieces = pack_copy::pack_copies(&long);
+        assert!(pieces.len() > 1, "{pieces:?}");
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (url, _) = serve_http({
+            let posted = std::sync::Arc::clone(&posted);
+            move |req| {
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("POST /v1/atoms") {
+                    let body = req.split_once("\r\n\r\n").map(|(_, raw)| raw).unwrap_or("");
+                    if let Ok(atom) = serde_json::from_str::<Value>(body) {
+                        if let Some(text) = atom["text"].as_str() {
+                            posted.lock().unwrap().push(text.to_string());
+                        }
+                        let seat = atom["source"]["seat"].as_str().unwrap_or("").to_string();
+                        posted.lock().unwrap().push(format!("seat:{seat}"));
+                    }
+                    return (200, r#"{"id":"atom-kept","kind":"lesson"}"#.into());
+                }
+                (200, r#"{"atoms":[]}"#.into())
+            }
+        });
+        let _url = PackUrl::set(&url);
+        let tracker = tempfile::tempdir().unwrap();
+        let _root = HoldEnv::set(&[("VISSUE_ROOT", tracker.path().to_str().unwrap())]);
+        let dir = tempfile::tempdir().unwrap();
+        crate::note_queue::push_in(
+            dir.path(),
+            crate::note_queue::Queued {
+                issue: String::new(),
+                text: long.clone(),
+                workspace: "seat".into(),
+                at: 1,
+                kind: "lesson".into(),
+                supersedes: Vec::new(),
+                seat: "ada".into(),
+                home: String::new(),
+                project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
+            },
+        )
+        .unwrap();
+        let done = super::flush_note_queue_in(dir.path()).unwrap();
+        assert!(done.left == 0, "a piece stayed queued: {done:?}");
+        let sent = posted.lock().unwrap().clone();
+        let texts: Vec<&str> = sent
+            .iter()
+            .filter(|line| !line.starts_with("seat:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            texts.len(),
+            pieces.len(),
+            "posted {texts:?} pieces {pieces:?}"
+        );
+        assert!(
+            texts.iter().all(|text| *text != long),
+            "the whole sentence was posted: {texts:?}"
+        );
+        assert!(
+            sent.iter().any(|line| line == "seat:ada"),
+            "a piece was not posted as the seat that queued it: {sent:?}"
+        );
+        let kept_dir = tracker.path().join(".ljos").join("memory").join("kept");
+        let mut kept = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&kept_dir) {
+            for entry in entries.flatten() {
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                if let Ok(row) = serde_json::from_slice::<Value>(&bytes) {
+                    kept.push(row);
+                }
+            }
+        }
+        assert!(
+            kept.iter()
+                .any(|row| row["text"].as_str() == Some(long.as_str())
+                    && row["seat"].as_str() == Some("ada")),
+            "the whole text is not in seat ada's slot under {}:\n{kept:?}",
+            kept_dir.display()
+        );
+        assert!(
+            kept.iter().all(|row| row["seat"].as_str() != Some("inky")),
+            "the draining seat took the copy:\n{kept:?}"
+        );
     }
 
     /// An agent lesson of three sentences is stored as typed. The pack's
