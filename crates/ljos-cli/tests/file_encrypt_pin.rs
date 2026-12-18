@@ -6,11 +6,6 @@
 //! When `vissue create --help` lists `--encrypt`, the test enrolls a key
 //! and the new id is a directory ending in `.sealed`.
 
-#![allow(
-    clippy::disallowed_macros,
-    reason = "a test writes its notes to the test harness, not to a person"
-)]
-
 ljos_test_boot::harness!();
 
 #[path = "common/deed_world.rs"]
