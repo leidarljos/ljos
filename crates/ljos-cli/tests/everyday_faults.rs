@@ -1927,3 +1927,121 @@ fn a_dash_word_after_a_numeric_value_flag_gets_no_joined_form() {
         assert!(!said.contains("closest"), "{args:?}\n{said}");
     }
 }
+
+/// A short spelling of a flag that takes no dash word is the same case
+/// as its long spelling.
+/// A word close to a real flag gets the unknown-flag line, not a closest
+/// line that repeats the command without the value.
+/// The last letter of a short cluster is the one that takes the next word.
+#[test]
+fn a_word_near_a_flag_after_a_short_no_dash_flag_gets_the_unknown_flag_line() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["list", "-n", "--hello"],
+            "ljos: list has no flag --hello, so run `ljos list --help`.",
+        ),
+        (
+            &["ready", "-n", "--lmit"],
+            "ljos: ready has no flag --lmit, so run `ljos ready --help`.",
+        ),
+        (
+            &["search", "-n", "--jsno"],
+            "ljos: search has no flag --jsno, so run `ljos search --help`.",
+        ),
+        (
+            &["hubs", "-n", "--hello"],
+            "ljos: hubs has no flag --hello, so run `ljos hubs --help`.",
+        ),
+        (
+            &["tracker", "log", "-n", "--hello"],
+            "ljos: tracker log has no flag --hello, so run `ljos tracker log --help`.",
+        ),
+        (
+            &["timeline", "proj-1a2b", "-n", "--hello"],
+            "ljos: timeline has no flag --hello, so run `ljos timeline --help`.",
+        ),
+        (
+            &["conflicts", "-n", "--hello"],
+            "ljos: conflicts has no flag --hello, so run `ljos conflicts --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "-t", "--hello", "t"],
+            "ljos: file has no flag --hello, so run `ljos file --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "-qt", "--hello", "t"],
+            "ljos: file has no flag --hello, so run `ljos file --help`.",
+        ),
+    ];
+    for (args, line) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+        assert!(!said.contains("closest"), "{args:?}\n{said}");
+        assert!(!said.contains("=--"), "{args:?}\n{said}");
+    }
+}
+
+/// A switch after a short no-dash flag means the value was left out, so
+/// clap's error stays.
+#[test]
+fn a_switch_after_a_short_no_dash_flag_keeps_clap() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (&["list", "-n", "--json"], "'--limit <N>'"),
+        (&["ready", "-n", "--json"], "'--limit <N>'"),
+        (&["search", "-n", "--json"], "'--limit <LIMIT>'"),
+        (&["conflicts", "-n", "--help"], "'--limit <LIMIT>'"),
+        (
+            &["file", "-p", "demo", "-t", "--json", "t"],
+            "'--type <KIND>'",
+        ),
+    ];
+    for (args, name) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert!(
+            said.contains(&format!("a value is required for {name}")),
+            "{args:?}\n{said}"
+        );
+        assert!(!said.contains("read --"), "{args:?}\n{said}");
+        assert!(!said.contains("=--"), "{args:?}\n{said}");
+    }
+}
+
+/// A short flag that does take a dash word still names the closest flag.
+/// A value joined onto a short no-dash flag was supplied, so the closest
+/// line stays for the word after it.
+#[test]
+fn a_short_flag_that_takes_a_dash_word_keeps_the_closest_line() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str)] = &[
+        (
+            &["file", "-p", "--hello", "title"],
+            "ljos: file has no flag --hello, and the closest is --help, \
+             so run `ljos file -p --help <value>`.",
+        ),
+        (
+            &["list", "-n5", "--hello"],
+            "ljos: list has no flag --hello, and the closest is --help, \
+             so run `ljos list -n --help`.",
+        ),
+        (
+            &["file", "-p", "demo", "-t5", "--hello", "t"],
+            "ljos: file has no flag --hello, and the closest is --help, \
+             so run `ljos file -p <value> -t --help <value>`.",
+        ),
+    ];
+    for (args, line) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+    }
+}

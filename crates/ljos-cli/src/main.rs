@@ -4938,7 +4938,7 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
     // without the value, so `near` is none.
     let near =
         if args.iter().position(|arg| arg == typed).is_some_and(|at| {
-            long_value_before(at, args, &here).is_some_and(|(_, no_dash)| no_dash)
+            value_flag_before(at, args, &here).is_some_and(|(_, no_dash)| no_dash)
         }) {
             None
         } else {
@@ -4994,11 +4994,13 @@ fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<St
     dash_value_line_at(at, args, here)
 }
 
-/// The long flag just before the word at `at`, when that flag takes the next
-/// word and no earlier word is `--`.
+/// The value flag just before the word at `at`, when that flag takes the
+/// next word and no earlier word is `--`.
 /// The bool is true when the flag takes no dash word.
+/// A short flag that does take a dash word returns `None`, so the joined
+/// form stays a long-flag hint.
 /// `None` when the word at `at` does not follow such a flag.
-fn long_value_before(at: usize, args: &[String], here: &UsageWords) -> Option<(String, bool)> {
+fn value_flag_before(at: usize, args: &[String], here: &UsageWords) -> Option<(String, bool)> {
     let typed = args.get(at)?;
     if !typed.starts_with("--") {
         return None;
@@ -5008,13 +5010,20 @@ fn long_value_before(at: usize, args: &[String], here: &UsageWords) -> Option<(S
         return None;
     }
     let (shown, takes_next) = flag_word(flag, here)?;
-    if !takes_next || !flag.starts_with("--") {
+    if !takes_next {
         return None;
     }
-    let no_dash = here
-        .no_dash_flags
-        .iter()
-        .any(|name| name == flag_name(flag));
+    // A cluster's last letter is the one that takes the next word.
+    let spelling = if flag.starts_with("--") {
+        flag_name(flag).to_string()
+    } else {
+        let letter = shown.chars().last()?;
+        format!("-{letter}")
+    };
+    let no_dash = here.no_dash_flags.iter().any(|name| name == &spelling);
+    if !flag.starts_with("--") && !no_dash {
+        return None;
+    }
     Some((shown, no_dash))
 }
 
@@ -5024,7 +5033,7 @@ fn long_value_before(at: usize, args: &[String], here: &UsageWords) -> Option<(S
 /// even a word close to a real flag.
 /// A switch after it keeps clap's missing-value error.
 fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
-    let (shown, no_dash) = long_value_before(at, args, here)?;
+    let (shown, no_dash) = value_flag_before(at, args, here)?;
     if no_dash {
         return None;
     }
@@ -13864,13 +13873,15 @@ mod usage_hint {
 
     /// Each numeric parser, and the text flags a value is likelier left out
     /// of, is read from the clap command.
+    /// Short spellings of those flags are in the list too.
     /// `--tags`, `--parent`, `--body` and `--seat` are not in that list.
     #[test]
     fn the_no_dash_list_is_read_from_the_clap_parsers() {
         let _env_read = crate::test_env_read_lock();
         let has: &[(&[&str], &[&str])] = &[
-            (&["list"], &["--limit"]),
-            (&["search"], &["--limit", "--min-score"]),
+            (&["list"], &["--limit", "-n"]),
+            (&["ready"], &["--limit", "-n"]),
+            (&["search"], &["--limit", "-n", "--min-score"]),
             (&["wake"], &["--timeout"]),
             (&["mesh", "up"], &["--socks-port"]),
             (&["memories", "prune"], &["--days"]),
@@ -13879,10 +13890,13 @@ mod usage_hint {
             (&["flow"], &["--window"]),
             (&["schedule"], &["--workers"]),
             (&["hook"], &["--limit", "--budget-tokens"]),
-            (&["tracker", "log"], &["--limit"]),
+            (&["tracker", "log"], &["--limit", "-n"]),
+            (&["timeline"], &["--limit", "-n"]),
+            (&["conflicts"], &["--limit", "-n"]),
+            (&["hubs"], &["--limit", "-n"]),
             (
                 &["file"],
-                &["--quorum", "--priority", "--type", "--deadline"],
+                &["--quorum", "--priority", "--type", "-t", "--deadline"],
             ),
             (&["consensus"], &["--quorum", "--deadline"]),
             (&["note"], &["--kind"]),
@@ -13899,7 +13913,7 @@ mod usage_hint {
             (&["supervise"], &["--max-restarts", "--window", "--at"]),
         ];
         let absent: &[(&[&str], &[&str])] = &[
-            (&["file"], &["--tags", "--parent", "--body"]),
+            (&["file"], &["--tags", "--parent", "--body", "-p"]),
             (&["log"], &["--seat"]),
             (&["mesh", "pull"], &["--seat"]),
             (&["mesh", "push"], &["--seat"]),
