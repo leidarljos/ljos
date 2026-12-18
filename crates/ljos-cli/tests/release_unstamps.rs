@@ -379,8 +379,10 @@ fn release_hands_the_tracker_back_when_the_claim_graph_holds_nothing() {
 * TODO [#C] session already finished\n:PROPERTIES:\n\
 :ID:         cccccccccccccccccccccccccccccccc\n:CREATED:    [2026-10-11 Sun]\n:END:\n";
     let dir = tempfile::tempdir().unwrap();
-    // The refusals claimdag 0.8 gives for a node that is not claimed or
-    // running, and for an id it has no node for.
+    // The shim prints `release: status ready` and `release: status done` for a node that is not
+    // claimed or running, as claimdag 0.10.0 does. For an id it has no node for, 0.10.0 prints
+    // `release: unknown id HEX. claimdag list --all`. The shim's `release: not found` is the older
+    // wording of that last one, which ljos reads the same way (`claim_node_unknown`).
     script(
         dir.path(),
         "claimdag",
