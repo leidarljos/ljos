@@ -700,7 +700,14 @@ fn a_token_like_typed_word_is_never_printed_back() {
 #[test]
 fn a_since_the_digest_cannot_read_names_the_forms() {
     let dir = tempfile::tempdir().unwrap();
-    for since in ["banana", "2026-13-40"] {
+    for since in [
+        "banana",
+        "2026-13-40",
+        "2026-12-13T09:00-06:00",
+        "2026-12-13T09:00+02:00",
+        "2026-12-13Tbanana",
+        "2026-12-13T09:00 later",
+    ] {
         let out = run(dir.path(), &["digest", "--since", since], &[]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(2), "{since}\n{said}");
@@ -711,6 +718,7 @@ fn a_since_the_digest_cannot_read_names_the_forms() {
              or RFC 3339) or last, so run `ljos digest --since last`.\n",
             "{since}"
         );
+        assert!(!said.contains(since), "{since}\n{said}");
     }
 }
 

@@ -364,6 +364,19 @@ fn a_refused_write_leaves_the_tracker_head() {
     );
 }
 
+#[test]
+fn ljos_digest_refuses_an_offset_without_seconds() {
+    let since = "2026-12-13T09:00-06:00";
+    let answer = call_tool_with_env(
+        "ljos_digest",
+        serde_json::json!({ "since": since }),
+        &[("LJOS_MCP_TOOLS", "digest")],
+    );
+    let said = answer.to_string();
+    assert!(said.contains(ljos_cli::digest::SINCE_LINE), "{said}");
+    assert!(!said.contains(since), "{said}");
+}
+
 fn call_with(mut cmd: Command, name: &str, arguments: serde_json::Value) -> serde_json::Value {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
