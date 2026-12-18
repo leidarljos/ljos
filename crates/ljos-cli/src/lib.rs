@@ -27989,7 +27989,8 @@ fn remember_split_setting() -> Result<RememberSplit> {
 /// that is not answering, and packs turned off, leave that copy. A public
 /// lesson that stays busy is [`REMEMBER_NOT_STORED_LINE`]. A refusal of
 /// the text stays an error and drops the copy.
-/// `LJOS_REMEMBER_SPLIT=refuse` keeps a long lesson and queues nothing.
+/// `LJOS_REMEMBER_SPLIT=refuse` queues no long lesson. One the pack does
+/// not take now is kept whole and the result is the gate's refusal.
 ///
 /// # Errors
 ///
@@ -28002,25 +28003,26 @@ pub fn remember_with_retry(
     let _call = SearchCall::enter();
     let split = remember_split_setting()?;
     let trimmed = text.trim();
-    if split == RememberSplit::Refuse && !trimmed.is_empty() && !pack_copy::pack_copy_ok(trimmed) {
-        let why = pack_copy::gate_refusal(trimmed)
-            .unwrap_or_else(|| "the pack would refuse this copy".into());
-        memory_port::keep_prose(trimmed, "lesson", &why);
-        return Err(anyhow::Error::msg(why));
-    }
+    // Only a queued copy is cut. A pack that answers stores the lesson as
+    // typed, so `refuse` skips the spool and still posts it.
+    let refuse_split = split == RememberSplit::Refuse
+        && !lesson_is_public()
+        && !trimmed.is_empty()
+        && !pack_copy::pack_copy_ok(trimmed);
     // One body for the spool and the post. Building it twice would take
     // the validity window on the first call and send the second without it.
     let claim = remember_claim_body(text)?;
     // Durable before any pack call. A public lesson is not queued.
-    let spooled = if lesson_is_public() {
+    let spooled = if lesson_is_public() || refuse_split {
         false
     } else {
         queue_remember_body("", &claim)?;
         true
     };
     // The post must not enqueue again. That second row had no persona and
-    // a standing horizon, so one remember left two lessons.
-    let _one_row = spooled.then(RememberSpooled::enter);
+    // a standing horizon, so one remember left two lessons. A refused
+    // split has no row, and the post must not write fitted copies either.
+    let _one_row = (spooled || refuse_split).then(RememberSpooled::enter);
     let budget = remember_post_budget();
     // A pack that has not opened yet is waited out on the search warm-up
     // budget. The post budget starts only after that, so a pack that is
@@ -28044,6 +28046,18 @@ pub fn remember_with_retry(
                     "text": text,
                     "duplicate": true,
                 }))
+            }
+            Err(err)
+                if refuse_split
+                    && (is_reported_busy(&err)
+                        || is_memory_starting(&err)
+                        || pack_turned_off(&err)
+                        || remember_should_queue(&err)) =>
+            {
+                let why = pack_copy::gate_refusal(trimmed)
+                    .unwrap_or_else(|| "the pack would refuse this copy".into());
+                memory_port::keep_prose(trimmed, "lesson", &why);
+                Err(anyhow::Error::msg(why))
             }
             Err(err) if is_reported_busy(&err) && lesson_is_public() => {
                 Err(anyhow::Error::msg(REMEMBER_NOT_STORED_LINE))

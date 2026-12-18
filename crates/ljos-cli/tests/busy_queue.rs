@@ -493,6 +493,39 @@ fn refuse_keeps_a_long_lesson_and_still_queues_a_short_one() {
 }
 
 #[test]
+fn refuse_lets_a_pack_that_answers_store_a_long_lesson_whole() {
+    let seat = Seat::open();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let healthy = healthy_pack(Arc::clone(&posts));
+    let text = forty_words();
+    let why = ljos_cli::pack_copy::gate_refusal(&text).expect("the gate accepts the long lesson");
+    let out = seat.run_extra(
+        &healthy,
+        &["remember", &text],
+        &[("LJOS_REMEMBER_SPLIT", "refuse")],
+    );
+    let said = text_of(&out);
+    assert!(
+        out.status.success(),
+        "a stored lesson exited non-zero:\n{said}"
+    );
+    assert!(
+        !said.contains(&why),
+        "refuse printed the gate refusal for a lesson the pack took:\n{said}"
+    );
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "the pack was not given the lesson once:\n{said}"
+    );
+    assert!(
+        queue_rows(&seat).is_empty(),
+        "a stored lesson stayed queued:\n{}",
+        seat.queue()
+    );
+}
+
+#[test]
 fn a_bad_remember_split_value_names_the_two_values_and_queues_nothing() {
     let seat = Seat::open();
     let pack = closed_pack();
