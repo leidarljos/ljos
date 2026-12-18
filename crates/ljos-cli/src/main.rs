@@ -5167,20 +5167,59 @@ fn bad_value_line(flag: &str, args: &[String]) -> String {
 ///
 /// `typed` is the word clap names, and it may be only the first letters of
 /// the number.
-/// The number is the first word that starts with `typed`.
+/// The number is the first word that starts with `typed` and that clap did
+/// not already take as the value of a flag that takes a negative number.
 /// A whole number is a dash, then digits, and at most one dot followed by
 /// digits.
 /// The word before it starts with a dash, takes the next word, and refuses
 /// a negative number.
 /// A `--` before that word leaves the no-flag line in place.
 fn negative_number_flag(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
-    let at = args.iter().position(|arg| arg.starts_with(typed))?;
+    let mut at = 0;
+    loop {
+        at += args[at..].iter().position(|arg| arg.starts_with(typed))?;
+        if !taken_as_negative_value(args, at, here) {
+            break;
+        }
+        at += 1;
+    }
     if !whole_negative_number(&args[at]) {
         return None;
     }
     if args[..at].iter().any(|arg| arg == "--") {
         return None;
     }
+    let (shown, spelling) = flag_taking_word_at(args, at, here)?;
+    if !here
+        .refused_negative_flags
+        .iter()
+        .any(|name| name == &spelling)
+    {
+        return None;
+    }
+    Some(shown)
+}
+
+/// True when clap reads the word at `at` as the value of the flag before it.
+/// That flag takes a negative number, and the word passes clap's own number
+/// test, so clap did not report this word.
+fn taken_as_negative_value(args: &[String], at: usize, here: &UsageWords) -> bool {
+    if args[..at].iter().any(|arg| arg == "--") {
+        return false;
+    }
+    let Some((_, spelling)) = flag_taking_word_at(args, at, here) else {
+        return false;
+    };
+    here.negative_value_flags
+        .iter()
+        .any(|name| name == &spelling)
+        && args[at].strip_prefix('-').is_some_and(clap_number)
+}
+
+/// The flag word before `at` as shown, and its spelling, when it takes the
+/// next word as its value.
+/// A short flag is spelled by the last letter of the word.
+fn flag_taking_word_at(args: &[String], at: usize, here: &UsageWords) -> Option<(String, String)> {
     let before = at.checked_sub(1).and_then(|index| args.get(index))?;
     if !before.starts_with('-') {
         return None;
@@ -5195,14 +5234,24 @@ fn negative_number_flag(typed: &str, args: &[String], here: &UsageWords) -> Opti
         let letter = shown.chars().last()?;
         format!("-{letter}")
     };
-    if !here
-        .refused_negative_flags
-        .iter()
-        .any(|name| name == &spelling)
-    {
-        return None;
+    Some((shown, spelling))
+}
+
+/// The number test clap uses for a word after a flag that takes a negative
+/// number: digits, at most one dot after the first digit, and at most one
+/// exponent after the first character that is not the last character.
+fn clap_number(text: &str) -> bool {
+    let mut seen_dot = false;
+    let mut exponent = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot && exponent.is_none() && index > 0 => seen_dot = true,
+            b'e' | b'E' if exponent.is_none() && index > 0 => exponent = Some(index),
+            _ => return false,
+        }
     }
-    Some(shown)
+    exponent.is_none_or(|index| index + 1 != text.len())
 }
 
 /// A dash, then digits, with at most one dot that is followed by digits.
@@ -5509,6 +5558,9 @@ struct UsageWords {
     /// Spellings whose parser refuses a negative number.
     /// An unsigned count, a closed set of values, and [`PRIORITY_FLAG`].
     refused_negative_flags: Vec<String>,
+    /// Spellings whose next word may be a negative number, through
+    /// `allow_negative_numbers` or `allow_hyphen_values`.
+    negative_value_flags: Vec<String>,
     /// How many words the verb takes by place.
     slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
@@ -5547,6 +5599,7 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         value_flags: value_flag_spellings(&cmd),
         no_dash_flags: no_dash_flag_spellings(&cmd),
         refused_negative_flags: refused_negative_spellings(&cmd),
+        negative_value_flags: negative_value_spellings(&cmd),
         slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
@@ -5693,6 +5746,15 @@ fn no_dash_flag_spellings(cmd: &clap::Command) -> Vec<String> {
 fn refused_negative_spellings(cmd: &clap::Command) -> Vec<String> {
     spellings_where(cmd, |arg| {
         arg.get_action().takes_values() && refuses_a_negative_number(arg)
+    })
+}
+
+/// Spellings of the value flags whose next word may start with a dash and
+/// a number.
+fn negative_value_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values()
+            && (arg.is_allow_negative_numbers_set() || arg.is_allow_hyphen_values_set())
     })
 }
 
@@ -14334,6 +14396,96 @@ mod usage_hint {
             negative_number_flag("-1", &words(&["file", "--priority", "-1"]), &file).as_deref(),
             Some("--priority")
         );
+    }
+
+    /// Clap names `-15` as `-1`, so an earlier word with that prefix can be
+    /// a value clap took.
+    /// A number a signed flag took is passed over, and the refused number
+    /// after it is named.
+    /// A word clap did not take as that value stops the search.
+    #[test]
+    fn a_number_a_signed_flag_took_does_not_hide_a_later_refused_one() {
+        let _env_read = crate::test_env_read_lock();
+        let search = words_at(&["search".to_string()]);
+        let named = |typed: &str, args: &[&str]| negative_number_flag(typed, &words(args), &search);
+        let rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-15", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-10", "--limit", "-12"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1.", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e3", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "-n", "-1"],
+                Some("-n"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1x", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score=-1", "-1", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--", "--min-score", "-1", "--limit", "-1"],
+                None,
+            ),
+        ];
+        for (typed, args, want) in rows {
+            assert_eq!(named(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let file = words_at(&["file".to_string()]);
+        let filed = |args: &[&str]| negative_number_flag("-1", &words(args), &file);
+        assert_eq!(
+            filed(&["file", "--type", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(
+            filed(&["file", "-t", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(filed(&["file", "--body", "-1", "--priority", "-1"]), None);
+        let list = words_at(&["list".to_string()]);
+        assert_eq!(
+            negative_number_flag("-1", &words(&["list", "-1", "--limit", "-1"]), &list),
+            None
+        );
+        assert!(clap_number("1"));
+        assert!(clap_number("1."));
+        assert!(clap_number("1.5e3"));
+        assert!(!clap_number(".5"));
+        assert!(!clap_number("1e"));
+        assert!(!clap_number("1x"));
+        assert!(!clap_number("1.2.3"));
     }
 
     /// `--limit` and `-n` refuse a negative number, and a spaced number after

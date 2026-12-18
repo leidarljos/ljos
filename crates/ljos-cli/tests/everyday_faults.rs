@@ -1912,6 +1912,113 @@ fn a_negative_number_after_a_value_flag_is_refused() {
     );
 }
 
+/// A number a signed flag took does not hide a refused number after it.
+/// Clap names `-15` and `-1` both as `-1`, so the earlier value shares the
+/// word clap names.
+/// A word the signed flag did not take, such as `-1x`, keeps the no-flag
+/// line.
+#[test]
+fn a_taken_number_before_a_refused_one_still_names_the_flag() {
+    let home = Home::new();
+    let refused: &[(&[&str], &str, &str)] = &[
+        (
+            &["search", "x", "--min-score", "-1", "--limit", "-1"],
+            "search",
+            "--limit",
+        ),
+        (
+            &["search", "x", "--min-score", "-15", "--limit", "-1"],
+            "search",
+            "--limit",
+        ),
+        (
+            &["search", "x", "--min-score", "-10", "--limit", "-12"],
+            "search",
+            "--limit",
+        ),
+        (
+            &["search", "x", "--min-score", "-1.", "--limit", "-1"],
+            "search",
+            "--limit",
+        ),
+        (
+            &["search", "x", "--min-score", "-1", "-n", "-1"],
+            "search",
+            "-n",
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--type",
+                "-1",
+                "--priority",
+                "-1",
+                "t",
+            ],
+            "file",
+            "--priority",
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--deadline",
+                "-15",
+                "--priority",
+                "-1",
+                "t",
+            ],
+            "file",
+            "--priority",
+        ),
+    ];
+    for (args, verb, flag) in refused {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            value_refused(verb, flag),
+            "{args:?}\n{said}"
+        );
+    }
+    let kept: &[(&[&str], &str)] = &[
+        (
+            &["search", "x", "--min-score", "-1x", "--limit", "-1"],
+            "search",
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--body",
+                "-1",
+                "--priority",
+                "-1",
+                "t",
+            ],
+            "file",
+        ),
+        (&["list", "-1", "--limit", "-1"], "list"),
+    ];
+    for (args, verb) in kept {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            no_such_flag(verb, "<flag>"),
+            "{args:?}\n{said}"
+        );
+    }
+}
+
 /// A dash word that is not a whole negative number keeps the no-flag line.
 /// So does a number with no flag before it, a switch before it, a value
 /// joined onto the flag, and a text flag such as `--body`.
