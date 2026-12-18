@@ -79898,6 +79898,23 @@ mod tests {
         assert_eq!(utf8, Some((9, Some(1))), "{why:?}");
     }
 
+    /// Valid text, then a byte that is not UTF-8, then a torn character.
+    /// The torn tail does not hide the earlier byte, so the read is `InvalidData`.
+    #[test]
+    fn valid_text_then_an_invalid_byte_then_a_torn_tail_is_invalid_data() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, b"ship\n\xFF\xC3").unwrap();
+        let mut pinned = std::fs::File::open(&path).unwrap();
+        let err = super::read_fd_to_string(&mut pinned).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     /// A board longer than any read chunk is read whole, from the start.
     /// Every power-of-two offset falls inside a four-byte character.
     /// The board ends inside a character, and the read leaves that character out.
