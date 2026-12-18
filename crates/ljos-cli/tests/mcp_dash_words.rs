@@ -8,7 +8,7 @@ ljos_test_boot::harness!();
 #[path = "common/deed_world.rs"]
 mod deed_world;
 
-use deed_world::{answer, mcp, said, World, ISSUE};
+use deed_world::{answer, mcp, said, World, ISSUE, OTHER};
 
 fn board(world: &World) -> String {
     std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap()
@@ -77,6 +77,36 @@ fn noted(org: &str, text: &str) -> bool {
     org.lines().any(|found| found.starts_with(&line))
 }
 
+/// The issue's block, from its `:ID:` line to the next heading.
+fn block_of<'a>(org: &'a str, issue: &str) -> &'a str {
+    let mut at = 0usize;
+    let mut start = None;
+    for line in org.split_inclusive('\n') {
+        match start {
+            None => {
+                let trimmed = line.trim();
+                if trimmed
+                    .strip_prefix(":ID:")
+                    .is_some_and(|rest| rest.split_whitespace().any(|word| word == issue))
+                {
+                    start = Some(at);
+                }
+            }
+            Some(from) if line.starts_with('*') => return &org[from..at],
+            Some(_) => {}
+        }
+        at += line.len();
+    }
+    let Some(start) = start else {
+        panic!("no issue {issue} on the board:\n{org}");
+    };
+    &org[start..]
+}
+
+fn note_is_on(org: &str, issue: &str, text: &str) -> bool {
+    noted(block_of(org, issue), text)
+}
+
 #[test]
 fn ljos_note_keeps_a_text_that_is_the_separator() {
     let world = World::new();
@@ -122,6 +152,7 @@ fn the_mcp_note_tool_notes_a_text_that_is_the_separator() {
 #[test]
 fn ljos_note_on_a_hold_keeps_a_separator_word_in_front_of_more_text() {
     let world = World::new();
+    world.second_issue();
     world.hold(ISSUE);
     let before = world.commits();
     let noted_it = world.ljos(&["note", "ljos-hud", "--", "--", "hello"]);
@@ -134,12 +165,30 @@ fn ljos_note_on_a_hold_keeps_a_separator_word_in_front_of_more_text() {
         said(&noted_it)
     );
     assert!(!noted(&org, "ljos-hud hello"), "{org}\n{}", said(&noted_it));
+    // `ljos-hud` is a word of the note, not an issue id.
+    assert!(
+        note_is_on(&org, ISSUE, "ljos-hud -- hello"),
+        "{org}\n{}",
+        said(&noted_it)
+    );
+    assert!(
+        !note_is_on(&org, OTHER, "ljos-hud -- hello"),
+        "{org}\n{}",
+        said(&noted_it)
+    );
+    assert_eq!(
+        world.git(&["log", "-1", "--format=%s"]),
+        format!("chore(issues): {ISSUE} noted by alice\n"),
+        "{}",
+        said(&noted_it)
+    );
 }
 
 /// A hold, and a note that is only the word `--`.
 #[test]
 fn ljos_note_on_a_hold_keeps_a_text_that_is_the_separator() {
     let world = World::new();
+    world.second_issue();
     world.hold(ISSUE);
     let before = world.commits();
     let noted_it = world.ljos(&["note", "--", "--"]);
@@ -147,4 +196,12 @@ fn ljos_note_on_a_hold_keeps_a_text_that_is_the_separator() {
     assert_eq!(world.commits(), before + 1, "{}", said(&noted_it));
     let org = board(&world);
     assert!(noted(&org, "--"), "{org}\n{}", said(&noted_it));
+    assert!(note_is_on(&org, ISSUE, "--"), "{org}\n{}", said(&noted_it));
+    assert!(!note_is_on(&org, OTHER, "--"), "{org}\n{}", said(&noted_it));
+    assert_eq!(
+        world.git(&["log", "-1", "--format=%s"]),
+        format!("chore(issues): {ISSUE} noted by alice\n"),
+        "{}",
+        said(&noted_it)
+    );
 }

@@ -11,6 +11,9 @@ mod sibling;
 
 pub const ISSUE: &str = "demo-a1b2";
 
+/// A second issue on the board, so a note that lands on the wrong one shows.
+pub const OTHER: &str = "demo-c3d4";
+
 pub struct World {
     root: tempfile::TempDir,
     path: String,
@@ -19,6 +22,26 @@ pub struct World {
 impl World {
     pub fn new() -> Self {
         let vissue = sibling::require("vissue").unwrap_or_else(|line| panic!("{line}"));
+        Self::from_vissue(vissue)
+    }
+
+    /// The `vissue` on `PATH`, without the pin's version check.
+    ///
+    /// The encrypt test uses this so a vissue that takes `--encrypt` can
+    /// run. `deedar` is still the pin.
+    pub fn with_vissue_on_path() -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let vissue = std::env::split_paths(&path).find_map(|dir| {
+            let bin = dir.join("vissue");
+            bin.is_file().then_some(bin)
+        });
+        let Some(vissue) = vissue else {
+            panic!("vissue is not on PATH");
+        };
+        Self::from_vissue(vissue)
+    }
+
+    fn from_vissue(vissue: PathBuf) -> Self {
         let deedar = sibling::require("deedar").unwrap_or_else(|line| panic!("{line}"));
         let root = tempfile::tempdir().unwrap();
         for dir in [
@@ -58,6 +81,26 @@ impl World {
         world.git(&["add", "."]);
         world.git(&["commit", "-q", "-m", "seed"]);
         world
+    }
+
+    /// Append a second heading and commit it, the way [`World::new`] writes
+    /// the first, so the board and the commit count agree.
+    pub fn second_issue(&self) {
+        let path = self.tracker().join("Software/demo/issues.org");
+        let mut org = std::fs::read_to_string(&path).unwrap();
+        if !org.ends_with('\n') {
+            org.push('\n');
+        }
+        org.push_str(&format!(
+            "* TODO [#B] Other\n:PROPERTIES:\n:ID:         {OTHER}\n:END:\n"
+        ));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, org).unwrap();
+        self.git(&["add", "Software/demo/issues.org"]);
+        self.git(&["commit", "-q", "-m", "second issue"]);
     }
 
     pub fn dir(&self) -> &Path {
