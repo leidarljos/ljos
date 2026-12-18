@@ -1813,6 +1813,235 @@ fn an_unknown_word_after_limit_on_the_other_verbs_gets_the_unknown_flag_line() {
     }
 }
 
+fn value_refused(verb: &str, flag: &str) -> String {
+    format!(
+        "{verb}: {flag} does not accept that value. \
+         The values it takes are in `ljos {verb} --help`."
+    )
+}
+
+fn no_such_flag(verb: &str, word: &str) -> String {
+    format!("ljos: {verb} has no flag {word}, so run `ljos {verb} --help`.")
+}
+
+/// A negative number after a flag that refuses one is a bad value.
+/// The line is the one a joined form such as `--limit=-1` already prints.
+/// The flag is named as it was typed.
+#[test]
+fn a_negative_number_after_a_value_flag_is_refused() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str, &str)] = &[
+        (&["list", "--limit", "-1"], "list", "--limit"),
+        (&["list", "--limit", "-0"], "list", "--limit"),
+        (&["list", "--limit", "-15"], "list", "--limit"),
+        (&["list", "--limit", "-0.5"], "list", "--limit"),
+        (&["list", "-n", "-5"], "list", "-n"),
+        (&["list", "-n", "-0"], "list", "-n"),
+        (&["ready", "--limit", "-1"], "ready", "--limit"),
+        (&["ready", "--limit", "-0"], "ready", "--limit"),
+        (&["ready", "-n", "-5"], "ready", "-n"),
+        (&["ready", "-n", "-0"], "ready", "-n"),
+        (&["search", "--limit", "-3", "x"], "search", "--limit"),
+        (&["search", "--limit", "-0", "x"], "search", "--limit"),
+        (
+            &["timeline", "proj-1a2b", "--limit", "-1"],
+            "timeline",
+            "--limit",
+        ),
+        (
+            &["timeline", "proj-1a2b", "--limit", "-0"],
+            "timeline",
+            "--limit",
+        ),
+        (&["conflicts", "--limit", "-1"], "conflicts", "--limit"),
+        (&["conflicts", "--limit", "-0"], "conflicts", "--limit"),
+        (&["hubs", "--limit", "-1"], "hubs", "--limit"),
+        (&["hubs", "--limit", "-0"], "hubs", "--limit"),
+        (
+            &["file", "-p", "demo", "--priority", "-1", "t"],
+            "file",
+            "--priority",
+        ),
+        (
+            &["note", "proj-1a2b", "--file", "x", "--kind", "-1"],
+            "note",
+            "--kind",
+        ),
+    ];
+    for (args, verb, flag) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            value_refused(verb, flag),
+            "{args:?}\n{said}"
+        );
+    }
+    let spaced = home.run(&["list", "--limit", "-1"], &[]);
+    let joined = home.run(&["list", "--limit=-1"], &[]);
+    let spaced_said = text(&spaced);
+    let joined_said = text(&joined);
+    assert_eq!(spaced.status.code(), Some(2), "{spaced_said}");
+    assert_eq!(joined.status.code(), Some(2), "{joined_said}");
+    assert!(spaced.stdout.is_empty(), "{spaced_said}");
+    assert!(joined.stdout.is_empty(), "{joined_said}");
+    assert_eq!(
+        one_line(&spaced.stderr),
+        one_line(&joined.stderr),
+        "{spaced_said}{joined_said}"
+    );
+    let spaced_zero = home.run(&["list", "--limit", "-0"], &[]);
+    let joined_zero = home.run(&["list", "--limit=-0"], &[]);
+    let spaced_zero_said = text(&spaced_zero);
+    let joined_zero_said = text(&joined_zero);
+    assert_eq!(spaced_zero.status.code(), Some(2), "{spaced_zero_said}");
+    assert_eq!(joined_zero.status.code(), Some(2), "{joined_zero_said}");
+    assert!(spaced_zero.stdout.is_empty(), "{spaced_zero_said}");
+    assert!(joined_zero.stdout.is_empty(), "{joined_zero_said}");
+    assert_eq!(
+        one_line(&spaced_zero.stderr),
+        one_line(&joined_zero.stderr),
+        "{spaced_zero_said}{joined_zero_said}"
+    );
+    assert_eq!(
+        one_line(&spaced_zero.stderr),
+        value_refused("list", "--limit"),
+        "{spaced_zero_said}"
+    );
+}
+
+/// A dash word that is not a whole negative number keeps the no-flag line.
+/// So does a number with no flag before it, a switch before it, a value
+/// joined onto the flag, and a text flag such as `--body`.
+/// A signed flag such as `--min-score` takes the number as its value instead.
+/// The word in the line is the one the no-flag line already prints.
+#[test]
+fn a_negative_number_that_is_not_a_value_keeps_the_no_flag_line() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str, &str)] = &[
+        (&["list", "--limit", "-x"], "list", "-x"),
+        (&["list", "--json", "-1"], "list", "<flag>"),
+        (&["list", "-1"], "list", "<flag>"),
+        (&["list", "-1", "--limit", "-1"], "list", "<flag>"),
+        (&["list", "-n5", "-1"], "list", "<flag>"),
+        (&["list", "--limit", "-1x"], "list", "<flag>"),
+        (
+            &["file", "-p", "demo", "--body", "-5", "t"],
+            "file",
+            "<flag>",
+        ),
+    ];
+    for (args, verb, word) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            no_such_flag(verb, word),
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// A spaced negative number on a flag that takes one matches the joined form.
+/// Neither form says that the flag does not accept that value.
+/// Both forms hand the same number to the handler, so the lines match.
+#[test]
+fn a_spaced_negative_on_a_taking_flag_matches_the_joined_form() {
+    let rows: &[(&[&str], &[&str])] = &[
+        (
+            &["search", "x", "--min-score", "-0"],
+            &["search", "x", "--min-score=-0"],
+        ),
+        (
+            &["search", "x", "--min-score", "-0.0"],
+            &["search", "x", "--min-score=-0.0"],
+        ),
+        (
+            &["search", "x", "--min-score", "-0.5"],
+            &["search", "x", "--min-score=-0.5"],
+        ),
+        (
+            &["memories", "prune", "--stale", "--days", "-1"],
+            &["memories", "prune", "--stale", "--days=-1"],
+        ),
+        (
+            &["memories", "prune", "--stale", "--days", "-0"],
+            &["memories", "prune", "--stale", "--days=-0"],
+        ),
+        (
+            &["release", "--stale", "--days", "-0"],
+            &["release", "--stale", "--days=-0"],
+        ),
+        (
+            &[
+                "consensus",
+                "proj-1a2b",
+                "--quorum",
+                "1",
+                "--deadline",
+                "-1",
+            ],
+            &["consensus", "proj-1a2b", "--quorum", "1", "--deadline=-1"],
+        ),
+        (&["persona", "--anchor", "-0"], &["persona", "--anchor=-0"]),
+        (&["finish", "--beta", "-0"], &["finish", "--beta=-0"]),
+        (
+            &["learn", "proj-1a2b", "--share", "-0"],
+            &["learn", "proj-1a2b", "--share=-0"],
+        ),
+        (
+            &["file", "-p", "demo", "--type", "-1", "t"],
+            &["file", "-p", "demo", "--type=-1", "t"],
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--quorum",
+                "1",
+                "--deadline",
+                "-1",
+                "t",
+            ],
+            &["file", "-p", "demo", "--quorum", "1", "--deadline=-1", "t"],
+        ),
+    ];
+    for (spaced, joined) in rows {
+        // A fresh home for each form. A write records the seat hint once,
+        // so a second run on the same home drops that line.
+        let left = Home::new().run(spaced, &[]);
+        let right = Home::new().run(joined, &[]);
+        let left_said = text(&left);
+        let right_said = text(&right);
+        assert!(
+            !left_said.contains("does not accept that value"),
+            "{spaced:?}\n{left_said}"
+        );
+        assert!(
+            !right_said.contains("does not accept that value"),
+            "{joined:?}\n{right_said}"
+        );
+        assert_eq!(
+            left.status.code(),
+            right.status.code(),
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+        assert_eq!(
+            left.stdout, right.stdout,
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+        assert_eq!(
+            left.stderr, right.stderr,
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+    }
+}
+
 /// A word near `help`, or a near-miss of another flag, after a flag that
 /// takes no dash word gets the unknown-flag line.
 /// The output does not name a closest flag.
