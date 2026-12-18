@@ -357,8 +357,21 @@ pub(crate) fn live_sitting_for(expected: Option<&str>) -> Result<String, String>
         );
     }
     let candidates = crate::live_held_issues();
-    if crate::push_slow() {
-        return Err(crate::push_slow_line().to_string());
+    live_sitting_for_holds(expected, candidates)
+}
+
+pub(crate) fn live_sitting_for_holds(
+    expected: Option<&str>,
+    candidates: Vec<(String, crate::Hold)>,
+) -> Result<String, String> {
+    if crate::call_conversation_unusable() {
+        return Err(
+            "the hook payload's conversation id names no conversation, so this conversation holds no live sitting"
+                .into(),
+        );
+    }
+    if crate::push_tracker_slow() {
+        return Err(crate::push_tracker_slow_line().to_string());
     }
     if candidates.is_empty() {
         return Err("this conversation holds no live sitting".into());
@@ -376,8 +389,13 @@ pub(crate) fn live_sitting_for(expected: Option<&str>) -> Result<String, String>
         let card = match crate::held_issue_record(&issue) {
             Ok(c) => c,
             Err(e) => {
+                if crate::push_tracker_slow() {
+                    return Err(crate::push_tracker_slow_line().to_string());
+                }
                 first_err.get_or_insert_with(|| {
-                    format!("the tracker does not read {issue} ({e:#}), so its sitting cannot be checked")
+                    format!(
+                        "the tracker does not read {issue} ({e:#}), so its sitting cannot be checked"
+                    )
                 });
                 continue;
             }
@@ -398,8 +416,12 @@ pub(crate) fn live_sitting_for(expected: Option<&str>) -> Result<String, String>
             continue;
         }
         let by = card["claimed_by"].as_str().unwrap_or("").trim();
+        let bare_hold_against_tagged_card = expected.is_some()
+            && crate::holder_parts(&hold.assignee).1.is_none()
+            && crate::holder_parts(by).1.is_some();
         if !crate::same_seat_here(by, &hold.assignee)
             || !crate::same_conversation_tag(by, &hold.assignee)
+            || bare_hold_against_tagged_card
         {
             first_err.get_or_insert_with(|| {
                 if by.is_empty() {
