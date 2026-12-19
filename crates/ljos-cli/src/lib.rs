@@ -63474,10 +63474,11 @@ mod inherited_close_tests {
 
     /// Read `buf.len()` bytes from the report pipe.
     ///
-    /// Returns `false` on EOF or a read error other than `EINTR`. Because
-    /// the parent keeps the write end open, a child that fails to write
-    /// blocks here rather than causing a short read; callers reach this
-    /// after the child wrote four bytes or `spawn` returned an error.
+    /// Returns `false` on EOF or a read error other than `EINTR`. The
+    /// parent keeps the write end open, so a missing write blocks this read
+    /// instead of ending it short. The caller reads only after `spawn`
+    /// succeeded, and `spawn` succeeds only when the child wrote all four
+    /// bytes.
     fn read_exact(fd: libc::c_int, buf: &mut [u8]) -> bool {
         let mut filled = 0usize;
         while filled < buf.len() {
