@@ -5,7 +5,8 @@ A runner reads this file at the start of a sitting in this checkout.
 ## Checks
 
 The `test` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
-runs these, in this order.
+is a matrix over `lib`, `runner` and `rest`.
+Each leg runs these, in this order.
 
 ```
 cargo fmt --all --check
@@ -15,19 +16,49 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
+The Shard script tests step runs this.
+
 ```
-cargo test --workspace --no-fail-fast
+scripts/test-shard-test.sh
 ```
 
-The test job's Model Context Protocol (MCP) tool list size step installs
-the tokenizer.
+The Shard coverage step runs this.
+
+```
+scripts/test-shard.sh --check
+```
+
+The Workspace tests step runs this for that leg.
+
+```
+scripts/test-shard.sh "<shard>"
+```
+
+The `lib` leg builds the `ljos` binary first.
+One lib test runs that binary.
+
+```
+cargo build --locked -p ljos --bin ljos
+```
+
+The `rest` leg builds the `ljos-hud` binary first.
+The `hud_flags` test runs that binary.
+
+```
+cargo build --locked -p ljos-hud --bin ljos-hud
+```
+
+The Model Context Protocol (MCP) tool list size step runs on the `rest`
+leg only.
+It installs the tokenizer.
 Then it runs this command.
 
 ```
 scripts/mcp-size.sh --check
 ```
 
-The Doc samples step runs these two.
+The Doc samples step runs on the `rest` leg only.
+It runs these two.
 
 ```
 python3 docs/scripts/gen_samples.py
@@ -37,11 +68,14 @@ python3 docs/scripts/gen_samples.py
 git diff --exit-code
 ```
 
-The Doc export step runs this.
+The Doc export step runs on the `rest` leg only.
+It runs this.
 
 ```
 bash docs/scripts/check_docs_export.sh
 ```
+
+The job named `cargo test` reports one result for the whole set.
 
 The `deny` job runs this one.
 

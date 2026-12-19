@@ -90,8 +90,8 @@ cases.
 
 `cargo test --locked --workspace` runs the real programs ljos drives, so
 put them on `PATH` first.
-`scripts/sibling-tools.sh DEST` builds them into DEST, and the
-`cargo test` job runs that script.
+`scripts/sibling-tools.sh DEST` builds them into DEST, and every shard
+of the `test` job runs that script.
 It reads `.github/sibling-pin` for `vissue`, `claimdag` and `deedar`,
 and the commits in the script for `packset`, `packsetd`,
 [phronesis](https://github.com/leidarljos/phronesis) and `ljos-policyd`.
@@ -131,8 +131,8 @@ The script does not build them.
 The release test is
 `LJOS_TEST_REQUIRE_TOOLS=1 cargo test --locked -p ljos`.
 Run that source line first.
-It reads `.github/sibling-pin` and installs `vissue` the same way the
-cargo test job does.
+It reads `.github/sibling-pin` and installs `vissue` the same way every
+shard of the `test` job does.
 A test that runs `vissue` and does not check for the binary first fails
 when `vissue` is missing.
 A test that needs `age-keygen`, `emacs`, `packsetd` or that `vissue`
@@ -150,7 +150,7 @@ and that command, and the test does not fail.
 A `packsetd` a test starts runs with `INSIDE_EMBED=off` unless the test
 names an encoder with `PACKSET_EMBED`, so an installed `packset-embed`
 does not change what a test or a doc sample prints.
-The cargo test job sets that variable.
+Every shard of the `test` job sets `LJOS_TEST_REQUIRE_TOOLS`.
 Run the suite from a shell with no `LJOS_OFF` set and outside an agent
 runner.
 
