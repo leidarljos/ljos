@@ -499,6 +499,7 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
     // SAFETY: setsid is async-signal-safe and touches only the child.
     unsafe {
         cmd.pre_exec(|| {
+            crate::close_inherited_files(-1, -1);
             libc::setsid();
             Ok(())
         });

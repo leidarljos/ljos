@@ -6084,6 +6084,7 @@ fn git_within(
     // with the helpers it started. The child has no other threads.
     unsafe {
         cmd.pre_exec(|| {
+            crate::close_inherited_files(-1, -1);
             libc::setpgid(0, 0);
             Ok(())
         });

@@ -13563,6 +13563,7 @@ fn spawn_judge_worker(
     // hook's session so a late reply finishes after `ljos hook` exits.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             libc::setsid();
             Ok(())
         });
@@ -14296,6 +14297,7 @@ pub(crate) fn detach(bin: &str, args: &[String], log: &Path) -> Result<()> {
     // forked child before exec.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             let pid = libc::fork();
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -14727,6 +14729,7 @@ fn spawn_member(persona: &str, argv: &[String], log: &Path) -> Result<std::proce
     // SAFETY: setsid is async-signal-safe and touches only the child.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -55757,6 +55760,10 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // Regular files go before the table walk. An inherited
+            // regular-file `flock(2)` would otherwise stay held until `exec`,
+            // for this whole walk.
+            close_inherited_files(commit_fd, gc_fd);
             let top = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536) as libc::c_int;
             for fd in 3..top {
                 if fd == commit_fd || fd == gc_fd {
@@ -57654,11 +57661,18 @@ fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, 
 /// `wait_secs` without the lock the descriptor is closed and the command
 /// runs unlocked.
 ///
+/// Inherited regular files are closed before the wait. `flock(2)` is on the
+/// open file description, and this process was forked while other threads
+/// still had files open. A descriptor left open would keep such a lock after
+/// its owner closed it, for the whole wait ([`TRACKER_FLOCK_WAIT_SECS`] on a
+/// push).
+///
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate. `fd` is a
 /// descriptor inherited from the parent.
 unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
+    close_inherited_files(fd, -1);
     let mut left_ms = wait_secs.saturating_mul(1_000);
     loop {
         if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
@@ -57729,6 +57743,136 @@ unsafe fn wait_holding(fd: libc::c_int) {
         libc::_exit(libc::WEXITSTATUS(status));
     }
     libc::_exit(128 + libc::WTERMSIG(status));
+}
+
+/// Close inherited regular files other than `keep_a` and `keep_b`.
+///
+/// A keep of `-1` is not a descriptor. Sockets and pipes stay open.
+/// `spawn` reads one of them until `exec` reports whether it worked, and
+/// 0, 1 and 2 are already the command's standard streams. A regular file
+/// stays open when dup'd onto one of those; only the extra descriptor
+/// is closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+pub(crate) unsafe fn close_inherited_files(keep_a: libc::c_int, keep_b: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    if close_inherited_files_proc(keep_a, keep_b) {
+        return;
+    }
+    close_inherited_files_scan(keep_a, keep_b);
+}
+
+/// `true` when `/proc/self/fd` listed the table and regular files other
+/// than `keep_a` and `keep_b` were closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+#[cfg(target_os = "linux")]
+unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    let path = c"/proc/self/fd";
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "openat lists descriptors; it does not publish a file"
+    )]
+    let dir = libc::syscall(
+        libc::SYS_openat,
+        libc::AT_FDCWD,
+        path.as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if dir < 0 {
+        return false;
+    }
+    let dir = dir as libc::c_int;
+    let mut buf = [0u8; 2048];
+    loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "getdents64 lists descriptors; it does not publish a file"
+        )]
+        let read = libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len());
+        if read == 0 {
+            break;
+        }
+        if read < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            libc::close(dir);
+            return false;
+        }
+        let end = usize::try_from(read).unwrap_or(0);
+        let mut pos = 0usize;
+        while pos + 19 <= end {
+            let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+            if reclen < 19 || pos.saturating_add(reclen) > end {
+                break;
+            }
+            let name = &buf[pos + 19..pos + reclen];
+            let name = name.split(|&byte| byte == 0).next().unwrap_or(name);
+            if let Some(fd) = fd_from_proc_name(name) {
+                if fd >= 3 && fd != dir && fd != keep_a && fd != keep_b && regular_file(fd) {
+                    libc::close(fd);
+                }
+            }
+            pos += reclen;
+        }
+    }
+    libc::close(dir);
+    true
+}
+
+/// Decimal directory name under `/proc/self/fd`, or `None`.
+#[cfg(target_os = "linux")]
+fn fd_from_proc_name(name: &[u8]) -> Option<libc::c_int> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut number: libc::c_int = 0;
+    for &byte in name {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        number = number
+            .checked_mul(10)?
+            .checked_add(libc::c_int::from(byte - b'0'))?;
+    }
+    Some(number)
+}
+
+/// Close regular files from 3 up except `keep_a` and `keep_b`, by walking
+/// the table. Descriptors at or above 65536 stay open when the soft limit
+/// is higher. A keep of `-1` is not a descriptor.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int) {
+    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
+        n if n > 0 && n < 65_536 => n as libc::c_int,
+        _ => 65_536,
+    };
+    let mut fd = 3;
+    while fd < limit {
+        if fd != keep_a && fd != keep_b && regular_file(fd) {
+            libc::close(fd);
+        }
+        fd += 1;
+    }
+}
+
+/// Whether `fd` is open and names a regular file.
+///
+/// # Safety
+///
+/// `fstat(2)` on `fd`. A closed descriptor is not a regular file.
+unsafe fn regular_file(fd: libc::c_int) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+    libc::fstat(fd, info.as_mut_ptr()) == 0
+        && (info.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
 /// Close every descriptor from 3 up except `keep` with `close_range(2)`.
@@ -65947,6 +66091,7 @@ fn capture_child(
                 // that process's dispositions.
                 unsafe {
                     cmd.pre_exec(|| {
+                        close_inherited_files(-1, -1);
                         libc::signal(libc::SIGINT, libc::SIG_IGN);
                         libc::signal(libc::SIGHUP, libc::SIG_IGN);
                         Ok(())
@@ -80354,6 +80499,117 @@ mod tests {
             unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 }
         });
         assert!(free, "the helper still holds the lock");
+    }
+
+    /// A command blocked on its own `flock(2)` is forked while this process
+    /// still has another lock file open. The waiter must drop that file.
+    /// `flock(2)` is on the open file description, and a descriptor left
+    /// open would keep the lock after its owner closed it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_waiter_for_one_lock_does_not_keep_another_threads_lock() {
+        use std::os::unix::io::AsRawFd;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked.lock");
+        let leaked = dir.path().join("leaked.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let blocker = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&blocked)
+            .unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(blocker.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "the blocking lock"
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let _leaked_open = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&leaked)
+            .unwrap();
+        let blocked_for_waiter = blocked.clone();
+        let waiter = std::thread::spawn(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opens a path that is not a git hook"
+            )]
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&blocked_for_waiter)
+                .unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "starts a program outside git hook code"
+            )]
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null());
+            hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 30);
+            let mut child = cmd.spawn().unwrap();
+            drop(file);
+            child.wait().unwrap()
+        });
+        let want_blocked = std::fs::canonicalize(&blocked).unwrap();
+        let want_leaked = std::fs::canonicalize(&leaked).unwrap();
+        let pids_with = |want: &std::path::Path| -> Vec<u32> {
+            let mut out = Vec::new();
+            let Ok(proc) = std::fs::read_dir("/proc") else {
+                return out;
+            };
+            for ent in proc.flatten() {
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(fds) = std::fs::read_dir(ent.path().join("fd")) else {
+                    continue;
+                };
+                for fd in fds.flatten() {
+                    if std::fs::read_link(fd.path()).ok().as_deref() == Some(want) {
+                        out.push(pid);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let me = std::process::id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let waiter_pid = loop {
+            if let Some(pid) = pids_with(&want_blocked).into_iter().find(|pid| *pid != me) {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiter did not fork"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let settle = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while pids_with(&want_leaked).contains(&waiter_pid) && std::time::Instant::now() < settle {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = pids_with(&want_leaked);
+        drop(blocker);
+        let status = waiter.join().unwrap();
+        assert!(status.success(), "{status}");
+        assert!(
+            !still.contains(&waiter_pid),
+            "the waiter still holds the other lock file"
+        );
     }
 
     #[test]
