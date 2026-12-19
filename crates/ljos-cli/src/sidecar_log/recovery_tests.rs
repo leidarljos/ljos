@@ -106,7 +106,7 @@ fn stale_checkout_cannot_settle_a_concurrent_completion() {
     assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "");
     assert!(try_read_state(&root).unwrap().unflushed_paths.contains(REL));
     let saved = read_log(&root, Some(REL), 1).unwrap().pop().unwrap();
-    let store = PackStore::open_read(&root.join(TRACKER_PACK_FILE)).unwrap();
+    let store = PackStore::open_read(root.join(TRACKER_PACK_FILE)).unwrap();
     let key = format!("blob/{}", saved.blob.unwrap());
     let recovered = store.get(&key).unwrap().unwrap();
     assert_eq!(recovered, closed.as_bytes());
