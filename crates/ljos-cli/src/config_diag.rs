@@ -568,6 +568,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_MCP_ROW_CAP",
+        default: "4000, at most 100000; nothing else bounds the characters of a search row",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_MCP_TIMEOUT",
         default: "30 seconds",
         group: "ljos",

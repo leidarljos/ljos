@@ -154,6 +154,7 @@ LJOS variables
 - ``LJOS_MCP_IDLE`` default 30 minutes
 - ``LJOS_MCP_IDLE_DROP`` default 120s
 - ``LJOS_MCP_ORPHAN_IDLE`` default 6h
+- ``LJOS_MCP_ROW_CAP`` default 4000, at most 100000; nothing else bounds the characters of a search row
 - ``LJOS_MCP_TIMEOUT`` default 30 seconds
 - ``LJOS_MCP_TIMEOUT_MS`` default unset; LJOS_MCP_TIMEOUT applies
 - ``LJOS_MCP_TOOLS`` default the core set
