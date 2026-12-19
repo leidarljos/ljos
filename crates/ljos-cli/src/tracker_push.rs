@@ -1971,7 +1971,7 @@ fn resolve_org(dir: &Path, file: &str) -> Result<(), String> {
             ));
         }
     };
-    if merged.contains("<<<<<<<") {
+    if has_conflict_marker(merged.as_bytes()) {
         return Err(format!("{file} still has conflict markers"));
     }
     write_resolved(dir, file, merged.as_bytes())
@@ -2004,7 +2004,7 @@ fn field_merge(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
     }
     let merged = vissue_core::merge::merge_tracker("tracker", base, ours, theirs)
         .map_err(|e| e.to_string())?;
-    if merged.text.contains("<<<<<<<") {
+    if has_conflict_marker(merged.text.as_bytes()) {
         return Err("merged org still has conflict markers".into());
     }
     Ok(merged.text)
@@ -2021,7 +2021,7 @@ pub(crate) fn merge_org_files(base: &Path, ours: &Path, theirs: &Path) -> Result
         &theirs_txt,
         &ours.display().to_string(),
     )?;
-    if merged.contains("<<<<<<<") {
+    if has_conflict_marker(merged.as_bytes()) {
         return Err("merged org still has conflict markers".into());
     }
     #[expect(
@@ -2087,7 +2087,7 @@ fn resolve_log(dir: &Path, log_rel: &str) -> Result<(), String> {
 
 fn resolve_atoms(dir: &Path, file: &str) -> Result<(), String> {
     let bytes = reexport_local(dir, file)?;
-    if bytes.windows(7).any(|w| w == b"<<<<<<<") {
+    if has_conflict_marker(&bytes) {
         return Err(format!("{file} still has conflict markers"));
     }
     crate::sync::write_beneath(dir, file, &bytes).map_err(|e| format!("atoms merge: {e}"))?;
@@ -3026,7 +3026,7 @@ fn fold_orgs(dir: &Path) -> Result<(), String> {
         if folded == text {
             continue;
         }
-        if folded.contains("<<<<<<<") {
+        if has_conflict_marker(folded.as_bytes()) {
             return Err(format!("{file} still has conflict markers"));
         }
         #[expect(
@@ -3057,6 +3057,15 @@ fn fold_orgs(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// An unresolved Git hunk starts a line. A note can quote its opening inline.
+fn has_conflict_marker(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.trim_ascii_start().starts_with(b"<<<<<<<"))
+}
+
 fn refuse_markers(dir: &Path) -> Result<(), String> {
     let mut files = tracked(dir, "*.org");
     files.extend(tracked(dir, ".ljos/atoms"));
@@ -3073,7 +3082,7 @@ fn refuse_markers(dir: &Path) -> Result<(), String> {
         let Some(bytes) = read? else {
             continue;
         };
-        if bytes.windows(7).any(|window| window == b"<<<<<<<") {
+        if has_conflict_marker(&bytes) {
             return Err(format!("{file} still has conflict markers"));
         }
     }
@@ -3112,6 +3121,29 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn push_accepts_inline_marker_examples_and_refuses_conflict_lines() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q"]);
+        let path = repo.join("notes.org");
+        let note = "* Review\n- Note: Resolved a merge conflict (<<<<<<< HEAD).\n";
+        crate::write_file(&path, note).unwrap();
+        git_must(repo, &["add", "--", "notes.org"]);
+        refuse_markers(repo).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), note);
+
+        for line in ["<<<<<<< HEAD", "<<<<<<<", "<<<<<<<< topic\r"] {
+            crate::write_file(&path, format!("{note}{line}\nours\n=======\ntheirs\n")).unwrap();
+            let err = refuse_markers(repo).unwrap_err();
+            assert!(
+                err.contains("notes.org still has conflict markers"),
+                "{err}"
+            );
+        }
+    }
 
     fn heading(id: &str, title: &str) -> String {
         format!("* TODO [#C] {title}\n:PROPERTIES:\n:ID:         {id}\n:END:\n")
