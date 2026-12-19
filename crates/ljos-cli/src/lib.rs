@@ -55902,13 +55902,14 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
     // SAFETY: `fork`, `_exit`, `setsid`, `close_inherited_files`, `fcntl`
     // and `close` are async-signal-safe and run in the forked child before
     // exec, using bounds computed before `fork`. `close_inherited_files` runs
-    // walk. The middle child exits at once, so the gc is no one's child to
-    // reap or kill. The gc keeps both lock descriptors and no other
-    // descriptor its caller left open: a caller reading a pipe to its end
-    // would wait for the gc too. Closing the caller's copies after spawn
-    // does not unlock, because the gc still has the same open file
-    // description. When the gc exits, the kernel closes those descriptors
-    // and the locks lift, whether or not anyone has waited for the process.
+    // before the descriptor walk. The middle child exits at once, so the gc
+    // is no one's child to reap or kill. The gc keeps both lock descriptors
+    // and no other descriptor its caller left open: a caller reading a pipe
+    // to its end would wait for the gc too. Closing the caller's copies
+    // after spawn does not unlock, because the gc still has the same open
+    // file description. When the gc exits, the kernel closes those
+    // descriptors and the locks lift, whether or not anyone has waited for
+    // the process.
     unsafe {
         gc.pre_exec(move || {
             let pid = libc::fork();
