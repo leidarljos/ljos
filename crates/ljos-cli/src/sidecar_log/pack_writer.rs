@@ -219,6 +219,7 @@ mod tests {
 
     #[test]
     fn reports_identity_without_altering_the_writer() {
+        let _env = crate::test_env_read_lock();
         let (root, lock) = fixture();
         assert_eq!(inspect(root.path()), None);
         let pid = std::process::id() as i32;
@@ -241,6 +242,7 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_or_out_of_range_process_identifiers() {
+        let _env = crate::test_env_read_lock();
         let (root, lock) = fixture();
         for raw in [
             "",
@@ -265,6 +267,7 @@ mod tests {
 
     #[test]
     fn refuses_links_and_writable_files_or_directories() {
+        let _env = crate::test_env_read_lock();
         let (root, lock) = fixture();
         let outside = root.path().join("outside");
         crate::write_file(&outside, b"1\n").unwrap();
