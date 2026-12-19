@@ -103,6 +103,7 @@ LJOS variables
 - ``LJOS_ATOM_NOW_MS`` default unset
 - ``LJOS_BIN`` default unset
 - ``LJOS_BIN_DIR`` default unset
+- ``LJOS_CALL_TIMEOUT`` default 60 seconds
 - ``LJOS_CAPTURE`` default on
 - ``LJOS_CARDS_DIR`` default unset
 - ``LJOS_CITE`` default unset
@@ -164,7 +165,7 @@ LJOS variables
 - ``LJOS_MESH_LOGIN_SERVER`` default https://hs.grund.rgoswami.me
 - ``LJOS_MESH_SHIELDS_UP`` default unset; trimmed and lowercased 1, true, yes or on are true, any other non-empty value is false, and an unset or blank value reads ``shields_up`` in mesh.toml and is false when that file does not load
 - ``LJOS_MESH_SOCKET`` default unset; an empty value is ignored, then tailscaled.sock under the mesh state directory when that file is present, else leidarljos-mesh/tailscaled.sock under ``XDG_RUNTIME_DIR``, or the per-user runtime directory on Linux when that is unset or empty and the directory exists, when that file is present, else the mesh state socket
-- ``LJOS_MESH_SOCKS_PORT`` default unset; a trimmed port above 0, else ports.socks in mesh.toml when that port is above 0, else 1055
+- ``LJOS_MESH_SOCKS_PORT`` default unset; a trimmed port above 0, else a positive ports.socks in mesh.toml, else 1055
 - ``LJOS_MESH_TUN`` default /dev/net/tun
 - ``LJOS_MESH_WAIT`` default 30 seconds
 - ``LJOS_OFF`` default unset
