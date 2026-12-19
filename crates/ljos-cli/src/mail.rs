@@ -583,7 +583,11 @@ pub fn named_seat(name: &str) -> bool {
     !conversation_id
 }
 
-/// `a, b and c`. Every name is written. A count with no command is not.
+/// Maximum other seat names listed inline in [`seat_hint`] before summarizing
+/// the tail as `and N more`.
+const MAX_SEAT_HINT_OTHERS: usize = 8;
+
+/// `a, b and c`.
 fn english_list(names: &[&str]) -> String {
     let mut out = String::new();
     for (i, name) in names.iter().enumerate() {
@@ -600,18 +604,34 @@ fn english_list(names: &[&str]) -> String {
     out
 }
 
-/// The hint an unknown seat gets: the seat it most likely meant, then
-/// every other named seat. Conversation ids are left out ([`named_seat`]).
+/// The hint an unknown seat gets: the seat it most likely meant, then up to
+/// [`MAX_SEAT_HINT_OTHERS`] other named seats. Conversation ids
+/// ([`named_seat`]) are omitted and per-session hashed variants
+/// (`cursor-<10-char-hash>`) fold to their base seat so busy trackers do not
+/// dump hundreds of ephemeral session names.
 #[must_use]
 pub fn seat_hint(seat: &str, known: &BTreeSet<String>) -> String {
-    let named: BTreeSet<String> = known.iter().filter(|s| named_seat(s)).cloned().collect();
+    let named: BTreeSet<String> = known
+        .iter()
+        .filter(|s| named_seat(s))
+        .map(|s| crate::fold_session_hash(s))
+        .filter(|s| named_seat(s))
+        .collect();
     let guess = closest_seat(seat, &named).map(str::to_string);
     let others: Vec<&str> = named
         .iter()
         .filter(|s| guess.as_deref() != Some(s.as_str()))
         .map(String::as_str)
         .collect();
-    let shown = english_list(&others);
+    let shown = if others.len() > MAX_SEAT_HINT_OTHERS {
+        let extra = others.len() - MAX_SEAT_HINT_OTHERS;
+        format!(
+            "{} and {extra} more",
+            others[..MAX_SEAT_HINT_OTHERS].join(", ")
+        )
+    } else {
+        english_list(&others)
+    };
     match (guess, shown.is_empty()) {
         (Some(g), true) => format!("Did you mean {g}?"),
         (Some(g), false) => format!("Did you mean {g}? Other seats: {shown}."),
@@ -1742,6 +1762,40 @@ mod tests {
         let err = check_known("sadle", &known, false).unwrap_err().to_string();
         assert!(!err.contains("01a0dab3"), "{err}");
         assert!(err.contains("Did you mean saddle?"), "{err}");
+    }
+
+    #[test]
+    fn seat_hint_folds_session_hashes_and_caps_long_lists() {
+        let _env_read = crate::test_env_read_lock();
+        let known: BTreeSet<String> = [
+            "alpha",
+            "bravo",
+            "charlie",
+            "claude-0satx9q94u",
+            "claude-dgclypmbyi",
+            "cursor-15axm3den3",
+            "cursor-kaazbxzn5o",
+            "delta",
+            "echo",
+            "foxtrot",
+            "golf",
+            "hotel",
+            "india",
+            "juliet",
+            "kilo",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let hint = seat_hint("cursor-nrfrlk4f2u", &known);
+        assert!(
+            hint.starts_with("Did you mean cursor? Other seats: "),
+            "{hint}"
+        );
+        assert!(!hint.contains("cursor-15axm3den3"), "{hint}");
+        assert!(!hint.contains("claude-0satx9q94u"), "{hint}");
+        assert!(hint.contains("claude"), "{hint}");
+        assert!(hint.ends_with(" and 4 more."), "{hint}");
     }
 
     #[test]
