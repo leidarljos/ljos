@@ -56214,7 +56214,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
         .stderr(std::process::Stdio::null());
     let commit_fd = commit_lock.as_raw_fd();
     let gc_fd = gc_lock.as_raw_fd();
-    let limit = open_file_scan_limit(0);
+    // One bound for the fallback scan and the table walk. A floor of 256
+    // raises a small `open_max`, so a regular file in that range is closed
+    // when `/proc/self/fd` is missing and the scan is the fallback.
     let top = open_file_scan_limit(256);
     // SAFETY: `fork`, `_exit`, `setsid`, `close_inherited_files`, `fcntl`
     // and `close` are async-signal-safe and run in the forked child before
@@ -56242,9 +56244,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             // Regular files go before the table walk. An inherited
             // regular-file `flock(2)` would otherwise stay held until `exec`,
             // for this whole walk.
-            close_inherited_files(commit_fd, gc_fd, limit);
+            close_inherited_files(commit_fd, gc_fd, top);
             #[cfg(test)]
-            report_inherited_regular_files_for_test(limit);
+            report_inherited_regular_files_for_test(top);
             for fd in 3..top {
                 if fd == commit_fd || fd == gc_fd {
                     continue;
@@ -58270,8 +58272,9 @@ pub(crate) fn open_file_scan_limit(floor: libc::c_long) -> libc::c_int {
 /// (including a non-positive one) up to that floor. When `floor` is not
 /// positive, a non-positive `open_max` becomes [`INHERITED_FD_CAP`]. Any
 /// value at or above [`INHERITED_FD_CAP`] becomes that cap. The tracker gc
-/// walk passes 256 as the upper-bound floor (its loop still starts at 3);
-/// the scan and the `wait_holding` fallback pass zero.
+/// passes 256 for its fallback scan and its table walk, so both stop on
+/// the same bound. The other scans and the `wait_holding` fallback pass
+/// zero.
 const fn scan_limit(open_max: libc::c_long, floor: libc::c_long) -> libc::c_int {
     let cap = INHERITED_FD_CAP;
     let raised = if floor > 0 && open_max < floor {
@@ -58619,6 +58622,35 @@ mod inherited_close_tests {
         }
     }
 
+    struct Socket {
+        a: libc::c_int,
+        b: libc::c_int,
+    }
+
+    impl Socket {
+        fn new() -> Self {
+            let mut fds = [0; 2];
+            // SAFETY: the array has room for the two descriptors socketpair fills.
+            let rc =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            assert_eq!(rc, 0, "socketpair {}", std::io::Error::last_os_error());
+            Self {
+                a: fds[0],
+                b: fds[1],
+            }
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            // SAFETY: both ends are ones this test opened.
+            unsafe {
+                libc::close(self.a);
+                libc::close(self.b);
+            }
+        }
+    }
+
     /// The plain descriptor walk closes one regular file, keeps another, and
     /// leaves a pipe and a directory open. No `/proc` lookup.
     #[test]
@@ -58657,6 +58689,70 @@ mod inherited_close_tests {
                 }
                 if !fd_is_open(dir_fd) {
                     return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("scan child");
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// The plain walk keeps two distinct regular files, a pipe and a socket,
+    /// and closes a third regular file. The scan runs in a forked child, so
+    /// this process keeps its own descriptors.
+    #[test]
+    fn close_inherited_scan_keeps_a_second_regular_file() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let leak_path = dir.path().join("leak");
+        let keep_a_path = dir.path().join("keep-a");
+        let keep_b_path = dir.path().join("keep-b");
+        crate::write_file(&leak_path, b"leak").unwrap();
+        crate::write_file(&keep_a_path, b"a").unwrap();
+        crate::write_file(&keep_b_path, b"b").unwrap();
+        let leak = std::fs::File::open(&leak_path).unwrap();
+        let keep_a = std::fs::File::open(&keep_a_path).unwrap();
+        let keep_b = std::fs::File::open(&keep_b_path).unwrap();
+        let pipe = Pipe::new();
+        let socket = Socket::new();
+        let leak_fd = leak.as_raw_fd();
+        let keep_a_fd = keep_a.as_raw_fd();
+        let keep_b_fd = keep_b.as_raw_fd();
+        let pipe_read = pipe.read;
+        let pipe_write = pipe.write;
+        let sock_a = socket.a;
+        let sock_b = socket.b;
+        assert_ne!(keep_a_fd, keep_b_fd);
+        assert_ne!(leak_fd, keep_a_fd);
+        assert_ne!(leak_fd, keep_b_fd);
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.arg("-c").arg("exit 0");
+        let limit = super::open_file_scan_limit(0);
+        assert!(
+            leak_fd >= 3 && leak_fd < limit,
+            "leak {leak_fd} is outside the scan {limit}"
+        );
+        assert!(
+            keep_a_fd >= 3 && keep_a_fd < limit && keep_b_fd >= 3 && keep_b_fd < limit,
+            "keeps {keep_a_fd} {keep_b_fd} are outside the scan {limit}"
+        );
+        // SAFETY: the closure runs in the forked child before exec. The scan
+        // and `fcntl` are async-signal-safe and do not allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::close_inherited_files_scan(keep_a_fd, keep_b_fd, limit);
+                if fd_is_open(leak_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                if !fd_is_open(keep_a_fd) || !fd_is_open(keep_b_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                if !fd_is_open(pipe_read) || !fd_is_open(pipe_write) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                if !fd_is_open(sock_a) || !fd_is_open(sock_b) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTSOCK));
                 }
                 Ok(())
             });
@@ -58780,6 +58876,64 @@ mod inherited_close_tests {
                 super::scan_limit(open_max, 256),
                 want,
                 "floor 256 {open_max}"
+            );
+        }
+    }
+
+    /// Floor 256, the tracker gc bound: a non-positive or sub-floor
+    /// `open_max` rises to 256, a value from 256 up to the cap stays, and a
+    /// value at or above the cap becomes the cap. Floor 0 does not raise a
+    /// positive `open_max`.
+    #[test]
+    fn scan_limit_covers_the_gc_floor_and_the_cap() {
+        let _env_read = crate::test_env_read_lock();
+        let cap = super::INHERITED_FD_CAP;
+        let floor: libc::c_long = 256;
+        let capped = libc::c_int::try_from(cap).unwrap();
+        for open_max in [-1, 0] {
+            assert_eq!(
+                super::scan_limit(open_max, floor),
+                256,
+                "non-positive {open_max}"
+            );
+            assert_eq!(
+                super::scan_limit(open_max, 0),
+                capped,
+                "no floor {open_max}"
+            );
+        }
+        for open_max in [1, floor - 1] {
+            let narrow = libc::c_int::try_from(open_max).unwrap();
+            assert_eq!(
+                super::scan_limit(open_max, floor),
+                256,
+                "below floor {open_max}"
+            );
+            assert_eq!(
+                super::scan_limit(open_max, 0),
+                narrow,
+                "no floor {open_max}"
+            );
+        }
+        for open_max in [floor, 1_024, cap - 1] {
+            let kept = libc::c_int::try_from(open_max).unwrap();
+            assert_eq!(
+                super::scan_limit(open_max, floor),
+                kept,
+                "in range {open_max}"
+            );
+            assert_eq!(super::scan_limit(open_max, 0), kept, "no floor {open_max}");
+        }
+        for open_max in [cap, cap + 1, 1_000_000] {
+            assert_eq!(
+                super::scan_limit(open_max, floor),
+                capped,
+                "at cap {open_max}"
+            );
+            assert_eq!(
+                super::scan_limit(open_max, 0),
+                capped,
+                "no floor {open_max}"
             );
         }
     }
