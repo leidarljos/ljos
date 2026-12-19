@@ -9835,7 +9835,7 @@ fn run_command() -> Result<()> {
                 (Some(n), Some(d)) => Some((n, d)),
                 _ => None,
             };
-            let (id, text, persisted, candidate) = match ljos_cli::file_issue_with_encryption(
+            let created = ljos_cli::file_issue_with_encryption(
                 &project,
                 parent.as_deref(),
                 kind.as_deref(),
@@ -9848,8 +9848,9 @@ fn run_command() -> Result<()> {
                 qd,
                 encrypt,
                 scope.as_deref(),
-            ) {
-                Ok(filed) => filed,
+            );
+            let (id, text, persisted, candidate, filed) = match created {
+                Ok(parts) => parts,
                 Err(err) => {
                     // A tracker that did not answer has written nothing.
                     // The id must not appear on stdout, and the status is
@@ -9864,19 +9865,22 @@ fn run_command() -> Result<()> {
                     return Err(ticket_error(err));
                 }
             };
+            // `filed` is the name `vissue create` already received.
+            // The gone and other-tracker lines and `ensure_project_line` print it;
+            // `passed_over` is printed verbatim as `file_placement` built it.
             // A failure above printed nothing that says the ticket was filed.
             if !id.is_empty() {
                 if let Some(gone) = &dropped {
-                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {project}");
+                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {filed}");
                 } else if let Some(id) = &other_tracker {
                     ljos_cli::say!(
-                        "held issue {id} is on another tracker; filed at the top of {project}"
+                        "held issue {id} is on another tracker; filed at the top of {filed}"
                     );
                 } else if let Some(line) = &passed_over {
                     ljos_cli::say_raw!("{line}");
                 }
             }
-            let mut rest = ljos_cli::ensure_project_line(&text, &project);
+            let mut rest = ljos_cli::ensure_project_line(&text, &filed);
             if let (Some((n, d)), false) = (qd, id.is_empty()) {
                 let note = format!("{}{n} by {}", ljos_cli::reap::QUORUM_NOTE, d.trim());
                 let _ = std::fmt::Write::write_fmt(

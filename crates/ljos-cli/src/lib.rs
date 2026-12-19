@@ -14630,10 +14630,21 @@ fn decision_issue_for(prompt: &str) -> Result<String> {
     file_yes_no(None, prompt)
 }
 
+/// Trims a raw `LJOS_PROJECT` value, treating a blank string as absent.
+/// Used by `file_yes_no` to match the plain `ljos file` rule.
+fn plain_file_project(raw: Option<&str>) -> Option<String> {
+    let name = raw?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 fn file_yes_no(parent: Option<&str>, prompt: &str) -> Result<String> {
     let project = parent
         .and_then(|id| id.rsplit_once('-').map(|(p, _)| p.to_string()))
-        .or_else(|| std::env::var("LJOS_PROJECT").ok().filter(|p| !p.is_empty()));
+        .or_else(|| plain_file_project(std::env::var("LJOS_PROJECT").ok().as_deref()));
     let Some(project) = project else {
         bail!("no held issue and LJOS_PROJECT is unset, so no decision was filed");
     };
@@ -45415,7 +45426,7 @@ pub fn file_issue(
     quiet: bool,
     quorum_deadline: Option<(usize, &str)>,
 ) -> Result<(String, String, String, Result<String>)> {
-    file_issue_with_encryption(
+    let (id, stdout, persisted, candidate, _) = file_issue_with_encryption(
         project,
         parent,
         kind,
@@ -45428,7 +45439,8 @@ pub fn file_issue(
         quorum_deadline,
         false,
         None,
-    )
+    )?;
+    Ok((id, stdout, persisted, candidate))
 }
 
 /// The `vissue create` argv for one filed ticket.
@@ -45481,6 +45493,8 @@ fn create_argv(
 
 /// [`file_issue`] with optional per-ticket encryption (`--encrypt`) and
 /// recipient scope (`--scope`).
+///
+/// The last string is the project name passed to `vissue create`.
 #[allow(clippy::too_many_arguments)]
 pub fn file_issue_with_encryption(
     project: &str,
@@ -45495,7 +45509,7 @@ pub fn file_issue_with_encryption(
     quorum_deadline: Option<(usize, &str)>,
     encrypt: bool,
     scope: Option<&str>,
-) -> Result<(String, String, String, Result<String>)> {
+) -> Result<(String, String, String, Result<String>, String)> {
     let project = project_name(project).map_err(anyhow::Error::msg)?;
     let argv = create_argv(
         &project, parent, kind, tags, priority, body, title, quiet, encrypt, scope,
@@ -45531,7 +45545,7 @@ pub fn file_issue_with_encryption(
     } else {
         panel_gate::record_candidate(&id, title, parent, tags)
     };
-    Ok((id, text, persisted, candidate))
+    Ok((id, text, persisted, candidate, project))
 }
 
 /// File a child ticket under `parent` for a subagent `assignee` when the
@@ -58174,7 +58188,10 @@ fn explain_git_refusal(said: &str) -> String {
 
 #[cfg(test)]
 mod created_issue_id_tests {
-    use super::{created_issue_id, ensure_project_line, explain_git_refusal};
+    use super::{
+        created_issue_id, ensure_project_line, explain_git_refusal, plain_file_project,
+        project_name,
+    };
 
     #[test]
     fn the_project_line_is_not_the_id() {
@@ -58266,6 +58283,126 @@ demo-zcre  TODO  [#C]  Pick a parser
         assert!(!said.contains("Author identity unknown"), "{said}");
         assert!(said.contains("user.name"), "{said}");
         assert!(said.contains("user.email"), "{said}");
+    }
+
+    fn with_software_prefix<T>(body: impl FnOnce() -> T) -> T {
+        let away = tempfile::tempdir().unwrap();
+        let before = (
+            std::env::var_os("VISSUE_ROOT"),
+            std::env::var_os("ISSUE_ROOT"),
+            std::env::var_os("VISSUE_PREFIX"),
+        );
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", away.path());
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+        }
+        struct Back(
+            (
+                Option<std::ffi::OsString>,
+                Option<std::ffi::OsString>,
+                Option<std::ffi::OsString>,
+            ),
+        );
+        impl Drop for Back {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0 .0.take() {
+                        Some(value) => std::env::set_var("VISSUE_ROOT", value),
+                        None => std::env::remove_var("VISSUE_ROOT"),
+                    }
+                    match self.0 .1.take() {
+                        Some(value) => std::env::set_var("ISSUE_ROOT", value),
+                        None => std::env::remove_var("ISSUE_ROOT"),
+                    }
+                    match self.0 .2.take() {
+                        Some(value) => std::env::set_var("VISSUE_PREFIX", value),
+                        None => std::env::remove_var("VISSUE_PREFIX"),
+                    }
+                }
+            }
+        }
+        let _back = Back(before);
+        body()
+    }
+
+    #[test]
+    fn ensure_project_line_names_the_filed_project() {
+        let _env_read = crate::test_env_read_lock();
+        let _cwd = super::test_env_lock();
+        let named = with_software_prefix(|| project_name("Software/seatproj").unwrap());
+        assert_eq!(named, "seatproj");
+        assert_eq!(project_name(&named).unwrap(), named);
+        let text = "\
+seatproj-aaaa  TODO  [#C]  A ticket
+";
+        let out = ensure_project_line(text, &named);
+        assert_eq!(
+            out,
+            "\
+project: seatproj
+seatproj-aaaa  TODO  [#C]  A ticket
+"
+        );
+        assert!(!out.contains("Software/seatproj"), "{out}");
+    }
+
+    #[test]
+    fn ensure_project_line_names_a_trailing_slash_as_the_filed_project() {
+        let _env_read = crate::test_env_read_lock();
+        let named = project_name("seatproj/").unwrap();
+        assert_eq!(named, "seatproj");
+        assert_eq!(project_name(&named).unwrap(), named);
+        let out = ensure_project_line("seatproj-aaaa  TODO  [#C]  A ticket\n", &named);
+        assert!(out.starts_with("project: seatproj\n"), "{out}");
+        assert!(!out.contains("seatproj/"), "{out}");
+    }
+
+    #[test]
+    fn ensure_project_line_keeps_mixed_case() {
+        let _env_read = crate::test_env_read_lock();
+        let named = project_name("SeatProj").unwrap();
+        assert_eq!(named, "SeatProj");
+        let out = ensure_project_line("SeatProj-aaaa  TODO  [#C]  A ticket\n", &named);
+        assert!(out.starts_with("project: SeatProj\n"), "{out}");
+        assert!(!out.contains("project: seatproj\n"), "{out}");
+    }
+
+    #[test]
+    fn ensure_project_line_leaves_a_printed_tracker_line() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+project: from-tracker
+seatproj-aaaa  TODO  [#C]  A ticket
+";
+        assert_eq!(ensure_project_line(text, "seatproj"), text);
+        assert_eq!(ensure_project_line(text, "Software/seatproj"), text);
+    }
+
+    #[test]
+    fn ensure_project_line_blank_ljos_project_is_unset() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(plain_file_project(None), None);
+        assert_eq!(plain_file_project(Some("")), None);
+        assert_eq!(plain_file_project(Some("  ")), None);
+        assert_eq!(
+            plain_file_project(Some(" seatproj ")).as_deref(),
+            Some("seatproj")
+        );
+        assert_eq!(
+            plain_file_project(Some("Software/seatproj")).as_deref(),
+            Some("Software/seatproj")
+        );
+    }
+
+    #[test]
+    fn ensure_project_line_refuses_a_slashed_name() {
+        let _env_read = crate::test_env_read_lock();
+        let _cwd = super::test_env_lock();
+        let err = with_software_prefix(|| project_name("foo/bar").unwrap_err());
+        assert!(err.contains("pass -p bar"), "{err}");
+        assert!(err.contains("not -p foo/bar"), "{err}");
+        assert_ne!(err, "foo/bar");
     }
 }
 
