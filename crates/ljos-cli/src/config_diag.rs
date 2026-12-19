@@ -2736,6 +2736,7 @@ mod tests {
     /// subheadings, and stops at the next heading at that level.
     #[test]
     fn generated_reference_lines_keep_to_the_config_reference_region() {
+        let _env_read = crate::test_env_read_lock();
         let rst = "Intro\n=====\n\n- ``ABOVE`` default 1\n\n\
                    Config reference\n----------------\n\n- ``IN_ONE`` default 2\n\n\
                    Sub\n~~~\n\n- ``IN_TWO`` default 3\n\n\
