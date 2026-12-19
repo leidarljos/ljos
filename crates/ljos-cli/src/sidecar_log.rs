@@ -74,9 +74,8 @@ const PENDING_DIR: &str = ".sidecar/pending";
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 300;
 /// Default number of unflushed tracker writes before triggering an async git flush.
 pub const DEFAULT_FLUSH_MAX_WRITES: u64 = 25;
-/// Bound the work needed to choose a commit subject. Verification requires
-/// every pending leaf, including entries that do not appear in the subject.
-const MAX_SUMMARY_OPS: usize = 512;
+/// Keep commit bodies bounded independently of the number of unsettled writes.
+const MAX_SUMMARY_OPS: usize = 64;
 /// Pack auto-compaction floor (1 MiB) to avoid rewriting small packs.
 const AUTO_COMPACT_MIN_BYTES: u64 = 1024 * 1024;
 /// Wait budget for `PackStore::open_shared_waiting`.
@@ -1904,12 +1903,12 @@ fn build_batch_commit_message(
     root_hex: &str,
     verifier: &str,
 ) -> String {
-    let mut distinct_issues: Vec<String> = Vec::new();
-    for op in ops.iter().take(MAX_SUMMARY_OPS) {
-        if !op.issue.is_empty() && !distinct_issues.contains(&op.issue) {
-            distinct_issues.push(op.issue.clone());
-        }
-    }
+    let mut seen = BTreeSet::new();
+    let distinct_issues: Vec<_> = ops
+        .iter()
+        .map(|op| op.issue.as_str())
+        .filter(|issue| !issue.is_empty() && seen.insert(*issue))
+        .collect();
     let subject = if distinct_issues.is_empty() {
         format!(
             "chore(issues): batch {} path(s) ({total_writes} writes) by {seat}",
@@ -1931,7 +1930,7 @@ fn build_batch_commit_message(
     let mut body = String::new();
     body.push_str(&subject);
     body.push_str("\n\n");
-    for op in ops.iter().take(64) {
+    for op in ops.iter().take(MAX_SUMMARY_OPS) {
         if op.issue.is_empty() {
             body.push_str(&format!(
                 "- {} {} by {} (log #{})\n",
@@ -1944,8 +1943,11 @@ fn build_batch_commit_message(
             ));
         }
     }
-    if ops.len() > 64 {
-        body.push_str(&format!("- ... and {} more ops\n", ops.len() - 64));
+    if ops.len() > MAX_SUMMARY_OPS {
+        body.push_str(&format!(
+            "- ... and {} more ops\n",
+            ops.len() - MAX_SUMMARY_OPS
+        ));
     }
     body.push('\n');
     body.push_str(&format!("RFC9162-Origin: {origin}\n"));
