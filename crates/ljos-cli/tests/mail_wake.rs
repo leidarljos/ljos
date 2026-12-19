@@ -97,7 +97,7 @@ fn text(out: &Output) -> String {
 
 fn home() -> (Home, ljos_test_boot::Packsetd) {
     let Some(packsetd) = on_path("packsetd") else {
-        panic!("packsetd is not on PATH; CI builds it from packset develop");
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh");
     };
     let dir = tempfile::tempdir().expect("home");
     for sub in [

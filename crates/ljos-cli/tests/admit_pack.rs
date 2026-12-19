@@ -1,4 +1,4 @@
-//! An agent lesson against packsetd built from develop.
+//! An agent lesson against packsetd built by scripts/sibling-tools.sh.
 //!
 //! The lesson is live at once, labelled agent-derived at L0, on a writer
 //! that holds agent writes too. Accept raises it to explicit and records
@@ -38,7 +38,7 @@ fn packsetd_bin() -> PathBuf {
             return candidate;
         }
     }
-    panic!("packsetd is not on PATH; CI builds it from packset develop");
+    panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh");
 }
 
 fn http_get(base: &str, path: &str) -> Result<(u16, String), String> {

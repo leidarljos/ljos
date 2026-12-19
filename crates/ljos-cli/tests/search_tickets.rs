@@ -783,4 +783,5 @@ fn mine_keeps_this_seats_rows() {
         help_text.contains("PACKSET_EMBED_QUERY_WAIT_MS"),
         "{help_text}"
     );
+    assert!(help_text.contains("packset 0.20.0"), "{help_text}");
 }

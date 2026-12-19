@@ -4114,9 +4114,9 @@ dependencies = [
 
 [[package]]
 name = "packset-client"
-version = "0.19.3"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf98195f317e2b141b0e8d10a03eb6baf22025629a3f6c62a7b27c392c3e5ed8"
+checksum = "0986e276e31ec51adcf34901dfc849a6c453bc662a934603fe4c7604d638be95"
 dependencies = [
  "capnp 0.27.2",
  "packset-core",
@@ -4128,9 +4128,9 @@ dependencies = [
 
 [[package]]
 name = "packset-core"
-version = "0.19.3"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d22cad2cbfffb12917d16527547401a37ffdb6031586581b5f42f36513df5f"
+checksum = "e5a1945a5db487919367c037cc4e9a7902cc569b47e64cb00200ac041b978bf7"
 dependencies = [
  "capnp 0.27.2",
  "rust-stemmers",

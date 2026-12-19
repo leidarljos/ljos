@@ -624,6 +624,7 @@ fn explain_on_a_busy_fallback_names_the_wait() {
     assert!(stdout.contains(LESSON), "{text}");
     assert!(stdout.contains("LJOS_SEARCH_BUSY_WAIT"), "{text}");
     assert!(stdout.contains("PACKSET_EMBED_QUERY_WAIT_MS"), "{text}");
+    assert!(stdout.contains("packset 0.20.0"), "{text}");
     assert!(stdout.contains("3 second"), "{text}");
 }
 
