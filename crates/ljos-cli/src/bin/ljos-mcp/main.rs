@@ -452,11 +452,12 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
     /// Stack size of the calling thread, from `pthread_getattr_np`.
+    #[cfg(target_os = "linux")]
     fn stack_size() -> usize {
         // SAFETY: `attr` is written by `pthread_getattr_np` before it is read,
         // and `pthread_attr_destroy` runs on that same object.
@@ -478,6 +479,15 @@ mod tests {
         }
     }
 
+    /// Stack size of the calling thread, from `pthread_get_stacksize_np`.
+    #[cfg(target_os = "macos")]
+    fn stack_size() -> usize {
+        // SAFETY: the calling thread is alive for this call, and
+        // `pthread_get_stacksize_np` only reads that thread's stack size.
+        unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_listen_blocking_thread_uses_the_stdio_stack() {
         let rt = runtime(true).expect("listen runtime");

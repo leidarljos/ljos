@@ -26,6 +26,12 @@ European Environment for Scientific Software Installations (EESSI).
 - Add `LJOS_MCP_ROW_CAP` / `[mcp] row_cap` (`ljos.toml`) search row
   capping (default 4000, clamped at 100,000) and `ljos-hud` window-size
   and watch-period options.
+- Fold hashed session names in seat hints when the base seat is known
+  (`cursor-<hash>` becomes `cursor`) and cap the other names at eight,
+  then say how many remain.
+- Close a regular ticket on a verified deed when ballots are missing,
+  short of quorum, or only the closer, unless an explicit quorum of 2
+  or more is set, and tag that close `double_check`.
 
 ### Fixes
 
@@ -54,6 +60,9 @@ European Environment for Scientific Software Installations (EESSI).
   `--socks-port 0` fallthrough.
 - Shard CI workspace tests (`lib`, `runner`, `rest`) via
   `scripts/test-shard.sh` with `--check` coverage enforcement.
+- Keep `judge:` and `persona:` ballots distinct in a close quorum, so
+  `judge:model-a` and `judge:model-b` are two voters, and so are
+  `persona:saddle:inky` and `persona:flint:reviewer`.
 
 
 ## 1.3.2 (2026-12-17)

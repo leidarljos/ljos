@@ -142,6 +142,26 @@ Options: keep, drop
 :DEEDS:      deed-dchk
 :VISSUE_TAGS: double_check
 :END:
+
+* STARTED [#C] two judges close this
+:PROPERTIES:
+:ID:         proj-judges
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-judges
+:QUORUM:     2
+:END:
+
+* STARTED [#C] two personas close this
+:PROPERTIES:
+:ID:         proj-personas
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-personas
+:QUORUM:     2
+:END:
 ";
 
 struct World {
@@ -676,6 +696,78 @@ fn regular_ticket_closes_on_a_verified_deed_by_a_single_caller() {
         log_has_line(&w, "vissue update proj-self -s DONE -t double_check"),
         "{}",
         std::fs::read_to_string(&w.log).unwrap()
+    );
+}
+
+/// Two distinct `judge:` ballots, and two distinct `persona:` ballots, each
+/// meet an explicit quorum of 2. They are not one voter, so the close is
+/// consensus and is not tagged `double_check`.
+#[test]
+fn distinct_judge_and_persona_ballots_close_quorum_two_without_double_check() {
+    let w = World::new();
+    w.set_votes(
+        "proj-judges",
+        &[("judge:model-a", "ship"), ("judge:model-b", "ship")],
+    );
+    let judges = runner_finish(&w, "papers", "proj-judges");
+    let said = text(&judges);
+    assert!(judges.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-judges as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "closed on verified deed deed-judges and consensus (ship; counted judge:model-a for ship, judge:model-b for ship)."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("1 of 2"), "{said}");
+    assert!(!said.contains("Nothing was written."), "{said}");
+    assert!(!said.contains("single caller"), "{said}");
+    assert!(!said.contains("double_check"), "{said}");
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        log_has_line(&w, "vissue update proj-judges -s DONE"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("vissue update proj-judges -s DONE -t double_check"),
+        "{calls}"
+    );
+
+    w.set_votes(
+        "proj-personas",
+        &[
+            ("persona:saddle:inky", "ship"),
+            ("persona:flint:reviewer", "ship"),
+        ],
+    );
+    let personas = runner_finish(&w, "papers", "proj-personas");
+    let said = text(&personas);
+    assert!(personas.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-personas as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "closed on verified deed deed-personas and consensus (ship; counted persona:saddle:inky for ship, persona:flint:reviewer for ship)."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("1 of 2"), "{said}");
+    assert!(!said.contains("Nothing was written."), "{said}");
+    assert!(!said.contains("single caller"), "{said}");
+    assert!(!said.contains("double_check"), "{said}");
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        log_has_line(&w, "vissue update proj-personas -s DONE"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("vissue update proj-personas -s DONE -t double_check"),
+        "{calls}"
     );
 }
 

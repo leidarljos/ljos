@@ -56449,7 +56449,13 @@ fn classify_close_ballots(
         };
     }
     let roster = tracker_roster();
+    // `judge:MODEL` and `persona:CASTER:NAME` are voters, not a `SEAT:issue`
+    // scope. Slugging them would collapse every judge, and every persona,
+    // into one name before the quorum count.
     let fold_seat = |name: &str| {
+        if name.starts_with("judge:") || name.starts_with("persona:") {
+            return name.to_string();
+        }
         let slug = canonical_seat_name(name);
         if roster.contains(&slug) {
             return slug;
@@ -56488,6 +56494,93 @@ fn classify_close_ballots(
     CloseClass::Consensus {
         choice: choice.to_string(),
         counted,
+    }
+}
+
+#[cfg(test)]
+mod close_class_fold_tests {
+    use super::CloseClass;
+
+    fn quorum_two() -> serde_json::Value {
+        serde_json::json!({"properties": {"QUORUM": 2}})
+    }
+
+    fn ballot(agent: &str, choice: &str) -> serde_json::Value {
+        serde_json::json!({"agent": agent, "choice": choice})
+    }
+
+    fn consensus_counted(class: CloseClass) -> String {
+        match class {
+            CloseClass::Consensus { choice, counted } => {
+                assert_eq!(choice, "ship");
+                counted
+            }
+            CloseClass::UnderCount {
+                have,
+                quorum,
+                counted,
+            } => panic!("under count {have} of {quorum}: {counted}"),
+            CloseClass::OnlyCloser { counted } => panic!("only the closer: {counted}"),
+            CloseClass::Empty { quorum } => panic!("no ballots, quorum {quorum}"),
+            CloseClass::Split { counted } => panic!("split: {counted}"),
+            CloseClass::Blocking { choice, counted } => panic!("blocking {choice}: {counted}"),
+        }
+    }
+
+    #[test]
+    fn distinct_judges_settle_a_quorum_of_two() {
+        let _env_read = crate::test_env_read_lock();
+        let personas = std::collections::BTreeSet::new();
+        let rows = [
+            ballot("judge:model-a", "ship"),
+            ballot("judge:model-b", "ship"),
+        ];
+        let counted = consensus_counted(super::classify_close_ballots(
+            &quorum_two(),
+            "papers",
+            &rows,
+            &personas,
+        ));
+        assert!(counted.contains("judge:model-a for ship"), "{counted}");
+        assert!(counted.contains("judge:model-b for ship"), "{counted}");
+        let folded = [
+            ballot("judge:model-a-120b@aa", "ship"),
+            ballot("judge:model-a-120b@bb", "ship"),
+        ];
+        match super::classify_close_ballots(&quorum_two(), "papers", &folded, &personas) {
+            CloseClass::UnderCount { have, quorum, .. } => assert_eq!((have, quorum), (1, 2)),
+            CloseClass::Consensus { counted, .. } => {
+                panic!("one judge model counted twice: {counted}")
+            }
+            CloseClass::OnlyCloser { counted } => panic!("only the closer: {counted}"),
+            CloseClass::Empty { quorum } => panic!("no ballots, quorum {quorum}"),
+            CloseClass::Split { counted } => panic!("split: {counted}"),
+            CloseClass::Blocking { choice, counted } => panic!("blocking {choice}: {counted}"),
+        }
+    }
+
+    #[test]
+    fn distinct_personas_settle_a_quorum_of_two() {
+        let _env_read = crate::test_env_read_lock();
+        let personas = std::collections::BTreeSet::new();
+        let rows = [
+            ballot("persona:saddle:inky", "ship"),
+            ballot("persona:flint:reviewer", "ship"),
+        ];
+        let counted = consensus_counted(super::classify_close_ballots(
+            &quorum_two(),
+            "papers",
+            &rows,
+            &personas,
+        ));
+        assert!(
+            counted.contains("persona:saddle:inky for ship"),
+            "{counted}"
+        );
+        assert!(
+            counted.contains("persona:flint:reviewer for ship"),
+            "{counted}"
+        );
     }
 }
 
