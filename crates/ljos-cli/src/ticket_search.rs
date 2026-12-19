@@ -1656,4 +1656,70 @@ mod tests {
             Some(Band::Notes)
         );
     }
+
+    /// A notes-band ticket whose logbook names no seat is ordered by weight.
+    /// It is not another seat's row. The same words with `filed by bao` are.
+    #[test]
+    fn a_notes_ticket_with_no_seat_is_not_foreign() {
+        let _env_read = crate::test_env_read_lock();
+        let seatless = filed(
+            "seatless",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln"],
+        );
+        let mut bao = filed(
+            "bao-notes",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln", "filed by bao"],
+        );
+        bao.project = "kiln".to_string();
+        let records = [seatless, bao];
+        let mut hits = vec![packset_client::Hit {
+            id: Some("mem".to_string()),
+            text: "relayed approval for the seat".to_string(),
+            score: 0.5,
+            kind: "lesson".to_string(),
+            ts: None,
+            entities: Vec::new(),
+            ballots: None,
+            of: None,
+            rerank_score: None,
+            labels: Vec::new(),
+        }];
+        super::merge_records(&mut hits, "relayed approval tag", &records, || {
+            super::Here {
+                mine: "ada".to_string(),
+                cwd: None,
+                roster: vec!["ada".to_string(), "bao".to_string()],
+                home: Vec::new(),
+            }
+        });
+        let at = |id: &str| {
+            hits.iter()
+                .position(|hit| hit.id.as_deref() == Some(id))
+                .expect(id)
+        };
+        assert_eq!(
+            band_of(&records, "relayed approval tag", "seatless"),
+            Some(Band::Notes)
+        );
+        assert_eq!(
+            band_of(&records, "relayed approval tag", "bao-notes"),
+            Some(Band::Notes)
+        );
+        assert!(
+            at("seatless") < at("mem"),
+            "a notes ticket that names no seat was pushed behind the memory: {hits:?}"
+        );
+        assert!(
+            at("mem") < at("bao-notes"),
+            "a notes ticket that names bao was not behind the memory: {hits:?}"
+        );
+        assert!(
+            at("seatless") < at("bao-notes"),
+            "the seatless notes ticket did not stay ahead of bao: {hits:?}"
+        );
+    }
 }

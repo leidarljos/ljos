@@ -651,14 +651,17 @@ fn serve_slow(delay: Duration) -> (String, Arc<AtomicUsize>) {
                     count.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(delay);
                     let body = format!(
-                        r#"{{"hits":[{{"id":"seam","kind":"lesson","text":"{HIT}","score":0.91,"cosine":0.8,"entities":["seat:ada"],"ballots":1,"of":3}}],"rank":"relevance"}}"#
+                        r#"{{"hits":[{{"id":"seam","kind":"lesson","text":"{HIT}","score":0.91,
+                        "cosine":0.8,"entities":["seat:ada"],"ballots":1,"of":3}}],
+                        "rank":"relevance"}}"#
                     );
                     write_http(&mut sock, 200, &body, false);
                 } else if path == "/v1/status" {
                     write_http(
                         &mut sock,
                         200,
-                        r#"{"embedder":{"available":true,"answering":true,"enabled":true},"search":{"ranks":["relevance"]}}"#,
+                        r#"{"embedder":{"available":true,"answering":true,"enabled":true},
+                        "search":{"ranks":["relevance"]}}"#,
                         false,
                     );
                 } else {

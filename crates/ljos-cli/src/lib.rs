@@ -23571,12 +23571,13 @@ fn warm_search_budget() -> std::time::Duration {
     }
 }
 
-/// The budget for this search. A cold encoder gets [`search_wait`] plus
-/// the warm budget, so the wait and one more search both fit. A reported
+/// The budget for this search. A cold encoder starts at [`search_wait`]
+/// plus the warm budget, so the wait and a search both fit. A reported
 /// remaining time inside [`search_warmup_wait`] widens that to the poll
-/// and one more search, and the call deadline still wins. A warm encoder
-/// keeps [`warm_search_budget`]: [`SEARCH_PACK_BUDGET`], or
-/// [`search_busy_wait`] when that is longer.
+/// and one more search. A warm encoder starts at [`warm_search_budget`].
+/// While `/health` reports a starting pack, any arm widens to at least
+/// [`search_warmup_wait`] plus a warm search. The call deadline caps
+/// every arm.
 #[must_use]
 pub fn search_budget() -> std::time::Duration {
     let _ = search_call::left();
@@ -23587,24 +23588,22 @@ pub fn search_budget() -> std::time::Duration {
         match warmup_bound(status.as_ref()) {
             Some(bound) => {
                 let span = bound.saturating_add(warm);
-                let budget = cold.max(span);
-                let left = search_call::left();
-                budget.min(left).max(std::time::Duration::from_millis(1))
+                cold.max(span)
             }
             None => cold,
         }
     } else {
         warm
     };
-    if health_still_starting() == Some(true) {
+    let budget = if health_still_starting() == Some(true) {
         let span = search_warmup_wait().saturating_add(warm);
-        let left = search_call::left();
-        return budget
-            .max(span)
-            .min(left)
-            .max(std::time::Duration::from_millis(1));
-    }
+        budget.max(span)
+    } else {
+        budget
+    };
     budget
+        .min(search_call::left())
+        .max(std::time::Duration::from_millis(1))
 }
 
 #[cfg(test)]
@@ -78572,6 +78571,163 @@ mod tests {
         assert!(wall_left().is_none(), "a wall was armed");
         let budget = sitting_memory_budget();
         assert_eq!(budget, COLD_SEARCH_BUDGET, "cold budget {budget:?}");
+    }
+
+    const ETA_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":null,"remaining_ms":4000}}"#,
+    );
+    const WARM_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true}}"#,
+    );
+    const HEALTH_OPEN: &str = r#"{"ready":true}"#;
+    const HEALTH_STARTING: &str = r#"{"ready":false}"#;
+
+    /// Clear the clocks `search_budget` reads so a test sets only its own.
+    fn clear_search_clocks() {
+        for key in [
+            "LJOS_SEARCH_WAIT",
+            "LJOS_SEARCH_WARMUP_WAIT",
+            "LJOS_SEARCH_BUSY_WAIT",
+            "LJOS_CALL_TIMEOUT",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+
+    /// Point the pack at one status body and one health body.
+    ///
+    /// `search_budget` reads those two paths with no call guard held, so
+    /// the deadline is the call timeout. The temp home keeps
+    /// `~/.config/ljos/env` from filling keys this test left unset, and
+    /// the tool bound is disarmed the way `cold_encoder_home` disarms it.
+    fn open_budget_pack(status_body: &'static str, health_body: &'static str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let status_owned = status_body.to_string();
+        let health_owned = health_body.to_string();
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            let body = if path == "/v1/status" {
+                status_owned.clone()
+            } else if path == "/health" {
+                health_owned.clone()
+            } else {
+                "{}".to_string()
+            };
+            (200, body)
+        });
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+        home
+    }
+
+    /// A cold encoder with no remaining time waits out `search_wait` and
+    /// then one warm search.
+    #[test]
+    fn search_budget_cold_encoder_waits_then_one_more_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let _home = cold_encoder_home();
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(13));
+        std::env::remove_var("LJOS_SEARCH_BUSY_WAIT");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(6));
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(10));
+    }
+
+    /// An eta under the warm-up limit spans that poll plus a warm search.
+    #[test]
+    fn search_budget_cold_encoder_with_an_eta_spans_the_poll_and_one_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let _home = open_budget_pack(ETA_STATUS, HEALTH_OPEN);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(14));
+        std::env::remove_var("LJOS_SEARCH_BUSY_WAIT");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(7));
+    }
+
+    /// A pack `/health` still says starting, so the budget is the warm-up
+    /// wait plus one search. The encoder itself has already answered.
+    #[test]
+    fn search_budget_a_starting_pack_spans_the_warmup_wait_and_one_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let _home = open_budget_pack(WARM_STATUS, HEALTH_STARTING);
+        assert_eq!(health_still_starting(), Some(true));
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(15));
+        std::env::remove_var("LJOS_SEARCH_BUSY_WAIT");
+        assert_eq!(search_budget(), std::time::Duration::from_secs(8));
+    }
+
+    /// Every arm stops at the call deadline. Unset, that deadline is 60 s,
+    /// so a 10 s warm budget is unchanged and a 120 s busy wait is cut to 60.
+    #[test]
+    fn search_budget_never_passes_the_call_deadline() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        std::env::set_var("LJOS_CALL_TIMEOUT", "2");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        let two = std::time::Duration::from_secs(2);
+        let warm = {
+            let _home = open_budget_pack(WARM_STATUS, HEALTH_OPEN);
+            search_budget()
+        };
+        let cold = {
+            let _home = cold_encoder_home();
+            search_budget()
+        };
+        let starting = {
+            let _home = open_budget_pack(WARM_STATUS, HEALTH_STARTING);
+            search_budget()
+        };
+        assert_eq!(
+            (warm, cold, starting),
+            (two, two, two),
+            "warm, cold and starting arms"
+        );
+        std::env::remove_var("LJOS_CALL_TIMEOUT");
+        let _home = open_budget_pack(WARM_STATUS, HEALTH_OPEN);
+        assert_eq!(
+            search_budget(),
+            std::time::Duration::from_secs(10),
+            "warm arm under the default deadline"
+        );
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "120");
+        assert_eq!(
+            search_budget(),
+            std::time::Duration::from_secs(60),
+            "default call deadline"
+        );
     }
 
     /// A read that sleeps past its share of the claim budget still leaves

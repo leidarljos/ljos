@@ -1484,11 +1484,28 @@ enum Cmd {
         /// An unknown name exits 1 and names the projects.
         #[arg(short = 'p', long, value_name = "PROJECT")]
         project: Option<String>,
-        /// Only this seat's lessons and tickets. Another seat's rows are left out, before the limit.
+        /// Only this seat's lessons and tickets. Another seat's rows are
+        /// left out, before the limit.
         #[arg(long)]
         mine: bool,
         /// Search the text of long notes instead of memory. Pages changed since the local index last read them are read again first.
-        #[arg(long, conflicts_with_all = ["json", "porcelain", "rerank", "as_of", "valid_at", "explain", "source_machine", "source_seat", "import_id", "attempts", "project", "mine"])]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "json",
+                "porcelain",
+                "rerank",
+                "as_of",
+                "valid_at",
+                "explain",
+                "source_machine",
+                "source_seat",
+                "import_id",
+                "attempts",
+                "project",
+                "mine"
+            ]
+        )]
         long: bool,
     },
     /// List memories that contradict each other.

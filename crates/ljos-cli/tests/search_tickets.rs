@@ -48,7 +48,9 @@ impl Seat {
 
     fn open_with(warm: bool, issues: &str) -> Self {
         let lesson = format!(
-            r#"{{"hits":[{{"id":"lesson-1","kind":"lesson","text":"{LESSON}","score":0.4,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:alice"],"ballots":1,"of":1}}],"rank":"relevance"}}"#
+            r#"{{"hits":[{{"id":"lesson-1","kind":"lesson","text":"{LESSON}",
+            "score":0.4,"ts":"2026-11-01T00:00:00.000Z",
+            "entities":["seat:alice"],"ballots":1,"of":1}}],"rank":"relevance"}}"#
         );
         Self::open_lesson(warm, issues, lesson)
     }
@@ -725,8 +727,12 @@ fn ids_of(out: &Output) -> Vec<String> {
 fn mine_keeps_this_seats_rows() {
     let _env_read = ljos_test_boot::env_read_lock();
     let lesson = r#"{"hits":[
-        {"id":"al","kind":"lesson","text":"relay approval tag for alice","score":0.4,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:alice"],"ballots":1,"of":1},
-        {"id":"bo","kind":"lesson","text":"relay approval tag for bao","score":0.95,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:bao"],"ballots":1,"of":1}
+        {"id":"al","kind":"lesson","text":"relay approval tag for alice",
+        "score":0.4,"ts":"2026-11-01T00:00:00.000Z",
+        "entities":["seat:alice"],"ballots":1,"of":1},
+        {"id":"bo","kind":"lesson","text":"relay approval tag for bao",
+        "score":0.95,"ts":"2026-11-01T00:00:00.000Z",
+        "entities":["seat:bao"],"ballots":1,"of":1}
     ],"rank":"relevance"}"#;
     let seat = Seat::open_lesson(true, MINE_ISSUES, lesson.to_string());
     let args = [
