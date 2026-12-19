@@ -43801,6 +43801,7 @@ const WRITE_TROUBLE: &[&str] = &[
     "not reached",
     "warning:",
     "push destination is not origin's default",
+    "push skipped (",
     "was not removed",
 ];
 
@@ -43922,6 +43923,18 @@ fn plain_write_line(line: &str) -> String {
     if body.contains("push destination is not origin's default") {
         return say(
             "The tracker commit landed and the push was skipped, because the destination is not origin's default branch, so run `ljos sync`."
+                .into(),
+        );
+    }
+    if body.contains("push skipped (push target is not origin default branch)") {
+        return say(
+            "The tracker write was saved locally and its push will be skipped, because the destination is not origin's default branch, so run `ljos sync`."
+                .into(),
+        );
+    }
+    if body.contains("push skipped (unpushed non-tracker commits)") {
+        return say(
+            "The tracker write was saved locally and its push will be skipped, because unpushed commits touch files outside the tracker, so run `ljos sync`."
                 .into(),
         );
     }
@@ -44268,6 +44281,49 @@ sync: committed chore(sync): runner grokbot atoms; not pushed (LJOS_TRACKER_GIT=
                 .starts_with("sync: skipped (tracker_git=log)"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn a_skipped_sidecar_push_stays_as_one_sentence() {
+        let _env_read = crate::test_env_read_lock();
+        for (why, said) in [
+            (
+                "push target is not origin default branch",
+                "because the destination is not origin's default branch",
+            ),
+            (
+                "unpushed non-tracker commits",
+                "because unpushed commits touch files outside the tracker",
+            ),
+        ] {
+            let line = format!(
+                "tracker git: logged demo-f1n1 finished in rfc9162 sidecar \
+                 (size=2, root=deadbeef, 1 unflushed; saved locally in sidecar; \
+                 background local git commit scheduled; push skipped ({why}); \
+                 other machines: not visible)"
+            );
+            let full = format!("sitting ended; ticket demo-f1n1 is still open\n{line}\n");
+            let short = without_routine_git(&full);
+            assert!(
+                short.starts_with("sitting ended; ticket demo-f1n1 is still open\n"),
+                "{short}"
+            );
+            assert!(
+                short.contains("The tracker write was saved locally and its push will be skipped"),
+                "{short}"
+            );
+            assert!(short.contains(said), "{short}");
+            assert!(short.contains("so run `ljos sync`."), "{short}");
+            assert!(!short.contains("push skipped ("), "{short}");
+            assert!(super::routine_git_line(&line), "{line}");
+            let json = format_write_json(&full, false);
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                value["tracker_git"][0].as_str(),
+                Some(line.as_str()),
+                "{json}"
+            );
+        }
     }
 }
 
