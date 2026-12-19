@@ -6096,9 +6096,9 @@ fn is_safe_session_holder_token(raw: &str) -> bool {
         && raw.len() <= 128
         && raw.is_ascii()
         && !raw.contains("..")
-        && raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':')
-        })
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
 }
 
 pub fn write_assignee(
