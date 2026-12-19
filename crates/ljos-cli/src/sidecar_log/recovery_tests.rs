@@ -240,7 +240,8 @@ fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
         )
         .unwrap()
     };
-    assert_eq!(seal().log_size, 1);
+    // Each nonempty batch seals a change and a signed run manifest.
+    assert_eq!(seal().log_size, 2);
     let other = "Software/demo/issues/demo-f00e.org";
     crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
     let entries = LoggedPaths::from([(
@@ -253,9 +254,11 @@ fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
         ),
     )]);
     queue_pending(&root, &entries, "other", unix_now()).unwrap();
-    assert_eq!(seal().log_size, 2);
+    assert_eq!(seal().log_size, 4);
     crate::write_file(&path, first).unwrap();
-    assert_eq!(seal().log_size, 2);
+    assert_eq!(seal().log_size, 4);
+    assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 1);
+    assert_eq!(read_log(&root, Some(other), 0).unwrap().len(), 1);
     let state = try_read_state(&root).unwrap();
     assert_eq!(state.unflushed_writes, 513);
     assert_eq!(state.unflushed_ops.len(), 513);
