@@ -368,6 +368,28 @@ mod tests {
         false
     }
 
+    /// Take a non-blocking exclusive lock on `path`, trying again until it
+    /// is taken or five seconds pass. A process another test forks shares
+    /// this process's descriptors until it closes them or calls `exec`, so
+    /// a lock this process has dropped can read as held for a moment.
+    fn lock_within(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let file = std::fs::File::open(path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: non-blocking flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(file);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK)
+                || std::time::Instant::now() >= deadline
+            {
+                return Err(err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// The forked trace copy closes an inherited regular-file lock and still
     /// writes `file`. Removing `close_inherited_files` in that copy leaves
     /// the lock held after this process drops its own descriptor.
@@ -529,15 +551,8 @@ mod tests {
             text.contains(&marker),
             "the trace file was not written: {text:?}"
         );
-        let again = std::fs::File::open(&lock_path).unwrap();
-        // SAFETY: non-blocking flock on a descriptor this test owns.
-        let took = unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(
-            took,
-            0,
-            "the trace copy still holds the inherited lock: {}",
-            std::io::Error::last_os_error()
-        );
+        let _again = lock_within(&lock_path)
+            .unwrap_or_else(|err| panic!("the trace copy still holds the inherited lock: {err}"));
         let byte = [1u8];
         #[expect(
             clippy::disallowed_methods,
