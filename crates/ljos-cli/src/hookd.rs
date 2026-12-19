@@ -1247,15 +1247,19 @@ mod tests {
     #[test]
     fn a_full_hook_queue_answers_full_and_closes() {
         let _env_read = crate::test_env_read_lock();
-        let (mut client, server) = UnixStream::pair().unwrap();
-        reject_full(&server, 64);
-        drop(server);
+        let (client, server) = UnixStream::pair().unwrap();
+        // Set the timeout while both ends are connected. A closed peer
+        // can make setsockopt return EINVAL on macOS.
         client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
+        reject_full(&server, 64);
+        drop(server);
+        let mut reader = BufReader::new(client);
         let mut line = String::new();
-        std::io::BufRead::read_line(&mut BufReader::new(&mut client), &mut line).unwrap();
+        reader.read_line(&mut line).unwrap();
         assert_eq!(line, "full 64\n");
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
     }
 
     #[test]
