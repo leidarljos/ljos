@@ -466,6 +466,7 @@ mod tests {
     /// stacks for 1 MiB requests (`size <= cached <= 4 * size`).
     #[test]
     fn a_listen_blocking_thread_uses_the_stdio_stack() {
+        let _process = crate::process_lock();
         let want = format!("thread_stack_size: Some({WORKER_STACK})");
         let stdio_dbg = format!("{:?}", runtime_builder(false));
         let listen_dbg = format!("{:?}", runtime_builder(true));
