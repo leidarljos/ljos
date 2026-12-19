@@ -805,12 +805,7 @@ pub fn record_writes(
     let pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), true) {
         Ok(Some(guard)) => guard,
         Ok(None) => return queue("pack lock busy"),
-        Err(err) => {
-            return format!(
-                "tracker git: rfc9162 sidecar pack lock failed ({}): {err}\n",
-                root.join(TRACKER_PACK_LOCK).display()
-            );
-        }
+        Err(err) => return queue(&format!("sidecar pack lock failed: {err}")),
     };
     let _pack_lock = pack_lock;
     // A file lock held outside the advisory lock must also preserve the write.
@@ -819,30 +814,18 @@ pub fn record_writes(
     }
     let store = match PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT) {
         Ok(store) => store,
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            return queue("pack lock busy");
-        }
-        Err(err) => {
-            return format!(
-                "tracker git: rfc9162 sidecar open failed ({}): {err}\n",
-                pack_path.display()
-            );
-        }
+        Err(err) => return queue(&format!("sidecar pack open failed: {err}")),
     };
     let mut sidecar = match open_sidecar_recovering_stale_lock(&store) {
         Ok(sidecar) => sidecar,
-        Err(err) => {
-            return format!("tracker git: rfc9162 sidecar open failed: {err}\n");
-        }
+        Err(err) => return queue(&format!("sidecar open failed: {err}")),
     };
     let drained = match drain_pending(&root, &mut sidecar) {
         Ok(ops) => ops,
-        Err(err) => {
-            return format!("tracker git: rfc9162 pending drain failed: {err}\n");
-        }
+        Err(err) => return queue(&format!("pending drain failed: {err}")),
     };
 
-    let mut recorded_ops: Vec<PendingWrite> = drained;
+    let mut recorded_ops = drained.ops;
     let mut recorded_paths: Vec<String> = recorded_ops.iter().map(|op| op.path.clone()).collect();
     for (rel, (abs, list)) in &entries_to_log {
         let mut meta = BTreeMap::new();
@@ -911,35 +894,18 @@ pub fn record_writes(
     let root_hex = rfc9162::hex(&sidecar.root());
     drop(sidecar);
     drop(store);
+    // Keep appenders serialized until both the pack and its pending path index
+    // are durable. Git never runs under either of these locks.
+    let state = match remember_writes(&root, &recorded_ops, log_size, &root_hex) {
+        Ok(state) => state,
+        Err(err) => return queue(&format!("persist tracker write state: {err}")),
+    };
+    if let Err(err) = acknowledge_pending(drained.files) {
+        return format!("tracker git: logged writes but pending acknowledgement failed: {err}\n");
+    }
     drop(_pack_lock);
-
-    // Update coordination state under `.sidecar/ljos-state.lock`.
-    let state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
-        .ok()
-        .flatten();
-    let mut state = read_state(&root);
-    state.version = 1;
-    if state.first_unflushed_at.is_none() && !recorded_paths.is_empty() {
-        state.first_unflushed_at = Some(now);
-    }
-    state.unflushed_writes = state
-        .unflushed_writes
-        .saturating_add(recorded_ops.len().max(1) as u64);
-    for rel in &recorded_paths {
-        state.unflushed_paths.insert(rel.clone());
-    }
-    state.unflushed_ops.extend(recorded_ops);
-    if state.unflushed_ops.len() > MAX_STORED_PENDING_OPS {
-        let drop_n = state.unflushed_ops.len() - MAX_STORED_PENDING_OPS;
-        state.unflushed_ops.drain(0..drop_n);
-    }
-    state.last_log_size = log_size;
-    state.last_log_root = root_hex.clone();
     let unflushed_writes = state.unflushed_writes;
     let first_unflushed_at = state.first_unflushed_at;
-    let _ = write_state(&root, &state);
-    drop(state_lock);
-
     let max_writes = flush_max_writes();
     let interval = flush_interval_secs();
     let count_due = max_writes > 0 && unflushed_writes >= max_writes;
@@ -1298,10 +1264,14 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
                     .map_err(|err| anyhow!("open sidecar: {err}"))?;
                 let drained = drain_pending(&root, &mut sidecar)
                     .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
+                let size = sidecar.size();
+                let root_hex = rfc9162::hex(&sidecar.root());
                 drop(sidecar);
                 drop(store);
+                remember_writes(&root, &drained.ops, size, &root_hex)
+                    .context("persist drained tracker writes")?;
+                acknowledge_pending(drained.files).context("acknowledge drained tracker writes")?;
                 drop(_guard);
-                remember_drained(&root, &drained);
             }
         }
     }
@@ -1581,13 +1551,29 @@ fn tracked_in_git(root: &Path, rels: &[String]) -> BTreeSet<String> {
 }
 
 fn pending_waiting(root: &Path) -> bool {
-    let dir = root.join(PENDING_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return false;
+    // An inaccessible queue must reach the fallible drain, never the empty path.
+    pending_files(root).map_or(true, |files| !files.is_empty())
+}
+
+fn pending_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(root.join(PENDING_DIR)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
-    entries
-        .filter_map(std::result::Result::ok)
-        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "leaf"))
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "leaf") {
+            if !entry.file_type()?.is_file() {
+                return Err(std::io::Error::other("pending leaf must be a regular file"));
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 fn pending_name() -> String {
@@ -1696,7 +1682,14 @@ fn read_queued(bytes: &[u8]) -> Option<QueuedLeaf> {
     let ts = lines.next()?.strip_prefix("ts ")?.parse().ok()?;
     let encoded = lines.next()?.strip_prefix("bytes ")?;
     let data = hex_decode(encoded)?;
-    if rel.is_empty() {
+    if rel.is_empty()
+        || !Path::new(&rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        || !matches!(op.as_str(), "put" | "delete")
+        || (op == "delete" && !data.is_empty())
+        || lines.next().is_some()
+    {
         return None;
     }
     Some(QueuedLeaf {
@@ -1710,35 +1703,53 @@ fn read_queued(bytes: &[u8]) -> Option<QueuedLeaf> {
     })
 }
 
-/// Append queued leaves. The caller records them in the state file after
-/// it drops the pack lock, so the state lock and the pack lock are not held
-/// together. The pending file is removed only after the leaf is in the pack.
-fn drain_pending<S: TileStore>(
-    root: &Path,
-    sidecar: &mut Sidecar<S>,
-) -> std::io::Result<Vec<PendingWrite>> {
-    let dir = root.join(PENDING_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(Vec::new());
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "leaf"))
-        .collect();
-    files.sort();
-    if files.is_empty() {
-        return Ok(Vec::new());
+#[derive(Default)]
+struct Drained {
+    files: Vec<PathBuf>,
+    ops: Vec<PendingWrite>,
+}
+
+fn acknowledge_pending(files: Vec<PathBuf>) -> std::io::Result<()> {
+    for file in files {
+        std::fs::remove_file(file)?;
     }
+    Ok(())
+}
+
+/// Keep the queue files until the pack and the path index both cover them.
+fn drain_pending<S: TileStore>(root: &Path, sidecar: &mut Sidecar<S>) -> std::io::Result<Drained> {
+    let files = pending_files(root)?;
+    if files.is_empty() {
+        return Ok(Drained::default());
+    }
+    // A writer can exit between appending a batch and acknowledging it.
+    // The receipt includes both the queue name and contents so equal writes
+    // from different callers still count as separate operations.
+    let recent = read_log(root, None, files.len())
+        .map_err(std::io::Error::other)?
+        .into_iter()
+        .filter_map(|entry| Some((entry.meta.get("pending_id")?.clone(), entry.index)))
+        .collect::<BTreeMap<_, _>>();
     let mut ops = Vec::new();
-    for path in files {
-        let bytes = std::fs::read(&path)?;
-        let Some(leaf) = read_queued(&bytes) else {
-            let _ = crate::write_file(path.with_extension("bad"), &bytes);
-            let _ = std::fs::remove_file(&path);
-            continue;
-        };
+    for path in &files {
+        let bytes = std::fs::read(path)?;
+        let leaf = read_queued(&bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "invalid pending tracker leaf retained at {}",
+                    path.display()
+                ),
+            )
+        })?;
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update(path.file_name().unwrap_or_default().as_encoded_bytes())
+            .chain_update(&bytes)
+            .finalize()
+            .into();
+        let id = rfc9162::hex(&digest);
         let mut meta = BTreeMap::new();
+        meta.insert("pending_id".to_owned(), id.clone());
         meta.insert("seat".to_string(), leaf.seat.clone());
         meta.insert("ts".to_string(), leaf.ts.to_string());
         meta.insert("host".to_string(), host_label());
@@ -1746,7 +1757,9 @@ fn drain_pending<S: TileStore>(
             meta.insert("issues".to_string(), leaf.issues.clone());
             meta.insert("verbs".to_string(), leaf.verbs.clone());
         }
-        let index = if leaf.op == "delete" {
+        let index = if let Some(&prior) = recent.get(&id) {
+            prior
+        } else if leaf.op == "delete" {
             sidecar
                 .delete(&leaf.rel, meta)
                 .map_err(|err| std::io::Error::other(err.to_string()))?
@@ -1783,32 +1796,38 @@ fn drain_pending<S: TileStore>(
                 });
             }
         }
-        let _ = std::fs::remove_file(&path);
     }
-    Ok(ops)
+    Ok(Drained { files, ops })
 }
 
-fn remember_drained(root: &Path, ops: &[PendingWrite]) {
-    if ops.is_empty() {
-        return;
-    }
-    let _state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
-        .ok()
-        .flatten();
-    let mut state = read_state(root);
-    if state.first_unflushed_at.is_none() {
-        state.first_unflushed_at = ops.iter().map(|op| op.unix_ts).min();
-    }
-    state.unflushed_writes = state.unflushed_writes.saturating_add(ops.len() as u64);
-    for op in ops {
+fn remember_writes(
+    root: &Path,
+    ops: &[PendingWrite],
+    size: u64,
+    root_hex: &str,
+) -> std::io::Result<TrackerLogState> {
+    let _state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)?;
+    let mut state = try_read_state(root)?;
+    state.version = 1;
+    state.last_log_size = size;
+    state.last_log_root = root_hex.to_owned();
+    let recorded: BTreeSet<_> = state.unflushed_ops.iter().map(|op| op.log_index).collect();
+    for op in ops.iter().filter(|op| !recorded.contains(&op.log_index)) {
+        state.first_unflushed_at = Some(
+            state
+                .first_unflushed_at
+                .map_or(op.unix_ts, |ts| ts.min(op.unix_ts)),
+        );
+        state.unflushed_writes = state.unflushed_writes.saturating_add(1);
         state.unflushed_paths.insert(op.path.clone());
+        state.unflushed_ops.push(op.clone());
     }
-    state.unflushed_ops.extend(ops.iter().cloned());
     if state.unflushed_ops.len() > MAX_STORED_PENDING_OPS {
         let drop_n = state.unflushed_ops.len() - MAX_STORED_PENDING_OPS;
         state.unflushed_ops.drain(0..drop_n);
     }
-    let _ = write_state(root, &state);
+    write_state(root, &state)?;
+    Ok(state)
 }
 
 fn try_safe_push(root: &Path, flush_error: &mut Option<String>) -> bool {
