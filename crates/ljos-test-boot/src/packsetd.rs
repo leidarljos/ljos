@@ -468,7 +468,9 @@ fn locate() -> Option<PathBuf> {
 }
 
 fn locate_or_panic() -> PathBuf {
-    locate().unwrap_or_else(|| panic!("packsetd is not on PATH; CI builds it from packset develop"))
+    locate().unwrap_or_else(|| {
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh")
+    })
 }
 
 fn unique_dir() -> PathBuf {

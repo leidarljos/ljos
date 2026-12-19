@@ -62,16 +62,16 @@ pin=$root/.github/sibling-pin
 
 # The commit the cargo test job built for packset and packsetd.
 # install.sh installs the latest packset release when nobody passes --pin.
-# That release is v0.19.1. 0.17.3, 0.18.0, 0.18.3, 0.19.2 and 0.19.3
-# published none, so the newer v0.19.2 and v0.19.3 tags are not the pin.
+# The pin is the commit the v0.20.0 tag points at. A tag can move, so the
+# commit is the pin.
 packset_repo=https://github.com/leidarljos/packset.git
-packset_sha=06c8614fd376b98b4ac22e2180defefba585a571
+packset_sha=9d5981610421f2b24b89b62a1e06df4bd0cf8d3a
 # workspace.package.version at that commit.
-packset_version=0.19.1
+packset_version=0.20.0
 # Eight hex digits. packset's build.rs stamps `git rev-parse --short=8 HEAD`
-# into `NAME --version` on a clean tree, which for this commit is 06c8614f.
+# into `NAME --version` on a clean tree, which for this commit is 9d598161.
 # PACKSET_COMMIT sets that stamp so a dirty tree does not append `+`.
-packset_stamp=06c8614f
+packset_stamp=9d598161
 
 # phronesis has release tags v0.3.0, v0.3.1 and v0.3.2, none of them is this
 # commit, and a snapshot tag that moves. This script configures the commit

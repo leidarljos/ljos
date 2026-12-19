@@ -1425,7 +1425,7 @@ enum Cmd {
     /// The word fallback also runs when packsetd sheds the read, or when `/v1/search` exceeds `LJOS_SEARCH_BUSY_WAIT` or that 3 second warm budget, whichever is longer.
     /// Set `LJOS_SEARCH_BUSY_WAIT` to a larger whole number of seconds to wait longer.
     /// `PACKSET_EMBED_QUERY_WAIT_MS` sets how long a search on packsetd waits for its
-    /// embed encoder; that setting exists on packset `develop` and is not yet in a release.
+    /// embed encoder; that setting is in packset 0.20.0 and later.
     /// `--explain` names that wait when the search fell back as busy.
     /// `--mine` keeps this seat's lessons and tickets and leaves another seat's rows out, before the limit.
     #[command(after_help = "Example: `ljos search \"lexical default\"`")]

@@ -2526,8 +2526,8 @@ mod tests {
     }
 
     /// packsetd from PATH on a port it binds, with its store under `home`,
-    /// asking for the token this process then shows it. CI builds it from
-    /// packset develop. Dropping the guard stops the writer.
+    /// asking for the token this process then shows it. CI builds it with
+    /// scripts/sibling-tools.sh. Dropping the guard stops the writer.
     fn packsetd(home: &std::path::Path) -> ljos_test_boot::Packsetd {
         const TOKEN: &str = "7a6b5c4d3e2f10017a6b5c4d3e2f10017a6b5c4d3e2f10017a6b5c4d3e2f1001";
         let dir = home.join("pack");

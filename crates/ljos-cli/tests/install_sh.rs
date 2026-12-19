@@ -1392,10 +1392,12 @@ fn install_with_no_coding_tool_leaves_a_seat_a_sitting_opens_on() {
         eprintln!("skipped: packsetd is not installed");
         return;
     }
-    let packsetd = on_path("packsetd")
-        .unwrap_or_else(|| panic!("packsetd is not on PATH; CI builds it from packset develop"));
-    let packset = on_path("packset")
-        .unwrap_or_else(|| panic!("packset is not on PATH; CI builds it from packset develop"));
+    let packsetd = on_path("packsetd").unwrap_or_else(|| {
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh")
+    });
+    let packset = on_path("packset").unwrap_or_else(|| {
+        panic!("packset is not on PATH; CI builds it with scripts/sibling-tools.sh")
+    });
     let machine = Machine::new();
     let progs = machine.root.join("progs");
     std::fs::create_dir_all(&progs).unwrap();
