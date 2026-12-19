@@ -74,8 +74,9 @@ const PENDING_DIR: &str = ".sidecar/pending";
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 300;
 /// Default number of unflushed tracker writes before triggering an async git flush.
 pub const DEFAULT_FLUSH_MAX_WRITES: u64 = 25;
-/// Maximum number of individual pending operation records kept in state JSON.
-const MAX_STORED_PENDING_OPS: usize = 512;
+/// Bound the work needed to choose a commit subject. Verification requires
+/// every pending leaf, including entries that do not appear in the subject.
+const MAX_SUMMARY_OPS: usize = 512;
 /// Pack auto-compaction floor (1 MiB) to avoid rewriting small packs.
 const AUTO_COMPACT_MIN_BYTES: u64 = 1024 * 1024;
 /// Wait budget for `PackStore::open_shared_waiting`.
@@ -209,7 +210,7 @@ pub struct TrackerLogState {
     /// Root-relative paths modified since the last git flush.
     #[serde(default)]
     pub unflushed_paths: BTreeSet<String>,
-    /// Bounded recent unflushed operation records for commit-message summaries.
+    /// Unsettled writes, keyed by their log index for receipt replay.
     #[serde(default)]
     pub unflushed_ops: Vec<PendingWrite>,
     /// Latest RFC 9162 tree size written to the pack.
@@ -1299,7 +1300,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     let snapshot_paths: Vec<String> = snapshot_state.unflushed_paths.iter().cloned().collect();
     let snapshot_ops: Vec<PendingWrite> = snapshot_state.unflushed_ops.clone();
     let snapshot_writes = snapshot_state.unflushed_writes;
-    let snapshot_max_index: Option<u64> = snapshot_ops.iter().map(|op| op.log_index).max();
+    let snapshot_indices: BTreeSet<_> = snapshot_ops.iter().map(|op| op.log_index).collect();
 
     if snapshot_paths.is_empty() && !opts.force && !opts.compact {
         return Ok(FlushReport {
@@ -1469,12 +1470,11 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     // while keeping dirty paths pending for the next git flush).
     let settled_pending = flush_error.is_none() && (git_active || !in_git);
     if settled_pending {
-        match snapshot_max_index {
-            Some(max_idx) => state.unflushed_ops.retain(|op| op.log_index > max_idx),
-            None => state
-                .unflushed_ops
-                .retain(|op| op.log_index >= snapshot_state.last_log_size),
-        }
+        // A concurrent receipt replay can carry an older index. Only the
+        // writes examined by this flush can be acknowledged.
+        state
+            .unflushed_ops
+            .retain(|op| !snapshot_indices.contains(&op.log_index));
         let still_dirty_paths: BTreeSet<String> = state
             .unflushed_ops
             .iter()
@@ -1490,7 +1490,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
         } else {
             state.unflushed_ops.len().max(state.unflushed_paths.len()) as u64
         };
-        state.first_unflushed_at = state.unflushed_ops.first().map(|op| op.unix_ts);
+        state.first_unflushed_at = state.unflushed_ops.iter().map(|op| op.unix_ts).min();
         if git_active {
             state.last_git_flush_at = now;
             state.last_git_flush_size = checkpoint_size;
@@ -1865,10 +1865,6 @@ fn remember_writes(
         state.unflushed_paths.insert(op.path.clone());
         state.unflushed_ops.push(op.clone());
     }
-    if state.unflushed_ops.len() > MAX_STORED_PENDING_OPS {
-        let drop_n = state.unflushed_ops.len() - MAX_STORED_PENDING_OPS;
-        state.unflushed_ops.drain(0..drop_n);
-    }
     write_state(root, &state)?;
     Ok(state)
 }
@@ -1909,7 +1905,7 @@ fn build_batch_commit_message(
     verifier: &str,
 ) -> String {
     let mut distinct_issues: Vec<String> = Vec::new();
-    for op in ops {
+    for op in ops.iter().take(MAX_SUMMARY_OPS) {
         if !op.issue.is_empty() && !distinct_issues.contains(&op.issue) {
             distinct_issues.push(op.issue.clone());
         }
