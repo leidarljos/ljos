@@ -392,7 +392,9 @@ mod tests {
 
     /// The forked trace copy closes an inherited regular-file lock and still
     /// writes `file`. Removing `close_inherited_files` in that copy leaves
-    /// the lock held after this process drops its own descriptor.
+    /// the lock held after this process drops its own descriptor. The forked
+    /// child closes every other descriptor first, so it does not hold a lock
+    /// another test running in this process has open.
     #[test]
     fn the_trace_copy_closes_an_inherited_lock_and_still_writes_the_file() {
         let _env_read = crate::test_env_read_lock();
@@ -410,6 +412,16 @@ mod tests {
             std::io::Error::last_os_error()
         );
         let lock_fd = lock.as_raw_fd();
+        let other_path = dir.path().join("other.lock");
+        crate::write_file(&other_path, b"").unwrap();
+        let other = std::fs::File::open(&other_path).unwrap();
+        // SAFETY: flock on a descriptor this test owns until `other` drops.
+        assert_eq!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "other lock {}",
+            std::io::Error::last_os_error()
+        );
         #[expect(clippy::disallowed_methods, reason = "a test's own scratch file")]
         let trace_fd = std::fs::OpenOptions::new()
             .append(true)
@@ -469,9 +481,19 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork {}", std::io::Error::last_os_error());
         if pid == 0 {
+            // SAFETY: `close` is async-signal-safe and does not allocate.
+            // This child stays up until the parent releases it, so it keeps
+            // only its two pipe ends, the lock and the trace file. A copy of
+            // a lock another test holds would keep that lock held until this
+            // child exits.
             unsafe {
-                libc::close(ready[0]);
-                libc::close(done[1]);
+                let mut fd = 3;
+                while fd < limit {
+                    if fd != ready[1] && fd != done[0] && fd != lock_fd && fd != trace_fd {
+                        libc::close(fd);
+                    }
+                    fd += 1;
+                }
             }
             tee_output(trace_fd);
             let copy = COPY.load(Ordering::Relaxed);
@@ -536,6 +558,10 @@ mod tests {
             wait_for_byte(reap.ready_read),
             "the trace copy did not stay up"
         );
+        drop(other);
+        let _other = lock_within(&other_path).unwrap_or_else(|err| {
+            panic!("the trace child holds a lock this test did not give it: {err}")
+        });
         drop(lock);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let marker = format!("--- stdout {pid}\nkept\n");
