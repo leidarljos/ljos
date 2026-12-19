@@ -894,6 +894,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_TEST_WRITER_DIRECTORY",
+        default: "unset",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_TRACKER_BATCH_SECS",
         default: "60 seconds",
         group: "ljos",
