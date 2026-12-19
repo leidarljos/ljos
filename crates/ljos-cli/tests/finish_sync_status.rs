@@ -88,6 +88,7 @@ impl World {
                 &["remote", "add", "origin", remote.to_str().unwrap()],
             );
             run_git(&tracker, &["push", "-q", "-u", "origin", "main"]);
+            run_git(&tracker, &["remote", "set-head", "origin", "main"]);
         }
 
         Self {
@@ -351,6 +352,53 @@ fn finish_in_sidecar_log_mode_push_on_non_default_target_skips_push() {
     assert!(!out.contains("not visible until flush finishes"), "{out}");
     assert!(!out.contains("async git flush scheduled"), "{out}");
     assert!(!out.contains("sync: off"), "{out}");
+}
+
+#[test]
+fn finish_in_sidecar_log_mode_push_on_does_not_wait_on_the_remote() {
+    let world = World::new(true);
+    run_git(&world.tracker, &["remote", "set-head", "origin", "-d"]);
+    run_git(
+        &world.tracker,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            "sleep 20; git-upload-pack",
+        ],
+    );
+    let sitting = world.run(
+        &["sitting", ISSUE],
+        &[
+            ("LJOS_TRACKER_GIT_NO_SPAWN", "1"),
+            ("LJOS_TRACKER_GIT_PUSH", "1"),
+        ],
+    );
+    assert!(sitting.status.success(), "{}", combined(&sitting));
+
+    let started = Instant::now();
+    let finished = world.run(
+        &["finish", ISSUE, "--verbose"],
+        &[
+            ("LJOS_TRACKER_GIT_MAX_WRITES", "1"),
+            ("LJOS_TRACKER_GIT_PUSH", "1"),
+        ],
+    );
+    let took = started.elapsed();
+    let out = combined(&finished);
+    assert!(finished.status.success(), "{out}");
+    assert!(
+        took < Duration::from_secs(10),
+        "finish waited {took:?} on the remote:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "saved locally in sidecar; background git commit scheduled; \
+             push follows if origin's default branch is the push target; \
+             other machines: not visible until flush finishes"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("push skipped"), "{out}");
 }
 
 #[test]

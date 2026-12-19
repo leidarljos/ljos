@@ -108,9 +108,40 @@ pub(crate) struct PushDestination {
 /// The destination Git's configured implicit push would use, but only
 /// when it is exactly `origin`'s default branch.
 pub(crate) fn safe_push_destination(root: &Path) -> Option<PushDestination> {
-    let push = crate::git_ok_stdout(root, &["rev-parse", "--symbolic-full-name", "@{push}"])?;
-    let push = push.trim();
+    let push = push_ref(root)?;
     let default = remote_default_branch(root, "origin")?;
+    destination_if_default(&push, default)
+}
+
+/// What [`safe_push_destination`] answers from local refs alone.
+pub(crate) enum LocalPushDestination {
+    Found(PushDestination),
+    NotOriginDefault,
+    /// `refs/remotes/origin/HEAD` is not recorded, so only the remote knows.
+    Unrecorded,
+}
+
+/// [`safe_push_destination`] without asking the remote for its default
+/// branch.
+pub(crate) fn local_push_destination(root: &Path) -> LocalPushDestination {
+    let Some(push) = push_ref(root).filter(|push| push.starts_with("refs/remotes/origin/")) else {
+        return LocalPushDestination::NotOriginDefault;
+    };
+    let Some(default) = recorded_default_branch(root, "origin") else {
+        return LocalPushDestination::Unrecorded;
+    };
+    match destination_if_default(&push, default) {
+        Some(destination) => LocalPushDestination::Found(destination),
+        None => LocalPushDestination::NotOriginDefault,
+    }
+}
+
+fn push_ref(root: &Path) -> Option<String> {
+    let push = crate::git_ok_stdout(root, &["rev-parse", "--symbolic-full-name", "@{push}"])?;
+    Some(push.trim().to_string())
+}
+
+fn destination_if_default(push: &str, default: String) -> Option<PushDestination> {
     let expected = format!("refs/remotes/origin/{default}");
     if push != expected {
         return None;
@@ -202,15 +233,17 @@ pub(crate) fn non_tracker_unpushed_paths(
     foreign
 }
 
-fn remote_default_branch(root: &Path, remote: &str) -> Option<String> {
+fn recorded_default_branch(root: &Path, remote: &str) -> Option<String> {
     let remote_head = format!("refs/remotes/{remote}/HEAD");
-    if let Some(target) = crate::git_ok_stdout(root, &["symbolic-ref", "--quiet", &remote_head]) {
-        let prefix = format!("refs/remotes/{remote}/");
-        if let Some(branch) = target.trim().strip_prefix(&prefix) {
-            if !branch.is_empty() {
-                return Some(branch.to_string());
-            }
-        }
+    let target = crate::git_ok_stdout(root, &["symbolic-ref", "--quiet", &remote_head])?;
+    let prefix = format!("refs/remotes/{remote}/");
+    let branch = target.trim().strip_prefix(&prefix)?;
+    (!branch.is_empty()).then(|| branch.to_string())
+}
+
+fn remote_default_branch(root: &Path, remote: &str) -> Option<String> {
+    if let Some(branch) = recorded_default_branch(root, remote) {
+        return Some(branch);
     }
     // Commit mode (and sidecar log mode with push disabled) publishes nothing.
     // The fallback asks the remote which branch HEAD names. A private remote
@@ -724,6 +757,42 @@ warn\ttickets\tvissue 0.22.0 root=x prefix=Software; 1 unpushed; uncommitted iss
         let dest = super::safe_push_destination(&root).unwrap();
         let foreign = super::non_tracker_unpushed_paths(&root, &dest);
         assert_eq!(foreign, vec!["Software/notes/private.org".to_string()]);
+    }
+
+    #[test]
+    fn the_local_push_destination_never_asks_the_remote() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = checkout(dir.path());
+        let asked = dir.path().join("asked");
+        let upload_pack = format!("touch '{}'; git-upload-pack", asked.display());
+        git(&root, &["config", "remote.origin.uploadpack", &upload_pack]);
+
+        assert!(matches!(
+            super::local_push_destination(&root),
+            super::LocalPushDestination::Unrecorded
+        ));
+        assert!(!asked.exists(), "the local lookup ran ls-remote");
+
+        git(&root, &["remote", "set-head", "origin", "main"]);
+        match super::local_push_destination(&root) {
+            super::LocalPushDestination::Found(dest) => {
+                assert_eq!(
+                    (dest.remote.as_str(), dest.branch.as_str()),
+                    ("origin", "main")
+                );
+            }
+            _ => panic!("origin/main with origin/HEAD recorded is the default"),
+        }
+
+        git(&root, &["push", "-q", "origin", "main:feature"]);
+        git(&root, &["branch", "-q", "-u", "origin/feature"]);
+        git(&root, &["config", "push.default", "upstream"]);
+        assert!(matches!(
+            super::local_push_destination(&root),
+            super::LocalPushDestination::NotOriginDefault
+        ));
+        assert!(!asked.exists(), "the local lookup ran ls-remote");
     }
 
     #[test]

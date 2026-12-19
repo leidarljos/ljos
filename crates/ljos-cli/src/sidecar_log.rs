@@ -853,7 +853,7 @@ pub fn record_writes(
     };
     let push_on = push_enabled();
     let push_check = if flush_scheduled && push_on {
-        Some(check_safe_push(&root))
+        Some(check_safe_push(&root, PushLookup::LocalOnly))
     } else {
         None
     };
@@ -870,16 +870,36 @@ enum SafePushCheck {
     NoRemote,
     TargetNotOriginDefault,
     NonTrackerUnpushed,
+    /// Only the remote knows `origin`'s default branch; the flush asks it.
+    Unresolved,
+}
+
+/// How [`check_safe_push`] may learn `origin`'s default branch.
+#[derive(Clone, Copy)]
+enum PushLookup {
+    /// Ask the remote when the checkout has not recorded it.
+    AskRemote,
+    /// Local refs only. The write path takes this, so a write never waits
+    /// on the network.
+    LocalOnly,
 }
 
 /// Check whether background flush can safely push tracker commits.
-fn check_safe_push(root: &Path) -> SafePushCheck {
+fn check_safe_push(root: &Path, lookup: PushLookup) -> SafePushCheck {
     let has_remote = git_ok_stdout(root, &["remote"])
         .is_some_and(|text| text.lines().any(|line| !line.trim().is_empty()));
     if !has_remote {
         return SafePushCheck::NoRemote;
     }
-    let Some(destination) = tracker_sync::safe_push_destination(root) else {
+    let destination = match lookup {
+        PushLookup::AskRemote => tracker_sync::safe_push_destination(root),
+        PushLookup::LocalOnly => match tracker_sync::local_push_destination(root) {
+            tracker_sync::LocalPushDestination::Found(destination) => Some(destination),
+            tracker_sync::LocalPushDestination::NotOriginDefault => None,
+            tracker_sync::LocalPushDestination::Unrecorded => return SafePushCheck::Unresolved,
+        },
+    };
+    let Some(destination) = destination else {
         return SafePushCheck::TargetNotOriginDefault;
     };
     if !tracker_sync::non_tracker_unpushed_paths(root, &destination).is_empty() {
@@ -926,6 +946,11 @@ fn record_writes_status(
             "; saved locally in sidecar; background local git commit scheduled; ",
             "push skipped (unpushed non-tracker commits); ",
             "other machines: not visible",
+        ),
+        Some(SafePushCheck::Unresolved) => concat!(
+            "; saved locally in sidecar; background git commit scheduled; ",
+            "push follows if origin's default branch is the push target; ",
+            "other machines: not visible until flush finishes",
         ),
         Some(SafePushCheck::NoRemote) | None => concat!(
             "; saved locally in sidecar; background local git commit scheduled; ",
@@ -1855,7 +1880,7 @@ fn remember_writes(
 }
 
 fn try_safe_push(root: &Path, flush_error: &mut Option<String>) -> bool {
-    let SafePushCheck::Eligible(destination) = check_safe_push(root) else {
+    let SafePushCheck::Eligible(destination) = check_safe_push(root, PushLookup::AskRemote) else {
         return false;
     };
     match tracker_push::publish_explicit(root, &destination.remote, &destination.branch) {
@@ -3199,6 +3224,17 @@ mod tests {
             "{non_tracker}"
         );
 
+        let unresolved = record_writes_status(true, true, true, Some(&SafePushCheck::Unresolved));
+        assert!(
+            unresolved.contains("background git commit scheduled"),
+            "{unresolved}"
+        );
+        assert!(
+            unresolved.contains("push follows if origin's default branch is the push target"),
+            "{unresolved}"
+        );
+        assert!(!unresolved.contains("push skipped"), "{unresolved}");
+
         let dest = tracker_sync::PushDestination {
             remote: "origin".to_string(),
             branch: "main".to_string(),
@@ -3220,6 +3256,7 @@ mod tests {
             no_remote,
             wrong_target,
             non_tracker,
+            unresolved,
             pushing,
         ] {
             assert!(!line.contains("async git flush scheduled"), "{line}");
