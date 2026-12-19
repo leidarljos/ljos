@@ -96,11 +96,20 @@ pub fn now_here() -> DateTime<FixedOffset> {
     now_from(std::env::var("LJOS_CLAIM_NOW").ok().as_deref())
 }
 
+/// `raw` as an RFC 3339 instant.
+///
+/// Whitespace around the instant is ignored. [`None`] when the text does
+/// not parse, and `now_from` keeps the clock.
+#[must_use]
+pub(crate) fn claim_now_parsed(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw.trim()).ok()
+}
+
 /// `raw` as an instant in this machine's zone, or the clock when it does
 /// not parse. Org stamps are local wall time, so the instant must carry
 /// the local offset, whatever offset `raw` was written in.
 fn now_from(raw: Option<&str>) -> DateTime<FixedOffset> {
-    raw.and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+    raw.and_then(claim_now_parsed)
         .map(|at| at.with_timezone(&chrono::Local).fixed_offset())
         .unwrap_or_else(|| chrono::Local::now().fixed_offset())
 }

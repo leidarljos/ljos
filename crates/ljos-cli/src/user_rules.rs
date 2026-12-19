@@ -847,16 +847,44 @@ pub fn promote_lesson(
     promote_atom(&atom, reason, deny_mention, deny_reply_to)
 }
 
+/// Milliseconds after a write when `LJOS_USER_RULES_SYNC_MS` does not
+/// name a whole number above zero.
+const SYNC_AFTER_WRITE_MS: u64 = 4_000;
+
+/// Milliseconds at session start when `LJOS_USER_RULES_SYNC_MS` does not
+/// name a whole number above zero.
+const SYNC_AT_SESSION_START_MS: u64 = 1_500;
+
+/// Milliseconds for `--sync` when `LJOS_USER_RULES_SYNC_MS` does not name
+/// a whole number above zero.
+const SYNC_NOW_MS: u64 = 8_000;
+
+/// Milliseconds `LJOS_USER_RULES_SYNC_MS` names when `raw` trims to a
+/// `u64` above zero.
+#[must_use]
+pub(crate) fn sync_budget_millis(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|ms| *ms > 0)
+}
+
+/// The budgets kept when [`sync_budget_millis`] returns [`None`].
+#[must_use]
+pub(crate) fn sync_budgets_in_effect() -> String {
+    format!(
+        "{SYNC_AFTER_WRITE_MS}ms after a write, \
+         {SYNC_AT_SESSION_START_MS}ms at session start, \
+         {SYNC_NOW_MS}ms for --sync"
+    )
+}
+
 fn sync_budget_ms(default: u64) -> u64 {
     std::env::var("LJOS_USER_RULES_SYNC_MS")
         .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|ms: &u64| *ms > 0)
+        .and_then(|value| sync_budget_millis(&value))
         .unwrap_or(default)
 }
 
 fn sync_after_write() {
-    let budget = std::time::Duration::from_millis(sync_budget_ms(4_000));
+    let budget = std::time::Duration::from_millis(sync_budget_ms(SYNC_AFTER_WRITE_MS));
     let host = super::sync::host();
     for root in super::sync::user_rule_trackers() {
         let _ = super::sync::exchange_user_rules(&root, &host, budget, false);
@@ -870,7 +898,7 @@ pub fn sync_for_hook() {
     // quiet pack socket. A fetch slower than that budget still has to
     // finish, or a rule written on another machine never arrives and the
     // pack is never asked.
-    let budget = std::time::Duration::from_millis(sync_budget_ms(1_500));
+    let budget = std::time::Duration::from_millis(sync_budget_ms(SYNC_AT_SESSION_START_MS));
     let host = super::sync::host();
     for root in super::sync::user_rule_trackers() {
         let _ = super::sync::exchange_user_rules(&root, &host, budget, false);
@@ -893,7 +921,7 @@ pub fn sync_now() -> Result<String> {
             "prefer: no tracker repository to sync user rules through. Set VISSUE_ROOT, or repos in ~/.config/ljos/sync.toml"
         );
     }
-    let budget = std::time::Duration::from_millis(sync_budget_ms(8_000));
+    let budget = std::time::Duration::from_millis(sync_budget_ms(SYNC_NOW_MS));
     let host = super::sync::host();
     let mut out = String::new();
     for root in roots {

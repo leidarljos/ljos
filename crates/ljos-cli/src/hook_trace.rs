@@ -267,6 +267,8 @@ fn write_all(fd: libc::c_int, mut bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::io::AsRawFd as _;
+    use std::sync::atomic::Ordering;
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
@@ -328,5 +330,294 @@ mod tests {
         assert!(text.contains("--- stdout 7\nanswer\n"), "{text}");
         assert!(text.contains("--- stderr 7\naside\n"), "{text}");
         assert!(text.ends_with("=== end 7\n"), "{text}");
+    }
+
+    /// Wait until `fd` yields one byte, or five seconds pass.
+    fn wait_for_byte(fd: libc::c_int) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let wait_ms = std::cmp::max(i32::try_from(left.as_millis()).unwrap_or(i32::MAX), 1);
+            // SAFETY: `poll` points at one pollfd for a pipe this test owns.
+            let ready = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            let mut buf = [0u8; 1];
+            // SAFETY: the pipe is open for reading and `buf` holds one byte.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                return true;
+            }
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Take a non-blocking exclusive lock on `path`, trying again until it
+    /// is taken or five seconds pass. A process another test forks shares
+    /// this process's descriptors until it closes them or calls `exec`, so
+    /// a lock this process has dropped can read as held for a moment.
+    fn lock_within(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let file = std::fs::File::open(path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: non-blocking flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(file);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK)
+                || std::time::Instant::now() >= deadline
+            {
+                return Err(err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The forked trace copy closes an inherited regular-file lock and still
+    /// writes `file`. Removing `close_inherited_files` in that copy leaves
+    /// the lock held after this process drops its own descriptor. The forked
+    /// child closes every other descriptor first, so it does not hold a lock
+    /// another test running in this process has open.
+    #[test]
+    fn the_trace_copy_closes_an_inherited_lock_and_still_writes_the_file() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("held.lock");
+        let trace_path = dir.path().join("trace");
+        crate::write_file(&lock_path, b"").unwrap();
+        crate::write_file(&trace_path, b"").unwrap();
+        let lock = std::fs::File::open(&lock_path).unwrap();
+        // SAFETY: flock on a descriptor this test owns until `lock` drops.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "lock {}",
+            std::io::Error::last_os_error()
+        );
+        let lock_fd = lock.as_raw_fd();
+        let other_path = dir.path().join("other.lock");
+        crate::write_file(&other_path, b"").unwrap();
+        let other = std::fs::File::open(&other_path).unwrap();
+        // SAFETY: flock on a descriptor this test owns until `other` drops.
+        assert_eq!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "other lock {}",
+            std::io::Error::last_os_error()
+        );
+        #[expect(clippy::disallowed_methods, reason = "a test's own scratch file")]
+        let trace_fd = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&trace_path)
+            .unwrap()
+            .into_raw_fd();
+        let mut ready = [0; 2];
+        let mut done = [0; 2];
+        // SAFETY: each array has room for the two descriptors pipe fills.
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0, "ready pipe");
+        assert_eq!(unsafe { libc::pipe(done.as_mut_ptr()) }, 0, "done pipe");
+        let limit = crate::open_file_scan_limit(0);
+        assert!(
+            lock_fd >= 3 && trace_fd >= 3 && lock_fd != trace_fd,
+            "lock {lock_fd} trace {trace_fd}"
+        );
+        assert!(
+            lock_fd < limit && trace_fd < limit,
+            "descriptors sit at or above the scan {limit}"
+        );
+
+        struct Reap {
+            child: libc::pid_t,
+            ready_read: libc::c_int,
+            done_write: libc::c_int,
+            trace_fd: libc::c_int,
+        }
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                // SAFETY: these descriptors belong to this test, and `child`
+                // is the process it forked. A second wait after a reap errors
+                // and is ignored. Signal 9 reaches only that pid.
+                unsafe {
+                    if self.ready_read >= 0 {
+                        libc::close(self.ready_read);
+                        self.ready_read = -1;
+                    }
+                    if self.done_write >= 0 {
+                        libc::close(self.done_write);
+                        self.done_write = -1;
+                    }
+                    if self.trace_fd >= 0 {
+                        libc::close(self.trace_fd);
+                        self.trace_fd = -1;
+                    }
+                    if self.child > 0 {
+                        libc::kill(self.child, libc::SIGKILL);
+                        libc::waitpid(self.child, std::ptr::null_mut(), 0);
+                        self.child = 0;
+                    }
+                }
+            }
+        }
+
+        // SAFETY: fork. The child calls `tee_output` and then `_exit`, so it
+        // does not run this process's destructors.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: `close` is async-signal-safe and does not allocate.
+            // This child stays up until the parent releases it, so it keeps
+            // only its two pipe ends, the lock and the trace file. A copy of
+            // a lock another test holds would keep that lock held until this
+            // child exits.
+            unsafe {
+                let mut fd = 3;
+                while fd < limit {
+                    if fd != ready[1] && fd != done[0] && fd != lock_fd && fd != trace_fd {
+                        libc::close(fd);
+                    }
+                    fd += 1;
+                }
+            }
+            tee_output(trace_fd);
+            let copy = COPY.load(Ordering::Relaxed);
+            if copy <= 0 {
+                unsafe { libc::_exit(3) };
+            }
+            unsafe { libc::close(lock_fd) };
+            write_all(1, b"kept\n");
+            let byte = [1u8];
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the child signals its parent on a pipe"
+            )]
+            let wrote = unsafe { libc::write(ready[1], byte.as_ptr().cast(), 1) };
+            if wrote != 1 {
+                unsafe { libc::_exit(5) };
+            }
+            let mut got = [0u8; 1];
+            loop {
+                // SAFETY: `done[0]` is open for reading and `got` holds one byte.
+                let n = unsafe { libc::read(done[0], got.as_mut_ptr().cast(), 1) };
+                if n == 1 {
+                    break;
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                unsafe { libc::_exit(6) };
+            }
+            close_all(&[1, 2]);
+            let mut status = 0;
+            loop {
+                // SAFETY: `copy` is the trace copy this child forked.
+                let rc = unsafe { libc::waitpid(copy, &mut status, 0) };
+                if rc == copy {
+                    break;
+                }
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                unsafe { libc::_exit(4) };
+            }
+            let code = if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                0
+            } else {
+                7
+            };
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut reap = Reap {
+            child: pid,
+            ready_read: ready[0],
+            done_write: done[1],
+            trace_fd,
+        };
+        unsafe {
+            libc::close(ready[1]);
+            libc::close(done[0]);
+        }
+        assert!(
+            wait_for_byte(reap.ready_read),
+            "the trace copy did not stay up"
+        );
+        drop(other);
+        let _other = lock_within(&other_path).unwrap_or_else(|err| {
+            panic!("the trace child holds a lock this test did not give it: {err}")
+        });
+        drop(lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let marker = format!("--- stdout {pid}\nkept\n");
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline {
+            text = std::fs::read_to_string(&trace_path).unwrap_or_default();
+            if text.contains(&marker) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            text.contains(&marker),
+            "the trace file was not written: {text:?}"
+        );
+        let _again = lock_within(&lock_path)
+            .unwrap_or_else(|err| panic!("the trace copy still holds the inherited lock: {err}"));
+        let byte = [1u8];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the parent releases the trace copy on a pipe"
+        )]
+        let wrote = unsafe { libc::write(reap.done_write, byte.as_ptr().cast(), 1) };
+        assert_eq!(wrote, 1, "done signal");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut status = 0;
+        let mut waited = 0;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: `pid` is the child forked above.
+            waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if waited == pid {
+                break;
+            }
+            if waited < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(waited, pid, "the trace child did not exit");
+        reap.child = 0;
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "trace child status {status}"
+        );
+        let text = std::fs::read_to_string(&trace_path).unwrap();
+        assert!(
+            text.contains(&format!("=== end {pid}\n")),
+            "the trace copy did not finish the file: {text:?}"
+        );
+        // SAFETY: signal 0 only asks whether `pid` still exists.
+        let live = unsafe { libc::kill(pid, 0) };
+        assert_eq!(live, -1, "the trace child is still running");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "the trace child is still running"
+        );
     }
 }

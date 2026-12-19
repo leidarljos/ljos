@@ -1912,6 +1912,36 @@ fn judge_atom_now(raw: &str) -> Verdict {
     millis(crate::atom_now_counted(Some(raw)))
 }
 
+fn judge_probe_wait(raw: &str) -> Verdict {
+    if crate::probe_wait_secs(raw).is_some() {
+        Verdict::Used
+    } else {
+        Verdict::Ignored {
+            in_effect: crate::probe_wait_in_effect(),
+        }
+    }
+}
+
+fn judge_sync_ms(raw: &str) -> Verdict {
+    if crate::user_rules::sync_budget_millis(raw).is_some() {
+        Verdict::Used
+    } else {
+        Verdict::Ignored {
+            in_effect: crate::user_rules::sync_budgets_in_effect(),
+        }
+    }
+}
+
+fn judge_claim_now(raw: &str) -> Verdict {
+    if crate::claim_age::claim_now_parsed(raw).is_some() {
+        Verdict::Used
+    } else {
+        Verdict::Ignored {
+            in_effect: "the clock".to_string(),
+        }
+    }
+}
+
 type CheckFn = fn(&str) -> Verdict;
 
 /// A variable or a key whose reader falls back, clamps, or skips a value
@@ -1920,6 +1950,7 @@ const CHECKS: &[(&str, CheckFn)] = &[
     ("LJOS_ATOM_NOW_MS", judge_atom_now),
     ("LJOS_CALL_TIMEOUT", judge_call_timeout),
     ("LJOS_CLAIM_GRAPH_WAIT", judge_graph_wait),
+    ("LJOS_CLAIM_NOW", judge_claim_now),
     ("LJOS_EXPORT_WAIT", judge_export),
     ("LJOS_GUARD_TIMEOUT", judge_guard),
     ("LJOS_HOOK_ADMIT_MS", judge_admit),
@@ -1942,6 +1973,7 @@ const CHECKS: &[(&str, CheckFn)] = &[
     ("LJOS_PACK_TIMEOUT_MS", judge_cmd_pack),
     ("LJOS_PANEL_CONCURRENCY", judge_panel),
     ("LJOS_POLICY_RECALL_WAIT", judge_policy),
+    ("LJOS_PROBE_WAIT", judge_probe_wait),
     ("LJOS_REGISTRY_CHECK", judge_registry),
     ("LJOS_SEARCH_BUSY_WAIT", judge_busy),
     ("LJOS_SEARCH_WAIT", judge_search),
@@ -1958,6 +1990,7 @@ const CHECKS: &[(&str, CheckFn)] = &[
     ("LJOS_TRACKER_PUSH_WAIT", judge_push),
     ("LJOS_TRACKER_SPLIT_BYTES", judge_split),
     ("LJOS_TRACKER_VERB_WAIT", judge_verb),
+    ("LJOS_USER_RULES_SYNC_MS", judge_sync_ms),
     ("LJOS_WORKFLOW_LOCK_WAIT", judge_run_lock),
     ("idle_drop", judge_idle_drop),
     ("orphan_idle", judge_orphan),
@@ -2853,6 +2886,7 @@ mod tests {
     /// subheadings, and stops at the next heading at that level.
     #[test]
     fn generated_reference_lines_keep_to_the_config_reference_region() {
+        let _env_read = crate::test_env_read_lock();
         let rst = "Intro\n=====\n\n- ``ABOVE`` default 1\n\n\
                    Config reference\n----------------\n\n- ``IN_ONE`` default 2\n\n\
                    Sub\n~~~\n\n- ``IN_TWO`` default 3\n\n\
@@ -2899,6 +2933,7 @@ mod tests {
         "LJOS_ATOM_NOW_MS",
         "LJOS_CALL_TIMEOUT",
         "LJOS_CLAIM_GRAPH_WAIT",
+        "LJOS_CLAIM_NOW",
         "LJOS_EXPORT_WAIT",
         "LJOS_GUARD_TIMEOUT",
         "LJOS_HOOK_ADMIT_MS",
@@ -2921,6 +2956,7 @@ mod tests {
         "LJOS_PACK_TIMEOUT_MS",
         "LJOS_PANEL_CONCURRENCY",
         "LJOS_POLICY_RECALL_WAIT",
+        "LJOS_PROBE_WAIT",
         "LJOS_REGISTRY_CHECK",
         "LJOS_SEARCH_BUSY_WAIT",
         "LJOS_SEARCH_WAIT",
@@ -2937,6 +2973,7 @@ mod tests {
         "LJOS_TRACKER_PUSH_WAIT",
         "LJOS_TRACKER_SPLIT_BYTES",
         "LJOS_TRACKER_VERB_WAIT",
+        "LJOS_USER_RULES_SYNC_MS",
         "LJOS_WORKFLOW_LOCK_WAIT",
         "idle_drop",
         "orphan_idle",
@@ -3396,6 +3433,182 @@ mod tests {
         assert_eq!(
             row_starting(&states(None), "LJOS_ATOM_NOW_MS "),
             "LJOS_ATOM_NOW_MS is 250 from LJOS_ATOM_NOW_MS"
+        );
+    }
+
+    /// `LJOS_PROBE_WAIT` keeps a whole number of seconds above zero.
+    /// Zero and other text leave the default waits.
+    #[test]
+    fn probe_wait_keeps_a_positive_whole_number_of_seconds() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        assert!(CHECKS.iter().any(|(name, _)| *name == "LJOS_PROBE_WAIT"));
+        let effect = crate::probe_wait_in_effect();
+        assert_eq!(effect, "400ms for a --version probe, 2s for the others");
+        for (raw, secs) in [
+            ("1", 1u64),
+            ("6", 6),
+            (" 6 ", 6),
+            ("+8", 8),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            unsafe { std::env::set_var("LJOS_PROBE_WAIT", raw) };
+            assert_eq!(crate::probe_wait_secs(raw), Some(secs), "{raw}");
+            assert_eq!(
+                row_starting(&states(None), "LJOS_PROBE_WAIT "),
+                format!("LJOS_PROBE_WAIT is {} from LJOS_PROBE_WAIT", raw.trim()),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "0",
+            " 0 ",
+            "soon",
+            "-3",
+            "1.5",
+            "9s",
+            "18446744073709551616",
+        ] {
+            unsafe { std::env::set_var("LJOS_PROBE_WAIT", raw) };
+            assert_eq!(crate::probe_wait_secs(raw), None, "{raw}");
+            assert_eq!(
+                row_starting(&states(None), "LJOS_PROBE_WAIT "),
+                format!(
+                    "LJOS_PROBE_WAIT is {} from LJOS_PROBE_WAIT; ignored, {effect} is in effect",
+                    raw.trim()
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    /// `LJOS_USER_RULES_SYNC_MS` keeps a whole number of milliseconds above zero.
+    /// Zero and other text leave the default sync budgets.
+    #[test]
+    fn user_rules_sync_ms_keeps_a_positive_whole_number_of_milliseconds() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        assert!(CHECKS
+            .iter()
+            .any(|(name, _)| *name == "LJOS_USER_RULES_SYNC_MS"));
+        let effect = crate::user_rules::sync_budgets_in_effect();
+        assert_eq!(
+            effect,
+            "4000ms after a write, 1500ms at session start, 8000ms for --sync"
+        );
+        for (raw, ms) in [("1", 1u64), ("400", 400), (" 1500 ", 1500), ("+8000", 8000)] {
+            unsafe { std::env::set_var("LJOS_USER_RULES_SYNC_MS", raw) };
+            assert_eq!(
+                crate::user_rules::sync_budget_millis(raw),
+                Some(ms),
+                "{raw}"
+            );
+            assert_eq!(
+                row_starting(&states(None), "LJOS_USER_RULES_SYNC_MS "),
+                format!(
+                    "LJOS_USER_RULES_SYNC_MS is {} from LJOS_USER_RULES_SYNC_MS",
+                    raw.trim()
+                ),
+                "{raw}"
+            );
+        }
+        for raw in ["0", " 0 ", "soon", "-3", "1.5", "9ms"] {
+            unsafe { std::env::set_var("LJOS_USER_RULES_SYNC_MS", raw) };
+            assert_eq!(crate::user_rules::sync_budget_millis(raw), None, "{raw}");
+            assert_eq!(
+                row_starting(&states(None), "LJOS_USER_RULES_SYNC_MS "),
+                format!(
+                    "LJOS_USER_RULES_SYNC_MS is {} from LJOS_USER_RULES_SYNC_MS; \
+                     ignored, {effect} is in effect",
+                    raw.trim()
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    /// `LJOS_CLAIM_NOW` keeps an RFC 3339 instant.
+    /// Anything else leaves the clock.
+    #[test]
+    fn claim_now_keeps_an_rfc3339_instant() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        assert!(CHECKS.iter().any(|(name, _)| *name == "LJOS_CLAIM_NOW"));
+        let kept = "2026-12-19T12:00:00Z";
+        unsafe { std::env::set_var("LJOS_CLAIM_NOW", kept) };
+        let parsed = crate::claim_age::claim_now_parsed(kept).unwrap();
+        assert_eq!(
+            crate::claim_age::now_here(),
+            parsed.with_timezone(&chrono::Local).fixed_offset()
+        );
+        assert_eq!(
+            row_starting(&states(None), "LJOS_CLAIM_NOW "),
+            format!("LJOS_CLAIM_NOW is {kept} from LJOS_CLAIM_NOW")
+        );
+        for raw in [
+            " 2026-12-19T12:00:00+00:00 ",
+            "2026-12-19T12:00:00.5Z",
+            "2026-12-19 12:00:00Z",
+        ] {
+            unsafe { std::env::set_var("LJOS_CLAIM_NOW", raw) };
+            assert!(crate::claim_age::claim_now_parsed(raw).is_some(), "{raw}");
+            assert_eq!(
+                row_starting(&states(None), "LJOS_CLAIM_NOW "),
+                format!("LJOS_CLAIM_NOW is {} from LJOS_CLAIM_NOW", raw.trim()),
+                "{raw}"
+            );
+        }
+        for raw in ["0", "soon", "2026-12-19", "not-a-time"] {
+            unsafe { std::env::set_var("LJOS_CLAIM_NOW", raw) };
+            assert!(crate::claim_age::claim_now_parsed(raw).is_none(), "{raw}");
+            assert_eq!(
+                row_starting(&states(None), "LJOS_CLAIM_NOW "),
+                format!(
+                    "LJOS_CLAIM_NOW is {} from LJOS_CLAIM_NOW; ignored, the clock is in effect",
+                    raw.trim()
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    /// A padded `LJOS_MCP_ROW_CAP` overrides `mcp.row_cap` and the file row says so.
+    #[test]
+    fn a_padded_row_cap_marks_the_file_row_overridden() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        let user = user_file(dir.path());
+        write_toml(&user, "[mcp]\nrow_cap = 250\n");
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", " 90 ") };
+        assert_eq!(crate::row_cap::row_cap(), 90);
+        let rows = states(Some(dir.path()));
+        let file = row_starting(&rows, "mcp.row_cap ");
+        assert!(
+            file.ends_with("; overridden by LJOS_MCP_ROW_CAP, 90 is in effect"),
+            "{file}"
+        );
+        assert_eq!(
+            file,
+            format!(
+                "mcp.row_cap is 250 from {}; overridden by LJOS_MCP_ROW_CAP, 90 is in effect",
+                user.display()
+            )
+        );
+        assert_eq!(
+            row_starting(&rows, "LJOS_MCP_ROW_CAP "),
+            "LJOS_MCP_ROW_CAP is 90 from LJOS_MCP_ROW_CAP"
         );
     }
 
