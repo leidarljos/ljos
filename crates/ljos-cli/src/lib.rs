@@ -52226,7 +52226,9 @@ const READY_PAGE: usize = 20;
 /// activity for `LJOS_STALE_DAYS` (7 when unset).
 /// The text page prints the first 20 unless `all` is set or `limit`
 /// names another count. JSON prints that same page: `shown`, `total`
-/// and `rows`. A claim is still aged from its stamp.
+/// and `rows`. `unclaimed` keeps tickets nobody holds and drops the
+/// rest before that page is counted or cut. A claim is still aged from
+/// its stamp.
 ///
 /// # Errors
 ///
@@ -52236,9 +52238,13 @@ pub fn ready_view(
     json: bool,
     limit: Option<usize>,
     all: bool,
+    unclaimed: bool,
     width: Width,
 ) -> Result<String> {
     let (mut rows, recs) = ready_rows(project)?;
+    if unclaimed {
+        rows.retain(is_unclaimed);
+    }
     let total = rows.len();
     let page = if all {
         None
@@ -52257,7 +52263,11 @@ pub fn ready_view(
         return Ok(format!("{}\n", serde_json::to_string_pretty(&doc)?));
     }
     let raw = ready_lines(&rows, &recs, claim_age::now_here());
-    Ok(scan::ready_page(&raw, page, width))
+    if unclaimed {
+        Ok(scan::ready_page_unclaimed(&raw, page, width))
+    } else {
+        Ok(scan::ready_page(&raw, page, width))
+    }
 }
 
 /// The tickets `ljos ready` lists, in its order, and the records they
@@ -52317,6 +52327,19 @@ fn ready_seat() -> String {
     canonical_seat_name(&raw)
 }
 
+/// A trimmed `CLAIMED_BY`, or nothing when the field is absent or blank.
+fn claimed_holder(row: &vissue_core::views::IssueRow) -> Option<&str> {
+    row.claimed_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|who| !who.is_empty())
+}
+
+/// Whether nobody holds `row`.
+fn is_unclaimed(row: &vissue_core::views::IssueRow) -> bool {
+    claimed_holder(row).is_none()
+}
+
 /// `0` is this seat, `1` is nobody, `2` is another seat with recent
 /// activity, and `3` is another seat whose claim is long-stale.
 ///
@@ -52330,12 +52353,7 @@ fn hold_band(
     today: i64,
     stale_days: i64,
 ) -> u8 {
-    let Some(who) = row
-        .claimed_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|who| !who.is_empty())
-    else {
+    let Some(who) = claimed_holder(row) else {
         return 1;
     };
     if !seat.is_empty() && canonical_seat_name(who) == seat {
@@ -52436,6 +52454,202 @@ fn ready_lines(
         ));
     }
     raw
+}
+
+#[cfg(test)]
+mod ready_unclaimed {
+    use super::Width;
+
+    fn row(claimed_by: Option<&str>) -> vissue_core::views::IssueRow {
+        serde_json::from_value(serde_json::json!({
+            "id": "probe-1",
+            "state": "TODO",
+            "priority": "B",
+            "title": "Glaze the tile",
+            "project": "probe",
+            "blocked_by": [],
+            "claimed_by": claimed_by,
+            "claimed_at": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn is_unclaimed_treats_a_blank_holder_as_free() {
+        let _env = crate::test_env_lock();
+        assert!(super::is_unclaimed(&row(None)));
+        assert!(super::is_unclaimed(&row(Some(""))));
+        assert!(super::is_unclaimed(&row(Some("   "))));
+        assert!(!super::is_unclaimed(&row(Some("alice"))));
+    }
+
+    const ORG: &str = "\
+#+TITLE: probe\n\
+#+VISSUE: 1\n\
+#+CATEGORY: probe\n\
+#+TODO: TODO STARTED | DONE\n\
+\n\
+* STARTED [#A] Mine\n\
+:PROPERTIES:\n\
+:ID:         probe-m1\n\
+:CREATED:    [2026-08-01 Sat]\n\
+:CLAIMED_BY: saddle\n\
+:CLAIMED_AT: [2026-08-01 Sat 09:00]\n\
+:END:\n\
+\n\
+* STARTED [#A] Theirs fresh\n\
+:PROPERTIES:\n\
+:ID:         probe-t1\n\
+:CREATED:    [2026-01-15 Thu]\n\
+:CLAIMED_BY: other\n\
+:CLAIMED_AT: [2026-12-19 Sat 08:00]\n\
+:END:\n\
+\n\
+* STARTED [#A] Theirs stale\n\
+:PROPERTIES:\n\
+:ID:         probe-t0\n\
+:CREATED:    [2026-05-01 Fri]\n\
+:CLAIMED_BY: other\n\
+:CLAIMED_AT: [2026-01-01 Thu 08:00]\n\
+:END:\n\
+\n\
+* TODO [#A] Noted high\n\
+:PROPERTIES:\n\
+:ID:         probe-a2\n\
+:CREATED:    [2026-01-02 Fri]\n\
+:END:\n\
+:LOGBOOK:\n\
+- Note: \"cooled\" [2026-09-01 Tue 10:00]\n\
+:END:\n\
+\n\
+* TODO [#A] Filed in June\n\
+:PROPERTIES:\n\
+:ID:         probe-a1\n\
+:CREATED:    [2026-06-01 Mon]\n\
+:END:\n\
+\n\
+* TODO [#A] Same day later id\n\
+:PROPERTIES:\n\
+:ID:         probe-a3\n\
+:CREATED:    [2026-06-01 Mon]\n\
+:END:\n\
+\n\
+* TODO [#B] Mid earlier id\n\
+:PROPERTIES:\n\
+:ID:         probe-b1\n\
+:CREATED:    [2026-03-01 Sun]\n\
+:END:\n\
+\n\
+* TODO [#B] Mid later id\n\
+:PROPERTIES:\n\
+:ID:         probe-b2\n\
+:CREATED:    [2026-03-01 Sun]\n\
+:END:\n\
+\n\
+* TODO [#A] Waiting\n\
+:PROPERTIES:\n\
+:ID:         probe-w1\n\
+:BLOCKED_BY: probe-a1\n\
+:CREATED:    [2026-09-15 Tue]\n\
+:END:\n\
+";
+
+    fn use_tracker(root: &std::path::Path, home: &std::path::Path) {
+        super::require_env_lock();
+        for key in ["VISSUE_PREFIX", "VISSUE_IN_REPO", "LJOS_IN_REPO"] {
+            // SAFETY: test_env_lock holds the environment and restores it.
+            unsafe { std::env::remove_var(key) };
+        }
+        let root = root.to_str().unwrap();
+        let home = home.to_str().unwrap();
+        let config = home.to_string() + "/.config";
+        let data = home.to_string() + "/.local/share";
+        let state = home.to_string() + "/.state";
+        let pairs = [
+            ("ISSUE_ROOT", root),
+            ("VISSUE_ROOT", root),
+            ("HOME", home),
+            ("XDG_CONFIG_HOME", config.as_str()),
+            ("XDG_DATA_HOME", data.as_str()),
+            ("XDG_STATE_HOME", state.as_str()),
+            ("LJOS_SEAT", "saddle"),
+            ("LJOS_STALE_DAYS", "7"),
+            ("VISSUE_NO_ROUTE", "1"),
+            ("LJOS_TRACKER_GIT", "off"),
+            ("PACKSET_URL", "off"),
+            ("LJOS_ASK_PACK", "off"),
+            ("LJOS_USER_RULES_SYNC", "off"),
+        ];
+        for (key, value) in pairs {
+            // SAFETY: test_env_lock holds the environment and restores it.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    fn page_ids(page: &str) -> Vec<String> {
+        page.lines()
+            .filter(|line| line.contains(" [#"))
+            .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn ready_view_unclaimed_drops_claims_and_keeps_order() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tracker");
+        let home = dir.path().join("home");
+        let org = root.join("Software/probe/issues.org");
+        std::fs::create_dir_all(org.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&org, ORG).unwrap();
+        use_tracker(&root, &home);
+        let want = ["probe-a2", "probe-a1", "probe-a3", "probe-b1", "probe-b2"];
+        let text = super::ready_view(None, false, None, true, true, Width::FIXED).unwrap();
+        assert!(text.starts_with("ready  shown 5 of 5\n"), "{text}");
+        assert_eq!(page_ids(&text), want, "{text}");
+        for held in ["probe-m1", "probe-t1", "probe-t0", "probe-w1"] {
+            assert!(!text.contains(held), "{held} stayed on the page:\n{text}");
+        }
+        let short = super::ready_view(None, false, Some(2), false, true, Width::FIXED).unwrap();
+        assert!(short.starts_with("ready  shown 2 of 5\n"), "{short}");
+        assert_eq!(page_ids(&short), want[..2], "{short}");
+        assert!(short.contains("`--unclaimed`"), "{short}");
+        let json = super::ready_view(None, true, Some(2), false, true, Width::FIXED).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(doc["shown"], 2, "{json}");
+        assert_eq!(doc["total"], 5, "{json}");
+        let ids: Vec<&str> = doc["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, want[..2], "{json}");
+        let every = super::ready_view(None, true, None, true, true, Width::FIXED).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(every.trim()).unwrap();
+        assert_eq!(doc["shown"], 5, "{every}");
+        assert_eq!(doc["total"], 5, "{every}");
+        let plain = super::ready_view(None, false, None, true, false, Width::FIXED).unwrap();
+        assert_eq!(
+            page_ids(&plain),
+            [
+                "probe-m1", "probe-a2", "probe-a1", "probe-a3", "probe-b1", "probe-b2", "probe-t1",
+                "probe-t0",
+            ],
+            "{plain}"
+        );
+        assert!(!plain.contains("probe-w1"), "{plain}");
+    }
 }
 
 /// Who holds which ticket. Same columns as `vissue claims`, with the age

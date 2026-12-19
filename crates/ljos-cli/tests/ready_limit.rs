@@ -1,9 +1,10 @@
 //! `ljos ready` prints the first page of tickets a seat can take.
 //!
 //! Twenty is the page. `-n` and `--limit` print that many, `--all` prints
-//! every ticket, and a short page names `--limit`, `--all`, `-p` and
-//! `--mine`. This seat's claims come first, then free tickets, then
-//! another seat's claims. Inside that, higher priority, then the newest
+//! every ticket, and a short page names `--limit`, `--all`, `-p`,
+//! `--unclaimed` and `--mine`. This seat's claims come first, then
+//! free tickets, then another seat's claims. Inside that, higher
+//! priority, then the newest
 //! note, claim or filing, then the id. `--json` prints `shown`, `total`
 //! and `rows` for that same page. `--mine` is the plan line it already
 //! was. A claim on the row is still aged from its stamp.
@@ -176,7 +177,8 @@ fn json_counts(page: &str) -> (u64, u64, usize) {
     (shown, total, rows)
 }
 
-const HINT: &str = "See more with `--limit` or `--all`. Narrow with `-p` or `--mine`.";
+const HINT: &str =
+    "See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.";
 
 fn assert_short_page(page: &str, shown: usize, total: usize, hint: bool) {
     let mut lines = page.lines();
@@ -201,7 +203,9 @@ fn the_default_page_is_short_and_names_how_to_see_more() {
     let shown = ticket_ids(&page);
     assert_eq!(shown.len(), 20, "{page}");
     assert_eq!(
-        page.lines().filter(|line| line.contains("claimed")).count(),
+        page.lines()
+            .filter(|line| line.contains(" claimed"))
+            .count(),
         20,
         "a claim age was dropped from the page:\n{page}"
     );
@@ -212,7 +216,7 @@ fn the_default_page_is_short_and_names_how_to_see_more() {
     assert_eq!(every.len(), 23, "{all}");
     assert_eq!(shown, every[..20]);
     assert_eq!(
-        all.lines().filter(|line| line.contains("claimed")).count(),
+        all.lines().filter(|line| line.contains(" claimed")).count(),
         23,
         "{all}"
     );
@@ -484,4 +488,231 @@ fn limit_and_all_are_not_combined() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--all"), "{err}");
     assert!(err.contains("--limit"), "{err}");
+}
+
+/// Process-state reader. These tests spawn `ljos` and do not edit this process.
+fn process_lock() -> ljos_test_boot::EnvReadGuard {
+    ljos_test_boot::env_read_lock()
+}
+
+const FREE: &[&str] = &[
+    "other-a1", "probe-a2", "probe-a1", "probe-a3", "probe-b1", "probe-b2",
+];
+
+const PROBE_FREE: &[&str] = &["probe-a2", "probe-a1", "probe-a3", "probe-b1", "probe-b2"];
+
+fn write_mixed(board: &Board) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(board.root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let probe = board.root.join("Software/probe/issues.org");
+    let other = board.root.join("Software/other/issues.org");
+    std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&probe, PROBE_ORG).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&other, OTHER_ORG).unwrap();
+}
+
+const PROBE_ORG: &str = "\
+#+TITLE: probe\n\
+#+VISSUE: 1\n\
+#+CATEGORY: probe\n\
+#+TODO: TODO STARTED | DONE\n\
+\n\
+* STARTED [#A] Mine\n\
+:PROPERTIES:\n\
+:ID:         probe-m1\n\
+:CREATED:    [2026-08-01 Sat]\n\
+:CLAIMED_BY: saddle\n\
+:CLAIMED_AT: [2026-08-01 Sat 09:00]\n\
+:END:\n\
+\n\
+* STARTED [#A] Theirs fresh\n\
+:PROPERTIES:\n\
+:ID:         probe-t1\n\
+:CREATED:    [2026-01-15 Thu]\n\
+:CLAIMED_BY: other\n\
+:CLAIMED_AT: [2026-12-19 Sat 08:00]\n\
+:END:\n\
+\n\
+* STARTED [#A] Theirs stale\n\
+:PROPERTIES:\n\
+:ID:         probe-t0\n\
+:CREATED:    [2026-05-01 Fri]\n\
+:CLAIMED_BY: other\n\
+:CLAIMED_AT: [2026-01-01 Thu 08:00]\n\
+:END:\n\
+\n\
+* TODO [#A] Noted high\n\
+:PROPERTIES:\n\
+:ID:         probe-a2\n\
+:CREATED:    [2026-01-02 Fri]\n\
+:END:\n\
+:LOGBOOK:\n\
+- Note: \"cooled\" [2026-09-01 Tue 10:00]\n\
+:END:\n\
+\n\
+* TODO [#A] Filed in June\n\
+:PROPERTIES:\n\
+:ID:         probe-a1\n\
+:CREATED:    [2026-06-01 Mon]\n\
+:END:\n\
+\n\
+* TODO [#A] Same day later id\n\
+:PROPERTIES:\n\
+:ID:         probe-a3\n\
+:CREATED:    [2026-06-01 Mon]\n\
+:END:\n\
+\n\
+* TODO [#B] Mid earlier id\n\
+:PROPERTIES:\n\
+:ID:         probe-b1\n\
+:CREATED:    [2026-03-01 Sun]\n\
+:END:\n\
+\n\
+* TODO [#B] Mid later id\n\
+:PROPERTIES:\n\
+:ID:         probe-b2\n\
+:CREATED:    [2026-03-01 Sun]\n\
+:END:\n\
+\n\
+* TODO [#A] Waiting\n\
+:PROPERTIES:\n\
+:ID:         probe-w1\n\
+:BLOCKED_BY: probe-a1\n\
+:CREATED:    [2026-09-15 Tue]\n\
+:END:\n\
+";
+
+const OTHER_ORG: &str = "\
+#+TITLE: other\n\
+#+VISSUE: 1\n\
+#+CATEGORY: other\n\
+#+TODO: TODO STARTED | DONE\n\
+\n\
+* TODO [#A] Other free\n\
+:PROPERTIES:\n\
+:ID:         other-a1\n\
+:CREATED:    [2026-12-01 Tue]\n\
+:END:\n\
+";
+
+#[test]
+fn unclaimed_ready_lists_only_tickets_nobody_holds() {
+    let _process = process_lock();
+    let board = Board::open(0);
+    write_mixed(&board);
+    let want: Vec<String> = FREE.iter().map(|id| (*id).to_string()).collect();
+    let probe: Vec<String> = PROBE_FREE.iter().map(|id| (*id).to_string()).collect();
+    for cmd in ["ready", "list", "ls"] {
+        let page = board.ok(&[cmd, "--unclaimed", "--all"]);
+        assert_short_page(&page, want.len(), want.len(), false);
+        assert_eq!(ticket_ids(&page), want, "{cmd}\n{page}");
+        for held in ["probe-m1", "probe-t1", "probe-t0", "probe-w1"] {
+            assert!(!page.contains(held), "{cmd} kept {held}:\n{page}");
+        }
+    }
+    let two = board.ok(&["ready", "--unclaimed", "-n", "2"]);
+    assert_short_page(&two, 2, want.len(), true);
+    assert_eq!(ticket_ids(&two), want[..2], "{two}");
+    let long = board.ok(&["ready", "--unclaimed", "--limit", "2"]);
+    assert_short_page(&long, 2, want.len(), true);
+    assert_eq!(ticket_ids(&long), want[..2], "{long}");
+    let all = board.ok(&["ready", "--unclaimed", "--all"]);
+    assert_short_page(&all, want.len(), want.len(), false);
+    assert_eq!(ticket_ids(&all), want, "{all}");
+    let narrowed = board.ok(&["ready", "--unclaimed", "-p", "probe", "--all"]);
+    assert_short_page(&narrowed, probe.len(), probe.len(), false);
+    assert_eq!(ticket_ids(&narrowed), probe, "{narrowed}");
+    let one = board.ok(&["list", "--unclaimed", "-p", "other"]);
+    assert_short_page(&one, 1, 1, false);
+    assert_eq!(ticket_ids(&one), ["other-a1"], "{one}");
+    let json = board.ok(&["ready", "--unclaimed", "--json"]);
+    assert_eq!(
+        json_counts(&json),
+        (want.len() as u64, want.len() as u64, want.len()),
+        "{json}"
+    );
+    assert_eq!(json_ids(&json), want, "{json}");
+    let limited = board.ok(&["ls", "--unclaimed", "--json", "-n", "1"]);
+    assert_eq!(
+        json_counts(&limited),
+        (1, want.len() as u64, 1),
+        "{limited}"
+    );
+    assert_eq!(json_ids(&limited), want[..1], "{limited}");
+    let doc = json_doc(&json);
+    for row in doc["rows"].as_array().unwrap() {
+        let who = row["claimed_by"].as_str().unwrap_or("").trim();
+        assert!(who.is_empty(), "{row}");
+    }
+    let only = board.mcp_ready(serde_json::json!({"unclaimed": true, "all": true}));
+    assert_eq!(ticket_ids(&only), want, "{only}");
+    let kept = board.mcp_ready(serde_json::json!({"unclaimed": false, "all": true}));
+    let omitted = board.mcp_ready(serde_json::json!({"all": true}));
+    assert_eq!(ticket_ids(&kept), ticket_ids(&omitted), "{kept}\n{omitted}");
+    assert!(
+        ticket_ids(&kept).iter().any(|id| id == "probe-m1"),
+        "{kept}"
+    );
+    assert!(
+        ticket_ids(&kept).iter().any(|id| id == "probe-t1"),
+        "{kept}"
+    );
+    assert!(
+        !ticket_ids(&only).iter().any(|id| id == "probe-m1"),
+        "{only}"
+    );
+}
+
+#[test]
+fn unclaimed_ready_is_empty_when_every_ticket_is_held() {
+    let _process = process_lock();
+    let board = Board::open(3);
+    let page = board.ok(&["ready", "--unclaimed"]);
+    assert_short_page(&page, 0, 0, false);
+    assert!(
+        page.contains("no unclaimed ready ticket, so run `ljos ready` or `ljos file TITLE`."),
+        "{page}"
+    );
+    let json = board.ok(&["ready", "--unclaimed", "--json"]);
+    assert_eq!(json_counts(&json), (0, 0, 0), "{json}");
+    let mcp = board.mcp_ready(serde_json::json!({"unclaimed": true}));
+    assert!(
+        mcp.contains("no unclaimed ready ticket, so run `ljos ready` or `ljos file TITLE`."),
+        "{mcp}"
+    );
+}
+
+#[test]
+fn unclaimed_and_mine_conflict() {
+    let _process = process_lock();
+    let board = Board::open(1);
+    let out = board.ljos(&["ready", "--unclaimed", "--mine"]);
+    assert!(!out.status.success(), "both flags were accepted");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unclaimed"), "{err}");
+    assert!(err.contains("mine"), "{err}");
+    let listed = board.ljos(&["list", "--mine", "--unclaimed"]);
+    assert!(
+        !listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let short = board.ljos(&["ls", "--unclaimed", "--mine"]);
+    assert!(
+        !short.status.success(),
+        "{}",
+        String::from_utf8_lossy(&short.stderr)
+    );
 }

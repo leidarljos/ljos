@@ -924,6 +924,9 @@ struct ReadyArgs {
     /// That ticket is named when it is not a plan.
     #[arg(long, conflicts_with = "json")]
     mine: bool,
+    /// Only tickets nobody holds.
+    #[arg(long, conflicts_with = "mine")]
+    unclaimed: bool,
     /// How many tickets to print. `-n` is this flag. The default page prints 20.
     #[arg(short = 'n', long, value_name = "N", conflicts_with_all = ["all", "mine"])]
     limit: Option<usize>,
@@ -2234,7 +2237,9 @@ enum Cmd {
     /// The id breaks the last tie.
     /// The page prints the first 20, headed `ready  shown X of Y`.
     /// `-n N` prints N tickets. `--limit N` is the same flag. `--all` prints every ticket.
-    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`, `-p` and `--mine`.
+    /// `--unclaimed` lists only tickets nobody holds, and it conflicts with `--mine`.
+    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`,
+    /// `-p`, `--unclaimed` and `--mine`.
     /// A page that shows every ticket prints no such line.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
@@ -2250,6 +2255,9 @@ enum Cmd {
     /// A ticket this seat holds comes first, then higher priority, then the newest note, claim or filing.
     /// The page prints the first 20, headed `ready  shown X of Y`.
     /// `-n N` prints N tickets. `--limit N` is the same flag. `--all` prints every ticket.
+    /// `--unclaimed` lists only tickets nobody holds, and it conflicts with `--mine`.
+    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`,
+    /// `-p`, `--unclaimed` and `--mine`.
     /// `-p PROJECT` keeps one project.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
@@ -4223,6 +4231,7 @@ fn print_ready(args: ReadyArgs) -> Result<()> {
         project,
         json,
         mine,
+        unclaimed,
         limit,
         all,
     } = args;
@@ -4233,7 +4242,14 @@ fn print_ready(args: ReadyArgs) -> Result<()> {
         );
     } else {
         let page = ljos_cli::scan::for_reader(
-            &ljos_cli::ready_view(project.as_deref(), json, limit, all, Width::stdout())?,
+            &ljos_cli::ready_view(
+                project.as_deref(),
+                json,
+                limit,
+                all,
+                unclaimed,
+                Width::stdout(),
+            )?,
             human_color(),
         );
         ljos_cli::emit_raw!("{page}");

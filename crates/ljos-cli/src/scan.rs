@@ -2,7 +2,8 @@
 //!
 //! Each line fits [`COLS`]. The pages name the place and say shown N of M.
 //! A search page names the command that lists the rest. A ready page that
-//! leaves tickets off ends with `--limit`, `--all`, `-p` and `--mine`.
+//! leaves tickets off ends with `--limit`, `--all`, `-p`, `--unclaimed`
+//! and `--mine`.
 //! The ranker score stays off the page. `--json` and the MCP rows do not
 //! use this module. A pipe, and `NO_COLOR`, carry no ANSI.
 
@@ -897,7 +898,15 @@ enum ReadyPiece {
 
 /// The last line of a short ready page. It names the flags that show more
 /// tickets or narrow the page.
-const READY_HINT: &str = "See more with `--limit` or `--all`. Narrow with `-p` or `--mine`.";
+const READY_HINT: &str =
+    "See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.";
+
+/// What an empty ready page says when the list was not narrowed to free tickets.
+const READY_EMPTY: &str = "no open ticket is free of an open blocker, so run `ljos file TITLE`.";
+
+/// What an empty ready page says when `--unclaimed` kept nobody's tickets.
+const READY_EMPTY_UNCLAIMED: &str =
+    "no unclaimed ready ticket, so run `ljos ready` or `ljos file TITLE`.";
 
 /// The ready page at `width`: `vissue ready` rows, relaid so a padded id
 /// does not push the title out. `limit` is how many tickets to print.
@@ -906,6 +915,19 @@ const READY_HINT: &str = "See more with `--limit` or `--all`. Narrow with `-p` o
 /// JSON stays with the caller.
 #[must_use]
 pub fn ready_page(raw: &str, limit: Option<usize>, width: Width) -> String {
+    ready_page_with(raw, limit, width, false)
+}
+
+/// The ready page of tickets nobody holds.
+///
+/// The rows and the count are the caller's. An empty page names `ljos ready`
+/// and `ljos file` instead of only `ljos file`.
+#[must_use]
+pub fn ready_page_unclaimed(raw: &str, limit: Option<usize>, width: Width) -> String {
+    ready_page_with(raw, limit, width, true)
+}
+
+fn ready_page_with(raw: &str, limit: Option<usize>, width: Width, unclaimed: bool) -> String {
     let raw = strip_ansi(raw);
     let mut pieces = Vec::new();
     for line in raw.lines() {
@@ -924,9 +946,12 @@ pub fn ready_page(raw: &str, limit: Option<usize>, width: Width) -> String {
     out.push('\n');
     let wrap_line = |line: &str| wrap_for(line, width);
     if total == 0 {
-        out.push_str(&wrap_line(
-            "no open ticket is free of an open blocker, so run `ljos file TITLE`.",
-        ));
+        let line = if unclaimed {
+            READY_EMPTY_UNCLAIMED
+        } else {
+            READY_EMPTY
+        };
+        out.push_str(&wrap_line(line));
         out.push('\n');
         return out;
     }
@@ -1514,5 +1539,26 @@ mod tests {
         let colored = "\u{1b}[31mKiln\u{1b}[0m";
         assert_eq!(for_reader(colored, false), "Kiln");
         assert_eq!(for_reader(colored, true), colored);
+    }
+
+    #[test]
+    fn an_empty_unclaimed_page_names_ready_or_file() {
+        let _env = crate::test_env_lock();
+        let empty = ready_page_unclaimed("", None, Width::FIXED);
+        assert!(empty.contains("ready  shown 0 of 0"), "{empty}");
+        assert!(
+            empty.contains("no unclaimed ready ticket, so run `ljos ready` or `ljos file TITLE`."),
+            "{empty}"
+        );
+        let plain = ready_page("", None, Width::FIXED);
+        assert!(
+            plain.contains("no open ticket is free of an open blocker, so run `ljos file TITLE`."),
+            "{plain}"
+        );
+        assert!(!plain.contains("no unclaimed ready ticket"), "{plain}");
+        assert!(
+            !empty.contains("no open ticket is free of an open blocker"),
+            "{empty}"
+        );
     }
 }

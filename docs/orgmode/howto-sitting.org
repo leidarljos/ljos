@@ -29,7 +29,7 @@ open and not waiting on an open ticket, so run `ljos show ID`.
 
 day-ab12  STARTED  [#C]  Ship the codec
 ...
-See more with `--limit` or `--all`. Narrow with `-p` or `--mine`.
+See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.
 #+end_src
 # END ljos-sample sitting-plan
 

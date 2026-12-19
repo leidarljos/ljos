@@ -1313,7 +1313,7 @@ def sitting_plan_sample(ljos: Path) -> str:
     page_lines = ready_page.strip().splitlines()
     if len(page_lines) < 5 or page_lines[0] != "ready  shown 20 of 21":
         raise SystemExit(f"gen_samples: ready page count changed:\n{ready_page}")
-    hint = "See more with `--limit` or `--all`. Narrow with `-p` or `--mine`."
+    hint = "See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`."
     if page_lines[-1] != hint:
         raise SystemExit(f"gen_samples: ready page hint changed:\n{ready_page}")
     page_excerpt = "\n".join([*page_lines[:4], "...", page_lines[-1]])

@@ -36,7 +36,7 @@ Set ``LJOS_SEAT`` to the seat that files it. A seat writes whether or not ``viss
 
    day-ab12  STARTED  [#C]  Ship the codec
    ...
-   See more with `--limit` or `--all`. Narrow with `-p` or `--mine`.
+   See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.
 
 .. END ljos-sample sitting-plan
 
