@@ -41708,12 +41708,47 @@ pub const HABITAT_PROBE: std::time::Duration = std::time::Duration::from_secs(2)
 /// Public so a test stub can sleep under it.
 pub const BALLOT_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Whole seconds `LJOS_PROBE_WAIT` names when `raw` trims to a `u64` above zero.
+///
+/// Zero, a fraction, a leading minus, and any other text are [`None`].
+/// A probe then keeps [`SEAT_ANSWER_BUDGET`] for `--version`,
+/// [`HABITAT_PROBE`] for a habitat probe, and [`BALLOT_PROBE`]
+/// for `vote --help`.
+#[must_use]
+pub(crate) fn probe_wait_secs(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
+}
+
+/// The waits a probe keeps when [`probe_wait_secs`] is [`None`].
+#[must_use]
+pub(crate) fn probe_wait_in_effect() -> String {
+    let version = probe_span_text(SEAT_ANSWER_BUDGET);
+    let habitat = probe_span_text(HABITAT_PROBE);
+    let ballot = probe_span_text(BALLOT_PROBE);
+    if habitat == ballot {
+        format!("{version} for a --version probe, {habitat} for the others")
+    } else {
+        format!(
+            "{version} for a --version probe, {habitat} for a habitat probe, \
+             {ballot} for vote --help"
+        )
+    }
+}
+
+fn probe_span_text(span: std::time::Duration) -> String {
+    if span.subsec_nanos() == 0 {
+        format!("{}s", span.as_secs())
+    } else {
+        let ms = u64::try_from(span.as_millis()).unwrap_or(u64::MAX);
+        format!("{ms}ms")
+    }
+}
+
 /// `LJOS_PROBE_WAIT` in whole seconds, when it is set above zero.
 fn probe_wait_asked() -> Option<std::time::Duration> {
     std::env::var("LJOS_PROBE_WAIT")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
+        .and_then(|value| probe_wait_secs(&value))
         .map(std::time::Duration::from_secs)
 }
 

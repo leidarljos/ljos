@@ -42,7 +42,7 @@ They still run.
 
    `ljos status` runs this same check.
 
-   For `LJOS_REGISTRY_CHECK` and the single-default numeric settings this command checks, a value the reader does not keep ends with `; ignored, ... is in effect`.
+   For `LJOS_REGISTRY_CHECK`, `LJOS_PROBE_WAIT`, `LJOS_USER_RULES_SYNC_MS`, `LJOS_CLAIM_NOW`, and the single-default numeric settings this command checks, a value the reader does not keep ends with `; ignored, ... is in effect`.
 
    A value of those settings stopped at a ceiling ends with `; clamped to ...`.
 
