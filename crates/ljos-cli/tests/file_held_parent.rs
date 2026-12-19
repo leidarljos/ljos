@@ -1039,6 +1039,181 @@ fn a_raw_ljos_project_json_text_names_the_filed_project() {
     }
 }
 
+/// A hold the tracker lacks is dropped, and `LJOS_PROJECT` still says so.
+#[test]
+fn a_dropped_hold_still_names_ljos_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "seatproj");
+    let root = root.to_str().unwrap();
+    seat.hold("seatproj-gone");
+    let env = [("LJOS_PROJECT", "Software/seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x"], &env);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert!(err.contains("held issue seatproj-gone is gone"), "{err}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+    assert!(!creates[0].contains("--parent"), "{creates:?}");
+}
+
+/// A hold on another tracker is passed over, and `LJOS_PROJECT` still says so.
+#[test]
+fn a_hold_on_another_tracker_still_names_ljos_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "seatproj");
+    seat.hold("seatproj-c3d4");
+    let hold = seat.dir.path().join("home/run/ljos/hold-rohit");
+    let mut text = std::fs::read_to_string(&hold).unwrap();
+    text.push_str(&format!("{}\tSoftware\n", root.join("elsewhere").display()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&hold, text).unwrap();
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "Software/seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("held issue seatproj-c3d4 is on another tracker"),
+        "{err}"
+    );
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(!creates[0].contains("--parent"), "{creates:?}");
+}
+
+/// The dropped-hold sentence names the same project as the source line.
+#[test]
+fn a_dropped_hold_sentence_matches_the_tracker_spelling() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "seatproj");
+    seat.hold("seatproj-gone");
+    seat.stub_prints("project: Seatproj\nSeatproj-k7m2\n");
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "Software/seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|line| line == "held issue seatproj-gone is gone; filed at the top of Seatproj"),
+        "{err}"
+    );
+    assert!(!err.contains("filed at the top of seatproj"), "{err}");
+    assert!(
+        !err.contains("filed at the top of Software/seatproj"),
+        "{err}"
+    );
+}
+
+/// The other-tracker sentence names the same project as the source line.
+#[test]
+fn a_hold_on_another_tracker_sentence_matches_the_tracker_spelling() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "seatproj");
+    seat.hold("seatproj-c3d4");
+    let hold = seat.dir.path().join("home/run/ljos/hold-rohit");
+    let mut text = std::fs::read_to_string(&hold).unwrap();
+    text.push_str(&format!("{}\tSoftware\n", root.join("elsewhere").display()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&hold, text).unwrap();
+    seat.stub_prints("project: Seatproj\nSeatproj-k7m2\n");
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "Software/seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert!(
+        err.lines().any(|line| {
+            line == "held issue seatproj-c3d4 is on another tracker; filed at the top of Seatproj"
+        }),
+        "{err}"
+    );
+    assert!(!err.contains("filed at the top of seatproj"), "{err}");
+    assert!(
+        !err.contains("filed at the top of Software/seatproj"),
+        "{err}"
+    );
+}
+
+/// A `project:` line that is not an ASCII-case fold of the fallback names the source.
+#[test]
+fn a_project_line_beyond_ascii_case_names_the_source() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    seat.stub_prints("project: Sitz\nseatproj-k7m2\n");
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "seatproj")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "seatproj-k7m2\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Sitz: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+/// The first `project:` line names the ticket when the tracker prints two.
+#[test]
+fn the_first_project_line_names_the_source() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    seat.stub_prints("project: Firstproj\nproject: Lastproj\nljos-new1\n");
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "seatproj")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Firstproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert!(!err.contains("project Lastproj:"), "{err}");
+}
+
 /// Three spaces is no project. Nothing is created.
 #[test]
 fn a_whitespace_ljos_project_names_no_project() {

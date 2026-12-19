@@ -9906,7 +9906,7 @@ fn run_command() -> Result<()> {
                 }
             };
             // `filed` is the name `vissue create` already received.
-            // The gone and other-tracker lines print it.
+            // The gone and other-tracker lines print `ensure_at`.
             // The source line names the spelling the tracker filed.
             // `ensure_project_line` receives that same spelling.
             // A route with no source line keeps `filed`.
@@ -9930,12 +9930,21 @@ fn run_command() -> Result<()> {
             let ensure_at = filed_spelling.as_deref().unwrap_or(filed.as_str());
             // A failure above printed nothing that says the ticket was filed.
             if !id.is_empty() {
+                let source_line = passed_over
+                    .as_deref()
+                    .filter(|line| ljos_cli::source_line_project(line).is_some());
                 if let Some(gone) = &dropped {
-                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {filed}");
+                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {ensure_at}");
+                    if let Some(line) = source_line {
+                        ljos_cli::say_raw!("{line}");
+                    }
                 } else if let Some(id) = &other_tracker {
                     ljos_cli::say!(
-                        "held issue {id} is on another tracker; filed at the top of {filed}"
+                        "held issue {id} is on another tracker; filed at the top of {ensure_at}"
                     );
+                    if let Some(line) = source_line {
+                        ljos_cli::say_raw!("{line}");
+                    }
                 } else if let Some(line) = &passed_over {
                     ljos_cli::say_raw!("{line}");
                 }

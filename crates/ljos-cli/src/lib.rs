@@ -15757,7 +15757,8 @@ pub fn source_line_with_project(line: &str, project: &str) -> String {
     format!("project {project}: {label}\n")
 }
 
-/// The name on a `project:` line of create text.
+/// The name on the first `project:` line of create text.
+/// A later `project:` line is ignored.
 fn project_line_name(text: &str) -> Option<String> {
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("project:") else {
@@ -58916,6 +58917,20 @@ Seatproj-k7m2  TODO  [#C]  t
         assert_eq!(
             filed_project_spelling("ljos-new1\n", "ljos-new1", "seatproj"),
             "seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_keeps_the_first_project_line() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+project: Firstproj
+project: Lastproj
+ljos-new1
+";
+        assert_eq!(
+            filed_project_spelling(text, "ljos-new1", "seatproj"),
+            "Firstproj"
         );
     }
 
