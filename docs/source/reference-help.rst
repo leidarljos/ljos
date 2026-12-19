@@ -42,9 +42,9 @@ They still run.
 
    `ljos status` runs this same check.
 
-   A config value the reader does not keep ends with `; ignored, ... is in effect`.
+   For `LJOS_REGISTRY_CHECK` and the single-default numeric settings this command checks, a value the reader does not keep ends with `; ignored, ... is in effect`.
 
-   A value stopped at a ceiling ends with `; clamped to ...`.
+   A value of those settings stopped at a ceiling ends with `; clamped to ...`.
 
    When an environment variable overrides `mcp.row_cap`, `mcp.idle_drop`, or `mcp.orphan_idle`, that file row ends with `; overridden by` that variable and the value in effect.
 
