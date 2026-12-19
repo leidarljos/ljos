@@ -63972,8 +63972,9 @@ mod inherited_close_tests {
 
     /// The tracker gc bound a child read after lowering its soft limit.
     enum SoftBound {
-        /// Four native-endian bytes from [`super::tracker_gc_scan_bound`].
-        Value(libc::c_int),
+        /// The bound from [`super::tracker_gc_scan_bound`], then one past the
+        /// highest descriptor open in the child, or 0 when it listed none.
+        Value(libc::c_int, libc::c_int),
         /// The hard limit is below the requested soft limit.
         Refused,
     }
@@ -63983,7 +63984,7 @@ mod inherited_close_tests {
     /// Returns `false` on EOF or a read error other than `EINTR`. The
     /// parent keeps the write end open, so a missing write blocks this read
     /// instead of ending it short. The caller reads only after `spawn`
-    /// succeeded, and `spawn` succeeds only when the child wrote all four
+    /// succeeded, and `spawn` succeeds only when the child wrote all its
     /// bytes.
     fn read_exact(fd: libc::c_int, buf: &mut [u8]) -> bool {
         let mut filled = 0usize;
@@ -64004,11 +64005,13 @@ mod inherited_close_tests {
     }
 
     /// Fork a child that lowers its soft open-file limit and writes the
-    /// tracker gc bound.
+    /// tracker gc bound and one past its highest open descriptor.
     ///
-    /// The parent keeps its own limit. The child makes no allocation after
-    /// `fork`. A hard limit below `soft` is [`SoftBound::Refused`], which is
-    /// not a numeric bound.
+    /// The parent keeps its own limit. The child inherits every descriptor
+    /// the test process has open at `fork`, which can be past 256 while
+    /// other tests run. The child makes no allocation after `fork`. A hard
+    /// limit below `soft` is [`SoftBound::Refused`], which is not a numeric
+    /// bound.
     fn tracker_bound_at_soft(soft: libc::rlim_t) -> SoftBound {
         let report = Pipe::new();
         let report_write = report.write;
@@ -64018,12 +64021,17 @@ mod inherited_close_tests {
         // has one thread. `getrlimit`, `setrlimit` and `write` do not allocate.
         // `tracker_gc_scan_bound` calls `sysconf(_SC_OPEN_MAX)`, which is
         // `getrlimit` on glibc and macOS libc and does not allocate.
+        // `highest_open_fd` lists the table into stack storage.
         unsafe {
             cmd.pre_exec(move || {
                 if !lower_soft_nofile(soft) {
                     return Err(std::io::Error::from_raw_os_error(libc::EPROTO));
                 }
-                let bytes = super::tracker_gc_scan_bound().to_ne_bytes();
+                let bound = super::tracker_gc_scan_bound();
+                let top = super::highest_open_fd().map_or(0, |fd| fd.saturating_add(1));
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&bound.to_ne_bytes());
+                bytes[4..].copy_from_slice(&top.to_ne_bytes());
                 send_bytes(report_write, &bytes)
             });
         }
@@ -64034,12 +64042,16 @@ mod inherited_close_tests {
         };
         let status = child.wait().unwrap();
         assert!(status.success(), "bound child {status}");
-        let mut buf = [0u8; 4];
+        let mut buf = [0u8; 8];
         assert!(
             read_exact(report.read, &mut buf),
             "bound child sent no bound"
         );
-        SoftBound::Value(libc::c_int::from_ne_bytes(buf))
+        let [b0, b1, b2, b3, t0, t1, t2, t3] = buf;
+        SoftBound::Value(
+            libc::c_int::from_ne_bytes([b0, b1, b2, b3]),
+            libc::c_int::from_ne_bytes([t0, t1, t2, t3]),
+        )
     }
 
     /// The hard `RLIMIT_NOFILE` of this process.
@@ -64056,14 +64068,17 @@ mod inherited_close_tests {
         lim.rlim_max
     }
 
-    /// The child bound at `soft` is `want`.
+    /// The child bound at `soft` is `want`, or one past the highest
+    /// descriptor the child inherited when that is larger.
     ///
     /// A refused limit fails these steps. The 128 and 256 steps are the
     /// floor, and this test requires those two limits to be settable. The
     /// 512 step decides for itself when the hard limit is too low.
     fn assert_soft_bound(soft: libc::rlim_t, want: libc::c_int) {
         match tracker_bound_at_soft(soft) {
-            SoftBound::Value(got) => assert_eq!(got, want, "soft {soft}"),
+            SoftBound::Value(got, top) => {
+                assert_eq!(got, want.max(top), "soft {soft}, open below {top}");
+            }
             SoftBound::Refused => panic!("soft {soft} could not be set"),
         }
     }
@@ -64073,10 +64088,11 @@ mod inherited_close_tests {
     ///
     /// The child lowers only its own soft limit. The child checks at soft
     /// 128 and soft 256 reject any floor other than 256, and above the floor
-    /// the bound is the limit the child set. The parent check matches
-    /// `scan_limit` of the unchanged `open_max` with floor 256; when
-    /// `open_max` is at or above 65536, both sides return that cap for any
-    /// positive floor.
+    /// the bound is the limit the child set. A descriptor the child inherited
+    /// at or above that value raises the expected bound past it. The parent
+    /// check matches `scan_limit` of the unchanged `open_max` with floor 256;
+    /// when `open_max` is at or above 65536, both sides return that cap for
+    /// any positive floor.
     #[test]
     #[expect(
         clippy::disallowed_macros,
@@ -81100,11 +81116,13 @@ mod tests {
     ///
     /// The grandchild writes that bound after the regular-file report. The
     /// soft limit here is 512, so the bound is 512. A literal 256 at the
-    /// call reports 256.
+    /// call reports 256. A descriptor the test process already has open at
+    /// or above 512 raises the bound past it, so the test skips then; no
+    /// new descriptor can open there while the soft limit is 512.
     #[test]
     #[expect(
         clippy::disallowed_macros,
-        reason = "a skipped open-file limit is reported on the test harness"
+        reason = "a skipped open-file limit or open descriptor is reported on the test harness"
     )]
     fn gc_tracker_past_scans_to_the_tracker_gc_bound() {
         let _env = crate::test_env_lock();
@@ -81115,6 +81133,11 @@ mod tests {
                 return;
             }
         };
+        // SAFETY: `highest_open_fd` lists this process's descriptor table.
+        if let Some(fd) = unsafe { super::highest_open_fd() }.filter(|&fd| fd >= 512) {
+            eprintln!("descriptor {fd} is open past soft limit 512; skipping");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         seeded_tracker(root);
