@@ -212,3 +212,64 @@ fn a_longer_divergent_ledger_with_an_org_preamble_cannot_erase_a_completion() {
     assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
     assert!(verify(&root, None).unwrap().ok);
 }
+
+#[test]
+fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let heading = "* DONE [#C] Sample\n:PROPERTIES:\n:ID:         demo-f00d\n:END:\n";
+    let closed = format!("{BOARD}%% replace {}\n{heading}\n", heading.len());
+    crate::write_file(root.join(REL), &closed).unwrap();
+    spill(&root);
+    let path = pending_files(&root).unwrap().pop().unwrap();
+    let first = std::fs::read(&path).unwrap();
+    let seal = || {
+        flush_tracker_log(
+            &root,
+            FlushOptions {
+                no_git: true,
+                no_push: true,
+                ..FlushOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(seal().log_size, 1);
+    let other = "Software/demo/issues/demo-f00e.org";
+    crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
+    let entries = LoggedPaths::from([(
+        other.to_owned(),
+        (
+            root.join(other),
+            (0..512)
+                .map(|n| (format!("demo-{n:04x}"), "noted".to_owned()))
+                .collect(),
+        ),
+    )]);
+    queue_pending(&root, &entries, "other", unix_now()).unwrap();
+    assert_eq!(seal().log_size, 2);
+    crate::write_file(&path, first).unwrap();
+    assert_eq!(seal().log_size, 2);
+    let state = try_read_state(&root).unwrap();
+    assert_eq!(state.unflushed_writes, 513);
+    assert_eq!(state.unflushed_ops.len(), 513);
+    assert_eq!(state.unflushed_ops[0].path, REL);
+    crate::write_file(root.join(REL), BOARD).unwrap();
+    let err = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("stale ticket"), "{err:#}");
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    crate::write_file(root.join(REL), &closed).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), closed);
+    let message = git(&root, &["log", "-1", "--format=%B"]);
+    assert!(message.contains("513 batched writes"), "{message}");
+    assert_eq!(message.matches("(log #").count(), 64);
+    assert_eq!(try_read_state(&root).unwrap().unflushed_writes, 0);
+    assert!(verify(&root, None).unwrap().ok);
+}
