@@ -23615,11 +23615,15 @@ mod search_budget_wait {
         let _env = crate::test_env_lock();
         let prior_wait = std::env::var("LJOS_SEARCH_BUSY_WAIT").ok();
         let prior_refusal = std::env::var("LJOS_TEST_PACK_REFUSAL").ok();
+        let prior_timeout = std::env::var("LJOS_CALL_TIMEOUT").ok();
         // SAFETY: this test acquires the environment writer lock and restores
-        // both variables before it returns.
+        // all three variables before it returns. The call deadline caps the
+        // budget, and a seat env file fills an unset key, so the deadline is
+        // set rather than cleared.
         unsafe {
             std::env::set_var("LJOS_TEST_PACK_REFUSAL", "refused");
             std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+            std::env::set_var("LJOS_CALL_TIMEOUT", "60");
         }
         assert_eq!(search_budget(), std::time::Duration::from_secs(10));
         // SAFETY: same lock, and the value is restored below.
@@ -23647,6 +23651,10 @@ mod search_budget_wait {
             match &prior_refusal {
                 Some(value) => std::env::set_var("LJOS_TEST_PACK_REFUSAL", value),
                 None => std::env::remove_var("LJOS_TEST_PACK_REFUSAL"),
+            }
+            match &prior_timeout {
+                Some(value) => std::env::set_var("LJOS_CALL_TIMEOUT", value),
+                None => std::env::remove_var("LJOS_CALL_TIMEOUT"),
             }
         }
     }
