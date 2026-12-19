@@ -195,20 +195,55 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// How long a tool call may run.
 #[must_use]
 pub fn budget() -> Duration {
-    if let Some(ms) = positive("LJOS_MCP_TIMEOUT_MS") {
-        return Duration::from_millis(ms);
-    }
-    if let Some(secs) = positive("LJOS_MCP_TIMEOUT") {
-        return Duration::from_secs(secs);
-    }
-    DEFAULT
+    timeout_span(
+        std::env::var("LJOS_MCP_TIMEOUT_MS").ok().as_deref(),
+        std::env::var("LJOS_MCP_TIMEOUT").ok().as_deref(),
+    )
+    .1
 }
 
-fn positive(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|n| *n > 0)
+/// `LJOS_MCP_TIMEOUT_MS`, else `LJOS_MCP_TIMEOUT`, else [`DEFAULT`].
+/// Zero and other text are skipped. A positive millisecond value wins.
+#[must_use]
+pub(crate) fn timeout_span(
+    raw_ms: Option<&str>,
+    raw_secs: Option<&str>,
+) -> (crate::Counted, Duration) {
+    if let Some(ms) = raw_ms.and_then(crate::positive_text) {
+        return (crate::Counted::Used(ms), Duration::from_millis(ms));
+    }
+    if let Some(secs) = raw_secs.and_then(crate::positive_text) {
+        return (crate::Counted::Used(secs), Duration::from_secs(secs));
+    }
+    (crate::Counted::Ignored(0), DEFAULT)
+}
+
+/// How `LJOS_MCP_TIMEOUT_MS` was read, given the seconds variable in the
+/// process environment.
+#[must_use]
+pub(crate) fn timeout_ms_read(raw: &str) -> (crate::Counted, Duration) {
+    let secs = std::env::var("LJOS_MCP_TIMEOUT").ok();
+    let (_, span) = timeout_span(Some(raw), secs.as_deref());
+    if crate::positive_text(raw).is_some() {
+        (crate::Counted::Used(0), span)
+    } else {
+        (crate::Counted::Ignored(0), span)
+    }
+}
+
+/// How `LJOS_MCP_TIMEOUT` was read, given the millisecond variable in the
+/// process environment. A positive millisecond value wins, so this text
+/// is ignored even when it is a positive number of seconds.
+#[must_use]
+pub(crate) fn timeout_secs_read(raw: &str) -> (crate::Counted, Duration) {
+    let ms = std::env::var("LJOS_MCP_TIMEOUT_MS").ok();
+    let ms_wins = ms.as_deref().and_then(crate::positive_text).is_some();
+    let (_, span) = timeout_span(ms.as_deref(), Some(raw));
+    if crate::positive_text(raw).is_some() && !ms_wins {
+        (crate::Counted::Used(0), span)
+    } else {
+        (crate::Counted::Ignored(0), span)
+    }
 }
 
 /// Whether this task or thread is inside a tool call's bound.

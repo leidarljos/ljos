@@ -188,6 +188,7 @@ pub mod idle_drop;
 pub(crate) mod issue_spot;
 pub mod jev;
 mod kept_prompt;
+pub mod row_cap;
 #[rustfmt::skip]
 #[allow(
     dead_code,
@@ -14335,16 +14336,44 @@ pub fn panel_member_argv(prompt_file: &Path, cwd: Option<&str>, persona: &str) -
 /// pressure, and model rate limit exhaustion. Unset defaults to available
 /// parallelism clamped to [1, 4]. Set to 0 to disable concurrency limits.
 #[must_use]
+fn panel_machine_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| p.get().clamp(1, 4))
+        .unwrap_or(2)
+}
+
+/// `raw` as a panel count. A missing or unusable text is the machine cap.
+/// The text is not trimmed, and `0` is kept.
+#[must_use]
+pub(crate) fn panel_limit(raw: Option<&str>) -> Counted {
+    let fallback = u64::try_from(panel_machine_cap()).unwrap_or(2);
+    match raw.and_then(|text| text.parse::<usize>().ok()) {
+        Some(n) => Counted::Used(u64::try_from(n).unwrap_or(u64::MAX)),
+        None => Counted::Ignored(fallback),
+    }
+}
+
+/// `LJOS_PANEL_CONCURRENCY` alone. A set `LJOS_MAX_PARALLEL` is not read.
+#[must_use]
+pub(crate) fn panel_counted(raw: &str) -> Counted {
+    panel_limit(Some(raw))
+}
+
+/// `LJOS_MAX_PARALLEL` when `LJOS_PANEL_CONCURRENCY` is unset.
+/// A set panel variable wins, and this text is then ignored.
+#[must_use]
+pub(crate) fn parallel_counted(raw: &str) -> Counted {
+    if std::env::var("LJOS_PANEL_CONCURRENCY").is_ok() {
+        let effect = u64::try_from(panel_concurrency()).unwrap_or(u64::MAX);
+        return Counted::Ignored(effect);
+    }
+    panel_limit(Some(raw))
+}
+
 pub fn panel_concurrency() -> usize {
-    std::env::var("LJOS_PANEL_CONCURRENCY")
-        .or_else(|_| std::env::var("LJOS_MAX_PARALLEL"))
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|p| p.get().clamp(1, 4))
-                .unwrap_or(2)
-        })
+    let chosen =
+        std::env::var("LJOS_PANEL_CONCURRENCY").or_else(|_| std::env::var("LJOS_MAX_PARALLEL"));
+    usize::try_from(panel_limit(chosen.ok().as_deref()).value()).unwrap_or(usize::MAX)
 }
 
 /// Start every member, each once fewer than `at_once` are running, and say
@@ -16230,12 +16259,15 @@ fn wall_deadline() -> Option<std::time::Instant> {
 /// reserve gives 1 s and keeps none of the reserve. A CLI sitting with the
 /// wall unset keeps the 15 s.
 fn sitting_claim_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SITTING_CLAIM_WAIT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(10);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        claim_wait_counted(std::env::var("LJOS_SITTING_CLAIM_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SITTING_CLAIM_WAIT` as seconds. Zero and other text stay at 10.
+#[must_use]
+pub(crate) fn claim_wait_counted(raw: Option<&str>) -> Counted {
+    positive_u64(raw, 10)
 }
 
 /// How much of [`sitting_claim_wait`] is kept for the claim and its lock
@@ -16248,19 +16280,43 @@ fn sitting_claim_wait() -> std::time::Duration {
 /// a budget of one second or less is not split: those checks still have to
 /// answer.
 fn sitting_claim_reserve(total: std::time::Duration) -> std::time::Duration {
-    let wanted = std::env::var("LJOS_SITTING_CLAIM_RESERVE")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(4);
-    let wanted = std::time::Duration::from_secs(wanted).min(total);
+    claim_reserve_effect(
+        std::env::var("LJOS_SITTING_CLAIM_RESERVE").ok().as_deref(),
+        total,
+    )
+    .1
+}
+
+/// `LJOS_SITTING_CLAIM_RESERVE` against the current claim wait.
+#[must_use]
+pub(crate) fn claim_reserve_for(raw: &str) -> (Counted, std::time::Duration) {
+    claim_reserve_effect(Some(raw), sitting_claim_wait())
+}
+
+fn claim_reserve_effect(
+    raw: Option<&str>,
+    total: std::time::Duration,
+) -> (Counted, std::time::Duration) {
+    let wanted = counted_u64(raw, 4);
+    let wanted_span = std::time::Duration::from_secs(wanted.value()).min(total);
     let floor = std::time::Duration::from_secs(1).min(total);
-    if total <= floor {
+    let effect = if total <= floor {
         std::time::Duration::ZERO
-    } else if total.saturating_sub(wanted) < floor {
+    } else if total.saturating_sub(wanted_span) < floor {
         total - floor
     } else {
+        wanted_span
+    };
+    let same = effect == std::time::Duration::from_secs(wanted.value());
+    let counted = if same {
         wanted
-    }
+    } else {
+        match wanted {
+            Counted::Ignored(_) => Counted::Ignored(effect.as_secs()),
+            _ => Counted::Clamped(effect.as_secs()),
+        }
+    };
+    (counted, effect)
 }
 
 /// A sitting's wall budget before its claim is printed.
@@ -16349,8 +16405,9 @@ fn mcp_timeout_configured() -> bool {
 fn env_positive(key: &str) -> bool {
     std::env::var(key)
         .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .is_some_and(|n| n > 0)
+        .as_deref()
+        .and_then(positive_text)
+        .is_some()
 }
 
 /// Start the bounded part of a sitting immediately after its first line.
@@ -23043,11 +23100,15 @@ pub const NO_SUBJECT_FLOOR: f64 = 0.20;
 /// does not wait.
 #[must_use]
 pub fn search_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_wait_counted(std::env::var("LJOS_SEARCH_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn search_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_WAIT_SECS)
 }
 
 /// Seconds `ljos search` will wait for an encoder whose status names a
@@ -23065,11 +23126,15 @@ pub const DEFAULT_SEARCH_WARMUP_WAIT_SECS: u64 = 5;
 /// or longer than this budget keeps [`search_wait`].
 #[must_use]
 pub fn search_warmup_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_WARMUP_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_WARMUP_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_warmup_counted(std::env::var("LJOS_SEARCH_WARMUP_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_WARMUP_WAIT` as seconds. Other text stays at the default.
+#[must_use]
+pub(crate) fn search_warmup_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_WARMUP_WAIT_SECS)
 }
 
 /// Seconds a search, a recall, or a remember keeps asking a pack that
@@ -23087,11 +23152,15 @@ pub const DEFAULT_SEARCH_BUSY_WAIT_SECS: u64 = 2;
 /// the pauses stops at this bound, and at [`call_deadline::timeout`].
 #[must_use]
 pub fn search_busy_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_BUSY_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_BUSY_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_busy_counted(std::env::var("LJOS_SEARCH_BUSY_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_BUSY_WAIT` as seconds. Other text stays at the default.
+#[must_use]
+pub(crate) fn search_busy_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_BUSY_WAIT_SECS)
 }
 
 /// The budget for this search. A cold encoder gets [`search_wait`] plus
@@ -23240,15 +23309,132 @@ fn writer_slow(err: &anyhow::Error) -> bool {
             .contains("timed out")
 }
 
+/// What a reader did with one raw setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counted {
+    /// The reader kept this number.
+    Used(u64),
+    /// The reader did not keep the raw text. This number is in effect.
+    Ignored(u64),
+    /// The reader kept a lower ceiling. This number is in effect.
+    Clamped(u64),
+}
+
+impl Counted {
+    /// The number the reader keeps.
+    #[must_use]
+    pub(crate) fn value(self) -> u64 {
+        match self {
+            Self::Used(n) | Self::Ignored(n) | Self::Clamped(n) => n,
+        }
+    }
+}
+
+/// `raw` as a whole number, or `default` when it is missing or not one.
+/// Whitespace is ignored. A leading `+` is accepted. Zero is kept.
+#[must_use]
+pub(crate) fn counted_u64(raw: Option<&str>, default: u64) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        Some(n) => Counted::Used(n),
+        None => Counted::Ignored(default),
+    }
+}
+
+/// [`counted_u64`] without trimming. A surrounding space is not a number.
+#[must_use]
+pub(crate) fn counted_u64_exact(raw: Option<&str>, default: u64) -> Counted {
+    match raw.and_then(|text| text.parse::<u64>().ok()) {
+        Some(n) => Counted::Used(n),
+        None => Counted::Ignored(default),
+    }
+}
+
+/// [`counted_u64`] that also drops zero. Zero and a bad text share `default`.
+#[must_use]
+pub(crate) fn positive_u64(raw: Option<&str>, default: u64) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        Some(n) if n > 0 => Counted::Used(n),
+        _ => Counted::Ignored(default),
+    }
+}
+
+/// A positive whole number in `raw`, after trimming. Zero and other text
+/// are `None`.
+#[must_use]
+pub(crate) fn positive_text(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|ms| *ms > 0)
+}
+
 fn env_ms(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
+    std::env::var(key).ok().as_deref().and_then(positive_text)
 }
 
 fn capped_ms(configured: Option<u64>, default_ms: u64, max_ms: u64) -> std::time::Duration {
     std::time::Duration::from_millis(configured.unwrap_or(default_ms).min(max_ms).max(1))
+}
+
+fn millis_of(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn cap_ms(ms: u64, max_ms: u64) -> Counted {
+    let capped = ms.min(max_ms).max(1);
+    if capped == ms {
+        Counted::Used(ms)
+    } else {
+        Counted::Clamped(capped)
+    }
+}
+
+/// `LJOS_HOOK_PACK_TIMEOUT_MS` as milliseconds, else `PACKSET_TIMEOUT_MS`,
+/// else 1500, and never above 2000.
+#[must_use]
+pub(crate) fn hook_pack_from(raw: Option<&str>) -> Counted {
+    match raw.and_then(positive_text) {
+        Some(ms) => cap_ms(ms, PACK_HOOK_BUDGET_MAX_MS),
+        None => Counted::Ignored(millis_of(capped_ms(
+            env_ms("PACKSET_TIMEOUT_MS"),
+            PACK_HOOK_BUDGET_MS,
+            PACK_HOOK_BUDGET_MAX_MS,
+        ))),
+    }
+}
+
+/// `LJOS_PACK_TIMEOUT_MS` as milliseconds, else `PACKSET_TIMEOUT_MS`,
+/// else 4000, and never above 5000.
+#[must_use]
+pub(crate) fn cmd_pack_from(raw: Option<&str>) -> Counted {
+    match raw.and_then(positive_text) {
+        Some(ms) => cap_ms(ms, PACK_CMD_BUDGET_MAX_MS),
+        None => Counted::Ignored(millis_of(capped_ms(
+            env_ms("PACKSET_TIMEOUT_MS"),
+            PACK_CMD_BUDGET_MS,
+            PACK_CMD_BUDGET_MAX_MS,
+        ))),
+    }
+}
+
+/// `LJOS_PACK_CONNECT_MS` as milliseconds, else 300, never above 1000
+/// or the call budget.
+#[must_use]
+pub(crate) fn connect_from(raw: Option<&str>) -> Counted {
+    let parsed = raw.and_then(positive_text);
+    let capped = capped_ms(parsed, PACK_CONNECT_MS, PACK_CONNECT_MAX_MS);
+    let effect = capped.min(pack_call_budget());
+    let ms = millis_of(effect);
+    match parsed {
+        None => Counted::Ignored(ms),
+        Some(n) if n == ms => Counted::Used(n),
+        Some(_) => Counted::Clamped(ms),
+    }
 }
 
 /// Total wait for pack calls in a hook.
@@ -23256,10 +23442,8 @@ fn capped_ms(configured: Option<u64>, default_ms: u64, max_ms: u64) -> std::time
 /// Never above 2000.
 #[must_use]
 pub fn pack_hook_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_HOOK_PACK_TIMEOUT_MS").or_else(|| env_ms("PACKSET_TIMEOUT_MS")),
-        PACK_HOOK_BUDGET_MS,
-        PACK_HOOK_BUDGET_MAX_MS,
+    std::time::Duration::from_millis(
+        hook_pack_from(std::env::var("LJOS_HOOK_PACK_TIMEOUT_MS").ok().as_deref()).value(),
     )
 }
 
@@ -23268,10 +23452,8 @@ pub fn pack_hook_budget() -> std::time::Duration {
 /// Never above 5000.
 #[must_use]
 pub fn pack_cmd_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_PACK_TIMEOUT_MS").or_else(|| env_ms("PACKSET_TIMEOUT_MS")),
-        PACK_CMD_BUDGET_MS,
-        PACK_CMD_BUDGET_MAX_MS,
+    std::time::Duration::from_millis(
+        cmd_pack_from(std::env::var("LJOS_PACK_TIMEOUT_MS").ok().as_deref()).value(),
     )
 }
 
@@ -23289,12 +23471,9 @@ pub fn pack_call_budget() -> std::time::Duration {
 /// `LJOS_PACK_CONNECT_MS`, else 300, never above 1000 or the call budget.
 #[must_use]
 pub fn pack_connect_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_PACK_CONNECT_MS"),
-        PACK_CONNECT_MS,
-        PACK_CONNECT_MAX_MS,
+    std::time::Duration::from_millis(
+        connect_from(std::env::var("LJOS_PACK_CONNECT_MS").ok().as_deref()).value(),
     )
-    .min(pack_call_budget())
 }
 
 /// Start the hook's pack budget. Later mail and recall guards keep it.
@@ -38235,15 +38414,33 @@ enum RegistryCheckMode {
     Off,
 }
 
+/// How `LJOS_REGISTRY_CHECK` was read. An unknown word is [`RegistryRead::Fallback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryRead {
+    /// The word names this mode.
+    Set(RegistryCheckMode),
+    /// Empty or unknown. The reader uses [`RegistryCheckMode::Auto`].
+    Fallback,
+}
+
+/// The mode `raw` names, using the same words as [`registry_check_mode`].
+#[must_use]
+pub(crate) fn registry_check_read(raw: &str) -> RegistryRead {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => RegistryRead::Fallback,
+        "off" | "0" | "false" | "no" => RegistryRead::Set(RegistryCheckMode::Off),
+        "on" | "1" | "true" | "yes" => RegistryRead::Set(RegistryCheckMode::On),
+        _ => RegistryRead::Fallback,
+    }
+}
+
 fn registry_check_mode() -> RegistryCheckMode {
     let Ok(raw) = std::env::var("LJOS_REGISTRY_CHECK") else {
         return RegistryCheckMode::Auto;
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" => RegistryCheckMode::Auto,
-        "off" | "0" | "false" | "no" => RegistryCheckMode::Off,
-        "on" | "1" | "true" | "yes" => RegistryCheckMode::On,
-        _ => RegistryCheckMode::Auto,
+    match registry_check_read(&raw) {
+        RegistryRead::Set(mode) => mode,
+        RegistryRead::Fallback => RegistryCheckMode::Auto,
     }
 }
 
@@ -53439,10 +53636,13 @@ fn sitting_recipe(issue: &str, title: &str, asked: Option<&str>) -> Result<Strin
 /// The lease a sitting applies before it claims: `LJOS_LEASE_SECS`, else
 /// claimdag's default of 900 seconds. Zero turns the step off.
 fn lease_secs() -> u64 {
-    std::env::var("LJOS_LEASE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(900)
+    lease_counted(std::env::var("LJOS_LEASE_SECS").ok().as_deref()).value()
+}
+
+/// `LJOS_LEASE_SECS` as seconds. Other text stays at 900. `0` is kept.
+#[must_use]
+pub(crate) fn lease_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, 900)
 }
 
 /// A claim on the graph that has been quiet longer than the lease.
@@ -55909,10 +56109,13 @@ pub(crate) fn git_at(dir: &Path) -> std::process::Command {
 const TRACKER_GC_BYTES: u64 = 32 << 20;
 
 fn tracker_gc_bytes() -> u64 {
-    std::env::var("LJOS_TRACKER_GC_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(TRACKER_GC_BYTES)
+    gc_bytes_counted(std::env::var("LJOS_TRACKER_GC_BYTES").ok().as_deref()).value()
+}
+
+/// `LJOS_TRACKER_GC_BYTES` as bytes. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn gc_bytes_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_GC_BYTES)
 }
 
 /// The file a tracker's `git gc` holds locked while it runs, in the
@@ -56268,11 +56471,15 @@ const FLOCK_POLL_MS: u64 = 200;
 /// stops at that budget.
 #[must_use]
 pub fn tracker_lock_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_TRACKER_LOCK_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(TRACKER_FLOCK_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        lock_wait_counted(std::env::var("LJOS_TRACKER_LOCK_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_TRACKER_LOCK_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn lock_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_FLOCK_WAIT_SECS)
 }
 
 /// Seconds `ljos finish` gives the claim graph when nothing is set.
@@ -56286,12 +56493,14 @@ const FINISH_GRAPH_WAIT_SECS: u64 = 3;
 /// A shorter outer wall budget and `LJOS_CALL_TIMEOUT` still cut it.
 fn finish_graph_wait() -> std::time::Duration {
     std::time::Duration::from_secs(
-        std::env::var("LJOS_CLAIM_GRAPH_WAIT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|secs| *secs > 0)
-            .unwrap_or(FINISH_GRAPH_WAIT_SECS),
+        graph_wait_counted(std::env::var("LJOS_CLAIM_GRAPH_WAIT").ok().as_deref()).value(),
     )
+}
+
+/// `LJOS_CLAIM_GRAPH_WAIT` as seconds. Zero and other text stay at the default.
+#[must_use]
+pub(crate) fn graph_wait_counted(raw: Option<&str>) -> Counted {
+    positive_u64(raw, FINISH_GRAPH_WAIT_SECS)
 }
 
 /// How long a tracker verb waits on `vissue` when
@@ -56306,15 +56515,30 @@ pub const TRACKER_VERB_WAIT_SECS: u64 = 15;
 /// `ljos finish`.
 #[must_use]
 pub fn tracker_verb_wait() -> std::time::Duration {
-    let asked = std::env::var("LJOS_TRACKER_VERB_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(TRACKER_VERB_WAIT_SECS);
-    let wait = std::time::Duration::from_secs(asked)
+    verb_wait_span(std::env::var("LJOS_TRACKER_VERB_WAIT").ok().as_deref()).1
+}
+
+/// `LJOS_TRACKER_VERB_WAIT` after the same cuts as [`tracker_verb_wait`].
+#[must_use]
+pub(crate) fn verb_wait_span(raw: Option<&str>) -> (Counted, std::time::Duration) {
+    let wanted = positive_u64(raw, TRACKER_VERB_WAIT_SECS);
+    let wait = std::time::Duration::from_secs(wanted.value())
         .min(tracker_lock_budget().wait)
         .min(call_deadline::timeout());
-    call_deadline::finish_left().map_or(wait, |left| wait.min(left))
+    let effect = call_deadline::finish_left().map_or(wait, |left| wait.min(left));
+    (classify_span(wanted, effect), effect)
+}
+
+fn classify_span(wanted: Counted, effect: std::time::Duration) -> Counted {
+    let same = effect == std::time::Duration::from_secs(wanted.value());
+    if same {
+        wanted
+    } else {
+        match wanted {
+            Counted::Ignored(_) => Counted::Ignored(effect.as_secs()),
+            _ => Counted::Clamped(effect.as_secs()),
+        }
+    }
 }
 
 /// The wait a tracker write gives another writer's commit lock.
@@ -59319,10 +59543,13 @@ pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
 const TRACKER_SPLIT_BYTES: u64 = 1 << 20;
 
 fn tracker_split_bytes() -> u64 {
-    std::env::var("LJOS_TRACKER_SPLIT_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(TRACKER_SPLIT_BYTES)
+    split_bytes_counted(std::env::var("LJOS_TRACKER_SPLIT_BYTES").ok().as_deref()).value()
+}
+
+/// `LJOS_TRACKER_SPLIT_BYTES` as bytes. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn split_bytes_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_SPLIT_BYTES)
 }
 
 /// Whether `path` is an unsplit `issues.org` of at least `limit` bytes.
@@ -59904,11 +60131,14 @@ const TRACKER_BATCH_SECS: u64 = 60;
 
 fn tracker_batch_window() -> std::time::Duration {
     std::time::Duration::from_secs(
-        std::env::var("LJOS_TRACKER_BATCH_SECS")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(TRACKER_BATCH_SECS),
+        batch_counted(std::env::var("LJOS_TRACKER_BATCH_SECS").ok().as_deref()).value(),
     )
+}
+
+/// `LJOS_TRACKER_BATCH_SECS` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn batch_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_BATCH_SECS)
 }
 
 /// The batch state at the checkout root: when this checkout last made a
@@ -60858,11 +61088,15 @@ pub(crate) fn tracker_push_slice() -> std::time::Duration {
 /// How long a sitting waits for the tracker push: `LJOS_TRACKER_PUSH_WAIT`
 /// seconds, else [`DEFAULT_PUSH_WAIT_SECS`].
 fn push_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_TRACKER_PUSH_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_PUSH_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        push_wait_counted(std::env::var("LJOS_TRACKER_PUSH_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_TRACKER_PUSH_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn push_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_PUSH_WAIT_SECS)
 }
 
 fn first_line(bytes: &[u8]) -> String {
@@ -61895,17 +62129,28 @@ impl Drop for AtomNowBudget {
     }
 }
 
+/// `LJOS_ATOM_NOW_MS` as milliseconds.
+/// Whitespace is ignored.
+/// Zero and other text stay at 400 ms.
+#[must_use]
+pub(crate) fn atom_now_counted(raw: Option<&str>) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        Some(ms) => Counted::Used(ms),
+        None => Counted::Ignored(ATOM_NOW_MS),
+    }
+}
+
 fn atom_now_budget() -> std::time::Duration {
     let overridden = ATOM_NOW_OVERRIDE_MS.with(|cell| cell.get());
-    let ms = overridden
-        .filter(|ms| *ms > 0)
-        .or_else(|| {
-            std::env::var("LJOS_ATOM_NOW_MS")
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-                .filter(|ms| *ms > 0)
-        })
-        .unwrap_or(ATOM_NOW_MS);
+    let ms = match overridden.filter(|ms| *ms > 0) {
+        Some(ms) => ms,
+        None => atom_now_counted(std::env::var("LJOS_ATOM_NOW_MS").ok().as_deref()).value(),
+    };
     std::time::Duration::from_millis(ms)
 }
 
@@ -62509,11 +62754,15 @@ fn policy_reading_known(
 /// How long `ljos policy` waits, from its start, for the pack's recall
 /// beside the verdict: `LJOS_POLICY_RECALL_WAIT` seconds, else 3.
 fn policy_recall_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_POLICY_RECALL_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(3);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        policy_recall_counted(std::env::var("LJOS_POLICY_RECALL_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_POLICY_RECALL_WAIT` as seconds. Other text stays at 3. `0` is kept.
+#[must_use]
+pub(crate) fn policy_recall_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, 3)
 }
 
 fn tcb_is_allow(text: &str) -> bool {
@@ -63274,12 +63523,23 @@ pub const POLICYD_DEADLINE: std::time::Duration = GUARD_TIMEOUT;
 /// number, otherwise [`GUARD_TIMEOUT`].
 #[must_use]
 pub fn guard_timeout() -> std::time::Duration {
-    std::env::var("LJOS_GUARD_TIMEOUT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<f64>().ok())
+    guard_span(std::env::var("LJOS_GUARD_TIMEOUT").ok().as_deref()).1
+}
+
+/// `LJOS_GUARD_TIMEOUT` as seconds. A missing text, or one that is not a
+/// number above zero, stays at [`GUARD_TIMEOUT`].
+#[must_use]
+pub(crate) fn guard_span(raw: Option<&str>) -> (Counted, std::time::Duration) {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<f64>().ok())
         .filter(|secs| *secs > 0.0)
         .map(std::time::Duration::from_secs_f64)
-        .unwrap_or(GUARD_TIMEOUT)
+    {
+        Some(span) => (Counted::Used(0), span),
+        None => (Counted::Ignored(0), GUARD_TIMEOUT),
+    }
 }
 
 thread_local! {

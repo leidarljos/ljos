@@ -272,6 +272,12 @@ const KEYS: &[Key] = &[
         kind: Kind::Scalar,
         default: "6h",
     },
+    Key {
+        section: "mcp",
+        name: "row_cap",
+        kind: Kind::Int,
+        default: crate::row_cap::DEFAULT_TEXT,
+    },
 ];
 
 const SECTIONS: &[&str] = &[
@@ -579,7 +585,7 @@ const VARS: &[Var] = &[
     },
     Var {
         name: "LJOS_MCP_ROW_CAP",
-        default: "4000, at most 100000; nothing else bounds the characters of a search row",
+        default: crate::row_cap::DEFAULT_TEXT,
         group: "ljos",
     },
     Var {
@@ -1150,6 +1156,25 @@ struct Found {
     path: PathBuf,
     role: Role,
     order: usize,
+    kind: RawKind,
+}
+
+/// The toml kind a found value had, so a check can use the reader's arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawKind {
+    Text,
+    Int,
+    Bool,
+    Other,
+}
+
+fn raw_kind(value: &toml::Value) -> RawKind {
+    match value {
+        toml::Value::String(_) => RawKind::Text,
+        toml::Value::Integer(_) => RawKind::Int,
+        toml::Value::Boolean(_) => RawKind::Bool,
+        _ => RawKind::Other,
+    }
 }
 
 /// The line and column toml reports for `err`, both starting at 1.
@@ -1479,6 +1504,11 @@ fn walk(
         ));
     }
     for (name, value) in table {
+        // `row_cap`, `idle_drop` and `orphan_idle` come from the readers'
+        // own file list, not from this walk.
+        if section == "mcp" && matches!(name.as_str(), "row_cap" | "idle_drop" | "orphan_idle") {
+            continue;
+        }
         if section.is_empty() && SECTIONS.contains(&name.as_str()) {
             if let Some(inner) = value.as_table() {
                 walk(layer, name, inner, warnings, found);
@@ -1570,6 +1600,7 @@ fn walk(
             path: layer.path.clone(),
             role: layer.role,
             order,
+            kind: raw_kind(value),
         });
     }
 }
@@ -1590,6 +1621,539 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The raw text of `name` when it is set and not only whitespace.
+/// The text is not trimmed.
+/// A reader that trims does that inside its own parse.
+fn env_raw(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// What the reader did with one value `ljos doctor` prints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The reader kept the value. The row stays as it was.
+    Used,
+    /// The reader left this value and kept `in_effect`.
+    Ignored { in_effect: String },
+    /// The reader stopped at a ceiling. `to` is what it kept.
+    Clamped { to: String },
+    /// A variable won, so this file is not what the reader kept.
+    Overridden { by: String, in_effect: String },
+}
+
+enum Unit {
+    Secs,
+    Millis,
+    Count,
+}
+
+fn span_text(span: std::time::Duration) -> String {
+    if span.subsec_nanos() == 0 {
+        format!("{}s", span.as_secs())
+    } else {
+        let ms = u64::try_from(span.as_millis()).unwrap_or(u64::MAX);
+        format!("{ms}ms")
+    }
+}
+
+fn show_counted(counted: crate::Counted, unit: Unit) -> Verdict {
+    let text = match unit {
+        Unit::Secs => format!("{}s", counted.value()),
+        Unit::Millis => format!("{}ms", counted.value()),
+        Unit::Count => counted.value().to_string(),
+    };
+    match counted {
+        crate::Counted::Used(_) => Verdict::Used,
+        crate::Counted::Ignored(_) => Verdict::Ignored { in_effect: text },
+        crate::Counted::Clamped(_) => Verdict::Clamped { to: text },
+    }
+}
+
+fn show_span(counted: crate::Counted, span: std::time::Duration) -> Verdict {
+    let text = span_text(span);
+    match counted {
+        crate::Counted::Used(_) => Verdict::Used,
+        crate::Counted::Ignored(_) => Verdict::Ignored { in_effect: text },
+        crate::Counted::Clamped(_) => Verdict::Clamped { to: text },
+    }
+}
+
+fn secs(counted: crate::Counted) -> Verdict {
+    show_counted(counted, Unit::Secs)
+}
+
+fn millis(counted: crate::Counted) -> Verdict {
+    show_counted(counted, Unit::Millis)
+}
+
+fn count(counted: crate::Counted) -> Verdict {
+    show_counted(counted, Unit::Count)
+}
+
+fn judge_export(raw: &str) -> Verdict {
+    secs(crate::memory_port::export_counted(Some(raw)))
+}
+
+fn judge_search(raw: &str) -> Verdict {
+    secs(crate::search_wait_counted(Some(raw)))
+}
+
+fn judge_warmup(raw: &str) -> Verdict {
+    secs(crate::search_warmup_counted(Some(raw)))
+}
+
+fn judge_busy(raw: &str) -> Verdict {
+    secs(crate::search_busy_counted(Some(raw)))
+}
+
+fn judge_inbox(raw: &str) -> Verdict {
+    secs(crate::sync::inbox_sync_counted(Some(raw)))
+}
+
+fn judge_lease(raw: &str) -> Verdict {
+    secs(crate::lease_counted(Some(raw)))
+}
+
+fn judge_gc(raw: &str) -> Verdict {
+    count(crate::gc_bytes_counted(Some(raw)))
+}
+
+fn judge_split(raw: &str) -> Verdict {
+    count(crate::split_bytes_counted(Some(raw)))
+}
+
+fn judge_lock_wait(raw: &str) -> Verdict {
+    secs(crate::lock_wait_counted(Some(raw)))
+}
+
+fn judge_batch(raw: &str) -> Verdict {
+    secs(crate::batch_counted(Some(raw)))
+}
+
+fn judge_push(raw: &str) -> Verdict {
+    secs(crate::push_wait_counted(Some(raw)))
+}
+
+fn judge_policy(raw: &str) -> Verdict {
+    secs(crate::policy_recall_counted(Some(raw)))
+}
+
+fn judge_flush_interval(raw: &str) -> Verdict {
+    secs(crate::sidecar_log::flush_interval_counted(Some(raw)))
+}
+
+fn judge_flush_writes(raw: &str) -> Verdict {
+    count(crate::sidecar_log::flush_writes_counted(Some(raw)))
+}
+
+fn judge_reserve(raw: &str) -> Verdict {
+    let (counted, span) = crate::claim_reserve_for(raw);
+    show_span(counted, span)
+}
+
+fn judge_admit(raw: &str) -> Verdict {
+    millis(crate::hookd::admit_from(Some(raw)))
+}
+
+fn judge_slots(raw: &str) -> Verdict {
+    count(crate::hookd::slots_counted(Some(raw)))
+}
+
+fn judge_queue(raw: &str) -> Verdict {
+    count(crate::hookd::queue_counted(Some(raw)))
+}
+
+fn judge_ttl(raw: &str) -> Verdict {
+    millis(crate::subagent::call_ttl_counted(Some(raw)))
+}
+
+fn judge_claim_wait(raw: &str) -> Verdict {
+    secs(crate::claim_wait_counted(Some(raw)))
+}
+
+fn judge_graph_wait(raw: &str) -> Verdict {
+    secs(crate::graph_wait_counted(Some(raw)))
+}
+
+fn judge_verb(raw: &str) -> Verdict {
+    let (counted, span) = crate::verb_wait_span(Some(raw));
+    show_span(counted, span)
+}
+
+fn judge_mesh_wait(raw: &str) -> Verdict {
+    secs(crate::mesh::mesh_wait_counted(Some(raw)))
+}
+
+fn judge_run_lock(raw: &str) -> Verdict {
+    secs(crate::workflow_skel::run_lock_counted(Some(raw)))
+}
+
+fn judge_call_timeout(raw: &str) -> Verdict {
+    secs(crate::call_deadline::call_timeout_counted(Some(raw)))
+}
+
+fn judge_guard(raw: &str) -> Verdict {
+    let (counted, span) = crate::guard_span(Some(raw));
+    show_span(counted, span)
+}
+
+fn judge_share(raw: &str) -> Verdict {
+    let (counted, span) = crate::share_io::share_wait_read(raw);
+    show_span(counted, span)
+}
+
+fn judge_stale(raw: &str) -> Verdict {
+    count(crate::quiet_claims::stale_days_counted(Some(raw)))
+}
+
+fn judge_panel(raw: &str) -> Verdict {
+    count(crate::panel_counted(raw))
+}
+
+fn judge_parallel(raw: &str) -> Verdict {
+    count(crate::parallel_counted(raw))
+}
+
+fn judge_hook_pack(raw: &str) -> Verdict {
+    millis(crate::hook_pack_from(Some(raw)))
+}
+
+fn judge_cmd_pack(raw: &str) -> Verdict {
+    millis(crate::cmd_pack_from(Some(raw)))
+}
+
+fn judge_connect(raw: &str) -> Verdict {
+    millis(crate::connect_from(Some(raw)))
+}
+
+fn judge_timeout_ms(raw: &str) -> Verdict {
+    let (counted, span) = crate::tool_bound::timeout_ms_read(raw);
+    show_span(counted, span)
+}
+
+fn judge_timeout_secs(raw: &str) -> Verdict {
+    let (counted, span) = crate::tool_bound::timeout_secs_read(raw);
+    show_span(counted, span)
+}
+
+fn judge_socks(raw: &str) -> Verdict {
+    count(crate::mesh::socks_counted(raw))
+}
+
+fn judge_mcp_idle(raw: &str) -> Verdict {
+    match crate::bookkeep::idle_limit_read(Some(raw)) {
+        crate::bookkeep::IdleRead::Off | crate::bookkeep::IdleRead::Window(_) => Verdict::Used,
+        crate::bookkeep::IdleRead::Fallback(span) => Verdict::Ignored {
+            in_effect: span_text(span),
+        },
+    }
+}
+
+fn idle_text(raw: &str, default: std::time::Duration, orphan_zero: bool) -> Verdict {
+    match crate::idle_drop::read_text(raw, default, orphan_zero) {
+        crate::idle_drop::Read::Set(_) => Verdict::Used,
+        crate::idle_drop::Read::Fallback(span) => Verdict::Ignored {
+            in_effect: span_text(span),
+        },
+    }
+}
+
+fn judge_idle_drop(raw: &str) -> Verdict {
+    idle_text(raw, crate::idle_drop::idle_default(), false)
+}
+
+fn judge_orphan(raw: &str) -> Verdict {
+    idle_text(raw, crate::idle_drop::orphan_default(), true)
+}
+
+fn judge_row(raw: &str) -> Verdict {
+    count(crate::row_cap::counted(Some(raw)))
+}
+
+fn judge_registry(raw: &str) -> Verdict {
+    match crate::registry_check_read(raw) {
+        crate::RegistryRead::Set(_) => Verdict::Used,
+        crate::RegistryRead::Fallback => Verdict::Ignored {
+            in_effect: "auto".to_string(),
+        },
+    }
+}
+
+fn judge_atom_now(raw: &str) -> Verdict {
+    millis(crate::atom_now_counted(Some(raw)))
+}
+
+type CheckFn = fn(&str) -> Verdict;
+
+/// A variable or a key whose reader falls back, clamps, or skips a value
+/// of the right type. Each check calls that reader.
+const CHECKS: &[(&str, CheckFn)] = &[
+    ("LJOS_ATOM_NOW_MS", judge_atom_now),
+    ("LJOS_CALL_TIMEOUT", judge_call_timeout),
+    ("LJOS_CLAIM_GRAPH_WAIT", judge_graph_wait),
+    ("LJOS_EXPORT_WAIT", judge_export),
+    ("LJOS_GUARD_TIMEOUT", judge_guard),
+    ("LJOS_HOOK_ADMIT_MS", judge_admit),
+    ("LJOS_HOOK_PACK_TIMEOUT_MS", judge_hook_pack),
+    ("LJOS_HOOK_QUEUE", judge_queue),
+    ("LJOS_HOOK_SLOTS", judge_slots),
+    ("LJOS_INBOX_SYNC_WAIT", judge_inbox),
+    ("LJOS_LEASE_SECS", judge_lease),
+    ("LJOS_MAX_PARALLEL", judge_parallel),
+    ("LJOS_MCP_CALL_TTL_MS", judge_ttl),
+    ("LJOS_MCP_IDLE", judge_mcp_idle),
+    ("LJOS_MCP_IDLE_DROP", judge_idle_drop),
+    ("LJOS_MCP_ORPHAN_IDLE", judge_orphan),
+    ("LJOS_MCP_ROW_CAP", judge_row),
+    ("LJOS_MCP_TIMEOUT", judge_timeout_secs),
+    ("LJOS_MCP_TIMEOUT_MS", judge_timeout_ms),
+    ("LJOS_MESH_SOCKS_PORT", judge_socks),
+    ("LJOS_MESH_WAIT", judge_mesh_wait),
+    ("LJOS_PACK_CONNECT_MS", judge_connect),
+    ("LJOS_PACK_TIMEOUT_MS", judge_cmd_pack),
+    ("LJOS_PANEL_CONCURRENCY", judge_panel),
+    ("LJOS_POLICY_RECALL_WAIT", judge_policy),
+    ("LJOS_REGISTRY_CHECK", judge_registry),
+    ("LJOS_SEARCH_BUSY_WAIT", judge_busy),
+    ("LJOS_SEARCH_WAIT", judge_search),
+    ("LJOS_SEARCH_WARMUP_WAIT", judge_warmup),
+    ("LJOS_SHARE_WAIT", judge_share),
+    ("LJOS_SITTING_CLAIM_RESERVE", judge_reserve),
+    ("LJOS_SITTING_CLAIM_WAIT", judge_claim_wait),
+    ("LJOS_STALE_DAYS", judge_stale),
+    ("LJOS_TRACKER_BATCH_SECS", judge_batch),
+    ("LJOS_TRACKER_GC_BYTES", judge_gc),
+    ("LJOS_TRACKER_GIT_INTERVAL_SECS", judge_flush_interval),
+    ("LJOS_TRACKER_GIT_MAX_WRITES", judge_flush_writes),
+    ("LJOS_TRACKER_LOCK_WAIT", judge_lock_wait),
+    ("LJOS_TRACKER_PUSH_WAIT", judge_push),
+    ("LJOS_TRACKER_SPLIT_BYTES", judge_split),
+    ("LJOS_TRACKER_VERB_WAIT", judge_verb),
+    ("LJOS_WORKFLOW_LOCK_WAIT", judge_run_lock),
+    ("idle_drop", judge_idle_drop),
+    ("orphan_idle", judge_orphan),
+    ("row_cap", judge_row),
+];
+
+fn short_name(name: &str) -> &str {
+    name.rsplit_once('.')
+        .map(|(_, short)| short)
+        .unwrap_or(name)
+}
+
+fn check_of(name: &str) -> Option<CheckFn> {
+    let short = short_name(name);
+    CHECKS
+        .iter()
+        .find(|(known, _)| *known == name || *known == short)
+        .map(|(_, check)| *check)
+}
+
+fn idle_kind(name: &str, raw: &str, kind: RawKind) -> Option<Verdict> {
+    let (default, orphan) = match short_name(name) {
+        "idle_drop" => (crate::idle_drop::idle_default(), false),
+        "orphan_idle" => (crate::idle_drop::orphan_default(), true),
+        _ => return None,
+    };
+    let read = match kind {
+        RawKind::Int => {
+            let Ok(n) = raw.parse::<i64>() else {
+                return Some(Verdict::Used);
+            };
+            crate::idle_drop::read_int(n)
+        }
+        RawKind::Bool => {
+            // Boolean `false` is off.
+            // Boolean `true` is not a setting: the shared reader omits that
+            // file, so an earlier window stays.
+            return Some(Verdict::Used);
+        }
+        _ => crate::idle_drop::read_text(raw, default, orphan),
+    };
+    Some(match read {
+        crate::idle_drop::Read::Set(_) => Verdict::Used,
+        crate::idle_drop::Read::Fallback(span) => Verdict::Ignored {
+            in_effect: span_text(span),
+        },
+    })
+}
+
+fn verdict_for(name: &str, raw: &str, kind: RawKind) -> Verdict {
+    if kind != RawKind::Text {
+        if let Some(verdict) = idle_kind(name, raw, kind) {
+            return verdict;
+        }
+    }
+    match check_of(name) {
+        Some(check) => check(raw),
+        None => Verdict::Used,
+    }
+}
+
+fn finish_row(base: &str, verdict: Verdict) -> String {
+    match verdict {
+        Verdict::Used => base.to_string(),
+        Verdict::Ignored { in_effect } => format!("{base}; ignored, {in_effect} is in effect"),
+        Verdict::Clamped { to } => format!("{base}; clamped to {to}"),
+        Verdict::Overridden { by, in_effect } => {
+            format!("{base}; overridden by {by}, {in_effect} is in effect")
+        }
+    }
+}
+
+fn push_mcp(found: &mut Vec<Found>, key: &str, value: String, path: PathBuf, kind: RawKind) {
+    let order = found.len();
+    found.push(Found {
+        key: key.to_string(),
+        value,
+        path,
+        role: Role::Named,
+        order,
+        kind,
+    });
+}
+
+fn warn_type(warnings: &mut Vec<String>, name: &str, path: &Path, value: &toml::Value, kind: Kind) {
+    warnings.push(format!(
+        "key `{name}` in {} is {}, expected {}",
+        path.display(),
+        got(value),
+        expected(kind)
+    ));
+}
+
+/// `mcp.row_cap` from [`crate::row_cap::cap_files`], the reader's own list.
+fn append_row_cap(found: &mut Vec<Found>, warnings: &mut Vec<String>) {
+    for note in crate::row_cap::cap_files() {
+        match note {
+            crate::row_cap::CapFile::Set { path, raw } => {
+                push_mcp(found, "mcp.row_cap", raw, path, RawKind::Int);
+            }
+            crate::row_cap::CapFile::Bad { path, value } => {
+                warn_type(warnings, "row_cap", &path, &value, Kind::Int);
+            }
+        }
+    }
+}
+
+fn append_idle(found: &mut Vec<Found>, warnings: &mut Vec<String>, orphan: bool) {
+    let (key, name, notes) = if orphan {
+        (
+            "mcp.orphan_idle",
+            "orphan_idle",
+            crate::idle_drop::orphan_idle_notes(),
+        )
+    } else {
+        (
+            "mcp.idle_drop",
+            "idle_drop",
+            crate::idle_drop::idle_drop_notes(),
+        )
+    };
+    for note in notes {
+        match note {
+            crate::idle_drop::IdleNote::Hit(hit) => {
+                let kind = match hit.shape {
+                    crate::idle_drop::IdleShape::Int => RawKind::Int,
+                    crate::idle_drop::IdleShape::Text => RawKind::Text,
+                    crate::idle_drop::IdleShape::Bool => RawKind::Bool,
+                };
+                push_mcp(found, key, hit.raw, hit.path, kind);
+            }
+            crate::idle_drop::IdleNote::Bad { path, value } => {
+                warn_type(warnings, name, &path, &value, Kind::Scalar);
+            }
+        }
+    }
+}
+
+fn append_shared_mcp(found: &mut Vec<Found>, warnings: &mut Vec<String>) {
+    append_row_cap(found, warnings);
+    append_idle(found, warnings, false);
+    append_idle(found, warnings, true);
+}
+
+/// The variable that wins over `key` when that variable is set.
+fn overriding_var(key: &str) -> Option<&'static str> {
+    match key {
+        "mcp.row_cap" => Some("LJOS_MCP_ROW_CAP"),
+        "mcp.idle_drop" => Some("LJOS_MCP_IDLE_DROP"),
+        "mcp.orphan_idle" => Some("LJOS_MCP_ORPHAN_IDLE"),
+        _ => None,
+    }
+}
+
+fn var_overrides_files(name: &str) -> bool {
+    matches!(
+        name,
+        "LJOS_MCP_ROW_CAP" | "LJOS_MCP_IDLE_DROP" | "LJOS_MCP_ORPHAN_IDLE"
+    ) && env_raw(name).is_some()
+}
+
+/// The text the reader keeps for a value it accepted, or the fallback.
+fn in_effect_text(name: &str, raw: &str) -> String {
+    match verdict_for(name, raw, RawKind::Text) {
+        Verdict::Ignored { in_effect } | Verdict::Clamped { to: in_effect } => in_effect,
+        Verdict::Used => used_text(name, raw),
+        Verdict::Overridden { in_effect, .. } => in_effect,
+    }
+}
+
+fn used_text(name: &str, raw: &str) -> String {
+    match (name, short_name(name)) {
+        ("LJOS_MCP_ROW_CAP", _) | (_, "row_cap") => {
+            crate::row_cap::counted(Some(raw)).value().to_string()
+        }
+        ("LJOS_MCP_IDLE_DROP", _) | (_, "idle_drop") => idle_effect(raw, false),
+        ("LJOS_MCP_ORPHAN_IDLE", _) | (_, "orphan_idle") => idle_effect(raw, true),
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn idle_effect(raw: &str, orphan: bool) -> String {
+    let default = if orphan {
+        crate::idle_drop::orphan_default()
+    } else {
+        crate::idle_drop::idle_default()
+    };
+    match crate::idle_drop::read_text(raw, default, orphan) {
+        crate::idle_drop::Read::Set(Some(span)) | crate::idle_drop::Read::Fallback(span) => {
+            span_text(span)
+        }
+        crate::idle_drop::Read::Set(None) => "off".to_string(),
+    }
+}
+
+/// What the row shows.
+/// A reader that trims agrees on the trimmed text, so the spaces stay off
+/// the row.
+/// A reader that does not trim disagrees, and the raw text stays.
+fn shown_env(name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let as_set = verdict_for(name, raw, RawKind::Text);
+    let text = if as_set == verdict_for(name, trimmed, RawKind::Text) {
+        trimmed
+    } else {
+        raw
+    };
+    redact(name, text)
+}
+
+fn file_verdict(item: &Found) -> Verdict {
+    if let Some(var) = overriding_var(&item.key) {
+        if var_overrides_files(var) {
+            let raw = env_raw(var).unwrap_or_default();
+            return Verdict::Overridden {
+                by: var.to_string(),
+                in_effect: in_effect_text(var, &raw),
+            };
+        }
+    }
+    verdict_for(&item.key, &item.value, item.kind)
+}
+
 fn report(cwd: Option<&Path>) -> Report {
     let mut warnings = Vec::new();
     let mut found = Vec::new();
@@ -1597,6 +2161,7 @@ fn report(cwd: Option<&Path>) -> Report {
     for layer in &files {
         parse_file(layer, &mut warnings, &mut found);
     }
+    append_shared_mcp(&mut found, &mut warnings);
     for (key, value) in crate::env_vars() {
         if !key.starts_with("LJOS_") || known_var(&key) {
             continue;
@@ -1620,26 +2185,28 @@ fn report(cwd: Option<&Path>) -> Report {
         if item.key == "graphify" || item.key == "quorum" {
             continue;
         }
-        rows.push(format!(
+        let base = format!(
             "{} is {} from {}",
             item.key,
             item.value,
             item.path.display()
-        ));
+        );
+        rows.push(finish_row(&base, file_verdict(item)));
     }
     for var in VARS {
-        if let Some(value) = env_nonempty(var.name) {
+        if let Some(raw) = env_raw(var.name) {
             if var.name == "LJOS_GRAPHIFY" {
                 continue;
             }
-            if var.name == "LJOS_CONFIG" && !Path::new(&value).exists() {
-                warnings.push(format!("LJOS_CONFIG names {value}, which does not exist"));
+            if var.name == "LJOS_CONFIG" && !Path::new(raw.trim()).exists() {
+                let shown = raw.trim();
+                warnings.push(format!("LJOS_CONFIG names {shown}, which does not exist"));
             }
-            rows.push(format!(
-                "{} is {} from {}",
-                var.name,
-                redact(var.name, &value),
-                var.name
+            let shown = shown_env(var.name, &raw);
+            let base = format!("{} is {shown} from {}", var.name, var.name);
+            rows.push(finish_row(
+                &base,
+                verdict_for(var.name, &raw, RawKind::Text),
             ));
         }
     }
@@ -1745,6 +2312,7 @@ fn shadow_rows(found: &[Found], warnings: &mut Vec<String>) {
     let mut by_key: Vec<&Found> = found
         .iter()
         .filter(|item| item.key != "graphify" && item.key != "quorum")
+        .filter(|item| overriding_var(&item.key).is_none_or(|var| !var_overrides_files(var)))
         .collect();
     by_key.sort_by(|a, b| a.key.cmp(&b.key).then(a.order.cmp(&b.order)));
     let mut index = 0;
@@ -1858,7 +2426,34 @@ fn section_places(sections: &[&str]) -> String {
 pub fn reference_org() -> String {
     let mut out = String::new();
     out.push_str("** Config reference\n\n");
-    out.push_str("ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the seat file (~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the project file (ljos.toml), then =LJOS_CONFIG=, then .ljos/gates.toml. A later file overrides the keys it sets. =graphify= is read the other way: =LJOS_GRAPHIFY=, then =LJOS_CONFIG=, then the project file, then the seat file, then the user file, and the first value wins. =[mail]= is only the user's ljos.toml or mail.toml. =[cloud] branches= is only the seat file. A mistake is a warning. A hook and the MCP server print it and keep going. =ljos doctor= names the file or the environment variable that set each value.\n\n");
+    for piece in [
+        "ljos reads =ljos.toml= from the user config ",
+        "(~/.config/ljos/ljos.toml), then the seat file ",
+        "(~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the ",
+        "project file (ljos.toml), then =LJOS_CONFIG=, then ",
+        ".ljos/gates.toml. A later file overrides the keys it ",
+        "sets. =[mcp] row_cap=, =idle_drop= and =orphan_idle= ",
+        "are read from the user vissue config ",
+        "(~/.config/vissue/config.toml), then the user ",
+        "ljos.toml, then ./vissue.toml, then ./ljos.toml, then ",
+        "=VISSUE_CONFIG=, then =LJOS_CONFIG=. A later file that ",
+        "sets one of those keys overrides an earlier one. ",
+        "Boolean =true= does not set =idle_drop= or ",
+        "=orphan_idle=, so an earlier window stays. The seat ",
+        "file, mail.toml, a git-root ljos.toml that is not the ",
+        "working directory, and .ljos/gates.toml are not read ",
+        "for those three keys. =graphify= is read the other ",
+        "way: =LJOS_GRAPHIFY=, then =LJOS_CONFIG=, then the ",
+        "project file, then the seat file, then the user file, ",
+        "and the first value wins. =[mail]= is only the user's ",
+        "ljos.toml or mail.toml. =[cloud] branches= is only the ",
+        "seat file. A mistake is a warning. A hook and the MCP ",
+        "server print it and keep going. =ljos doctor= names ",
+        "the file or the environment variable that set each ",
+        "value.\n\n",
+    ] {
+        out.push_str(piece);
+    }
     out.push_str("*** ljos.toml keys\n\n");
     let mut groups: std::collections::BTreeMap<(&str, &str), Vec<&str>> =
         std::collections::BTreeMap::new();
@@ -2181,6 +2776,510 @@ mod tests {
             }
         }
         out
+    }
+
+    const SAMPLE: &[&str] = &[
+        "LJOS_ATOM_NOW_MS",
+        "LJOS_CALL_TIMEOUT",
+        "LJOS_CLAIM_GRAPH_WAIT",
+        "LJOS_EXPORT_WAIT",
+        "LJOS_GUARD_TIMEOUT",
+        "LJOS_HOOK_ADMIT_MS",
+        "LJOS_HOOK_PACK_TIMEOUT_MS",
+        "LJOS_HOOK_QUEUE",
+        "LJOS_HOOK_SLOTS",
+        "LJOS_INBOX_SYNC_WAIT",
+        "LJOS_LEASE_SECS",
+        "LJOS_MAX_PARALLEL",
+        "LJOS_MCP_CALL_TTL_MS",
+        "LJOS_MCP_IDLE",
+        "LJOS_MCP_IDLE_DROP",
+        "LJOS_MCP_ORPHAN_IDLE",
+        "LJOS_MCP_ROW_CAP",
+        "LJOS_MCP_TIMEOUT",
+        "LJOS_MCP_TIMEOUT_MS",
+        "LJOS_MESH_SOCKS_PORT",
+        "LJOS_MESH_WAIT",
+        "LJOS_PACK_CONNECT_MS",
+        "LJOS_PACK_TIMEOUT_MS",
+        "LJOS_PANEL_CONCURRENCY",
+        "LJOS_POLICY_RECALL_WAIT",
+        "LJOS_REGISTRY_CHECK",
+        "LJOS_SEARCH_BUSY_WAIT",
+        "LJOS_SEARCH_WAIT",
+        "LJOS_SEARCH_WARMUP_WAIT",
+        "LJOS_SHARE_WAIT",
+        "LJOS_SITTING_CLAIM_RESERVE",
+        "LJOS_SITTING_CLAIM_WAIT",
+        "LJOS_STALE_DAYS",
+        "LJOS_TRACKER_BATCH_SECS",
+        "LJOS_TRACKER_GC_BYTES",
+        "LJOS_TRACKER_GIT_INTERVAL_SECS",
+        "LJOS_TRACKER_GIT_MAX_WRITES",
+        "LJOS_TRACKER_LOCK_WAIT",
+        "LJOS_TRACKER_PUSH_WAIT",
+        "LJOS_TRACKER_SPLIT_BYTES",
+        "LJOS_TRACKER_VERB_WAIT",
+        "LJOS_WORKFLOW_LOCK_WAIT",
+        "idle_drop",
+        "orphan_idle",
+        "row_cap",
+    ];
+
+    #[test]
+    fn an_ignored_value_names_what_is_in_effect() {
+        let _env = crate::test_env_lock();
+        unsafe {
+            for (name, _) in CHECKS {
+                std::env::remove_var(name);
+            }
+            std::env::remove_var("PACKSET_TIMEOUT_MS");
+            std::env::remove_var("LJOS_IN_HOOK");
+        }
+        for (name, check) in CHECKS {
+            let verdict = check("abc");
+            let Verdict::Ignored { in_effect } = &verdict else {
+                panic!("{name} with abc was {verdict:?}");
+            };
+            let in_effect = in_effect.clone();
+            assert!(!in_effect.is_empty(), "{name}");
+            let row = finish_row(&format!("{name} is abc from {name}"), verdict);
+            assert!(row.contains("; ignored, "), "{row}");
+            assert!(row.ends_with(" is in effect"), "{row}");
+            assert!(row.contains(&in_effect), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_used_value_has_no_clause() {
+        let _env_read = crate::test_env_read_lock();
+        let verdict = judge_row("300");
+        assert_eq!(verdict, Verdict::Used);
+        let row = finish_row("LJOS_MCP_ROW_CAP is 300 from LJOS_MCP_ROW_CAP", verdict);
+        assert_eq!(row, "LJOS_MCP_ROW_CAP is 300 from LJOS_MCP_ROW_CAP");
+        assert_eq!(judge_search("3"), Verdict::Used);
+        assert_eq!(judge_registry("on"), Verdict::Used);
+        assert_eq!(judge_registry("OFF"), Verdict::Used);
+        assert_eq!(judge_export("+7"), Verdict::Used);
+    }
+
+    #[test]
+    fn a_clamped_value_names_the_ceiling() {
+        let _env_read = crate::test_env_read_lock();
+        let verdict = judge_row("999999");
+        assert_eq!(
+            verdict,
+            Verdict::Clamped {
+                to: "100000".to_string()
+            }
+        );
+        let row = finish_row("LJOS_MCP_ROW_CAP is 999999 from LJOS_MCP_ROW_CAP", verdict);
+        assert_eq!(
+            row,
+            "LJOS_MCP_ROW_CAP is 999999 from LJOS_MCP_ROW_CAP; clamped to 100000"
+        );
+        assert_eq!(judge_row("100000"), Verdict::Used);
+    }
+
+    #[test]
+    fn every_check_names_a_known_variable_or_key() {
+        let _env_read = crate::test_env_read_lock();
+        let mut unknown = Vec::new();
+        for (name, _) in CHECKS {
+            let known = VARS.iter().any(|var| var.name == *name)
+                || KEYS.iter().any(|key| key.name == *name);
+            if !known {
+                unknown.push(*name);
+            }
+        }
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn the_check_list_is_the_sample() {
+        let _env_read = crate::test_env_read_lock();
+        let mut have: Vec<&str> = CHECKS.iter().map(|(name, _)| *name).collect();
+        have.sort_unstable();
+        let mut want = SAMPLE.to_vec();
+        want.sort_unstable();
+        assert_eq!(have, want);
+    }
+
+    struct Back(PathBuf);
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    fn remember_dir() -> Back {
+        Back(std::env::current_dir().unwrap())
+    }
+
+    fn write_toml(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// Point config reads at `dir`. The caller has [`crate::test_env_lock`].
+    fn home_at(dir: &Path) {
+        let cfg = dir.join("config");
+        std::fs::create_dir_all(cfg.join("ljos")).unwrap();
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &cfg);
+            std::env::set_var("HOME", dir);
+            for name in [
+                "LJOS_CONFIG",
+                "VISSUE_CONFIG",
+                "LJOS_SEAT",
+                "LJOS_MCP_ROW_CAP",
+                "LJOS_MCP_IDLE_DROP",
+                "LJOS_MCP_ORPHAN_IDLE",
+                "LJOS_MCP_CALL_TTL_MS",
+                "LJOS_PANEL_CONCURRENCY",
+                "LJOS_MAX_PARALLEL",
+                "LJOS_CALL_TIMEOUT",
+                "LJOS_ATOM_NOW_MS",
+            ] {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    fn states(cwd: Option<&Path>) -> Vec<String> {
+        doctor_rows(cwd).into_iter().map(|row| row.state).collect()
+    }
+
+    fn row_starting<'a>(rows: &'a [String], prefix: &str) -> &'a str {
+        rows.iter()
+            .find(|state| state.starts_with(prefix))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    fn user_file(dir: &Path) -> PathBuf {
+        dir.join("config").join("ljos").join("ljos.toml")
+    }
+
+    fn seat_file(dir: &Path) -> PathBuf {
+        dir.join("config")
+            .join("ljos")
+            .join("seats")
+            .join("saddle")
+            .join("ljos.toml")
+    }
+
+    /// Doctor and [`crate::row_cap::row_cap`] read one file list.
+    /// A seat file is not on it.
+    /// `./vissue.toml`, `VISSUE_CONFIG` and `LJOS_CONFIG` are.
+    #[test]
+    fn doctor_uses_the_row_cap_reader() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        let user = user_file(dir.path());
+        write_toml(&user, "[mcp]\nrow_cap = 250\n");
+        let seat = seat_file(dir.path());
+        write_toml(&seat, "[mcp]\nrow_cap = 80\n");
+        unsafe { std::env::set_var("LJOS_SEAT", "saddle") };
+        assert_eq!(crate::row_cap::row_cap(), 250);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!("mcp.row_cap is 250 from {}", user.display())
+        );
+        let text = rows.join("\n");
+        assert!(!text.contains(&seat.display().to_string()), "{text}");
+
+        write_toml(
+            dir.path().join("vissue.toml").as_path(),
+            "[mcp]\nrow_cap = 80\n",
+        );
+        assert_eq!(crate::row_cap::row_cap(), 80);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            "mcp.row_cap is 80 from vissue.toml"
+        );
+
+        let named = dir.path().join("vissue-named.toml");
+        write_toml(&named, "[mcp]\nrow_cap = 70\n");
+        unsafe { std::env::set_var("VISSUE_CONFIG", &named) };
+        assert_eq!(crate::row_cap::row_cap(), 70);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!("mcp.row_cap is 70 from {}", named.display())
+        );
+
+        let later = dir.path().join("later.toml");
+        write_toml(&later, "[mcp]\nrow_cap = 90\n");
+        unsafe { std::env::set_var("LJOS_CONFIG", &later) };
+        assert_eq!(crate::row_cap::row_cap(), 90);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!("mcp.row_cap is 90 from {}", later.display())
+        );
+        let text = rows.join("\n");
+        assert!(!text.contains(&seat.display().to_string()), "{text}");
+    }
+
+    /// Boolean `true` does not replace an earlier `idle_drop` or `orphan_idle`.
+    #[test]
+    fn a_true_idle_drop_keeps_the_earlier_window() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        let user = user_file(dir.path());
+        write_toml(&user, "[mcp]\nidle_drop = 30\norphan_idle = 90\n");
+        write_toml(
+            &dir.path().join("ljos.toml"),
+            "[mcp]\nidle_drop = true\norphan_idle = true\n",
+        );
+        assert_eq!(
+            crate::idle_drop::drop_after(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            crate::idle_drop::orphan_after(),
+            Some(std::time::Duration::from_secs(90))
+        );
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.idle_drop "),
+            format!("mcp.idle_drop is 30 from {}", user.display())
+        );
+        assert_eq!(
+            row_starting(&rows, "mcp.orphan_idle "),
+            format!("mcp.orphan_idle is 90 from {}", user.display())
+        );
+    }
+
+    /// `idle_drop` follows [`crate::converge::config_paths`], not the seat file.
+    #[test]
+    fn doctor_matches_idle_drop_on_the_reader_files() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        write_toml(&user_file(dir.path()), "[mcp]\nidle_drop = 30\n");
+        let seat = seat_file(dir.path());
+        write_toml(&seat, "[mcp]\nidle_drop = 10\n");
+        unsafe { std::env::set_var("LJOS_SEAT", "saddle") };
+        let named = dir.path().join("idle-named.toml");
+        write_toml(&named, "[mcp]\nidle_drop = 45\n");
+        unsafe { std::env::set_var("VISSUE_CONFIG", &named) };
+        assert_eq!(
+            crate::idle_drop::drop_after(),
+            Some(std::time::Duration::from_secs(45))
+        );
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.idle_drop "),
+            format!("mcp.idle_drop is 45 from {}", named.display())
+        );
+        let text = rows.join("\n");
+        assert!(!text.contains(&seat.display().to_string()), "{text}");
+    }
+
+    /// A set variable wins, and the file row says so.
+    /// A blank variable leaves the file in effect.
+    #[test]
+    fn the_row_cap_variable_overrides_the_file() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        let user = user_file(dir.path());
+        write_toml(
+            &user,
+            "[mcp]\nrow_cap = 250\nidle_drop = 30\norphan_idle = 90\n",
+        );
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "90") };
+        assert_eq!(crate::row_cap::row_cap(), 90);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "LJOS_MCP_ROW_CAP "),
+            "LJOS_MCP_ROW_CAP is 90 from LJOS_MCP_ROW_CAP"
+        );
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!(
+                "mcp.row_cap is 250 from {}; overridden by LJOS_MCP_ROW_CAP, 90 is in effect",
+                user.display()
+            )
+        );
+        assert!(rows.iter().all(|row| !row.contains("shadows")), "{rows:?}");
+
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "+300") };
+        assert_eq!(crate::row_cap::row_cap(), 4000);
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "LJOS_MCP_ROW_CAP "),
+            "LJOS_MCP_ROW_CAP is +300 from LJOS_MCP_ROW_CAP; ignored, 4000 is in effect"
+        );
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!(
+                "mcp.row_cap is 250 from {}; overridden by LJOS_MCP_ROW_CAP, 4000 is in effect",
+                user.display()
+            )
+        );
+
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "   ") };
+        assert_eq!(crate::row_cap::row_cap(), 250);
+        let rows = states(Some(dir.path()));
+        assert!(rows.iter().all(|row| !row.starts_with("LJOS_MCP_ROW_CAP ")));
+        assert_eq!(
+            row_starting(&rows, "mcp.row_cap "),
+            format!("mcp.row_cap is 250 from {}", user.display())
+        );
+
+        unsafe { std::env::set_var("LJOS_MCP_IDLE_DROP", "90") };
+        assert_eq!(
+            crate::idle_drop::drop_after(),
+            Some(std::time::Duration::from_secs(90))
+        );
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "LJOS_MCP_IDLE_DROP "),
+            "LJOS_MCP_IDLE_DROP is 90 from LJOS_MCP_IDLE_DROP"
+        );
+        assert_eq!(
+            row_starting(&rows, "mcp.idle_drop "),
+            format!(
+                "mcp.idle_drop is 30 from {}; overridden by LJOS_MCP_IDLE_DROP, 90s is in effect",
+                user.display()
+            )
+        );
+        unsafe { std::env::set_var("LJOS_MCP_IDLE_DROP", " ") };
+        assert_eq!(
+            crate::idle_drop::drop_after(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        let rows = states(Some(dir.path()));
+        assert!(rows
+            .iter()
+            .all(|row| !row.starts_with("LJOS_MCP_IDLE_DROP ")));
+        assert_eq!(
+            row_starting(&rows, "mcp.idle_drop "),
+            format!("mcp.idle_drop is 30 from {}", user.display())
+        );
+
+        unsafe { std::env::set_var("LJOS_MCP_ORPHAN_IDLE", "45") };
+        assert_eq!(
+            crate::idle_drop::orphan_after(),
+            Some(std::time::Duration::from_secs(45))
+        );
+        let rows = states(Some(dir.path()));
+        assert_eq!(
+            row_starting(&rows, "mcp.orphan_idle "),
+            format!(
+                "mcp.orphan_idle is 90 from {}; overridden by {}, 45s is in effect",
+                user.display(),
+                "LJOS_MCP_ORPHAN_IDLE"
+            )
+        );
+        unsafe { std::env::set_var("LJOS_MCP_ORPHAN_IDLE", " ") };
+        assert_eq!(
+            crate::idle_drop::orphan_after(),
+            Some(std::time::Duration::from_secs(90))
+        );
+        let rows = states(Some(dir.path()));
+        assert!(rows
+            .iter()
+            .all(|row| !row.starts_with("LJOS_MCP_ORPHAN_IDLE ")));
+        assert_eq!(
+            row_starting(&rows, "mcp.orphan_idle "),
+            format!("mcp.orphan_idle is 90 from {}", user.display())
+        );
+    }
+
+    /// Padded digits stay ignored when the reader does not trim.
+    /// A reader that trims still reports them as used.
+    #[test]
+    fn padded_values_follow_the_reader_that_does_not_trim() {
+        let _lock = crate::test_env_lock();
+        let _back = remember_dir();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        home_at(dir.path());
+        unsafe { std::env::set_var("LJOS_MCP_CALL_TTL_MS", " 5000 ") };
+        let ttl = crate::subagent::call_ttl_counted(Some(" 5000 "));
+        let crate::Counted::Ignored(ms) = ttl else {
+            panic!("{ttl:?}");
+        };
+        let rows = states(None);
+        let row = row_starting(&rows, "LJOS_MCP_CALL_TTL_MS ");
+        assert!(row.contains(" 5000 "), "{row}");
+        assert!(row.contains("ignored"), "{row}");
+        assert!(row.contains(&format!("{ms}ms")), "{row}");
+
+        unsafe { std::env::remove_var("LJOS_MCP_CALL_TTL_MS") };
+        unsafe { std::env::set_var("LJOS_PANEL_CONCURRENCY", " 4 ") };
+        let panel = crate::panel_counted(" 4 ");
+        let crate::Counted::Ignored(n) = panel else {
+            panic!("{panel:?}");
+        };
+        let rows = states(None);
+        let row = row_starting(&rows, "LJOS_PANEL_CONCURRENCY ");
+        assert!(row.contains(" 4 "), "{row}");
+        assert!(row.contains("ignored"), "{row}");
+        assert!(row.contains(&n.to_string()), "{row}");
+
+        unsafe { std::env::remove_var("LJOS_PANEL_CONCURRENCY") };
+        unsafe { std::env::set_var("LJOS_MAX_PARALLEL", " 2 ") };
+        let parallel = crate::parallel_counted(" 2 ");
+        let crate::Counted::Ignored(n) = parallel else {
+            panic!("{parallel:?}");
+        };
+        let rows = states(None);
+        let row = row_starting(&rows, "LJOS_MAX_PARALLEL ");
+        assert!(row.contains(" 2 "), "{row}");
+        assert!(row.contains("ignored"), "{row}");
+        assert!(row.contains(&n.to_string()), "{row}");
+
+        unsafe { std::env::remove_var("LJOS_MAX_PARALLEL") };
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", " 300 ") };
+        assert_eq!(crate::row_cap::row_cap(), 300);
+        assert_eq!(
+            row_starting(&states(None), "LJOS_MCP_ROW_CAP "),
+            "LJOS_MCP_ROW_CAP is 300 from LJOS_MCP_ROW_CAP"
+        );
+        unsafe { std::env::remove_var("LJOS_MCP_ROW_CAP") };
+        unsafe { std::env::set_var("LJOS_CALL_TIMEOUT", " 30 ") };
+        assert_eq!(
+            row_starting(&states(None), "LJOS_CALL_TIMEOUT "),
+            "LJOS_CALL_TIMEOUT is 30 from LJOS_CALL_TIMEOUT"
+        );
+        unsafe { std::env::remove_var("LJOS_CALL_TIMEOUT") };
+        unsafe { std::env::set_var("LJOS_ATOM_NOW_MS", "abc") };
+        assert_eq!(
+            row_starting(&states(None), "LJOS_ATOM_NOW_MS "),
+            "LJOS_ATOM_NOW_MS is abc from LJOS_ATOM_NOW_MS; ignored, 400ms is in effect"
+        );
+        unsafe { std::env::set_var("LJOS_ATOM_NOW_MS", "0") };
+        assert!(row_starting(&states(None), "LJOS_ATOM_NOW_MS ")
+            .contains("ignored, 400ms is in effect"));
+        unsafe { std::env::set_var("LJOS_ATOM_NOW_MS", " 250 ") };
+        assert_eq!(
+            row_starting(&states(None), "LJOS_ATOM_NOW_MS "),
+            "LJOS_ATOM_NOW_MS is 250 from LJOS_ATOM_NOW_MS"
+        );
     }
 
     fn names_in(text: &str) -> Vec<&str> {

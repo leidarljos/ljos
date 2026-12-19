@@ -5478,11 +5478,15 @@ fn note_commit(root: &Path, commit: &str, fetched: bool) -> String {
 /// has the commit: `LJOS_INBOX_SYNC_WAIT` seconds, else 30. `0` fetches
 /// once.
 fn inbox_sync_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_INBOX_SYNC_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        inbox_sync_counted(std::env::var("LJOS_INBOX_SYNC_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_INBOX_SYNC_WAIT` as seconds. Other text stays at 30. `0` is kept.
+#[must_use]
+pub(crate) fn inbox_sync_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, 30)
 }
 
 /// [`catch_up`] every root until one has `commit` on a remote ref, or

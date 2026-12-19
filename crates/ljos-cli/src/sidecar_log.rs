@@ -126,20 +126,33 @@ pub fn is_log_mode() -> bool {
 /// flush. `0` disables the time trigger.
 #[must_use]
 pub fn flush_interval_secs() -> u64 {
-    std::env::var("LJOS_TRACKER_GIT_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_FLUSH_INTERVAL_SECS)
+    flush_interval_counted(
+        std::env::var("LJOS_TRACKER_GIT_INTERVAL_SECS")
+            .ok()
+            .as_deref(),
+    )
+    .value()
+}
+
+/// `LJOS_TRACKER_GIT_INTERVAL_SECS` as seconds. Other text stays at the default.
+/// `0` is kept.
+#[must_use]
+pub(crate) fn flush_interval_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, DEFAULT_FLUSH_INTERVAL_SECS)
 }
 
 /// Number of unflushed writes that trigger an async git flush. `0` disables
 /// the write-count trigger.
 #[must_use]
 pub fn flush_max_writes() -> u64 {
-    std::env::var("LJOS_TRACKER_GIT_MAX_WRITES")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_FLUSH_MAX_WRITES)
+    flush_writes_counted(std::env::var("LJOS_TRACKER_GIT_MAX_WRITES").ok().as_deref()).value()
+}
+
+/// `LJOS_TRACKER_GIT_MAX_WRITES` as a count. Other text stays at the default.
+/// `0` is kept.
+#[must_use]
+pub(crate) fn flush_writes_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, DEFAULT_FLUSH_MAX_WRITES)
 }
 
 /// Whether periodic flushes push after committing (`LJOS_TRACKER_GIT_PUSH`,

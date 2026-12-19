@@ -175,12 +175,13 @@ impl Fail {
 }
 
 fn call_timeout() -> Duration {
-    let secs = std::env::var("LJOS_MESH_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(WAIT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(mesh_wait_counted(std::env::var("LJOS_MESH_WAIT").ok().as_deref()).value())
+}
+
+/// `LJOS_MESH_WAIT` as seconds. Zero and other text stay at [`WAIT_SECS`].
+#[must_use]
+pub(crate) fn mesh_wait_counted(raw: Option<&str>) -> crate::Counted {
+    crate::positive_u64(raw, WAIT_SECS)
 }
 
 fn timed_out(err: &anyhow::Error) -> bool {
@@ -608,16 +609,43 @@ fn system_hostname() -> Result<String> {
 }
 
 fn socks_port_of(args: &UpArgs) -> u16 {
-    args.socks_port
-        .filter(|p| *p > 0)
-        .or_else(|| {
-            std::env::var("LJOS_MESH_SOCKS_PORT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .filter(|p| *p > 0)
-        })
-        .or_else(|| load().ok().map(|c| c.ports.socks).filter(|p| *p > 0))
-        .unwrap_or(SOCKS_PORT)
+    if let Some(port) = args.socks_port.filter(|p| *p > 0) {
+        return port;
+    }
+    let raw = std::env::var("LJOS_MESH_SOCKS_PORT").ok();
+    u16::try_from(socks_resolve(raw.as_deref()).value()).unwrap_or(SOCKS_PORT)
+}
+
+/// `LJOS_MESH_SOCKS_PORT`, else a `ports.socks` above zero, else [`SOCKS_PORT`].
+/// Zero and other text are not a port. The file is read only when `raw`
+/// is not a port, which is when [`socks_port_of`] reads it.
+#[must_use]
+pub(crate) fn socks_counted(raw: &str) -> crate::Counted {
+    socks_resolve(Some(raw))
+}
+
+fn socks_resolve(raw: Option<&str>) -> crate::Counted {
+    if raw
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .is_some_and(|port| port > 0)
+    {
+        return socks_from(raw, None);
+    }
+    let file = load().ok().map(|config| config.ports.socks);
+    socks_from(raw, file)
+}
+
+fn socks_from(raw: Option<&str>, file_port: Option<u16>) -> crate::Counted {
+    if let Some(port) = raw
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        return crate::Counted::Used(u64::from(port));
+    }
+    if let Some(port) = file_port.filter(|port| *port > 0) {
+        return crate::Counted::Ignored(u64::from(port));
+    }
+    crate::Counted::Ignored(u64::from(SOCKS_PORT))
 }
 
 fn shields_up_of(args: &UpArgs) -> bool {

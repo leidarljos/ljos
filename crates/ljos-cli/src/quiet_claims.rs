@@ -181,13 +181,23 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
 /// or not a count of days.
 #[must_use]
 pub fn stale_days_from_env() -> i64 {
-    std::env::var("LJOS_STALE_DAYS")
-        .ok()
-        .map(|raw| raw.trim().to_string())
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| raw.parse().ok())
-        .filter(|days: &i64| *days >= 0)
+    i64::try_from(stale_days_counted(std::env::var("LJOS_STALE_DAYS").ok().as_deref()).value())
         .unwrap_or(DEFAULT_STALE_DAYS)
+}
+
+/// `LJOS_STALE_DAYS` as a count of days. A negative number and other text
+/// stay at [`DEFAULT_STALE_DAYS`]. `0` is kept.
+#[must_use]
+pub(crate) fn stale_days_counted(raw: Option<&str>) -> crate::Counted {
+    let fallback = u64::try_from(DEFAULT_STALE_DAYS).unwrap_or(7);
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<i64>().ok())
+    {
+        Some(days) if days >= 0 => crate::Counted::Used(u64::try_from(days).unwrap_or(u64::MAX)),
+        _ => crate::Counted::Ignored(fallback),
+    }
 }
 
 fn load_tracker() -> Result<Vec<IssueRec>> {
