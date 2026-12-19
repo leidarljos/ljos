@@ -5404,6 +5404,10 @@ fn collect_claimed_seats(dir: &Path, seats: &mut std::collections::BTreeSet<Stri
 /// ljos wrote as the holder names no seat and is left out.
 fn insert_claimed_seat(seats: &mut std::collections::BTreeSet<String>, raw: &str) {
     let (seat, _) = holder_parts(raw);
+    // A claim under `SEAT-HASH` counts as `SEAT`. The hash is the session,
+    // and storing the whole name would make the next call look like a
+    // different roster seat.
+    let seat = fold_session_hash(&seat);
     if mail::named_seat(&seat) {
         insert_known_seat(seats, &seat);
     }
@@ -5446,6 +5450,17 @@ fn insert_known_seat(seats: &mut std::collections::BTreeSet<String>, raw: &str) 
 pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     load_seat_env();
     let from_call = match arg {
+        Some(raw) if raw.contains('@') => {
+            let (head, tag, scope) = split_holder_parts(raw).map_err(anyhow::Error::msg)?;
+            if scope.is_some() {
+                bail!("invalid seat name {raw:?}: claim scope is not part of a seat name");
+            }
+            let base = validate_seat_name(head).map_err(anyhow::Error::msg)?;
+            match tag {
+                Some(t) => Some(format!("{base}@{t}")),
+                None => Some(base),
+            }
+        }
         Some(raw) => Some(validate_seat_name(raw).map_err(anyhow::Error::msg)?),
         None => None,
     };
@@ -5477,10 +5492,41 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     if slug_source.is_empty() || omitted_actor_name(slug_source) {
         return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
     }
-    let named_slug = canonical_seat_name(&raw);
-    if named_slug.is_empty() || named_slug == "runner" || omitted_actor_name(&named_slug) {
+    let full_slug = canonical_seat_name(&raw);
+    if full_slug.is_empty() || full_slug == "runner" || omitted_actor_name(&full_slug) {
         return Ok(distinguish_harness_session(seat_resolve::unresolved_seat()));
     }
+    // `<seat>-<hash>` and `<seat>@<hash>` are that seat plus an optional
+    // session hash. The hash is kept on the holder. A roster entry of the
+    // whole name stays that seat, so two configured names are not merged.
+    // Historical claim holders still peel a hash when the configured roster
+    // does not name the whole string. An unknown name stays itself: a write
+    // no longer has to be listed.
+    let configured = tracker_roster();
+    let known = if configured.contains(&full_slug) {
+        configured.clone()
+    } else {
+        tracker_known_seats()
+    };
+    let at_hash = at_session_tag(&raw);
+    let (named_slug, passed_hash) = if configured.contains(&full_slug) {
+        (full_slug.clone(), at_hash.clone())
+    } else if let Some(base) = session_hash_base(&full_slug, &configured).or_else(|| {
+        if known.contains(&full_slug) {
+            None
+        } else {
+            session_hash_base(&full_slug, &known)
+        }
+    }) {
+        let tag = full_slug
+            .strip_prefix(&base)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .filter(|tag| unique_hash_tag(&base, tag))
+            .map(str::to_string);
+        (base, tag.or(at_hash))
+    } else {
+        (full_slug, at_hash)
+    };
     let slug = if let Some(seat) = listed_harness_seat(&named_slug) {
         bookkeep::log_line(&format!(
             "note: the roster lists no seat {named_slug}; sitting {seat} for that harness"
@@ -5491,7 +5537,10 @@ pub fn resolve_call_seat(arg: Option<&str>) -> Result<Seat> {
     };
     let (holder, source) = match session_holder(&slug) {
         Some((holder, keys)) => (holder, format!("{rule}; session {keys}")),
-        None => (slug.clone(), rule.to_string()),
+        None => match passed_hash.as_deref() {
+            Some(tag) => (format!("{slug}@{tag}"), format!("{rule}; session {tag}")),
+            None => (slug.clone(), rule.to_string()),
+        },
     };
     Ok(distinguish_harness_session(Seat {
         seat: slug,
@@ -5573,6 +5622,119 @@ fn family_key(name: &str) -> Option<&'static str> {
         "gemini" => Some("gemini"),
         _ => None,
     }
+}
+
+/// A 10-character session hash: base 36, and either a digit or the tag of
+/// a harness session (`cursor-abcdefghij`). A word such as `production`
+/// or `laptop` is not a hash, and `eessi-bot` stays a different seat.
+fn unique_hash_tag(seat: &str, tag: &str) -> bool {
+    if hash_head_protected(seat)
+        || tag.len() != 10
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if tag.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    split_session_seat(&format!("{seat}-{tag}"))
+        .is_some_and(|(family, got)| got == tag && family == seat)
+}
+
+fn hash_head_protected(head: &str) -> bool {
+    head.is_empty()
+        || head == "run"
+        || head.starts_with("run-")
+        || head == "judge"
+        || head.starts_with("judge-")
+        || head.starts_with("judge:")
+        || head.starts_with("sand-sub")
+        || head.ends_with("sand-subagent")
+}
+
+/// `slug` with one unique session hash removed, when `known` contains the
+/// seat and not the whole name. The longest known seat wins, so
+/// `saddle-review-<hash>` is `saddle-review` when both `saddle` and
+/// `saddle-review` are listed.
+fn session_hash_base(slug: &str, known: &std::collections::BTreeSet<String>) -> Option<String> {
+    if known.contains(slug) {
+        return None;
+    }
+    let mut best: Option<&str> = None;
+    for seat in known {
+        let Some(rest) = slug.strip_prefix(seat.as_str()) else {
+            continue;
+        };
+        let Some(tag) = rest.strip_prefix('-') else {
+            continue;
+        };
+        if !unique_hash_tag(seat, tag) {
+            continue;
+        }
+        if best.is_none_or(|have| seat.len() > have.len()) {
+            best = Some(seat.as_str());
+        }
+    }
+    best.map(str::to_string)
+}
+
+/// The `@` session hash on `raw`, when it has the shape [`unique_hash_tag`]
+/// accepts. A short conversation tag is left off the holder, as before.
+fn at_session_tag(raw: &str) -> Option<String> {
+    let (body, _) = split_claim_scope(raw.trim());
+    let (seat, tag) = holder_parts(body);
+    let tag = tag?;
+    let seat = seat_slug(&seat);
+    unique_hash_tag(&seat, &tag).then_some(tag)
+}
+
+/// `SEAT-HASH` as `SEAT`, for a claim that should not create a second seat.
+fn fold_session_hash(slug: &str) -> String {
+    let Some((head, tag)) = slug.rsplit_once('-') else {
+        return slug.to_string();
+    };
+    if unique_hash_tag(head, tag) {
+        head.to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+/// `assignee` when it is `seat` plus a session hash, written `seat@hash`.
+/// A configured seat of the whole name is not rewritten.
+fn session_holder_form(assignee: &str, seat: &str) -> Option<String> {
+    let assignee_slug = canonical_seat_name(assignee);
+    let seat_slug = canonical_seat_name(seat);
+    if assignee_slug == seat_slug {
+        return None;
+    }
+    let mut known = tracker_roster();
+    if known.contains(&assignee_slug) {
+        return None;
+    }
+    known.insert(seat_slug.clone());
+    let base = session_hash_base(&assignee_slug, &known)?;
+    if base != seat_slug {
+        return None;
+    }
+    let tag = assignee_slug.strip_prefix(&base)?.strip_prefix('-')?;
+    unique_hash_tag(&base, tag).then(|| format!("{base}@{tag}"))
+}
+
+/// The name to store or match in `known`. A known session name stays. A
+/// hash suffix of a known seat becomes that seat. Anything else is unchanged.
+pub(crate) fn seat_alias_in(name: &str, known: &std::collections::BTreeSet<String>) -> String {
+    let slug = canonical_seat_name(name);
+    if known.contains(name) || known.contains(&slug) {
+        return if known.contains(&slug) {
+            slug
+        } else {
+            name.to_string()
+        };
+    }
+    session_hash_base(&slug, known).unwrap_or_else(|| name.to_string())
 }
 
 /// `family` and the tag when `name` is a session seat.
@@ -6128,6 +6290,9 @@ pub fn write_assignee(
         bail!("{verb}: {why}");
     }
     let slug = canonical_seat_name(&assignee);
+    if let Some(form) = session_holder_form(&assignee, &checked.seat) {
+        return Ok(form);
+    }
     if same_holder(&assignee, &checked.holder) || slug == canonical_seat_name(&checked.seat) {
         return Ok(assignee);
     }
@@ -6624,7 +6789,7 @@ pub fn same_seat(held: &str, holder: &str, known: &std::collections::BTreeSet<St
             && name
                 .strip_prefix(seat)
                 .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|tag| pid_shaped(seat, tag))
+                .is_some_and(|tag| pid_shaped(seat, tag) || unique_hash_tag(seat, tag))
     };
     suffixed(&seat_a, &seat_b) || suffixed(&seat_b, &seat_a)
 }
@@ -6643,6 +6808,12 @@ pub fn same_seat_here(held: &str, holder: &str) -> bool {
         return true;
     }
     same_seat(held, holder, &tracker_known_seats())
+}
+
+/// Whether `held` and `seat` name one roster seat, including a session
+/// hash glued on with `-` or carried as `@`.
+fn acting_seat(held: &str, seat: &str) -> bool {
+    held == seat || same_seat_here(held, seat)
 }
 
 /// Whether `held` (the tracker's `claimed_by`) and `assignee` (the
@@ -8314,14 +8485,11 @@ fn write_grok_hooks(dry: bool) -> Result<Step> {
             ok: true,
         });
     }
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(&dest, grok_hooks_json_beside(&ljos_path()?, &claude))?;
+    crate::publish(
+        &dest,
+        crate::Content::Bytes(grok_hooks_json_beside(&ljos_path()?, &claude).as_bytes()),
+        crate::Mode::Exactly(0o644),
+    )?;
     let left = claude_seat_events(&claude);
     Ok(Step {
         what: "hook".into(),
@@ -17867,7 +18035,9 @@ fn search_direct_retry(query: &str, limit: u32) -> Result<Vec<Hit>> {
                     || is_reported_busy(&err)
                     || is_read_shed(&err) =>
             {
-                let left = wait_budget.saturating_sub(started.elapsed());
+                // `search_busy_wait` is the ceiling. The call deadline, and
+                // an armed tool bound, are shorter and already in `retry_slice`.
+                let left = search_call::retry_slice(wait_budget, started.elapsed());
                 if left < std::time::Duration::from_millis(1) {
                     return Err(err);
                 }
@@ -23155,7 +23325,8 @@ pub const DEFAULT_SEARCH_BUSY_WAIT_SECS: u64 = 2;
 /// `0` does not wait. A `Retry-After` or a JSON `retry_ms` sets one pause
 /// when it is longer than the growing pause and still inside this bound.
 /// A remember whose hint is longer keeps the growing pause. The sum of
-/// the pauses stops at this bound, and at [`call_deadline::timeout`].
+/// the pauses stops at this bound, and sooner at [`search_call::left`]:
+/// the call deadline, or the tool bound when a tool call is armed.
 #[must_use]
 pub fn search_busy_wait() -> std::time::Duration {
     let secs = std::env::var("LJOS_SEARCH_BUSY_WAIT")
@@ -27008,9 +27179,9 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
         }
         match post_queued_lesson(&client, note) {
             Ok(body) if returned_atom_is_other(note, &body) => {
-                let line = other_atom_line(&body);
-                say!("{line}");
-                note_queue::Sent::Wait(line)
+                // One line, from the drain summary. Saying it here as well
+                // printed the id on every git ref update while the row cooled.
+                note_queue::Sent::Wait(other_atom_line(&body))
             }
             Ok(body) => note_queue::Sent::Kept(body["id"].as_str().unwrap_or("?").to_string()),
             Err(e) if existing_atom_id(&e).is_some() => {
@@ -27248,7 +27419,7 @@ fn atom_stored_seat(atom: &Value) -> String {
 /// can already list ids the queued row did not name, and it does not set
 /// `duplicate`. An empty queued list matches that pack-owned list. A row
 /// that names an id the stored atom lacks is a different lesson. Order does
-/// not matter.
+/// not matter. Extra ids the writer closed are still this lesson.
 fn queued_supersedes_fit(note: &note_queue::Queued, atom: &Value) -> bool {
     let stored = atom_supersedes(atom);
     note.supersedes
@@ -27295,7 +27466,8 @@ fn queued_row_is_atom(note: &note_queue::Queued, atom: &Value) -> bool {
     if note.body.is_object() {
         let want = note.body["set"].as_str().unwrap_or("").trim();
         let got = atom["set"].as_str().unwrap_or("").trim();
-        if want != got {
+        // The writer stores a set name in its lower-case form.
+        if !want.eq_ignore_ascii_case(got) {
             return false;
         }
     }
@@ -38855,39 +39027,76 @@ fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
 /// stays on disk and the commit is refused, so the row is a warning that
 /// names the two commands. A git that cannot be asked leaves the row out.
 fn git_identity_row() -> Option<Habitat> {
-    let dir = git_identity_dir();
-    for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
-        let mut cmd = git_at(&dir);
-        cmd.args(["var", var]).stdin(std::process::Stdio::null());
-        git_hooks::hook_child_env(&mut cmd);
-        if let Err(why) = seat_git_child(&mut cmd) {
-            return Some(Habitat {
-                name: "git identity",
-                state: format!("{why}, so tracker writes stay uncommitted"),
-                ok: false,
-            });
-        }
-        let out = bounded_output(&mut cmd).ok()?;
+    git_identity_at(&git_identity_dir())
+}
+
+fn git_identity_ok() -> Habitat {
+    Habitat {
+        name: "git identity",
+        state: "git names the author of a tracker commit".into(),
+        ok: true,
+    }
+}
+
+fn git_identity_missing() -> Habitat {
+    Habitat {
+        name: "git identity",
+        state: format!(
+            "git has no author for a commit, so tracker writes stay uncommitted. \
+             Set one with {GIT_IDENTITY_FIX}"
+        ),
+        ok: false,
+    }
+}
+
+/// Author and committer for a tracker commit in `dir`.
+///
+/// The config files answer when they name both and include nothing that
+/// could change them, so doctor does not start git. Otherwise the two
+/// `git var` checks run together. A malformed identity environment is
+/// still reported before either check.
+fn git_identity_at(dir: &Path) -> Option<Habitat> {
+    let mut author = match git_identity_cmd(dir, "GIT_AUTHOR_IDENT") {
+        Ok(cmd) => cmd,
+        Err(row) => return Some(row),
+    };
+    if git_identity::files_name_identity(dir) {
+        return Some(git_identity_ok());
+    }
+    let mut committer = match git_identity_cmd(dir, "GIT_COMMITTER_IDENT") {
+        Ok(cmd) => cmd,
+        Err(row) => return Some(row),
+    };
+    let (author, committer) = std::thread::scope(|scope| {
+        let author = scope.spawn(|| bounded_output(&mut author));
+        let committer = scope.spawn(|| bounded_output(&mut committer));
+        (author.join(), committer.join())
+    });
+    for out in [author, committer] {
+        let out = out.ok()?.ok()?;
         if out.status.success() {
             continue;
         }
         if !git_names_no_author(&String::from_utf8_lossy(&out.stderr)) {
             return None;
         }
-        return Some(Habitat {
+        return Some(git_identity_missing());
+    }
+    Some(git_identity_ok())
+}
+
+fn git_identity_cmd(dir: &Path, var: &str) -> std::result::Result<std::process::Command, Habitat> {
+    let mut cmd = git_at(dir);
+    cmd.args(["var", var]).stdin(std::process::Stdio::null());
+    git_hooks::hook_child_env(&mut cmd);
+    if let Err(why) = seat_git_child(&mut cmd) {
+        return Err(Habitat {
             name: "git identity",
-            state: format!(
-                "git has no author for a commit, so tracker writes stay uncommitted. \
-                 Set one with {GIT_IDENTITY_FIX}"
-            ),
+            state: format!("{why}, so tracker writes stay uncommitted"),
             ok: false,
         });
     }
-    Some(Habitat {
-        name: "git identity",
-        state: "git names the author of a tracker commit".into(),
-        ok: true,
-    })
+    Ok(cmd)
 }
 
 /// The directory a tracker commit runs in: the tracker root when it is a
@@ -40319,6 +40528,11 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
             ok: true,
         },
     );
+    // This machine's ballot key against the tracker pin. A mismatch names
+    // the seat and the machine. The pin file is not written here.
+    if let Some(row) = ballot_sig::seat_signing_habitat_for(&seat_name()) {
+        doctor_push(&mut out, row);
+    }
     if host_lacks_person_check() {
         doctor_push(&mut out, person_absent_row());
     }
@@ -40787,10 +41001,7 @@ pub fn tracker_state(identity: &str, source: &str) -> (String, bool) {
     } else if !path.is_dir() {
         Some(missing_root_fix(path, prefix, source))
     } else if !path.join(prefix).is_dir() {
-        Some(format!(
-            "no prefix directory under the root. `mkdir -p {}` creates it",
-            path.join(prefix).display()
-        ))
+        Some(prefix_fix(&path.join(prefix)))
     } else {
         tracker_not_writable(path, prefix)
     };
@@ -40824,9 +41035,20 @@ pub fn tracker_state(identity: &str, source: &str) -> (String, bool) {
 /// root, the line names the file.
 fn missing_root_fix(root: &Path, prefix: &str, source: &str) -> String {
     let made = root.join(prefix);
+    let blocked = std::fs::symlink_metadata(root).is_ok();
     if source == "seat config or working directory" {
         if let Some(cfg) = tracker_place::config_path() {
             if tracker_place::configured().as_deref() == Some(root) {
+                if blocked {
+                    return format!(
+                        "{} names {}, which is not a directory. Move it aside with `mv {} {}`, then `mkdir -p {}` creates it",
+                        cfg.display(),
+                        root.display(),
+                        root.display(),
+                        aside_path(root).display(),
+                        made.display()
+                    );
+                }
                 return format!(
                     "{} names {}, which is not a directory. `mkdir -p {}` creates it",
                     cfg.display(),
@@ -40836,10 +41058,46 @@ fn missing_root_fix(root: &Path, prefix: &str, source: &str) -> String {
             }
         }
     }
+    if blocked {
+        return format!(
+            "root is not a directory. Move {} aside with `mv {} {}`, then `mkdir -p {}` creates it",
+            root.display(),
+            root.display(),
+            aside_path(root).display(),
+            made.display()
+        );
+    }
     format!(
         "root is not a directory. `mkdir -p {}` creates it",
         made.display()
     )
+}
+
+/// A prefix path that is not a directory. A file or a symlink already at
+/// that name makes `mkdir -p` fail, so the line says to move it aside.
+fn prefix_fix(made: &Path) -> String {
+    if std::fs::symlink_metadata(made).is_ok() {
+        format!(
+            "no prefix directory under the root. {} is not a directory. Move it aside with `mv {} {}`, then `mkdir -p {}` creates it",
+            made.display(),
+            made.display(),
+            aside_path(made).display(),
+            made.display()
+        )
+    } else {
+        format!(
+            "no prefix directory under the root. `mkdir -p {}` creates it",
+            made.display()
+        )
+    }
+}
+
+fn aside_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("path");
+    path.with_file_name(format!("{name}.off"))
 }
 
 /// The first of the tracker root and its prefix that this account cannot
@@ -40937,6 +41195,11 @@ fn tracker_uncommitted(root: &Path) -> Option<String> {
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return None;
     }
+    // A parent checkout is not this tracker. Asking git would walk up to
+    // it and report that repository's edits.
+    if !tracker_git_dir(root) {
+        return None;
+    }
     let status = git_ok_stdout(
         root,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
@@ -40977,6 +41240,12 @@ fn git_ok_stdout(dir: &Path, args: &[&str]) -> Option<String> {
 /// `origin/HEAD`. Absent when the root is not a git checkout, or has no
 /// remote the doctor can count against.
 pub(crate) fn tracker_upstream(root: &Path) -> Option<String> {
+    // The tracker checkout has its own `.git`. Without that, `git -C`
+    // walks up to a parent repository and the doctor reports that
+    // repository's unpushed commits.
+    if !tracker_git_dir(root) {
+        return None;
+    }
     let inside = git_ok_stdout(root, &["rev-parse", "--is-inside-work-tree"])?;
     if inside.trim() != "true" {
         return None;
@@ -40996,6 +41265,112 @@ pub(crate) fn tracker_upstream(root: &Path) -> Option<String> {
         }
     }
     git_ok_stdout(root, &["rev-parse", "--verify", "origin/HEAD"]).map(|_| "origin/HEAD".into())
+}
+
+/// Whether `root` is its own git checkout. A symlink or a gitdir file counts.
+/// A missing `.git` does not, even when a parent directory is a checkout.
+fn tracker_git_dir(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join(".git")).is_ok()
+}
+
+#[cfg(test)]
+mod doctor_fast_tests {
+    use super::*;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = crate::program("git")
+            .unwrap()
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_nested_tracker_does_not_inherit_the_parent_checkout() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("repo");
+        std::fs::create_dir_all(&parent).unwrap();
+        git(&parent, &["init", "-q", "-b", "develop"]);
+        git(&parent, &["commit", "--allow-empty", "-m", "init"]);
+        git(&parent, &["config", "remote.origin.url", "/dev/null"]);
+        git(
+            &parent,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git(
+            &parent,
+            &["update-ref", "refs/remotes/origin/develop", "HEAD"],
+        );
+        git(&parent, &["config", "branch.develop.remote", "origin"]);
+        git(
+            &parent,
+            &["config", "branch.develop.merge", "refs/heads/develop"],
+        );
+        git(&parent, &["commit", "--allow-empty", "-m", "ahead"]);
+        let child = parent.join("tracker");
+        std::fs::create_dir_all(child.join("Software")).unwrap();
+        assert!(tracker_upstream(&child).is_none());
+        let id = format!("vissue 0.1\nroot={}\nprefix=Software\n", child.display());
+        let (state, ok) = tracker_state(&id, "cwd");
+        assert!(ok, "{state}");
+        assert!(!state.contains("unpushed"), "{state}");
+        assert!(tracker_upstream(&parent).is_some());
+    }
+
+    #[test]
+    fn a_file_at_the_prefix_names_the_move() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture file")]
+        std::fs::write(root.join("Software"), "not a directory\n").unwrap();
+        let id = format!("vissue 0.1\nroot={}\nprefix=Software\n", root.display());
+        let (state, ok) = tracker_state(&id, "cwd");
+        assert!(!ok, "{state}");
+        assert!(state.contains("Move it aside"), "{state}");
+        assert!(state.contains("no prefix directory"), "{state}");
+        assert!(state.contains(".off"), "{state}");
+    }
+
+    #[test]
+    fn a_plain_git_identity_does_not_run_git() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("gitconfig");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture gitconfig")]
+        std::fs::write(&global, "[user]\n\tname = Ada\n\temail = ada@example.com\n").unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let mark = dir.path().join("ran");
+        crate::install_executable(
+            &bin.join("git"),
+            format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        });
+        let row = git_identity_at(dir.path()).expect("identity");
+        assert!(row.ok, "{}", row.state);
+        assert!(!mark.exists(), "git ran for a plain identity");
+    }
 }
 
 /// Whether a pid is running; a leftover `tracker-push-<pid>.log` names one.
@@ -41880,6 +42255,11 @@ pub fn doctor_word(row: &Habitat) -> &'static str {
     }
     // Two ljos binaries differ. The row is a label. The seat still starts.
     if row.name == "version skew" {
+        return "warn";
+    }
+    // The note still lands. The row names the machine and the pin, and
+    // the seat still starts.
+    if row.name == "seat signing key" && !row.ok {
         return "warn";
     }
     if row.ok && row.name == "mcp" && row.state.starts_with("warning:") {
@@ -45967,7 +46347,7 @@ pub fn assist_note_line(issue: &str) -> Option<String> {
     } else {
         holder_seat.as_str()
     };
-    if holder_seat == seat {
+    if acting_seat(holder_seat, &seat) {
         return None;
     }
     Some(format!(
@@ -45977,7 +46357,7 @@ pub fn assist_note_line(issue: &str) -> Option<String> {
 
 /// [`assist_note_line`] for one hold record and this seat's name.
 fn assist_line(issue: &str, hold: &Hold, seat: &str) -> Option<String> {
-    (hold.seat != seat).then(|| {
+    (!acting_seat(&hold.seat, seat)).then(|| {
         format!(
             "{} holds {issue} (since {}). This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {} TEXT` reaches the holder now\n",
             hold.seat, hold.since_when(), hold.seat
@@ -46212,7 +46592,7 @@ pub fn claim(node: &str, assignee: &str) -> Result<String> {
                         // holder without a bare-vs-tagged or conversation
                         // conflict.
                         Some(h)
-                            if h.seat == seat_name()
+                            if acting_seat(&h.seat, &seat_name())
                                 && (!hold_alive(&h)
                                     || live_same_holder_takeover_allowed(
                                         &holder, &h, assignee,
@@ -46245,7 +46625,7 @@ pub fn claim(node: &str, assignee: &str) -> Result<String> {
                         // already has rather than filing a child of its own
                         // ticket for itself.
                         Some(h)
-                            if h.seat == seat_name()
+                            if acting_seat(&h.seat, &seat_name())
                                 && hold_alive(&h)
                                 && cursor_conversation().is_some_and(|c| subagent_id(&c))
                                 && hold_line(&holder, 8).is_some_and(|c| subagent_id(&c)) =>
@@ -46264,7 +46644,7 @@ pub fn claim(node: &str, assignee: &str) -> Result<String> {
                             )
                         }
                         Some(h)
-                            if h.seat == seat_name()
+                            if acting_seat(&h.seat, &seat_name())
                                 && hold_alive(&h)
                                 && cursor_conversation().is_some_and(|c| subagent_id(&c))
                                 && is_sole_or_ancestor_parent_hold(node, &h.seat, h.pid) =>
@@ -55509,9 +55889,17 @@ fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Resu
             ),
         ));
     }
+    let roster = tracker_roster();
+    let fold_seat = |name: &str| {
+        let slug = canonical_seat_name(name);
+        if roster.contains(&slug) {
+            return slug;
+        }
+        session_hash_base(&slug, &roster).unwrap_or(slug)
+    };
     let mut voters = std::collections::BTreeSet::new();
     for (agent, _) in &votes {
-        let voter = holder_parts(agent).0;
+        let voter = fold_seat(&holder_parts(agent).0);
         if !voter.is_empty() {
             voters.insert(voter);
         }
@@ -55528,13 +55916,13 @@ fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Resu
     }
     if quorum >= 2 {
         let closing_holder = holder_parts(closing_seat).0;
-        let closing_canon = canonical_seat_name(closing_seat);
+        let closing_canon = fold_seat(closing_seat);
         let has_other_voter = voters.iter().any(|voter| {
             let same_holder =
                 !closing_holder.is_empty() && voter.as_str() == closing_holder.as_str();
             let same_canon = !voter.starts_with("judge:")
                 && !closing_canon.is_empty()
-                && canonical_seat_name(voter) == closing_canon;
+                && voter == &closing_canon;
             !same_holder && !same_canon
         });
         if !has_other_voter {
@@ -64557,7 +64945,7 @@ fn recorded_own(id: &str) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(id)
         .cloned();
-    writer.is_some_and(|seat| !seat.is_empty() && seat == seat_name())
+    writer.is_some_and(|seat| !seat.is_empty() && acting_seat(&seat, &seat_name()))
 }
 
 /// Record the seat that wrote `atom` (`source.seat`). Comparing against
@@ -88670,6 +89058,112 @@ Body.\n",
         }
     }
 
+    /// `cursor-nrfrlk4f2u` is the roster seat `cursor` plus a session hash.
+    /// A configured seat of the whole name stays itself. A word glued on
+    /// with `-` is not a hash, and `eessi-bot` is not `eessi`.
+    #[test]
+    fn a_session_hash_is_the_roster_seat_and_the_holder_keeps_it() {
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture vissue.toml")]
+        std::fs::write(
+            dir.path().join("vissue.toml"),
+            "\
+[seats.cursor]
+[seats.saddle]
+[seats.saddle-review]
+[seats.eessi]
+[seats.eessi-bot]
+",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", dir.path());
+            std::env::set_var("ISSUE_ROOT", dir.path());
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("LJOS_SEAT");
+            std::env::remove_var("VISSUE_AGENT");
+        }
+        let hash = "nrfrlk4f2u";
+        let seat = resolve_call_seat(Some(&format!("cursor-{hash}"))).unwrap();
+        assert_eq!(seat.seat, "cursor", "{seat:?}");
+        assert_eq!(seat.holder, format!("cursor@{hash}"), "{seat:?}");
+        registered_seat(&format!("cursor-{hash}")).unwrap();
+        let at = resolve_call_seat(Some(&format!("saddle@{hash}"))).unwrap();
+        assert_eq!(at.seat, "saddle", "{at:?}");
+        assert_eq!(at.holder, format!("saddle@{hash}"), "{at:?}");
+        let review = resolve_call_seat(Some(&format!("saddle-review-{hash}"))).unwrap();
+        assert_eq!(review.seat, "saddle-review", "{review:?}");
+        assert_eq!(review.holder, format!("saddle-review@{hash}"), "{review:?}");
+        let checked = Seat {
+            seat: "saddle".to_string(),
+            holder: format!("saddle@{hash}"),
+            source: "test".to_string(),
+        };
+        assert_eq!(
+            write_assignee("note", &checked, format!("saddle-{hash}"), false).unwrap(),
+            format!("saddle@{hash}")
+        );
+        let distinct = resolve_call_seat(Some("eessi-bot")).unwrap();
+        assert_eq!(distinct.seat, "eessi-bot", "{distinct:?}");
+        let word = resolve_call_seat(Some("saddle-production")).unwrap();
+        assert_eq!(
+            word.seat, "saddle-production",
+            "plain word suffix must not fold as session hash: {word:?}"
+        );
+        assert_eq!(word.holder, "saddle-production", "{word:?}");
+        let short = resolve_call_seat(Some("cursor-laptop")).unwrap();
+        assert_eq!(
+            short.seat, "cursor-laptop",
+            "plain word suffix must not fold as session hash: {short:?}"
+        );
+        assert_eq!(short.holder, "cursor-laptop", "{short:?}");
+
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture vissue.toml")]
+        std::fs::write(
+            dir.path().join("vissue.toml"),
+            "\
+[seats.cursor]
+[seats.cursor-nrfrlk4f2u]
+",
+        )
+        .unwrap();
+        let kept = resolve_call_seat(Some("cursor-nrfrlk4f2u")).unwrap();
+        assert_eq!(
+            kept.seat, "cursor-nrfrlk4f2u",
+            "a configured whole name stays itself: {kept:?}"
+        );
+        let known = std::collections::BTreeSet::from([
+            "cursor".to_string(),
+            "saddle".to_string(),
+            "cursor-nrfrlk4f2u".to_string(),
+        ]);
+        assert_eq!(
+            seat_alias_in("cursor-nrfrlk4f2u", &known),
+            "cursor-nrfrlk4f2u"
+        );
+        let only_base = std::collections::BTreeSet::from(["cursor".to_string()]);
+        assert_eq!(seat_alias_in("cursor-nrfrlk4f2u", &only_base), "cursor");
+        assert_eq!(seat_alias_in("cursor@nrfrlk4f2u", &only_base), "cursor");
+        let both = std::collections::BTreeSet::from(["eessi".to_string(), "eessi-bot".to_string()]);
+        assert!(
+            !same_seat("eessi-bot", "eessi", &both),
+            "a configured short suffix stays its own seat"
+        );
+        let empty = std::collections::BTreeSet::new();
+        assert!(same_seat("cursor-nrfrlk4f2u", "cursor", &empty));
+        assert!(!same_seat("saddle-production", "saddle", &empty));
+        assert!(!same_seat(
+            "cursor-nrfrlk4f2u",
+            "cursor",
+            &std::collections::BTreeSet::from([
+                "cursor".to_string(),
+                "cursor-nrfrlk4f2u".to_string(),
+            ])
+        ));
+    }
+
     #[test]
     fn a_claim_under_a_legacy_holder_is_held_as_the_seat() {
         let _env_read = crate::test_env_read_lock();
@@ -99788,6 +100282,133 @@ lesson, due yesterday, seat ada
             std::fs::read_to_string(tmp.path().join("ljos/note-queue.jsonl")).unwrap_or_default();
         assert!(queued.contains("atom-old"), "{queued}");
         assert!(queued.contains("lesson"), "{queued}");
+    }
+
+    /// The writer stored this lesson and also closed a peer, so the reply
+    /// carries an id the queue did not name. That is still this lesson.
+    #[test]
+    fn a_writer_supersedes_reply_is_still_this_queued_lesson() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (url, _) = serve_http(|req| {
+            let line = req.lines().next().unwrap_or("");
+            if line.contains("POST /v1/atoms") {
+                let raw = req.split_once("\r\n\r\n").map(|(_, raw)| raw).unwrap_or("");
+                let mut atom: Value =
+                    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));
+                atom["id"] = serde_json::json!("abcdef0123456789abcdef0123456789");
+                let mut ids = atom["supersedes"].as_array().cloned().unwrap_or_default();
+                ids.push(serde_json::json!("0123456789abcdef0123456789abcdef"));
+                atom["supersedes"] = Value::Array(ids);
+                return (200, atom.to_string());
+            }
+            (200, r#"{"atoms":[]}"#.to_string())
+        });
+        let _url = PackUrl::set(&url);
+        let dir = tempfile::tempdir().unwrap();
+        crate::note_queue::push_in(
+            dir.path(),
+            crate::note_queue::Queued {
+                issue: String::new(),
+                text: "The shelf cools before the door opens.".into(),
+                workspace: "seat".into(),
+                at: 1,
+                kind: "lesson".into(),
+                supersedes: Vec::new(),
+                seat: "ada".into(),
+                home: String::new(),
+                project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
+            },
+        )
+        .unwrap();
+        let done = super::flush_note_queue_in(dir.path()).unwrap();
+        assert_eq!(done.kept.len(), 1, "{done:?}");
+        assert_eq!(done.left, 0, "{done:?}");
+        assert!(
+            crate::note_queue::pending_in(dir.path()).is_empty(),
+            "the stored lesson stayed queued"
+        );
+    }
+
+    /// Same words for another seat are not this row, and the next drain
+    /// does not ask again or print while that mismatch is parked.
+    #[test]
+    fn a_different_seat_stays_queued_and_the_next_drain_is_quiet() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, _) = serve_http({
+            let posts = std::sync::Arc::clone(&posts);
+            move |req| {
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("POST /v1/atoms") {
+                    posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let raw = req.split_once("\r\n\r\n").map(|(_, raw)| raw).unwrap_or("");
+                    let mut atom: Value =
+                        serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));
+                    atom["id"] = serde_json::json!("abcdef0123456789abcdef0123456789");
+                    if let Some(source) = atom.get_mut("source").and_then(Value::as_object_mut) {
+                        source.insert("seat".into(), serde_json::json!("bea"));
+                    }
+                    if let Some(entities) = atom.get_mut("entities").and_then(Value::as_array_mut) {
+                        for entity in entities.iter_mut() {
+                            if entity.as_str().is_some_and(|tag| tag.starts_with("seat:")) {
+                                *entity = serde_json::json!("seat:bea");
+                            }
+                        }
+                    }
+                    return (200, atom.to_string());
+                }
+                (200, r#"{"atoms":[]}"#.to_string())
+            }
+        });
+        let _url = PackUrl::set(&url);
+        let dir = tempfile::tempdir().unwrap();
+        crate::note_queue::push_in(
+            dir.path(),
+            crate::note_queue::Queued {
+                issue: String::new(),
+                text: "The shelf cools before the door opens.".into(),
+                workspace: "seat".into(),
+                at: 1,
+                kind: "lesson".into(),
+                supersedes: Vec::new(),
+                seat: "ada".into(),
+                home: String::new(),
+                project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
+            },
+        )
+        .unwrap();
+        let first = super::flush_note_queue_in(dir.path()).unwrap();
+        assert!(first.kept.is_empty(), "{first:?}");
+        assert_eq!(first.left, 1, "{first:?}");
+        assert!(
+            crate::note_queue::drained_lines(&first).contains("not this queued lesson"),
+            "{first:?}"
+        );
+        let second = super::flush_note_queue_in(dir.path()).unwrap();
+        assert_eq!(
+            posts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the parked row was posted again"
+        );
+        assert!(second.parked, "{second:?}");
+        assert_eq!(crate::note_queue::drained_lines(&second), "");
+        assert_eq!(crate::note_queue::pending_in(dir.path()).len(), 1);
     }
 
     fn queued_note(dir: &std::path::Path, text: &str) {

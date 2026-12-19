@@ -21,10 +21,21 @@ pub struct GraphNode {
 }
 
 impl GraphNode {
-    /// Missing persona: stroke only, no fill.
+    /// Stroke only, no fill. A missing persona, or an anchor that is not a
+    /// finite number in `[0, 1]`. Clamping a non-finite anchor would paint a
+    /// plain DeGroot voter (`anchor = 1`).
     #[must_use]
     pub fn hollow(&self) -> bool {
-        self.anchor.is_none()
+        self.anchor.and_then(anchor_in_unit).is_none()
+    }
+}
+
+/// `Some` only for a finite anchor already in `[0, 1]`.
+fn anchor_in_unit(anchor: f64) -> Option<f64> {
+    if (0.0..=1.0).contains(&anchor) {
+        Some(anchor)
+    } else {
+        None
     }
 }
 
@@ -95,7 +106,7 @@ impl GraphLayout {
             if name.is_empty() {
                 continue;
             }
-            by_name.insert(name.to_string(), Some(p.anchor.clamp(0.0, 1.0)));
+            by_name.insert(name.to_string(), anchor_in_unit(p.anchor));
         }
         for t in trust {
             for end in [t.from.trim(), t.to.trim()] {
@@ -112,10 +123,9 @@ impl GraphLayout {
             .enumerate()
             .map(|(i, name)| {
                 let (x, y) = unit_pos(i, n);
-                let &anchor = by_name.get(name).expect("name from map");
                 GraphNode {
                     name: name.clone(),
-                    anchor,
+                    anchor: by_name.get(name).copied().flatten(),
                     x,
                     y,
                 }
@@ -143,13 +153,23 @@ impl GraphLayout {
     }
 
     /// Stroke width in unit space. Heavier trust is a thicker line.
+    /// A non-finite weight is the thin end, not a full-trust stroke.
     pub fn stroke_width(weight: f64) -> f32 {
-        0.012 + 0.036 * weight.clamp(0.0, 1.0) as f32
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        0.012 + 0.036 * w as f32
     }
 
     /// Extra radius in unit space. Stubborn personas (`anchor → 0`) get a
     /// wide ring; a plain DeGroot voter (`anchor = 1`) gets none.
+    /// A non-finite anchor gets no ring.
     pub fn ring_extra(anchor: f64) -> f32 {
+        if !anchor.is_finite() {
+            return 0.0;
+        }
         0.07 * (1.0 - anchor.clamp(0.0, 1.0)) as f32
     }
 
@@ -183,7 +203,7 @@ impl GraphLayout {
         let Some(node) = self.nodes.get(selected) else {
             return String::new();
         };
-        let head = match node.anchor {
+        let head = match node.anchor.and_then(anchor_in_unit) {
             Some(a) => format!(
                 "{}  anchor={:.2}  ring={:.2}",
                 node.name,
@@ -193,22 +213,30 @@ impl GraphLayout {
             None => format!("{}  hollow", node.name),
         };
         let mut lines = vec![head];
+        let mut hidden = 0usize;
         for edge in &self.edges {
-            if edge.from == selected {
-                let dest = &self.nodes[edge.to].name;
-                lines.push(format!(
-                    "  → {dest}  {:.3}{}",
-                    edge.weight,
-                    about_suffix(&edge.about)
-                ));
+            let (arrow, other) = if edge.from == selected {
+                ("→", edge.to)
             } else if edge.to == selected {
-                let src = &self.nodes[edge.from].name;
-                lines.push(format!(
-                    "  ← {src}  {:.3}{}",
-                    edge.weight,
-                    about_suffix(&edge.about)
-                ));
+                ("←", edge.from)
+            } else {
+                continue;
+            };
+            let Some(name) = self.nodes.get(other).map(|n| n.name.as_str()) else {
+                continue;
+            };
+            if lines.len() > MAX_INCIDENT {
+                hidden += 1;
+                continue;
             }
+            lines.push(format!(
+                "  {arrow} {name}  {}{}",
+                weight_text(edge.weight),
+                about_suffix(&edge.about)
+            ));
+        }
+        if hidden > 0 {
+            lines.push(format!("  ... {hidden} more"));
         }
         lines.join("\n")
     }
@@ -221,33 +249,54 @@ impl GraphLayout {
         width: f32,
         height: f32,
     ) -> Vec<PaintOp> {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 1.0
+            || height < 1.0
+        {
             return Vec::new();
         }
         let scale = FrameScale::new(width, height);
+        if !(scale.s.is_finite() && scale.s > 0.0) {
+            return Vec::new();
+        }
         let mut ops = Vec::new();
         for edge in &self.edges {
-            if edge.from == edge.to {
+            if edge.from == edge.to || !edge.weight.is_finite() {
                 continue;
             }
-            let a = &self.nodes[edge.from];
-            let b = &self.nodes[edge.to];
+            let (Some(a), Some(b)) = (self.nodes.get(edge.from), self.nodes.get(edge.to)) else {
+                continue;
+            };
+            let from = scale.map(a.x, a.y);
+            let to = scale.map(b.x, b.y);
+            if !point_ok(from) || !point_ok(to) {
+                continue;
+            }
             ops.push(PaintOp::Edge {
-                from: scale.map(a.x, a.y),
-                to: scale.map(b.x, b.y),
+                from,
+                to,
                 width: Self::stroke_width(edge.weight) * scale.s,
                 dashed: Self::is_dashed(&edge.about),
             });
         }
         for (i, node) in self.nodes.iter().enumerate() {
             let at = scale.map(node.x, node.y);
+            if !point_ok(at) {
+                continue;
+            }
             let r = NODE_R * scale.s;
             ops.push(PaintOp::Node {
                 at,
                 r,
                 hollow: node.hollow(),
             });
-            let extra = node.anchor.map(Self::ring_extra).unwrap_or(0.0);
+            let extra = node
+                .anchor
+                .filter(|a| a.is_finite())
+                .map(Self::ring_extra)
+                .unwrap_or(0.0);
             if extra > 0.001 {
                 ops.push(PaintOp::Ring {
                     at,
@@ -263,13 +312,38 @@ impl GraphLayout {
                     width: (FOCUS_RING_W * scale.s).max(2.0),
                 });
             }
-            ops.push(PaintOp::Label {
-                at: (at.0, at.1 + r + 4.0),
-                text: node.name.clone(),
-            });
+            let label_y = at.1 + r + 4.0;
+            if label_y >= 0.0 && label_y + LABEL_HEIGHT <= height {
+                if let Some(text) = fit_label(&node.name, at.0, width) {
+                    ops.push(PaintOp::Label {
+                        at: (at.0, label_y),
+                        text,
+                    });
+                }
+            }
         }
         ops
     }
+}
+
+/// Incident rows kept on the keyboard readout. The rest is a count.
+const MAX_INCIDENT: usize = 32;
+/// Pixels kept under the frame edge for a label.
+const LABEL_MARGIN: f32 = 28.0;
+/// Approximate label advance, used only to keep glyphs inside the frame.
+const LABEL_ADVANCE: f32 = 7.0;
+const LABEL_HEIGHT: f32 = 16.0;
+
+fn weight_text(weight: f64) -> String {
+    if weight.is_finite() {
+        format!("{weight:.3}")
+    } else {
+        "unreadable".into()
+    }
+}
+
+fn point_ok(p: (f32, f32)) -> bool {
+    p.0.is_finite() && p.1.is_finite()
 }
 
 struct FrameScale {
@@ -280,8 +354,17 @@ struct FrameScale {
 
 impl FrameScale {
     fn new(width: f32, height: f32) -> Self {
-        let pad = 48.0;
-        let s = (width.min(height) / 2.0 - pad).max(1.0);
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Self {
+                cx: 0.0,
+                cy: 0.0,
+                s: 0.0,
+            };
+        }
+        // Centreline of the focus ring, plus half its stroke, in unit space.
+        let outer = 1.0 + NODE_R + GraphLayout::ring_extra(0.0) + FOCUS_RING_W * 1.5;
+        let half = width.min(height) / 2.0;
+        let s = ((half - LABEL_MARGIN).max(0.0) / outer).max(0.0);
         Self {
             cx: width / 2.0,
             cy: height / 2.0,
@@ -313,9 +396,45 @@ fn about_suffix(about: &[String]) -> String {
         .filter(|w| !w.is_empty())
         .collect();
     if words.is_empty() {
-        String::new()
+        return String::new();
+    }
+    let joined = words.join(",");
+    let joined = clip_chars(&joined, 48);
+    format!("  {joined}")
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let max = max.max(3);
+    let mut out = String::new();
+    for (n, c) in s.chars().enumerate() {
+        if n >= max {
+            let keep = max - 3;
+            let mut clipped: String = out.chars().take(keep).collect();
+            clipped.push_str("...");
+            return clipped;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Label centered on `at_x`, shortened so the glyphs stay inside the frame.
+fn fit_label(name: &str, at_x: f32, frame_w: f32) -> Option<String> {
+    if !at_x.is_finite() || !frame_w.is_finite() || frame_w <= 0.0 {
+        return None;
+    }
+    let room = at_x.min((frame_w - at_x).max(0.0));
+    let max_chars = ((room * 2.0) / LABEL_ADVANCE).floor().min(64.0);
+    if !max_chars.is_finite() || max_chars < 1.0 {
+        return None;
+    }
+    let max_chars = max_chars as usize;
+    if name.chars().count() <= max_chars {
+        Some(name.to_string())
+    } else if max_chars <= 3 {
+        None
     } else {
-        format!("  {}", words.join(","))
+        Some(clip_chars(name, max_chars))
     }
 }
 
@@ -529,5 +648,132 @@ mod tests {
         assert!(g.nodes.is_empty());
         assert!(g.edges.is_empty());
         assert!(g.paint_ops(0, true, 800.0, 600.0).is_empty());
+    }
+
+    #[test]
+    fn non_finite_anchor_stays_hollow() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let g = GraphLayout::from_pack(
+            &[
+                persona("inf", f64::INFINITY),
+                persona("nan", f64::NAN),
+                persona("over", 1.5),
+                persona("under", -0.2),
+                persona("voter", 1.0),
+            ],
+            &[trust("inf", "ghost", f64::INFINITY, &[])],
+        );
+        for name in ["inf", "nan", "over", "under", "ghost"] {
+            let node = g.nodes.iter().find(|n| n.name == name).expect(name);
+            assert!(node.hollow(), "{name}");
+            assert_eq!(node.anchor, None, "{name}");
+            let at = g.nodes.iter().position(|n| n.name == name).unwrap();
+            let text = g.readout(at);
+            assert!(text.contains("hollow"), "{text}");
+            assert!(!text.contains("anchor="), "{text}");
+            assert!(!text.contains("1.00"), "{text}");
+        }
+        let voter = g.nodes.iter().find(|n| n.name == "voter").unwrap();
+        assert!(!voter.hollow());
+        assert_eq!(voter.anchor, Some(1.0));
+        let inf_at = g.nodes.iter().position(|n| n.name == "inf").unwrap();
+        let text = g.readout(inf_at);
+        let edge_line = text.lines().nth(1).expect("incident edge");
+        assert!(edge_line.contains("unreadable"), "{edge_line}");
+        assert!(!edge_line.contains("inf"), "{edge_line}");
+        assert!(!edge_line.contains("1.000"), "{edge_line}");
+        assert!(
+            !g.paint_ops(inf_at, true, 400.0, 400.0)
+                .iter()
+                .any(|op| matches!(op, PaintOp::Edge { .. })),
+            "a non-finite weight must not be drawn as a trust stroke"
+        );
+        assert!(GraphLayout::stroke_width(f64::INFINITY) < GraphLayout::stroke_width(0.5));
+        assert_eq!(
+            GraphLayout::stroke_width(f64::NAN),
+            GraphLayout::stroke_width(0.0)
+        );
+        assert_eq!(GraphLayout::ring_extra(f64::INFINITY), 0.0);
+        assert_eq!(GraphLayout::ring_extra(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn corrupt_edge_index_does_not_panic() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let mut g = GraphLayout::from_pack(&[persona("a", 0.2)], &[]);
+        g.edges.push(GraphEdge {
+            from: 0,
+            to: 9,
+            weight: 0.4,
+            about: vec![],
+        });
+        let text = g.readout(0);
+        assert!(text.starts_with("a  anchor=0.20"));
+        let _ops = g.paint_ops(0, true, 400.0, 400.0);
+        assert!(g.readout(4).is_empty());
+    }
+
+    #[test]
+    fn rings_and_labels_stay_inside_the_frame() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let g = GraphLayout::from_pack(
+            &[
+                persona("north", 0.0),
+                persona("east-persona-with-a-very-long-name", 0.0),
+                persona("south", 0.0),
+                persona("west", 0.0),
+            ],
+            &[trust("north", "south", 0.4, &[])],
+        );
+        for (w, h) in [(200.0_f32, 200.0), (800.0, 640.0), (1100.0, 720.0)] {
+            let ops = g.paint_ops(0, true, w, h);
+            assert!(!ops.is_empty(), "{w}x{h}");
+            for op in &ops {
+                match op {
+                    PaintOp::Node { at, r, hollow } => {
+                        let pad = if *hollow { 0.75 } else { 0.0 };
+                        assert!(disk_inside(*at, *r, pad, w, h), "{op:?} in {w}x{h}");
+                    }
+                    PaintOp::Ring { at, r, width } => {
+                        assert!(disk_inside(*at, *r, width / 2.0, w, h), "{op:?} in {w}x{h}");
+                    }
+                    PaintOp::Focus { at, r, width } => {
+                        assert!(disk_inside(*at, *r, width / 2.0, w, h), "{op:?} in {w}x{h}");
+                    }
+                    PaintOp::Edge { from, to, .. } => {
+                        assert!(point_inside(*from, w, h) && point_inside(*to, w, h));
+                    }
+                    PaintOp::Label { at, text } => {
+                        assert!(point_inside(*at, w, h), "{text} at {at:?}");
+                        let half = text.chars().count() as f32 * LABEL_ADVANCE / 2.0;
+                        assert!(at.0 - half >= -0.5 && at.0 + half <= w + 0.5, "{text}");
+                        assert!(at.1 + LABEL_HEIGHT <= h + 0.5, "{text}");
+                    }
+                }
+            }
+        }
+        assert!(g.paint_ops(0, true, f32::NAN, 400.0).is_empty());
+        assert!(g.paint_ops(0, true, f32::INFINITY, 400.0).is_empty());
+        assert!(g.paint_ops(0, true, 0.0, 400.0).is_empty());
+    }
+
+    fn disk_inside(at: (f32, f32), r: f32, pad: f32, w: f32, h: f32) -> bool {
+        at.0.is_finite()
+            && at.1.is_finite()
+            && r.is_finite()
+            && pad.is_finite()
+            && at.0 - r - pad >= -0.5
+            && at.0 + r + pad <= w + 0.5
+            && at.1 - r - pad >= -0.5
+            && at.1 + r + pad <= h + 0.5
+    }
+
+    fn point_inside(at: (f32, f32), w: f32, h: f32) -> bool {
+        at.0.is_finite()
+            && at.1.is_finite()
+            && at.0 >= -0.5
+            && at.0 <= w + 0.5
+            && at.1 >= -0.5
+            && at.1 <= h + 0.5
     }
 }

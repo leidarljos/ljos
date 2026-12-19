@@ -1,9 +1,9 @@
 .. [[[cog import ljos_version as v; v.lines("", ":description: This page describes ljos {version}.", ":cover: https://leidarljos.github.io/ljos/_static/og.png", "", "This page describes ljos {version}.", "")]]]
 
-:description: This page describes ljos 1.3.2.
+:description: This page describes ljos 1.4.0.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
-This page describes ljos 1.3.2.
+This page describes ljos 1.4.0.
 
 .. [[[end]]]
 

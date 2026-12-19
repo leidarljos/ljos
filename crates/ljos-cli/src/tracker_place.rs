@@ -186,9 +186,13 @@ fn committed_layout(dir: &Path) -> bool {
     let Some(prefix) = prefix_at(dir) else {
         return false;
     };
-    dir.join(prefix).is_dir()
-        && (work_tree(dir).is_none()
-            || git_in(dir, &["cat-file", "-e", "HEAD:./vissue.toml"]).is_some())
+    if !dir.join(prefix).is_dir() {
+        return false;
+    }
+    if work_tree(dir).is_none() {
+        return true;
+    }
+    git_in(dir, &["cat-file", "-e", "HEAD:./vissue.toml"]).is_some()
 }
 
 fn serves_named_remote(dir: &Path) -> bool {
@@ -466,7 +470,7 @@ pub fn pin_root() {
 /// none of those. A board file with no issue id is not a tracker issue.
 #[must_use]
 pub fn product_checkout(dir: &Path) -> Option<PathBuf> {
-    if is_in_repo_tracker(dir) || inside_in_repo_tracker(dir) {
+    if sidecar_mark(dir) || is_in_repo_tracker(dir) || inside_in_repo_tracker(dir) {
         return None;
     }
     let top = work_tree(dir)?;
@@ -488,7 +492,13 @@ pub fn product_checkout(dir: &Path) -> Option<PathBuf> {
 /// before that layout is committed. Issue files already in the checkout
 /// are the tracker a commit is writing.
 fn intrinsic_tracker(dir: &Path) -> bool {
-    is_tracker(dir) || seat_root_is(dir) || holds_tracker_issues(dir)
+    sidecar_mark(dir) || is_tracker(dir) || seat_root_is(dir) || holds_tracker_issues(dir)
+}
+
+/// A tracker that already logs through the RFC 9162 sidecar. Later writes
+/// skip `git cat-file` and `git check-ignore` on the hot path.
+fn sidecar_mark(dir: &Path) -> bool {
+    dir.join(".sidecar/pack").is_file() || dir.join(".sidecar/ljos-state.json").is_file()
 }
 
 /// Whether `dir` is the directory `ljos onboard` makes for this seat.

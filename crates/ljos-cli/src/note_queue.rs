@@ -94,7 +94,9 @@ fn is_zero(count: &u32) -> bool {
 }
 
 /// Cooldown in seconds before re-posting a queued row whose previous send
-/// returned a different atom than the queued row.
+/// returned a different atom than the queued row. The wait doubles after
+/// each mismatch and stops at one hour, so a real mismatch does not retry
+/// on every git ref update.
 const DETERMINISTIC_WAIT_COOLDOWN_SECS: u64 = 300;
 
 /// Upper bound in seconds for deterministic-mismatch exponential backoff.
@@ -163,6 +165,10 @@ pub struct Drained {
     pub waiting_on: Option<String>,
     /// Queue bytes that were not a note, moved out before a rewrite.
     pub set_aside: Vec<SetAside>,
+    /// Every remaining row was already cooling after a deterministic
+    /// mismatch, and this drain did not send. Callers stay quiet so a git
+    /// ref update does not print the queue on every hook.
+    pub parked: bool,
 }
 
 /// Bytes of the queue a rewrite moved to a file beside it rather than
@@ -497,6 +503,7 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
     done.waiting_on = transient_waiting_on.or(deterministic_waiting_on);
     if skipped_cooldown && finished.is_empty() && backoff_updates.is_empty() && unread.is_empty() {
         done.left = notes.len();
+        done.parked = true;
         return Ok(done);
     }
     let _held = lock(dir);
@@ -546,7 +553,7 @@ pub fn drained_lines(done: &Drained) -> String {
             aside.path.display()
         ));
     }
-    if done.left > 0 {
+    if done.left > 0 && !done.parked {
         out.push_str(&format!(
             "memory: {} note(s) still queued (the lesson is safe and will be sent automatically; {})\n",
             done.left,
@@ -1028,10 +1035,20 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 1, "second drain inside cooldown must skip send");
         assert_eq!(second.left, 1);
+        assert!(second.parked, "{second:?}");
         assert!(second
             .waiting_on
             .as_deref()
             .is_some_and(|w| w.contains("not this queued lesson")));
+        assert!(
+            drained_lines(&first).contains("not this queued lesson"),
+            "the first mismatch must be reported once"
+        );
+        assert_eq!(
+            drained_lines(&second),
+            "",
+            "a parked cooldown must not print on the next drain"
+        );
     }
 
     #[test]

@@ -437,7 +437,9 @@ cloud seat git runs only the hooks the repository and the login name.
   A name that `vissue.toml` does not list can vote. A ballot with no
   session id is still recorded. The drawer row is written with the ballot.
   Another key is refused with `will not re-sign`. A mismatched pin stops
-  before a signature note (`the signature was not written`). The count
+  before a signature note. The note or ballot that already landed stays
+  unsigned: the output names the machine, the seat and the pin row, and
+  the pin file is left unchanged. The count
   reads the drawer row. A later ballot by the
   same name replaces the earlier one. Omit `--used` and the ballot records
   `none`. A close of a decision needs two counted ballots.
@@ -492,7 +494,10 @@ cloud seat git runs only the hooks the repository and the login name.
   nothing else: `ljos note` the open ticket with what is done and left,
   `ljos file` each item left, `ljos note` each lesson, then stop.
 - Progress goes on the open ticket, dated: `ljos note "..."`, a longer
-  report too. `ljos note ISSUE "..."` notes ISSUE. Tags go on when the issue is filed: `ljos file --tags`.
+  report too. `ljos note ISSUE "..."` notes ISSUE. When this machine's
+  signing key differs from the seat pin, the note is still stored and the
+  output says it is unsigned, naming the machine and the pin. The pin is
+  not replaced. Tags go on when the issue is filed: `ljos file --tags`.
 - An issue another seat sits on refuses your sitting. To help, `ljos
   note ISSUE "..."` adds an assist to its logbook, and the note names
   the seat that has it; `ljos send SEAT "..."` reaches that seat now.

@@ -969,6 +969,35 @@ fn publish_tool(tool: &mut Tool) {
     }
 }
 
+/// The router `#[tool_router]` builds, once per process.
+///
+/// Each call used to build it again and `list_all` cloned every tool's
+/// schema. A session that lists tools, then calls one, paid that copy on
+/// the async worker before the tool ran.
+fn tool_router_shared() -> &'static rmcp::handler::server::router::tool::ToolRouter<LjosServer> {
+    static ROUTER: std::sync::OnceLock<
+        rmcp::handler::server::router::tool::ToolRouter<LjosServer>,
+    > = std::sync::OnceLock::new();
+    ROUTER.get_or_init(LjosServer::tool_router)
+}
+
+/// Tools in list order, with the schema a strict client will load.
+fn published_catalog() -> &'static [Tool] {
+    static CATALOG: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut tools = tool_router_shared().list_all();
+        for tool in &mut tools {
+            publish_tool(tool);
+        }
+        listing_order(&mut tools);
+        tools
+    })
+}
+
+fn tool_known(name: &str) -> bool {
+    published_catalog().iter().any(|tool| tool.name == name)
+}
+
 const ISSUE_ID_ALIAS: &str = "id";
 const ISSUE_KIND_ALIAS: &str = "kind";
 const SERDE_ARGUMENT_ALIASES: &[(&str, &str)] =
@@ -5680,10 +5709,18 @@ fn finished_call_id(line: &[u8]) -> Option<RequestId> {
 }
 
 fn id_of(value: &serde_json::Value) -> Option<RequestId> {
-    match value.get("id")? {
-        serde_json::Value::Number(number) => number.as_i64().map(RequestId::Number),
-        serde_json::Value::String(text) => Some(RequestId::String(text.clone().into())),
-        _ => None,
+    // `1.0` is the same id `json_rpc_id` queued. `as_i64` misses it, and
+    // the answer then never leaves `held`, so every later ordered response
+    // stays buffered for the life of the session.
+    json_rpc_id(value.get("id")?)
+}
+
+/// Drop a buffer a large line left behind once the bytes are gone.
+/// A session lives for days; the capacity of one big answer would too.
+fn reclaim(buf: &mut Vec<u8>) {
+    const KEEP: usize = 8 * 1024;
+    if buf.capacity() > KEEP && buf.len() <= KEEP / 4 {
+        buf.shrink_to(KEEP);
     }
 }
 
@@ -5717,6 +5754,7 @@ impl OutState {
             }
             self.outgoing.extend_from_slice(&line);
         }
+        reclaim(&mut self.pending);
     }
 
     /// Write every held answer whose earlier ordered calls are already out.
@@ -5740,6 +5778,7 @@ fn drive_out<W: tokio::io::AsyncWrite>(
 ) -> std::task::Poll<std::io::Result<()>> {
     loop {
         if state.outgoing.is_empty() {
+            reclaim(&mut state.outgoing);
             return std::task::Poll::Ready(Ok(()));
         }
         match inner.as_mut().poll_write(cx, &state.outgoing) {
@@ -5856,10 +5895,20 @@ pub struct InboundOrder<R> {
     settle: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     /// Bytes read and not yet a full line.
     raw: Vec<u8>,
+    /// A line already over [`LINE_CAP`]. Further bytes are dropped until
+    /// the newline, so one client cannot pin the session's memory.
+    discarding: bool,
+    /// Reused read buffer. A fresh `Vec` on every poll kept the allocator
+    /// on the stdin path of every call.
+    scratch: Vec<u8>,
     /// Lines to hand to rmcp, after a bad line has been replaced.
     deliver: std::collections::VecDeque<u8>,
     plain_n: u64,
 }
+
+/// One stdio line, matching the HTTP body cap. Past this the line is
+/// refused and the rest of it is discarded.
+const LINE_CAP: usize = 4 * 1024 * 1024;
 
 impl<R> InboundOrder<R> {
     pub fn new(inner: R) -> Self {
@@ -5869,6 +5918,8 @@ impl<R> InboundOrder<R> {
             ended: false,
             settle: None,
             raw: Vec::new(),
+            discarding: false,
+            scratch: Vec::new(),
             deliver: std::collections::VecDeque::new(),
             plain_n: 0,
         }
@@ -5896,11 +5947,41 @@ impl<R> InboundOrder<R> {
     }
 
     fn take_ready_lines(&mut self) {
-        while let Some(i) = self.raw.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.raw.drain(..=i).collect();
-            line.pop();
-            self.take_line(line);
+        loop {
+            if self.discarding {
+                match self.raw.iter().position(|byte| *byte == b'\n') {
+                    Some(i) => {
+                        self.raw.drain(..=i);
+                        self.discarding = false;
+                    }
+                    None => {
+                        self.raw.clear();
+                        break;
+                    }
+                }
+                continue;
+            }
+            match self.raw.iter().position(|byte| *byte == b'\n') {
+                Some(i) if i > LINE_CAP => {
+                    self.raw.drain(..=i);
+                    self.take_line(b"payload too large".to_vec());
+                }
+                Some(i) => {
+                    let mut line: Vec<u8> = self.raw.drain(..=i).collect();
+                    line.pop();
+                    self.take_line(line);
+                }
+                None => {
+                    if self.raw.len() > LINE_CAP {
+                        self.raw.clear();
+                        self.discarding = true;
+                        self.take_line(b"payload too large".to_vec());
+                    }
+                    break;
+                }
+            }
         }
+        reclaim(&mut self.raw);
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
@@ -5941,29 +6022,36 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InboundOrder<R> {
             if this.ended {
                 break;
             }
-            let mut tmp = vec![0u8; buf.remaining().max(1)];
-            let mut read = tokio::io::ReadBuf::new(&mut tmp);
+            let want = buf.remaining().max(1);
+            if this.scratch.len() < want {
+                this.scratch.resize(want, 0);
+            }
             // A client that has already exited must not discard a read that
             // has completed. Tokio's stdin thread can hold those bytes after
             // the fd itself looks empty. A read that is still blocked, with
             // the write end held open by a launcher, will not finish; that
             // one is the end of input.
-            match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read) {
-                std::task::Poll::Ready(Ok(())) => {
-                    let got = read.filled();
-                    if got.is_empty() {
-                        this.ended = true;
-                        if !this.raw.is_empty() {
-                            let rest = std::mem::take(&mut this.raw);
-                            this.take_line(rest);
-                        }
-                    } else {
-                        this.raw.extend_from_slice(got);
-                        this.take_ready_lines();
+            let read_step = {
+                let mut read = tokio::io::ReadBuf::new(&mut this.scratch[..want]);
+                match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read) {
+                    std::task::Poll::Ready(Ok(())) => Ok(Some(read.filled().len())),
+                    std::task::Poll::Ready(Err(err)) => Err(err),
+                    std::task::Poll::Pending => Ok(None),
+                }
+            };
+            match read_step {
+                Ok(Some(0)) => {
+                    this.ended = true;
+                    if !this.raw.is_empty() {
+                        let rest = std::mem::take(&mut this.raw);
+                        this.take_line(rest);
                     }
                 }
-                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
-                std::task::Poll::Pending => {
+                Ok(Some(n)) => {
+                    this.raw.extend_from_slice(&this.scratch[..n]);
+                    this.take_ready_lines();
+                }
+                Ok(None) => {
                     if !crate::lifetime::closing() {
                         return std::task::Poll::Pending;
                     }
@@ -5973,6 +6061,7 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InboundOrder<R> {
                         this.take_line(rest);
                     }
                 }
+                Err(err) => return std::task::Poll::Ready(Err(err)),
             }
         }
         if crate::lifetime::settled() {
@@ -6257,14 +6346,14 @@ impl ServerHandler for LjosServer {
         let set = env_tool_set();
         if std::env::var_os(FORWARDED).is_none()
             && !listed(set.as_deref(), &request.name)
-            && Self::tool_router().get(&request.name).is_some()
+            && tool_known(&request.name)
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(unlisted_line(
                 &request.name,
             ))])
             .into());
         }
-        if Self::tool_router().get(&request.name).is_none() {
+        if !tool_known(&request.name) {
             let missing = request.name.to_string();
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "{missing} is not a tool, so call tools/list for the names this server serves, or run `ljos help`."
@@ -6273,11 +6362,10 @@ impl ServerHandler for LjosServer {
         }
         let mut request = request;
         let name = request.name.to_string();
-        let input_schema = Self::tool_router()
-            .list_all()
-            .into_iter()
+        let input_schema = published_catalog()
+            .iter()
             .find(|tool| tool.name == request.name)
-            .map(|tool| published_input_schema(&tool.name, tool.input_schema.as_ref()));
+            .map(|tool| tool.input_schema.as_ref().clone());
         if let Some(tool_schema) = &input_schema {
             if let Some(arguments) = request.arguments.as_mut() {
                 apply_issue_id_alias(tool_schema, arguments);
@@ -6449,7 +6537,7 @@ impl ServerHandler for LjosServer {
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // `call` borrows the router. A temporary router is dropped at the
         // end of the statement that builds the future, before the call runs.
-        let router = Self::tool_router();
+        let router = tool_router_shared();
         let call = router.call(tcc);
         let seated_call = async move {
             match seat {
@@ -6503,15 +6591,11 @@ impl ServerHandler for LjosServer {
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         let set = env_tool_set();
-        let mut tools: Vec<Tool> = Self::tool_router()
-            .list_all()
-            .into_iter()
-            .filter(|t| listed(set.as_deref(), &t.name))
+        let tools: Vec<Tool> = published_catalog()
+            .iter()
+            .filter(|tool| listed(set.as_deref(), &tool.name))
+            .cloned()
             .collect();
-        for tool in &mut tools {
-            publish_tool(tool);
-        }
-        listing_order(&mut tools);
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
             tools,
@@ -6524,12 +6608,10 @@ impl ServerHandler for LjosServer {
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
         let set = env_tool_set();
-        let mut tool = Self::tool_router()
-            .get(name)
-            .filter(|_| listed(set.as_deref(), name))
-            .cloned()?;
-        publish_tool(&mut tool);
-        Some(tool)
+        published_catalog()
+            .iter()
+            .find(|tool| tool.name == name && listed(set.as_deref(), name))
+            .cloned()
     }
 
     /// A method this server does not serve. One line names `ljos mcp --help`.
@@ -7763,6 +7845,131 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         let ids = response_ids_of(&got);
         assert_eq!(ids, vec![9, 10], "{got}");
         clear_call_queue();
+    }
+
+    /// `id: 1.0` is the integer 1. Missing it used to write that answer
+    /// immediately and leave every later ordered answer in `held`.
+    #[test]
+    fn an_integral_float_id_keeps_response_order() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+        note_ordered_response(&RequestId::Number(1));
+        note_ordered_response(&RequestId::Number(2));
+        let later = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":false}}\n";
+        let first = "{\"jsonrpc\":\"2.0\",\"id\":1.0,\"result\":{\"isError\":false}}\n";
+        let mut out = OutboundOrder::new(MemWrite(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            out.write_all(later.as_bytes()).await.unwrap();
+            assert!(
+                out.inner.0.is_empty(),
+                "the later answer must wait for id 1"
+            );
+            out.write_all(first.as_bytes()).await.unwrap();
+            out.flush().await.unwrap();
+        });
+        let got = String::from_utf8(out.inner.0.clone()).unwrap();
+        let first_at = got.find("\"id\":1.0").expect("id 1.0");
+        let later_at = got.find("\"id\":2").expect("id 2");
+        assert!(first_at < later_at, "{got}");
+        assert!(out.state.held.is_empty(), "held answers were not released");
+        clear_call_queue();
+    }
+
+    /// A large line is written and then the session buffer shrinks.
+    #[test]
+    fn a_large_stdio_line_does_not_keep_its_buffer() {
+        let _process = crate::process_lock();
+        let mut big = vec![b'x'; 32 * 1024];
+        big.push(b'\n');
+        let mut out = OutboundOrder::new(MemWrite(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            out.write_all(&big).await.unwrap();
+            out.write_all(b"y\n").await.unwrap();
+            out.flush().await.unwrap();
+        });
+        assert!(
+            out.state.outgoing.capacity() < 16 * 1024,
+            "outgoing kept {}",
+            out.state.outgoing.capacity()
+        );
+        assert!(
+            out.state.pending.capacity() < 16 * 1024,
+            "pending kept {}",
+            out.state.pending.capacity()
+        );
+        assert!(out.inner.0.len() > 32 * 1024);
+    }
+
+    /// A line past the cap is refused and does not stay in the read buffer.
+    #[test]
+    fn a_line_past_the_cap_is_dropped() {
+        let _process = crate::process_lock();
+        let mut raw = vec![b'z'; LINE_CAP + 64];
+        raw.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+        let mut inbound = InboundOrder::new(std::io::Cursor::new(raw));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let got = rt.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut acc = Vec::new();
+            loop {
+                let n = inbound.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(acc).unwrap()
+        });
+        assert!(
+            got.contains("ljos-plain-"),
+            "the oversized line should be one plain request, got {got}"
+        );
+        assert!(
+            got.contains("tools/list"),
+            "the next line should still be delivered, got {got}"
+        );
+        assert!(
+            inbound.raw.capacity() < 16 * 1024,
+            "raw kept {}",
+            inbound.raw.capacity()
+        );
+        assert!(!got.contains('z'));
+    }
+
+    #[test]
+    fn the_tool_catalog_is_built_once_for_every_session() {
+        let _process = crate::process_lock();
+        let first = published_catalog().as_ptr();
+        let second = published_catalog().as_ptr();
+        assert_eq!(first, second);
+        assert!(published_catalog().len() > 10);
+        let core: Vec<&str> = published_catalog()
+            .iter()
+            .filter(|tool| CORE_TOOLS.contains(&tool.name.as_ref()))
+            .map(|tool| tool.name.as_ref())
+            .collect();
+        assert_eq!(core, CORE_TOOLS);
+        let tail = &published_catalog()[published_catalog().len() - PERSONA_TOOLS.len()..];
+        let tail: Vec<&str> = tail.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(tail, PERSONA_TOOLS);
+        assert!(std::ptr::eq(tool_router_shared(), tool_router_shared()));
     }
 
     /// An ordered HTTP `tools/call` whose `_meta` is null takes the place

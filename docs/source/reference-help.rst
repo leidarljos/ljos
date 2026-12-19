@@ -19,7 +19,7 @@ They still run.
 .. code:: text
 
    $ ljos --version
-   ljos 1.3.2
+   ljos 1.4.0
    $ ljos --help
    Memory, a work tracker and a command guard for coding runners
 

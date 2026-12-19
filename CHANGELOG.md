@@ -10,6 +10,39 @@ European Environment for Scientific Software Installations (EESSI).
 
 <!-- towncrier release notes start -->
 
+## 1.4.0 (2026-12-18)
+
+### Features
+
+- Resolve seat identity using the single configured roster name with an
+  optional unique conversation hash (`cursor-<hash>` / `cursor@<hash>`
+  folds to `cursor` with holder `cursor@<hash>`), eliminating
+  unknown-seat refusals on hashed runner sessions.
+- Serialize Git publication per repository (`leidarljos-klkf`), bind
+  pre-push checks to the calling conversation (`ljos-m2id`), preserve
+  original conversation identity on pending claim reconciliation
+  (`ljos-l4vm`), and keep owner vault edits out of unapplied
+  autostashes (`leidarljos-5m7z`).
+- Add `LJOS_MCP_ROW_CAP` search row capping and `ljos-hud` window-size
+  and watch-period options.
+
+### Fixes
+
+- Quiet parked note-queue cooldown rows during `reference-transaction`
+  hooks, accept writer-closed `supersedes` supersets, and compare `set`
+  names case-insensitively (`ljos-87uf`).
+- Union split-ledger `issues.org` review headings in `issue_spot` so
+  scoped review ballots resolve on explicit prefixes (`ljos-81lq`).
+- Preserve cross-row seat signing-key pins (such as `lab/ada`) without
+  rewriting `.ljos-seat-keys`, and report unsigned tracker writes on
+  stdout, `--json`, MCP output, and `ljos doctor` (`ljos-nyi1`).
+- Cap `ljos-mcp` session buffers and propagate tool deadlines
+  (`ljos-a37x`), harden `doctor`, `git_hooks`, `capture`, `mesh`, and
+  `config_diag` with bounded timeouts and `--includes` support, and
+  guard `ljos-hud` against non-finite anchors, non-finite weights, and
+  out-of-range edge indices.
+
+
 ## 1.3.2 (2026-12-17)
 
 ### Fixes

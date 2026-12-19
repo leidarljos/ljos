@@ -649,6 +649,22 @@ fn queue_cap() -> usize {
         .unwrap_or(QUEUE_CAP)
 }
 
+/// Whether another accepted connection may wait for a worker.
+///
+/// `pending` is the queue length before this connection. At `cap` the
+/// caller answers `full` and drops the socket. The gate's own waiter cap
+/// is behind this queue; without the check a burst holds a stream for
+/// every connection the process can accept.
+fn admit_pending(pending: usize, cap: usize) -> bool {
+    cap > 0 && pending < cap
+}
+
+/// Tell the caller the queue is full, in the text reply both wires parse.
+fn reject_full(mut stream: &UnixStream, waiting: usize) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = writeln!(stream, "full {waiting}");
+}
+
 /// Per-waiter wakeup slot for O(1) targeted FIFO handoff (no thundering herd).
 /// Lock order: always `Turns` before `Waiter::granted`.
 struct Waiter {
@@ -1016,6 +1032,11 @@ pub fn serve() -> i32 {
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !admit_pending(st.pending.len(), gate.cap) {
+                drop(st);
+                reject_full(&stream, gate.cap);
+                continue;
+            }
             st.pending.push_back(stream);
             if st.idle > 0 {
                 cv.notify_one();
@@ -1187,6 +1208,30 @@ pub fn timings_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_accept_queue_stops_at_its_cap() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(admit_pending(0, 2));
+        assert!(admit_pending(1, 2));
+        assert!(!admit_pending(2, 2));
+        assert!(!admit_pending(8, 1));
+        assert!(!admit_pending(0, 0));
+    }
+
+    #[test]
+    fn a_full_hook_queue_answers_full_and_closes() {
+        let _env_read = crate::test_env_read_lock();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        reject_full(&server, 64);
+        drop(server);
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut BufReader::new(&mut client), &mut line).unwrap();
+        assert_eq!(line, "full 64\n");
+    }
 
     #[test]
     fn only_a_plain_hook_is_admitted() {

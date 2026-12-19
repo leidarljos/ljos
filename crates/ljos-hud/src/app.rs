@@ -82,6 +82,10 @@ pub struct HudApp {
     width: f32,
     height: f32,
     watch_secs: u64,
+    /// A habitat load is already running. Tick must not start another.
+    load_inflight: bool,
+    /// One follow-up load. `Some(cue)` remembers the cue across the in-flight snapshot.
+    queued_load: Option<Option<String>>,
 }
 
 impl HudApp {
@@ -117,16 +121,30 @@ impl HudApp {
             width,
             height,
             watch_secs,
+            load_inflight: false,
+            queued_load: None,
         }
     }
 
     fn clamp_selected(&mut self) {
         let n = match self.pane {
             Pane::Due => self.snap.due.len(),
-            Pane::Claims => self.snap.claims.len(),
+            Pane::Claims => {
+                if self.snap.claims_ok {
+                    self.snap.claims.len()
+                } else {
+                    1
+                }
+            }
             Pane::Trust => self.snap.graph.nodes.len(),
             Pane::Island => self.snap.island.len().saturating_add(self.snap.hits.len()),
-            Pane::Deeds => self.snap.events.len().saturating_add(1),
+            Pane::Deeds => {
+                let mut n = self.snap.events.len().saturating_add(1);
+                if !self.snap.deeds_ok {
+                    n = n.saturating_add(1);
+                }
+                n
+            }
         };
         if n == 0 {
             self.selected = 0;
@@ -159,8 +177,11 @@ impl HudApp {
                 Task::none()
             }
             Message::Tick => {
-                self.now = ljos_cli::now_utc();
-                self.now_unix = unix_now();
+                let now_unix = unix_now();
+                if now_unix != self.now_unix {
+                    self.now = ljos_cli::now_utc();
+                    self.now_unix = unix_now();
+                }
                 if self
                     .tray_quit
                     .as_ref()
@@ -172,34 +193,41 @@ impl HudApp {
                 if let Some(req) = summon::try_recv() {
                     return self.on_summon(req);
                 }
-                if work_bin_mtime() != self.watch.work_mtime {
-                    return load_snap_with(self.keep_cue());
-                }
-                Task::none()
+                let changed = work_bin_mtime() != self.watch.work_mtime;
+                self.reload_if_changed(changed)
             }
             Message::Watch => {
                 let stamp = WatchStamp::read();
-                let load = self.watch.needs_load(&stamp);
-                self.watch = stamp;
-                if load {
-                    return load_snap_with(self.keep_cue());
+                let changed = self.watch.needs_load(&stamp);
+                if self.load_inflight {
+                    return self.reload_if_changed(changed);
                 }
-                Task::none()
+                self.watch = stamp;
+                if changed {
+                    self.start_load(self.keep_cue())
+                } else {
+                    Task::none()
+                }
             }
-            Message::Refresh => load_snap_with(self.keep_cue()),
+            Message::Refresh => self.start_load(self.keep_cue()),
             Message::CueChanged(s) => {
-                self.cue = s;
+                self.cue = clip_cue(s);
                 Task::none()
             }
             Message::CueActivate => {
                 let live = self.cue.trim().to_string();
                 self.snap.cue = live.clone();
-                load_snap_with(if live.is_empty() { None } else { Some(live) })
+                self.start_load(if live.is_empty() { None } else { Some(live) })
             }
             Message::Snap(snap) => {
+                let queued = self.queued_load.take();
                 self.snap = *snap;
                 self.watch = WatchStamp::read();
+                self.load_inflight = false;
                 self.clamp_selected();
+                if let Some(cue) = queued {
+                    return self.start_load(cue);
+                }
                 Task::none()
             }
             Message::ActivateRetry(attempt) => self.apply_activation(attempt),
@@ -247,6 +275,28 @@ impl HudApp {
             None
         } else {
             Some(self.snap.cue.clone())
+        }
+    }
+
+    /// Start one load. A second request while one is running is kept, not stacked.
+    fn start_load(&mut self, cue: Option<String>) -> Task<Message> {
+        if self.load_inflight {
+            self.queued_load = Some(cue);
+            return Task::none();
+        }
+        self.load_inflight = true;
+        self.queued_load = None;
+        load_snap_with(cue)
+    }
+
+    fn reload_if_changed(&mut self, changed: bool) -> Task<Message> {
+        match reload_for(self.load_inflight, self.queued_load.is_some(), changed) {
+            Reload::Idle => Task::none(),
+            Reload::Queue => {
+                self.queued_load = Some(self.keep_cue());
+                Task::none()
+            }
+            Reload::Start => self.start_load(self.keep_cue()),
         }
     }
 
@@ -434,7 +484,7 @@ impl HudApp {
                 self.selected = 0;
             }
             (_, Some("P") | Some("p")) => return self.pop_out(),
-            (_, Some("r")) => return load_snap_with(self.keep_cue()),
+            (_, Some("r")) => return self.start_load(self.keep_cue()),
             (Key::Named(Named::Escape), _) | (_, Some("q")) => return self.hide(),
             _ => {}
         }
@@ -508,12 +558,43 @@ fn boot(opts: BootOpts) -> (HudApp, Task<Message>) {
         opts.watch_secs,
     );
     app.tray_quit = crate::tray::start();
+    app.load_inflight = true;
     let open = if app.visible {
         app.open_overlay()
     } else {
         Task::none()
     };
     (app, Task::batch([open, load_snap_with(None)]))
+}
+
+/// What a habitat change does while a load may already be running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Idle,
+    Start,
+    Queue,
+}
+
+fn reload_for(inflight: bool, queued: bool, changed: bool) -> Reload {
+    if !changed {
+        Reload::Idle
+    } else if !inflight {
+        Reload::Start
+    } else if queued {
+        Reload::Idle
+    } else {
+        Reload::Queue
+    }
+}
+
+/// Island cues are a sentence, not a paste of a file.
+fn clip_cue(s: String) -> String {
+    const MAX: usize = 512;
+    if s.chars().nth(MAX).is_none() {
+        s
+    } else {
+        s.chars().take(MAX).collect()
+    }
 }
 
 fn update(app: &mut HudApp, message: Message) -> Task<Message> {
@@ -964,5 +1045,50 @@ mod tests {
         assert!(!prod.contains("graded("));
         assert!(!prod.contains("fire: true"));
         assert!(!prod.contains("selection_cue"));
+    }
+
+    #[test]
+    fn tick_queues_instead_of_stacking_loads() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        assert_eq!(reload_for(false, false, false), Reload::Idle);
+        assert_eq!(reload_for(false, false, true), Reload::Start);
+        assert_eq!(reload_for(true, false, true), Reload::Queue);
+        assert_eq!(reload_for(true, true, true), Reload::Idle);
+        let mut app = empty_app();
+        app.load_inflight = true;
+        app.watch.work_mtime = u128::MAX;
+        let _ = app.update(Message::Tick);
+        assert!(app.load_inflight);
+        assert!(app.queued_load.is_some());
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.queued_load.as_ref().map(Option::is_none), Some(true));
+    }
+
+    #[test]
+    fn unreadable_stores_keep_a_selectable_row() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut app = empty_app();
+        app.pane = Pane::Claims;
+        app.snap.claims_ok = false;
+        app.selected = 9;
+        app.clamp_selected();
+        assert_eq!(app.selected, 0);
+        app.pane = Pane::Deeds;
+        app.snap.deeds_ok = false;
+        app.snap.issue = "ljos-w8kb".into();
+        app.selected = 9;
+        app.clamp_selected();
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn cue_draft_is_bounded() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut app = empty_app();
+        let _ = app.update(Message::CueChanged("z".repeat(2000)));
+        assert_eq!(app.cue.chars().count(), 512);
     }
 }

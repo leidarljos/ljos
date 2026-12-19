@@ -179,12 +179,110 @@ pub fn in_layout(layout: &Layout, id: &str) -> Option<Spot> {
 fn direct_spot(layout: &Layout, id: &str) -> Option<Spot> {
     let project = project_of(id)?;
     let dir = project_dir(layout, project)?;
-    let recs = project_recs(layout, &dir)?;
-    recs.iter().any(|rec| rec.heading.id == id).then(|| Spot {
+    let folded = project_recs(layout, &dir);
+    let recs = match folded {
+        Some(recs) if recs.iter().any(|rec| rec.heading.id == id) => recs,
+        Some(recs) => board_union(layout, &dir, recs)?,
+        None => board_union(layout, &dir, Arc::new(Vec::new()))?,
+    };
+    if !recs.iter().any(|rec| rec.heading.id == id) {
+        return None;
+    }
+    Some(Spot {
         layout: layout.clone(),
         recs,
         id: id.to_string(),
     })
+}
+
+/// Headings that still live on `<prefix>/<project>/issues.org` after the
+/// project was split. A packet reader folds `issues/<id>.org` and does not
+/// see a heading that was appended to the board. The board text is parsed
+/// as written: parent links and parent-identity properties are not rewritten.
+fn board_union(
+    layout: &Layout,
+    dir: &str,
+    folded: Arc<Vec<IssueRec>>,
+) -> Option<Arc<Vec<IssueRec>>> {
+    let path = layout.project_issues_path(dir);
+    let text = crate::read_plain_file(&path).ok()?;
+    let doc = vissue_core::IssueDoc::parse(dir, path.clone(), &text).ok()?;
+    let mut extra = Vec::new();
+    for heading in doc.headings {
+        if heading.id.is_empty() || folded.iter().any(|rec| rec.heading.id == heading.id) {
+            continue;
+        }
+        extra.push(IssueRec {
+            project: dir.to_string(),
+            path: path.clone(),
+            tag_settings: doc.tag_settings.clone(),
+            heading,
+        });
+    }
+    if extra.is_empty() {
+        return None;
+    }
+    let mut all = (*folded).clone();
+    all.extend(extra);
+    Some(Arc::new(all))
+}
+
+/// Copy a board-only heading into its per-issue packet so a packet reader
+/// and `vissue vote` can open it. The board file is not rewritten, and the
+/// copy keeps every property the heading already had.
+fn publish_board_heading(id: &str) {
+    let Some(project) = project_of(id) else {
+        return;
+    };
+    let Ok(default) = Layout::resolve(None, None) else {
+        return;
+    };
+    let mut layouts = vec![default.clone()];
+    if let Ok(router) = vissue_core::Router::load(default) {
+        layouts.push(router.route(project).layout.clone());
+        for layout in router.unique_layouts() {
+            layouts.push(layout.clone());
+        }
+    }
+    let mut seen = Vec::new();
+    for layout in layouts {
+        let key = (layout.root().to_path_buf(), layout.prefix().to_string());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let Some(dir) = project_dir(&layout, project) else {
+            continue;
+        };
+        let path = layout.project_issues_path(&dir);
+        if !vissue_core::ledger::is_ledger(&path) {
+            continue;
+        }
+        if project_recs(&layout, &dir)
+            .is_some_and(|recs| recs.iter().any(|rec| rec.heading.id == id))
+        {
+            continue;
+        }
+        let Ok(text) = crate::read_plain_file(&path) else {
+            continue;
+        };
+        let Ok(doc) = vissue_core::IssueDoc::parse(&dir, path.clone(), &text) else {
+            continue;
+        };
+        if !doc.headings.iter().any(|heading| heading.id == id) {
+            continue;
+        }
+        if vissue_core::ledger::migrate(&layout, false).is_ok() {
+            forget_project(&path);
+        }
+    }
+}
+
+fn forget_project(path: &Path) {
+    PARSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(key, _), _| key.as_path() != path);
 }
 
 /// `(project, last segment)` for `<prefix>/A/B/issues.org`. One level,
@@ -382,6 +480,12 @@ pub fn route_env(args: &[&str]) -> Vec<(&'static str, String)> {
     };
     if !ID_VERBS.contains(verb) || id.starts_with('-') {
         return Vec::new();
+    }
+    // A packet reader cannot see a heading that still lives only on the
+    // board. Publish that heading into its packet before a write, and leave
+    // parent identity properties as they stand.
+    if matches!(*verb, "vote" | "note" | "append") {
+        publish_board_heading(id);
     }
     let Some(spot) = find(id) else {
         return Vec::new();
@@ -1097,5 +1201,165 @@ Body.\n\n\
             find("tasks-ir01").is_none(),
             "VISSUE_IN_REPO=1 still fell back to the configured tracker"
         );
+    }
+
+    /// A project that has already been split is read from its per-issue
+    /// packets. A scoped review heading that still lives only on
+    /// `<prefix>/<project>/issues.org` was invisible, so a ballot could not
+    /// be registered and a show said the issue was not found. The heading's
+    /// parent and parent-identity property stay on the board and on the
+    /// packet the ballot is written to.
+    #[test]
+    fn a_scoped_review_ballot_keeps_parent_identity_on_an_explicit_prefix() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tracker");
+        let prefix = "Reviews";
+        let project = "scoped";
+        let parent_id = "scoped-parent";
+        let id = "scoped-ab12";
+        let marker = "reviewer-parent";
+        let board_dir = root.join(prefix).join(project);
+        std::fs::create_dir_all(&board_dir).unwrap();
+        let seed = format!(
+            "\
+#+TITLE: scoped
+#+VISSUE: 1
+#+PARENT_IDENTITY: {marker}
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* TODO [#C] Parent seat
+:PROPERTIES:
+:ID:         {parent_id}
+:PARENT_IDENTITY: {marker}
+:END:
+"
+        );
+        let board_path = board_dir.join("issues.org");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&board_path, &seed).unwrap();
+        let layout = Layout::new(&root, prefix);
+        vissue_core::ledger::migrate(&layout, false).expect("split the seed board");
+        let review = format!(
+            "\n* TODO [#C] Scoped review\n:PROPERTIES:\n:ID:         {id}\n:PARENT:     {parent_id}\n:PARENT_IDENTITY: {marker}\n:END:\nThe parent identity stays on this heading.\n"
+        );
+        let mut board = std::fs::read_to_string(&board_path).unwrap();
+        board.push_str(&review);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&board_path, &board).unwrap();
+        struct EnvBack {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl EnvBack {
+            fn capture(keys: &[&'static str]) -> Self {
+                Self {
+                    saved: keys
+                        .iter()
+                        .map(|key| (*key, std::env::var_os(key)))
+                        .collect(),
+                }
+            }
+        }
+        impl Drop for EnvBack {
+            fn drop(&mut self) {
+                for (key, value) in &mut self.saved {
+                    unsafe {
+                        match value.take() {
+                            Some(value) => std::env::set_var(*key, value),
+                            None => std::env::remove_var(*key),
+                        }
+                    }
+                }
+            }
+        }
+        let _back = EnvBack::capture(&[
+            "VISSUE_ROOT",
+            "ISSUE_ROOT",
+            "VISSUE_PREFIX",
+            "VISSUE_NO_ROUTE",
+            "VISSUE_CONFIG",
+            "HOME",
+            "XDG_DATA_HOME",
+        ]);
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("ISSUE_ROOT", &root);
+            std::env::set_var("VISSUE_PREFIX", prefix);
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::remove_var("VISSUE_CONFIG");
+            std::env::set_var("HOME", tmp.path().join("home"));
+            std::env::set_var("XDG_DATA_HOME", tmp.path().join("share"));
+        }
+
+        let spot =
+            find(id).unwrap_or_else(|| panic!("{id} is not on {prefix}/{project}/issues.org"));
+        assert_eq!(spot.rec().heading.id, id);
+        assert_eq!(
+            vissue_core::props::get(&spot.rec().heading.properties, "PARENT"),
+            Some(parent_id)
+        );
+        assert_eq!(
+            vissue_core::props::get(&spot.rec().heading.properties, "PARENT_IDENTITY"),
+            Some(marker)
+        );
+        let routed = route_env(&["vote", id, "--for", "pass", "--used", "none"]);
+        let value = |key: &str| {
+            routed
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("VISSUE_PREFIX"), Some(prefix));
+        assert_eq!(
+            value("VISSUE_ROOT").map(std::path::Path::new),
+            Some(root.as_path())
+        );
+        assert_eq!(
+            value("ISSUE_ROOT").map(std::path::Path::new),
+            Some(root.as_path())
+        );
+        let resolved = Layout::resolve(None, None).unwrap();
+        vissue_core::ops::vote_with(
+            &resolved,
+            id,
+            Some("pass"),
+            "reviewer",
+            Some("none"),
+            None,
+            None,
+        )
+        .unwrap_or_else(|err| panic!("ballot was not registered: {err}"));
+        let ballots = vissue_core::ops::ballots(&resolved, id).unwrap();
+        assert_eq!(ballots.len(), 1);
+        assert_eq!(ballots[0].agent, "reviewer");
+        assert_eq!(ballots[0].choice, "pass");
+        let board_after = std::fs::read_to_string(&board_path).unwrap();
+        assert!(
+            board_after.contains(":PARENT:"),
+            "parent marker cleared from the board:\n{board_after}"
+        );
+        assert!(board_after.contains(parent_id), "{board_after}");
+        assert!(
+            board_after.contains(":PARENT_IDENTITY:"),
+            "parent identity cleared from the board:\n{board_after}"
+        );
+        assert!(board_after.contains(marker), "{board_after}");
+        let packet = board_dir.join("issues").join(format!("{id}.org"));
+        let packet_text = std::fs::read_to_string(&packet)
+            .unwrap_or_else(|err| panic!("packet for {id} was not published: {err}"));
+        assert!(packet_text.contains(parent_id), "{packet_text}");
+        assert!(
+            packet_text.contains("PARENT_IDENTITY:"),
+            "parent identity was not copied onto the packet:\n{packet_text}"
+        );
+        assert!(packet_text.contains(marker), "{packet_text}");
+        assert!(packet_text.contains("reviewer: pass"), "{packet_text}");
     }
 }

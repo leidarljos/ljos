@@ -979,9 +979,20 @@ fn toml_str(value: &serde_json::Value) -> Option<&str> {
 
 fn seat_slug_of(name: &str) -> Result<String> {
     let valid = crate::validate_seat_name(name).map_err(anyhow::Error::msg)?;
-    let slug = crate::canonical_seat_name(&valid);
+    let mut slug = crate::canonical_seat_name(&valid);
     if slug.is_empty() || slug == "runner" || crate::omitted_actor_name(&slug) {
         bail!("pass a seat name, not {name:?}");
+    }
+    // `cursor-<hash>` grants and notes the roster seat `cursor`. A seat
+    // configured under the whole name keeps that name.
+    if let Some(path) = config_path() {
+        if let Ok(Some(names)) = read_list(&path) {
+            if !names.contains(&slug) {
+                if let Some(base) = crate::session_hash_base(&slug, &names) {
+                    slug = base;
+                }
+            }
+        }
     }
     Ok(slug)
 }

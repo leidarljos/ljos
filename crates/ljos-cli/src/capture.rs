@@ -440,23 +440,10 @@ pub fn note_latest_prompt_from(
         return;
     }
     let path = latest_prompt_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let text: String = prompt.chars().take(LATEST_PROMPT_CHARS).collect();
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    let wrote = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| f.write_all(text.as_bytes()));
+    // A temp file and a rename: a crash leaves the previous prompt, and a
+    // symlink at the path is replaced instead of written through.
+    let wrote = write_owner_file(&path, text.as_bytes());
     if wrote.is_ok() {
         let bind = Bind {
             runner: runner.map_or_else(|| "-".to_string(), crate::proc_tree::token),
@@ -549,8 +536,6 @@ fn write_prompt_bind(
     sessions: &[String],
     full_hash: &str,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let Some(mtime) = mtime_nanos(path) else {
         return Err(std::io::Error::other("prompt mtime"));
     };
@@ -572,17 +557,21 @@ fn write_prompt_bind(
         bind.transcript,
         ids.join("\n")
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(latest_prompt_bind_path())?;
-    f.write_all(body.as_bytes())
+    write_owner_file(&latest_prompt_bind_path(), body.as_bytes())
+}
+
+/// Write `bytes` at `path` as mode 0600.
+/// The previous file stays until the new one is renamed into place.
+/// A symlink at `path` is replaced, so the link target is not truncated.
+fn write_owner_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    crate::publish(
+        path,
+        crate::Content::Bytes(bytes),
+        crate::Mode::Exactly(0o600),
+    )
 }
 
 /// How the kept prompt stands against the bind and the runner's record.
@@ -1614,5 +1603,36 @@ mod tests {
                 None => std::env::remove_var("LJOS_SESSION_ID"),
             }
         });
+    }
+
+    #[test]
+    fn latest_prompt_replaces_a_symlink_and_keeps_its_target() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::remove_var("LJOS_CAPTURE");
+        });
+        let run = dir.path().join("ljos");
+        std::fs::create_dir_all(&run).unwrap();
+        let victim = dir.path().join("victim");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture file")]
+        std::fs::write(&victim, "keep\n").unwrap();
+        let prompt = run.join("latest-prompt");
+        #[expect(clippy::disallowed_methods, reason = "creates test fixture symlink")]
+        std::os::unix::fs::symlink(&victim, &prompt).unwrap();
+        note_latest_prompt("use tabs in rust");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        let meta = std::fs::symlink_metadata(&prompt).unwrap();
+        assert!(meta.is_file(), "the prompt path stayed a symlink");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&prompt).unwrap(),
+            "use tabs in rust"
+        );
     }
 }

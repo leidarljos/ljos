@@ -25,6 +25,7 @@ use std::io::Write as _;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -60,6 +61,8 @@ pub const TRACKER_STATE_LOCK: &str = ".sidecar/ljos-state.lock";
 pub const TRACKER_FLUSH_LOCK: &str = ".sidecar/ljos-flush.lock";
 /// Latest C2SP signed `tlog-checkpoint` note text.
 pub const TRACKER_CHECKPOINT_FILE: &str = ".sidecar/checkpoint.note";
+/// Bytes a hot-path write spilled while `.sidecar/ljos-pack.lock` was busy.
+const PENDING_DIR: &str = ".sidecar/pending";
 
 /// Default interval (seconds) between automatic async git flushes.
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 300;
@@ -762,8 +765,24 @@ pub fn record_writes(
     let now = unix_now();
     let host = host_label();
     let pack_path = root.join(TRACKER_PACK_FILE);
-    let _pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false) {
-        Ok(guard) => guard,
+    // Non-blocking: a flush holding the pack lock must not stall the write.
+    // The bytes wait in `.sidecar/pending` and land on the next append or flush.
+    let pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), true) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            return match queue_pending(&root, &entries_to_log, &seat, now) {
+                Ok(()) => {
+                    let paths: Vec<String> = entries_to_log.keys().cloned().collect();
+                    let summary = summarize_writes(writes, others, &paths);
+                    format!(
+                        "tracker git: queued {summary} in rfc9162 sidecar pending (pack lock busy)\n"
+                    )
+                }
+                Err(err) => format!(
+                    "tracker git: rfc9162 sidecar pack is busy and the write could not be queued: {err}\n"
+                ),
+            };
+        }
         Err(err) => {
             return format!(
                 "tracker git: rfc9162 sidecar pack lock failed ({}): {err}\n",
@@ -771,6 +790,7 @@ pub fn record_writes(
             );
         }
     };
+    let _pack_lock = pack_lock;
     let store = match PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT) {
         Ok(store) => store,
         Err(err) => {
@@ -786,9 +806,15 @@ pub fn record_writes(
             return format!("tracker git: rfc9162 sidecar open failed: {err}\n");
         }
     };
+    let drained = match drain_pending(&root, &mut sidecar) {
+        Ok(ops) => ops,
+        Err(err) => {
+            return format!("tracker git: rfc9162 pending drain failed: {err}\n");
+        }
+    };
 
-    let mut recorded_ops: Vec<PendingWrite> = Vec::new();
-    let mut recorded_paths: Vec<String> = Vec::new();
+    let mut recorded_ops: Vec<PendingWrite> = drained;
+    let mut recorded_paths: Vec<String> = recorded_ops.iter().map(|op| op.path.clone()).collect();
     for (rel, (abs, list)) in &entries_to_log {
         let mut meta = BTreeMap::new();
         meta.insert("seat".to_string(), seat.clone());
@@ -1208,6 +1234,43 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     };
 
     let pack_path = root.join(TRACKER_PACK_FILE);
+    // Queued hot-path bytes are not in the state file until they join the log.
+    // Drain them before the empty check so a flush cannot skip them.
+    if pending_waiting(&root) {
+        match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
+            .with_context(|| format!("lock {}", root.join(TRACKER_PACK_LOCK).display()))?
+        {
+            None => {
+                let state = read_state(&root);
+                return Ok(FlushReport {
+                    root: root.display().to_string(),
+                    skipped: true,
+                    log_size: state.last_log_size,
+                    log_root: state.last_log_root,
+                    checkpoint_origin: state.last_checkpoint_origin,
+                    checkpoint_verifier: state.last_checkpoint_verifier,
+                    committed_paths: 0,
+                    committed_writes: 0,
+                    git_commit: None,
+                    pushed: false,
+                    compacted: None,
+                    message: "tracker log: pending writes are waiting on the pack lock".to_string(),
+                });
+            }
+            Some(_guard) => {
+                let store = PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT)
+                    .with_context(|| format!("open {}", pack_path.display()))?;
+                let mut sidecar = open_sidecar_recovering_stale_lock(&store)
+                    .map_err(|err| anyhow!("open sidecar: {err}"))?;
+                let drained = drain_pending(&root, &mut sidecar)
+                    .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
+                drop(sidecar);
+                drop(store);
+                drop(_guard);
+                remember_drained(&root, &drained);
+            }
+        }
+    }
     let snapshot_state = read_state(&root);
     if !pack_path.is_file() && snapshot_state.unflushed_paths.is_empty() && !opts.force {
         return Ok(FlushReport {
@@ -1310,12 +1373,22 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     if git_active && !snapshot_paths.is_empty() {
         let lock = tracker_commit_lock(&root);
         let mut live_paths: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
         for rel in &snapshot_paths {
             if unmarked_issues_path(&root, rel) {
                 continue;
             }
-            if root.join(rel).exists() || git_tracks_path(&root, rel) {
+            if root.join(rel).exists() {
                 live_paths.push(rel.clone());
+            } else {
+                missing.push(rel.clone());
+            }
+        }
+        // One `git ls-files` for every deleted path, not one process each.
+        let tracked = tracked_in_git(&root, &missing);
+        for rel in missing {
+            if tracked.contains(&rel) {
+                live_paths.push(rel);
             }
         }
         if !live_paths.is_empty() {
@@ -1447,8 +1520,257 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     })
 }
 
-fn git_tracks_path(root: &Path, rel: &str) -> bool {
-    git_ok_stdout(root, &["ls-files", "--error-unmatch", "--", rel]).is_some()
+/// Paths among `rels` that the index still tracks. One git process per chunk.
+fn tracked_in_git(root: &Path, rels: &[String]) -> BTreeSet<String> {
+    let mut tracked = BTreeSet::new();
+    if rels.is_empty() {
+        return tracked;
+    }
+    for chunk in rels.chunks(200) {
+        let mut args = vec!["ls-files", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let Some(out) = git_ok_stdout(root, &args) else {
+            continue;
+        };
+        for line in out.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                tracked.insert(line.to_string());
+            }
+        }
+    }
+    tracked
+}
+
+fn pending_waiting(root: &Path) -> bool {
+    let dir = root.join(PENDING_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    entries
+        .filter_map(std::result::Result::ok)
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "leaf"))
+}
+
+fn pending_name() -> String {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:020}-{:010}-{seq:04}.leaf", std::process::id())
+}
+
+struct QueuedLeaf {
+    rel: String,
+    op: String,
+    seat: String,
+    issues: String,
+    verbs: String,
+    ts: u64,
+    bytes: Vec<u8>,
+}
+
+type LoggedPaths = BTreeMap<String, (PathBuf, Vec<(String, String)>)>;
+
+fn queue_pending(root: &Path, entries: &LoggedPaths, seat: &str, now: u64) -> std::io::Result<()> {
+    let dir = root.join(PENDING_DIR);
+    std::fs::create_dir_all(&dir)?;
+    for (rel, (abs, list)) in entries {
+        let (op, bytes) = if abs.is_file() {
+            ("put", std::fs::read(abs)?)
+        } else if !abs.exists() {
+            ("delete", Vec::new())
+        } else {
+            continue;
+        };
+        let issues = list
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let verbs = list
+            .iter()
+            .map(|(_, verb)| verb.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            "rel {rel}\nop {op}\nseat {}\nissues {}\nverbs {}\nts {now}\nbytes {}\n",
+            one_line(seat),
+            one_line(&issues),
+            one_line(&verbs),
+            hex_encode(&bytes)
+        );
+        let name = pending_name();
+        tracker_tmp::replace_file(&dir.join(name), &body)?;
+    }
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_val(bytes[i])?;
+        let lo = hex_val(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+fn read_queued(bytes: &[u8]) -> Option<QueuedLeaf> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let rel = lines.next()?.strip_prefix("rel ")?.to_string();
+    let op = lines.next()?.strip_prefix("op ")?.to_string();
+    let seat = lines.next()?.strip_prefix("seat ")?.to_string();
+    let issues = lines.next()?.strip_prefix("issues ")?.to_string();
+    let verbs = lines.next()?.strip_prefix("verbs ")?.to_string();
+    let ts = lines.next()?.strip_prefix("ts ")?.parse().ok()?;
+    let encoded = lines.next()?.strip_prefix("bytes ")?;
+    let data = hex_decode(encoded)?;
+    if rel.is_empty() {
+        return None;
+    }
+    Some(QueuedLeaf {
+        rel,
+        op,
+        seat,
+        issues,
+        verbs,
+        ts,
+        bytes: data,
+    })
+}
+
+/// Append queued leaves. The caller records them in the state file after
+/// it drops the pack lock, so the state lock and the pack lock are not held
+/// together. The pending file is removed only after the leaf is in the pack.
+fn drain_pending<S: TileStore>(
+    root: &Path,
+    sidecar: &mut Sidecar<S>,
+) -> std::io::Result<Vec<PendingWrite>> {
+    let dir = root.join(PENDING_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "leaf"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+    for path in files {
+        let bytes = std::fs::read(&path)?;
+        let Some(leaf) = read_queued(&bytes) else {
+            let _ = crate::write_file(path.with_extension("bad"), &bytes);
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let mut meta = BTreeMap::new();
+        meta.insert("seat".to_string(), leaf.seat.clone());
+        meta.insert("ts".to_string(), leaf.ts.to_string());
+        meta.insert("host".to_string(), host_label());
+        if !leaf.issues.is_empty() {
+            meta.insert("issues".to_string(), leaf.issues.clone());
+            meta.insert("verbs".to_string(), leaf.verbs.clone());
+        }
+        let index = if leaf.op == "delete" {
+            sidecar
+                .delete(&leaf.rel, meta)
+                .map_err(|err| std::io::Error::other(err.to_string()))?
+        } else {
+            sidecar
+                .put(&leaf.rel, &leaf.bytes, meta)
+                .map_err(|err| std::io::Error::other(err.to_string()))?
+        };
+        if leaf.issues.is_empty() {
+            ops.push(PendingWrite {
+                path: leaf.rel.clone(),
+                issue: String::new(),
+                verb: if leaf.op == "delete" {
+                    "deleted"
+                } else {
+                    "updated"
+                }
+                .to_string(),
+                seat: leaf.seat.clone(),
+                log_index: index,
+                unix_ts: leaf.ts,
+            });
+        } else {
+            let issues: Vec<&str> = leaf.issues.split(',').filter(|s| !s.is_empty()).collect();
+            let verbs: Vec<&str> = leaf.verbs.split(',').collect();
+            for (at, issue) in issues.iter().enumerate() {
+                ops.push(PendingWrite {
+                    path: leaf.rel.clone(),
+                    issue: (*issue).to_string(),
+                    verb: verbs.get(at).copied().unwrap_or("updated").to_string(),
+                    seat: leaf.seat.clone(),
+                    log_index: index,
+                    unix_ts: leaf.ts,
+                });
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(ops)
+}
+
+fn remember_drained(root: &Path, ops: &[PendingWrite]) {
+    if ops.is_empty() {
+        return;
+    }
+    let _state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
+        .ok()
+        .flatten();
+    let mut state = read_state(root);
+    if state.first_unflushed_at.is_none() {
+        state.first_unflushed_at = ops.iter().map(|op| op.unix_ts).min();
+    }
+    state.unflushed_writes = state.unflushed_writes.saturating_add(ops.len() as u64);
+    for op in ops {
+        state.unflushed_paths.insert(op.path.clone());
+    }
+    state.unflushed_ops.extend(ops.iter().cloned());
+    if state.unflushed_ops.len() > MAX_STORED_PENDING_OPS {
+        let drop_n = state.unflushed_ops.len() - MAX_STORED_PENDING_OPS;
+        state.unflushed_ops.drain(0..drop_n);
+    }
+    let _ = write_state(root, &state);
 }
 
 fn try_safe_push(root: &Path, flush_error: &mut Option<String>) -> bool {
@@ -2213,6 +2535,88 @@ mod tests {
             assert!(!is_log_mode_value(Some(off)), "{off}");
         }
         assert!(!is_log_mode_value(None));
+    }
+
+    #[test]
+    fn a_busy_pack_lock_queues_the_leaf_and_flush_keeps_it() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let key_path = root
+            .parent()
+            .unwrap()
+            .join(format!("ljos-test-pending-{}.key", std::process::id()));
+        let prev_mode = std::env::var_os("LJOS_TRACKER_GIT");
+        let prev_key = std::env::var_os("LJOS_TRACKER_LOG_KEY");
+        let prev_spawn = std::env::var_os("LJOS_TRACKER_GIT_NO_SPAWN");
+        let prev_root = std::env::var_os("VISSUE_ROOT");
+        let prev_seat = std::env::var_os("LJOS_SEAT");
+        std::env::set_var("LJOS_TRACKER_GIT", "log");
+        std::env::set_var("LJOS_TRACKER_LOG_KEY", &key_path);
+        std::env::set_var("LJOS_TRACKER_GIT_NO_SPAWN", "1");
+        std::env::set_var("VISSUE_ROOT", root);
+        std::env::set_var("LJOS_SEAT", "tester");
+
+        let issue = root.join("Software/demo/issues/demo-a1b2.org");
+        std::fs::create_dir_all(issue.parent().unwrap()).unwrap();
+        crate::write_file(
+            &issue,
+            b"* TODO Sample\n:PROPERTIES:\n:ID: demo-a1b2\n:END:\n",
+        )
+        .unwrap();
+        let first = record_writes(&issue, &[("demo-a1b2".into(), "filed".into())], &[], &[]);
+        assert!(first.contains("logged"), "{first}");
+
+        let _held = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
+            .unwrap()
+            .expect("pack lock");
+        crate::write_file(
+            &issue,
+            b"* STARTED Sample\n:PROPERTIES:\n:ID: demo-a1b2\n:END:\nNoted.\n",
+        )
+        .unwrap();
+        let queued = record_writes(&issue, &[("demo-a1b2".into(), "noted".into())], &[], &[]);
+        assert!(queued.contains("queued"), "{queued}");
+        assert!(queued.contains("pack lock busy"), "{queued}");
+        assert!(pending_waiting(root), "the leaf file was not written");
+        drop(_held);
+
+        let flush = flush_tracker_log(
+            root,
+            FlushOptions {
+                push: false,
+                compact: false,
+                force: false,
+                background: false,
+                no_git: true,
+            },
+        )
+        .unwrap();
+        assert!(!flush.skipped, "{}", flush.message);
+        let entries = read_log(root, None, 10).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(
+            entries[1].meta.get("verbs").map(String::as_str),
+            Some("noted")
+        );
+        assert!(
+            !pending_waiting(root),
+            "a drained leaf file was left behind"
+        );
+
+        let _ = std::fs::remove_file(&key_path);
+        for (key, value) in [
+            ("LJOS_TRACKER_GIT", prev_mode),
+            ("LJOS_TRACKER_LOG_KEY", prev_key),
+            ("LJOS_TRACKER_GIT_NO_SPAWN", prev_spawn),
+            ("VISSUE_ROOT", prev_root),
+            ("LJOS_SEAT", prev_seat),
+        ] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]

@@ -340,6 +340,27 @@ fn apply_place(seat: Option<&str>, tracker: Option<&std::path::Path>) {
     }
 }
 
+/// Both transports use this stack. The runtime default is 2 MiB per worker
+/// and per blocking thread, and those stacks stay for the life of the process.
+const WORKER_STACK: usize = 1024 * 1024;
+
+fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = if listening {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).max_blocking_threads(8);
+        builder
+    } else {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.max_blocking_threads(4);
+        builder
+    };
+    builder
+        .thread_stack_size(WORKER_STACK)
+        .thread_keep_alive(std::time::Duration::from_secs(2))
+        .enable_all()
+        .build()
+}
+
 /// Clients keep one server per thread for days, so an idle one must be
 /// cheap. A tool's work runs on the blocking pool or blocks a worker for
 /// one call, so two workers keep the stdin reader moving; the pool is
@@ -370,20 +391,7 @@ fn run() -> anyhow::Result<()> {
         Invocation::Listen { seat, tracker, .. } => (seat.as_deref(), tracker.as_deref(), true),
     };
     apply_place(seat, tracker);
-    let runtime = match invocation {
-        Invocation::Stdio { .. } => tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(4)
-            .thread_stack_size(1024 * 1024)
-            .thread_keep_alive(std::time::Duration::from_secs(2))
-            .enable_all()
-            .build()?,
-        Invocation::Listen { .. } => tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(8)
-            .thread_keep_alive(std::time::Duration::from_secs(2))
-            .enable_all()
-            .build()?,
-    };
+    let runtime = runtime(listening)?;
     let ended = match invocation {
         Invocation::Stdio { .. } => runtime.block_on(serve()),
         Invocation::Listen {
@@ -442,4 +450,43 @@ async fn serve() -> anyhow::Result<()> {
     ljos_cli::retire_seat(ljos_cli::runner_pid());
     ended?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stack size of the calling thread, from `pthread_getattr_np`.
+    fn stack_size() -> usize {
+        // SAFETY: `attr` is written by `pthread_getattr_np` before it is read,
+        // and `pthread_attr_destroy` runs on that same object.
+        unsafe {
+            let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+            assert_eq!(
+                libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()),
+                0
+            );
+            let mut attr = attr.assume_init();
+            let mut addr = std::ptr::null_mut::<libc::c_void>();
+            let mut size = 0usize;
+            assert_eq!(
+                libc::pthread_attr_getstack(&raw mut attr, &mut addr, &mut size),
+                0
+            );
+            libc::pthread_attr_destroy(&raw mut attr);
+            size
+        }
+    }
+
+    #[test]
+    fn a_listen_blocking_thread_uses_the_stdio_stack() {
+        let rt = runtime(true).expect("listen runtime");
+        let size = rt
+            .block_on(async { tokio::task::spawn_blocking(stack_size).await })
+            .expect("stack probe");
+        assert!(
+            (WORKER_STACK..WORKER_STACK.saturating_add(64 * 1024)).contains(&size),
+            "listen stack {size} is not {WORKER_STACK}"
+        );
+    }
 }

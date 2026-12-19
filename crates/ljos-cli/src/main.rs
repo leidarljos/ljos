@@ -6669,6 +6669,21 @@ fn render_write(full: &str, detail: bool, json: bool, id: Option<&str>) -> Strin
     }
 }
 
+/// [`render_write`] for a note. A pin mismatch adds `unsigned` and `signing`
+/// to the JSON object. The text form already carries the sentence.
+fn render_note_write(
+    full: &str,
+    detail: bool,
+    json: bool,
+    mismatch: Option<&ljos_cli::ballot_sig::SigningMismatch>,
+) -> String {
+    let rendered = render_write(full, detail, json, None);
+    match (json, mismatch) {
+        (true, Some(mismatch)) => ljos_cli::ballot_sig::attach_signing_json(&rendered, mismatch),
+        _ => rendered,
+    }
+}
+
 /// The id `ljos search` prints, and the text that was stored.
 fn stored_claim(body: &serde_json::Value, fallback: &str) -> (String, String) {
     let id = body["id"].as_str().unwrap_or("");
@@ -10016,8 +10031,10 @@ fn run_command() -> Result<()> {
                 // graph did not take waits until that write has landed, and
                 // only for a short bound. The tracker prints `{id}: noted`.
                 // A pin that refuses the signature is part of that
-                // confirmation: the note was stored unsigned. A second
-                // `noted on` line used to follow the confirmation.
+                // confirmation: the note was stored unsigned. The mismatch
+                // names the machine, the seat and the pin row, and the pin
+                // is not replaced. A second `noted on` line used to follow
+                // the confirmation.
                 // Text that starts with a dash goes after `--`, so vissue
                 // does not read it as a flag.
                 let guard: &[&str] = if text.starts_with('-') { &["--"] } else { &[] };
@@ -10032,11 +10049,19 @@ fn run_command() -> Result<()> {
                 if let Some(line) = ljos_cli::assist_note_line(&issue) {
                     said.push_str(&line);
                 }
-                said.push_str(&ljos_cli::ballot_sig::note_sign_suffix(&issue));
+                // The note is already stored. A signing-key mismatch stays
+                // in this success text, including `--json` and the MCP
+                // tool text, and does not replace the pin. The same text
+                // says the note was stored unsigned.
+                let signed = ljos_cli::ballot_sig::note_sign_report(&issue);
+                said.push_str(&signed.text);
                 said.push_str(&ljos_cli::persist_tracker(&issue, "noted"));
                 ljos_cli::stamp_note_seat(&issue);
                 ljos_cli::seat_resolve::note_seat_write(&ljos_cli::seat_name());
-                ljos_cli::tell_raw!("{}", render_write(&said, git_detail(verbose), json, None));
+                ljos_cli::tell_raw!(
+                    "{}",
+                    render_note_write(&said, git_detail(verbose), json, signed.mismatch.as_ref())
+                );
             }
         }
         Cmd::Slot {

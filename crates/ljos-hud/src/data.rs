@@ -69,6 +69,11 @@ pub struct Snapshot {
     pub graph: GraphLayout,
     /// False when the pack GET failed. Distinct from an honest empty graph.
     pub pack_ok: bool,
+    /// False when the claim graph could not be read. Distinct from no live claims.
+    pub claims_ok: bool,
+    /// False when the tracker or deed store could not be read. Distinct from
+    /// an issue that simply has no events.
+    pub deeds_ok: bool,
     pub banner: String,
     /// `review_summary` on the same atoms as `due_of`.
     pub review_summary: String,
@@ -88,6 +93,8 @@ impl Default for Snapshot {
             claims: Vec::new(),
             graph: GraphLayout::empty(),
             pack_ok: true,
+            claims_ok: true,
+            deeds_ok: true,
             banner: String::new(),
             review_summary: String::new(),
             island: Vec::new(),
@@ -124,11 +131,11 @@ impl Snapshot {
                 (Vec::new(), GraphLayout::empty(), false, String::new())
             }
         };
-        let claims = match load_claims() {
-            Ok(rows) => rows,
+        let (claims, claims_ok) = match load_claims() {
+            Ok(rows) => (rows, true),
             Err(err) => {
                 banner.push(format!("claims: {err}"));
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let cue = cue
@@ -155,14 +162,14 @@ impl Snapshot {
                 }
             }
         };
-        let events = if issue.is_empty() {
-            Vec::new()
+        let (events, deeds_ok) = if issue.is_empty() {
+            (Vec::new(), true)
         } else {
             match ljos_cli::timeline_events(&issue, ljos_cli::SITTING_TIMELINE) {
-                Ok(rows) => rows,
+                Ok(rows) => (rows, true),
                 Err(err) => {
                     banner.push(format!("deeds: {err}"));
-                    Vec::new()
+                    (Vec::new(), false)
                 }
             }
         };
@@ -171,6 +178,8 @@ impl Snapshot {
             claims,
             graph,
             pack_ok,
+            claims_ok,
+            deeds_ok,
             banner: banner.join(" · "),
             review_summary,
             island,
@@ -186,8 +195,11 @@ impl Snapshot {
     /// The canvas stays empty; this must not invent personas or edges.
     /// An empty message is first paint, not a fake pack-down.
     pub fn banner_only(msg: String) -> Self {
+        let failed = !msg.is_empty();
         Self {
-            pack_ok: msg.is_empty(),
+            pack_ok: !failed,
+            claims_ok: !failed,
+            deeds_ok: !failed,
             banner: msg,
             ..Self::default()
         }
@@ -246,7 +258,10 @@ pub fn work_bin_mtime() -> u128 {
 /// Lease seconds left. Negative when the quiet window has run out.
 #[must_use]
 pub fn lease_remaining_secs(updated_unix: u64, now_unix: u64) -> i64 {
-    claimdag::DEFAULT_LEASE_SECS as i64 - now_unix.saturating_sub(updated_unix) as i64
+    let window = i64::try_from(claimdag::DEFAULT_LEASE_SECS).unwrap_or(i64::MAX);
+    // A raw `as i64` wraps a corrupt far-future `now` into a fresh lease.
+    let elapsed = i64::try_from(now_unix.saturating_sub(updated_unix)).unwrap_or(i64::MAX);
+    window.saturating_sub(elapsed)
 }
 
 /// `12m03s`, `expired`, or `-` when the node is not held.
@@ -329,7 +344,8 @@ fn due_row(atom: &Value, now: &str) -> DueRow {
         kind: atom
             .get("kind")
             .and_then(Value::as_str)
-            .unwrap_or("claim")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
             .to_string(),
         text: atom
             .get("text")
@@ -347,11 +363,25 @@ fn due_row(atom: &Value, now: &str) -> DueRow {
 fn clock_label(due_at: &str, now: &str) -> &'static str {
     if due_at.is_empty() {
         "ungraded"
+    } else if !stamp_shape(due_at) || !stamp_shape(now) {
+        "unreadable"
     } else if due_at < now {
         "overdue"
     } else {
         "later"
     }
+}
+
+/// RFC3339-shaped stamp. Anything else must not compare as overdue or later.
+fn stamp_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 20
+        && b.iter().all(|c| c.is_ascii() && !c.is_ascii_control())
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
 }
 
 fn grade_label(atom: &Value) -> &'static str {
@@ -432,7 +462,7 @@ fn load_hits(cue: &str) -> Result<Vec<HitRow>> {
                 .collect(),
             kind: h.kind,
             text: h.text.chars().take(96).collect(),
-            score: format!("{:.3}", h.score),
+            score: shown_score(Some(h.score)),
         })
         .collect())
 }
@@ -478,7 +508,8 @@ fn island_row(atom: &Value) -> IslandRow {
         kind: atom
             .get("kind")
             .and_then(Value::as_str)
-            .unwrap_or("claim")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
             .to_string(),
         text: atom
             .get("text")
@@ -487,20 +518,45 @@ fn island_row(atom: &Value) -> IslandRow {
             .chars()
             .take(96)
             .collect(),
-        activation: format!(
-            "{:.3}",
-            atom.get("activation")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-        ),
+        activation: shown_score(atom.get("activation").and_then(Value::as_f64)),
         seed: atom.get("seed").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
+/// A finite score, or `-` when the number is missing or not a real metric.
+fn shown_score(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.is_finite() && n.abs() < 1.0e6 => format!("{n:.3}"),
+        _ => "-".into(),
+    }
+}
+
 /// One deed-rail line from a library [`ljos_cli::Event`].
+/// Clock and text are one clipped line so a corrupt note cannot grow the rail.
 #[must_use]
 pub fn event_line(e: &ljos_cli::Event) -> String {
-    format!("{}  {}  {}", e.source, e.clock, e.text)
+    format!(
+        "{}  {}  {}",
+        e.source,
+        one_line(&e.clock, 16),
+        one_line(&e.text, 96)
+    )
+}
+
+/// First `max` scalar characters, newlines flattened. Longer input ends in `...`.
+fn one_line(s: &str, max: usize) -> String {
+    let max = max.max(3);
+    let mut out = String::new();
+    for (n, c) in s.chars().enumerate() {
+        if n >= max {
+            let keep = max - 3;
+            let mut clipped: String = out.chars().take(keep).collect();
+            clipped.push_str("...");
+            return clipped;
+        }
+        out.push(if c == '\n' || c == '\r' { ' ' } else { c });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -519,6 +575,12 @@ mod tests {
         assert!(row.due_at.is_empty());
         assert_eq!(row.clock, "ungraded");
         assert_eq!(row.grade, "ungraded");
+        let bare = due_row(
+            &serde_json::json!({"text": "x"}),
+            "2026-09-20T10:00:00.000Z",
+        );
+        assert_eq!(bare.kind, "-", "a missing kind is not a claim");
+        assert_eq!(bare.id, "?");
     }
 
     #[test]
@@ -561,6 +623,14 @@ mod tests {
             clock_label("2026-09-19T00:00:00.000Z", now),
             "due",
             "due_at < now is overdue, not due"
+        );
+        assert_eq!(clock_label("not-a-date", now), "unreadable");
+        assert_eq!(clock_label("2026", now), "unreadable");
+        assert_eq!(clock_label("0", now), "unreadable");
+        assert_eq!(
+            clock_label("2026-09-20T11:59:59.000Z", ""),
+            "unreadable",
+            "a missing now must not compare as overdue"
         );
         let src = include_str!("data.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
@@ -653,6 +723,13 @@ mod tests {
             format_lease("claimed", 0, claimdag::DEFAULT_LEASE_SECS - 45),
             "45s"
         );
+        assert!(
+            lease_remaining_secs(0, u64::MAX) < 0,
+            "a wrapped cast must not become a fresh lease"
+        );
+        assert_eq!(format_lease("claimed", 0, u64::MAX), "expired");
+        let future = format_lease("claimed", u64::MAX, 0);
+        assert!(future.len() < 16, "{future}");
     }
 
     #[test]
@@ -739,6 +816,8 @@ mod tests {
         assert!(!snap.pack_ok);
         assert_eq!(snap.banner, "pack: down");
         assert!(snap.graph.paint_ops(0, true, 400.0, 400.0).is_empty());
+        assert!(!snap.claims_ok);
+        assert!(!snap.deeds_ok);
     }
 
     #[test]
@@ -746,6 +825,8 @@ mod tests {
         let _process_read = ljos_test_boot::env_read_lock();
         let snap = Snapshot::banner_only(String::new());
         assert!(snap.pack_ok, "first paint must not fake pack-down");
+        assert!(snap.claims_ok);
+        assert!(snap.deeds_ok);
         assert!(snap.graph.is_empty());
         assert!(snap.banner.is_empty());
     }
@@ -763,5 +844,35 @@ mod tests {
         assert!(line.contains("deed"));
         assert!(line.contains("08:01"));
         assert!(line.contains("deed-file-x"));
+    }
+
+    #[test]
+    fn missing_activation_is_not_a_zero_score() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let row = island_row(&serde_json::json!({"id": "abc", "text": "t"}));
+        assert_eq!(row.activation, "-");
+        assert_eq!(row.kind, "-");
+        let zero = island_row(&serde_json::json!({"activation": 0.0, "kind": "lesson"}));
+        assert_eq!(zero.activation, "0.000");
+        let bad = island_row(&serde_json::json!({"activation": 1.0e308}));
+        assert_eq!(bad.activation, "-");
+        assert_eq!(shown_score(Some(f64::NAN)), "-");
+        assert_eq!(shown_score(None), "-");
+    }
+
+    #[test]
+    fn event_line_clips_a_corrupt_note() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let e = ljos_cli::Event {
+            days: 1,
+            clock: "08:01:99-extra".into(),
+            source: "deed",
+            text: format!("line1\n{}", "y".repeat(400)),
+        };
+        let line = event_line(&e);
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains("..."));
+        assert!(line.chars().count() < 140, "{}", line.chars().count());
+        assert!(line.starts_with("deed  "));
     }
 }

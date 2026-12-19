@@ -54,9 +54,12 @@ impl Ports {
 const DEFAULT_LOGIN_SERVER: &str = "https://hs.grund.rgoswami.me";
 
 /// The bound on one `up` or `down`, in seconds: the `timeout -k 5 30` the
-/// documented caller wraps a sitting in. `LJOS_MESH_WAIT` sets another.
-/// Each external call in the join uses this same bound.
+/// documented caller wraps a sitting in. `LJOS_MESH_WAIT` sets another,
+/// and it cannot be longer than a day. Each external call in the join
+/// uses this same bound.
 const WAIT_SECS: u64 = 30;
+/// The longest `LJOS_MESH_WAIT`. A larger value used to overflow `Instant`.
+const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// How long a stopped tailscaled has to exit before it is killed: the
 /// `-k 5` of that bound.
 const GRACE: Duration = Duration::from_secs(5);
@@ -178,8 +181,23 @@ fn call_timeout() -> Duration {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s > 0)
-        .unwrap_or(WAIT_SECS);
+        .unwrap_or(WAIT_SECS)
+        .min(MAX_WAIT_SECS);
     Duration::from_secs(secs)
+}
+
+/// `now + after`, or the longest wait when the sum would overflow.
+fn deadline_in(after: Duration) -> Instant {
+    Instant::now()
+        .checked_add(after)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_WAIT_SECS))
+}
+
+/// A real socket. A symlink, a regular file, or a missing path is not one,
+/// so a planted name is not treated as tailscaled's socket.
+fn live_socket(socket: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn timed_out(err: &anyhow::Error) -> bool {
@@ -559,7 +577,7 @@ fn daemon_for(
         Ok(child) => child,
         Err(e) => return Err(Fail::step("tailscaled", e)),
     };
-    if let Err(e) = wait_for_socket(socket, Some(&mut child), Instant::now() + call_timeout()) {
+    if let Err(e) = wait_for_socket(socket, Some(&mut child), deadline_in(call_timeout())) {
         reap(Some(child), dir);
         return Err(Fail::step("tailscaled", e));
     }
@@ -783,17 +801,49 @@ fn fetch(dir: &Path) -> Result<(), Fail> {
 
 fn download(dest: &Path) -> Result<()> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if std::fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("{} is a symlink", dest.display());
+    }
+    let timeout = call_timeout();
+    let deadline = deadline_in(timeout);
+    // One read is not allowed to sit for the whole bound: a trickle of one
+    // byte per read would otherwise run past it. Five seconds is long
+    // enough for a slow link and short enough to notice the deadline.
+    let slice = Duration::from_secs(5).min(timeout);
     let url = format!("https://pkgs.tailscale.com/stable/{}", tarball_name());
-    let agent = ureq::AgentBuilder::new().timeout(call_timeout()).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(slice)
+        .timeout_write(slice)
+        .build();
     let resp = agent.get(&url).call().with_context(|| url.to_string())?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
+        reason = "writes a file that is not a git hook; O_NOFOLLOW refuses a symlink"
     )]
-    let mut file =
-        std::fs::File::create(dest).with_context(|| format!("write {}", dest.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dest)
+        .with_context(|| format!("write {}", dest.display()))?;
     let mut reader = resp.into_reader().take(TARBALL_MAX_BYTES);
-    std::io::copy(&mut reader, &mut file).with_context(|| format!("read {url}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            bail!("did not finish within {} s", timeout.as_secs());
+        }
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read {url}"))?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut file, &buf[..n])
+            .with_context(|| format!("write {}", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -896,7 +946,7 @@ fn run(cmd: Command) -> Result<Output> {
 
 /// `tailscale status --json`, or none when no daemon answers on `socket`.
 fn status_json(tailscale: &Path, socket: &Path) -> Result<Option<Value>> {
-    if !socket.exists() {
+    if !live_socket(socket) {
         return Ok(None);
     }
     let mut cmd = tailscale_cmd(tailscale, socket);
@@ -960,7 +1010,7 @@ fn record(dir: &Path, pid: u32, at: Option<String>) -> Result<()> {
 }
 
 fn wait_for_socket(socket: &Path, mut child: Option<&mut Child>, deadline: Instant) -> Result<()> {
-    while !socket.exists() {
+    while !live_socket(socket) {
         if let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             bail!("exited {status} before it opened its socket");
         }
@@ -1004,8 +1054,26 @@ fn login(
 
 fn reap(child: Option<Child>, dir: &Path) {
     if let Some(mut child) = child {
-        kill_group(child.id(), libc::SIGKILL);
-        let _ = child.wait();
+        let pid = child.id();
+        if !kill_group(pid, libc::SIGKILL) {
+            let _ = child.kill();
+        }
+        let until = Instant::now() + GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= until => {
+                    // SIGKILL did not finish it. A waiter reaps it when it
+                    // does, and this call returns.
+                    let _ = child.kill();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    break;
+                }
+                Ok(None) => std::thread::sleep(POLL),
+            }
+        }
     }
     let _ = std::fs::remove_file(dir.join(PID));
     let _ = std::fs::remove_file(dir.join(SOCKET));
@@ -1086,13 +1154,13 @@ fn down_inner() -> MeshOut {
     let dir = state_dir();
     let socket = dir.join(SOCKET);
     let joined = dir.join(JOINED);
-    if !socket.exists() && !dir.join(PID).exists() && !joined.exists() {
+    if !live_socket(&socket) && !dir.join(PID).exists() && !joined.exists() {
         return MeshOut::ok("mesh down: not on the mesh");
     }
     let hostname = std::fs::read_to_string(&joined).unwrap_or_default();
     let hostname = hostname.trim().to_string();
     let mut errors = Vec::new();
-    if socket.exists() {
+    if live_socket(&socket) {
         match logout_bin(&dir) {
             Some(tailscale) => {
                 let mut cmd = tailscale_cmd(&tailscale, &socket);
@@ -1174,12 +1242,12 @@ fn status_socket() -> PathBuf {
         return sock;
     }
     let own = state_dir().join(SOCKET);
-    if own.exists() {
+    if live_socket(&own) {
         return own;
     }
     if let Some(run) = runtime_dir() {
         let managed = run.join("leidarljos-mesh").join(SOCKET);
-        if managed.exists() {
+        if live_socket(&managed) {
             return managed;
         }
     }
@@ -1212,7 +1280,7 @@ pub fn status_text() -> (String, bool) {
 /// `tailscale status --json` for [`status_text`]. `key_env` is removed from
 /// the child, the same way a join does not hand the key to tailscale.
 fn status_for_text(tailscale: &Path, socket: &Path, key_env: &str) -> Result<Option<Value>> {
-    if !socket.exists() {
+    if !live_socket(socket) {
         return Ok(None);
     }
     let mut cmd = tailscale_cmd(tailscale, socket);
@@ -1424,5 +1492,57 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn an_absurd_mesh_wait_stays_inside_a_day() {
+        let _env = crate::test_env_lock();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_MESH_WAIT", u64::MAX.to_string());
+        });
+        let timeout = call_timeout();
+        assert_eq!(timeout, Duration::from_secs(MAX_WAIT_SECS));
+        assert!(deadline_in(timeout) > Instant::now());
+    }
+
+    #[test]
+    fn a_symlink_is_not_a_ready_socket() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture file")]
+        std::fs::write(&target, "x").unwrap();
+        let sock = dir.path().join(SOCKET);
+        #[expect(clippy::disallowed_methods, reason = "creates test fixture symlink")]
+        std::os::unix::fs::symlink(&target, &sock).unwrap();
+        let err = wait_for_socket(&sock, None, Instant::now() + Duration::from_millis(80))
+            .expect_err("a symlink is not the socket");
+        assert!(err.to_string().contains("opened no socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    #[test]
+    fn reap_stops_the_child_and_returns() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = Instant::now();
+        reap(Some(child), dir.path());
+        assert!(started.elapsed() < Duration::from_secs(2), "reap waited");
+        let live = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        assert!(!live, "sleep {pid} is still running");
     }
 }

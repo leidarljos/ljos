@@ -1419,12 +1419,21 @@ struct Report {
 }
 
 fn parse_file(layer: &Layer, warnings: &mut Vec<String>, found: &mut Vec<Found>) {
-    if layer.role == Role::Named && !layer.path.exists() {
-        warnings.push(format!(
-            "LJOS_CONFIG names {}, which does not exist",
-            layer.path.display()
-        ));
-        return;
+    if layer.role == Role::Named {
+        match std::fs::metadata(&layer.path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                warnings.push(format!(
+                    "LJOS_CONFIG names {}, which {}",
+                    layer.path.display(),
+                    missing_why(&layer.path)
+                ));
+                return;
+            }
+            // Permission and other errors fall through to the read, which
+            // says the file cannot be read. `exists` would call them missing.
+            Err(_) => {}
+        }
     }
     let text = match crate::read_plain_file(&layer.path) {
         Ok(text) => text,
@@ -1548,9 +1557,9 @@ fn walk(
             if let Some(raw) = value.as_str() {
                 if !raw.is_empty() && !off_word(raw) {
                     let target = resolve_path(raw, &layer.path);
-                    if !target.exists() {
+                    if let Some(why) = absent_path(&target) {
                         warnings.push(format!(
-                            "key `{name}` in {} names {}, which does not exist",
+                            "key `{name}` in {} names {}, which {why}",
                             layer.path.display(),
                             target.display()
                         ));
@@ -1575,11 +1584,29 @@ fn walk(
 }
 
 fn resolve_path(raw: &str, file: &Path) -> PathBuf {
-    let path = PathBuf::from(raw);
+    let path = crate::expand(raw);
     if path.is_absolute() {
         path
     } else {
         file.parent().unwrap_or(Path::new(".")).join(path)
+    }
+}
+
+/// Why `path` is not a usable file, or `None` when it can be stat'd.
+/// A dangling symlink and a permission error are not "does not exist".
+fn absent_path(path: &Path) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(missing_why(path)),
+        Err(err) => Some(format!("cannot be read ({err})")),
+    }
+}
+
+fn missing_why(path: &Path) -> String {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        "is a dangling symlink".to_string()
+    } else {
+        "does not exist".to_string()
     }
 }
 
@@ -1632,8 +1659,11 @@ fn report(cwd: Option<&Path>) -> Report {
             if var.name == "LJOS_GRAPHIFY" {
                 continue;
             }
-            if var.name == "LJOS_CONFIG" && !Path::new(&value).exists() {
-                warnings.push(format!("LJOS_CONFIG names {value}, which does not exist"));
+            if var.name == "LJOS_CONFIG" {
+                let path = crate::expand(&value);
+                if let Some(why) = absent_path(&path) {
+                    warnings.push(format!("LJOS_CONFIG names {value}, which {why}"));
+                }
             }
             rows.push(format!(
                 "{} is {} from {}",
@@ -1709,8 +1739,11 @@ fn graphify_rows(found: &[Found], warnings: &mut Vec<String>, rows: &mut Vec<Str
     };
     hits.sort_by_key(|item| rank(item.role));
     if let Some(value) = env.as_deref() {
-        if !off_word(value) && !Path::new(value).exists() && value != "off" {
-            warnings.push(format!("LJOS_GRAPHIFY names {value}, which does not exist"));
+        if !off_word(value) && value != "off" {
+            let path = crate::expand(value);
+            if let Some(why) = absent_path(&path) {
+                warnings.push(format!("LJOS_GRAPHIFY names {value}, which {why}"));
+            }
         }
         rows.push(format!("graphify is {value} from LJOS_GRAPHIFY"));
         if let Some(file) = hits.first() {
@@ -1912,6 +1945,90 @@ pub fn reference_org() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "writes test fixture config")]
+    fn a_tilde_path_that_exists_is_not_missing() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("pol.toml"), "ok\n").unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("ljos.toml"),
+            "policyd_config = \"~/pol.toml\"\n",
+        )
+        .unwrap();
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir(&xdg).unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        });
+        let lines = warnings(Some(&project));
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains("does not exist") && !joined.contains("cannot be read"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "writes test fixture config")]
+    fn an_unreadable_path_is_not_called_missing() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("pol.toml"), "ok\n").unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let target = hidden.join("pol.toml");
+        std::fs::write(
+            project.join("ljos.toml"),
+            format!("policyd_config = \"{}\"\n", target.display()),
+        )
+        .unwrap();
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir(&xdg).unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        });
+        let _mode = DirMode::close(&hidden);
+        let lines = warnings(Some(&project));
+        let joined = lines.join("\n");
+        assert!(joined.contains("cannot be read"), "{joined}");
+        assert!(!joined.contains("does not exist"), "{joined}");
+    }
+
+    /// Restore a directory mode so the temp dir can be removed.
+    struct DirMode(std::path::PathBuf);
+
+    impl DirMode {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture directory permission toggle"
+        )]
+        fn close(path: &std::path::Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Self(path.to_path_buf())
+        }
+    }
+
+    impl Drop for DirMode {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "restores test fixture directory mode"
+        )]
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
 
     #[test]
     fn a_misspelled_variable_names_the_nearest_one() {

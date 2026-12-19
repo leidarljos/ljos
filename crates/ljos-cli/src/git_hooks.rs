@@ -2098,18 +2098,26 @@ fn git_line(args: &[&str]) -> Option<String> {
 }
 
 fn global_hooks_path(git_env: &[(&str, &str)]) -> Option<String> {
-    let out = git_command(
+    // No global file, or a plain file with no hooksPath and no include:
+    // git would print nothing. Skip the process.
+    if !global_config_needs_git(git_env) {
+        return None;
+    }
+    // `--includes` follows an include in the global file. `--global` alone
+    // does not, so a hooks path that lives in the included file was reported
+    // as unset. `--type=path` expands a leading `~`, matching `hook_git_runs`.
+    let mut cmd = git_command(
         &[
             "config",
             "--global",
+            "--includes",
             "--type=path",
             "--get",
             "core.hooksPath",
         ],
         git_env,
-    )
-    .output()
-    .ok()?;
+    );
+    let out = crate::bounded_output(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2122,25 +2130,91 @@ fn global_hooks_path(git_env: &[(&str, &str)]) -> Option<String> {
     }
 }
 
+/// Whether `git config --global` might name `core.hooksPath`.
+/// A missing file cannot. A symlink, a directory, or a file that mentions
+/// `hooksPath` or `include` can, and the caller asks git.
+fn global_config_needs_git(git_env: &[(&str, &str)]) -> bool {
+    let Some(path) = global_config_path(git_env) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(&path) {
+        Err(_) => false,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 => {
+            true
+        }
+        Ok(_) => std::fs::read_to_string(&path).is_ok_and(|text| config_mentions_hooks(&text)),
+    }
+}
+
+fn config_mentions_hooks(text: &str) -> bool {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("hookspath") || lower.contains("include") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The one global file git reads for this environment.
+/// `GIT_CONFIG_GLOBAL` replaces `~/.gitconfig`. When `~/.gitconfig` exists,
+/// the XDG file is not read.
+fn global_config_path(git_env: &[(&str, &str)]) -> Option<PathBuf> {
+    if let Some(path) = git_env_value(git_env, "GIT_CONFIG_GLOBAL") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(home) = git_env_value(git_env, "HOME") {
+        let dot = PathBuf::from(&home).join(".gitconfig");
+        if dot.is_file() {
+            return Some(dot);
+        }
+    }
+    let xdg = git_env_value(git_env, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| git_env_value(git_env, "HOME").map(|home| PathBuf::from(home).join(".config")));
+    let path = xdg?.join("git").join("config");
+    path.is_file().then_some(path)
+}
+
+fn git_env_value(git_env: &[(&str, &str)], key: &str) -> Option<String> {
+    let listed = git_env
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| *value);
+    let raw = match listed {
+        Some(value) => value.to_string(),
+        None => std::env::var(key).unwrap_or_default(),
+    };
+    let raw = raw.trim();
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
+fn git_output(mut cmd: Command) -> Result<std::process::Output> {
+    crate::bounded_output(&mut cmd).context("git-hooks: git config")
+}
+
 fn set_global_hooks_path(path: &Path, git_env: &[(&str, &str)]) -> Result<()> {
     let value = path.display().to_string();
-    let status = git_command(&["config", "--global", "core.hooksPath", &value], git_env)
-        .status()
-        .context("git-hooks: git config")?;
-    if !status.success() {
+    let out = git_output(git_command(
+        &["config", "--global", "core.hooksPath", &value],
+        git_env,
+    ))?;
+    if !out.status.success() {
         bail!("git-hooks: could not set core.hooksPath");
     }
     Ok(())
 }
 
 fn unset_global_hooks_path(git_env: &[(&str, &str)]) -> Result<()> {
-    let status = git_command(
+    let out = git_output(git_command(
         &["config", "--global", "--unset", "core.hooksPath"],
         git_env,
-    )
-    .status()
-    .context("git-hooks: git config")?;
-    if !status.success() {
+    ))?;
+    if !out.status.success() {
         bail!("git-hooks: could not unset core.hooksPath");
     }
     Ok(())
@@ -3712,5 +3786,56 @@ mod tests {
         assert_eq!(present_commits.unwrap(), vec![second_sha.clone()]);
         assert_eq!(fallback_two.unwrap(), vec![second_sha, clean_sha]);
         assert!(bad_local.is_err(), "missing local sha must still error");
+    }
+
+    #[test]
+    fn an_empty_global_config_does_not_run_git() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let mark = dir.path().join("ran");
+        crate::install_executable(
+            &bin.join("git"),
+            format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg"));
+            std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
+            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        });
+        let row = doctor_row();
+        assert!(row.state.starts_with(HOOKS_UNSET), "{}", row.state);
+        assert!(!mark.exists(), "git ran for an empty global config");
+    }
+
+    #[test]
+    fn an_included_hooks_path_is_the_one_git_uses() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let inc = dir.path().join("inc");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture gitconfig")]
+        std::fs::write(&inc, format!("[core]\n\thooksPath = {}\n", hooks.display())).unwrap();
+        let global = dir.path().join("gitconfig");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture gitconfig")]
+        std::fs::write(&global, format!("[include]\n\tpath = {}\n", inc.display())).unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg"));
+            std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
+        });
+        let row = doctor_row();
+        assert!(
+            row.state.contains(&hooks.display().to_string()),
+            "{}",
+            row.state
+        );
+        assert!(!row.state.starts_with(HOOKS_UNSET), "{}", row.state);
     }
 }

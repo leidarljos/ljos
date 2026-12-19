@@ -15,7 +15,6 @@
 //! `--fix` prints one line for each repair and one line for each problem
 //! it could not repair, and that line names the one command to run.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::Habitat;
@@ -154,14 +153,15 @@ fn home_row() -> Option<Habitat> {
 fn config_row() -> Option<Habitat> {
     let path = config_file()?;
     // A missing file is the defaults. Doctor does not warn about it.
-    // A path that is present and is not a file still needs a repair.
-    if path.is_file() || !path.exists() {
-        return None;
-    }
-    Some(problem(
-        "ljos config",
-        format!("{} is not a file", path.display()),
-    ))
+    // A regular file, including one reached through a symlink that names a
+    // file, is read as it is. A dangling symlink and a directory are not.
+    let why = match config_place(&path) {
+        Place::Missing | Place::File => return None,
+        Place::Symlink => format!("{} is a dangling symlink", path.display()),
+        Place::NotFile => format!("{} is not a file", path.display()),
+        Place::Unreadable(err) => format!("{} cannot be read ({err})", path.display()),
+    };
+    Some(problem("ljos config", why))
 }
 
 fn session_row() -> Option<Habitat> {
@@ -180,44 +180,92 @@ fn repair_home() -> Option<String> {
     match create_private_dir(&path) {
         Ok(()) => Some(format!("fixed ljos home: created {}", path.display())),
         Err(err) => Some(format!(
-            "left ljos home: {} ({err}), so run `mkdir -p {}`",
+            "left ljos home: {} ({err}), so run `{}`",
             path.display(),
-            sh_quote(&path)
+            home_fix(&path)
         )),
     }
 }
 
+/// `mkdir -p` when the path is absent. When a file or a symlink already
+/// occupies it, `mkdir` cannot create the directory until that name moves.
+fn home_fix(path: &Path) -> String {
+    if std::fs::symlink_metadata(path).is_ok() {
+        format!("mv {} {}", sh_quote(path), sh_quote(&aside(path)))
+    } else {
+        format!("mkdir -p {}", sh_quote(path))
+    }
+}
+
+fn aside(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("path");
+    path.with_file_name(format!("{name}.off"))
+}
+
 fn repair_config() -> Option<String> {
     let path = config_file()?;
-    if path.is_file() {
-        return None;
-    }
-    if path.exists() {
-        return Some(format!(
-            "left ljos config: {} is not a file, so run `mkdir -p {}`",
+    match config_place(&path) {
+        Place::File => None,
+        Place::NotFile | Place::Unreadable(_) => Some(format!(
+            "left ljos config: {} is not a file, so run `mv {} {}`",
             path.display(),
-            sh_quote(&path)
-        ));
+            sh_quote(&path),
+            sh_quote(&aside(&path))
+        )),
+        Place::Missing | Place::Symlink => Some(write_config(&path)),
     }
+}
+
+/// Write the default config.
+/// A dangling symlink is replaced, so the missing target is not created.
+fn write_config(path: &Path) -> String {
     if let Some(dir) = path.parent() {
-        if let Err(err) = create_private_dir(dir) {
-            return Some(format!(
-                "left ljos config: {} ({err}), so run `mkdir -p {}`",
-                path.display(),
-                sh_quote(dir)
-            ));
+        if !dir_ready(dir) {
+            if let Err(err) = create_private_dir(dir) {
+                return format!(
+                    "left ljos config: {} ({err}), so run `mkdir -p {}`",
+                    path.display(),
+                    sh_quote(dir)
+                );
+            }
         }
     }
-    match write_private(&path, CONFIG_TEXT) {
-        Ok(()) => Some(format!(
-            "fixed ljos config: wrote {} with defaults",
-            path.display()
-        )),
-        Err(err) => Some(format!(
+    match crate::publish(
+        path,
+        crate::Content::Bytes(CONFIG_TEXT.as_bytes()),
+        crate::Mode::Exactly(0o600),
+    ) {
+        Ok(()) => format!("fixed ljos config: wrote {} with defaults", path.display()),
+        Err(err) => format!(
             "left ljos config: {} ({err}), so run `mkdir -p {}`",
             path.display(),
             sh_quote(path.parent().unwrap_or(Path::new(".")))
-        )),
+        ),
+    }
+}
+
+enum Place {
+    Missing,
+    File,
+    /// A symlink whose target is not a file.
+    Symlink,
+    NotFile,
+    Unreadable(String),
+}
+
+fn config_place(path: &Path) -> Place {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Place::Missing,
+        Err(err) => Place::Unreadable(err.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if path.is_file() {
+                Place::File
+            } else {
+                Place::Symlink
+            }
+        }
+        Ok(meta) if meta.is_file() => Place::File,
+        Ok(_) => Place::NotFile,
     }
 }
 
@@ -498,23 +546,6 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    let mut file = options.open(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
-}
-
 fn pack_may_start() -> bool {
     !url_blocks() && !crate::bookkeep::ljos_is_off() && crate::on_path("packset")
 }
@@ -543,5 +574,55 @@ fn sh_quote(path: &Path) -> String {
         format!("'{}'", text.replace('\'', "'\\''"))
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dangling_config_symlink_is_replaced_and_does_not_create_the_target() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cfg");
+        let file = base.join("ljos").join("ljos.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let missing = dir.path().join("missing.toml");
+        #[expect(clippy::disallowed_methods, reason = "creates test fixture symlink")]
+        std::os::unix::fs::symlink(&missing, &file).unwrap();
+        crate::with_config_home(&base, || {
+            let row = config_row().expect("a dangling symlink warns");
+            assert!(row.state.contains("dangling symlink"), "{}", row.state);
+            let fixed = repair_config().expect("repair");
+            assert!(fixed.contains("fixed ljos config"), "{fixed}");
+        });
+        assert!(!missing.exists(), "the symlink target was created");
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("keeps its default"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config mode is {mode:04o}");
+        }
+    }
+
+    #[test]
+    fn a_config_directory_names_mv_not_mkdir() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cfg");
+        let file = base.join("ljos").join("ljos.toml");
+        std::fs::create_dir_all(&file).unwrap();
+        crate::with_config_home(&base, || {
+            let row = config_row().expect("a directory warns");
+            assert!(row.state.contains("is not a file"), "{}", row.state);
+            let left = repair_config().expect("repair");
+            assert!(left.contains("mv "), "{left}");
+            assert!(!left.contains("mkdir -p"), "{left}");
+        });
+        assert!(file.is_dir(), "the directory was removed");
     }
 }

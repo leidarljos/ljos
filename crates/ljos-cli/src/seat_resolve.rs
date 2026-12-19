@@ -921,6 +921,17 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let _lock = crate::test_env_lock();
         let saved = std::env::var_os("LJOS_SEAT");
+        let saved_vissue_root = std::env::var_os("VISSUE_ROOT");
+        let saved_issue_root = std::env::var_os("ISSUE_ROOT");
+        let saved_vissue_config = std::env::var_os("VISSUE_CONFIG");
+        let saved_home = std::env::var_os("HOME");
+        let iso = tempfile::tempdir().unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("VISSUE_ROOT", iso.path());
+            std::env::set_var("ISSUE_ROOT", iso.path());
+            std::env::set_var("VISSUE_CONFIG", iso.path().join("no-config.toml"));
+            std::env::set_var("HOME", iso.path());
+        });
         let too_long = "a".repeat(65);
         let malformed = [
             "",
@@ -981,9 +992,17 @@ mod tests {
         }
 
         crate::with_env_mutation(|| unsafe {
-            match saved {
-                Some(v) => std::env::set_var("LJOS_SEAT", v),
-                None => std::env::remove_var("LJOS_SEAT"),
+            for (key, prev) in [
+                ("LJOS_SEAT", saved),
+                ("VISSUE_ROOT", saved_vissue_root),
+                ("ISSUE_ROOT", saved_issue_root),
+                ("VISSUE_CONFIG", saved_vissue_config),
+                ("HOME", saved_home),
+            ] {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
             }
         });
     }

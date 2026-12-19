@@ -905,12 +905,13 @@ pub fn send(args: &Send<'_>) -> Result<String> {
         .as_deref()
         .map(|name| members(&atoms, name))
         .unwrap_or_default();
-    let to = recipients(from.as_str(), args.seat, group.as_deref(), &roster)?;
+    let mut to = recipients(from.as_str(), args.seat, group.as_deref(), &roster)?;
     if group.is_none() {
         ensure_mail(&client, "send", MAIL_QUIET)?;
         if !args.new_seat {
             let known = known_seats(&seats_heard()?);
-            for seat in &to {
+            for seat in &mut to {
+                *seat = super::seat_alias_in(seat, &known);
                 check_known(seat, &known, false)?;
             }
         }
