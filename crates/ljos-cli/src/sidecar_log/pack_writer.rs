@@ -148,8 +148,18 @@ mod tests {
     fn refuses_ambiguous_or_out_of_range_process_identifiers() {
         let (root, lock) = fixture();
         for raw in [
-            "", "0\n", "-1\n", "+1\n", "01\n", "3", "4\r\n", "5 \n", " 6\n", "7\n8\n",
-            "2147483648\n", "12345678901\n",
+            "",
+            "0\n",
+            "-1\n",
+            "+1\n",
+            "01\n",
+            "3",
+            "4\r\n",
+            "5 \n",
+            " 6\n",
+            "7\n8\n",
+            "2147483648\n",
+            "12345678901\n",
         ] {
             crate::write_file(&lock, raw).unwrap();
             assert_eq!(inspect(root.path()), Some(PackWriter::Unknown), "{raw:?}");
@@ -177,7 +187,10 @@ mod tests {
         crate::change_mode(parent, 0o770).unwrap();
         assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
         crate::change_mode(parent, 0o700).unwrap();
-        #[expect(clippy::disallowed_methods, reason = "fixture for a second directory entry")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixture for a second directory entry"
+        )]
         fs::hard_link(&lock, root.path().join("alias")).unwrap();
         assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
     }

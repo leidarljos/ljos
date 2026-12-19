@@ -792,9 +792,7 @@ pub fn record_writes(
             let summary = summarize_writes(writes, others, &paths);
             format!("tracker git: queued {summary} in rfc9162 sidecar pending ({reason})\n")
         }
-        Err(err) => format!(
-            "tracker git: {reason} and the write could not be queued: {err}\n"
-        ),
+        Err(err) => format!("tracker git: {reason} and the write could not be queued: {err}\n"),
     };
     let pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), true) {
         Ok(Some(guard)) => guard,
