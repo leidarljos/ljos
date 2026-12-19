@@ -8,11 +8,11 @@
 # also exits 1 when `LJOS_TEST_SHARD_SLOW` is only spaces. An empty
 # `LJOS_TEST_SHARD_SLOW` takes the default. `--check` passes on the stub
 # workspace and fails when the `lib` row is gone. `--list lib` prints
-# the build line, then the
-# `--lib` line. `--list runner` and `--list all` do not print a build
-# line. `--list rest` prints the `ljos-hud` build line, then its test
-# lines, and prints nothing when it has no test line. Run mode on
-# `rest` names the build line before the first test line.
+# the build line, then the `--lib` line. `--list runner` and `--list all`
+# do not print a build line. `--list rest` prints the `ljos-hud` build
+# line, then its test lines, and prints nothing when it has no test
+# line. Run mode on `rest` names the build line before the first test
+# line.
 # A failed build does not start the lib tests.
 # `.github/workflows/ci.yml` names `Shard coverage` before `Workspace tests`.
 # The `cargo test` job compares the result with `success` only.

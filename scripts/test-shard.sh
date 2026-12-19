@@ -15,9 +15,9 @@
 #
 # `LJOS_TEST_SHARD_SLOW` is a space- or tab-separated single-line list of
 # package:target names (a newline ends the list). Those targets run with
-# the slow row of the table below. Every
-# other integration test, every binary that has tests, and the doc
-# tests run with the others row. The default is `ljos:release_runner`.
+# the slow row of the table below. Every other integration test, every
+# binary that has tests, and the doc tests run with the others row. The
+# default is `ljos:release_runner`.
 # A new slow test is another name in that list.
 # An empty or unset `LJOS_TEST_SHARD_SLOW` takes the default
 # `ljos:release_runner`.
