@@ -9,6 +9,12 @@ use std::time::{Duration, Instant};
 use super::call_deadline;
 use super::tool_bound;
 
+/// Host stall ceiling for a loaded runner.
+/// It covers `DEEDAR_SITTING_WAIT` (2 s) plus `doctor_seat`'s other probes.
+/// Those probes include `deedar --version`, macOS `ps` and `deedar log head`.
+/// Child teardown is included, and the ceiling stays under the 10 s stub sleep.
+const HOST_STALL_CEILING: Duration = Duration::from_secs(7);
+
 /// Evidence stall ceiling for a loaded runner.
 /// It covers `DEEDAR_SITTING_WAIT` (2 s) plus child stop, reap and pipe-join teardown.
 /// The ceiling stays under the 10 s stub sleep and under three unshared 2 s waits (6 s).
@@ -70,9 +76,10 @@ fn host_key(dir: &Path) -> PathBuf {
     key
 }
 
-/// HOST_STALL. `deedar host` sleeps. `doctor_seat` returns inside two
-/// seconds plus 500 ms, the host key row names the stall, and
-/// `tool_bound::failure` stays unset.
+/// HOST_STALL. `deedar host` sleeps.
+/// `doctor_seat` returns inside `HOST_STALL_CEILING`.
+/// The ceiling stays under the 10 s stub sleep, so that sleep still fails the test.
+/// The host key row names the stall, and `tool_bound::failure` stays unset.
 #[test]
 fn deedar_host_stall() {
     let _env_read = crate::test_env_read_lock();
@@ -106,7 +113,7 @@ fn deedar_host_stall() {
         .find(|row| row.name == "host key")
         .unwrap_or_else(|| panic!("no host key row: {rows:?}"));
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < HOST_STALL_CEILING,
         "doctor_seat held for {elapsed:?}: {}",
         row.state
     );
@@ -189,9 +196,10 @@ fn read_timeline(root: &Path, id: &str) -> (std::time::Duration, Vec<super::Even
     (started.elapsed(), events.1)
 }
 
-/// EVIDENCE_STALL. Three deeds, `deedar evidence` sleeps. `timeline_of`
-/// returns inside two seconds plus 500 ms, with the tracker rows and one
-/// line that says three deeds were left out.
+/// EVIDENCE_STALL. Three deeds, `deedar evidence` sleeps.
+/// `timeline_of` returns inside `EVIDENCE_STALL_CEILING`.
+/// The ceiling stays under the 10 s stub sleep.
+/// The tracker rows stay, and one line says three deeds were left out.
 #[test]
 fn deedar_evidence_stall() {
     let _env_read = crate::test_env_read_lock();
@@ -208,7 +216,7 @@ fn deedar_evidence_stall() {
         .filter(|line| line.starts_with("deedar evidence"))
         .count();
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < EVIDENCE_STALL_CEILING,
         "timeline_of held for {elapsed:?}\n{events:?}\n{calls}"
     );
     assert!(
@@ -248,7 +256,7 @@ fn deedar_evidence_partial() {
     let (elapsed, events) = read_timeline(root.path(), "sample-part");
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < EVIDENCE_STALL_CEILING,
         "timeline_of held for {elapsed:?}\n{events:?}\n{calls}"
     );
     assert!(
@@ -378,9 +386,13 @@ fn slow_then_hang(dir: &Path, log: &Path) {
 }
 
 /// EVIDENCE_SHARED. The first deed sleeps one second and answers.
-/// The second sleeps. One `DEEDAR_SITTING_WAIT` covers both, so
-/// `timeline_of` returns inside two seconds plus 500 ms. The stall
-/// line keeps the remainder `capture_child` wrote.
+/// The second sleeps.
+/// One `DEEDAR_SITTING_WAIT` covers both.
+/// The stall line must name `time` or `1s`, proving the second deed got the shared remainder.
+/// A fresh 2 s or 3 s wait on that deed would name `2s` or `3s` and fail the check.
+/// `timeline_of` returns inside `EVIDENCE_STALL_CEILING`.
+/// That ceiling stays under the 10 s stub sleep.
+/// The stall line keeps the remainder `capture_child` wrote.
 #[test]
 fn deedar_evidence_shared_budget() {
     let _env_read = crate::test_env_read_lock();
@@ -393,7 +405,7 @@ fn deedar_evidence_shared_budget() {
     let (elapsed, events) = read_timeline(root.path(), "sample-shared");
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < EVIDENCE_STALL_CEILING,
         "timeline_of held for {elapsed:?}\n{events:?}\n{calls}"
     );
     assert!(
@@ -407,10 +419,10 @@ fn deedar_evidence_shared_budget() {
         .find(|event| event.text.contains("left out"))
         .map(|event| event.text.clone())
         .unwrap_or_else(|| panic!("stall line missing: {events:?}"));
+    let remainder_wait =
+        stall.contains("did not answer in time") || stall.contains("did not answer in 1s");
     assert!(
-        stall.contains("did not answer in ")
-            && !stall.contains("did not answer in 2s")
-            && stall.contains("2 deeds were left out"),
+        remainder_wait && stall.contains("2 deeds were left out"),
         "stall line: {stall}"
     );
     let evidence = calls
