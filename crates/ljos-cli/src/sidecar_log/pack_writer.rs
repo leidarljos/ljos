@@ -1,5 +1,5 @@
 //! Inspect the outer file lock without making a claim on the pack.
-//! A PID is local to a namespace, so no observation authorizes an unlink.
+//! Only a serialized writer with an exact local ownership record may recover it.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -108,6 +108,101 @@ fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> 
         }),
         _ => None,
     }
+}
+
+/// Check the library's PID file only while holding the same advisory lock
+/// that serialized its creator. Readers never invoke recovery.
+pub(super) fn check(root: &Path, guard: &super::FileLock) -> anyhow::Result<()> {
+    let Some(writer) = inspect(root) else {
+        return Ok(());
+    };
+    if recoverable(root, &guard.0, writer) {
+        rfc9162_tiles::PackStore::break_lock(root.join(super::TRACKER_PACK_FILE))?;
+        return Ok(());
+    }
+    anyhow::bail!("{writer}. Pending writes are retained")
+}
+
+/// Keep one pack lock for the whole transaction so its identity is stable
+/// across the tile updates, manifest and checkpoint.
+pub(super) fn open(
+    root: &Path,
+    guard: &super::FileLock,
+) -> anyhow::Result<rfc9162_tiles::PackStore> {
+    check(root, guard)?;
+    let store = rfc9162_tiles::PackStore::open(root.join(super::TRACKER_PACK_FILE))?;
+    #[cfg(target_os = "linux")]
+    record_owner(root, &guard.0)?;
+    Ok(store)
+}
+
+#[cfg(target_os = "linux")]
+fn owner_record(root: &Path, guard: &fs::File, pid: i32) -> Option<String> {
+    let advisory = guard.metadata().ok()?;
+    let at_path = fs::symlink_metadata(root.join(super::TRACKER_PACK_LOCK)).ok()?;
+    let lock = fs::symlink_metadata(root.join(".sidecar/pack.lock")).ok()?;
+    if !at_path.is_file()
+        || advisory.nlink() != 1
+        || advisory.mode() & 0o022 != 0
+        || advisory.uid() != lock.uid()
+        || (at_path.dev(), at_path.ino()) != (advisory.dev(), advisory.ino())
+        || !trusted(&lock, advisory.uid())
+    {
+        return None;
+    }
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot = boot.trim();
+    if boot.is_empty() {
+        return None;
+    }
+    let namespace = fs::metadata("/proc/self/ns/pid").ok()?.ino();
+    Some(format!(
+        "ljos-pack-v1 {boot} {namespace} {pid} {} {} {} {}\n",
+        lock.dev(),
+        lock.ino(),
+        lock.ctime(),
+        lock.ctime_nsec()
+    ))
+}
+
+// The advisory file survives process exit. The stamp names the exact
+// library lock it protects, including the change time in case of inode reuse.
+#[cfg(target_os = "linux")]
+fn record_owner(root: &Path, guard: &fs::File) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let pid = std::process::id() as i32;
+    if inspect(root) != Some(PackWriter::Present { pid }) {
+        return Ok(());
+    }
+    if let Some(record) = owner_record(root, guard, pid) {
+        let mut file = guard;
+        file.set_len(0)?;
+        file.write_all(record.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recoverable(root: &Path, guard: &fs::File, writer: PackWriter) -> bool {
+    use std::os::unix::fs::FileExt;
+    let PackWriter::AbsentLocally { pid, .. } = writer else {
+        return false;
+    };
+    let Some(expected) = owner_record(root, guard, pid) else {
+        return false;
+    };
+    let mut bytes = [0; 256];
+    let Ok(n) = guard.read_at(&mut bytes, 0) else {
+        return false;
+    };
+    &bytes[..n] == expected.as_bytes()
+        && inspect(root) == Some(writer)
+        && owner_record(root, guard, pid).as_ref() == Some(&expected)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recoverable(_: &Path, _: &fs::File, _: PackWriter) -> bool {
+    false
 }
 
 #[cfg(test)]

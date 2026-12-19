@@ -28,11 +28,11 @@ pub use pack_writer::PackWriter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
@@ -78,8 +78,6 @@ pub const DEFAULT_FLUSH_MAX_WRITES: u64 = 25;
 const MAX_SUMMARY_OPS: usize = 64;
 /// Pack auto-compaction floor (1 MiB) to avoid rewriting small packs.
 const AUTO_COMPACT_MIN_BYTES: u64 = 1024 * 1024;
-/// Wait budget for `PackStore::open_shared_waiting`.
-const PACK_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// `.git/info/exclude` pattern owned by the `stackhands/rfc9162` sidecar.
 pub const EXCLUDE_PATTERNS: &[&str] = &[".sidecar/"];
@@ -401,7 +399,7 @@ pub struct VerifyReport {
 }
 
 /// Advisory file lock backed by `flock(2)`.
-struct FileLock(#[expect(dead_code, reason = "keeps flocked descriptor open until dropped")] File);
+struct FileLock(File);
 
 impl FileLock {
     fn acquire(path: &Path, nonblocking: bool) -> std::io::Result<Option<Self>> {
@@ -412,7 +410,12 @@ impl FileLock {
             clippy::disallowed_methods,
             reason = "opens a sidecar lock file that is not a git hook"
         )]
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
         if nonblocking {
             // SAFETY: non-blocking advisory flock on an open descriptor owned by `file`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -793,29 +796,22 @@ pub fn record_writes(
     }
 
     let now = unix_now();
-    let host = host_label();
-    let pack_path = root.join(TRACKER_PACK_FILE);
-    // Non-blocking: a flush holding the pack lock must not stall the write.
-    // The bytes wait in `.sidecar/pending` and land on the next append or flush.
-    let queue = |reason: &str| match queue_pending(&root, &entries_to_log, &seat, now) {
-        Ok(()) => {
-            let paths: Vec<String> = entries_to_log.keys().cloned().collect();
-            let summary = summarize_writes(writes, others, &paths);
-            format!("tracker git: queued {summary} in rfc9162 sidecar pending ({reason})\n")
-        }
-        Err(err) => format!("tracker git: {reason} and the write could not be queued: {err}\n"),
+    // Persist each receipt before opening the pack. An interrupted append
+    // and a busy writer use the same deduplicated replay path.
+    if let Err(err) = queue_pending(&root, &entries_to_log, &seat, now) {
+        return format!("tracker git: the write could not be queued: {err}\n");
+    }
+    let recorded_paths: Vec<String> = entries_to_log.keys().cloned().collect();
+    let queue = |reason: &str| {
+        let summary = summarize_writes(writes, others, &recorded_paths);
+        format!("tracker git: queued {summary} in rfc9162 sidecar pending ({reason})\n")
     };
     let pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), true) {
         Ok(Some(guard)) => guard,
         Ok(None) => return queue("pack lock busy"),
         Err(err) => return queue(&format!("sidecar pack lock failed: {err}")),
     };
-    let _pack_lock = pack_lock;
-    // A file lock held outside the advisory lock must also preserve the write.
-    if let Some(writer) = pack_writer::inspect(&root) {
-        return queue(&writer.to_string());
-    }
-    let store = match PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT) {
+    let store = match pack_writer::open(&root, &pack_lock) {
         Ok(store) => store,
         Err(err) => return queue(&format!("sidecar pack open failed: {err}")),
     };
@@ -827,86 +823,20 @@ pub fn record_writes(
         Ok(ops) => ops,
         Err(err) => return queue(&format!("pending drain failed: {err}")),
     };
-
-    let mut recorded_ops = drained.ops;
-    let mut recorded_paths: Vec<String> = recorded_ops.iter().map(|op| op.path.clone()).collect();
-    for (rel, (abs, list)) in &entries_to_log {
-        let mut meta = BTreeMap::new();
-        meta.insert("seat".to_string(), seat.clone());
-        meta.insert("ts".to_string(), now.to_string());
-        meta.insert("host".to_string(), host.clone());
-        if !list.is_empty() {
-            let issues: Vec<&str> = list.iter().map(|(id, _)| id.as_str()).collect();
-            let verbs: Vec<&str> = list.iter().map(|(_, verb)| verb.as_str()).collect();
-            meta.insert("issues".to_string(), issues.join(","));
-            meta.insert("verbs".to_string(), verbs.join(","));
-        }
-
-        let log_index = if abs.is_file() {
-            let bytes = match std::fs::read(abs) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return format!(
-                        "tracker git: rfc9162 read failed for {}: {err}\n",
-                        abs.display()
-                    );
-                }
-            };
-            match sidecar.put(rel, &bytes, meta) {
-                Ok(index) => index,
-                Err(err) => {
-                    return format!("tracker git: rfc9162 append failed for {rel}: {err}\n");
-                }
-            }
-        } else if !abs.exists() {
-            match sidecar.delete(rel, meta) {
-                Ok(index) => index,
-                Err(err) => {
-                    return format!("tracker git: rfc9162 delete failed for {rel}: {err}\n");
-                }
-            }
-        } else {
-            continue;
-        };
-
-        recorded_paths.push(rel.clone());
-        if list.is_empty() {
-            recorded_ops.push(PendingWrite {
-                path: rel.clone(),
-                issue: String::new(),
-                verb: "updated".to_string(),
-                seat: seat.clone(),
-                log_index,
-                unix_ts: now,
-            });
-        } else {
-            for (issue, verb) in list {
-                recorded_ops.push(PendingWrite {
-                    path: rel.clone(),
-                    issue: issue.clone(),
-                    verb: verb.clone(),
-                    seat: seat.clone(),
-                    log_index,
-                    unix_ts: now,
-                });
-            }
-        }
-    }
-
     let log_size = sidecar.size();
     let root_hex = rfc9162::hex(&sidecar.root());
     drop(sidecar);
     drop(store);
     // Keep appenders serialized until both the pack and its pending path index
     // are durable. Git never runs under either of these locks.
-    let state = match remember_writes(&root, &recorded_ops, log_size, &root_hex) {
+    let state = match remember_writes(&root, &drained.ops, log_size, &root_hex) {
         Ok(state) => state,
         Err(err) => return queue(&format!("persist tracker write state: {err}")),
     };
     if let Err(err) = acknowledge_pending(drained.files) {
         return format!("tracker git: logged writes but pending acknowledgement failed: {err}\n");
     }
-    drop(_pack_lock);
+    drop(pack_lock);
     let unflushed_writes = state.unflushed_writes;
     let first_unflushed_at = state.first_unflushed_at;
     let max_writes = flush_max_writes();
@@ -1232,51 +1162,41 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     };
 
     let pack_path = root.join(TRACKER_PACK_FILE);
-    if let Some(writer @ (PackWriter::AbsentLocally { .. } | PackWriter::Unknown)) =
-        pack_writer::inspect(&root)
-    {
-        bail!("{writer}. Pending writes are retained");
-    }
-    // Queued hot-path bytes are not in the state file until they join the log.
-    // Drain them before the empty check so a flush cannot skip them.
+    let Some(pack_lock) = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), opts.background)
+        .with_context(|| format!("lock {}", root.join(TRACKER_PACK_LOCK).display()))?
+    else {
+        let state = read_state(&root);
+        return Ok(FlushReport {
+            root: root.display().to_string(),
+            skipped: true,
+            log_size: state.last_log_size,
+            log_root: state.last_log_root,
+            checkpoint_origin: state.last_checkpoint_origin,
+            checkpoint_verifier: state.last_checkpoint_verifier,
+            committed_paths: 0,
+            committed_writes: 0,
+            git_commit: None,
+            pushed: false,
+            compacted: None,
+            message: "tracker log: pending writes are waiting on the pack lock".to_string(),
+        });
+    };
+    pack_writer::check(&root, &pack_lock)?;
+    // Take the snapshot under the same guard as pending replay, so a
+    // concurrent append cannot change the pack between the two operations.
     if pending_waiting(&root) {
-        match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
-            .with_context(|| format!("lock {}", root.join(TRACKER_PACK_LOCK).display()))?
-        {
-            None => {
-                let state = read_state(&root);
-                return Ok(FlushReport {
-                    root: root.display().to_string(),
-                    skipped: true,
-                    log_size: state.last_log_size,
-                    log_root: state.last_log_root,
-                    checkpoint_origin: state.last_checkpoint_origin,
-                    checkpoint_verifier: state.last_checkpoint_verifier,
-                    committed_paths: 0,
-                    committed_writes: 0,
-                    git_commit: None,
-                    pushed: false,
-                    compacted: None,
-                    message: "tracker log: pending writes are waiting on the pack lock".to_string(),
-                });
-            }
-            Some(_guard) => {
-                let store = PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT)
-                    .with_context(|| format!("open {}", pack_path.display()))?;
-                let mut sidecar = open_sidecar_recovering_stale_lock(&store)
-                    .map_err(|err| anyhow!("open sidecar: {err}"))?;
-                let drained = drain_pending(&root, &store, &mut sidecar)
-                    .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
-                let size = sidecar.size();
-                let root_hex = rfc9162::hex(&sidecar.root());
-                drop(sidecar);
-                drop(store);
-                remember_writes(&root, &drained.ops, size, &root_hex)
-                    .context("persist drained tracker writes")?;
-                acknowledge_pending(drained.files).context("acknowledge drained tracker writes")?;
-                drop(_guard);
-            }
-        }
+        let store = pack_writer::open(&root, &pack_lock)?;
+        let mut sidecar = open_sidecar_recovering_stale_lock(&store)
+            .map_err(|err| anyhow!("open sidecar: {err}"))?;
+        let drained = drain_pending(&root, &store, &mut sidecar)
+            .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
+        let size = sidecar.size();
+        let root_hex = rfc9162::hex(&sidecar.root());
+        drop(sidecar);
+        drop(store);
+        remember_writes(&root, &drained.ops, size, &root_hex)
+            .context("persist drained tracker writes")?;
+        acknowledge_pending(drained.files).context("acknowledge drained tracker writes")?;
     }
     let snapshot_state = try_read_state(&root).context("read tracker state for flush")?;
     if !pack_path.is_file() && snapshot_state.unflushed_paths.is_empty() && !opts.force {
@@ -1319,10 +1239,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     }
 
     // Seal the RFC 9162 sidecar and sign a C2SP checkpoint note.
-    let pack_lock = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
-        .with_context(|| format!("lock {}", root.join(TRACKER_PACK_LOCK).display()))?;
-    let store = PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT)
-        .with_context(|| format!("open {}", pack_path.display()))?;
+    let store = pack_writer::open(&root, &pack_lock)?;
     let mut sidecar =
         open_sidecar_recovering_stale_lock(&store).map_err(|err| anyhow!("open sidecar: {err}"))?;
     let (signer, origin) = load_or_create_checkpoint_signer(&root)?;

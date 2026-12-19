@@ -276,3 +276,61 @@ fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
     assert_eq!(try_read_state(&root).unwrap().unflushed_writes, 0);
     assert!(verify(&root, None).unwrap().ok);
 }
+
+// A PID from another host or namespace can be absent locally. Recovery needs
+// the identity captured by the serialized writer for this exact file.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_dead_local_writers_own_lock_can_be_recovered() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let lock = root.join(".sidecar/pack.lock");
+    let guard = root.join(TRACKER_PACK_LOCK);
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let ns = std::fs::metadata("/proc/self/ns/pid").unwrap().ino();
+    let stamp = |pid: i32, namespace: u64| {
+        let m = std::fs::symlink_metadata(&lock).unwrap();
+        format!(
+            "ljos-pack-v1 {} {namespace} {pid} {} {} {} {}\n",
+            boot.trim(),
+            m.dev(),
+            m.ino(),
+            m.ctime(),
+            m.ctime_nsec()
+        )
+    };
+    let opts = FlushOptions {
+        no_git: true,
+        push: false,
+        ..FlushOptions::default()
+    };
+    let dead = i32::MAX;
+    crate::write_file(&lock, format!("{dead}\n")).unwrap();
+    let pid_only = stamp(dead, ns);
+    let other_boot = pid_only.replace(boot.trim(), "another-boot");
+    for mismatch in [other_boot, stamp(dead, ns + 1), stamp(dead - 1, ns)] {
+        crate::write_file(&guard, mismatch).unwrap();
+        let err = flush_tracker_log(&root, opts).unwrap_err();
+        assert!(err.to_string().contains("absent locally"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), format!("{dead}\n"));
+        assert!(pending_waiting(&root));
+    }
+    crate::write_file(&guard, pid_only).unwrap();
+    std::fs::rename(&lock, root.join("old-lock")).unwrap();
+    crate::write_file(&lock, format!("{dead}\n")).unwrap();
+    assert!(flush_tracker_log(&root, opts).is_err());
+    assert!(lock.exists());
+    assert!(pending_waiting(&root));
+
+    crate::write_file(&guard, stamp(dead, ns)).unwrap();
+    let report = flush_tracker_log(&root, opts).unwrap();
+    assert!(!report.skipped);
+    assert!(!lock.exists());
+    assert!(!pending_waiting(&root));
+    assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 1);
+    assert!(verify(&root, None).unwrap().ok);
+}
