@@ -188,7 +188,11 @@ pub fn notice(seat: &str) -> String {
 
 /// Append one write so a later command can see the most recent seat.
 pub fn note_seat_write(seat: &str) {
-    if crate::validate_seat_name(seat).is_err() || usable(seat).is_none() || reads_every(seat) {
+    let Ok(seat) = crate::validate_seat_name(seat) else {
+        return;
+    };
+    let seat = seat.as_str();
+    if usable(seat).is_none() || reads_every(seat) {
         return;
     }
     let Some(path) = writes_path() else {
@@ -941,7 +945,8 @@ mod tests {
             "--flag",
             "alice\nbob",
             "alice\tfoo",
-            "alice bob",
+            "alice  bob",
+            " Anneal Paper",
             "alice\n",
             "caf\u{00e9}",
             "..",
@@ -988,6 +993,15 @@ mod tests {
                     panic!("resolve_call_seat(Some({good:?})) failed: {err:#}")
                 });
                 assert_eq!(seat.seat, good);
+            }
+            for (display, expected) in [
+                ("Anneal Paper", "anneal-paper"),
+                ("Disk Saver", "disk-saver"),
+            ] {
+                let seat = crate::resolve_call_seat(Some(display)).unwrap_or_else(|err| {
+                    panic!("resolve_call_seat(Some({display:?})) failed: {err:#}")
+                });
+                assert_eq!(seat.seat, expected);
             }
         }
 

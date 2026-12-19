@@ -193,7 +193,7 @@ fn malformed_seat_names_are_refused_on_mcp_writes_without_fallback() {
         "--flag",
         "alice\nbob",
         "alice\tfoo",
-        "alice bob",
+        "alice  bob",
         "alice\n",
         "caf\u{00e9}",
         "..",
@@ -231,7 +231,7 @@ fn malformed_seat_names_are_refused_on_mcp_writes_without_fallback() {
             "../evil",
             "--flag",
             "alice\nbob",
-            "alice bob",
+            "alice  bob",
             "runner",
             "agent",
             "sand-subagent-1",
@@ -269,7 +269,7 @@ fn malformed_seat_names_are_refused_on_mcp_writes_without_fallback() {
         "--flag",
         "alice\nbob",
         "alice\tfoo",
-        "alice bob",
+        "alice  bob",
         "saddle\n",
         "caf\u{00e9}",
         "\u{1f980}",
@@ -309,6 +309,51 @@ fn malformed_seat_names_are_refused_on_mcp_writes_without_fallback() {
             "valid seat {good:?} failed validation: {said}"
         );
     }
+}
+
+#[test]
+fn display_name_seat_is_accepted_on_mcp_remember_note_and_search() {
+    let _env_read = ljos_test_boot::env_read_lock();
+    let root = tempfile::tempdir().unwrap();
+    let call = server(root.path());
+
+    let remembered = call(
+        "ljos_remember",
+        serde_json::json!({"seat": "Anneal Paper", "text": "Use the hyphenated seat slug."}),
+    );
+    assert!(
+        !remembered.contains("invalid seat name"),
+        "display name seat was rejected on ljos_remember: {remembered}"
+    );
+
+    let noted = call(
+        "ljos_note",
+        serde_json::json!({"seat": "Anneal Paper", "issue": "proj-aaaa", "text": "progress"}),
+    );
+    assert!(
+        !noted.contains("invalid seat name") && !noted.contains("seat-unlisted"),
+        "display name seat was rejected on ljos_note: {noted}"
+    );
+
+    let searched = call(
+        "ljos_search",
+        serde_json::json!({"seat": "Anneal Paper", "query": "seat"}),
+    );
+    assert!(
+        !searched.contains("invalid seat name"),
+        "display name seat failed on ljos_search: {searched}"
+    );
+
+    let bad = call(
+        "ljos_remember",
+        serde_json::json!({"seat": "anneal_paper", "text": "bad seat"}),
+    );
+    assert!(
+        bad.contains("\"isError\":true")
+            && bad.contains("invalid seat name")
+            && bad.contains("try `anneal-paper`"),
+        "malformed seat did not return normalized suggestion: {bad}"
+    );
 }
 
 #[test]

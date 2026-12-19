@@ -1621,7 +1621,7 @@ via = \"bea\"
             "a--b",
             "alice\nbob",
             "alice\tfoo",
-            "alice bob",
+            "alice  bob",
             "caf\u{00e9}",
             "..",
             ".",
@@ -1654,6 +1654,8 @@ via = \"bea\"
             "malformed seat add wrote vissue.toml"
         );
 
+        assert!(crate::registered_seat("Anneal Paper").is_ok());
+        assert_eq!(super::seat_slug_of("Anneal Paper").unwrap(), "anneal-paper");
         for good in [
             "cursor",
             "cursor-nrfrlk4f2u",

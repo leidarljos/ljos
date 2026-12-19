@@ -5442,9 +5442,12 @@ fn insert_known_seat(seats: &mut std::collections::BTreeSet<String>, raw: &str) 
 ///
 /// # Errors
 ///
-/// `arg` was passed explicitly and is not a valid seat name (empty, overlong,
-/// non-ASCII, contains whitespace, control characters, path separators, or
-/// leading/trailing hyphens, or names a reserved placeholder or subagent).
+/// `arg` was passed explicitly and is not a valid seat name.
+/// Rejected inputs are empty, overlong, outside `[A-Za-z0-9 -]`, or use
+/// control characters, path separators, bad whitespace, or edge hyphens.
+/// Reserved placeholders and subagent names also fail.
+/// Single-spaced display names such as `"Anneal Paper"` normalize to lowercase
+/// hyphenated slugs (`"anneal-paper"`).
 /// A missing seat (`arg` is `None`) is not an error: a read runs against
 /// every seat, and a write uses the login name, or a short stable name when
 /// that login is missing.
@@ -6297,9 +6300,10 @@ pub fn write_assignee(
     {
         return Ok(assignee);
     }
-    if let Err(why) = validate_holder_name(&assignee) {
-        bail!("{verb}: {why}");
-    }
+    let assignee = match validate_holder_name(&assignee) {
+        Ok(normalized) => normalized,
+        Err(why) => bail!("{verb}: {why}"),
+    };
     let slug = canonical_seat_name(&assignee);
     if let Some(form) = session_holder_form(&assignee, &checked.seat) {
         return Ok(form);
@@ -7195,13 +7199,56 @@ fn split_holder_parts(
     Ok((head, tag, scope))
 }
 
-/// Validate a bare seat name: a single ASCII identifier of `[A-Za-z0-9]`
-/// segments joined by single hyphens (`-`), up to 64 bytes, with no
-/// whitespace, control characters, path separators, leading/trailing hyphens,
-/// or reserved/subagent names.
+/// Best-effort normalized seat suggestion for a rejected input `raw`, when
+/// `seat_slug(raw)` produces a valid, non-reserved seat name different from
+/// `raw` (for example `"anneal_paper"` -> `Some("anneal-paper")`).
+fn suggested_seat_name(raw: &str) -> Option<String> {
+    let candidate = seat_slug(raw);
+    if candidate.is_empty()
+        || candidate == raw
+        || candidate.len() > MAX_SEAT_NAME_LEN
+        || !is_valid_seat_syntax(&candidate)
+        || is_raw_subagent_name(&candidate)
+        || candidate == "runner"
+        || candidate == seat_resolve::EVERY_SEAT
+        || omitted_actor_name(&candidate)
+    {
+        return None;
+    }
+    let canonical = canonical_seat_name(&candidate);
+    if canonical.is_empty()
+        || canonical == "runner"
+        || canonical == seat_resolve::EVERY_SEAT
+        || omitted_actor_name(&canonical)
+        || is_raw_subagent_name(&canonical)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn invalid_seat_syntax_error(raw: &str) -> String {
+    let base = format!(
+        "invalid seat name {raw:?}: use ASCII letters, digits, single hyphens, \
+         or single-spaced display names (for example `cursor` or `Anneal Paper`)"
+    );
+    match suggested_seat_name(raw) {
+        Some(suggestion) => format!("{base}; try `{suggestion}`"),
+        None => base,
+    }
+}
+
+/// Validate and normalize a bare seat name up to 64 bytes.
 ///
-/// Returns the lowercase seat name on success, or a short reason explaining
-/// why `raw` is not a valid seat name.
+/// Accepted forms are `[A-Za-z0-9]` segments joined by single hyphens (`-`), or
+/// display names of such words joined by single spaces (` `).
+/// Control characters, path separators, edge hyphens or spaces, and reserved
+/// or subagent names fail.
+///
+/// Display names normalize to lowercase with spaces replaced by hyphens (for
+/// example `"Anneal Paper"` -> `"anneal-paper"`).
+/// Returns the normalized lowercase seat name on success; syntax errors name
+/// the accepted forms and include a normalized suggestion when one exists.
 pub(crate) fn validate_seat_name(raw: &str) -> std::result::Result<String, String> {
     if raw.is_empty() {
         return Err("seat name must not be empty".into());
@@ -7212,21 +7259,22 @@ pub(crate) fn validate_seat_name(raw: &str) -> std::result::Result<String, Strin
             raw.len()
         ));
     }
-    if !is_valid_seat_syntax(raw) {
-        return Err(format!(
-            "invalid seat name {raw:?}: use ASCII letters, digits, and single hyphens (for example `cursor` or `cursor-nrfrlk4f2u`)"
-        ));
+    if !is_valid_seat_syntax(raw) && !is_legacy_display_name(raw) {
+        return Err(invalid_seat_syntax_error(raw));
     }
-    let lower = raw.to_ascii_lowercase();
-    if is_raw_subagent_name(&lower) {
+    let normalized = raw.replace(' ', "-").to_ascii_lowercase();
+    if is_raw_subagent_name(&normalized) {
         return Err(SUBAGENT_NO_SEAT.into());
     }
-    if lower == "runner" || lower == seat_resolve::EVERY_SEAT || omitted_actor_name(&lower) {
+    if normalized == "runner"
+        || normalized == seat_resolve::EVERY_SEAT
+        || omitted_actor_name(&normalized)
+    {
         return Err(format!(
             "invalid seat name {raw:?}: pass your own seat name, not a generic placeholder"
         ));
     }
-    let canonical = canonical_seat_name(&lower);
+    let canonical = canonical_seat_name(&normalized);
     if canonical.is_empty()
         || canonical == "runner"
         || canonical == seat_resolve::EVERY_SEAT
@@ -7237,23 +7285,28 @@ pub(crate) fn validate_seat_name(raw: &str) -> std::result::Result<String, Strin
             "invalid seat name {raw:?}: pass your own seat name, not a generic placeholder"
         ));
     }
-    Ok(lower)
+    Ok(normalized)
 }
 
-/// Validate a holder string (`seat`, `seat@tag`, `seat:scope`, or
-/// `seat@tag:scope`) strictly for writes (`--assignee`, [`write_assignee`]).
+/// Validate and normalize a holder string (`seat`, `seat@tag`, `seat:scope`,
+/// or `seat@tag:scope`) strictly for writes (`--assignee`, [`write_assignee`]).
 pub(crate) fn validate_holder_name(raw: &str) -> std::result::Result<String, String> {
     if raw.is_empty() {
         return Err("seat name must not be empty".into());
     }
     if !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err(format!(
-            "invalid seat name {raw:?}: use ASCII letters, digits, and single hyphens"
-        ));
+        return Err(invalid_seat_syntax_error(raw));
     }
-    let (head, _, _) = split_holder_parts(raw)?;
-    validate_seat_name(head)?;
-    Ok(raw.to_string())
+    let (head, tag, scope) = split_holder_parts(raw)?;
+    let normalized = validate_seat_name(head)?;
+    let mut out = match tag {
+        Some(tag) => format!("{normalized}@{tag}"),
+        None => normalized,
+    };
+    if let Some(scope) = scope {
+        out = format!("{out}:{scope}");
+    }
+    Ok(out)
 }
 
 /// Whether `name` is a subagent standing in as a seat. Every subagent id
@@ -7291,21 +7344,15 @@ pub(crate) fn seat_for_env(name: &str) -> String {
     if is_valid_seat_syntax(name) && is_raw_subagent_name(name) {
         return name.to_string();
     }
-    if validate_seat_name(name).is_ok() {
-        let mapped = canonical_seat_name(name);
-        if mapped == seat_slug(name) {
+    if let Ok(normalized) = validate_seat_name(name) {
+        let mapped = canonical_seat_name(&normalized);
+        if !name.contains(' ') && mapped == seat_slug(name) {
             return name.to_string();
         }
         return mapped;
     }
     if validate_holder_name(name).is_ok() {
         return canonical_seat_name(name);
-    }
-    if is_legacy_display_name(name) {
-        let mapped = canonical_seat_name(name);
-        if validate_seat_name(&mapped).is_ok() {
-            return mapped;
-        }
     }
     String::new()
 }
@@ -66715,12 +66762,14 @@ pub fn other_seat(entities: &[String], mine: &str) -> Option<String> {
     if seat_resolve::reads_every(mine) {
         return None;
     }
+    let mine_canon = canonical_seat_name(mine);
     entities.iter().find_map(|tag| {
         let rest = tag.strip_prefix(SEAT_ENTITY)?;
         // `seat:import…`, `seat:iid:` and `seat:label:` are provenance on a
         // copy this seat integrated. They are not another seat's lesson.
         if rest.is_empty()
             || rest == mine
+            || (!mine_canon.is_empty() && canonical_seat_name(rest) == mine_canon)
             || same_memory_family(rest, mine)
             || rest == "unresolved"
             || rest.starts_with("import")
@@ -92092,6 +92141,48 @@ Body.\n",
         assert!(err.contains("no seat of its own"), "{err}");
         let err = claim_holder("sand-subagent-001").unwrap_err().to_string();
         assert!(err.contains("no seat of its own"), "{err}");
+    }
+
+    #[test]
+    fn validate_seat_name_normalizes_display_names_and_suggests_fixes() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(validate_seat_name("Anneal Paper").unwrap(), "anneal-paper");
+        assert_eq!(validate_seat_name("Disk Saver").unwrap(), "disk-saver");
+        assert_eq!(
+            validate_seat_name("d-SEAMS Paper").unwrap(),
+            "d-seams-paper"
+        );
+        assert_eq!(validate_seat_name("LjosBot").unwrap(), "ljosbot");
+        assert_eq!(
+            validate_holder_name("Anneal Paper@abc").unwrap(),
+            "anneal-paper@abc"
+        );
+        assert_eq!(seat_for_env("Anneal Paper"), "anneal-paper");
+        assert_eq!(seat_for_env("INKY"), "INKY");
+
+        assert!(validate_seat_name("every seat").is_err());
+        assert!(validate_seat_name("sand subagent 1").is_err());
+
+        for bad in ["anneal_paper", "  Anneal  Paper  ", "Anneal  Paper"] {
+            let err = validate_seat_name(bad).unwrap_err();
+            assert!(
+                err.contains("single-spaced display names"),
+                "missing accepted form for {bad:?}: {err}"
+            );
+            assert!(
+                err.contains("try `anneal-paper`"),
+                "missing normalized suggestion for {bad:?}: {err}"
+            );
+        }
+        for unrecoverable in ["---", "\u{1f980}"] {
+            let err = validate_seat_name(unrecoverable).unwrap_err();
+            assert!(
+                !err.contains("; try `"),
+                "unexpected suggestion for {unrecoverable:?}: {err}"
+            );
+        }
+        assert!(other_seat(&["seat:anneal-paper".to_string()], "anneal-paper").is_none());
+        assert!(other_seat(&["seat:Anneal Paper".to_string()], "anneal-paper").is_none());
     }
 
     #[test]
