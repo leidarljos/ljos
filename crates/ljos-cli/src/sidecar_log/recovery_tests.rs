@@ -234,7 +234,7 @@ fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
             &root,
             FlushOptions {
                 no_git: true,
-                no_push: true,
+                push: false,
                 ..FlushOptions::default()
             },
         )
