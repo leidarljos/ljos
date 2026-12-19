@@ -59389,6 +59389,7 @@ fn spawn_background_push(
                     None => None,
                 };
                 let state_ptr = StatePtr(state.phase_ptr());
+                let open_max = open_file_scan_limit(0);
                 // SAFETY: `pre_exec` runs in the forked child before exec.
                 // The closure only issues syscalls and reads memory the fork
                 // copied. `state` stays mapped until `spawn` returns.
@@ -59405,6 +59406,7 @@ fn spawn_background_push(
                             tracker_path: tracker_path.as_ref(),
                             state: state_ptr,
                             identity,
+                            open_max,
                         };
                         publication_child_main(&ctx, &exec)
                     });
@@ -60509,6 +60511,7 @@ struct PublishChildCtx<'a> {
     tracker_path: Option<&'a std::ffi::CString>,
     state: StatePtr,
     identity: u64,
+    open_max: libc::c_int,
 }
 
 /// Run the publication pushes. Does not return.
@@ -60541,7 +60544,7 @@ unsafe fn publication_child_main(ctx: &PublishChildCtx<'_>, exec: &PushExec) -> 
     }
     // Close the exec-error pipe before waiting on the lock. `Command::spawn`
     // blocks until that pipe closes, and this function never returns to exec.
-    publication_close_inherited(fd);
+    publication_close_inherited(fd, ctx.open_max);
     let phase = ctx.state.0;
     let flag = phase.add(1);
     let pidw = phase.add(2);
@@ -60667,15 +60670,12 @@ unsafe fn publication_child_main(ctx: &PublishChildCtx<'_>, exec: &PushExec) -> 
 ///
 /// # Safety
 ///
-/// Called after `fork`. `keep` is open.
-unsafe fn publication_close_inherited(keep: libc::c_int) {
+/// Called after `fork`. `keep` is open, and `limit` was bounded before `fork`
+/// with [`open_file_scan_limit`].
+unsafe fn publication_close_inherited(keep: libc::c_int, limit: libc::c_int) {
     if close_all_but(keep) {
         return;
     }
-    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
-        n if n > 0 && n < 65_536 => n as libc::c_int,
-        _ => 65_536,
-    };
     let mut other = 3;
     while other < limit {
         if other != keep {
