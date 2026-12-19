@@ -334,3 +334,51 @@ fn only_the_dead_local_writers_own_lock_can_be_recovered() {
     assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 1);
     assert!(verify(&root, None).unwrap().ok);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_child_writer_replays_the_receipt_once_on_append() {
+    let _env = crate::test_env_lock();
+    let child_root = "LJOS_TEST_WRITER_DIRECTORY";
+    if let Some(path) = std::env::var_os(child_root) {
+        let root = PathBuf::from(path);
+        let guard = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
+            .unwrap()
+            .unwrap();
+        let _store = pack_writer::open(&root, &guard).unwrap();
+        assert!(pack_writer::check(&root, &guard).is_err());
+        // Exit without running the pack store's destructor.
+        std::process::exit(87);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let output = program(std::env::current_exe().unwrap())
+        .unwrap()
+        .arg("interrupted_child_writer_replays_the_receipt_once_on_append")
+        .env(child_root, &root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(87), "{output:?}");
+    assert!(matches!(
+        pack_writer::inspect(&root),
+        Some(PackWriter::AbsentLocally { .. })
+    ));
+    let line = record_writes(
+        &root.join(REL),
+        &[("demo-f00d".into(), "noted".into())],
+        &[],
+        &[],
+    );
+    assert!(line.contains("logged"), "{line}");
+    assert!(!pending_waiting(&root));
+    assert!(pack_writer::inspect(&root).is_none());
+    flush_for_sync(&root).unwrap();
+    let entries = read_log(&root, Some(REL), 0).unwrap();
+    assert_eq!(entries.len(), 2);
+    let verbs: BTreeSet<_> = entries.iter().map(|e| e.meta["verbs"].as_str()).collect();
+    assert_eq!(verbs, BTreeSet::from(["finished", "noted"]));
+    assert!(verify(&root, None).unwrap().ok);
+}
