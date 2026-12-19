@@ -5,10 +5,26 @@ use super::{
     PendingWrite, Reader, Result, Sha256, TileStore, TreeState,
 };
 
-const MARKER: &[u8] = b"\n#+VISSUE_LEDGER_LOG:\n";
+const MARKER: &str = "\n#+VISSUE_LEDGER_LOG:\n";
+
+/// An ordinary append retains the entire saved file. Independent edits can
+/// also have been reconciled by the ledger merger. Check that merging the
+/// saved heading would add no records or conflicts, without writing a file.
+fn covers(live: &str, saved: &str) -> bool {
+    if live.starts_with(saved) {
+        return true;
+    }
+    let Some((header, _)) = saved.split_once(MARKER) else {
+        return false;
+    };
+    let base = &saved[..header.len() + MARKER.len()];
+    live.starts_with(base)
+        && vissue_core::ledger::merge_file(base, live, saved)
+            .is_ok_and(|merged| merged.conflicts == 0 && merged.text == live)
+}
 
 #[derive(Default)]
-pub(super) struct Ledgers(BTreeMap<String, (u64, Vec<u8>)>);
+pub(super) struct Ledgers(BTreeMap<String, Vec<(u64, String)>>);
 
 impl Ledgers {
     /// One pack reader serves the batch. A shorter retry must not erase the
@@ -49,44 +65,47 @@ impl Ledgers {
             if rfc9162::hex(&actual) != hash {
                 bail!("pending blob differs from record {index}");
             }
-            if !bytes.starts_with(b"#+VISSUE_LEDGER:")
-                || !bytes.windows(MARKER.len()).any(|line| line == MARKER)
-            {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("invalid ticket text at record {index}"))?;
+            if !vissue_core::ledger::is_ledger_text(&text) {
                 continue;
             }
-            if snapshots
-                .0
-                .get(rel)
-                .is_some_and(|(_, prior)| prior.starts_with(&bytes))
-            {
+            let versions = snapshots.0.entry(rel.clone()).or_default();
+            if versions.iter().any(|(_, prior)| prior.starts_with(&text)) {
                 continue;
             }
-            snapshots.0.insert(rel.clone(), (index, bytes));
+            versions.retain(|(_, prior)| !text.starts_with(prior));
+            versions.push((index, text));
         }
         Ok(snapshots)
     }
 
-    /// Refuse a truncated checkout. The signed log retains the recovery bytes.
+    /// A checkout must retain all pending changes, including divergent edits.
     pub(super) fn check(&self, root: &Path) -> Result<()> {
-        for (rel, (index, saved)) in &self.0 {
+        for (rel, versions) in &self.0 {
             let path = root.join(rel);
             if path.strip_prefix(root).is_err()
                 || !path.canonicalize().is_ok_and(|actual| actual == path)
             {
-                bail!("cannot verify {rel} against tracker record {index}");
+                bail!("cannot verify {rel} against pending tracker records");
             }
-            let live = std::fs::read(&path)?;
-            if live.len() < saved.len() && saved.starts_with(&live) {
+            let live = std::fs::read_to_string(&path)?;
+            if let Some((index, _)) = versions.iter().find(|(_, saved)| !covers(&live, saved)) {
                 bail!("stale ticket {rel} would discard tracker record {index}; pending changes retained");
             }
         }
         Ok(())
     }
 
-    /// One comparison per batch confirms that Git sees each checked path.
+    /// Git diff omits untracked paths, so require index membership as well.
     pub(super) fn confirm(&self, root: &Path) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
+        }
+        let mut tracked = vec!["--literal-pathspecs", "ls-files", "--error-unmatch", "--"];
+        tracked.extend(self.0.keys().map(String::as_str));
+        if !crate::git_in(root, &tracked).is_some_and(|out| out.status.success()) {
+            bail!("ticket missing from Git index; pending tracker records retained");
         }
         let mut args = vec!["--literal-pathspecs", "diff", "--quiet", "HEAD", "--"];
         args.extend(self.0.keys().map(String::as_str));
