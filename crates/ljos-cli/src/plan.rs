@@ -113,6 +113,38 @@ pub fn add_items(parent: &str, items: &[String]) -> Result<Opened> {
 /// The parent is not a ticket, the items are blank, or the tracker cannot
 /// be written.
 pub fn add_items_with_mode(parent: &str, items: &[String], parallel: bool) -> Result<Opened> {
+    add_to_parent(parent, items, parallel, None)
+}
+
+/// Claim the parent of a checklist for a sitting. An existing ticket must
+/// belong to this caller before its tags or children can change.
+///
+/// # Errors
+///
+/// The tracker rejects the plan or the caller cannot claim its parent.
+pub fn start_plan(
+    parent: Option<&str>,
+    title: &str,
+    items: &[String],
+    parallel: bool,
+    assignee: &str,
+) -> Result<Opened> {
+    if let Some(id) = parent {
+        return add_to_parent(id, items, parallel, Some(assignee));
+    }
+    let mut plan = open_plan_with_mode(None, title, items, false, parallel)?;
+    let claimed = crate::claim(&plan.parent, assignee)
+        .with_context(|| format!("could not claim the filed plan {}", plan.parent))?;
+    plan.text.push_str(&claimed);
+    Ok(plan)
+}
+
+fn add_to_parent(
+    parent: &str,
+    items: &[String],
+    parallel: bool,
+    assignee: Option<&str>,
+) -> Result<Opened> {
     let parent = parent.trim();
     if parent.is_empty() {
         bail!("plan: the parent id is empty");
@@ -125,6 +157,7 @@ pub fn add_items_with_mode(parent: &str, items: &[String], parallel: bool) -> Re
         .with_context(|| format!("plan: {parent} is not a ticket"))?;
     let project = hit.project.clone();
     let title = issue_title(parent).unwrap_or_else(|| parent.to_string());
+    let claimed = assignee.map(|who| crate::claim(parent, who)).transpose()?;
     let _held = Batch::enter();
     if !is_plan(parent) {
         if parallel {
@@ -142,7 +175,10 @@ pub fn add_items_with_mode(parent: &str, items: &[String], parallel: bool) -> Re
         let _ = crate::persist_tracker(id, "filed");
     }
     let committed = crate::flush_tracker_commits();
-    let text = render(parent, &title, &children, &committed, parallel);
+    let mut text = render(parent, &title, &children, &committed, parallel);
+    if let Some(claimed) = claimed {
+        text.push_str(&claimed);
+    }
     Ok(Opened {
         parent: parent.to_string(),
         children,

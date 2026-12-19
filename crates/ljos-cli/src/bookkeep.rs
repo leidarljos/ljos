@@ -287,8 +287,8 @@ pub fn note_finished(issue: &str) {
 ///
 /// # Errors
 ///
-/// `task` is empty, the named issue is not in the tracker, or the tracker
-/// cannot take a new issue.
+/// The task is empty, the tracker cannot find or file the issue, or the
+/// caller cannot claim it. A refusal leaves the current sitting alone.
 pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result<String, String> {
     let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
     if task.is_empty() {
@@ -313,15 +313,20 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
     } else {
         (file_task(&task, repo)?, true)
     };
+    // A bare caller and a tagged caller can find the same open issue.
+    // Only its owner can bind it to a conversation and add the task.
+    let claimed = super::claim(&id, &super::holder_name()).map_err(|err| {
+        if let Some(policy) = super::policy_label::as_policy(&err) {
+            format!("label {}: {}", policy.label, policy.detail)
+        } else {
+            format!("ljos_start could not claim {id}: {err:#}")
+        }
+    })?;
     remember_issue(&id);
     let noted = if fresh {
         String::new()
     } else {
         super::attach_to_issue(&id, &task).unwrap_or_else(|err| format!("note: {err:#}\n"))
-    };
-    let claimed = match super::claim(&id, &super::holder_name()) {
-        Ok(text) => text,
-        Err(err) => format!("claim: {err:#}\n"),
     };
     log_line(&format!("start: {id} {task}"));
     Ok(format!("claimed {id}\n{noted}{claimed}"))

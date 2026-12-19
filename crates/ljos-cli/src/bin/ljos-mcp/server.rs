@@ -3755,24 +3755,17 @@ to return only tickets nobody holds.",
                 ljos_cli::options_line(&args.options).map_err(refused)?;
             }
             if !args.items.is_empty() {
-                let opened = match args.issue.as_deref() {
-                    Some(issue) => {
-                        ljos_cli::plan::add_items_with_mode(issue, &args.items, args.parallel)
-                    }
-                    None => ljos_cli::plan::open_plan_with_mode(
-                        None,
-                        &args.task,
-                        &args.items,
-                        false,
-                        args.parallel,
-                    ),
-                }
-                .map_err(|e| refused(anyhow::anyhow!(e)))?;
-                ljos_cli::bookkeep::remember_issue(&opened.parent);
                 let assignee = call_assignee("start", None)?;
-                let claimed = claim(&opened.parent, &assignee)
-                    .unwrap_or_else(|err| format!("claim: {err:#}\n"));
-                let mut text = format!("{}{claimed}", opened.text);
+                let opened = ljos_cli::plan::start_plan(
+                    args.issue.as_deref(),
+                    &args.task,
+                    &args.items,
+                    args.parallel,
+                    &assignee,
+                )
+                .map_err(refused)?;
+                ljos_cli::bookkeep::remember_issue(&opened.parent);
+                let mut text = opened.text;
                 if !args.options.is_empty() {
                     let extra = ljos_cli::append_issue_options(&opened.parent, &args.options)
                         .map_err(|e| {
