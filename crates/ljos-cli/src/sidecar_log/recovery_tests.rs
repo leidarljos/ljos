@@ -320,8 +320,9 @@ fn only_the_dead_local_writers_own_lock_can_be_recovered() {
         assert!(pending_waiting(&root));
     }
     crate::write_file(&guard, pid_only).unwrap();
-    std::fs::rename(&lock, root.join("old-lock")).unwrap();
-    crate::write_file(&lock, format!("{dead}\n")).unwrap();
+    let inode = std::fs::metadata(&lock).unwrap().ino();
+    tracker_tmp::replace_file(&lock, &format!("{dead}\n")).unwrap();
+    assert_ne!(std::fs::metadata(&lock).unwrap().ino(), inode);
     assert!(flush_tracker_log(&root, opts).is_err());
     assert!(lock.exists());
     assert!(pending_waiting(&root));
