@@ -57906,10 +57906,12 @@ unsafe fn wait_holding(fd: libc::c_int, limit: libc::c_int) {
     libc::_exit(128 + libc::WTERMSIG(status));
 }
 
-/// Descriptors at or above this bound stay open.
+/// The upper bound of the linear descriptor walks.
 ///
-/// `close_range(2)` has no such cap on Linux. The `wait_holding` fallback
-/// walks only to this bound, and only where `close_range` is missing.
+/// `close_inherited_files_scan`, the tracker gc walk, and the
+/// `wait_holding` fallback where `close_range(2)` is missing stop below
+/// this bound, so a descriptor at or above it stays open through them.
+/// `close_range` and the Linux `/proc/self/fd` walk have no such cap.
 const INHERITED_FD_CAP: libc::c_long = 65_536;
 
 /// Query `sysconf(_SC_OPEN_MAX)` before `fork` and clamp it with
