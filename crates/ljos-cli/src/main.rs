@@ -1725,6 +1725,13 @@ enum Cmd {
     /// skipped is one sentence naming the command to run. `--verbose` prints
     /// the tracker and sync lines. `--json` keeps those lines in fields.
     ///
+    /// When no `-p` is given and the project comes from `LJOS_PROJECT` or
+    /// `vissue identity`, `file`, `file --top` and `file --from` print
+    /// `project NAME: SOURCE` to stderr. `NAME` is the project the ticket is
+    /// filed in, and `SOURCE` names where that project came from. `file --from`
+    /// prints one such line per project. A `-p` that you typed prints no
+    /// such line.
+    ///
     /// `--from FILE` files one ticket per row of a JSONL or CSV file with
     /// the columns title, body, tags, parent, priority and type, in one
     /// tracker commit, and prints the new ids one per line. `-p`, `-t`,

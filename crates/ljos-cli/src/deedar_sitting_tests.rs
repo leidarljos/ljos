@@ -10,20 +10,19 @@ use super::call_deadline;
 use super::tool_bound;
 
 /// Host stall ceiling for a loaded runner.
-/// It covers `DEEDAR_SITTING_WAIT` (2 s) plus `doctor_seat`'s other probes.
+/// It covers `DEEDAR_CALL_WAIT` (2 s) plus `doctor_seat`'s other probes.
 /// Those probes include `deedar --version`, macOS `ps` and `deedar log head`.
 /// Child teardown is included, and the ceiling stays under the 10 s stub sleep.
 const HOST_STALL_CEILING: Duration = Duration::from_secs(7);
 
 /// Evidence stall ceiling for a loaded runner.
-/// It covers `DEEDAR_SITTING_WAIT` (2 s) plus child stop, reap and pipe-join teardown.
+/// It covers `DEEDAR_CALL_WAIT` (2 s) plus child stop, reap and pipe-join teardown.
 /// The ceiling stays under the 10 s stub sleep and under three unshared 2 s waits (6 s).
 const EVIDENCE_STALL_CEILING: Duration = Duration::from_secs(5);
 
 // A ceiling at or past these bounds would let a 10 s stub sleep or three unshared waits pass.
 const _: () = assert!(HOST_STALL_CEILING.as_millis() < 10_000);
-const _: () =
-    assert!(EVIDENCE_STALL_CEILING.as_millis() < 3 * super::DEEDAR_SITTING_WAIT.as_millis());
+const _: () = assert!(EVIDENCE_STALL_CEILING.as_millis() < 3 * super::DEEDAR_CALL_WAIT.as_millis());
 
 fn script(dir: &Path, name: &str, body: &str) {
     crate::install_executable(&dir.join(name), body).unwrap();
@@ -334,7 +333,7 @@ fn deedar_evidence_short_bound() {
     );
 }
 
-/// EVIDENCE_WALL. A thread wall under `DEEDAR_SITTING_WAIT` cuts the
+/// EVIDENCE_WALL. A thread wall under `DEEDAR_CALL_WAIT` cuts the
 /// evidence wait. `capture_child` writes `did not answer in time`,
 /// and the timeline keeps that line.
 #[test]
@@ -392,7 +391,7 @@ fn slow_then_hang(dir: &Path, log: &Path) {
 
 /// EVIDENCE_SHARED. The first deed sleeps one second and answers.
 /// The second sleeps.
-/// One `DEEDAR_SITTING_WAIT` covers both.
+/// One `DEEDAR_CALL_WAIT` covers both.
 /// The stall line must name `time` or `1s`, proving the second deed got the shared remainder.
 /// A fresh 2 s or 3 s wait on that deed would name `2s` or `3s` and fail the check.
 /// `timeline_of` returns inside `EVIDENCE_STALL_CEILING`.

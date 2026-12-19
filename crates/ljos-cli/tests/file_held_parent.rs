@@ -1233,3 +1233,30 @@ fn a_whitespace_ljos_project_names_no_project() {
     );
     assert!(seat.creates().is_empty(), "{:?}", seat.creates());
 }
+
+/// `ljos file --help` names the `project NAME: SOURCE` line for an unnamed project.
+#[test]
+fn file_help_names_the_unnamed_project_source_line() {
+    let seat = Seat::new("'vissue test'");
+    let out = seat.ljos(seat.dir.path(), &["file", "--help"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = "`file`, `file --top` and `file --from` print `project NAME: SOURCE` to stderr.";
+    assert!(flat.contains(line), "{text}");
+    assert!(
+        flat.contains("`file --from` prints one such line per project."),
+        "{text}"
+    );
+    assert!(flat.contains("When no `-p` is given"), "{text}");
+    assert!(flat.contains("LJOS_PROJECT"), "{text}");
+    assert!(flat.contains("vissue identity"), "{text}");
+    assert!(
+        flat.contains("A `-p` that you typed prints no such line."),
+        "{text}"
+    );
+}
