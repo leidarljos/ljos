@@ -823,7 +823,7 @@ pub fn record_writes(
         Ok(sidecar) => sidecar,
         Err(err) => return queue(&format!("sidecar open failed: {err}")),
     };
-    let drained = match drain_pending(&root, &mut sidecar) {
+    let drained = match drain_pending(&root, &store, &mut sidecar) {
         Ok(ops) => ops,
         Err(err) => return queue(&format!("pending drain failed: {err}")),
     };
@@ -1265,7 +1265,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
                     .with_context(|| format!("open {}", pack_path.display()))?;
                 let mut sidecar = open_sidecar_recovering_stale_lock(&store)
                     .map_err(|err| anyhow!("open sidecar: {err}"))?;
-                let drained = drain_pending(&root, &mut sidecar)
+                let drained = drain_pending(&root, &store, &mut sidecar)
                     .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
                 let size = sidecar.size();
                 let root_hex = rfc9162::hex(&sidecar.root());
@@ -1730,7 +1730,11 @@ fn acknowledge_pending(files: Vec<PathBuf>) -> std::io::Result<()> {
 }
 
 /// Keep the queue files until the pack and the path index both cover them.
-fn drain_pending<S: TileStore>(root: &Path, sidecar: &mut Sidecar<S>) -> std::io::Result<Drained> {
+fn drain_pending(
+    root: &Path,
+    store: &PackStore,
+    sidecar: &mut Sidecar<&PackStore>,
+) -> std::io::Result<Drained> {
     let files = pending_files(root)?;
     if files.is_empty() {
         return Ok(Drained::default());
@@ -1738,11 +1742,13 @@ fn drain_pending<S: TileStore>(root: &Path, sidecar: &mut Sidecar<S>) -> std::io
     // A writer can exit between appending a batch and acknowledging it.
     // The receipt includes both the queue name and contents so equal writes
     // from different callers still count as separate operations.
-    let recent = read_log(root, None, files.len())
-        .map_err(std::io::Error::other)?
-        .into_iter()
-        .filter_map(|entry| Some((entry.meta.get("pending_id")?.clone(), entry.index)))
-        .collect::<BTreeMap<_, _>>();
+    // An intervening append or a partially acknowledged batch puts valid
+    // receipts outside any fixed tail. Read the path index once per path at
+    // the root held by the writer, before publishing any new receipts.
+    let view = Index::at(store, sidecar.size(), sidecar.root(), sidecar_keys())
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let mut seen = BTreeSet::new();
+    let mut receipts = BTreeMap::new();
     let mut ops = Vec::new();
     for path in &files {
         let bytes = std::fs::read(path)?;
@@ -1755,6 +1761,30 @@ fn drain_pending<S: TileStore>(root: &Path, sidecar: &mut Sidecar<S>) -> std::io
                 ),
             )
         })?;
+        if seen.insert(leaf.rel.clone()) {
+            let hits = view
+                .find(format!("path={}", leaf.rel).as_bytes())
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            for hit in hits {
+                let index = hit.entry.index;
+                let raw = view
+                    .reader()
+                    .get(index)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?
+                    .ok_or_else(|| {
+                        std::io::Error::other(format!("missing pending log entry {index}"))
+                    })?;
+                let change: Change = serde_json::from_slice(&raw)?;
+                if change.path != leaf.rel {
+                    return Err(std::io::Error::other(format!(
+                        "path mismatch at log entry {index}"
+                    )));
+                }
+                if let Some(receipt) = change.meta.get("pending_id") {
+                    receipts.entry(receipt.clone()).or_insert(index);
+                }
+            }
+        }
         let digest: [u8; 32] = Sha256::new()
             .chain_update(path.file_name().unwrap_or_default().as_encoded_bytes())
             .chain_update(&bytes)
@@ -1770,7 +1800,7 @@ fn drain_pending<S: TileStore>(root: &Path, sidecar: &mut Sidecar<S>) -> std::io
             meta.insert("issues".to_string(), leaf.issues.clone());
             meta.insert("verbs".to_string(), leaf.verbs.clone());
         }
-        let index = if let Some(&prior) = recent.get(&id) {
+        let index = if let Some(&prior) = receipts.get(&id) {
             prior
         } else if leaf.op == "delete" {
             sidecar
