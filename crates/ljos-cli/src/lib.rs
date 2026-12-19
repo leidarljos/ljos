@@ -15655,32 +15655,144 @@ pub fn file_placement(
     (parent, project, passed_over)
 }
 
-fn identity_default_project(stdout: &str) -> Option<String> {
+/// Where a project name came from when the seat did not pass `-p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectSource {
+    /// `LJOS_PROJECT` named the project.
+    LjosProject,
+    /// The in-repo `default_project` key named the project.
+    IdentityDefaultProject,
+    /// The identity `prefix=` line named the project.
+    IdentityPrefix,
+}
+
+impl ProjectSource {
+    /// The text after `project NAME:` on the source line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LjosProject => "LJOS_PROJECT",
+            Self::IdentityDefaultProject => "default_project from vissue identity",
+            Self::IdentityPrefix => "prefix from vissue identity",
+        }
+    }
+}
+
+fn identity_default_project(stdout: &str) -> Option<(String, ProjectSource)> {
     if let Some(root) = stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("root=")?.trim();
         (!value.is_empty()).then_some(value)
     }) {
         if let Some(proj) = tracker_place::in_repo_default_project(Path::new(root)) {
-            return Some(proj);
+            return Some((proj, ProjectSource::IdentityDefaultProject));
         }
     }
     stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("prefix=")?.trim();
-        (!value.is_empty()).then(|| value.to_string())
+        (!value.is_empty()).then(|| (value.to_string(), ProjectSource::IdentityPrefix))
     })
+}
+
+/// The trimmed value of `LJOS_PROJECT`.
+/// Empty is absent.
+#[must_use]
+pub fn env_project() -> Option<String> {
+    std::env::var("LJOS_PROJECT")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// The project [`project_name`] accepts from [`env_project`].
+/// A missing value and a refused name are both absent.
+#[must_use]
+pub fn env_project_filed() -> Option<String> {
+    env_project().and_then(|raw| project_name(&raw).ok())
+}
+
+/// The spelling a created ticket was filed under.
+///
+/// The create text's `project:` line when it has one.
+/// Otherwise the project part of `issue_id`, when that part names
+/// `fallback` with different capital letters.
+/// Otherwise `fallback`.
+#[must_use]
+pub fn filed_project_spelling(create_text: &str, issue_id: &str, fallback: &str) -> String {
+    if let Some(name) = project_line_name(create_text) {
+        return name;
+    }
+    if let Some(project) = id_project_part(issue_id) {
+        if project.eq_ignore_ascii_case(fallback) {
+            return project.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+/// The project named by a `project NAME: SOURCE` line.
+///
+/// `None` when the line is not one of those, or `SOURCE` is not a
+/// [`ProjectSource`] label.
+#[must_use]
+pub fn source_line_project(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("project ")?
+        .trim_end_matches(['\n', '\r']);
+    let (name, label) = rest.rsplit_once(": ")?;
+    if name.is_empty() || !is_source_label(label) {
+        return None;
+    }
+    Some(name)
+}
+
+/// `line` with `project` in place of the name it carried.
+#[must_use]
+pub fn source_line_with_project(line: &str, project: &str) -> String {
+    let Some(rest) = line.strip_prefix("project ") else {
+        return line.to_string();
+    };
+    let Some((_, label)) = rest.trim_end_matches(['\n', '\r']).rsplit_once(": ") else {
+        return line.to_string();
+    };
+    format!("project {project}: {label}\n")
+}
+
+/// The name on a `project:` line of create text.
+fn project_line_name(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("project:") else {
+            continue;
+        };
+        let name = rest.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// The project part of an issue id, the text before the last dash.
+fn id_project_part(issue_id: &str) -> Option<&str> {
+    let (project, suffix) = issue_id.rsplit_once('-')?;
+    if project.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    Some(project)
+}
+
+/// Whether `label` is one of the three source words.
+fn is_source_label(label: &str) -> bool {
+    label == ProjectSource::LjosProject.label()
+        || label == ProjectSource::IdentityDefaultProject.label()
+        || label == ProjectSource::IdentityPrefix.label()
 }
 
 /// The project this seat names without an explicit `-p`: `LJOS_PROJECT`,
 /// this checkout, then `default_project` or `prefix=` from `vissue identity`.
 #[must_use]
 pub fn seat_tracker_project() -> Option<String> {
-    if let Ok(name) = std::env::var("LJOS_PROJECT") {
-        let name = name.trim();
-        if !name.is_empty() {
-            if let Ok(name) = project_name(name) {
-                return Some(name);
-            }
-        }
+    if let Some(name) = env_project_filed() {
+        return Some(name);
     }
     if let Some((name, _)) = cwd_project() {
         if let Ok(name) = project_name(&name) {
@@ -15698,21 +15810,18 @@ pub fn seat_tracker_project() -> Option<String> {
         Capture::Ready(said) => said,
         Capture::Stall(_) | Capture::Failed(_) => return None,
     };
-    identity_default_project(&said.stdout).and_then(|name| project_name(&name).ok())
+    identity_default_project(&said.stdout).and_then(|(name, _)| project_name(&name).ok())
 }
 
-/// The project this seat names without an explicit `-p`, while skipping
-/// checkout probing: `LJOS_PROJECT`, then `default_project` or `prefix=`
-/// from `vissue identity`.
+/// The name this seat uses without `-p` and without this checkout, and
+/// the setting that named it.
+/// `LJOS_PROJECT` comes first, when [`project_name`] accepts it.
+/// Otherwise the name is the in-repo `default_project`, or `prefix=`
+/// from `vissue identity`, and the label names that key.
 #[must_use]
-pub fn seat_tracker_project_no_cwd() -> Option<String> {
-    if let Ok(name) = std::env::var("LJOS_PROJECT") {
-        let name = name.trim();
-        if !name.is_empty() {
-            if let Ok(name) = project_name(name) {
-                return Some(name);
-            }
-        }
+pub fn seat_default_project() -> Option<(String, ProjectSource)> {
+    if let Some(name) = env_project_filed() {
+        return Some((name, ProjectSource::LjosProject));
     }
     if cwd_probe::walks_off() {
         return None;
@@ -15723,10 +15832,19 @@ pub fn seat_tracker_project_no_cwd() -> Option<String> {
     {
         return None;
     }
-    run_captured("vissue", &["identity"])
+    let (raw, source) = run_captured("vissue", &["identity"])
         .ok()
-        .and_then(|said| identity_default_project(&said.stdout))
-        .and_then(|name| project_name(&name).ok())
+        .and_then(|said| identity_default_project(&said.stdout))?;
+    let name = project_name(&raw).ok()?;
+    Some((name, source))
+}
+
+/// The project this seat names without an explicit `-p`, while skipping
+/// checkout probing: `LJOS_PROJECT`, then `default_project` or `prefix=`
+/// from `vissue identity`.
+#[must_use]
+pub fn seat_tracker_project_no_cwd() -> Option<String> {
+    seat_default_project().map(|(name, _)| name)
 }
 
 /// The project this checkout is, and why. A `.ljos/project` line wins,
@@ -58719,8 +58837,8 @@ fn explain_git_refusal(said: &str) -> String {
 #[cfg(test)]
 mod created_issue_id_tests {
     use super::{
-        created_issue_id, ensure_project_line, explain_git_refusal, plain_file_project,
-        project_name,
+        created_issue_id, ensure_project_line, explain_git_refusal, filed_project_spelling,
+        plain_file_project, project_name,
     };
 
     #[test]
@@ -58768,6 +58886,37 @@ file: /tmp/tracker/Software/demo/issues.org
 "
         );
         assert_eq!(created_issue_id(&out), "demo-zcre");
+    }
+
+    #[test]
+    fn the_filed_spelling_prefers_the_project_line() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+project: Seatproj
+Seatproj-k7m2  TODO  [#C]  t
+";
+        assert_eq!(
+            filed_project_spelling(text, "Seatproj-k7m2", "seatproj"),
+            "Seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_reads_the_id_when_the_project_line_is_absent() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            filed_project_spelling("Seatproj-k7m2\n", "Seatproj-k7m2", "seatproj"),
+            "Seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_keeps_the_fallback_for_a_different_id() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            filed_project_spelling("ljos-new1\n", "ljos-new1", "seatproj"),
+            "seatproj"
+        );
     }
 
     #[test]

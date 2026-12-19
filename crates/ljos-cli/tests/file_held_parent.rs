@@ -6,6 +6,41 @@
 ljos_test_boot::harness!();
 use std::process::Command;
 
+/// `vissue create` when one planted directory differs only in case.
+/// The id uses that directory's spelling. There is no `project:` line.
+/// A name with no such directory still prints `ljos-new1`.
+const CREATE_FOLD: &str = r#"  create)
+    proj=
+    prev=
+    for arg in "$@"; do
+      if [ "$prev" = "-p" ]; then
+        proj=$arg
+      fi
+      prev=$arg
+    done
+    root=${VISSUE_ROOT:-}
+    match=
+    count=0
+    if [ -n "$root" ] && [ -n "$proj" ]; then
+      for dir in "$root"/*/*; do
+        [ -d "$dir" ] && [ -f "$dir/issues.org" ] || continue
+        base=${dir##*/}
+        lowb=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+        lowp=$(printf '%s' "$proj" | tr '[:upper:]' '[:lower:]')
+        if [ "$lowb" = "$lowp" ]; then
+          count=$((count + 1))
+          match=$base
+        fi
+      done
+    fi
+    if [ "$count" -eq 1 ] && [ "$match" != "$proj" ]; then
+      printf '%s\n' "$match-k7m2"
+    else
+      printf '%s\n' ljos-new1
+    fi
+    ;;
+"#;
+
 struct Seat {
     dir: tempfile::TempDir,
 }
@@ -18,9 +53,15 @@ impl Seat {
         ljos_cli::install_executable(
             &stub,
             format!(
-                "#!/bin/sh\necho \"vissue $*\" >> '{log}'\ncase \"$1\" in\n  identity) printf '%s\\n' {identity} ;;\n  create) echo ljos-new1 ;;\nesac\nexit 0\n",
+                "#!/bin/sh\n\
+                 echo \"vissue $*\" >> '{log}'\n\
+                 case \"$1\" in\n\
+                 identity) printf '%s\\n' {identity} ;;\n\
+                 {create}esac\n\
+                 exit 0\n",
                 log = log.display(),
                 identity = identity,
+                create = CREATE_FOLD,
             ),
         )
         .unwrap();
@@ -534,4 +575,486 @@ fn a_scratch_checkout_uses_ljos_project_when_set() {
         creates[0].starts_with("vissue create -p seatproj "),
         "{creates:?}"
     );
+}
+
+fn scratch(seat: &Seat) -> std::path::PathBuf {
+    let checkout = seat.dir.path().join("obchk");
+    std::fs::create_dir_all(&checkout).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let init = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    checkout
+}
+
+/// Lines that name where an unnamed project came from.
+/// A refusal starts with `project:` and is not one of these.
+fn source_lines(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|line| line.starts_with("project "))
+        .collect()
+}
+
+#[test]
+fn ljos_project_is_named_on_stderr() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "seatproj")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn ljos_project_with_top_is_named_on_stderr() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x", "--top"], &[("LJOS_PROJECT", "seatproj")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn an_explicit_project_prints_no_source_line() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(
+        &checkout,
+        &["x", "-p", "other"],
+        &[("LJOS_PROJECT", "seatproj")],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert!(source_lines(&err).is_empty(), "{err}");
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p other "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_checkout_project_wins_over_ljos_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let mark = checkout.join(".ljos");
+    std::fs::create_dir_all(&mark).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(mark.join("project"), "checkproj\n").unwrap();
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "seatproj")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let lines = source_lines(&err);
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with("project checkproj: "), "{lines:?}");
+    assert!(lines[0].contains(".ljos/project"), "{lines:?}");
+    assert!(!err.contains("LJOS_PROJECT"), "{err}");
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p checkproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_spaced_ljos_project_is_trimmed() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", " seatproj ")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+/// `--top` with no `-p` takes `prefix=` from `vissue identity` and names it.
+#[test]
+fn file_top_names_the_identity_default() {
+    let seat = Seat::new("prefix=demo");
+    let out = seat.file(&["a ticket", "--top"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project demo: prefix from vissue identity"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(creates[0].contains("-p demo"), "{creates:?}");
+}
+
+#[test]
+fn a_prefixed_ljos_project_names_the_filed_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "Software/seatproj")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_trailing_slash_ljos_project_names_the_filed_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "seatproj/")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_prefixed_ljos_project_with_top_names_the_filed_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(
+        &checkout,
+        &["x", "--top"],
+        &[("LJOS_PROJECT", "Software/seatproj")],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_trailing_slash_ljos_project_with_top_names_the_filed_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x", "--top"], &[("LJOS_PROJECT", "seatproj/")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+#[test]
+fn a_refused_ljos_project_prints_no_source_line() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", "foo/bar")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(said, "", "{said:?}");
+    assert!(source_lines(&err).is_empty(), "{err}");
+    assert!(
+        err.lines()
+            .any(|line| line == "project: pass -p bar, not -p foo/bar"),
+        "{err}"
+    );
+    assert!(seat.creates().is_empty(), "{:?}", seat.creates());
+}
+
+/// `--top` names `default_project` when the identity root's tracker sets it.
+#[test]
+fn file_top_names_the_in_repo_default_project() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = root.path().join("repo/.ljos/tickets");
+    std::fs::create_dir_all(tracker.join("projects/demo")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "prefix = \"projects\"\ndefault_project = \"demo\"\n",
+    )
+    .unwrap();
+    let identity = format!("'root={}' 'prefix=other'", tracker.display());
+    let seat = Seat::new(&identity);
+    let out = seat.file(&["a ticket", "--top"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(said, "ljos-new1\n", "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project demo: default_project from vissue identity"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(creates[0].contains("-p demo"), "{creates:?}");
+}
+
+/// Lines `project: NAME` that the tracker text, or the filler, printed.
+fn project_colon_lines(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|line| line.starts_with("project:"))
+        .collect()
+}
+
+/// A project directory whose name differs in case from the value asked.
+fn plant_case(seat: &Seat, name: &str) -> std::path::PathBuf {
+    let root = seat.dir.path().join("tracker");
+    let dir = root.join("Software").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        dir.join("issues.org"),
+        format!("* TODO [#B] Seat\n:PROPERTIES:\n:ID:         {name}-c3d4\n:END:\n"),
+    )
+    .unwrap();
+    root
+}
+
+/// `LJOS_PROJECT=seatproj` with a planted `Seatproj` names `Seatproj`.
+#[test]
+fn a_case_different_ljos_project_names_the_filed_spelling() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "Seatproj");
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x"], &env);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(said.starts_with("Seatproj-"), "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert_eq!(
+        project_colon_lines(&err),
+        vec!["project: Seatproj"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+/// `--top` with the same planted directory names `Seatproj` too.
+#[test]
+fn a_case_different_ljos_project_with_top_names_the_filed_spelling() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "Seatproj");
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x", "--top"], &env);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(said.starts_with("Seatproj-"), "{said:?}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert_eq!(
+        project_colon_lines(&err),
+        vec!["project: Seatproj"],
+        "{err}"
+    );
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+/// `--json` keeps that spelling in `text`, and the source line on stderr.
+#[test]
+fn a_case_different_ljos_project_json_text_names_the_filed_spelling() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "Seatproj");
+    let root = root.to_str().unwrap();
+    let env = [("LJOS_PROJECT", "seatproj"), ("VISSUE_ROOT", root)];
+    let out = seat.file_in(&checkout, &["x", "--json"], &env);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{err}");
+    assert_eq!(
+        source_lines(&err),
+        vec!["project Seatproj: LJOS_PROJECT"],
+        "{err}"
+    );
+    assert!(said.contains("project: Seatproj"), "{said}");
+    assert!(!said.contains("project: seatproj"), "{said}");
+    let creates = seat.creates();
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+}
+
+/// A prefix or a trailing slash still fills `project:` with the filed name.
+#[test]
+fn a_raw_ljos_project_line_names_the_filed_project() {
+    for raw in ["Software/seatproj", "seatproj/"] {
+        let seat = Seat::new("'vissue test'");
+        let checkout = scratch(&seat);
+        let out = seat.file_in(&checkout, &["x"], &[("LJOS_PROJECT", raw)]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{raw}: {err}");
+        assert_eq!(
+            source_lines(&err),
+            vec!["project seatproj: LJOS_PROJECT"],
+            "{raw}: {err}"
+        );
+        assert_eq!(
+            project_colon_lines(&err),
+            vec!["project: seatproj"],
+            "{raw}: {err}"
+        );
+        let creates = seat.creates();
+        assert!(
+            creates[0].starts_with("vissue create -p seatproj "),
+            "{raw}: {creates:?}"
+        );
+    }
+}
+
+/// `--json` `text` carries that same `project:` line, not the raw value.
+#[test]
+fn a_raw_ljos_project_json_text_names_the_filed_project() {
+    for raw in ["Software/seatproj", "seatproj/"] {
+        let seat = Seat::new("'vissue test'");
+        let checkout = scratch(&seat);
+        let out = seat.file_in(&checkout, &["x", "--json"], &[("LJOS_PROJECT", raw)]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{raw}: {said}{err}");
+        assert_eq!(
+            source_lines(&err),
+            vec!["project seatproj: LJOS_PROJECT"],
+            "{raw}: {err}"
+        );
+        assert!(said.contains("project: seatproj"), "{raw}: {said}");
+        assert!(
+            !said.contains("project: Software/seatproj"),
+            "{raw}: {said}"
+        );
+        assert!(!said.contains("project: seatproj/"), "{raw}: {said}");
+    }
+}
+
+/// Three spaces is no project. Nothing is created.
+#[test]
+fn a_whitespace_ljos_project_names_no_project() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let out = seat.file_in(&checkout, &["t"], &[("LJOS_PROJECT", "   ")]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(said, "", "{said:?}");
+    assert!(source_lines(&err).is_empty(), "{err}");
+    assert!(
+        err.lines().any(|line| {
+            line == "no project: name one with -p NAME, so run `ljos file \"TITLE\" -p NAME`."
+        }),
+        "{err}"
+    );
+    assert!(seat.creates().is_empty(), "{:?}", seat.creates());
 }

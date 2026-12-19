@@ -9779,6 +9779,10 @@ fn run_command() -> Result<()> {
                     );
                 }
                 let filed = ljos_cli::bulk_file::file_rows(&placed, &defaults)?;
+                notes.extend(ljos_cli::bulk_file::unnamed_source_lines(
+                    &placed,
+                    &filed.row_projects,
+                ));
                 ljos_cli::seat_resolve::note_seat_write(&ljos_cli::seat_name());
                 for id in &filed.ids {
                     ljos_cli::emit!("{id}");
@@ -9818,7 +9822,7 @@ fn run_command() -> Result<()> {
                 other_tracker,
             } = file_hold(top || named_parent)?;
             let no_hold = held.is_none();
-            let (parent, mut project, passed_over) =
+            let (parent, mut project, mut passed_over) =
                 ljos_cli::file_placement(top, parent, project, held);
             if project.is_none()
                 && parent.is_none()
@@ -9829,25 +9833,38 @@ fn run_command() -> Result<()> {
                 anyhow::bail!("{}", passed_over.unwrap_or_default().trim_end());
             }
             // A plain file with no hold and no `-p` may still name one
-            // project through `LJOS_PROJECT`.
+            // project through `LJOS_PROJECT`. The source line is printed
+            // once the ticket exists.
             if project.is_none() && no_hold && !top && !named_parent && !named_project {
-                project = std::env::var("LJOS_PROJECT")
-                    .ok()
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty());
+                if let Some(raw) = ljos_cli::env_project() {
+                    if passed_over.is_none() {
+                        if let Some(filed) = ljos_cli::env_project_filed() {
+                            passed_over = Some(format!(
+                                "project {filed}: {}\n",
+                                ljos_cli::ProjectSource::LjosProject.label()
+                            ));
+                        }
+                    }
+                    project = Some(raw);
+                }
             }
             let project = match project {
                 Some(project) => project,
-                // `--top` still needs a project the caller named. A plain
-                // file, with no checkout prefix and no hold, uses the
-                // seat's default project. Nothing is asked. The line is
-                // printed once the ticket exists, so a missing tracker
-                // stays one error line.
-                None if top => ljos_cli::seat_tracker_project_no_cwd().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no project: name one with -p, or a parent with --parent, so run `ljos file \"TITLE\" -p NAME`."
-                    )
-                })?,
+                // `--top` uses the seat default when nothing else named one.
+                // The source line is stored in `passed_over` and printed once
+                // the ticket exists, so a missing tracker stays one error line.
+                None if top => {
+                    let (name, source) = ljos_cli::seat_default_project().ok_or_else(|| {
+                        anyhow::anyhow!(concat!(
+                            "no project: name one with -p, or a parent with --parent, ",
+                            "so run `ljos file \"TITLE\" -p NAME`."
+                        ))
+                    })?;
+                    if passed_over.is_none() {
+                        passed_over = Some(format!("project {name}: {}\n", source.label()));
+                    }
+                    name
+                }
                 // A plain file still needs a known project from the sitting,
                 // config, or `LJOS_PROJECT`.
                 None => anyhow::bail!(
@@ -9889,8 +9906,28 @@ fn run_command() -> Result<()> {
                 }
             };
             // `filed` is the name `vissue create` already received.
-            // The gone and other-tracker lines and `ensure_project_line` print it;
-            // `passed_over` is printed verbatim as `file_placement` built it.
+            // The gone and other-tracker lines print it.
+            // The source line names the spelling the tracker filed.
+            // `ensure_project_line` receives that same spelling.
+            // A route with no source line keeps `filed`.
+            let filed_spelling = if id.is_empty() {
+                None
+            } else {
+                let fallback = passed_over
+                    .as_deref()
+                    .and_then(ljos_cli::source_line_project)
+                    .map(str::to_string);
+                if let Some(fallback) = fallback {
+                    let spelled = ljos_cli::filed_project_spelling(&text, &id, &fallback);
+                    if let Some(line) = passed_over.clone() {
+                        passed_over = Some(ljos_cli::source_line_with_project(&line, &spelled));
+                    }
+                    Some(spelled)
+                } else {
+                    None
+                }
+            };
+            let ensure_at = filed_spelling.as_deref().unwrap_or(filed.as_str());
             // A failure above printed nothing that says the ticket was filed.
             if !id.is_empty() {
                 if let Some(gone) = &dropped {
@@ -9903,7 +9940,7 @@ fn run_command() -> Result<()> {
                     ljos_cli::say_raw!("{line}");
                 }
             }
-            let mut rest = ljos_cli::ensure_project_line(&text, &filed);
+            let mut rest = ljos_cli::ensure_project_line(&text, ensure_at);
             if let (Some((n, d)), false) = (qd, id.is_empty()) {
                 let note = format!("{}{n} by {}", ljos_cli::reap::QUORUM_NOTE, d.trim());
                 let _ = std::fmt::Write::write_fmt(
