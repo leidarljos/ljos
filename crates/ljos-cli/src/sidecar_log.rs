@@ -19,6 +19,7 @@
 //! tracker sits in a git checkout) lands all unflushed tracker paths in one
 //! batched git commit annotated with `RFC9162-*` trailers.
 
+mod ledger;
 mod pack_writer;
 
 pub use pack_writer::PackWriter;
@@ -1344,6 +1345,14 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     };
     drop(sidecar);
 
+    let in_git = is_git_checkout(&root);
+    let git_active = !opts.no_git && in_git;
+    let ledgers = if git_active {
+        ledger::Ledgers::capture(&store, &snapshot_ops)?
+    } else {
+        ledger::Ledgers::default()
+    };
+
     // Compact pack if requested or if garbage exceeds 2x live bytes above 1 MiB.
     let compacted = {
         let should_compact = if opts.compact {
@@ -1373,10 +1382,9 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     let mut committed_paths_count = 0usize;
     let mut flush_error: Option<String> = None;
 
-    let in_git = is_git_checkout(&root);
-    let git_active = !opts.no_git && in_git;
     if git_active && !snapshot_paths.is_empty() {
         let lock = tracker_commit_lock(&root);
+        ledgers.check(&root)?;
         let mut live_paths: Vec<String> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
         for rel in &snapshot_paths {
@@ -1426,6 +1434,9 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
                     flush_error = Some(format!("commit deferred: {why}"));
                 }
             }
+        }
+        if flush_error.is_none() {
+            ledgers.confirm(&root)?;
         }
         drop(lock);
 
