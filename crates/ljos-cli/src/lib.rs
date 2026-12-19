@@ -15840,14 +15840,6 @@ pub fn seat_default_project() -> Option<(String, ProjectSource)> {
     Some((name, source))
 }
 
-/// The project this seat names without an explicit `-p`, while skipping
-/// checkout probing: `LJOS_PROJECT`, then `default_project` or `prefix=`
-/// from `vissue identity`.
-#[must_use]
-pub fn seat_tracker_project_no_cwd() -> Option<String> {
-    seat_default_project().map(|(name, _)| name)
-}
-
 /// The project this checkout is, and why. A `.ljos/project` line wins,
 /// then `project = "..."` in `ljos.toml`. No git checkout is no project:
 /// a held issue can still name one.
