@@ -519,6 +519,11 @@ fn serve_lesson() -> String {
 }
 
 fn search_fast(url: &str, home: &Path, args: &[&str]) -> std::process::Output {
+    search_waiting(url, home, args, "0")
+}
+
+/// `wait` is `LJOS_SEARCH_BUSY_WAIT`.
+fn search_waiting(url: &str, home: &Path, args: &[&str], wait: &str) -> std::process::Output {
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -537,7 +542,7 @@ fn search_fast(url: &str, home: &Path, args: &[&str]) -> std::process::Output {
         .env("PACKSET_AUTH", "off")
         .env("PACKSET_URL", url)
         .env("PACKSET_WORKSPACE", "seat")
-        .env("LJOS_SEARCH_BUSY_WAIT", "0")
+        .env("LJOS_SEARCH_BUSY_WAIT", wait)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -620,4 +625,66 @@ fn explain_on_a_busy_fallback_names_the_wait() {
     assert!(stdout.contains("LJOS_SEARCH_BUSY_WAIT"), "{text}");
     assert!(stdout.contains("PACKSET_EMBED_QUERY_WAIT_MS"), "{text}");
     assert!(stdout.contains("3 second"), "{text}");
+}
+
+/// Every `/v1/search` answers the hit after `delay`. Other paths answer
+/// at once. `searches` counts the search requests.
+fn serve_slow(delay: Duration) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let searches = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&searches);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let Ok(mut sock) = stream else { return };
+                let head = read_head(&mut sock);
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                if path == "/v1/search" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(delay);
+                    let body = format!(
+                        r#"{{"hits":[{{"id":"seam","kind":"lesson","text":"{HIT}","score":0.91,"cosine":0.8,"entities":["seat:ada"],"ballots":1,"of":3}}],"rank":"relevance"}}"#
+                    );
+                    write_http(&mut sock, 200, &body, false);
+                } else if path == "/v1/status" {
+                    write_http(
+                        &mut sock,
+                        200,
+                        r#"{"embedder":{"available":true,"answering":true,"enabled":true},"search":{"ranks":["relevance"]}}"#,
+                        false,
+                    );
+                } else {
+                    write_http(&mut sock, 200, "ok", false);
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), searches)
+}
+
+/// A `LJOS_SEARCH_BUSY_WAIT` past 3 seconds is how long one warm
+/// `/v1/search` may take, so a pack that answers after 3.5 seconds still
+/// ranks by meaning on the first request.
+#[test]
+fn a_longer_busy_wait_outlasts_a_slow_search() {
+    let root = seat_home();
+    let home = root.path().join("home");
+    let (url, searches) = serve_slow(Duration::from_millis(3500));
+    let out = search_waiting(&url, &home, &["search", "d-SEAMS migrate video"], "8");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let text = format!("{stdout}{stderr}");
+    assert!(out.status.success(), "{text}");
+    assert!(stdout.contains(HIT), "{text}");
+    assert!(stderr.contains(ljos_cli::MEANING_LINE), "{text}");
+    assert!(!text.contains(BUSY), "{text}");
+    assert_eq!(searches.load(Ordering::SeqCst), 1, "{text}");
 }
