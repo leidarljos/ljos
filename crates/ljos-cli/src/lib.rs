@@ -6211,7 +6211,12 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
         validate_seat_name(&who.seat).map_err(anyhow::Error::msg)?;
     }
     if who.source == "LJOS_HOLD" {
-        validate_holder_name(&who.holder).map_err(anyhow::Error::msg)?;
+        let normalized = validate_holder_name(&who.holder).map_err(anyhow::Error::msg)?;
+        // A display-name holder writes as its slug, so it is the same holder
+        // as the seat. A strict holder stays as written, as in `seat_for_env`.
+        if who.holder.contains(' ') {
+            who.holder = normalized;
+        }
     }
     Ok(who)
 }
@@ -110905,6 +110910,39 @@ lesson, due yesterday, seat ada
             "rohit",
             "no seats file refuses nobody"
         );
+    }
+
+    #[test]
+    fn a_display_name_hold_writes_as_the_seat_slug() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let keys = ["LJOS_SEAT", "VISSUE_AGENT", "LJOS_HOLD", "XDG_RUNTIME_DIR"];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            for k in keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "anneal-paper");
+            std::env::set_var("LJOS_HOLD", "Anneal Paper");
+        }
+        let bare = with_config_home(dir.path(), || write_seat("note"));
+        unsafe { std::env::set_var("LJOS_HOLD", "Anneal Paper@release") };
+        let tagged = with_config_home(dir.path(), || write_seat("note"));
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let bare = bare.unwrap();
+        assert_eq!(bare.source, "LJOS_HOLD");
+        assert_eq!(bare.holder, "anneal-paper");
+        assert!(same_holder(&bare.holder, "anneal-paper"));
+        assert_eq!(tagged.unwrap().holder, "anneal-paper@release");
     }
 
     #[test]
