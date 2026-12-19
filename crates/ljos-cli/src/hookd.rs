@@ -496,10 +496,13 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
             cmd.env(key, val);
         }
     }
-    // SAFETY: setsid is async-signal-safe and touches only the child.
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
-            crate::close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            crate::close_inherited_files(-1, -1, limit);
             libc::setsid();
             Ok(())
         });

@@ -13559,11 +13559,14 @@ fn spawn_judge_worker(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe and detaches the worker from the
-    // hook's session so a late reply finishes after `ljos hook` exits.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and detaches the worker from
+    // the hook's session so a late reply finishes after `ljos hook` exits.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             libc::setsid();
             Ok(())
         });
@@ -14293,11 +14296,14 @@ pub(crate) fn detach(bin: &str, args: &[String], log: &Path) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(file)
         .stderr(err);
-    // SAFETY: fork, _exit and setsid are async-signal-safe and run in the
-    // forked child before exec.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `fork`, `_exit` and `setsid` are async-signal-safe and run
+    // in the forked child before exec.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             let pid = libc::fork();
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -14737,10 +14743,13 @@ fn spawn_member(persona: &str, argv: &[String], log: &Path) -> Result<std::proce
         .stdin(std::process::Stdio::null())
         .stdout(file)
         .stderr(err);
-    // SAFETY: setsid is async-signal-safe and touches only the child.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -55888,15 +55897,18 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
         .stderr(std::process::Stdio::null());
     let commit_fd = commit_lock.as_raw_fd();
     let gc_fd = gc_lock.as_raw_fd();
-    // SAFETY: fork, _exit, setsid, sysconf, fcntl and close are
-    // async-signal-safe and run in the forked child before exec. The
-    // middle child exits at once, so the gc is no one's child to reap or
-    // kill. The gc keeps both lock descriptors and no other descriptor
-    // its caller left open: a caller reading a pipe to its end would wait
-    // for the gc too. Closing the caller's copies after spawn does not
-    // unlock, because the gc still holds the same open file description.
-    // When the gc exits, the kernel closes those descriptors and the
-    // locks lift, whether or not anyone has waited for the process.
+    let limit = open_file_scan_limit(0);
+    let top = open_file_scan_limit(256);
+    // SAFETY: `fork`, `_exit`, `setsid`, `close_inherited_files`, `fcntl`
+    // and `close` are async-signal-safe and run in the forked child before
+    // exec, using bounds computed before `fork`. `close_inherited_files` runs
+    // walk. The middle child exits at once, so the gc is no one's child to
+    // reap or kill. The gc keeps both lock descriptors and no other
+    // descriptor its caller left open: a caller reading a pipe to its end
+    // would wait for the gc too. Closing the caller's copies after spawn
+    // does not unlock, because the gc still has the same open file
+    // description. When the gc exits, the kernel closes those descriptors
+    // and the locks lift, whether or not anyone has waited for the process.
     unsafe {
         gc.pre_exec(move || {
             let pid = libc::fork();
@@ -55912,8 +55924,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             // Regular files go before the table walk. An inherited
             // regular-file `flock(2)` would otherwise stay held until `exec`,
             // for this whole walk.
-            close_inherited_files(commit_fd, gc_fd);
-            let top = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536) as libc::c_int;
+            close_inherited_files(commit_fd, gc_fd, limit);
+            #[cfg(test)]
+            report_inherited_regular_files_for_test(limit);
             for fd in 3..top {
                 if fd == commit_fd || fd == gc_fd {
                     continue;
@@ -57792,12 +57805,14 @@ fn spawn_background_push(
 /// holder: it exits with the command's status.
 fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, wait_secs: u64) {
     use std::os::unix::process::CommandExt;
+    let limit = open_file_scan_limit(0);
     // SAFETY: `pre_exec` runs in the forked child before exec. The closure
-    // only issues syscalls. `fd` is open in this process until `spawn`
-    // returns, so the child inherits it.
+    // uses only async-signal-safe calls with a bound computed before `fork`.
+    // `fd` is open in this process until `spawn` returns, so the child
+    // inherits it.
     unsafe {
         cmd.pre_exec(move || {
-            hold_inherited_lock(fd, wait_secs);
+            hold_inherited_lock(fd, wait_secs, limit);
             Ok(())
         });
     }
@@ -57820,12 +57835,12 @@ fn hold_lock_while_child_runs(cmd: &mut std::process::Command, fd: libc::c_int, 
 ///
 /// Called after `fork` and before `exec`. It must not allocate. `fd` is a
 /// descriptor inherited from the parent.
-unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
-    close_inherited_files(fd, -1);
+unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64, limit: libc::c_int) {
+    close_inherited_files(fd, -1, limit);
     let mut left_ms = wait_secs.saturating_mul(1_000);
     loop {
         if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
-            wait_holding(fd);
+            wait_holding(fd, limit);
             return;
         }
         if left_ms == 0 {
@@ -57850,7 +57865,7 @@ unsafe fn hold_inherited_lock(fd: libc::c_int, wait_secs: u64) {
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-unsafe fn wait_holding(fd: libc::c_int) {
+unsafe fn wait_holding(fd: libc::c_int, limit: libc::c_int) {
     let pid = libc::fork();
     if pid < 0 {
         libc::fcntl(fd, libc::F_SETFD, 0);
@@ -57866,10 +57881,6 @@ unsafe fn wait_holding(fd: libc::c_int) {
     if !close_all_but(fd) {
         // The table can be a billion entries long; descriptors past this
         // bound stay open, which only delays the caller's `spawn`.
-        let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
-            n if n > 0 && n < 65_536 => n as libc::c_int,
-            _ => 65_536,
-        };
         let mut other = 3;
         while other < limit {
             if other != fd {
@@ -57894,6 +57905,47 @@ unsafe fn wait_holding(fd: libc::c_int) {
     libc::_exit(128 + libc::WTERMSIG(status));
 }
 
+/// Descriptors at or above this bound stay open.
+///
+/// `close_range(2)` has no such cap on Linux. The `wait_holding` fallback
+/// walks only to this bound, and only where `close_range` is missing.
+const INHERITED_FD_CAP: libc::c_long = 65_536;
+
+/// Query `sysconf(_SC_OPEN_MAX)` before `fork` and clamp it with
+/// [`scan_limit`].
+///
+/// POSIX.1-2024 does not list `sysconf(3)` as async-signal-safe, so callers
+/// compute this bound in the parent and pass it into the post-`fork` hook.
+pub(crate) fn open_file_scan_limit(floor: libc::c_long) -> libc::c_int {
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` runs before `fork` and reads a
+    // process limit with no pointer arguments.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    scan_limit(open_max, floor)
+}
+
+/// Clamp `open_max` from `sysconf` for a descriptor walk.
+///
+/// A positive `floor` is applied first and raises any smaller `open_max`
+/// (including a non-positive one) up to that floor. When `floor` is not
+/// positive, a non-positive `open_max` becomes [`INHERITED_FD_CAP`]. Any
+/// value at or above [`INHERITED_FD_CAP`] becomes that cap. The tracker gc
+/// walk passes 256 as the upper-bound floor (its loop still starts at 3);
+/// the scan and the `wait_holding` fallback pass zero.
+const fn scan_limit(open_max: libc::c_long, floor: libc::c_long) -> libc::c_int {
+    let cap = INHERITED_FD_CAP;
+    let raised = if floor > 0 && open_max < floor {
+        floor
+    } else {
+        open_max
+    };
+    let bounded = if raised > 0 && raised < cap {
+        raised
+    } else {
+        cap
+    };
+    bounded as libc::c_int
+}
+
 /// Close inherited regular files other than `keep_a` and `keep_b`.
 ///
 /// A keep of `-1` is not a descriptor. Sockets and pipes stay open.
@@ -57905,12 +57957,16 @@ unsafe fn wait_holding(fd: libc::c_int) {
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-pub(crate) unsafe fn close_inherited_files(keep_a: libc::c_int, keep_b: libc::c_int) {
+pub(crate) unsafe fn close_inherited_files(
+    keep_a: libc::c_int,
+    keep_b: libc::c_int,
+    limit: libc::c_int,
+) {
     #[cfg(target_os = "linux")]
     if close_inherited_files_proc(keep_a, keep_b) {
         return;
     }
-    close_inherited_files_scan(keep_a, keep_b);
+    close_inherited_files_scan(keep_a, keep_b, limit);
 }
 
 /// `true` when `/proc/self/fd` listed the table and regular files other
@@ -57993,17 +58049,13 @@ fn fd_from_proc_name(name: &[u8]) -> Option<libc::c_int> {
 }
 
 /// Close regular files from 3 up except `keep_a` and `keep_b`, by walking
-/// the table. Descriptors at or above 65536 stay open when the soft limit
-/// is higher. A keep of `-1` is not a descriptor.
+/// the table. Descriptors at or above [`INHERITED_FD_CAP`] stay open when
+/// the soft limit is higher. A keep of `-1` is not a descriptor.
 ///
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int) {
-    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
-        n if n > 0 && n < 65_536 => n as libc::c_int,
-        _ => 65_536,
-    };
+unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int, limit: libc::c_int) {
     let mut fd = 3;
     while fd < limit {
         if fd != keep_a && fd != keep_b && regular_file(fd) {
@@ -58050,6 +58102,346 @@ unsafe fn close_all_but(keep: libc::c_int) -> bool {
 #[cfg(not(target_os = "linux"))]
 unsafe fn close_all_but(_keep: libc::c_int) -> bool {
     false
+}
+
+/// The pipe a forked child uses to report regular files still open.
+///
+/// One `0x01` byte per regular file, then a `0x00` byte. The zero byte lets
+/// the parent tell a count of zero from a child that has not written. The
+/// write end is a pipe, so the close leaves it open.
+#[cfg(test)]
+pub(crate) struct InheritedReport {
+    read: libc::c_int,
+    write: libc::c_int,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INHERITED_REPORT: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(-1) };
+}
+
+#[cfg(test)]
+impl Drop for InheritedReport {
+    fn drop(&mut self) {
+        INHERITED_REPORT.with(|cell| cell.set(-1));
+        // SAFETY: both ends are ones this report opened.
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
+/// Open the report pipe and remember its write end on this thread.
+///
+/// A child forked on this thread copies the descriptor number. Other threads
+/// keep `-1` and write nothing.
+#[cfg(test)]
+pub(crate) fn inherited_report() -> InheritedReport {
+    let mut fds = [0; 2];
+    // SAFETY: the array has room for the two descriptors `pipe` fills.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "report pipe");
+    INHERITED_REPORT.with(|cell| cell.set(fds[1]));
+    InheritedReport {
+        read: fds[0],
+        write: fds[1],
+    }
+}
+
+#[cfg(test)]
+fn write_report_byte(fd: libc::c_int, byte: u8) {
+    let buf = [byte];
+    loop {
+        // SAFETY: `buf` is one byte and `fd` is the report pipe's write end.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the forked child reports one byte on a pipe"
+        )]
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
+        if n == 1 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+/// Write one byte per regular file still open, then a zero byte.
+///
+/// # Safety
+///
+/// Called after `fork` in the child, once the close has run. `fstat` inside
+/// `regular_file` and `write` are async-signal-safe. No allocation.
+#[cfg(test)]
+pub(crate) unsafe fn report_inherited_regular_files_for_test(limit: libc::c_int) {
+    let wr = INHERITED_REPORT.with(|cell| cell.get());
+    if wr < 0 {
+        return;
+    }
+    let mut fd = 3;
+    let mut sent = 0;
+    while fd < limit && sent < 64 {
+        if fd != wr && regular_file(fd) {
+            write_report_byte(wr, 1);
+            sent += 1;
+        }
+        fd += 1;
+    }
+    write_report_byte(wr, 0);
+}
+
+/// How many regular files the child reported, after its zero byte.
+#[cfg(test)]
+pub(crate) fn inherited_regular_count(report: &InheritedReport) -> usize {
+    let mut buf = [0u8; 80];
+    let mut got = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while got < buf.len() && std::time::Instant::now() < deadline {
+        let mut poll = libc::pollfd {
+            fd: report.read,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait_ms = std::cmp::max(i32::try_from(left.as_millis()).unwrap_or(i32::MAX), 1);
+        // SAFETY: `poll` points at one `pollfd` for the read end this report owns.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        if ready == 0 {
+            break;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        // SAFETY: `buf` has room from `got` and the read end is open.
+        let n = unsafe { libc::read(report.read, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if n > 0 {
+            got += usize::try_from(n).unwrap_or(0);
+            if buf[..got].contains(&0) {
+                break;
+            }
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    assert!(
+        buf[..got].contains(&0),
+        "the child sent no end byte ({got} bytes)"
+    );
+    buf[..got]
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .filter(|byte| **byte == 1)
+        .count()
+}
+
+#[cfg(test)]
+mod inherited_close_tests {
+    use std::os::unix::io::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    fn fd_is_open(fd: libc::c_int) -> bool {
+        // SAFETY: `F_GETFD` only asks whether `fd` is open.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    struct Pipe {
+        read: libc::c_int,
+        write: libc::c_int,
+    }
+
+    impl Pipe {
+        fn new() -> Self {
+            let mut fds = [0; 2];
+            // SAFETY: the array has room for the two descriptors `pipe` fills.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+            Self {
+                read: fds[0],
+                write: fds[1],
+            }
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            // SAFETY: both ends are ones this test opened.
+            unsafe {
+                libc::close(self.read);
+                libc::close(self.write);
+            }
+        }
+    }
+
+    /// The plain descriptor walk closes one regular file, keeps another, and
+    /// leaves a pipe and a directory open. No `/proc` lookup.
+    #[test]
+    fn close_inherited_scan_keeps_a_pipe_and_a_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let leak_path = dir.path().join("leak");
+        let keep_path = dir.path().join("keep");
+        crate::write_file(&leak_path, b"leak").unwrap();
+        crate::write_file(&keep_path, b"keep").unwrap();
+        let leak = std::fs::File::open(&leak_path).unwrap();
+        let keep = std::fs::File::open(&keep_path).unwrap();
+        let dir_file = std::fs::File::open(dir.path()).unwrap();
+        let pipe = Pipe::new();
+        let leak_fd = leak.as_raw_fd();
+        let keep_fd = keep.as_raw_fd();
+        let dir_fd = dir_file.as_raw_fd();
+        let pipe_read = pipe.read;
+        let pipe_write = pipe.write;
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.arg("-c").arg("exit 0");
+        let limit = super::open_file_scan_limit(0);
+        // SAFETY: the closure runs in the forked child before exec. The scan
+        // and `fcntl` are async-signal-safe and do not allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::close_inherited_files_scan(keep_fd, -1, limit);
+                if fd_is_open(leak_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                if !fd_is_open(keep_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                if !fd_is_open(pipe_read) || !fd_is_open(pipe_write) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                if !fd_is_open(dir_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("scan child");
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// `/proc` and the plain walk close the same set: the extra regular file
+    /// goes, and the kept file, the pipe and the directory stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_inherited_proc_and_scan_close_the_same_set() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let leak_path = dir.path().join("leak");
+        let keep_path = dir.path().join("keep");
+        crate::write_file(&leak_path, b"leak").unwrap();
+        crate::write_file(&keep_path, b"keep").unwrap();
+        let leak = std::fs::File::open(&leak_path).unwrap();
+        let keep = std::fs::File::open(&keep_path).unwrap();
+        let dir_file = std::fs::File::open(dir.path()).unwrap();
+        let pipe = Pipe::new();
+        let report = Pipe::new();
+        let leak_fd = leak.as_raw_fd();
+        let keep_fd = keep.as_raw_fd();
+        let dir_fd = dir_file.as_raw_fd();
+        let pipe_read = pipe.read;
+        let report_write = report.write;
+        let report_read = report.read;
+
+        let mask_after = |scan: bool| -> u8 {
+            let mut cmd = crate::program("sh").unwrap();
+            cmd.arg("-c").arg("exit 0");
+            let limit = super::open_file_scan_limit(0);
+            // SAFETY: the closure runs in the forked child before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if scan {
+                        super::close_inherited_files_scan(keep_fd, -1, limit);
+                    } else if !super::close_inherited_files_proc(keep_fd, -1) {
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    let mut mask = 0u8;
+                    if fd_is_open(leak_fd) {
+                        mask |= 1;
+                    }
+                    if fd_is_open(keep_fd) {
+                        mask |= 2;
+                    }
+                    if fd_is_open(pipe_read) {
+                        mask |= 4;
+                    }
+                    if fd_is_open(dir_fd) {
+                        mask |= 8;
+                    }
+                    let byte = [mask];
+                    // SAFETY: one byte on the report pipe.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the child writes one status byte on a pipe"
+                    )]
+                    let n = libc::write(report_write, byte.as_ptr().cast(), 1);
+                    if n != 1 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd
+                .spawn()
+                .unwrap_or_else(|err| panic!("scan={scan}: {err}"));
+            let status = child.wait().unwrap();
+            assert!(status.success(), "scan={scan} {status}");
+            let mut got = [0u8; 1];
+            // SAFETY: the read end is open and `got` has room for one byte.
+            let n = unsafe { libc::read(report_read, got.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 1, "scan={scan} report");
+            got[0]
+        };
+
+        let scanned = mask_after(true);
+        let listed = mask_after(false);
+        assert_eq!(
+            scanned & 1,
+            0,
+            "the scan left the extra file open: {scanned:#b}"
+        );
+        assert_eq!(scanned, listed, "scan {scanned:#b}, proc {listed:#b}");
+    }
+
+    #[test]
+    fn scan_limit_clamps_the_open_file_bound() {
+        let _env_read = crate::test_env_read_lock();
+        let no_floor: [(libc::c_long, libc::c_int); 8] = [
+            (-1, 65_536),
+            (0, 65_536),
+            (1, 1),
+            (255, 255),
+            (256, 256),
+            (65_535, 65_535),
+            (65_536, 65_536),
+            (1_000_000, 65_536),
+        ];
+        for (open_max, want) in no_floor {
+            assert_eq!(super::scan_limit(open_max, 0), want, "no floor {open_max}");
+        }
+        let with_floor: [(libc::c_long, libc::c_int); 8] = [
+            (-1, 256),
+            (0, 256),
+            (1, 256),
+            (255, 256),
+            (256, 256),
+            (65_535, 65_535),
+            (65_536, 65_536),
+            (1_000_000, 65_536),
+        ];
+        for (open_max, want) in with_floor {
+            assert_eq!(
+                super::scan_limit(open_max, 256),
+                want,
+                "floor 256 {open_max}"
+            );
+        }
+    }
 }
 
 /// How old an `index.lock` with no git in its checkout must be before ljos
@@ -66443,11 +66835,15 @@ fn capture_child(
         {
             use std::os::unix::process::CommandExt;
             if tool_children_shielded() {
-                // SAFETY: `signal` runs in the forked child before exec and only changes
-                // that process's dispositions.
+                let limit = open_file_scan_limit(0);
+                // SAFETY: this hook runs after `SpawnGate`'s hook in the
+                // forked child before exec. `close_inherited_files` uses only
+                // async-signal-safe calls and no allocation with a bound
+                // computed before `fork`. `signal` only changes this child's
+                // dispositions.
                 unsafe {
-                    cmd.pre_exec(|| {
-                        close_inherited_files(-1, -1);
+                    cmd.pre_exec(move || {
+                        close_inherited_files(-1, -1, limit);
                         libc::signal(libc::SIGINT, libc::SIG_IGN);
                         libc::signal(libc::SIGHUP, libc::SIG_IGN);
                         Ok(())
@@ -74545,6 +74941,53 @@ mod tests {
         assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Below);
     }
 
+    /// The tracker gc's grandchild closes inherited regular files before it
+    /// execs. The report is one byte per regular file still open after that
+    /// close: the two lock files, and not the extra lock this test opened.
+    #[test]
+    fn close_inherited_files_in_the_tracker_gc_grandchild() {
+        use std::os::unix::io::AsRawFd as _;
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seeded_tracker(root);
+        let loose = super::loose_object_bytes(root).unwrap();
+        assert!(loose >= 1, "{loose}");
+        let leak_path = dir.path().join("leaked.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let leak = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&leak_path)
+            .unwrap();
+        // SAFETY: flock on a descriptor this test owns. The parent drops it
+        // after the grandchild has reported.
+        assert_eq!(
+            unsafe { libc::flock(leak.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "the extra lock"
+        );
+        let report = super::inherited_report();
+        assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Started);
+        let count = super::inherited_regular_count(&report);
+        let gc_lock = super::git_common_dir(root)
+            .unwrap()
+            .join(super::TRACKER_GC_LOCK);
+        let commit_lock = root.join(super::TRACKER_LOCK);
+        assert!(
+            wait_until(std::time::Duration::from_secs(30), || {
+                gc_lock_free(&gc_lock) && gc_lock_free(&commit_lock)
+            }),
+            "the gc did not release the locks"
+        );
+        drop(leak);
+        assert_eq!(count, 2, "the grandchild left {count} regular files open");
+    }
+
     /// `ps -o stat=` for `pid`, with the padding removed. The first character
     /// is `Z` for an unreaped zombie on Linux and on macOS. Empty when `ps`
     /// cannot name the process. `/proc/pid/stat` is not used: macOS has no
@@ -80863,6 +81306,8 @@ mod tests {
     /// still has another lock file open. The waiter must drop that file.
     /// `flock(2)` is on the open file description, and a descriptor left
     /// open would keep the lock after its owner closed it.
+    /// The waiter thread's name is at most 15 bytes. A forked child's `comm`
+    /// is that name, so a fork from another thread is not the waiter.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_waiter_for_one_lock_does_not_keep_another_threads_lock() {
@@ -80895,28 +81340,71 @@ mod tests {
             .append(true)
             .open(&leaked)
             .unwrap();
+        let blocked_fd = blocker.as_raw_fd();
+        let leaked_fd = _leaked_open.as_raw_fd();
+        // SAFETY: the child only closes descriptors, sleeps and `_exit`.
+        // Those are async-signal-safe. It keeps the two lock files and drops
+        // every other descriptor so it does not keep another test's lock.
+        let stress = unsafe { libc::fork() };
+        if stress == 0 {
+            unsafe {
+                let mut fd = 3;
+                while fd < 65_536 {
+                    if fd != blocked_fd && fd != leaked_fd {
+                        libc::close(fd);
+                    }
+                    fd += 1;
+                }
+                let req = libc::timespec {
+                    tv_sec: 30,
+                    tv_nsec: 0,
+                };
+                libc::nanosleep(&req, std::ptr::null_mut());
+                libc::_exit(0);
+            }
+        }
+        assert!(stress > 0, "fork the stress child");
+        struct Reap(libc::pid_t);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    // SAFETY: the pid in this guard is the child this test forked.
+                    unsafe {
+                        libc::kill(self.0, libc::SIGKILL);
+                        libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                    }
+                }
+            }
+        }
+        let _reap = Reap(stress);
         let blocked_for_waiter = blocked.clone();
-        let waiter = std::thread::spawn(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "opens a path that is not a git hook"
-            )]
-            let file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&blocked_for_waiter)
-                .unwrap();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "exit 0"])
-                .stdin(std::process::Stdio::null());
-            hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 30);
-            let mut child = cmd.spawn().unwrap();
-            drop(file);
-            child.wait().unwrap()
-        });
+        // Linux keeps 15 bytes of the thread name. The child is forked on
+        // this thread, so its `comm` is this name until it execs.
+        let waiter = std::thread::Builder::new()
+            .name("ljos-lock-wait".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "opens a path that is not a git hook"
+                )]
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&blocked_for_waiter)
+                    .unwrap();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "starts a program outside git hook code"
+                )]
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", "exit 0"])
+                    .stdin(std::process::Stdio::null());
+                hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 30);
+                let mut child = cmd.spawn().unwrap();
+                drop(file);
+                child.wait().unwrap()
+            })
+            .unwrap();
         let want_blocked = std::fs::canonicalize(&blocked).unwrap();
         let want_leaked = std::fs::canonicalize(&leaked).unwrap();
         let pids_with = |want: &std::path::Path| -> Vec<u32> {
@@ -80945,9 +81433,17 @@ mod tests {
             out
         };
         let me = std::process::id();
+        let comm_is_waiter = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|text| text.trim_end() == "ljos-lock-wait")
+                .unwrap_or(false)
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let waiter_pid = loop {
-            if let Some(pid) = pids_with(&want_blocked).into_iter().find(|pid| *pid != me) {
+            if let Some(pid) = pids_with(&want_blocked)
+                .into_iter()
+                .find(|pid| *pid != me && comm_is_waiter(*pid))
+            {
                 break pid;
             }
             assert!(
@@ -80961,6 +81457,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let still = pids_with(&want_leaked);
+        // The stress child still has `blocked.lock` open, so the lock
+        // stays until that child exits. Stop it before `join`, after
+        // `still` is saved, so the waiter can take the lock at once.
+        // SAFETY: `stress` is the child this test forked.
+        unsafe {
+            libc::kill(stress, libc::SIGKILL);
+            libc::waitpid(stress, std::ptr::null_mut(), 0);
+        }
         drop(blocker);
         let status = waiter.join().unwrap();
         assert!(status.success(), "{status}");
