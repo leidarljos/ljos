@@ -44,13 +44,14 @@
 | =XDG_STATE_HOME=, =XDG_CACHE_HOME=, =XDG_RUNTIME_DIR= | where the Jev state, cache and runtime key live (see [[file:reference-jev.org][Jev settings]]); =XDG_RUNTIME_DIR= also keeps the hud socket and the seat records |
 
 =~/.config/ljos/env= is loaded for the keys above that the shell leaves unset.
+The =ljos-mcp= server loads that file for =LJOS_MCP_ROW_CAP= when the process environment lacks the variable, and =[mcp] row_cap= in =ljos.toml= is the other way to set the cap.
 
 =LJOS_CALL_TIMEOUT= default 60 seconds.
 
 # BEGIN ljos-config-ref
 ** Config reference
 
-ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the seat file (~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the project file (ljos.toml), then =LJOS_CONFIG=, then .ljos/gates.toml. A later file overrides the keys it sets. =graphify= is read the other way: =LJOS_GRAPHIFY=, then =LJOS_CONFIG=, then the project file, then the seat file, then the user file, and the first value wins. =[mail]= is only the user's ljos.toml or mail.toml. =[cloud] branches= is only the seat file. A mistake is a warning. A hook and the MCP server print it and keep going. =ljos doctor= names the file or the environment variable that set each value.
+ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the seat file (~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the project file (ljos.toml), then =LJOS_CONFIG=, then .ljos/gates.toml. A later file overrides the keys it sets. =[mcp] row_cap=, =idle_drop= and =orphan_idle= are read from the user vissue config (~/.config/vissue/config.toml), then the user ljos.toml, then ./vissue.toml, then ./ljos.toml, then =VISSUE_CONFIG=, then =LJOS_CONFIG=. A later file that sets one of those keys overrides an earlier one. Boolean =true= does not set =idle_drop= or =orphan_idle=, so an earlier window stays. The seat file, mail.toml, a git-root ljos.toml that is not the working directory, and .ljos/gates.toml are not read for those three keys. =graphify= is read the other way: =LJOS_GRAPHIFY=, then =LJOS_CONFIG=, then the project file, then the seat file, then the user file, and the first value wins. =[mail]= is only the user's ljos.toml or mail.toml. =[cloud] branches= is only the seat file. A mistake is a warning. A hook and the MCP server print it and keep going. =ljos doctor= names the file or the environment variable that set each value.
 
 *** ljos.toml keys
 
@@ -81,6 +82,7 @@ ljos reads =ljos.toml= from the user config (~/.config/ljos/ljos.toml), then the
 - =protected_branches= ([gates] or the top of the file) default main, master, develop
 - =quorum= ([gates] or the top of the file) default 2
 - =rewrite= ([gates] or the top of the file) default true
+- =row_cap= ([mcp]) default 4000, at most 100000; nothing else bounds the characters of a search row
 - =runner= ([panel]) default unset
 - =skip= ([git_hooks]) default /tmp, /var/tmp, /dev/shm
 - =template= ([panel]) default unset

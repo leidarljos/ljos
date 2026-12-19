@@ -119,8 +119,10 @@ fn tee_output(file: libc::c_int) {
         format!("--- stderr {hook}\n").into_bytes(),
         format!("\n=== end {hook}\n").into_bytes(),
     ];
-    // SAFETY: the process has one thread here; the child makes only
-    // poll, read, write, close and _exit calls.
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: the process has one thread here; the child's calls include
+    // `poll`, `read`, `write`, `close`, `_exit` and `close_inherited_files`.
+    // `close_inherited_files` uses async-signal-safe calls and no allocation.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         close_all(&[file, out[0], out[1], err[0], err[1]]);
@@ -128,6 +130,10 @@ fn tee_output(file: libc::c_int) {
     }
     if pid == 0 {
         close_all(&[out[1], err[1]]);
+        // `file` is the log this copy writes. The pipe read ends are not
+        // regular files, so they stay. Descriptors 0, 1 and 2 stay too.
+        // SAFETY: async-signal-safe calls and no allocation, after `fork`.
+        unsafe { crate::close_inherited_files(file, -1, limit) };
         copy_streams([out[0], err[0]], [1, 2], file, &headers);
         // SAFETY: _exit ends the copy without this process's destructors.
         unsafe { libc::_exit(0) };

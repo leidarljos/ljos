@@ -23,11 +23,16 @@ European Environment for Scientific Software Installations (EESSI).
   original conversation identity on pending claim reconciliation
   (`ljos-l4vm`), and keep owner vault edits out of unapplied
   autostashes (`leidarljos-5m7z`).
-- Add `LJOS_MCP_ROW_CAP` search row capping and `ljos-hud` window-size
+- Add `LJOS_MCP_ROW_CAP` / `[mcp] row_cap` (`ljos.toml`) search row
+  capping (default 4000, clamped at 100,000) and `ljos-hud` window-size
   and watch-period options.
 
 ### Fixes
 
+- Report ignored, clamped, and env-overridden config values in
+  `ljos doctor`, name the project source in `ljos file` when `-p` is
+  omitted, and close inherited regular-file descriptors across forked
+  children with an async-signal-safe pre-fork descriptor scan limit.
 - Quiet parked note-queue cooldown rows during `reference-transaction`
   hooks, accept writer-closed `supersedes` supersets, and compare `set`
   names case-insensitively (`ljos-87uf`).

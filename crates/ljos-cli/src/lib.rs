@@ -188,6 +188,7 @@ pub mod idle_drop;
 pub(crate) mod issue_spot;
 pub mod jev;
 mod kept_prompt;
+pub mod row_cap;
 #[rustfmt::skip]
 #[allow(
     dead_code,
@@ -13926,11 +13927,14 @@ fn spawn_judge_worker(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe and detaches the worker from the
-    // hook's session so a late reply finishes after `ljos hook` exits.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and detaches the worker from
+    // the hook's session so a late reply finishes after `ljos hook` exits.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             libc::setsid();
             Ok(())
         });
@@ -14660,11 +14664,14 @@ pub(crate) fn detach(bin: &str, args: &[String], log: &Path) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(file)
         .stderr(err);
-    // SAFETY: fork, _exit and setsid are async-signal-safe and run in the
-    // forked child before exec.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `fork`, `_exit` and `setsid` are async-signal-safe and run
+    // in the forked child before exec.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             let pid = libc::fork();
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -14692,20 +14699,51 @@ pub fn panel_member_argv(prompt_file: &Path, cwd: Option<&str>, persona: &str) -
     panel_runner::member_argv_or_fallback(prompt_file, cwd, persona, &on_path)
 }
 
+/// Available parallelism clamped to [1, 4], the panel count when
+/// `LJOS_PANEL_CONCURRENCY` and `LJOS_MAX_PARALLEL` name none.
+#[must_use]
+fn panel_machine_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| p.get().clamp(1, 4))
+        .unwrap_or(2)
+}
+
+/// `raw` as a panel count. A missing or unusable text is the machine cap.
+/// The text is not trimmed, and `0` is kept.
+#[must_use]
+pub(crate) fn panel_limit(raw: Option<&str>) -> Counted {
+    let fallback = u64::try_from(panel_machine_cap()).unwrap_or(2);
+    match raw.and_then(|text| text.parse::<usize>().ok()) {
+        Some(n) => Counted::Used(u64::try_from(n).unwrap_or(u64::MAX)),
+        None => Counted::Ignored(fallback),
+    }
+}
+
+/// `LJOS_PANEL_CONCURRENCY` alone. A set `LJOS_MAX_PARALLEL` is not read.
+#[must_use]
+pub(crate) fn panel_counted(raw: &str) -> Counted {
+    panel_limit(Some(raw))
+}
+
+/// `LJOS_MAX_PARALLEL` when `LJOS_PANEL_CONCURRENCY` is unset.
+/// A set panel variable wins, and this text is then ignored.
+#[must_use]
+pub(crate) fn parallel_counted(raw: &str) -> Counted {
+    if std::env::var("LJOS_PANEL_CONCURRENCY").is_ok() {
+        let effect = u64::try_from(panel_concurrency()).unwrap_or(u64::MAX);
+        return Counted::Ignored(effect);
+    }
+    panel_limit(Some(raw))
+}
+
 /// Maximum concurrent panel member processes to avoid CPU starvation, memory
 /// pressure, and model rate limit exhaustion. Unset defaults to available
 /// parallelism clamped to [1, 4]. Set to 0 to disable concurrency limits.
 #[must_use]
 pub fn panel_concurrency() -> usize {
-    std::env::var("LJOS_PANEL_CONCURRENCY")
-        .or_else(|_| std::env::var("LJOS_MAX_PARALLEL"))
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|p| p.get().clamp(1, 4))
-                .unwrap_or(2)
-        })
+    let chosen =
+        std::env::var("LJOS_PANEL_CONCURRENCY").or_else(|_| std::env::var("LJOS_MAX_PARALLEL"));
+    usize::try_from(panel_limit(chosen.ok().as_deref()).value()).unwrap_or(usize::MAX)
 }
 
 /// Start every member, each once fewer than `at_once` are running, and say
@@ -15104,10 +15142,13 @@ fn spawn_member(persona: &str, argv: &[String], log: &Path) -> Result<std::proce
         .stdin(std::process::Stdio::null())
         .stdout(file)
         .stderr(err);
-    // SAFETY: setsid is async-signal-safe and touches only the child.
+    let limit = open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
-            close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            close_inherited_files(-1, -1, limit);
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -16013,32 +16054,145 @@ pub fn file_placement(
     (parent, project, passed_over)
 }
 
-fn identity_default_project(stdout: &str) -> Option<String> {
+/// Where a project name came from when the seat did not pass `-p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectSource {
+    /// `LJOS_PROJECT` named the project.
+    LjosProject,
+    /// The in-repo `default_project` key named the project.
+    IdentityDefaultProject,
+    /// The identity `prefix=` line named the project.
+    IdentityPrefix,
+}
+
+impl ProjectSource {
+    /// The text after `project NAME:` on the source line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LjosProject => "LJOS_PROJECT",
+            Self::IdentityDefaultProject => "default_project from vissue identity",
+            Self::IdentityPrefix => "prefix from vissue identity",
+        }
+    }
+}
+
+fn identity_default_project(stdout: &str) -> Option<(String, ProjectSource)> {
     if let Some(root) = stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("root=")?.trim();
         (!value.is_empty()).then_some(value)
     }) {
         if let Some(proj) = tracker_place::in_repo_default_project(Path::new(root)) {
-            return Some(proj);
+            return Some((proj, ProjectSource::IdentityDefaultProject));
         }
     }
     stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("prefix=")?.trim();
-        (!value.is_empty()).then(|| value.to_string())
+        (!value.is_empty()).then(|| (value.to_string(), ProjectSource::IdentityPrefix))
     })
+}
+
+/// The trimmed value of `LJOS_PROJECT`.
+/// Empty is absent.
+#[must_use]
+pub fn env_project() -> Option<String> {
+    std::env::var("LJOS_PROJECT")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// The project [`project_name`] accepts from [`env_project`].
+/// A missing value and a refused name are both absent.
+#[must_use]
+pub fn env_project_filed() -> Option<String> {
+    env_project().and_then(|raw| project_name(&raw).ok())
+}
+
+/// The spelling a created ticket was filed under.
+///
+/// The create text's `project:` line when it has one.
+/// Otherwise the project part of `issue_id`, when that part names
+/// `fallback` with different capital letters.
+/// Otherwise `fallback`.
+#[must_use]
+pub fn filed_project_spelling(create_text: &str, issue_id: &str, fallback: &str) -> String {
+    if let Some(name) = project_line_name(create_text) {
+        return name;
+    }
+    if let Some(project) = id_project_part(issue_id) {
+        if project.eq_ignore_ascii_case(fallback) {
+            return project.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+/// The project named by a `project NAME: SOURCE` line.
+///
+/// `None` when the line is not one of those, or `SOURCE` is not a
+/// [`ProjectSource`] label.
+#[must_use]
+pub fn source_line_project(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("project ")?
+        .trim_end_matches(['\n', '\r']);
+    let (name, label) = rest.rsplit_once(": ")?;
+    if name.is_empty() || !is_source_label(label) {
+        return None;
+    }
+    Some(name)
+}
+
+/// `line` with `project` in place of the name it carried.
+#[must_use]
+pub fn source_line_with_project(line: &str, project: &str) -> String {
+    let Some(rest) = line.strip_prefix("project ") else {
+        return line.to_string();
+    };
+    let Some((_, label)) = rest.trim_end_matches(['\n', '\r']).rsplit_once(": ") else {
+        return line.to_string();
+    };
+    format!("project {project}: {label}\n")
+}
+
+/// The name on the first `project:` line of create text.
+/// A later `project:` line is ignored.
+fn project_line_name(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("project:") else {
+            continue;
+        };
+        let name = rest.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// The project part of an issue id, the text before the last dash.
+fn id_project_part(issue_id: &str) -> Option<&str> {
+    let (project, suffix) = issue_id.rsplit_once('-')?;
+    if project.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    Some(project)
+}
+
+/// Whether `label` is one of the three source words.
+fn is_source_label(label: &str) -> bool {
+    label == ProjectSource::LjosProject.label()
+        || label == ProjectSource::IdentityDefaultProject.label()
+        || label == ProjectSource::IdentityPrefix.label()
 }
 
 /// The project this seat names without an explicit `-p`: `LJOS_PROJECT`,
 /// this checkout, then `default_project` or `prefix=` from `vissue identity`.
 #[must_use]
 pub fn seat_tracker_project() -> Option<String> {
-    if let Ok(name) = std::env::var("LJOS_PROJECT") {
-        let name = name.trim();
-        if !name.is_empty() {
-            if let Ok(name) = project_name(name) {
-                return Some(name);
-            }
-        }
+    if let Some(name) = env_project_filed() {
+        return Some(name);
     }
     if let Some((name, _)) = cwd_project() {
         if let Ok(name) = project_name(&name) {
@@ -16056,21 +16210,18 @@ pub fn seat_tracker_project() -> Option<String> {
         Capture::Ready(said) => said,
         Capture::Stall(_) | Capture::Failed(_) => return None,
     };
-    identity_default_project(&said.stdout).and_then(|name| project_name(&name).ok())
+    identity_default_project(&said.stdout).and_then(|(name, _)| project_name(&name).ok())
 }
 
-/// The project this seat names without an explicit `-p`, while skipping
-/// checkout probing: `LJOS_PROJECT`, then `default_project` or `prefix=`
-/// from `vissue identity`.
+/// The name this seat uses without `-p` and without this checkout, and
+/// the setting that named it.
+/// `LJOS_PROJECT` comes first, when [`project_name`] accepts it.
+/// Otherwise the name is the in-repo `default_project`, or `prefix=`
+/// from `vissue identity`, and the label names that key.
 #[must_use]
-pub fn seat_tracker_project_no_cwd() -> Option<String> {
-    if let Ok(name) = std::env::var("LJOS_PROJECT") {
-        let name = name.trim();
-        if !name.is_empty() {
-            if let Ok(name) = project_name(name) {
-                return Some(name);
-            }
-        }
+pub fn seat_default_project() -> Option<(String, ProjectSource)> {
+    if let Some(name) = env_project_filed() {
+        return Some((name, ProjectSource::LjosProject));
     }
     if cwd_probe::walks_off() {
         return None;
@@ -16081,10 +16232,11 @@ pub fn seat_tracker_project_no_cwd() -> Option<String> {
     {
         return None;
     }
-    run_captured("vissue", &["identity"])
+    let (raw, source) = run_captured("vissue", &["identity"])
         .ok()
-        .and_then(|said| identity_default_project(&said.stdout))
-        .and_then(|name| project_name(&name).ok())
+        .and_then(|said| identity_default_project(&said.stdout))?;
+    let name = project_name(&raw).ok()?;
+    Some((name, source))
 }
 
 /// The project this checkout is, and why. A `.ljos/project` line wins,
@@ -16477,12 +16629,15 @@ fn wall_deadline() -> Option<std::time::Instant> {
 /// reserve gives 1 s and keeps none of the reserve. A CLI sitting with the
 /// wall unset keeps the 15 s.
 fn sitting_claim_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SITTING_CLAIM_WAIT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(10);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        claim_wait_counted(std::env::var("LJOS_SITTING_CLAIM_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SITTING_CLAIM_WAIT` as seconds. Zero and other text stay at 10.
+#[must_use]
+pub(crate) fn claim_wait_counted(raw: Option<&str>) -> Counted {
+    positive_u64(raw, 10)
 }
 
 /// How much of [`sitting_claim_wait`] is kept for the claim and its lock
@@ -16495,19 +16650,43 @@ fn sitting_claim_wait() -> std::time::Duration {
 /// a budget of one second or less is not split: those checks still have to
 /// answer.
 fn sitting_claim_reserve(total: std::time::Duration) -> std::time::Duration {
-    let wanted = std::env::var("LJOS_SITTING_CLAIM_RESERVE")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(4);
-    let wanted = std::time::Duration::from_secs(wanted).min(total);
+    claim_reserve_effect(
+        std::env::var("LJOS_SITTING_CLAIM_RESERVE").ok().as_deref(),
+        total,
+    )
+    .1
+}
+
+/// `LJOS_SITTING_CLAIM_RESERVE` against the current claim wait.
+#[must_use]
+pub(crate) fn claim_reserve_for(raw: &str) -> (Counted, std::time::Duration) {
+    claim_reserve_effect(Some(raw), sitting_claim_wait())
+}
+
+fn claim_reserve_effect(
+    raw: Option<&str>,
+    total: std::time::Duration,
+) -> (Counted, std::time::Duration) {
+    let wanted = counted_u64(raw, 4);
+    let wanted_span = std::time::Duration::from_secs(wanted.value()).min(total);
     let floor = std::time::Duration::from_secs(1).min(total);
-    if total <= floor {
+    let effect = if total <= floor {
         std::time::Duration::ZERO
-    } else if total.saturating_sub(wanted) < floor {
+    } else if total.saturating_sub(wanted_span) < floor {
         total - floor
     } else {
+        wanted_span
+    };
+    let same = effect == std::time::Duration::from_secs(wanted.value());
+    let counted = if same {
         wanted
-    }
+    } else {
+        match wanted {
+            Counted::Ignored(_) => Counted::Ignored(effect.as_secs()),
+            _ => Counted::Clamped(effect.as_secs()),
+        }
+    };
+    (counted, effect)
 }
 
 /// A sitting's wall budget before its claim is printed.
@@ -16596,8 +16775,9 @@ fn mcp_timeout_configured() -> bool {
 fn env_positive(key: &str) -> bool {
     std::env::var(key)
         .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .is_some_and(|n| n > 0)
+        .as_deref()
+        .and_then(positive_text)
+        .is_some()
 }
 
 /// Start the bounded part of a sitting immediately after its first line.
@@ -23292,11 +23472,15 @@ pub const NO_SUBJECT_FLOOR: f64 = 0.20;
 /// does not wait.
 #[must_use]
 pub fn search_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_wait_counted(std::env::var("LJOS_SEARCH_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn search_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_WAIT_SECS)
 }
 
 /// Seconds `ljos search` will wait for an encoder whose status names a
@@ -23314,11 +23498,15 @@ pub const DEFAULT_SEARCH_WARMUP_WAIT_SECS: u64 = 5;
 /// or longer than this budget keeps [`search_wait`].
 #[must_use]
 pub fn search_warmup_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_WARMUP_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_WARMUP_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_warmup_counted(std::env::var("LJOS_SEARCH_WARMUP_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_WARMUP_WAIT` as seconds. Other text stays at the default.
+#[must_use]
+pub(crate) fn search_warmup_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_WARMUP_WAIT_SECS)
 }
 
 /// Seconds a search, a recall, or a remember keeps asking a pack that
@@ -23337,11 +23525,15 @@ pub const DEFAULT_SEARCH_BUSY_WAIT_SECS: u64 = 2;
 /// the call deadline, or the tool bound when a tool call is armed.
 #[must_use]
 pub fn search_busy_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_SEARCH_BUSY_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SEARCH_BUSY_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        search_busy_counted(std::env::var("LJOS_SEARCH_BUSY_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_SEARCH_BUSY_WAIT` as seconds. Other text stays at the default.
+#[must_use]
+pub(crate) fn search_busy_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_SEARCH_BUSY_WAIT_SECS)
 }
 
 /// The budget for this search. A cold encoder gets [`search_wait`] plus
@@ -23490,15 +23682,132 @@ fn writer_slow(err: &anyhow::Error) -> bool {
             .contains("timed out")
 }
 
+/// What a reader did with one raw setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counted {
+    /// The reader kept this number.
+    Used(u64),
+    /// The reader did not keep the raw text. This number is in effect.
+    Ignored(u64),
+    /// The reader kept a lower ceiling. This number is in effect.
+    Clamped(u64),
+}
+
+impl Counted {
+    /// The number the reader keeps.
+    #[must_use]
+    pub(crate) fn value(self) -> u64 {
+        match self {
+            Self::Used(n) | Self::Ignored(n) | Self::Clamped(n) => n,
+        }
+    }
+}
+
+/// `raw` as a whole number, or `default` when it is missing or not one.
+/// Whitespace is ignored. A leading `+` is accepted. Zero is kept.
+#[must_use]
+pub(crate) fn counted_u64(raw: Option<&str>, default: u64) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        Some(n) => Counted::Used(n),
+        None => Counted::Ignored(default),
+    }
+}
+
+/// [`counted_u64`] without trimming. A surrounding space is not a number.
+#[must_use]
+pub(crate) fn counted_u64_exact(raw: Option<&str>, default: u64) -> Counted {
+    match raw.and_then(|text| text.parse::<u64>().ok()) {
+        Some(n) => Counted::Used(n),
+        None => Counted::Ignored(default),
+    }
+}
+
+/// [`counted_u64`] that also drops zero. Zero and a bad text share `default`.
+#[must_use]
+pub(crate) fn positive_u64(raw: Option<&str>, default: u64) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        Some(n) if n > 0 => Counted::Used(n),
+        _ => Counted::Ignored(default),
+    }
+}
+
+/// A positive whole number in `raw`, after trimming. Zero and other text
+/// are `None`.
+#[must_use]
+pub(crate) fn positive_text(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|ms| *ms > 0)
+}
+
 fn env_ms(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
+    std::env::var(key).ok().as_deref().and_then(positive_text)
 }
 
 fn capped_ms(configured: Option<u64>, default_ms: u64, max_ms: u64) -> std::time::Duration {
     std::time::Duration::from_millis(configured.unwrap_or(default_ms).min(max_ms).max(1))
+}
+
+fn millis_of(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn cap_ms(ms: u64, max_ms: u64) -> Counted {
+    let capped = ms.min(max_ms).max(1);
+    if capped == ms {
+        Counted::Used(ms)
+    } else {
+        Counted::Clamped(capped)
+    }
+}
+
+/// `LJOS_HOOK_PACK_TIMEOUT_MS` as milliseconds, else `PACKSET_TIMEOUT_MS`,
+/// else 1500, and never above 2000.
+#[must_use]
+pub(crate) fn hook_pack_from(raw: Option<&str>) -> Counted {
+    match raw.and_then(positive_text) {
+        Some(ms) => cap_ms(ms, PACK_HOOK_BUDGET_MAX_MS),
+        None => Counted::Ignored(millis_of(capped_ms(
+            env_ms("PACKSET_TIMEOUT_MS"),
+            PACK_HOOK_BUDGET_MS,
+            PACK_HOOK_BUDGET_MAX_MS,
+        ))),
+    }
+}
+
+/// `LJOS_PACK_TIMEOUT_MS` as milliseconds, else `PACKSET_TIMEOUT_MS`,
+/// else 4000, and never above 5000.
+#[must_use]
+pub(crate) fn cmd_pack_from(raw: Option<&str>) -> Counted {
+    match raw.and_then(positive_text) {
+        Some(ms) => cap_ms(ms, PACK_CMD_BUDGET_MAX_MS),
+        None => Counted::Ignored(millis_of(capped_ms(
+            env_ms("PACKSET_TIMEOUT_MS"),
+            PACK_CMD_BUDGET_MS,
+            PACK_CMD_BUDGET_MAX_MS,
+        ))),
+    }
+}
+
+/// `LJOS_PACK_CONNECT_MS` as milliseconds, else 300, never above 1000
+/// or the call budget.
+#[must_use]
+pub(crate) fn connect_from(raw: Option<&str>) -> Counted {
+    let parsed = raw.and_then(positive_text);
+    let capped = capped_ms(parsed, PACK_CONNECT_MS, PACK_CONNECT_MAX_MS);
+    let effect = capped.min(pack_call_budget());
+    let ms = millis_of(effect);
+    match parsed {
+        None => Counted::Ignored(ms),
+        Some(n) if n == ms => Counted::Used(n),
+        Some(_) => Counted::Clamped(ms),
+    }
 }
 
 /// Total wait for pack calls in a hook.
@@ -23506,10 +23815,8 @@ fn capped_ms(configured: Option<u64>, default_ms: u64, max_ms: u64) -> std::time
 /// Never above 2000.
 #[must_use]
 pub fn pack_hook_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_HOOK_PACK_TIMEOUT_MS").or_else(|| env_ms("PACKSET_TIMEOUT_MS")),
-        PACK_HOOK_BUDGET_MS,
-        PACK_HOOK_BUDGET_MAX_MS,
+    std::time::Duration::from_millis(
+        hook_pack_from(std::env::var("LJOS_HOOK_PACK_TIMEOUT_MS").ok().as_deref()).value(),
     )
 }
 
@@ -23518,10 +23825,8 @@ pub fn pack_hook_budget() -> std::time::Duration {
 /// Never above 5000.
 #[must_use]
 pub fn pack_cmd_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_PACK_TIMEOUT_MS").or_else(|| env_ms("PACKSET_TIMEOUT_MS")),
-        PACK_CMD_BUDGET_MS,
-        PACK_CMD_BUDGET_MAX_MS,
+    std::time::Duration::from_millis(
+        cmd_pack_from(std::env::var("LJOS_PACK_TIMEOUT_MS").ok().as_deref()).value(),
     )
 }
 
@@ -23539,12 +23844,9 @@ pub fn pack_call_budget() -> std::time::Duration {
 /// `LJOS_PACK_CONNECT_MS`, else 300, never above 1000 or the call budget.
 #[must_use]
 pub fn pack_connect_budget() -> std::time::Duration {
-    capped_ms(
-        env_ms("LJOS_PACK_CONNECT_MS"),
-        PACK_CONNECT_MS,
-        PACK_CONNECT_MAX_MS,
+    std::time::Duration::from_millis(
+        connect_from(std::env::var("LJOS_PACK_CONNECT_MS").ok().as_deref()).value(),
     )
-    .min(pack_call_budget())
 }
 
 /// Start the hook's pack budget. Later mail and recall guards keep it.
@@ -38496,15 +38798,33 @@ enum RegistryCheckMode {
     Off,
 }
 
+/// How `LJOS_REGISTRY_CHECK` was read. An unknown word is [`RegistryRead::Fallback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryRead {
+    /// The word names this mode.
+    Set(RegistryCheckMode),
+    /// Empty or unknown. The reader uses [`RegistryCheckMode::Auto`].
+    Fallback,
+}
+
+/// The mode `raw` names, using the same words as [`registry_check_mode`].
+#[must_use]
+pub(crate) fn registry_check_read(raw: &str) -> RegistryRead {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => RegistryRead::Fallback,
+        "off" | "0" | "false" | "no" => RegistryRead::Set(RegistryCheckMode::Off),
+        "on" | "1" | "true" | "yes" => RegistryRead::Set(RegistryCheckMode::On),
+        _ => RegistryRead::Fallback,
+    }
+}
+
 fn registry_check_mode() -> RegistryCheckMode {
     let Ok(raw) = std::env::var("LJOS_REGISTRY_CHECK") else {
         return RegistryCheckMode::Auto;
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" => RegistryCheckMode::Auto,
-        "off" | "0" | "false" | "no" => RegistryCheckMode::Off,
-        "on" | "1" | "true" | "yes" => RegistryCheckMode::On,
-        _ => RegistryCheckMode::Auto,
+    match registry_check_read(&raw) {
+        RegistryRead::Set(mode) => mode,
+        RegistryRead::Fallback => RegistryCheckMode::Auto,
     }
 }
 
@@ -54512,10 +54832,13 @@ fn sitting_recipe(issue: &str, title: &str, asked: Option<&str>) -> Result<Strin
 /// The lease a sitting applies before it claims: `LJOS_LEASE_SECS`, else
 /// claimdag's default of 900 seconds. Zero turns the step off.
 fn lease_secs() -> u64 {
-    std::env::var("LJOS_LEASE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(900)
+    lease_counted(std::env::var("LJOS_LEASE_SECS").ok().as_deref()).value()
+}
+
+/// `LJOS_LEASE_SECS` as seconds. Other text stays at 900. `0` is kept.
+#[must_use]
+pub(crate) fn lease_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, 900)
 }
 
 /// A claim on the graph that has been quiet longer than the lease.
@@ -57035,10 +57358,13 @@ pub(crate) fn git_at(dir: &Path) -> std::process::Command {
 const TRACKER_GC_BYTES: u64 = 32 << 20;
 
 fn tracker_gc_bytes() -> u64 {
-    std::env::var("LJOS_TRACKER_GC_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(TRACKER_GC_BYTES)
+    gc_bytes_counted(std::env::var("LJOS_TRACKER_GC_BYTES").ok().as_deref()).value()
+}
+
+/// `LJOS_TRACKER_GC_BYTES` as bytes. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn gc_bytes_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_GC_BYTES)
 }
 
 /// The file a tracker's `git gc` holds locked while it runs, in the
@@ -57134,15 +57460,19 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
         .stderr(std::process::Stdio::null());
     let commit_fd = commit_lock.as_raw_fd();
     let gc_fd = gc_lock.as_raw_fd();
-    // SAFETY: fork, _exit, setsid, sysconf, fcntl and close are
-    // async-signal-safe and run in the forked child before exec. The
-    // middle child exits at once, so the gc is no one's child to reap or
-    // kill. The gc keeps both lock descriptors and no other descriptor
-    // its caller left open: a caller reading a pipe to its end would wait
-    // for the gc too. Closing the caller's copies after spawn does not
-    // unlock, because the gc still holds the same open file description.
-    // When the gc exits, the kernel closes those descriptors and the
-    // locks lift, whether or not anyone has waited for the process.
+    let limit = open_file_scan_limit(0);
+    let top = open_file_scan_limit(256);
+    // SAFETY: `fork`, `_exit`, `setsid`, `close_inherited_files`, `fcntl`
+    // and `close` are async-signal-safe and run in the forked child before
+    // exec, using bounds computed before `fork`. `close_inherited_files` runs
+    // before the descriptor walk. The middle child exits at once, so the gc
+    // is no one's child to reap or kill. The gc keeps both lock descriptors
+    // and no other descriptor its caller left open: a caller reading a pipe
+    // to its end would wait for the gc too. Closing the caller's copies
+    // after spawn does not unlock, because the gc still has the same open
+    // file description. When the gc exits, the kernel closes those
+    // descriptors and the locks lift, whether or not anyone has waited for
+    // the process.
     unsafe {
         gc.pre_exec(move || {
             let pid = libc::fork();
@@ -57158,8 +57488,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             // Regular files go before the table walk. An inherited
             // regular-file `flock(2)` would otherwise stay held until `exec`,
             // for this whole walk.
-            close_inherited_files(commit_fd, gc_fd);
-            let top = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536) as libc::c_int;
+            close_inherited_files(commit_fd, gc_fd, limit);
+            #[cfg(test)]
+            report_inherited_regular_files_for_test(limit);
             for fd in 3..top {
                 if fd == commit_fd || fd == gc_fd {
                     continue;
@@ -57379,11 +57710,15 @@ const FLOCK_POLL_MS: u64 = 200;
 /// stops at that budget.
 #[must_use]
 pub fn tracker_lock_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_TRACKER_LOCK_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(TRACKER_FLOCK_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        lock_wait_counted(std::env::var("LJOS_TRACKER_LOCK_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_TRACKER_LOCK_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn lock_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_FLOCK_WAIT_SECS)
 }
 
 /// Seconds `ljos finish` gives the claim graph when nothing is set.
@@ -57397,12 +57732,14 @@ const FINISH_GRAPH_WAIT_SECS: u64 = 3;
 /// A shorter outer wall budget and `LJOS_CALL_TIMEOUT` still cut it.
 fn finish_graph_wait() -> std::time::Duration {
     std::time::Duration::from_secs(
-        std::env::var("LJOS_CLAIM_GRAPH_WAIT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|secs| *secs > 0)
-            .unwrap_or(FINISH_GRAPH_WAIT_SECS),
+        graph_wait_counted(std::env::var("LJOS_CLAIM_GRAPH_WAIT").ok().as_deref()).value(),
     )
+}
+
+/// `LJOS_CLAIM_GRAPH_WAIT` as seconds. Zero and other text stay at the default.
+#[must_use]
+pub(crate) fn graph_wait_counted(raw: Option<&str>) -> Counted {
+    positive_u64(raw, FINISH_GRAPH_WAIT_SECS)
 }
 
 /// How long a tracker verb waits on `vissue` when
@@ -57417,15 +57754,30 @@ pub const TRACKER_VERB_WAIT_SECS: u64 = 15;
 /// `ljos finish`.
 #[must_use]
 pub fn tracker_verb_wait() -> std::time::Duration {
-    let asked = std::env::var("LJOS_TRACKER_VERB_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(TRACKER_VERB_WAIT_SECS);
-    let wait = std::time::Duration::from_secs(asked)
+    verb_wait_span(std::env::var("LJOS_TRACKER_VERB_WAIT").ok().as_deref()).1
+}
+
+/// `LJOS_TRACKER_VERB_WAIT` after the same cuts as [`tracker_verb_wait`].
+#[must_use]
+pub(crate) fn verb_wait_span(raw: Option<&str>) -> (Counted, std::time::Duration) {
+    let wanted = positive_u64(raw, TRACKER_VERB_WAIT_SECS);
+    let wait = std::time::Duration::from_secs(wanted.value())
         .min(tracker_lock_budget().wait)
         .min(call_deadline::timeout());
-    call_deadline::finish_left().map_or(wait, |left| wait.min(left))
+    let effect = call_deadline::finish_left().map_or(wait, |left| wait.min(left));
+    (classify_span(wanted, effect), effect)
+}
+
+fn classify_span(wanted: Counted, effect: std::time::Duration) -> Counted {
+    let same = effect == std::time::Duration::from_secs(wanted.value());
+    if same {
+        wanted
+    } else {
+        match wanted {
+            Counted::Ignored(_) => Counted::Ignored(effect.as_secs()),
+            _ => Counted::Clamped(effect.as_secs()),
+        }
+    }
 }
 
 /// The wait a tracker write gives another writer's commit lock.
@@ -61323,13 +61675,15 @@ fn hold_lock_while_child_runs(
     use std::os::unix::process::CommandExt;
     let lock_path = std::path::absolute(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
     let path = std::ffi::CString::new(lock_path.as_os_str().as_bytes()).ok();
+    let limit = open_file_scan_limit(0);
     // SAFETY: `pre_exec` runs in the forked child before exec. The closure
-    // only issues syscalls. `path` is owned by the closure. `inherited` is
-    // open in this process until `spawn` returns, so the child inherits it.
+    // uses only async-signal-safe calls with a bound computed before `fork`.
+    // `path` is owned by the closure. `inherited` is open in this process
+    // until `spawn` returns, so the child inherits it.
     unsafe {
         cmd.pre_exec(move || {
             match path.as_ref() {
-                Some(path) => hold_private_lock(path.as_ptr(), inherited, wait_secs),
+                Some(path) => hold_private_lock(path.as_ptr(), inherited, wait_secs, limit),
                 None => {
                     libc::close(inherited);
                 }
@@ -61358,8 +61712,13 @@ fn hold_lock_while_child_runs(
 /// Called after `fork` and before `exec`. It must not allocate. `path` is a
 /// NUL-terminated path that stays alive for this call. `inherited` is a
 /// descriptor inherited from the parent.
-unsafe fn hold_private_lock(path: *const libc::c_char, inherited: libc::c_int, wait_secs: u64) {
-    close_inherited_files(inherited, -1);
+unsafe fn hold_private_lock(
+    path: *const libc::c_char,
+    inherited: libc::c_int,
+    wait_secs: u64,
+    limit: libc::c_int,
+) {
+    close_inherited_files(inherited, -1, limit);
     #[expect(
         clippy::disallowed_methods,
         reason = "reopens the lock after fork; it does not publish a file"
@@ -61381,7 +61740,7 @@ unsafe fn hold_private_lock(path: *const libc::c_char, inherited: libc::c_int, w
     loop {
         if libc::flock(private, libc::LOCK_EX | libc::LOCK_NB) == 0 {
             libc::close(inherited);
-            wait_holding(private);
+            wait_holding(private, limit);
             return;
         }
         let err = publication_errno();
@@ -61416,7 +61775,7 @@ unsafe fn hold_private_lock(path: *const libc::c_char, inherited: libc::c_int, w
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-unsafe fn wait_holding(fd: libc::c_int) {
+unsafe fn wait_holding(fd: libc::c_int, limit: libc::c_int) {
     let pid = libc::fork();
     if pid < 0 {
         libc::fcntl(fd, libc::F_SETFD, 0);
@@ -61432,10 +61791,6 @@ unsafe fn wait_holding(fd: libc::c_int) {
     if !close_all_but(fd) {
         // The table can be a billion entries long; descriptors past this
         // bound stay open, which only delays the caller's `spawn`.
-        let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
-            n if n > 0 && n < 65_536 => n as libc::c_int,
-            _ => 65_536,
-        };
         let mut other = 3;
         while other < limit {
             if other != fd {
@@ -61460,6 +61815,49 @@ unsafe fn wait_holding(fd: libc::c_int) {
     libc::_exit(128 + libc::WTERMSIG(status));
 }
 
+/// The upper bound of the linear descriptor walks.
+///
+/// `close_inherited_files_scan`, the tracker gc walk, and the
+/// `wait_holding` fallback where `close_range(2)` is missing stop below
+/// this bound, so a descriptor at or above it stays open through them.
+/// `close_range` and the Linux `/proc/self/fd` walk have no such cap.
+const INHERITED_FD_CAP: libc::c_long = 65_536;
+
+/// Query `sysconf(_SC_OPEN_MAX)` before `fork` and clamp it with
+/// [`scan_limit`].
+///
+/// POSIX.1-2024 does not list `sysconf(3)` as async-signal-safe, so callers
+/// compute this bound in the parent and pass it into the post-`fork` hook.
+pub(crate) fn open_file_scan_limit(floor: libc::c_long) -> libc::c_int {
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` runs before `fork` and reads a
+    // process limit with no pointer arguments.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    scan_limit(open_max, floor)
+}
+
+/// Clamp `open_max` from `sysconf` for a descriptor walk.
+///
+/// A positive `floor` is applied first and raises any smaller `open_max`
+/// (including a non-positive one) up to that floor. When `floor` is not
+/// positive, a non-positive `open_max` becomes [`INHERITED_FD_CAP`]. Any
+/// value at or above [`INHERITED_FD_CAP`] becomes that cap. The tracker gc
+/// walk passes 256 as the upper-bound floor (its loop still starts at 3);
+/// the scan and the `wait_holding` fallback pass zero.
+const fn scan_limit(open_max: libc::c_long, floor: libc::c_long) -> libc::c_int {
+    let cap = INHERITED_FD_CAP;
+    let raised = if floor > 0 && open_max < floor {
+        floor
+    } else {
+        open_max
+    };
+    let bounded = if raised > 0 && raised < cap {
+        raised
+    } else {
+        cap
+    };
+    bounded as libc::c_int
+}
+
 /// Close inherited regular files other than `keep_a` and `keep_b`.
 ///
 /// A keep of `-1` is not a descriptor. Sockets and pipes stay open.
@@ -61471,12 +61869,16 @@ unsafe fn wait_holding(fd: libc::c_int) {
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-pub(crate) unsafe fn close_inherited_files(keep_a: libc::c_int, keep_b: libc::c_int) {
+pub(crate) unsafe fn close_inherited_files(
+    keep_a: libc::c_int,
+    keep_b: libc::c_int,
+    limit: libc::c_int,
+) {
     #[cfg(target_os = "linux")]
     if close_inherited_files_proc(keep_a, keep_b) {
         return;
     }
-    close_inherited_files_scan(keep_a, keep_b);
+    close_inherited_files_scan(keep_a, keep_b, limit);
 }
 
 /// `true` when `/proc/self/fd` listed the table and regular files other
@@ -61559,17 +61961,13 @@ fn fd_from_proc_name(name: &[u8]) -> Option<libc::c_int> {
 }
 
 /// Close regular files from 3 up except `keep_a` and `keep_b`, by walking
-/// the table. Descriptors at or above 65536 stay open when the soft limit
-/// is higher. A keep of `-1` is not a descriptor.
+/// the table. Descriptors at or above [`INHERITED_FD_CAP`] stay open when
+/// the soft limit is higher. A keep of `-1` is not a descriptor.
 ///
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate.
-unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int) {
-    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
-        n if n > 0 && n < 65_536 => n as libc::c_int,
-        _ => 65_536,
-    };
+unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int, limit: libc::c_int) {
     let mut fd = 3;
     while fd < limit {
         if fd != keep_a && fd != keep_b && regular_file(fd) {
@@ -61616,6 +62014,346 @@ unsafe fn close_all_but(keep: libc::c_int) -> bool {
 #[cfg(not(target_os = "linux"))]
 unsafe fn close_all_but(_keep: libc::c_int) -> bool {
     false
+}
+
+/// The pipe a forked child uses to report regular files still open.
+///
+/// One `0x01` byte per regular file, then a `0x00` byte. The zero byte lets
+/// the parent tell a count of zero from a child that has not written. The
+/// write end is a pipe, so the close leaves it open.
+#[cfg(test)]
+pub(crate) struct InheritedReport {
+    read: libc::c_int,
+    write: libc::c_int,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INHERITED_REPORT: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(-1) };
+}
+
+#[cfg(test)]
+impl Drop for InheritedReport {
+    fn drop(&mut self) {
+        INHERITED_REPORT.with(|cell| cell.set(-1));
+        // SAFETY: both ends are ones this report opened.
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
+/// Open the report pipe and remember its write end on this thread.
+///
+/// A child forked on this thread copies the descriptor number. Other threads
+/// keep `-1` and write nothing.
+#[cfg(test)]
+pub(crate) fn inherited_report() -> InheritedReport {
+    let mut fds = [0; 2];
+    // SAFETY: the array has room for the two descriptors `pipe` fills.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "report pipe");
+    INHERITED_REPORT.with(|cell| cell.set(fds[1]));
+    InheritedReport {
+        read: fds[0],
+        write: fds[1],
+    }
+}
+
+#[cfg(test)]
+fn write_report_byte(fd: libc::c_int, byte: u8) {
+    let buf = [byte];
+    loop {
+        // SAFETY: `buf` is one byte and `fd` is the report pipe's write end.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the forked child reports one byte on a pipe"
+        )]
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
+        if n == 1 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+/// Write one byte per regular file still open, then a zero byte.
+///
+/// # Safety
+///
+/// Called after `fork` in the child, once the close has run. `fstat` inside
+/// `regular_file` and `write` are async-signal-safe. No allocation.
+#[cfg(test)]
+pub(crate) unsafe fn report_inherited_regular_files_for_test(limit: libc::c_int) {
+    let wr = INHERITED_REPORT.with(|cell| cell.get());
+    if wr < 0 {
+        return;
+    }
+    let mut fd = 3;
+    let mut sent = 0;
+    while fd < limit && sent < 64 {
+        if fd != wr && regular_file(fd) {
+            write_report_byte(wr, 1);
+            sent += 1;
+        }
+        fd += 1;
+    }
+    write_report_byte(wr, 0);
+}
+
+/// How many regular files the child reported, after its zero byte.
+#[cfg(test)]
+pub(crate) fn inherited_regular_count(report: &InheritedReport) -> usize {
+    let mut buf = [0u8; 80];
+    let mut got = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while got < buf.len() && std::time::Instant::now() < deadline {
+        let mut poll = libc::pollfd {
+            fd: report.read,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait_ms = std::cmp::max(i32::try_from(left.as_millis()).unwrap_or(i32::MAX), 1);
+        // SAFETY: `poll` points at one `pollfd` for the read end this report owns.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        if ready == 0 {
+            break;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        // SAFETY: `buf` has room from `got` and the read end is open.
+        let n = unsafe { libc::read(report.read, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if n > 0 {
+            got += usize::try_from(n).unwrap_or(0);
+            if buf[..got].contains(&0) {
+                break;
+            }
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    assert!(
+        buf[..got].contains(&0),
+        "the child sent no end byte ({got} bytes)"
+    );
+    buf[..got]
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .filter(|byte| **byte == 1)
+        .count()
+}
+
+#[cfg(test)]
+mod inherited_close_tests {
+    use std::os::unix::io::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    fn fd_is_open(fd: libc::c_int) -> bool {
+        // SAFETY: `F_GETFD` only asks whether `fd` is open.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    struct Pipe {
+        read: libc::c_int,
+        write: libc::c_int,
+    }
+
+    impl Pipe {
+        fn new() -> Self {
+            let mut fds = [0; 2];
+            // SAFETY: the array has room for the two descriptors `pipe` fills.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+            Self {
+                read: fds[0],
+                write: fds[1],
+            }
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            // SAFETY: both ends are ones this test opened.
+            unsafe {
+                libc::close(self.read);
+                libc::close(self.write);
+            }
+        }
+    }
+
+    /// The plain descriptor walk closes one regular file, keeps another, and
+    /// leaves a pipe and a directory open. No `/proc` lookup.
+    #[test]
+    fn close_inherited_scan_keeps_a_pipe_and_a_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let leak_path = dir.path().join("leak");
+        let keep_path = dir.path().join("keep");
+        crate::write_file(&leak_path, b"leak").unwrap();
+        crate::write_file(&keep_path, b"keep").unwrap();
+        let leak = std::fs::File::open(&leak_path).unwrap();
+        let keep = std::fs::File::open(&keep_path).unwrap();
+        let dir_file = std::fs::File::open(dir.path()).unwrap();
+        let pipe = Pipe::new();
+        let leak_fd = leak.as_raw_fd();
+        let keep_fd = keep.as_raw_fd();
+        let dir_fd = dir_file.as_raw_fd();
+        let pipe_read = pipe.read;
+        let pipe_write = pipe.write;
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.arg("-c").arg("exit 0");
+        let limit = super::open_file_scan_limit(0);
+        // SAFETY: the closure runs in the forked child before exec. The scan
+        // and `fcntl` are async-signal-safe and do not allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::close_inherited_files_scan(keep_fd, -1, limit);
+                if fd_is_open(leak_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                if !fd_is_open(keep_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                if !fd_is_open(pipe_read) || !fd_is_open(pipe_write) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                if !fd_is_open(dir_fd) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("scan child");
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// `/proc` and the plain walk close the same set: the extra regular file
+    /// goes, and the kept file, the pipe and the directory stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_inherited_proc_and_scan_close_the_same_set() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let leak_path = dir.path().join("leak");
+        let keep_path = dir.path().join("keep");
+        crate::write_file(&leak_path, b"leak").unwrap();
+        crate::write_file(&keep_path, b"keep").unwrap();
+        let leak = std::fs::File::open(&leak_path).unwrap();
+        let keep = std::fs::File::open(&keep_path).unwrap();
+        let dir_file = std::fs::File::open(dir.path()).unwrap();
+        let pipe = Pipe::new();
+        let report = Pipe::new();
+        let leak_fd = leak.as_raw_fd();
+        let keep_fd = keep.as_raw_fd();
+        let dir_fd = dir_file.as_raw_fd();
+        let pipe_read = pipe.read;
+        let report_write = report.write;
+        let report_read = report.read;
+
+        let mask_after = |scan: bool| -> u8 {
+            let mut cmd = crate::program("sh").unwrap();
+            cmd.arg("-c").arg("exit 0");
+            let limit = super::open_file_scan_limit(0);
+            // SAFETY: the closure runs in the forked child before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if scan {
+                        super::close_inherited_files_scan(keep_fd, -1, limit);
+                    } else if !super::close_inherited_files_proc(keep_fd, -1) {
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    let mut mask = 0u8;
+                    if fd_is_open(leak_fd) {
+                        mask |= 1;
+                    }
+                    if fd_is_open(keep_fd) {
+                        mask |= 2;
+                    }
+                    if fd_is_open(pipe_read) {
+                        mask |= 4;
+                    }
+                    if fd_is_open(dir_fd) {
+                        mask |= 8;
+                    }
+                    let byte = [mask];
+                    // SAFETY: one byte on the report pipe.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the child writes one status byte on a pipe"
+                    )]
+                    let n = libc::write(report_write, byte.as_ptr().cast(), 1);
+                    if n != 1 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd
+                .spawn()
+                .unwrap_or_else(|err| panic!("scan={scan}: {err}"));
+            let status = child.wait().unwrap();
+            assert!(status.success(), "scan={scan} {status}");
+            let mut got = [0u8; 1];
+            // SAFETY: the read end is open and `got` has room for one byte.
+            let n = unsafe { libc::read(report_read, got.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 1, "scan={scan} report");
+            got[0]
+        };
+
+        let scanned = mask_after(true);
+        let listed = mask_after(false);
+        assert_eq!(
+            scanned & 1,
+            0,
+            "the scan left the extra file open: {scanned:#b}"
+        );
+        assert_eq!(scanned, listed, "scan {scanned:#b}, proc {listed:#b}");
+    }
+
+    #[test]
+    fn scan_limit_clamps_the_open_file_bound() {
+        let _env_read = crate::test_env_read_lock();
+        let no_floor: [(libc::c_long, libc::c_int); 8] = [
+            (-1, 65_536),
+            (0, 65_536),
+            (1, 1),
+            (255, 255),
+            (256, 256),
+            (65_535, 65_535),
+            (65_536, 65_536),
+            (1_000_000, 65_536),
+        ];
+        for (open_max, want) in no_floor {
+            assert_eq!(super::scan_limit(open_max, 0), want, "no floor {open_max}");
+        }
+        let with_floor: [(libc::c_long, libc::c_int); 8] = [
+            (-1, 256),
+            (0, 256),
+            (1, 256),
+            (255, 256),
+            (256, 256),
+            (65_535, 65_535),
+            (65_536, 65_536),
+            (1_000_000, 65_536),
+        ];
+        for (open_max, want) in with_floor {
+            assert_eq!(
+                super::scan_limit(open_max, 256),
+                want,
+                "floor 256 {open_max}"
+            );
+        }
+    }
 }
 
 /// How old an `index.lock` with no git in its checkout must be before ljos
@@ -61890,8 +62628,8 @@ fn explain_git_refusal(said: &str) -> String {
 #[cfg(test)]
 mod created_issue_id_tests {
     use super::{
-        created_issue_id, ensure_project_line, explain_git_refusal, plain_file_project,
-        project_name,
+        created_issue_id, ensure_project_line, explain_git_refusal, filed_project_spelling,
+        plain_file_project, project_name,
     };
 
     #[test]
@@ -61939,6 +62677,51 @@ file: /tmp/tracker/Software/demo/issues.org
 "
         );
         assert_eq!(created_issue_id(&out), "demo-zcre");
+    }
+
+    #[test]
+    fn the_filed_spelling_prefers_the_project_line() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+project: Seatproj
+Seatproj-k7m2  TODO  [#C]  t
+";
+        assert_eq!(
+            filed_project_spelling(text, "Seatproj-k7m2", "seatproj"),
+            "Seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_reads_the_id_when_the_project_line_is_absent() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            filed_project_spelling("Seatproj-k7m2\n", "Seatproj-k7m2", "seatproj"),
+            "Seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_keeps_the_fallback_for_a_different_id() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            filed_project_spelling("ljos-new1\n", "ljos-new1", "seatproj"),
+            "seatproj"
+        );
+    }
+
+    #[test]
+    fn the_filed_spelling_keeps_the_first_project_line() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+project: Firstproj
+project: Lastproj
+ljos-new1
+";
+        assert_eq!(
+            filed_project_spelling(text, "ljos-new1", "seatproj"),
+            "Firstproj"
+        );
     }
 
     #[test]
@@ -62334,10 +63117,13 @@ pub fn persist_tracker_many(ids: &[String], verb: &str) -> String {
 const TRACKER_SPLIT_BYTES: u64 = 1 << 20;
 
 fn tracker_split_bytes() -> u64 {
-    std::env::var("LJOS_TRACKER_SPLIT_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(TRACKER_SPLIT_BYTES)
+    split_bytes_counted(std::env::var("LJOS_TRACKER_SPLIT_BYTES").ok().as_deref()).value()
+}
+
+/// `LJOS_TRACKER_SPLIT_BYTES` as bytes. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn split_bytes_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_SPLIT_BYTES)
 }
 
 /// Whether `path` is an unsplit `issues.org` of at least `limit` bytes.
@@ -62919,11 +63705,14 @@ const TRACKER_BATCH_SECS: u64 = 60;
 
 fn tracker_batch_window() -> std::time::Duration {
     std::time::Duration::from_secs(
-        std::env::var("LJOS_TRACKER_BATCH_SECS")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(TRACKER_BATCH_SECS),
+        batch_counted(std::env::var("LJOS_TRACKER_BATCH_SECS").ok().as_deref()).value(),
     )
+}
+
+/// `LJOS_TRACKER_BATCH_SECS` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn batch_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, TRACKER_BATCH_SECS)
 }
 
 /// The batch state at the checkout root: when this checkout last made a
@@ -63889,11 +64678,15 @@ pub(crate) fn tracker_push_slice() -> std::time::Duration {
 /// How long a sitting waits for the tracker push: `LJOS_TRACKER_PUSH_WAIT`
 /// seconds, else [`DEFAULT_PUSH_WAIT_SECS`].
 fn push_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_TRACKER_PUSH_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_PUSH_WAIT_SECS);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        push_wait_counted(std::env::var("LJOS_TRACKER_PUSH_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_TRACKER_PUSH_WAIT` as seconds. Other text stays at the default. `0` is kept.
+#[must_use]
+pub(crate) fn push_wait_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, DEFAULT_PUSH_WAIT_SECS)
 }
 
 fn first_line(bytes: &[u8]) -> String {
@@ -64926,17 +65719,28 @@ impl Drop for AtomNowBudget {
     }
 }
 
+/// `LJOS_ATOM_NOW_MS` as milliseconds.
+/// Whitespace is ignored.
+/// Zero and other text stay at 400 ms.
+#[must_use]
+pub(crate) fn atom_now_counted(raw: Option<&str>) -> Counted {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        Some(ms) => Counted::Used(ms),
+        None => Counted::Ignored(ATOM_NOW_MS),
+    }
+}
+
 fn atom_now_budget() -> std::time::Duration {
     let overridden = ATOM_NOW_OVERRIDE_MS.with(|cell| cell.get());
-    let ms = overridden
-        .filter(|ms| *ms > 0)
-        .or_else(|| {
-            std::env::var("LJOS_ATOM_NOW_MS")
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-                .filter(|ms| *ms > 0)
-        })
-        .unwrap_or(ATOM_NOW_MS);
+    let ms = match overridden.filter(|ms| *ms > 0) {
+        Some(ms) => ms,
+        None => atom_now_counted(std::env::var("LJOS_ATOM_NOW_MS").ok().as_deref()).value(),
+    };
     std::time::Duration::from_millis(ms)
 }
 
@@ -65540,11 +66344,15 @@ fn policy_reading_known(
 /// How long `ljos policy` waits, from its start, for the pack's recall
 /// beside the verdict: `LJOS_POLICY_RECALL_WAIT` seconds, else 3.
 fn policy_recall_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_POLICY_RECALL_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(3);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        policy_recall_counted(std::env::var("LJOS_POLICY_RECALL_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_POLICY_RECALL_WAIT` as seconds. Other text stays at 3. `0` is kept.
+#[must_use]
+pub(crate) fn policy_recall_counted(raw: Option<&str>) -> Counted {
+    counted_u64(raw, 3)
 }
 
 fn tcb_is_allow(text: &str) -> bool {
@@ -66305,12 +67113,23 @@ pub const POLICYD_DEADLINE: std::time::Duration = GUARD_TIMEOUT;
 /// number, otherwise [`GUARD_TIMEOUT`].
 #[must_use]
 pub fn guard_timeout() -> std::time::Duration {
-    std::env::var("LJOS_GUARD_TIMEOUT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<f64>().ok())
+    guard_span(std::env::var("LJOS_GUARD_TIMEOUT").ok().as_deref()).1
+}
+
+/// `LJOS_GUARD_TIMEOUT` as seconds. A missing text, or one that is not a
+/// number above zero, stays at [`GUARD_TIMEOUT`].
+#[must_use]
+pub(crate) fn guard_span(raw: Option<&str>) -> (Counted, std::time::Duration) {
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<f64>().ok())
         .filter(|secs| *secs > 0.0)
         .map(std::time::Duration::from_secs_f64)
-        .unwrap_or(GUARD_TIMEOUT)
+    {
+        Some(span) => (Counted::Used(0), span),
+        None => (Counted::Ignored(0), GUARD_TIMEOUT),
+    }
 }
 
 thread_local! {
@@ -70025,11 +70844,15 @@ fn capture_child(
         {
             use std::os::unix::process::CommandExt;
             if tool_children_shielded() {
-                // SAFETY: `signal` runs in the forked child before exec and only changes
-                // that process's dispositions.
+                let limit = open_file_scan_limit(0);
+                // SAFETY: this hook runs after `SpawnGate`'s hook in the
+                // forked child before exec. `close_inherited_files` uses only
+                // async-signal-safe calls and no allocation with a bound
+                // computed before `fork`. `signal` only changes this child's
+                // dispositions.
                 unsafe {
-                    cmd.pre_exec(|| {
-                        close_inherited_files(-1, -1);
+                    cmd.pre_exec(move || {
+                        close_inherited_files(-1, -1, limit);
                         libc::signal(libc::SIGINT, libc::SIG_IGN);
                         libc::signal(libc::SIGHUP, libc::SIG_IGN);
                         Ok(())
@@ -78127,6 +78950,53 @@ mod tests {
         assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Below);
     }
 
+    /// The tracker gc's grandchild closes inherited regular files before it
+    /// execs. The report is one byte per regular file still open after that
+    /// close: the two lock files, and not the extra lock this test opened.
+    #[test]
+    fn close_inherited_files_in_the_tracker_gc_grandchild() {
+        use std::os::unix::io::AsRawFd as _;
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seeded_tracker(root);
+        let loose = super::loose_object_bytes(root).unwrap();
+        assert!(loose >= 1, "{loose}");
+        let leak_path = dir.path().join("leaked.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let leak = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&leak_path)
+            .unwrap();
+        // SAFETY: flock on a descriptor this test owns. The parent drops it
+        // after the grandchild has reported.
+        assert_eq!(
+            unsafe { libc::flock(leak.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "the extra lock"
+        );
+        let report = super::inherited_report();
+        assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Started);
+        let count = super::inherited_regular_count(&report);
+        let gc_lock = super::git_common_dir(root)
+            .unwrap()
+            .join(super::TRACKER_GC_LOCK);
+        let commit_lock = root.join(super::TRACKER_LOCK);
+        assert!(
+            wait_until(std::time::Duration::from_secs(30), || {
+                gc_lock_free(&gc_lock) && gc_lock_free(&commit_lock)
+            }),
+            "the gc did not release the locks"
+        );
+        drop(leak);
+        assert_eq!(count, 2, "the grandchild left {count} regular files open");
+    }
+
     /// `ps -o stat=` for `pid`, with the padding removed. The first character
     /// is `Z` for an unreaped zombie on Linux and on macOS. Empty when `ps`
     /// cannot name the process. `/proc/pid/stat` is not used: macOS has no
@@ -86036,6 +86906,8 @@ Body.\n",
     /// still has another lock file open. The waiter must drop that file.
     /// `flock(2)` is on the open file description, and a descriptor left
     /// open would keep the lock after its owner closed it.
+    /// The waiter thread's name is at most 15 bytes. A forked child's `comm`
+    /// is that name, so a fork from another thread is not the waiter.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_waiter_for_one_lock_does_not_keep_another_threads_lock() {
@@ -86068,28 +86940,71 @@ Body.\n",
             .append(true)
             .open(&leaked)
             .unwrap();
+        let blocked_fd = blocker.as_raw_fd();
+        let leaked_fd = _leaked_open.as_raw_fd();
+        // SAFETY: the child only closes descriptors, sleeps and `_exit`.
+        // Those are async-signal-safe. It keeps the two lock files and drops
+        // every other descriptor so it does not keep another test's lock.
+        let stress = unsafe { libc::fork() };
+        if stress == 0 {
+            unsafe {
+                let mut fd = 3;
+                while fd < 65_536 {
+                    if fd != blocked_fd && fd != leaked_fd {
+                        libc::close(fd);
+                    }
+                    fd += 1;
+                }
+                let req = libc::timespec {
+                    tv_sec: 30,
+                    tv_nsec: 0,
+                };
+                libc::nanosleep(&req, std::ptr::null_mut());
+                libc::_exit(0);
+            }
+        }
+        assert!(stress > 0, "fork the stress child");
+        struct Reap(libc::pid_t);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    // SAFETY: the pid in this guard is the child this test forked.
+                    unsafe {
+                        libc::kill(self.0, libc::SIGKILL);
+                        libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                    }
+                }
+            }
+        }
+        let reap = Reap(stress);
         let blocked_for_waiter = blocked.clone();
-        let waiter = std::thread::spawn(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "opens a path that is not a git hook"
-            )]
-            let file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&blocked_for_waiter)
-                .unwrap();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "exit 0"])
-                .stdin(std::process::Stdio::null());
-            hold_lock_while_child_runs(&mut cmd, &blocked_for_waiter, file.as_raw_fd(), 30);
-            let mut child = cmd.spawn().unwrap();
-            drop(file);
-            child.wait().unwrap()
-        });
+        // Linux keeps 15 bytes of the thread name. The child is forked on
+        // this thread, so its `comm` is this name until it execs.
+        let waiter = std::thread::Builder::new()
+            .name("ljos-lock-wait".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "opens a path that is not a git hook"
+                )]
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&blocked_for_waiter)
+                    .unwrap();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "starts a program outside git hook code"
+                )]
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", "exit 0"])
+                    .stdin(std::process::Stdio::null());
+                hold_lock_while_child_runs(&mut cmd, &blocked_for_waiter, file.as_raw_fd(), 30);
+                let mut child = cmd.spawn().unwrap();
+                drop(file);
+                child.wait().unwrap()
+            })
+            .unwrap();
         let want_blocked = std::fs::canonicalize(&blocked).unwrap();
         let want_leaked = std::fs::canonicalize(&leaked).unwrap();
         let pids_with = |want: &std::path::Path| -> Vec<u32> {
@@ -86118,9 +87033,17 @@ Body.\n",
             out
         };
         let me = std::process::id();
+        let comm_is_waiter = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|text| text.trim_end() == "ljos-lock-wait")
+                .unwrap_or(false)
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let waiter_pid = loop {
-            if let Some(pid) = pids_with(&want_blocked).into_iter().find(|pid| *pid != me) {
+            if let Some(pid) = pids_with(&want_blocked)
+                .into_iter()
+                .find(|pid| *pid != me && comm_is_waiter(*pid))
+            {
                 break pid;
             }
             assert!(
@@ -86134,6 +87057,12 @@ Body.\n",
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let still = pids_with(&want_leaked);
+        // The stress child still has `blocked.lock` open, so the lock
+        // stays until that child exits. Stop it before `join`, after
+        // `still` is saved, so the waiter can take the lock at once.
+        // The guard is the only place that kills and reaps the child, so no
+        // later kill can reach a reused pid.
+        drop(reap);
         drop(blocker);
         let status = waiter.join().unwrap();
         assert!(status.success(), "{status}");

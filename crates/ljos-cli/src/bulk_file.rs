@@ -289,6 +289,8 @@ pub struct Placed {
     pub row: Row,
     pub project: String,
     pub parent: Option<String>,
+    /// Set when the row took `LJOS_PROJECT` or `vissue identity`.
+    pub source: Option<crate::ProjectSource>,
 }
 
 /// Where each row goes, by the rules a single `ljos file` follows: a row
@@ -297,8 +299,11 @@ pub struct Placed {
 /// unless `-p` or the checkout names another project,
 /// and is otherwise filed in `-p`, else the checkout's project, else
 /// `LJOS_PROJECT`. `--top` keeps a row with no parent at the top of its
-/// project. The second value is each distinct line
-/// [`crate::file_placement`] printed about a placement.
+/// project. The second value is each distinct line about a placement.
+/// [`crate::file_placement`] supplies its line.
+/// A row placed from `LJOS_PROJECT` or `vissue identity` records that source.
+/// The source line is built once the rows exist, and it names the spelling
+/// each of those rows was filed under.
 ///
 /// # Errors
 ///
@@ -324,20 +329,26 @@ pub fn place_rows(
                 bail!("file --from: row {line}: {}", note.trim_end());
             }
         }
+        let mut source = None;
         let project = project.or_else(|| {
             if !no_hold || top_row || named_parent || defaults.project.is_some() {
                 return None;
             }
-            std::env::var("LJOS_PROJECT")
-                .ok()
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
+            let raw = crate::env_project()?;
+            if crate::env_project_filed().is_some() {
+                source = Some(crate::ProjectSource::LjosProject);
+            }
+            Some(raw)
         });
         let project = match project {
             Some(project) => project,
-            None if top_row => crate::seat_tracker_project_no_cwd().with_context(|| {
-                format!("file --from: row {line}: no project, so pass `-p NAME`")
-            })?,
+            None if top_row => {
+                let (name, src) = crate::seat_default_project().with_context(|| {
+                    format!("file --from: row {line}: no project, so pass `-p NAME`")
+                })?;
+                source = Some(src);
+                name
+            }
             None => bail!(
                 "file --from: row {line}: no project, so pass `-p NAME` or give the row a parent"
             ),
@@ -351,6 +362,7 @@ pub fn place_rows(
             row: row.clone(),
             project,
             parent,
+            source,
         });
     }
     Ok((placed, notes))
@@ -361,6 +373,8 @@ pub struct Filed {
     pub ids: Vec<String>,
     /// Each project a row went to, in the order first used.
     pub projects: Vec<String>,
+    /// The project each placed row was filed in, in row order.
+    pub row_projects: Vec<String>,
     pub persisted: String,
 }
 
@@ -591,6 +605,7 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
     let projected = vissue_core::projection::boards(layout.root()).unwrap_or_default();
     let mut boards: Vec<Board> = Vec::new();
     let mut at_board = Vec::with_capacity(placed.len());
+    let mut row_projects = Vec::with_capacity(placed.len());
     for place in placed {
         let line = place.row.line;
         let named = crate::project_name(&place.project)
@@ -599,6 +614,7 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
             .with_context(|| {
                 format!("file --from: row {line}: no project {named:?} in the tracker")
             })?;
+        row_projects.push(project.clone());
         if let Some(i) = boards.iter().position(|b| b.project == project) {
             at_board.push(i);
             continue;
@@ -707,8 +723,30 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
     Ok(Filed {
         ids,
         projects: boards.into_iter().map(|b| b.project).collect(),
+        row_projects,
         persisted,
     })
+}
+
+/// One `project NAME: SOURCE` line for each distinct project the unnamed
+/// rows were filed in.
+///
+/// `row_projects` is the spelling [`file_rows`] resolved for each row.
+/// Rows with no source are skipped.
+/// The same project is named once.
+#[must_use]
+pub fn unnamed_source_lines(placed: &[Placed], row_projects: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (place, project) in placed.iter().zip(row_projects) {
+        let Some(source) = place.source else {
+            continue;
+        };
+        let line = format!("project {project}: {}\n", source.label());
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 #[cfg(test)]

@@ -1187,11 +1187,14 @@ fn listed_atoms() -> Option<Vec<Value>> {
 }
 
 fn export_wait() -> Duration {
-    let secs = std::env::var("LJOS_EXPORT_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(EXPORT_WAIT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(export_counted(std::env::var("LJOS_EXPORT_WAIT").ok().as_deref()).value())
+}
+
+/// `LJOS_EXPORT_WAIT` as seconds. Other text stays at [`EXPORT_WAIT_SECS`].
+/// `0` is kept. A leading `+` is a number.
+#[must_use]
+pub(crate) fn export_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, EXPORT_WAIT_SECS)
 }
 
 /// What the last probe saw when the wait ended.

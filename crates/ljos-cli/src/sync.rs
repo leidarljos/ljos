@@ -5478,11 +5478,15 @@ fn note_commit(root: &Path, commit: &str, fetched: bool) -> String {
 /// has the commit: `LJOS_INBOX_SYNC_WAIT` seconds, else 30. `0` fetches
 /// once.
 fn inbox_sync_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_INBOX_SYNC_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        inbox_sync_counted(std::env::var("LJOS_INBOX_SYNC_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_INBOX_SYNC_WAIT` as seconds. Other text stays at 30. `0` is kept.
+#[must_use]
+pub(crate) fn inbox_sync_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, 30)
 }
 
 /// [`catch_up`] every root until one has `commit` on a remote ref, or
@@ -6079,12 +6083,15 @@ fn git_within(
     // config, not whatever the caller exported.
     crate::git_identity::strip_git_identity(&mut cmd)
         .map_err(|why| anyhow::anyhow!("sync: user rules: {why}"))?;
-    // SAFETY: the closure runs in the forked child before exec. setpgid
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: the closure runs in the forked child before exec.
+    // `close_inherited_files` runs first with a bound computed before `fork`
+    // and uses only async-signal-safe calls and no allocation. `setpgid`
     // makes that child a group leader so a timed-out fetch can be killed
     // with the helpers it started. The child has no other threads.
     unsafe {
-        cmd.pre_exec(|| {
-            crate::close_inherited_files(-1, -1);
+        cmd.pre_exec(move || {
+            crate::close_inherited_files(-1, -1, limit);
             libc::setpgid(0, 0);
             Ok(())
         });

@@ -19,7 +19,8 @@ allow = [
     "openai",
 ]
 
-# Synthetic capitalized issue id in block_issue_word / blockers tests from 04a8cfd1.
+# Synthetic capitalized issue ids in unit tests (04a8cfd1, 717e52d9).
 context_allow = [
     "\\bSoftware-62e0\\b",
+    "\\bSeatproj-k7m2\\b",
 ]

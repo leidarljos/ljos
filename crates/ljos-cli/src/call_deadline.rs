@@ -81,12 +81,15 @@ pub const NOTICE: Duration = Duration::from_secs(3);
 /// How long one external call may run.
 #[must_use]
 pub fn timeout() -> Duration {
-    let secs = std::env::var("LJOS_CALL_TIMEOUT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(
+        call_timeout_counted(std::env::var("LJOS_CALL_TIMEOUT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_CALL_TIMEOUT` as seconds. Zero and other text stay at [`DEFAULT_SECS`].
+#[must_use]
+pub(crate) fn call_timeout_counted(raw: Option<&str>) -> crate::Counted {
+    crate::positive_u64(raw, DEFAULT_SECS)
 }
 
 /// The program name, without a directory.

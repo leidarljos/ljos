@@ -319,8 +319,18 @@ fn words(err: &IoError) -> String {
 
 fn wait_bound() -> Duration {
     match std::env::var("LJOS_SHARE_WAIT") {
-        Ok(raw) => parse_wait(raw.trim()).unwrap_or(DEFAULT_WAIT),
+        Ok(raw) => share_wait_read(&raw).1,
         Err(_) => DEFAULT_WAIT,
+    }
+}
+
+/// `LJOS_SHARE_WAIT` through [`parse_wait`]. A missing or rejected text
+/// stays at [`DEFAULT_WAIT`].
+#[must_use]
+pub(crate) fn share_wait_read(raw: &str) -> (crate::Counted, Duration) {
+    match parse_wait(raw.trim()) {
+        Some(span) => (crate::Counted::Used(0), span),
+        None => (crate::Counted::Ignored(0), DEFAULT_WAIT),
     }
 }
 

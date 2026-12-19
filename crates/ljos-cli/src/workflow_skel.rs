@@ -304,12 +304,15 @@ pub(crate) fn acquire_run_lock(parent: &str) -> Result<crate::CommitLock> {
 /// `LJOS_WORKFLOW_LOCK_WAIT` is a whole number of seconds. Unset, zero, or
 /// not a number keeps the thirty-second default.
 fn run_lock_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_WORKFLOW_LOCK_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        run_lock_counted(std::env::var("LJOS_WORKFLOW_LOCK_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_WORKFLOW_LOCK_WAIT` as seconds. Zero and other text stay at 30.
+#[must_use]
+pub(crate) fn run_lock_counted(raw: Option<&str>) -> crate::Counted {
+    crate::positive_u64(raw, 30)
 }
 
 /// File the steps of `name` under `parent`.
