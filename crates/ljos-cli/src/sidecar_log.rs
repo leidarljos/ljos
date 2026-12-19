@@ -19,6 +19,9 @@
 //! tracker sits in a git checkout) lands all unflushed tracker paths in one
 //! batched git commit annotated with `RFC9162-*` trailers.
 
+mod pack_writer;
+
+pub use pack_writer::PackWriter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -316,6 +319,9 @@ pub struct TrackerLogStatus {
     pub pack_path: String,
     /// Whether `.sidecar/pack` exists on disk.
     pub pack_exists: bool,
+    /// Local file lock observation. A missing field is an idle pack or an older producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_writer: Option<PackWriter>,
     /// Size of `.sidecar/pack` in bytes.
     pub pack_bytes: u64,
     /// Current RFC 9162 tree size read from the pack (or state fallback).
@@ -1928,6 +1934,7 @@ pub fn status(root: &Path) -> Result<TrackerLogStatus> {
         git_checkout: is_git_checkout(&root),
         pack_path: pack_path.display().to_string(),
         pack_exists,
+        pack_writer: pack_writer::inspect(&root),
         pack_bytes,
         log_size,
         log_root,
@@ -2456,6 +2463,9 @@ pub fn render_status(st: &TrackerLogStatus) -> String {
         "sidecar pack: {} ({} bytes, size={}, root={short_root})\n",
         st.pack_path, st.pack_bytes, st.log_size
     ));
+    if let Some(writer) = st.pack_writer {
+        out.push_str(&format!("{writer}\n"));
+    }
     out.push_str(&format!(
         "unflushed: {} write(s) across {} path(s) (flush threshold: {} writes / {}s)\n",
         st.unflushed_writes,
