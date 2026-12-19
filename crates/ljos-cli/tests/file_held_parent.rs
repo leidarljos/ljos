@@ -1233,3 +1233,34 @@ fn a_whitespace_ljos_project_names_no_project() {
     );
     assert!(seat.creates().is_empty(), "{:?}", seat.creates());
 }
+
+/// The process-state guard for one integration test.
+fn process_lock() -> ljos_test_boot::TestEnv {
+    ljos_test_boot::env_lock()
+}
+
+/// `ljos file --help` names the `project NAME: SOURCE` line for an unnamed project.
+#[test]
+fn file_help_names_the_unnamed_project_source_line() {
+    let _process = process_lock();
+    let seat = Seat::new("'vissue test'");
+    let out = seat.ljos(seat.dir.path(), &["file", "--help"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("`file`, `file --top` and `file --from` print `project NAME: SOURCE`"),
+        "{text}"
+    );
+    assert!(flat.contains("When no `-p` is given"), "{text}");
+    assert!(flat.contains("LJOS_PROJECT"), "{text}");
+    assert!(flat.contains("vissue identity"), "{text}");
+    assert!(
+        flat.contains("A `-p` that you typed prints no such line."),
+        "{text}"
+    );
+}
