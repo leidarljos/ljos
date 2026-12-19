@@ -81376,7 +81376,7 @@ mod tests {
                 }
             }
         }
-        let _reap = Reap(stress);
+        let reap = Reap(stress);
         let blocked_for_waiter = blocked.clone();
         // Linux keeps 15 bytes of the thread name. The child is forked on
         // this thread, so its `comm` is this name until it execs.
@@ -81460,11 +81460,9 @@ mod tests {
         // The stress child still has `blocked.lock` open, so the lock
         // stays until that child exits. Stop it before `join`, after
         // `still` is saved, so the waiter can take the lock at once.
-        // SAFETY: `stress` is the child this test forked.
-        unsafe {
-            libc::kill(stress, libc::SIGKILL);
-            libc::waitpid(stress, std::ptr::null_mut(), 0);
-        }
+        // The guard is the only place that kills and reaps the child, so no
+        // later kill can reach a reused pid.
+        drop(reap);
         drop(blocker);
         let status = waiter.join().unwrap();
         assert!(status.success(), "{status}");
