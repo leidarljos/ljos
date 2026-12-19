@@ -18,6 +18,7 @@
 # The `test` job sets `fail-fast: false` and does not set `fail-fast: true`.
 # `MCP tool list size`, `Doc samples` and `Doc export builds under Sphinx -W`
 # each carry `matrix.shard == 'rest'`.
+# A commented-out `fail-fast: false` or `if:` line does not count.
 # `scripts/test-shard.sh` enables `set -e`.
 # The `cargo test` job compares `needs.test.result` with `!= "success"` and
 # does not accept `failure`, `cancelled` or `skipped`.
@@ -369,7 +370,7 @@ if [ ! -s "$tmp/testjob" ]; then
   echo "test-shard-test: test job was not found" >&2
   exit 1
 fi
-if ! grep -F -q 'fail-fast: false' "$tmp/testjob"; then
+if ! grep -E -q '^ *fail-fast: false( |$)' "$tmp/testjob"; then
   echo "test-shard-test: test job does not set fail-fast false" >&2
   exit 1
 fi
@@ -390,7 +391,7 @@ for rest_step in "MCP tool list size" "Doc samples" "Doc export builds under Sph
     exit 1
   fi
   if ! awk -v needle="matrix.shard == 'rest'" '
-    index($0, needle) && index($0, "if:") { found = 1 }
+    index($0, needle) && /^ *if:/ { found = 1 }
     END { exit found ? 0 : 1 }
   ' "$tmp/step"; then
     echo "test-shard-test: rest step has no rest condition: $rest_step" >&2
