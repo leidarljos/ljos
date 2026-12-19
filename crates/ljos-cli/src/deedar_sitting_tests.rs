@@ -20,6 +20,11 @@ const HOST_STALL_CEILING: Duration = Duration::from_secs(7);
 /// The ceiling stays under the 10 s stub sleep and under three unshared 2 s waits (6 s).
 const EVIDENCE_STALL_CEILING: Duration = Duration::from_secs(5);
 
+// A ceiling at or past these bounds would let a 10 s stub sleep or three unshared waits pass.
+const _: () = assert!(HOST_STALL_CEILING.as_millis() < 10_000);
+const _: () =
+    assert!(EVIDENCE_STALL_CEILING.as_millis() < 3 * super::DEEDAR_SITTING_WAIT.as_millis());
+
 fn script(dir: &Path, name: &str, body: &str) {
     crate::install_executable(&dir.join(name), body).unwrap();
 }
