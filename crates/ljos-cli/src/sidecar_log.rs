@@ -643,17 +643,25 @@ fn is_sidecar_internal_path(rel: &str) -> bool {
 /// Read `.sidecar/ljos-state.json` cleanly, defaulting when missing or corrupt.
 #[must_use]
 pub fn read_state(root: &Path) -> TrackerLogState {
-    let path = root.join(TRACKER_STATE_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return TrackerLogState {
-            version: 1,
-            ..TrackerLogState::default()
-        };
-    };
-    serde_json::from_str(&text).unwrap_or(TrackerLogState {
+    try_read_state(root).unwrap_or_else(|_| empty_state())
+}
+
+fn empty_state() -> TrackerLogState {
+    TrackerLogState {
         version: 1,
         ..TrackerLogState::default()
-    })
+    }
+}
+
+fn try_read_state(root: &Path) -> std::io::Result<TrackerLogState> {
+    let path = root.join(TRACKER_STATE_FILE);
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_state()),
+        Err(err) => return Err(err),
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 fn write_state(root: &Path, state: &TrackerLogState) -> std::io::Result<()> {
@@ -1297,7 +1305,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             }
         }
     }
-    let snapshot_state = read_state(&root);
+    let snapshot_state = try_read_state(&root).context("read tracker state for flush")?;
     if !pack_path.is_file() && snapshot_state.unflushed_paths.is_empty() && !opts.force {
         return Ok(FlushReport {
             root: root.display().to_string(),
@@ -1358,7 +1366,8 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
         let checkpoint =
             Checkpoint::parse(&note.text).map_err(|err| anyhow!("parse checkpoint: {err}"))?;
         let root_hex = rfc9162::hex(&checkpoint.root);
-        let _ = tracker_tmp::replace_file(&root.join(TRACKER_CHECKPOINT_FILE), &note.to_text());
+        tracker_tmp::replace_file(&root.join(TRACKER_CHECKPOINT_FILE), &note.to_text())
+            .context("persist tracker checkpoint")?;
         (checkpoint.size, root_hex, Some(checkpoint.origin))
     } else {
         (0, rfc9162::hex(&sidecar.root()), Some(origin.clone()))
@@ -1459,9 +1468,8 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     // that landed while the git commit/push ran.
     let now = unix_now();
     let state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
-        .ok()
-        .flatten();
-    let mut state = read_state(&root);
+        .context("lock tracker state for flush")?;
+    let mut state = try_read_state(&root).context("read tracker state for reconciliation")?;
     state.version = 1;
     state.last_log_size = state.last_log_size.max(checkpoint_size);
     if state.last_log_size == checkpoint_size {
@@ -1509,7 +1517,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             }
         }
     }
-    let _ = write_state(&root, &state);
+    write_state(&root, &state).context("persist tracker flush state")?;
     drop(state_lock);
 
     let short_root = &checkpoint_root_hex[..8.min(checkpoint_root_hex.len())];
@@ -1538,7 +1546,11 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
         checkpoint_origin,
         checkpoint_verifier: Some(verifier_text),
         committed_paths: committed_paths_count,
-        committed_writes: snapshot_writes,
+        committed_writes: if committed_paths_count > 0 {
+            snapshot_writes
+        } else {
+            0
+        },
         git_commit,
         pushed,
         compacted,
@@ -1885,13 +1897,17 @@ fn build_batch_commit_message(
     body
 }
 
-/// Flush the RFC 9162 sidecar before `ljos sync` when unflushed writes exist.
-pub fn flush_for_sync(root: &Path) -> String {
-    let state = read_state(root);
-    if state.unflushed_paths.is_empty() {
-        return String::new();
+/// Drain queued leaves and settle tracker paths before synchronising the checkout.
+///
+/// # Errors
+///
+/// A failed seal or commit must leave the checkout available for recovery.
+pub fn flush_for_sync(root: &Path) -> Result<String> {
+    let state = try_read_state(root).context("read tracker state before sync")?;
+    if state.unflushed_paths.is_empty() && !pending_waiting(root) {
+        return Ok(String::new());
     }
-    match flush_tracker_log(
+    let report = flush_tracker_log(
         root,
         FlushOptions {
             push: false,
@@ -1900,10 +1916,22 @@ pub fn flush_for_sync(root: &Path) -> String {
             background: false,
             no_git: false,
         },
-    ) {
-        Ok(report) if !report.skipped => format!("{}\n", report.message),
-        Ok(_) => String::new(),
-        Err(err) => format!("tracker log: flush before sync failed: {err}\n"),
+    )
+    .context("flush tracker before sync")?;
+    let state = try_read_state(root).context("confirm tracker flush before sync")?;
+    if let Some(err) = state.last_flush_error {
+        bail!("cannot sync tracker: {err}");
+    }
+    if !state.unflushed_paths.is_empty() || pending_waiting(root) {
+        bail!(
+            "cannot sync while tracker writes are pending: {}",
+            report.message
+        );
+    }
+    if report.skipped {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", report.message))
     }
 }
 

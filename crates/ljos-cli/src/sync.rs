@@ -5867,7 +5867,7 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
         out.push_str(&format!("sync: merge setup: {e}\n"));
     }
     if asked {
-        out.push_str(&crate::sidecar_log::flush_for_sync(&root));
+        out.push_str(&crate::sidecar_log::flush_for_sync(&root)?);
     }
     // Commit any deferred tracker writes (`.ljos-commit.pending` / batch) before
     // fetching, merging, exporting, or pushing so `ljos sync` always lands writes
