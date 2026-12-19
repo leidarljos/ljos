@@ -182,3 +182,33 @@ fn an_unacknowledged_receipt_survives_other_paths_and_newer_writes() {
     assert!(verify(&root, None).unwrap().ok);
     assert!(!pending_waiting(&root));
 }
+#[test]
+fn a_longer_divergent_ledger_with_an_org_preamble_cannot_erase_a_completion() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    let issue = root.join(REL);
+    let preamble = format!("#+TITLE: Sample board\n#+VISSUE: demo\n#+TODO: TODO | DONE\n\n{BOARD}");
+    crate::write_file(&issue, &preamble).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "sample"]);
+    let closed = format!("{preamble}%% state 4\nDONE\n");
+    let separate = "a note from a different writer";
+    let note = format!("%% log {}\n{separate}\n", separate.len());
+    crate::write_file(&issue, &closed).unwrap();
+    spill(&root);
+    crate::write_file(&issue, format!("{preamble}{note}")).unwrap();
+    let error = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{error:#}").contains("stale ticket"), "{error:#}");
+    assert!(try_read_state(&root).unwrap().unflushed_paths.contains(REL));
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), preamble);
+    let both = format!("{closed}{note}");
+    crate::write_file(&issue, &both).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), both);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+}
