@@ -786,22 +786,19 @@ pub fn record_writes(
     let pack_path = root.join(TRACKER_PACK_FILE);
     // Non-blocking: a flush holding the pack lock must not stall the write.
     // The bytes wait in `.sidecar/pending` and land on the next append or flush.
+    let queue = |reason: &str| match queue_pending(&root, &entries_to_log, &seat, now) {
+        Ok(()) => {
+            let paths: Vec<String> = entries_to_log.keys().cloned().collect();
+            let summary = summarize_writes(writes, others, &paths);
+            format!("tracker git: queued {summary} in rfc9162 sidecar pending ({reason})\n")
+        }
+        Err(err) => format!(
+            "tracker git: {reason} and the write could not be queued: {err}\n"
+        ),
+    };
     let pack_lock = match FileLock::acquire(&root.join(TRACKER_PACK_LOCK), true) {
         Ok(Some(guard)) => guard,
-        Ok(None) => {
-            return match queue_pending(&root, &entries_to_log, &seat, now) {
-                Ok(()) => {
-                    let paths: Vec<String> = entries_to_log.keys().cloned().collect();
-                    let summary = summarize_writes(writes, others, &paths);
-                    format!(
-                        "tracker git: queued {summary} in rfc9162 sidecar pending (pack lock busy)\n"
-                    )
-                }
-                Err(err) => format!(
-                    "tracker git: rfc9162 sidecar pack is busy and the write could not be queued: {err}\n"
-                ),
-            };
-        }
+        Ok(None) => return queue("pack lock busy"),
         Err(err) => {
             return format!(
                 "tracker git: rfc9162 sidecar pack lock failed ({}): {err}\n",
@@ -810,8 +807,15 @@ pub fn record_writes(
         }
     };
     let _pack_lock = pack_lock;
+    // A file lock held outside the advisory lock must also preserve the write.
+    if let Some(writer) = pack_writer::inspect(&root) {
+        return queue(&writer.to_string());
+    }
     let store = match PackStore::open_shared_waiting(&pack_path, PACK_LOCK_WAIT) {
         Ok(store) => store,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            return queue("pack lock busy");
+        }
         Err(err) => {
             return format!(
                 "tracker git: rfc9162 sidecar open failed ({}): {err}\n",
@@ -1253,6 +1257,11 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     };
 
     let pack_path = root.join(TRACKER_PACK_FILE);
+    if let Some(writer @ (PackWriter::AbsentLocally { .. } | PackWriter::Unknown)) =
+        pack_writer::inspect(&root)
+    {
+        bail!("{writer}. Pending writes are retained");
+    }
     // Queued hot-path bytes are not in the state file until they join the log.
     // Drain them before the empty check so a flush cannot skip them.
     if pending_waiting(&root) {
