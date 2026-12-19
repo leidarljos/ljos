@@ -542,8 +542,8 @@ fn line_stays_claimed(line: &str) -> bool {
 ///
 /// A refusal is a line that starts `signoff:` and contains `is missing`,
 /// a policy label line for a close check, or a line that starts `finish:`
-/// together with `Nothing was written`. The `next:` line leaves the release
-/// and the signoff off.
+/// together with `Nothing was written` or `Nothing was closed`.
+/// The `next:` line leaves the release and the signoff off.
 fn finish_refused(body: &str) -> bool {
     without_single_quotes(body).lines().any(|line| {
         let line = line.trim();
@@ -553,6 +553,7 @@ fn finish_refused(body: &str) -> bool {
             || line.starts_with("label children-open")
             || line.starts_with("label workflow-warning")
             || (line.starts_with("finish:") && line.contains("Nothing was written"))
+            || (line.starts_with("finish:") && line.contains("Nothing was closed"))
     })
 }
 
@@ -6822,6 +6823,35 @@ mod tests {
         let claimed = "tracker: probe-a1b2 stays claimed by ada\n";
         assert!(finish_close_line("probe-a1b2", claimed).contains("stays claimed"));
         assert!(missing_seat_line("ljos_note").contains("seat"));
+    }
+
+    /// A decision close whose ballots were not read is a refused close.
+    /// The same sentence inside a quoted lesson is not.
+    #[test]
+    fn an_unread_ballot_refusal_is_a_refused_close() {
+        let _process = crate::process_lock();
+        let detail = "finish: the ballots on proj-own were not read. Nothing was closed\n";
+        assert!(finish_refused(detail));
+        assert_eq!(
+            finish_close_line("proj-own", detail),
+            "ticket proj-own was not closed: close requirements were not met\n"
+        );
+        let lesson = "finish: the ballots on proj-own were not read. Nothing was closed";
+        let quoted = format!(
+            "the lesson was not kept: pack refused. \
+             Reword the lesson and keep it with: ljos remember {}\n",
+            ljos_cli::tools::sh_quote(lesson)
+        );
+        assert!(!finish_refused(&quoted), "{quoted}");
+        let close = finish_close_line("proj-own", &quoted);
+        assert!(
+            close.contains("close=true") && close.contains("ljos finish proj-own --close"),
+            "{close}"
+        );
+        assert!(
+            !close.contains("close requirements were not met"),
+            "{close}"
+        );
     }
 
     /// A later `ticked ` line is a quoted lesson. Only the first line, exactly

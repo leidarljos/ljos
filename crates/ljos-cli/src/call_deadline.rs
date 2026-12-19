@@ -5,7 +5,9 @@
 //! is whole seconds. Unset is 60. A few seconds in, one line names the
 //! part still running. When the time is up the child and its process group
 //! are killed, one line names the part and what was not written, and the
-//! process exits non-zero. After [`mark_finish`], [`stop`] prints
+//! process exits non-zero. A guarded `vissue vote ID --json` read in
+//! `ljos finish` returns the stall, and this deadline does not exit the
+//! process. After [`mark_finish`], [`stop`] prints
 //! [`crate::FINISH_TIMEOUT_NEXT_CLI`] on the following line. A stall that
 //! `finish` returns prints that same line on its own line after the stall line.
 //!

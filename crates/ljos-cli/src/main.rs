@@ -6759,7 +6759,9 @@ fn main() {
             // status a bad invocation already uses, so a script that
             // checks the status sees the failure. Every workflow warning,
             // a passed round and a Hold included, wrote nothing and exits
-            // 1. Other labels are notes and still exit 0.
+            // 1. The `ballots-unread` label, a decision `--close` whose
+            // ballot read timed out, wrote nothing and exits 1. Other
+            // labels are notes and still exit 0.
             if matches!(
                 label.label,
                 "seat-unresolved" | "seat-unlisted" | "recipient-unseen"
@@ -6768,7 +6770,7 @@ fn main() {
             {
                 std::process::exit(USAGE_STATUS);
             }
-            if label.label == "workflow-warning" {
+            if label.label == "workflow-warning" || label.label == "ballots-unread" {
                 std::process::exit(1);
             }
             return;
