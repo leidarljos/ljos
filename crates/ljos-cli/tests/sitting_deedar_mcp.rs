@@ -14,6 +14,20 @@ fn script(dir: &Path, name: &str, body: &str) {
     ljos_cli::install_executable(&dir.join(name), body).unwrap();
 }
 
+/// The sitting body inside the tool envelope.
+/// The content block is one JSON object, so a raw line walk sees one line.
+fn sitting_body(raw: &str) -> String {
+    for line in raw.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(body) = value.get("text").and_then(serde_json::Value::as_str) {
+            return body.to_string();
+        }
+    }
+    raw.to_string()
+}
+
 fn fast_pack() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -171,6 +185,7 @@ fn mcp_sitting_deedar() {
         .env("PACKSET_WORKSPACE", "seat")
         .env("DEEDAR_HOST_SIGNING_KEY", &key)
         .env("LJOS_MCP_TIMEOUT_MS", "30000")
+        .env("LJOS_HOOK_TIMING", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -231,6 +246,7 @@ fn mcp_sitting_deedar() {
         .filter_map(|block| block["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let text = sitting_body(&text);
     assert!(
         took < Duration::from_secs(10),
         "`ljos_sitting` held for {took:?}:\n{text}\n{stderr}\n{calls}"
@@ -244,11 +260,21 @@ fn mcp_sitting_deedar() {
         "sitting was not claimed:\n{text}"
     );
     assert!(
-        text.contains("did not answer in 2s"),
-        "host stall missing:\n{text}\n{calls}"
+        text.lines()
+            .any(|line| line.contains("signing key") && line.contains("did not answer in 2s")),
+        "host stall missing from the host key line:\n{text}\n{calls}"
     );
     assert!(
-        text.contains("deeds were left out"),
+        text.lines()
+            .any(|line| line.contains("deeds were left out")),
         "evidence stall missing:\n{text}\n{calls}"
+    );
+    assert!(
+        stderr.contains("hook-timing exec deedar host"),
+        "host timing missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hook-timing exec deedar evidence"),
+        "evidence timing missing:\n{stderr}"
     );
 }

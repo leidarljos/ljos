@@ -2072,17 +2072,18 @@ mod tests {
         assert_eq!(body, text.trim_end());
     }
 
-    /// The rst page has each `- =NAME= REST` line of `reference_org`.
+    /// The rst page and the catalog list the same lines.
+    /// The rst region starts at the `Config reference` heading and stops
+    /// before the next heading at that level or higher.
     #[test]
-    fn the_rst_reference_has_each_catalog_line() {
+    fn the_rst_reference_and_the_catalog_list_the_same_lines() {
         let _env_read = crate::test_env_read_lock();
         let rst = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/source/reference-environment.rst"
         ))
         .unwrap();
-        let mut missing = Vec::new();
-        let mut checked = 0_usize;
+        let mut catalog = Vec::new();
         for line in reference_org().lines() {
             let Some(after) = line.strip_prefix("- =") else {
                 continue;
@@ -2090,28 +2091,94 @@ mod tests {
             let Some((name, rest)) = after.split_once('=') else {
                 continue;
             };
-            checked += 1;
-            let want = format!("- ``{name}``{}", rst_of_org_rest(rest));
+            catalog.push(format!("- ``{name}``{}", rst_of_org_rest(rest)));
+        }
+        assert!(
+            !catalog.is_empty(),
+            "`reference_org` gave no `- =NAME=` line"
+        );
+        let mut missing = Vec::new();
+        for want in &catalog {
             if !rst.lines().any(|rst_line| rst_line == want) {
-                missing.push(want);
+                missing.push(want.clone());
             }
         }
-        assert!(checked > 0, "`reference_org` gave no `- =NAME=` line");
         assert!(missing.is_empty(), "{}", missing.join("\n"));
+        let listed = generated_reference_lines(&rst);
+        let mut extra = Vec::new();
+        for line in &listed {
+            if !catalog.iter().any(|want| want == line) {
+                extra.push((*line).to_string());
+            }
+        }
+        assert!(extra.is_empty(), "{}", extra.join("\n"));
+        assert_eq!(
+            listed.len(),
+            catalog.len(),
+            "the rst region and the catalog list different lines"
+        );
+    }
+
+    /// List lines from the `Config reference` heading to the next heading
+    /// at that level or higher.
+    /// Prose above that heading is not a catalog list.
+    fn generated_reference_lines(rst: &str) -> Vec<&str> {
+        let lines: Vec<&str> = rst.lines().collect();
+        let start = lines
+            .iter()
+            .enumerate()
+            .find(|(index, line)| {
+                **line == "Config reference" && heading_mark(&lines, *index) == Some('-')
+            })
+            .map(|(index, _)| index)
+            .expect("the rst page has a `Config reference` heading");
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 2)
+            .find(|(index, _)| matches!(heading_mark(&lines, *index), Some('-' | '=')))
+            .map(|(index, _)| index)
+            .expect("the rst page has a heading after `Config reference`");
+        lines[start..end]
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("- ``"))
+            .collect()
+    }
+
+    /// The underline character of an rst heading at `lines[index]`.
+    fn heading_mark(lines: &[&str], index: usize) -> Option<char> {
+        let title = lines.get(index)?;
+        let ruler = lines.get(index + 1)?;
+        if title.is_empty() || title.starts_with([' ', '\t', '-', '|', '+', ':', '.']) {
+            return None;
+        }
+        let mark = ruler.chars().next()?;
+        if !matches!(mark, '=' | '-' | '~' | '^') || ruler.chars().any(|c| c != mark) {
+            return None;
+        }
+        if ruler.chars().count() < title.chars().count() {
+            return None;
+        }
+        Some(mark)
     }
 
     /// Org `=verbatim=` in a catalog default, as the rst page writes it.
-    /// `===` is the org spelling of a verbatim equals sign.
+    /// A span opens at a word start when the next character is not a space,
+    /// and it closes after a non-space. `===` is a verbatim equals sign.
+    /// `==` is not a span, and a lone `=` stays a `=`.
     fn rst_of_org_rest(rest: &str) -> String {
         let mut out = String::new();
         let mut rest = rest;
         while let Some(start) = rest.find('=') {
             out.push_str(&rest[..start]);
             let after = &rest[start + 1..];
-            if let Some(stripped) = after.strip_prefix("==") {
-                out.push_str("``=``");
-                rest = stripped;
-                continue;
+            if opens_span(rest, start) {
+                if let Some(stripped) = after.strip_prefix("==") {
+                    out.push_str("``=``");
+                    rest = stripped;
+                    continue;
+                }
             }
             let Some(end) = after.find('=') else {
                 out.push('=');
@@ -2124,13 +2191,81 @@ mod tests {
                 rest = after;
                 continue;
             }
-            out.push_str("``");
-            out.push_str(inner);
-            out.push_str("``");
-            rest = &after[end + 1..];
+            if opens_span(rest, start) && span_borders(inner) {
+                out.push_str("``");
+                out.push_str(inner);
+                out.push_str("``");
+                rest = &after[end + 1..];
+                continue;
+            }
+            out.push('=');
+            rest = after;
         }
         out.push_str(rest);
         out
+    }
+
+    /// `=` opens a verbatim span at a word start when the next character is
+    /// not a space.
+    fn opens_span(text: &str, index: usize) -> bool {
+        let at_word = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_ascii_alphanumeric());
+        let non_space = text[index + 1..]
+            .chars()
+            .next()
+            .is_some_and(|next| !next.is_whitespace());
+        at_word && non_space
+    }
+
+    /// A span closes after a non-space, so `inner` cannot start or end on
+    /// one.
+    fn span_borders(inner: &str) -> bool {
+        let mut chars = inner.chars();
+        match (chars.next(), chars.next_back()) {
+            (Some(first), Some(last)) => !first.is_whitespace() && !last.is_whitespace(),
+            (Some(only), None) => !only.is_whitespace(),
+            _ => false,
+        }
+    }
+
+    /// Pins each arm of `rst_of_org_rest`.
+    /// Changing the `===` arm to a plain equals, or pairing a raw `=` with
+    /// a later `=span=`, makes these asserts fail.
+    #[test]
+    fn rst_of_org_rest_pins_each_verbatim_arm() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            rst_of_org_rest("no equals here"),
+            "no equals here",
+            "plain run"
+        );
+        assert_eq!(rst_of_org_rest("=span="), "``span``", "span");
+        assert_eq!(rst_of_org_rest("==="), "``=``", "verbatim equals");
+        assert_eq!(rst_of_org_rest("=="), "==", "empty span");
+        assert_eq!(rst_of_org_rest("="), "=", "unterminated equals");
+        assert_eq!(
+            rst_of_org_rest("a = b =span="),
+            "a = b ``span``",
+            "raw equals"
+        );
+        assert_eq!(rst_of_org_rest("a=b="), "a=b=", "mid-word equals");
+        assert_eq!(rst_of_org_rest("=a ="), "=a =", "close after a space");
+    }
+
+    /// The region starts at the `Config reference` heading, keeps its
+    /// subheadings, and stops at the next heading at that level.
+    #[test]
+    fn generated_reference_lines_keep_to_the_config_reference_region() {
+        let rst = "Intro\n=====\n\n- ``ABOVE`` default 1\n\n\
+                   Config reference\n----------------\n\n- ``IN_ONE`` default 2\n\n\
+                   Sub\n~~~\n\n- ``IN_TWO`` default 3\n\n\
+                   Next\n----\n\n- ``BELOW`` default 4\n";
+        assert_eq!(
+            generated_reference_lines(rst),
+            ["- ``IN_ONE`` default 2", "- ``IN_TWO`` default 3"]
+        );
     }
 
     #[test]

@@ -638,6 +638,22 @@ fn unreadable(id: &str, err: &anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Whether an honored close grant recorded by a different seat names `issue`.
+///
+/// A `close=own` row does not count.
+/// A grant this seat recorded for itself does not count.
+#[must_use]
+pub fn has_cross_seat_close_grant(seat: &str, issue: &str) -> bool {
+    let issue = issue.trim();
+    if issue.is_empty() {
+        return false;
+    }
+    let slug = crate::canonical_seat_name(seat);
+    honored_grant_of(seat, GrantKind::Close).is_some_and(|grant| {
+        grant.via != slug && named_ids(&grant.value).iter().any(|id| id == issue)
+    })
+}
+
 /// The audited note for an honored operator push grant covering `seat` and
 /// `issue`, or `None` when no standing push grant covers that pair.
 #[must_use]

@@ -701,7 +701,9 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
-        /// Local SOCKS5 port in userspace mode, above 0.
+        /// Local SOCKS5 port in userspace mode. `0`, like an omitted flag,
+        /// falls through to the next source.
+        ///
         /// `LJOS_MESH_SOCKS_PORT` above 0, then a positive `ports.socks` in
         /// `mesh.toml`, then `1055`.
         #[arg(long, value_name = "PORT")]
@@ -6775,7 +6777,9 @@ fn main() {
             // is the status a bad invocation already uses, so a script
             // that checks the status sees the failure. Every workflow
             // warning, a passed round and a Hold included, wrote nothing
-            // and exits 1. Other labels are notes and still exit 0.
+            // and exits 1. The `ballots-unread` label, a decision `--close`
+            // whose ballot read timed out, wrote nothing and exits 1. Other
+            // labels are notes and still exit 0.
             if matches!(
                 label.label,
                 "seat-unresolved" | "seat-unlisted" | "recipient-unseen"
@@ -6784,7 +6788,7 @@ fn main() {
             {
                 std::process::exit(USAGE_STATUS);
             }
-            if label.label == "workflow-warning" {
+            if label.label == "workflow-warning" || label.label == "ballots-unread" {
                 std::process::exit(1);
             }
             return;
@@ -6838,9 +6842,12 @@ fn main() {
         let line = ljos_cli::user_fault_line(e);
         ljos_cli::say!("{line}");
         // A stall on `ljos finish` prints `FINISH_TIMEOUT_NEXT_CLI`
-        // on the line after the stall line.
+        // on the line after the stall line. A refusal that says
+        // `Nothing was written` has nothing to check on the ticket.
+        let full = format!("{e:#}");
         if ljos_cli::call_deadline::finishing()
-            && ljos_cli::call_deadline::stalled(&format!("{e:#}"))
+            && ljos_cli::call_deadline::stalled(&full)
+            && !full.contains("Nothing was written")
         {
             ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
         }

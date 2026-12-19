@@ -16219,7 +16219,7 @@ fn held_issue_read() -> Result<Option<String>> {
                 };
                 return Ok(Some(id.to_string()));
             }
-            Capture::Stall(stall) => return Err(anyhow::Error::msg(stall.line)),
+            Capture::Stall(stall) => return Err(stall_error(stall.line)),
             // A `vissue claims` that exits names no hold. The next holder is asked.
             Capture::Failed(_) => continue,
         }
@@ -40290,10 +40290,13 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
 }
 
 /// How long `deedar host`, and the whole `deedar evidence` loop, may wait
-/// in a sitting. `ljos doctor` and `ljos timeline` run the same two calls on
-/// the same bound. Both calls take it through `capture_child`.
-/// `attempt_limit` caps it by the time the sitting has left. The deed
-/// store probes in `doctor_seat_at` do not read it: they wait
+/// in a sitting.
+/// `ljos doctor`, through `host_key_habitat`, runs `deedar host`.
+/// `ljos timeline`, through `sitting_deed_rows`, runs the `deedar evidence` loop.
+/// Each runs one of the two, not both.
+/// Both calls take it through `capture_child`.
+/// `attempt_limit` caps it by the time the sitting has left.
+/// The deed store probes in `doctor_seat_at` do not read it: they wait
 /// `habitat_probe_wait`, which `LJOS_PROBE_WAIT` moves.
 const DEEDAR_SITTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -40340,7 +40343,10 @@ fn host_key_habitat() -> Habitat {
     // `capture_child` takes the deadline. `run_captured_within` wraps it in a
     // `Result`.
     // `attempt_limit` caps `DEEDAR_SITTING_WAIT` by the time the sitting has left.
-    match capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT) {
+    // `hook_timed` names the stage `run_captured_as` would use.
+    match hook_timed("exec deedar host", || {
+        capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT)
+    }) {
         Capture::Stall(stall) => {
             let line = stall.line.lines().next().unwrap_or("").trim();
             row(line, false)
@@ -47853,7 +47859,7 @@ fn graph_claimed(issue: &str) -> Result<bool> {
         std::time::Duration::from_secs(2),
     ) {
         Capture::Ready(said) => Ok(holder_of(&said.stdout).is_some()),
-        Capture::Stall(stall) => Err(anyhow::Error::msg(stall.line)),
+        Capture::Stall(stall) => Err(stall_error(stall.line)),
         // A `claimdag get` that exits is not a live claim.
         Capture::Failed(_) => Ok(false),
     }
@@ -50043,7 +50049,9 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
         }
         let slice = DEEDAR_SITTING_WAIT.saturating_sub(started.elapsed());
         let accession = accessions[index];
-        match capture_child("deedar", &["evidence", accession], None, slice) {
+        match hook_timed("exec deedar evidence", || {
+            capture_child("deedar", &["evidence", accession], None, slice)
+        }) {
             Capture::Ready(said) => {
                 if let Some(event) = deed_event(accession, &said.stdout, local_offset) {
                     events.push(event);
@@ -50092,15 +50100,18 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
 }
 
 /// Sort `events`, keep the newest `limit`, and append a stall line when set.
+/// The matched count is the real events.
+/// The returned line is that stall, so a later count can leave it out.
 fn timeline_window(
     mut events: Vec<Event>,
     stall: Option<String>,
     limit: usize,
-) -> (Vec<Event>, usize) {
+) -> (Vec<Event>, usize, Option<String>) {
     events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
     let skip = events.len().saturating_sub(limit);
     let mut shown = events[skip..].to_vec();
-    let mut matched = events.len();
+    let matched = events.len();
+    let carried = stall.clone();
     if let Some(line) = stall {
         shown.push(Event {
             days: days_of_stamp(Some(&now_local())).unwrap_or(0),
@@ -50108,12 +50119,11 @@ fn timeline_window(
             source: "deed",
             text: line,
         });
-        matched += 1;
     }
-    (shown, matched)
+    (shown, matched, carried)
 }
 
-fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)> {
+fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize, Option<String>)> {
     let v = tracker_show_json(issue)?;
     let title = v["title"].as_str().unwrap_or(issue).to_string();
     let mut events = tracker_events(&v);
@@ -50133,14 +50143,14 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         events.extend(related_memory_events(issue, &title, &listing.atoms));
     } else if let Ok(island) = packset_island(&title, false) {
         if !pack().is_ok_and(|client| client.carried()) {
-            let (shown, matched) = timeline_window(events, stall, limit);
-            return Ok((title, shown, matched));
+            let (shown, matched, stall) = timeline_window(events, stall, limit);
+            return Ok((title, shown, matched, stall));
         }
         let island_atoms = island["island"].as_array().cloned().unwrap_or_default();
         events.extend(related_memory_events(issue, &title, &island_atoms));
     }
-    let (shown, matched) = timeline_window(events, stall, limit);
-    Ok((title, shown, matched))
+    let (shown, matched, stall) = timeline_window(events, stall, limit);
+    Ok((title, shown, matched, stall))
 }
 
 /// The issue's timeline, the three stores read as one dated list, oldest
@@ -50157,7 +50167,7 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
 /// already read and adds one line naming the stall and the deeds left out.
 /// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
-    let (title, events, matched) = timeline_of(issue, limit)?;
+    let (title, events, matched, stall) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
     let events: Vec<Event> = events
         .into_iter()
@@ -50168,6 +50178,7 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
         issue,
         &title,
         matched,
+        stall.as_deref(),
         &now_local(),
         width,
     ))
@@ -50180,10 +50191,11 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
 /// The tracker not answering. A `deedar evidence` stall keeps the deed rows
 /// already read and adds one line naming the stall and the deeds left out.
 pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
-    let (title, events, matched) = timeline_of(issue, limit)?;
+    let (title, events, matched, stall) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
     let now = now_local();
     let today = days_of_stamp(Some(&now)).unwrap_or(0);
+    let shown = shown_without_stall(&events, stall.as_deref());
     let mut last: Option<i64> = None;
     let rows: Vec<Value> = events
         .into_iter()
@@ -50206,7 +50218,7 @@ pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
         serde_json::json!({
             "issue": issue,
             "title": title,
-            "shown": rows.len(),
+            "shown": shown,
             "matched": matched,
             "events": rows,
         })
@@ -50221,26 +50233,37 @@ fn gap_of(last: Option<i64>, days: i64) -> String {
     }
 }
 
+/// Real events on the page.
+/// `stall` is the line the window appended, and that row is not counted.
+fn shown_without_stall(events: &[Event], stall: Option<&str>) -> usize {
+    match stall {
+        Some(line) => events.iter().filter(|event| event.text != line).count(),
+        None => events.len(),
+    }
+}
+
 fn format_timeline(
     events: &[Event],
     issue: &str,
     title: &str,
     matched: usize,
+    stall: Option<&str>,
     now: &str,
     width: Width,
 ) -> String {
     let today = days_of_stamp(Some(now)).unwrap_or(0);
+    let shown = shown_without_stall(events, stall);
     let mut out = scan::line_with_title_for(&format!("timeline of {issue}: "), title, width);
     out.push('\n');
     out.push_str(&scan::count_line(
         "events",
-        events.len(),
+        shown,
         matched,
         "oldest first",
         width,
     ));
     out.push('\n');
-    if events.len() < matched {
+    if shown < matched {
         out.push_str(&scan::wrap_for(
             &format!("older events remain, so run `ljos timeline {issue} -n {matched}`."),
             width,
@@ -50744,7 +50767,10 @@ cited so far. The section waits 2 s, and a stall prints\n   \
         name: "timeline",
         optional: false,
         step: "`== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three\n   \
-stores. A sitting also lists up to eight memories that name the issue; `ljos timeline` without a sitting prints them all.",
+stores. A sitting also lists up to eight memories that name the issue; \
+`ljos timeline` without a sitting prints them all.\n   \
+A `deedar` call that does not answer in 2 s adds one line after the rows, \
+naming the stall and how many deeds were left out.",
     },
 ];
 
@@ -54234,14 +54260,42 @@ fn finish_graph_quiet(err: &anyhow::Error) -> bool {
 
 /// Whether `err` is a ballot read that ran out of time.
 ///
-/// This runs for every non-empty outcome. A missing binary stays a real
-/// failure. Any `timed out` text counts as a timeout.
+/// A missing binary stays a real failure.
+/// A call that the deadline stopped counts.
+/// The line `vissue timed out` counts.
+/// A `vissue` error whose text says `connection timed out` does not.
 fn ballot_read_timed_out(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     if text.contains("not on PATH") || text.contains("not on path") {
         return false;
     }
-    call_deadline::stalled(&text) || text.contains("timed out")
+    call_deadline::stalled(&text) || text.contains("vissue timed out")
+}
+
+/// The learn line for a ballot read that ran out of time.
+///
+/// A call-cap stall on a close says the read ran out of time.
+/// The same stall while the ticket stays open also says the ballots were not read.
+/// A `vissue timed out` line keeps that older sentence.
+fn outcome_timeout_line(issue: &str, option: &str, err: &anyhow::Error, close: bool) -> String {
+    let text = format!("{err:#}");
+    let real = call_deadline::stalled(&text);
+    if real && close {
+        format!(
+            "finish: the sitting on {issue} ended; reading its ballots ran out of time, \
+             `ljos learn {issue} --outcome {option}` retries\n"
+        )
+    } else if real {
+        format!(
+            "finish: the sitting on {issue} ended; reading its ballots ran out of time, \
+             the ballots were not read, `ljos learn {issue} --outcome {option}` retries\n"
+        )
+    } else {
+        format!(
+            "finish: the sitting on {issue} ended; the ballots were not read, \
+             `ljos learn {issue} --outcome {option}` retries\n"
+        )
+    }
 }
 
 /// Stamp the tracker and leave the claim graph for a later call.
@@ -55846,9 +55900,56 @@ fn verify_optional_deed(issue: &str, card: &Value) -> Result<Option<String>> {
     verify_cited_deed(issue, card).map(Some)
 }
 
+/// The decision `--close` ballot read when nobody is present and no
+/// cross-seat close grant names this ticket.
+///
+/// `Ok(None)` means that read was skipped.
+/// `Ok(Some(rows))` means at least two ballots were counted.
+/// A stalled read is `ballots-unread`.
+/// A read that failed for another reason is returned, and nothing is written.
+/// Fewer than two ballots is `panel-incomplete`.
+fn decision_close_ballots(issue: &str) -> Result<Option<Vec<Value>>> {
+    if person_present() || seat_roster::has_cross_seat_close_grant(&seat_name(), issue) {
+        return Ok(None);
+    }
+    let read = {
+        let _returns = BallotReadReturns::enter();
+        raw_ballot_rows(issue)
+    };
+    match read {
+        Err(err) if ballot_read_timed_out(&err) => Err(policy_label::labelled(
+            "ballots-unread",
+            format!("finish: the ballots on {issue} were not read. Nothing was closed"),
+        )),
+        Err(err) => Err(err.context(format!(
+            "finish: reading the ballots on {issue} failed: the ballots could not be read. \
+             Nothing was written"
+        ))),
+        Ok(rows) => {
+            let counted = panel_gate::counted_ballots(issue, &rows);
+            if counted.len() < 2 {
+                let ballots = counted.len();
+                Err(policy_label::labelled(
+                    "panel-incomplete",
+                    format!(
+                        "finish: {issue} is a decision and holds {ballots} ballot{}; run the panel \
+                         (`ljos panel {issue}`), have each persona cast \
+                         `ljos vote {issue} --for OPTION --expect OPTION --as NAME`, \
+                         then `ljos consensus {issue}`. \
+                         A person closes it after the panel passes. \
+                         Nothing was written",
+                        if ballots == 1 { "" } else { "s" }
+                    ),
+                ))
+            } else {
+                Ok(Some(counted))
+            }
+        }
+    }
+}
+
 /// Verify settled non-blocking consensus meeting quorum on `issue`.
 fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
-    let quorum = close_quorum(card);
     let (ballots, personas) = cite_ballots(issue).map_err(|why| {
         policy_label::labelled(
             "close-unverified",
@@ -55857,7 +55958,23 @@ fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Resu
             ),
         )
     })?;
-    let votes = seat_ballots(&ballots, &personas);
+    close_from_ballots(issue, card, closing_seat, &ballots, &personas)
+}
+
+/// [`verify_close_consensus`] for ballots already read.
+///
+/// A split is refused for every caller, including a decision close that
+/// already counted two ballots when nobody is present and no cross-seat
+/// close grant names the ticket.
+fn close_from_ballots(
+    issue: &str,
+    card: &Value,
+    closing_seat: &str,
+    ballots: &[Value],
+    personas: &std::collections::BTreeSet<String>,
+) -> Result<SeatDecision> {
+    let quorum = close_quorum(card);
+    let votes = seat_ballots(ballots, personas);
     if votes.is_empty() {
         return Err(policy_label::labelled(
             "close-unverified",
@@ -56038,7 +56155,13 @@ pub fn finish(
             verify_cancel_ballots(issue)?;
             None
         } else {
-            match workflow_status(issue, Width::FIXED) {
+            let workflow = {
+                // A panel-child `vissue vote ID --json` returns when the call runs out of time.
+                // A `vissue children` read under the same guard still stops the process.
+                let _returns = BallotReadReturns::enter();
+                workflow_status(issue, Width::FIXED)
+            };
+            match workflow {
                 Ok(Some(s)) => {
                     if let Some(why) = workflow_close_refusal(&s) {
                         return Err(policy_label::labelled("workflow-warning", why));
@@ -56061,7 +56184,16 @@ pub fn finish(
                         return Err(policy_label::labelled("children-open", why));
                     }
                     if is_decision(&card) {
-                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
+                        let decision = match decision_close_ballots(issue)? {
+                            Some(rows) => close_from_ballots(
+                                issue,
+                                &card,
+                                &closing_seat,
+                                &rows,
+                                &std::collections::BTreeSet::new(),
+                            )?,
+                            None => verify_close_consensus(issue, &card, &closing_seat)?,
+                        };
                         let verified_deed = verify_optional_deed(issue, &card)?;
                         Some(match verified_deed {
                             Some(acc) => format!(
@@ -56303,15 +56435,18 @@ pub fn finish(
         }
     }
     if let Some(option) = outcome.map(str::trim).filter(|o| !o.is_empty()) {
-        // A `raw_ballot_json` read that runs out of time appends the
-        // `ljos learn` line on a close and when the ticket stays open.
-        // The added line says the ballots were not read and names
-        // `ljos learn ISSUE --outcome OPTION`.
-        let said = match raw_ballot_json(issue) {
+        // A ballot read that runs out of time appends the learn line.
+        // A call-cap stall on a close says the read ran out of time.
+        // The same stall while the ticket stays open also says the ballots were not read.
+        // A `vissue timed out` line keeps that older sentence.
+        // Fewer than two ballots keeps its own line.
+        let read = {
+            let _returns = BallotReadReturns::enter();
+            raw_ballot_json(issue)
+        };
+        let said = match read {
             Err(err) if ballot_read_timed_out(&err) => {
-                out.push_str(&format!(
-                    "finish: the sitting on {issue} ended; the ballots were not read, `ljos learn {issue} --outcome {option}` retries\n"
-                ));
+                out.push_str(&outcome_timeout_line(issue, option, &err, close));
                 // A stored `vissue timed out` would make the next
                 // `bounded_output` return without running git.
                 // A spent `wall_left()` returns `git timed out` when the
@@ -56323,7 +56458,7 @@ pub fn finish(
                 tool_bound::clear_failure();
                 None
             }
-            read => Some(read.with_context(|| {
+            other => Some(other.with_context(|| {
                 format!("finish: the sitting on {issue} ended; reading its ballots failed, `ljos learn {issue} --outcome {option}` retries")
             })?),
         };
@@ -68497,7 +68632,7 @@ fn settle_read_back(
             } else {
                 limit.clock
             };
-            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+            let exit_cli = cli_exits_on_stall(&line, requested, limit.clock, "vissue", args);
             Some(settle_stall(
                 ChildStall { line, clock },
                 tool_spent,
@@ -69477,6 +69612,27 @@ pub(crate) struct ChildStall {
     pub clock: FiredClock,
 }
 
+/// A deadline or call-cap stop, carried as the error's type.
+///
+/// `Display` is the stall line. A missing `vissue`, and a `vissue` failure
+/// whose text says `timed out`, are not this error.
+#[derive(Debug)]
+struct CallStall {
+    line: String,
+}
+
+impl std::fmt::Display for CallStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
+    }
+}
+
+impl std::error::Error for CallStall {}
+
+fn stall_error(line: String) -> anyhow::Error {
+    anyhow::Error::new(CallStall { line })
+}
+
 /// What [`capture_child`] ended as.
 ///
 /// A stall is its own variant, so a caller matches it.
@@ -69492,7 +69648,7 @@ impl Capture {
     fn into_result(self) -> Result<Said> {
         match self {
             Capture::Ready(said) => Ok(said),
-            Capture::Stall(stall) => Err(anyhow::Error::msg(stall.line)),
+            Capture::Stall(stall) => Err(stall_error(stall.line)),
             Capture::Failed(err) => Err(err),
         }
     }
@@ -69614,6 +69770,9 @@ fn tool_bound_is_spent() -> bool {
 /// A thread wall that has run out, with no tool bound, passes `exit_cli`
 /// false, so the stall returns to the caller. [`cli_exits_on_stall`] says
 /// which call cap stalls inside a wall still exit.
+/// The caller passes `exit_cli` false for a capped `vissue vote ID --json`
+/// read while [`BallotReadReturns`] is active.
+/// A line that says the tracker or the note was not written still exits.
 /// `tool_bound::mark_failed` runs when `tool_spent` is set.
 fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture {
     if tool_spent {
@@ -69635,12 +69794,23 @@ fn settle_stall(stall: ChildStall, tool_spent: bool, exit_cli: bool) -> Capture 
 /// longer than the wall left as the last attempt started.
 /// Inside any other wall, a call cap stall exits only when a whole cap is
 /// still left on that wall.
+/// A capped `vissue vote ID --json` read returns the stall while
+/// [`BallotReadReturns`] is active.
+/// A capped `vissue show` or `vissue children` read under that guard still exits.
+/// The phrases `the tracker was not written` and `the note was not written`
+/// still exit.
 /// A thread wall also skips the retry when `wall_left` is shorter than the
 /// wait, the minimum of the caller deadline and the call cap.
 /// For `run_captured` the request is `CAPTURE_DEADLINE` (180 s).
 /// The wait is the call cap when that cap is at most 180 s, and 180 s otherwise.
 /// With no wall and no tool bound, this exit sees the first attempt's line.
-fn cli_exits_on_stall(line: &str, requested: std::time::Duration, clock: FiredClock) -> bool {
+fn cli_exits_on_stall(
+    line: &str,
+    requested: std::time::Duration,
+    clock: FiredClock,
+    bin: &str,
+    args: &[impl AsRef<str>],
+) -> bool {
     if tool_bound::armed() {
         return false;
     }
@@ -69659,10 +69829,59 @@ fn cli_exits_on_stall(line: &str, requested: std::time::Duration, clock: FiredCl
     // sitting's claim wall, keeps the stall unless a whole cap is left.
     let finish_wall =
         WALL_DEADLINE.with(|cell| cell.get().is_some_and(|(_, name)| name == FINISH_WALL));
-    if finish_wall {
-        return requested >= cap && clock == FiredClock::Child;
+    let exit = if finish_wall {
+        requested >= cap && clock == FiredClock::Child
+    } else {
+        requested >= cap && wall_left().is_none_or(|left| left >= cap)
+    };
+    if exit && ballot_read_returns() && vote_json_read(bin, args) {
+        return false;
     }
-    requested >= cap && wall_left().is_none_or(|left| left >= cap)
+    exit
+}
+
+thread_local! {
+    static BALLOT_READ_RETURNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this guard is active, a capped `vissue vote ID --json` read
+/// returns the stall line to its caller.
+///
+/// `ljos finish` sets the guard around the decision `--close` read.
+/// It also covers the workflow parent's panel-child read on `--close`.
+/// It also covers the `--outcome` read.
+/// A stall line that says `the tracker was not written` still stops the process.
+/// A stall line that says `the note was not written` still stops the process.
+/// Every other caller still stops on a capped stall.
+#[must_use = "the ballot read returns only while this guard is active"]
+struct BallotReadReturns {
+    prev: bool,
+}
+
+impl BallotReadReturns {
+    fn enter() -> Self {
+        let prev = BALLOT_READ_RETURNS.with(|cell| cell.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for BallotReadReturns {
+    fn drop(&mut self) {
+        BALLOT_READ_RETURNS.with(|cell| cell.set(self.prev));
+    }
+}
+
+fn ballot_read_returns() -> bool {
+    BALLOT_READ_RETURNS.with(|cell| cell.get())
+}
+
+/// `vissue vote ID --json`, the finish ballot read.
+///
+/// A `vissue show` or `vissue children` call is not this read.
+fn vote_json_read(bin: &str, args: &[impl AsRef<str>]) -> bool {
+    bin == "vissue"
+        && args.first().is_some_and(|arg| arg.as_ref() == "vote")
+        && args.iter().any(|arg| arg.as_ref() == "--json")
 }
 
 /// [`run_captured_as`] that stops the child at `deadline`. Stdout and
@@ -69940,7 +70159,7 @@ fn capture_child(
                 } else {
                     limit.clock
                 };
-                let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+                let exit_cli = cli_exits_on_stall(&line, requested, limit.clock, bin, args);
                 if bin == "claimdag" && !exit_cli {
                     GRAPH_STALL_RETURNED.with(|cell| cell.set(true));
                 }
@@ -70052,6 +70271,8 @@ fn capture_child(
                     };
                     // A tracker write that did not land exits on the CLI, before
                     // any id is printed. An armed tool bound returns the stall.
+                    // A capped `vissue vote ID --json` read returns the stall
+                    // while `BallotReadReturns` is active.
                     // The bound is read again here: a wait that started with
                     // time left can reach zero before the child is reaped.
                     let tool_spent = tool_bound_is_spent();
@@ -70060,7 +70281,7 @@ fn capture_child(
                     } else {
                         limit.clock
                     };
-                    let exit_cli = cli_exits_on_stall(&line, requested, limit.clock);
+                    let exit_cli = cli_exits_on_stall(&line, requested, limit.clock, bin, args);
                     if bin == "claimdag" && !exit_cli {
                         GRAPH_STALL_RETURNED.with(|cell| cell.set(true));
                     }
@@ -75945,25 +76166,25 @@ mod tests {
         let thirty = std::time::Duration::from_secs(30);
         let finish = {
             let _wall = arm_wall_budget_for(two, FINISH_WALL);
-            cli_exits_on_stall(line, asked, FiredClock::Child)
+            cli_exits_on_stall(line, asked, FiredClock::Child, "claimdag", &["get"])
         };
         let finish_spent = {
             let _wall = arm_wall_budget_for(two, FINISH_WALL);
-            cli_exits_on_stall(line, asked, FiredClock::Spent)
+            cli_exits_on_stall(line, asked, FiredClock::Spent, "claimdag", &["get"])
         };
         let claim = {
             let _wall = arm_wall_budget_for(two, "claim wall budget");
-            cli_exits_on_stall(line, asked, FiredClock::Child)
+            cli_exits_on_stall(line, asked, FiredClock::Child, "claimdag", &["get"])
         };
         let claim_roomy = {
             let _wall = arm_wall_budget_for(thirty, "claim wall budget");
-            cli_exits_on_stall(line, asked, FiredClock::Child)
+            cli_exits_on_stall(line, asked, FiredClock::Child, "claimdag", &["get"])
         };
         let sitting: Vec<bool> = ["sitting wall budget", "sitting claim wall budget"]
             .into_iter()
             .map(|name| {
                 let _wall = arm_wall_budget_for(two, name);
-                cli_exits_on_stall(line, asked, FiredClock::Child)
+                cli_exits_on_stall(line, asked, FiredClock::Child, "claimdag", &["get"])
             })
             .collect();
         std::env::remove_var("LJOS_CALL_TIMEOUT");
@@ -119756,6 +119977,7 @@ mod claim_chunks_tests {
             "ljos-633g",
             title,
             0,
+            None,
             "2026-11-15",
             crate::output_wrap::Width::FIXED,
         );

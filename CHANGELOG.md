@@ -41,6 +41,14 @@ European Environment for Scientific Software Installations (EESSI).
   `config_diag` with bounded timeouts and `--includes` support, and
   guard `ljos-hud` against non-finite anchors, non-finite weights, and
   out-of-range edge indices.
+- Bound `ljos finish` ballot reads (`decision --close`, workflow parent
+  panel checks, and `--outcome`) with call deadlines, refuse unattended
+  decision closes when fewer than two ballots or a split exist or when
+  ballot reads time out (`ballots-unread`), keep `ljos timeline` stall
+  lines out of `shown N of M`, and document `LJOS_MESH_*` defaults and
+  `--socks-port 0` fallthrough.
+- Shard CI workspace tests (`lib`, `runner`, `rest`) via
+  `scripts/test-shard.sh` with `--check` coverage enforcement.
 
 
 ## 1.3.2 (2026-12-17)
