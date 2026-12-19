@@ -17364,8 +17364,8 @@ pub fn busy_fallback_reading(wait_secs: u64) -> String {
          /v1/search took longer than LJOS_SEARCH_BUSY_WAIT ({wait_secs} seconds; 2 \
          when unset) or the 3 second warm budget, whichever is longer. Set \
          LJOS_SEARCH_BUSY_WAIT to a larger whole number of seconds to wait longer. \
-         PACKSET_EMBED_QUERY_WAIT_MS sets how long packsetd's embed encoder \
-         waits on a search; that setting exists on packset develop and is \
+         PACKSET_EMBED_QUERY_WAIT_MS sets how long a search on packsetd waits \
+         for its embed encoder; that setting exists on packset develop and is \
          not yet in a release."
     )
 }
