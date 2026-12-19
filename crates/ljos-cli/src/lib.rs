@@ -40199,18 +40199,19 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How long `deedar host`, and the whole `deedar evidence` loop, may wait
-/// in a sitting.
+/// How long `deedar host`, and the whole `deedar evidence` loop, may wait.
 /// `ljos doctor`, through `host_key_habitat`, runs `deedar host`.
-/// `ljos timeline`, through `sitting_deed_rows`, runs the `deedar evidence` loop.
-/// Each runs one of the two, not both.
+/// `ljos timeline`, through `sitting_deed_rows`, runs the
+/// `deedar evidence` loop.
+/// A sitting runs both, doctor first and then timeline, each call on
+/// this wait.
 /// Both calls take it through `capture_child`.
 /// `attempt_limit` caps it by the time the sitting has left.
 /// The deed store probes in `doctor_seat_at` do not read it: they wait
 /// `habitat_probe_wait`, which `LJOS_PROBE_WAIT` moves.
-const DEEDAR_SITTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const DEEDAR_CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The host key row. A 32-byte key asks `deedar host` on `DEEDAR_SITTING_WAIT`.
+/// The host key row. A 32-byte key asks `deedar host` on `DEEDAR_CALL_WAIT`.
 /// A stall is named on the row. The row carries `is not a signer` when
 /// `deedar host` says that. Any other refusal stays off the row, and the
 /// key file is still the signing key.
@@ -40252,10 +40253,10 @@ fn host_key_habitat() -> Habitat {
     };
     // `capture_child` takes the deadline. `run_captured_within` wraps it in a
     // `Result`.
-    // `attempt_limit` caps `DEEDAR_SITTING_WAIT` by the time the sitting has left.
+    // `attempt_limit` caps `DEEDAR_CALL_WAIT` by the time the sitting has left.
     // `hook_timed` names the stage `run_captured_as` would use.
     match hook_timed("exec deedar host", || {
-        capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT)
+        capture_child("deedar", &["host"], None, DEEDAR_CALL_WAIT)
     }) {
         Capture::Stall(stall) => {
             let line = stall.line.lines().next().unwrap_or("").trim();
@@ -49658,7 +49659,7 @@ fn deeds_left_line(stall: &str, left: usize) -> String {
 
 /// Deed rows for one issue.
 ///
-/// `DEEDAR_SITTING_WAIT` is one deadline for the whole loop. Each call is
+/// `DEEDAR_CALL_WAIT` is one deadline for the whole loop. Each call is
 /// `capture_child`, which `run_captured_within` wraps in a `Result`, and
 /// `attempt_limit` caps that slice by the time the sitting has left.
 /// A stall stops the loop. Rows already read stay, and one line names
@@ -49668,10 +49669,10 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
     let mut events = Vec::new();
     let mut index = 0;
     while index < accessions.len() {
-        if started.elapsed() >= DEEDAR_SITTING_WAIT {
+        if started.elapsed() >= DEEDAR_CALL_WAIT {
             break;
         }
-        let slice = DEEDAR_SITTING_WAIT.saturating_sub(started.elapsed());
+        let slice = DEEDAR_CALL_WAIT.saturating_sub(started.elapsed());
         let accession = accessions[index];
         match hook_timed("exec deedar evidence", || {
             capture_child("deedar", &["evidence", accession], None, slice)
@@ -49686,28 +49687,24 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
                 let left = accessions.len() - index;
                 // A child-stall line is `stall_line` on the wait
                 // `capture_child` used. `as_secs` prints `1s` when
-                // that wait is `DEEDAR_SITTING_WAIT` short a few
+                // that wait is `DEEDAR_CALL_WAIT` short a few
                 // milliseconds. Name the full wait only when
                 // `started.elapsed()` has reached it and less than
                 // half a second was already spent. Otherwise keep
                 // the line `capture_child` wrote.
-                let spent = DEEDAR_SITTING_WAIT.saturating_sub(slice);
+                let spent = DEEDAR_CALL_WAIT.saturating_sub(slice);
                 let line = if call_deadline::stalled(&stall.line)
-                    && started.elapsed() >= DEEDAR_SITTING_WAIT
+                    && started.elapsed() >= DEEDAR_CALL_WAIT
                     && spent < std::time::Duration::from_millis(500)
                 {
-                    call_deadline::stall_line(
-                        "deedar",
-                        &["evidence", accession],
-                        DEEDAR_SITTING_WAIT,
-                    )
+                    call_deadline::stall_line("deedar", &["evidence", accession], DEEDAR_CALL_WAIT)
                 } else {
                     stall.line
                 };
                 return (events, Some(deeds_left_line(&line, left)));
             }
             // The loop asks the next deed after a refused `deedar evidence`,
-            // inside the same `DEEDAR_SITTING_WAIT`.
+            // inside the same `DEEDAR_CALL_WAIT`.
             Capture::Failed(_) => index += 1,
         }
     }
@@ -49715,11 +49712,8 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
     if left == 0 {
         return (events, None);
     }
-    let line = call_deadline::stall_line(
-        "deedar",
-        &["evidence", accessions[index]],
-        DEEDAR_SITTING_WAIT,
-    );
+    let line =
+        call_deadline::stall_line("deedar", &["evidence", accessions[index]], DEEDAR_CALL_WAIT);
     (events, Some(deeds_left_line(&line, left)))
 }
 
@@ -52351,7 +52345,7 @@ pub const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::fro
 /// `--version` probe is joined, so its 2 s follows the 400 ms.
 ///
 /// `deedar host` and a cited deed's `deedar evidence` go through
-/// `capture_child` with `DEEDAR_SITTING_WAIT`. `attempt_limit` caps
+/// `capture_child` with `DEEDAR_CALL_WAIT`. `attempt_limit` caps
 /// each wait by the time the sitting has left. `deedar host` runs
 /// when a signing key is present. `== timeline` reads the tracker in
 /// this process. `deedar evidence` runs after `== recall`.

@@ -1139,3 +1139,44 @@ esac
         "{decision}"
     );
 }
+
+/// Process-state reader for a prompt that only reads the server text.
+fn process_lock() -> ljos_test_boot::EnvReadGuard {
+    ljos_test_boot::env_read_lock()
+}
+
+/// Step 7 of `start_a_sitting` names the deedar stall after the timeline rows.
+#[test]
+fn the_sitting_prompt_names_the_deedar_stall_under_timeline() {
+    let _process = process_lock();
+    let mut session = Session::open(&[("LJOS_MCP_TOOLS", "all")]);
+    let prompt = session.request(
+        "prompts/get",
+        serde_json::json!({"name": "start_a_sitting", "arguments": {}}),
+    );
+    let text = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    let timeline = text.find("7. `ljos_timeline`").expect("timeline step");
+    let next = text[timeline..]
+        .find("8. `ljos_claim`")
+        .map(|at| timeline + at)
+        .expect("claim step");
+    let step = &text[timeline..next];
+    assert!(
+        step.contains("A `deedar` call that does not answer in 2 s"),
+        "stall wait missing:\n{step}"
+    );
+    assert!(
+        step.contains("adds one line after"),
+        "stall line missing:\n{step}"
+    );
+    assert!(
+        step.contains("naming the stall and how many deeds were left out"),
+        "left-out count missing:\n{step}"
+    );
+    assert!(
+        step.contains("not counted in `shown N of M`"),
+        "shown count missing:\n{step}"
+    );
+}

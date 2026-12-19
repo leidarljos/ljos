@@ -4924,6 +4924,9 @@ impl LjosServer {
                 copies the full body before recall; a panel is refused until one is bound.\n\
              6. `ljos_recall` on the node. What it stands on and what it cited.\n\
              7. `ljos_timeline` the last twelve dated events across the stores.\n\
+                A `deedar` call that does not answer in 2 s adds one line after\n\
+                the rows, naming the stall and how many deeds were left out\n\
+                (not counted in `shown N of M`).\n\
                 The sitting then prints `== reclaim`, before `== claim`: claims\n\
                 quiet longer than the lease go back to ready when their\n\
                 conversation is gone.\n\
