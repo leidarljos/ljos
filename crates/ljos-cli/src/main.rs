@@ -1326,7 +1326,11 @@ enum Cmd {
     /// printed on that empty page. A ticket is included when its title, body
     /// or notes cover the query. A title that shares only one common word
     /// with a longer query is left out. A distinctive word, or two shared
-    /// words, still matches. The notes band needs every query term. An exact
+    /// words, still matches. The notes band needs every query term in one
+    /// body, one logbook entry, or one drawer, or in the title plus that
+    /// unit. Words scattered across separate notes are not a notes match.
+    /// A notes-band ticket from another seat ranks behind this seat's rows
+    /// and behind a memory or a title match. An exact
     /// or near title leads and is ordered by project only, while the encoder
     /// is loading and after, so the equal-coverage keys apply to every other
     /// row. When the tracker orders the page, every other row is ordered by
@@ -1417,6 +1421,13 @@ enum Cmd {
     /// prints the `not running` line, and exits 0. A pack that stays busy
     /// ranks by words and prints the `busy` line. When no words match on a
     /// busy pack, the command exits 1.
+    /// A warm `/v1/search` waits at most 3 seconds, or `LJOS_SEARCH_BUSY_WAIT` when that is a longer whole number of seconds.
+    /// The word fallback also runs when packsetd sheds the read, or when `/v1/search` exceeds `LJOS_SEARCH_BUSY_WAIT` or that 3 second warm budget, whichever is longer.
+    /// Set `LJOS_SEARCH_BUSY_WAIT` to a larger whole number of seconds to wait longer.
+    /// `PACKSET_EMBED_QUERY_WAIT_MS` sets how long packsetd's embed encoder waits on a
+    /// search; that setting exists on packset `develop` and is not yet in a release.
+    /// `--explain` names that wait when the search fell back as busy.
+    /// `--mine` keeps this seat's lessons and tickets and leaves another seat's rows out, before the limit.
     #[command(after_help = "Example: `ljos search \"lexical default\"`")]
     Search {
         /// Words to look for.
@@ -1473,8 +1484,11 @@ enum Cmd {
         /// An unknown name exits 1 and names the projects.
         #[arg(short = 'p', long, value_name = "PROJECT")]
         project: Option<String>,
+        /// Only this seat's lessons and tickets. Another seat's rows are left out, before the limit.
+        #[arg(long)]
+        mine: bool,
         /// Search the text of long notes instead of memory. Pages changed since the local index last read them are read again first.
-        #[arg(long, conflicts_with_all = ["json", "porcelain", "rerank", "as_of", "valid_at", "explain", "source_machine", "source_seat", "import_id", "attempts", "project"])]
+        #[arg(long, conflicts_with_all = ["json", "porcelain", "rerank", "as_of", "valid_at", "explain", "source_machine", "source_seat", "import_id", "attempts", "project", "mine"])]
         long: bool,
     },
     /// List memories that contradict each other.
@@ -9220,6 +9234,7 @@ fn run_command() -> Result<()> {
             attempts,
             min_score,
             project,
+            mine,
             long,
         } => {
             if long {
@@ -9405,6 +9420,9 @@ fn run_command() -> Result<()> {
                 rerun_flags.push("--min-score".to_string());
                 rerun_flags.push(min_score.to_string());
             }
+            if mine {
+                rerun_flags.push("--mine".to_string());
+            }
             if !dated || filter.active() {
                 ljos_cli::memory_port::merge_search(
                     &mut hits,
@@ -9454,6 +9472,10 @@ fn run_command() -> Result<()> {
             ljos_cli::conceal_search_noise(&mut hits, attempts);
             if let Some(project) = project.as_deref() {
                 ljos_cli::keep_project(&mut hits, project);
+            }
+            if mine {
+                let seat = ljos_cli::seat_name();
+                hits.retain(|hit| ljos_cli::other_seat(&hit.entities, &seat).is_none());
             }
             let floor_emptied =
                 ljos_cli::word_rank::apply_relevance_floor(&mut hits, &asked, min_score);
@@ -9564,6 +9586,17 @@ fn run_command() -> Result<()> {
                     ));
                     ljos_cli::emit_raw!("{page}");
                 }
+            }
+            if explain && busy_words && !json && !porcelain {
+                let wait = ljos_cli::search_busy_wait().as_secs();
+                let mut page = ljos_cli::scan::wrap_for(
+                    &ljos_cli::busy_fallback_reading(wait),
+                    Width::stdout(),
+                );
+                if !page.ends_with('\n') {
+                    page.push('\n');
+                }
+                ljos_cli::emit_raw!("{}", ljos_cli::scan::for_reader(&page, human_color()));
             }
             if busy_miss {
                 std::process::exit(1);

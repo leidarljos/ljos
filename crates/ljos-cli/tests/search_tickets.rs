@@ -47,6 +47,13 @@ impl Seat {
     }
 
     fn open_with(warm: bool, issues: &str) -> Self {
+        let lesson = format!(
+            r#"{{"hits":[{{"id":"lesson-1","kind":"lesson","text":"{LESSON}","score":0.4,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:alice"],"ballots":1,"of":1}}],"rank":"relevance"}}"#
+        );
+        Self::open_lesson(warm, issues, lesson)
+    }
+
+    fn open_lesson(warm: bool, issues: &str, lesson: String) -> Self {
         let root = tempfile::tempdir().unwrap().keep();
         for sub in [
             "home/.config/ljos",
@@ -70,7 +77,7 @@ impl Seat {
         std::fs::write(root.join("tracker/Software/Software/issues.org"), issues).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || serve(listener, warm));
+        thread::spawn(move || serve(listener, warm, lesson));
         Self {
             root,
             url: format!("http://127.0.0.1:{port}"),
@@ -127,15 +134,12 @@ impl Seat {
     }
 }
 
-fn serve(listener: TcpListener, warm: bool) {
+fn serve(listener: TcpListener, warm: bool, lesson: String) {
     let status = if warm {
         r#"{"embedder":{"available":true,"answering":true,"enabled":true},"search":{"ranks":["fused","relevance"]}}"#
     } else {
         r#"{"embedder":{"available":true,"answering":null,"enabled":true},"search":{"ranks":["fused","relevance"]}}"#
     };
-    let lesson = format!(
-        r#"{{"hits":[{{"id":"lesson-1","kind":"lesson","text":"{LESSON}","score":0.4,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:alice"],"ballots":1,"of":1}}],"rank":"relevance"}}"#
-    );
     for conn in listener.incoming().flatten() {
         let status = status.to_string();
         let lesson = lesson.clone();
@@ -677,3 +681,100 @@ const MISSES: &[(&str, &str)] = &[
         "Nothing matched \"xylophone quadrature\". A shorter search would miss too. Try\nstoring a lesson in your own words, such as:\nljos remember \"LESSON\"\n",
     ),
 ];
+
+const MINE_ISSUES: &str = "\
+#+TITLE: Software issues
+#+VISSUE: 1
+#+CATEGORY: Software
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED
+
+* TODO [#B] Relay approval tag alice
+:PROPERTIES:
+:ID:         alice-ticket
+:CREATED:    [2026-11-01 Sat]
+:END:
+:LOGBOOK:
+- Note: \"filed by alice\" [2026-11-02 Sun 10:00]
+:END:
+
+* TODO [#B] Relay approval tag bao
+:PROPERTIES:
+:ID:         bao-ticket
+:CREATED:    [2026-11-01 Sat]
+:END:
+:LOGBOOK:
+- Note: \"filed by bao\" [2026-11-02 Sun 10:00]
+:END:
+";
+
+fn ids_of(out: &Output) -> Vec<String> {
+    let said = text(out);
+    assert!(out.status.success(), "{said}");
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("{err}\n{said}"));
+    doc["hits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hits\n{said}"))
+        .iter()
+        .filter_map(|hit| hit["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// `--mine` keeps this seat's lesson and ticket and leaves the other seat out.
+#[test]
+fn mine_keeps_this_seats_rows() {
+    let _env_read = ljos_test_boot::env_read_lock();
+    let lesson = r#"{"hits":[
+        {"id":"al","kind":"lesson","text":"relay approval tag for alice","score":0.4,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:alice"],"ballots":1,"of":1},
+        {"id":"bo","kind":"lesson","text":"relay approval tag for bao","score":0.95,"ts":"2026-11-01T00:00:00.000Z","entities":["seat:bao"],"ballots":1,"of":1}
+    ],"rank":"relevance"}"#;
+    let seat = Seat::open_lesson(true, MINE_ISSUES, lesson.to_string());
+    let args = [
+        "search",
+        "--json",
+        "--min-score",
+        "0",
+        "relay",
+        "approval",
+        "tag",
+    ];
+    let all = ids_of(&seat.search(&args));
+    for id in ["al", "bo", "alice-ticket", "bao-ticket"] {
+        assert!(all.iter().any(|have| have == id), "{id} missing: {all:?}");
+    }
+    let mine = ids_of(&seat.search(&[
+        "search",
+        "--json",
+        "--mine",
+        "--min-score",
+        "0",
+        "relay",
+        "approval",
+        "tag",
+    ]));
+    assert!(mine.iter().any(|id| id == "al"), "{mine:?}");
+    assert!(mine.iter().any(|id| id == "alice-ticket"), "{mine:?}");
+    assert!(
+        mine.iter().all(|id| id != "bo" && id != "bao-ticket"),
+        "{mine:?}"
+    );
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let help = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["search", "--help"])
+        .env("LJOS_OFF", "1")
+        .env("LJOS_HOOKD", "off")
+        .output()
+        .unwrap();
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help.status.success(), "{help_text}");
+    assert!(help_text.contains("--mine"), "{help_text}");
+    assert!(help_text.contains("LJOS_SEARCH_BUSY_WAIT"), "{help_text}");
+    assert!(
+        help_text.contains("PACKSET_EMBED_QUERY_WAIT_MS"),
+        "{help_text}"
+    );
+}

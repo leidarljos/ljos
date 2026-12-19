@@ -598,3 +598,26 @@ fn a_busy_pack_with_a_word_match_prints_one_line() {
     );
     assert!(!quiet_out.contains(BUSY), "{quiet_out}");
 }
+
+/// `--explain` names the wait when the word page is the busy fallback.
+/// The stderr line stays the one busy sentence.
+#[test]
+fn explain_on_a_busy_fallback_names_the_wait() {
+    let _env_read = ljos_test_boot::env_read_lock();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::create_dir_all(home.join(".local/state")).unwrap();
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    let url = serve_lesson();
+    let out = search_fast(&url, &home, &["search", "--explain", "kiln door"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let text = format!("{stdout}{stderr}");
+    assert!(out.status.success(), "{text}");
+    assert_eq!(stderr, format!("{BUSY}\n"), "{text}");
+    assert!(stdout.contains(LESSON), "{text}");
+    assert!(stdout.contains("LJOS_SEARCH_BUSY_WAIT"), "{text}");
+    assert!(stdout.contains("PACKSET_EMBED_QUERY_WAIT_MS"), "{text}");
+    assert!(stdout.contains("3 second"), "{text}");
+}

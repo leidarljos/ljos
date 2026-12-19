@@ -17353,6 +17353,23 @@ pub const PACK_OFF_REASON: &str = "packs turned off";
 /// ran out. The line is [`degraded::BUSY_LINE`].
 pub const MEMORY_SEARCH_BUSY_REASON: &str = "memory search was busy";
 
+/// Why a search ranked by words after the pack stayed busy, for `--explain`.
+///
+/// `wait_secs` is [`search_busy_wait`] in whole seconds. The stderr line
+/// stays [`degraded::BUSY_LINE`].
+#[must_use]
+pub fn busy_fallback_reading(wait_secs: u64) -> String {
+    format!(
+        "The search ranked by words because packsetd was busy, shed the read, or \
+         /v1/search took longer than LJOS_SEARCH_BUSY_WAIT ({wait_secs} seconds; 2 \
+         when unset) or the 3 second warm budget, whichever is longer. Set \
+         LJOS_SEARCH_BUSY_WAIT to a larger whole number of seconds to wait longer. \
+         PACKSET_EMBED_QUERY_WAIT_MS sets how long packsetd's embed encoder \
+         waits on a search; that setting exists on packset develop and is \
+         not yet in a release."
+    )
+}
+
 /// The ranking reason when the pack has not opened and the warm-up budget
 /// ran out. The line is [`degraded::STARTING_LINE`].
 pub const MEMORY_STARTING_REASON: &str = "memory is still starting";
@@ -18264,11 +18281,13 @@ fn search_direct(query: &str, limit: u32) -> Result<Vec<Hit>> {
             }
         }
     }
-    // One request stays inside the short search budget even when the
-    // command clock is longer. A silent accept does not hold the whole clock.
+    // One request stays inside the warm search budget even when the
+    // command clock is longer. A longer `LJOS_SEARCH_BUSY_WAIT` widens
+    // that budget. A silent accept does not hold the whole clock.
+    let warm = warm_search_budget();
     let timeout = pack_link::clock_left()
-        .unwrap_or(SEARCH_PACK_BUDGET)
-        .min(SEARCH_PACK_BUDGET)
+        .unwrap_or(warm)
+        .min(warm)
         .max(std::time::Duration::from_millis(50));
     let workspace = client.workspace();
     let limit_s = limit.to_string();
@@ -23538,22 +23557,36 @@ pub(crate) fn search_busy_counted(raw: Option<&str>) -> Counted {
     counted_u64(raw, DEFAULT_SEARCH_BUSY_WAIT_SECS)
 }
 
+/// How long one warm `/v1/search` may wait.
+///
+/// [`SEARCH_PACK_BUDGET`] when [`search_busy_wait`] is that long or
+/// shorter. A longer `LJOS_SEARCH_BUSY_WAIT` is the budget, so one
+/// request can use the wait the person set.
+fn warm_search_budget() -> std::time::Duration {
+    let busy = search_busy_wait();
+    if busy > SEARCH_PACK_BUDGET {
+        busy
+    } else {
+        SEARCH_PACK_BUDGET
+    }
+}
+
 /// The budget for this search. A cold encoder gets [`search_wait`] plus
 /// the warm budget, so the wait and one more search both fit. A reported
 /// remaining time inside [`search_warmup_wait`] widens that to the poll
 /// and one more search, and the call deadline still wins. A warm encoder
-/// keeps [`SEARCH_PACK_BUDGET`].
+/// keeps [`warm_search_budget`]: [`SEARCH_PACK_BUDGET`], or
+/// [`search_busy_wait`] when that is longer.
 #[must_use]
 pub fn search_budget() -> std::time::Duration {
     let _ = search_call::left();
+    let warm = warm_search_budget();
     let status = read_encoder_status();
     let budget = if status.as_ref().is_some_and(encoder_cold) {
-        let cold = search_wait()
-            .saturating_add(SEARCH_PACK_BUDGET)
-            .max(SEARCH_PACK_BUDGET);
+        let cold = search_wait().saturating_add(warm).max(warm);
         match warmup_bound(status.as_ref()) {
             Some(bound) => {
-                let span = bound.saturating_add(SEARCH_PACK_BUDGET);
+                let span = bound.saturating_add(warm);
                 let budget = cold.max(span);
                 let left = search_call::left();
                 budget.min(left).max(std::time::Duration::from_millis(1))
@@ -23561,10 +23594,10 @@ pub fn search_budget() -> std::time::Duration {
             None => cold,
         }
     } else {
-        SEARCH_PACK_BUDGET
+        warm
     };
     if health_still_starting() == Some(true) {
-        let span = search_warmup_wait().saturating_add(SEARCH_PACK_BUDGET);
+        let span = search_warmup_wait().saturating_add(warm);
         let left = search_call::left();
         return budget
             .max(span)
@@ -23572,6 +23605,52 @@ pub fn search_budget() -> std::time::Duration {
             .max(std::time::Duration::from_millis(1));
     }
     budget
+}
+
+#[cfg(test)]
+mod search_budget_wait {
+    use super::{search_budget, SEARCH_PACK_BUDGET};
+
+    #[test]
+    fn search_budget_grows_with_a_longer_busy_wait() {
+        let _env = crate::test_env_lock();
+        let prior_wait = std::env::var("LJOS_SEARCH_BUSY_WAIT").ok();
+        let prior_refusal = std::env::var("LJOS_TEST_PACK_REFUSAL").ok();
+        // SAFETY: this test acquires the environment writer lock and restores
+        // both variables before it returns.
+        unsafe {
+            std::env::set_var("LJOS_TEST_PACK_REFUSAL", "refused");
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "10");
+        }
+        assert_eq!(search_budget(), std::time::Duration::from_secs(10));
+        // SAFETY: same lock, and the value is restored below.
+        unsafe {
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "3");
+        }
+        assert_eq!(search_budget(), SEARCH_PACK_BUDGET);
+        // SAFETY: same lock, and the value is restored below.
+        unsafe {
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "2");
+        }
+        assert_eq!(search_budget(), SEARCH_PACK_BUDGET);
+        // SAFETY: same lock. Unset is the default busy wait, which stays
+        // inside the 3 second warm budget.
+        unsafe {
+            std::env::remove_var("LJOS_SEARCH_BUSY_WAIT");
+        }
+        assert_eq!(search_budget(), SEARCH_PACK_BUDGET);
+        // SAFETY: put back the variables this process had.
+        unsafe {
+            match &prior_wait {
+                Some(value) => std::env::set_var("LJOS_SEARCH_BUSY_WAIT", value),
+                None => std::env::remove_var("LJOS_SEARCH_BUSY_WAIT"),
+            }
+            match &prior_refusal {
+                Some(value) => std::env::set_var("LJOS_TEST_PACK_REFUSAL", value),
+                None => std::env::remove_var("LJOS_TEST_PACK_REFUSAL"),
+            }
+        }
+    }
 }
 
 /// `some` or `full` avg10 at or above this, in percent, is memory
