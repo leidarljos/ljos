@@ -2133,6 +2133,22 @@ mod tests {
             "a = b ``span``",
             "raw equals"
         );
+        assert_eq!(rst_of_org_rest("a=b="), "a=b=", "mid-word equals");
+        assert_eq!(rst_of_org_rest("=a ="), "=a =", "close after a space");
+    }
+
+    /// The region starts at the `Config reference` heading, keeps its
+    /// subheadings, and stops at the next heading at that level.
+    #[test]
+    fn generated_reference_lines_keep_to_the_config_reference_region() {
+        let rst = "Intro\n=====\n\n- ``ABOVE`` default 1\n\n\
+                   Config reference\n----------------\n\n- ``IN_ONE`` default 2\n\n\
+                   Sub\n~~~\n\n- ``IN_TWO`` default 3\n\n\
+                   Next\n----\n\n- ``BELOW`` default 4\n";
+        assert_eq!(
+            generated_reference_lines(rst),
+            ["- ``IN_ONE`` default 2", "- ``IN_TWO`` default 3"]
+        );
     }
 
     #[test]
