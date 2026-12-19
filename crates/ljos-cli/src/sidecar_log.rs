@@ -845,24 +845,93 @@ pub fn record_writes(
     let time_due = interval > 0
         && first_unflushed_at.is_some_and(|first| now.saturating_sub(first) >= interval);
     let no_spawn = std::env::var("LJOS_TRACKER_GIT_NO_SPAWN").ok().as_deref() == Some("1");
-    let flush_scheduled = if !no_spawn && is_git_checkout(&root) && (count_due || time_due) {
+    let in_git = is_git_checkout(&root);
+    let flush_scheduled = if !no_spawn && in_git && (count_due || time_due) {
         maybe_spawn_background_flush(&root)
     } else {
         false
     };
+    let push_on = push_enabled();
+    let push_check = if flush_scheduled && push_on {
+        Some(check_safe_push(&root))
+    } else {
+        None
+    };
 
     let summary = summarize_writes(writes, others, &recorded_paths);
     let short_root = &root_hex[..8.min(root_hex.len())];
-    let suffix = if flush_scheduled {
-        "; async git flush scheduled"
-    } else if !is_git_checkout(&root) {
-        "; sans-git sidecar"
-    } else {
-        ""
+    let suffix = record_writes_status(in_git, flush_scheduled, push_on, push_check.as_ref());
+    let detail = format!("size={log_size}, root={short_root}, {unflushed_writes} unflushed");
+    format!("tracker git: logged {summary} in rfc9162 sidecar ({detail}{suffix})\n")
+}
+
+enum SafePushCheck {
+    Eligible(tracker_sync::PushDestination),
+    NoRemote,
+    TargetNotOriginDefault,
+    NonTrackerUnpushed,
+}
+
+/// Check whether background flush can safely push tracker commits.
+fn check_safe_push(root: &Path) -> SafePushCheck {
+    let has_remote = git_ok_stdout(root, &["remote"])
+        .is_some_and(|text| text.lines().any(|line| !line.trim().is_empty()));
+    if !has_remote {
+        return SafePushCheck::NoRemote;
+    }
+    let Some(destination) = tracker_sync::safe_push_destination(root) else {
+        return SafePushCheck::TargetNotOriginDefault;
     };
-    format!(
-        "tracker git: logged {summary} in rfc9162 sidecar (size={log_size}, root={short_root}, {unflushed_writes} unflushed{suffix})\n"
-    )
+    if !tracker_sync::non_tracker_unpushed_paths(root, &destination).is_empty() {
+        return SafePushCheck::NonTrackerUnpushed;
+    }
+    SafePushCheck::Eligible(destination)
+}
+
+fn record_writes_status(
+    in_git: bool,
+    flush_scheduled: bool,
+    push_on: bool,
+    push_check: Option<&SafePushCheck>,
+) -> &'static str {
+    if !in_git {
+        return concat!(
+            "; sans-git sidecar; saved locally only; ",
+            "other machines: not visible (no git checkout)",
+        );
+    }
+    if !flush_scheduled {
+        return concat!(
+            "; saved locally in sidecar (git commit pending); ",
+            "other machines: not visible until `ljos tracker flush` or `ljos sync`",
+        );
+    }
+    if !push_on {
+        return concat!(
+            "; saved locally in sidecar; background local git commit scheduled; ",
+            "other machines: not visible (LJOS_TRACKER_GIT_PUSH is off)",
+        );
+    }
+    match push_check {
+        Some(SafePushCheck::Eligible(_)) => concat!(
+            "; saved locally in sidecar; background git commit and push scheduled; ",
+            "other machines: not visible until flush finishes",
+        ),
+        Some(SafePushCheck::TargetNotOriginDefault) => concat!(
+            "; saved locally in sidecar; background local git commit scheduled; ",
+            "push skipped (push target is not origin default branch); ",
+            "other machines: not visible",
+        ),
+        Some(SafePushCheck::NonTrackerUnpushed) => concat!(
+            "; saved locally in sidecar; background local git commit scheduled; ",
+            "push skipped (unpushed non-tracker commits); ",
+            "other machines: not visible",
+        ),
+        Some(SafePushCheck::NoRemote) | None => concat!(
+            "; saved locally in sidecar; background local git commit scheduled; ",
+            "other machines: not visible (no git remote)",
+        ),
+    }
 }
 
 fn summarize_writes(
@@ -1786,18 +1855,9 @@ fn remember_writes(
 }
 
 fn try_safe_push(root: &Path, flush_error: &mut Option<String>) -> bool {
-    let Some(remotes) = git_ok_stdout(root, &["remote"]) else {
+    let SafePushCheck::Eligible(destination) = check_safe_push(root) else {
         return false;
     };
-    if remotes.trim().is_empty() {
-        return false;
-    }
-    let Some(destination) = tracker_sync::safe_push_destination(root) else {
-        return false;
-    };
-    if !tracker_sync::non_tracker_unpushed_paths(root, &destination).is_empty() {
-        return false;
-    }
     match tracker_push::publish_explicit(root, &destination.remote, &destination.branch) {
         Ok(()) => true,
         Err(err) => {
@@ -3062,6 +3122,107 @@ mod tests {
                 store.get(".state/treeState.lock").unwrap().unwrap(),
                 payload
             );
+        }
+    }
+    #[test]
+    fn record_writes_status_states_local_and_remote_visibility() {
+        let _env_read = crate::test_env_read_lock();
+        let sans_git = record_writes_status(false, false, true, None);
+        assert!(sans_git.contains("sans-git sidecar"), "{sans_git}");
+        assert!(sans_git.contains("saved locally only"), "{sans_git}");
+        assert!(
+            sans_git.contains("other machines: not visible (no git checkout)"),
+            "{sans_git}"
+        );
+
+        let pending = record_writes_status(true, false, true, None);
+        assert!(
+            pending.contains("saved locally in sidecar (git commit pending)"),
+            "{pending}"
+        );
+        assert!(
+            pending.contains("other machines: not visible until `ljos tracker flush`"),
+            "{pending}"
+        );
+
+        let push_off = record_writes_status(true, true, false, None);
+        assert!(
+            push_off.contains("background local git commit scheduled"),
+            "{push_off}"
+        );
+        assert!(
+            push_off.contains("other machines: not visible (LJOS_TRACKER_GIT_PUSH is off)"),
+            "{push_off}"
+        );
+
+        let no_remote = record_writes_status(true, true, true, Some(&SafePushCheck::NoRemote));
+        assert!(
+            no_remote.contains("background local git commit scheduled"),
+            "{no_remote}"
+        );
+        assert!(
+            no_remote.contains("other machines: not visible (no git remote)"),
+            "{no_remote}"
+        );
+
+        let wrong_target = record_writes_status(
+            true,
+            true,
+            true,
+            Some(&SafePushCheck::TargetNotOriginDefault),
+        );
+        assert!(
+            wrong_target.contains("background local git commit scheduled"),
+            "{wrong_target}"
+        );
+        assert!(
+            wrong_target.contains("push skipped (push target is not origin default branch)"),
+            "{wrong_target}"
+        );
+        assert!(
+            wrong_target.contains("other machines: not visible"),
+            "{wrong_target}"
+        );
+
+        let non_tracker =
+            record_writes_status(true, true, true, Some(&SafePushCheck::NonTrackerUnpushed));
+        assert!(
+            non_tracker.contains("background local git commit scheduled"),
+            "{non_tracker}"
+        );
+        assert!(
+            non_tracker.contains("push skipped (unpushed non-tracker commits)"),
+            "{non_tracker}"
+        );
+        assert!(
+            non_tracker.contains("other machines: not visible"),
+            "{non_tracker}"
+        );
+
+        let dest = tracker_sync::PushDestination {
+            remote: "origin".to_string(),
+            branch: "main".to_string(),
+        };
+        let pushing = record_writes_status(true, true, true, Some(&SafePushCheck::Eligible(dest)));
+        assert!(
+            pushing.contains("background git commit and push scheduled"),
+            "{pushing}"
+        );
+        assert!(
+            pushing.contains("other machines: not visible until flush finishes"),
+            "{pushing}"
+        );
+
+        for line in [
+            sans_git,
+            pending,
+            push_off,
+            no_remote,
+            wrong_target,
+            non_tracker,
+            pushing,
+        ] {
+            assert!(!line.contains("async git flush scheduled"), "{line}");
         }
     }
 }

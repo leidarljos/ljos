@@ -43760,6 +43760,7 @@ pub fn routine_git_line(line: &str) -> bool {
     let line = line.trim();
     if line.starts_with("sync: not fetched")
         || line.starts_with("sync: off (")
+        || line.starts_with("sync: skipped (")
         || (line.starts_with("sync:") && line.contains("names no scope"))
     {
         return true;
@@ -43824,6 +43825,7 @@ fn write_line_quiet(line: &str) -> bool {
     if line.starts_with("sync:") {
         return line.starts_with("sync: not fetched")
             || line.starts_with("sync: off (")
+            || line.starts_with("sync: skipped (")
             || line.contains("names no scope")
             || line.starts_with("sync: sealed ")
             || line.starts_with("sync: exported ")
@@ -44234,6 +44236,38 @@ sync: committed chore(sync): runner grokbot atoms; not pushed (LJOS_TRACKER_GIT=
             "{quiet}"
         );
         assert!(value["sync"].as_array().unwrap().len() == 2, "{quiet}");
+    }
+
+    #[test]
+    fn sidecar_finish_status_lines_are_routine_and_preserved_in_json() {
+        let _env_read = crate::test_env_read_lock();
+        let full = concat!(
+            "sitting ended; ticket demo-f1n1 is still open\n",
+            "tracker git: logged demo-f1n1 finished in rfc9162 sidecar ",
+            "(size=2, root=deadbeef, 1 unflushed; saved locally in sidecar; ",
+            "background local git commit scheduled; ",
+            "other machines: not visible (LJOS_TRACKER_GIT_PUSH is off))\n",
+            "sync: skipped (tracker_git=log); atom log not sealed or pushed; ",
+            "other machines: not visible until `ljos sync`\n",
+        );
+        assert_eq!(
+            without_routine_git(full),
+            "sitting ended; ticket demo-f1n1 is still open\n"
+        );
+        for line in full.lines().skip(1) {
+            assert!(super::routine_git_line(line), "{line}");
+        }
+        let json = format_write_json(full, false);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["tracker_git"].as_array().unwrap().len(), 1);
+        assert_eq!(value["sync"].as_array().unwrap().len(), 1);
+        assert!(
+            value["sync"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("sync: skipped (tracker_git=log)"),
+            "{json}"
+        );
     }
 }
 

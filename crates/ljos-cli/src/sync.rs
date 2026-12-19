@@ -2351,6 +2351,23 @@ pub(crate) fn atoms_doctor_state() -> Option<String> {
     }
 }
 
+/// Build the status line emitted when passing atom sync does not run.
+fn passing_sync_skipped_line() -> String {
+    let raw = crate::sidecar_log::effective_tracker_git_mode();
+    if crate::sidecar_log::is_log_mode_value(Some(&raw)) {
+        let label = raw.trim();
+        return format!(
+            "sync: skipped (tracker_git={label}); atom log not sealed or pushed; \
+             other machines: not visible until `ljos sync`\n"
+        );
+    }
+    concat!(
+        "sync: off (LJOS_TRACKER_GIT); atom log not sealed or pushed; ",
+        "other machines: not visible until `ljos sync`\n",
+    )
+    .to_string()
+}
+
 /// Seal the atoms of `issue` alone into this machine's log in each
 /// tracker that names a scope, and commit the log as a sync would.
 /// Finish calls this. Every other atom stays as the last export left it,
@@ -2370,7 +2387,7 @@ pub fn seal_ticket_in_passing(issue: &str) -> Result<String> {
             continue;
         };
         if mode == TrackerGit::Off {
-            out.push_str("sync: off (LJOS_TRACKER_GIT); `ljos sync` runs it by hand\n");
+            out.push_str(&passing_sync_skipped_line());
             continue;
         }
         let ticket = match &atoms {
@@ -5856,7 +5873,7 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
         // No merge attributes, no pull, no commit. A repository with no
         // scope stays quiet, as it does with git on.
         return Ok(match scope_of_repo(&root)? {
-            Some(_) => "sync: off (LJOS_TRACKER_GIT); `ljos sync` runs it by hand\n".into(),
+            Some(_) => passing_sync_skipped_line(),
             None => String::new(),
         });
     }
@@ -7280,8 +7297,85 @@ mod tests {
         }
         assert_eq!(quiet, "");
         assert!(said.contains("sync: off (LJOS_TRACKER_GIT)"), "{said}");
+        assert!(
+            said.contains("other machines: not visible until `ljos sync`"),
+            "{said}"
+        );
         assert!(!root.join(".gitattributes").exists());
         assert!(!root.join(".ljos/atoms").exists());
+    }
+
+    #[test]
+    fn seal_ticket_in_passing_separates_sidecar_log_mode_from_off() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = crate::test_env_lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "LJOS_TRACKER_GIT",
+            "VISSUE_ROOT",
+            "ISSUE_ROOT",
+            "XDG_CONFIG_HOME",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tracker");
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir_all(root.join(".ljos")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        let init = crate::git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            root.join(".ljos/sync.toml"),
+            "name = \"surf\"\nrecipients = []\n",
+        )
+        .unwrap();
+
+        std::env::set_var("VISSUE_ROOT", &root);
+        std::env::set_var("ISSUE_ROOT", &root);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+
+        std::env::set_var("LJOS_TRACKER_GIT", "log");
+        let log_said = seal_ticket_in_passing("surf-a1b2").unwrap();
+
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        let off_said = seal_ticket_in_passing("surf-a1b2").unwrap();
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        assert!(
+            log_said.contains("sync: skipped (tracker_git=log)"),
+            "{log_said}"
+        );
+        assert!(
+            log_said.contains("other machines: not visible until `ljos sync`"),
+            "{log_said}"
+        );
+        assert!(!log_said.contains("sync: off"), "{log_said}");
+
+        assert!(
+            off_said.contains("sync: off (LJOS_TRACKER_GIT)"),
+            "{off_said}"
+        );
+        assert!(
+            off_said.contains("other machines: not visible until `ljos sync`"),
+            "{off_said}"
+        );
     }
 
     /// Finish's sync used to print an os error when `age` was not installed.
