@@ -614,7 +614,14 @@ pub fn seat_hint(seat: &str, known: &BTreeSet<String>) -> String {
     let named: BTreeSet<String> = known
         .iter()
         .filter(|s| named_seat(s))
-        .map(|s| crate::fold_session_hash(s))
+        .map(|s| {
+            let folded = crate::fold_session_hash(s);
+            if known.contains(&folded) {
+                folded
+            } else {
+                (*s).clone()
+            }
+        })
         .filter(|s| named_seat(s))
         .collect();
     let guess = closest_seat(seat, &named).map(str::to_string);
@@ -1771,8 +1778,10 @@ mod tests {
             "alpha",
             "bravo",
             "charlie",
+            "claude",
             "claude-0satx9q94u",
             "claude-dgclypmbyi",
+            "cursor",
             "cursor-15axm3den3",
             "cursor-kaazbxzn5o",
             "delta",
@@ -1788,14 +1797,24 @@ mod tests {
         .map(|s| (*s).to_string())
         .collect();
         let hint = seat_hint("cursor-nrfrlk4f2u", &known);
-        assert!(
-            hint.starts_with("Did you mean cursor? Other seats: "),
-            "{hint}"
+        // 17 names fold to 13: guess `cursor`, 12 others, 8 shown, and 4 more.
+        assert_eq!(
+            hint,
+            "Did you mean cursor? Other seats: alpha, bravo, charlie, claude, delta, echo, foxtrot, golf and 4 more."
         );
-        assert!(!hint.contains("cursor-15axm3den3"), "{hint}");
-        assert!(!hint.contains("claude-0satx9q94u"), "{hint}");
-        assert!(hint.contains("claude"), "{hint}");
-        assert!(hint.ends_with(" and 4 more."), "{hint}");
+    }
+
+    #[test]
+    fn seat_hint_keeps_session_seats_when_base_seat_is_absent() {
+        let _env_read = crate::test_env_read_lock();
+        let known: BTreeSet<String> = ["claude-dxw6sq4j7l", "claude-f2pu9d56g0"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            seat_hint("claude", &known),
+            "Did you mean claude-dxw6sq4j7l? Other seats: claude-f2pu9d56g0."
+        );
     }
 
     #[test]

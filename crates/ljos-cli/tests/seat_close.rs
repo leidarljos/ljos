@@ -123,6 +123,25 @@ Options: keep, drop
 :DEEDS:      deed-dec1
 :END:
 Options: keep, drop
+
+* STARTED [#C] single caller self vote
+:PROPERTIES:
+:ID:         proj-self
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-self1
+:END:
+
+* STARTED [#C] already tagged :double_check:
+:PROPERTIES:
+:ID:         proj-dchk
+:CREATED:    [2026-10-11 Sun]
+:CLAIMED_BY: papers
+:CLAIMED_AT: [2026-10-11 Sun 05:00]
+:DEEDS:      deed-dchk
+:VISSUE_TAGS: double_check
+:END:
 ";
 
 struct World {
@@ -169,7 +188,7 @@ impl World {
             &bin,
             "vissue",
             &format!(
-                "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  vote)\n    if [ -f '{votes}/'$2'.json' ]; then\n      cat '{votes}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\n  children)\n    if [ -f '{children}/'$2'.json' ]; then\n      cat '{children}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\nesac\nexit 0\n",
+                "#!/bin/sh\necho \"vissue $*\" >> '{log_s}'\ncase \"$1\" in\n  vote)\n    if [ -f '{votes}/'$2'.err' ]; then\n      cat '{votes}/'$2'.err' >&2\n      exit 1\n    fi\n    if [ -f '{votes}/'$2'.json' ]; then\n      cat '{votes}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\n  children)\n    if [ -f '{children}/'$2'.json' ]; then\n      cat '{children}/'$2'.json'\n    else\n      printf '%s' '[]'\n    fi ;;\nesac\nexit 0\n",
                 votes = votes_dir.display(),
                 children = children_dir.display(),
             ),
@@ -216,6 +235,18 @@ impl World {
             children_dir,
             graph_dir,
         }
+    }
+
+    fn set_vote_error(&self, issue: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture ballot error that is not a git hook"
+        )]
+        std::fs::write(
+            self.votes_dir.join(format!("{issue}.err")),
+            "tracker down\n",
+        )
+        .unwrap();
     }
 
     fn set_votes(&self, issue: &str, ballots: &[(&str, &str)]) {
@@ -394,6 +425,13 @@ fn log_updates(w: &World, issue: &str) -> usize {
         .count()
 }
 
+fn log_has_line(w: &World, line: &str) -> bool {
+    std::fs::read_to_string(&w.log)
+        .unwrap_or_default()
+        .lines()
+        .any(|have| have == line)
+}
+
 /// A non-TTY runner seat with no owner grant closes a regular work ticket
 /// once a verified `deedar` deed and settled 2-voter consensus exist, and
 /// also closes an already-returned `TODO` ticket whose claimdag node is `ready`.
@@ -466,9 +504,10 @@ fn non_tty_runner_closes_regular_and_returned_tickets_with_verified_deed_and_con
 }
 
 /// Regular ticket `--close` fails closed (`close-unverified`, keeping claim
-/// intact and writing nothing) on missing deed, failing `deedar evidence`,
-/// missing consensus, under-quorum, split ballots, single-seat self-vote on
-/// quorum >= 2, and every blocking choice.
+/// intact and writing nothing) on a missing deed, failing `deedar evidence`,
+/// an explicit `:QUORUM: 3` that is short (0 ballots, 2 ballots, or 2
+/// self-votes), split ballots, and every blocking choice. Three distinct
+/// voters close without tagging `double_check`.
 #[test]
 fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     let w = World::new();
@@ -503,33 +542,28 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     assert_eq!(log_updates(&w, "proj-baddeed"), 0);
     assert!(w.heading("proj-baddeed").contains(":CLAIMED_BY: papers"));
 
-    // 3. Missing consensus (0 ballots).
-    let no_votes = runner_finish(&w, "papers", "proj-own");
-    let said = text(&no_votes);
-    assert!(no_votes.status.success(), "{said}");
-    assert!(!said.contains("label close-unverified"), "{said}");
-    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
-    assert!(said.contains("ljos consensus proj-own"), "{said}");
+    // 3. Explicit `:QUORUM: 3` with 0 ballots, then 2 ballots, then 2 self-votes.
+    let zero_q3 = runner_finish(&w, "papers", "proj-q3");
+    let said = text(&zero_q3);
+    assert!(zero_q3.status.success(), "{said}");
+    assert!(said.contains("0 of 3"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
-    assert_eq!(log_updates(&w, "proj-own"), 0);
-    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+    assert_eq!(log_updates(&w, "proj-q3"), 0);
+    assert!(w.heading("proj-q3").contains(":CLAIMED_BY: papers"));
 
-    // 4. Under quorum (1 ballot when quorum is 2).
-    w.set_votes("proj-own", &[("clerk", "ship")]);
-    let under_q2 = runner_finish(&w, "papers", "proj-own");
-    let said = text(&under_q2);
-    assert!(under_q2.status.success(), "{said}");
-    assert!(said.contains("1 of 2"), "{said}");
-    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert_eq!(log_updates(&w, "proj-own"), 0);
-
-    // 5. Under custom `:QUORUM: 3` (2 ballots < 3), then passes with 3 distinct voters.
     w.set_votes("proj-q3", &[("papers", "ship"), ("clerk", "ship")]);
     let under_q3 = runner_finish(&w, "papers", "proj-q3");
     let said = text(&under_q3);
     assert!(under_q3.status.success(), "{said}");
     assert!(said.contains("2 of 3"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-q3"), 0);
+
+    w.set_votes("proj-q3", &[("papers", "ship"), ("papers@sess2", "ship")]);
+    let self_q3 = runner_finish(&w, "papers", "proj-q3");
+    let said = text(&self_q3);
+    assert!(self_q3.status.success(), "{said}");
+    assert!(said.contains("1 of 3"), "{said}");
     assert!(said.contains("Nothing was written."), "{said}");
     assert_eq!(log_updates(&w, "proj-q3"), 0);
 
@@ -545,9 +579,17 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     let said = text(&pass_q3);
     assert!(pass_q3.status.success(), "{said}");
     assert!(said.contains("closed the ticket proj-q3 as DONE"), "{said}");
+    assert!(said.contains("and consensus ("), "{said}");
+    assert!(!said.contains("single caller"), "{said}");
+    assert!(!said.contains("double_check"), "{said}");
+    assert!(
+        log_has_line(&w, "vissue update proj-q3 -s DONE"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
+    );
     assert_eq!(log_updates(&w, "proj-q3"), 1);
 
-    // 6. Split ballots.
+    // 4. Split ballots.
     w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "hold")]);
     let split = runner_finish(&w, "papers", "proj-own");
     let said = text(&split);
@@ -557,28 +599,7 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
     assert!(said.contains("Nothing was written."), "{said}");
     assert_eq!(log_updates(&w, "proj-own"), 0);
 
-    // 7. Single-seat self-vote on quorum >= 2 (same seat with two session tags,
-    // and canonical aliases of the closing seat).
-    w.set_votes("proj-own", &[("papers", "ship"), ("papers@sess2", "ship")]);
-    let self_only = runner_finish(&w, "papers", "proj-own");
-    let said = text(&self_only);
-    assert!(self_only.status.success(), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert!(said.contains("ljos vote proj-own <choice>"), "{said}");
-    assert_eq!(log_updates(&w, "proj-own"), 0);
-
-    w.set_votes(
-        "proj-own",
-        &[("disk-saver", "ship"), ("Disk Saver", "ship")],
-    );
-    let alias_self = runner_finish(&w, "disk-saver", "proj-own");
-    let said = text(&alias_self);
-    assert!(alias_self.status.success(), "{said}");
-    assert!(said.contains("only the closing seat voted"), "{said}");
-    assert!(said.contains("Nothing was written."), "{said}");
-    assert_eq!(log_updates(&w, "proj-own"), 0);
-
-    // 8. Blocking choices (case-insensitive).
+    // 5. Blocking choices (case-insensitive).
     for choice in ["revise", "REVISE", "reject", "block", "hold", "no", "fail"] {
         w.set_votes("proj-own", &[("papers", choice), ("clerk", choice)]);
         let blocked = runner_finish(&w, "papers", "proj-own");
@@ -589,6 +610,122 @@ fn regular_close_fails_closed_on_missing_or_invalid_deed_and_consensus() {
         assert_eq!(log_updates(&w, "proj-own"), 0, "{choice} closed");
     }
     assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+}
+
+/// A regular ticket with a verified deed closes from one caller when no
+/// explicit quorum of 2 or more is set: zero ballots, one ballot, or a
+/// self-vote only. The close is tagged `double_check`.
+#[test]
+fn regular_ticket_closes_on_a_verified_deed_by_a_single_caller() {
+    let w = World::new();
+
+    let zero = runner_finish(&w, "papers", "proj-own");
+    let said = text(&zero);
+    assert!(zero.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-own as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "closed on verified deed deed-own1 by single caller papers; tagged double_check for follow-up review."
+        ),
+        "{said}"
+    );
+    assert!(
+        log_has_line(&w, "vissue update proj-own -s DONE -t double_check"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
+    );
+
+    w.set_votes("proj-else", &[("clerk", "ship")]);
+    let one = runner_finish(&w, "inky", "proj-else");
+    let said = text(&one);
+    assert!(one.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-else as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "closed on verified deed deed-else1 by single caller inky (counted clerk for ship); tagged double_check for follow-up review."
+        ),
+        "{said}"
+    );
+    assert!(
+        log_has_line(&w, "vissue update proj-else -s DONE -t double_check"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
+    );
+
+    w.set_votes("proj-self", &[("papers", "ship"), ("papers@sess2", "ship")]);
+    let self_only = runner_finish(&w, "papers", "proj-self");
+    let said = text(&self_only);
+    assert!(self_only.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-self as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "by single caller papers (counted papers for ship, papers@sess2 for ship); tagged double_check for follow-up review."
+        ),
+        "{said}"
+    );
+    assert!(
+        log_has_line(&w, "vissue update proj-self -s DONE -t double_check"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
+    );
+}
+
+/// Settled consensus on a ticket already tagged `double_check` removes the tag.
+#[test]
+fn settled_consensus_untags_double_check() {
+    let w = World::new();
+    w.set_votes("proj-dchk", &[("papers", "ship"), ("clerk", "ship")]);
+    let closed = runner_finish(&w, "papers", "proj-dchk");
+    let said = text(&closed);
+    assert!(closed.status.success(), "{said}");
+    assert!(
+        said.contains("closed the ticket proj-dchk as DONE"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "closed on verified deed deed-dchk and consensus (ship; counted papers for ship, clerk for ship)."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("single caller"), "{said}");
+    assert!(
+        log_has_line(&w, "vissue update proj-dchk -s DONE --untag double_check"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
+    );
+    assert!(!std::fs::read_to_string(&w.log)
+        .unwrap()
+        .contains("-t double_check"));
+}
+
+/// A `vissue vote` that errors still fails closed. A missing ballot list is
+/// not the same as an unreadable one.
+#[test]
+fn broken_vote_read_still_fails_closed() {
+    let w = World::new();
+    w.set_vote_error("proj-own");
+    let refused = runner_finish(&w, "papers", "proj-own");
+    let said = text(&refused);
+    assert!(refused.status.success(), "{said}");
+    assert!(!said.contains("label close-unverified"), "{said}");
+    assert!(said.contains("could not read consensus ballots"), "{said}");
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert!(!said.contains("closed the ticket"), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("vissue note proj-own"), "{calls}");
+    assert!(!calls.contains("vissue update proj-own"), "{calls}");
 }
 
 /// A configured solo-seat roster (`vissue.toml` with 1 seat) uses quorum 1.
@@ -788,15 +925,16 @@ fn decision_ticket_close_enforces_consensus_and_optional_deed_verification() {
     assert_eq!(log_updates(&w, "proj-decok"), 1);
 }
 
-/// MCP `ljos_finish` exposes `close: true`, closing a ticket when deed and
-/// consensus verify, refusing with `isError` when evidence is missing, and
-/// keeping the ticket open when `close` is omitted.
+/// MCP `ljos_finish` exposes `close: true`, closing a ticket when a deed and
+/// consensus verify, closing a deed-backed regular ticket with no ballots
+/// as a single caller tagged `double_check`, refusing with `isError` when
+/// the deed is missing, and keeping the ticket open when `close` is omitted.
 #[test]
 fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
     let w = World::new();
     w.set_votes("proj-own", &[("papers", "ship"), ("clerk", "ship")]);
     w.set_votes("proj-nodeed", &[("papers", "ship"), ("clerk", "ship")]);
-    // proj-else has deed-else1, no ballots yet.
+    // proj-else has deed-else1 and no ballots: a single caller may close it.
 
     #[expect(
         clippy::disallowed_methods,
@@ -919,7 +1057,7 @@ fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
     assert_eq!(log_updates(&w, "proj-nodeed"), 0);
     assert!(w.heading("proj-nodeed").contains(":CLAIMED_BY: papers"));
 
-    // 3. close: true without consensus refuses with isError.
+    // 3. close: true with a verified deed and no ballots tags double_check.
     send(serde_json::json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
         "params": {
@@ -927,18 +1065,23 @@ fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
             "arguments": {"seat": "inky", "issue": "proj-else", "close": true}
         }
     }));
-    let no_votes = recv_id(4);
-    let no_votes_text = reply_text(&no_votes);
-    assert_eq!(no_votes["result"]["isError"], true, "{no_votes_text}");
+    let single = recv_id(4);
+    let single_text = reply_text(&single);
+    assert_ne!(single["result"]["isError"], true, "{single_text}");
     assert!(
-        no_votes_text.contains("ljos vote proj-else <choice>"),
-        "{no_votes_text}"
+        single_text.contains("closed the ticket proj-else as DONE"),
+        "{single_text}"
+    );
+    assert!(single_text.contains("by single caller"), "{single_text}");
+    assert!(
+        single_text.contains("tagged double_check for follow-up review."),
+        "{single_text}"
     );
     assert!(
-        no_votes_text.contains("Nothing was written."),
-        "{no_votes_text}"
+        log_has_line(&w, "vissue update proj-else -s DONE -t double_check"),
+        "{}",
+        std::fs::read_to_string(&w.log).unwrap()
     );
-    assert_eq!(log_updates(&w, "proj-else"), 0);
 
     // 4. close omitted leaves ticket open and names close=true.
     send(serde_json::json!({

@@ -56316,40 +56316,127 @@ fn decision_close_ballots(issue: &str) -> Result<Option<Vec<Value>>> {
     }
 }
 
-/// Verify settled non-blocking consensus meeting quorum on `issue`.
-fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
-    let (ballots, personas) = cite_ballots(issue).map_err(|why| {
-        policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: could not read consensus ballots on {issue} ({why}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
-            ),
-        )
-    })?;
-    close_from_ballots(issue, card, closing_seat, &ballots, &personas)
+/// Tag attached to a regular work ticket closed by a single caller on a
+/// verified deed without full multi-seat consensus.
+pub const DOUBLE_CHECK_TAG: &str = "double_check";
+
+/// Whether `card` carries `tag` in `tags`, `org_tags`, or `:VISSUE_TAGS:`.
+fn card_has_tag(card: &Value, tag: &str) -> bool {
+    let same = |raw: &str| raw.trim().eq_ignore_ascii_case(tag);
+    let listed = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|rows| rows.iter().filter_map(Value::as_str).any(same))
+    };
+    if listed(&card["tags"]) || listed(&card["org_tags"]) {
+        return true;
+    }
+    card["properties"]["VISSUE_TAGS"]
+        .as_str()
+        .is_some_and(|raw| {
+            raw.split(|c: char| c == ',' || c == ':' || c.is_whitespace())
+                .any(same)
+        })
 }
 
-/// [`verify_close_consensus`] for ballots already read.
-///
-/// A split is refused for every caller, including a decision close that
-/// already counted two ballots when nobody is present and no cross-seat
-/// close grant names the ticket.
-fn close_from_ballots(
-    issue: &str,
-    card: &Value,
-    closing_seat: &str,
-    ballots: &[Value],
-    personas: &std::collections::BTreeSet<String>,
-) -> Result<SeatDecision> {
-    let quorum = close_quorum(card);
-    let votes = seat_ballots(ballots, personas);
-    if votes.is_empty() {
-        return Err(policy_label::labelled(
+fn double_check_untag(card: &Value) -> Option<(&'static str, &'static str)> {
+    card_has_tag(card, DOUBLE_CHECK_TAG).then_some(("--untag", DOUBLE_CHECK_TAG))
+}
+
+/// How a regular work ticket's ballots stand, before an explicit quorum
+/// decides whether a shortfall may close as a single caller.
+enum CloseClass {
+    Empty {
+        quorum: usize,
+    },
+    Split {
+        counted: String,
+    },
+    Blocking {
+        choice: String,
+        counted: String,
+    },
+    UnderCount {
+        have: usize,
+        quorum: usize,
+        counted: String,
+    },
+    OnlyCloser {
+        counted: String,
+    },
+    Consensus {
+        choice: String,
+        counted: String,
+    },
+}
+
+/// A regular work ticket closed by one caller, or by settled consensus.
+enum RegularCloseOutcome {
+    Consensus(SeatDecision),
+    SingleCaller { counted: Option<String> },
+}
+
+fn ballots_unreadable(issue: &str, why: &str) -> anyhow::Error {
+    policy_label::labelled(
+        "close-unverified",
+        format!(
+            "finish: could not read consensus ballots on {issue} ({why}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+        ),
+    )
+}
+
+fn close_from_class(issue: &str, class: CloseClass) -> Result<SeatDecision> {
+    match class {
+        CloseClass::Consensus { choice, counted } => Ok(SeatDecision { choice, counted }),
+        CloseClass::Empty { quorum } => Err(policy_label::labelled(
             "close-unverified",
             format!(
                 "finish: {issue} has 0 of {quorum} required consensus ballots; cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
             ),
-        ));
+        )),
+        CloseClass::Split { counted } => Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}`. Nothing was written."
+            ),
+        )),
+        CloseClass::Blocking { choice, counted } => Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: consensus on {issue} settled on blocking choice `{choice}` (counted {counted}); resolve the objection, cast updated ballots with `ljos vote {issue} <choice>`, and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        )),
+        CloseClass::UnderCount {
+            have,
+            quorum,
+            counted,
+        } => Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: {issue} has {have} of {quorum} distinct consensus {} (counted {counted}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written.",
+                if quorum == 1 { "voter" } else { "voters" }
+            ),
+        )),
+        CloseClass::OnlyCloser { counted } => Err(policy_label::labelled(
+            "close-unverified",
+            format!(
+                "finish: only the closing seat voted on {issue} (counted {counted}); another voter must cast `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
+            ),
+        )),
+    }
+}
+
+/// Classify ballots the way [`close_from_ballots`] refuses them.
+fn classify_close_ballots(
+    card: &Value,
+    closing_seat: &str,
+    ballots: &[Value],
+    personas: &std::collections::BTreeSet<String>,
+) -> CloseClass {
+    let quorum = close_quorum(card);
+    let votes = seat_ballots(ballots, personas);
+    if votes.is_empty() {
+        return CloseClass::Empty { quorum };
     }
     let counted = votes
         .iter()
@@ -56358,21 +56445,14 @@ fn close_from_ballots(
         .join(", ");
     let choice = votes[0].1;
     if votes.iter().any(|(_, c)| !c.eq_ignore_ascii_case(choice)) {
-        return Err(policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: consensus ballots on {issue} are split (counted {counted}); settle them with `ljos vote {issue} <choice>` and `ljos consensus {issue}`. Nothing was written."
-            ),
-        ));
+        return CloseClass::Split { counted };
     }
     let lower_choice = choice.to_ascii_lowercase();
     if CLOSE_BLOCKING.contains(&lower_choice.as_str()) {
-        return Err(policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: consensus on {issue} settled on blocking choice `{choice}` (counted {counted}); resolve the objection, cast updated ballots with `ljos vote {issue} <choice>`, and check `ljos consensus {issue}`. Nothing was written."
-            ),
-        ));
+        return CloseClass::Blocking {
+            choice: choice.to_string(),
+            counted,
+        };
     }
     let roster = tracker_roster();
     let fold_seat = |name: &str| {
@@ -56390,14 +56470,11 @@ fn close_from_ballots(
         }
     }
     if voters.len() < quorum {
-        return Err(policy_label::labelled(
-            "close-unverified",
-            format!(
-                "finish: {issue} has {} of {quorum} distinct consensus {} (counted {counted}); cast ballots with `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written.",
-                voters.len(),
-                if quorum == 1 { "voter" } else { "voters" }
-            ),
-        ));
+        return CloseClass::UnderCount {
+            have: voters.len(),
+            quorum,
+            counted,
+        };
     }
     if quorum >= 2 {
         let closing_holder = holder_parts(closing_seat).0;
@@ -56411,18 +56488,73 @@ fn close_from_ballots(
             !same_holder && !same_canon
         });
         if !has_other_voter {
-            return Err(policy_label::labelled(
-                "close-unverified",
-                format!(
-                    "finish: only the closing seat voted on {issue} (counted {counted}); another voter must cast `ljos vote {issue} <choice>` and check `ljos consensus {issue}`. Nothing was written."
-                ),
-            ));
+            return CloseClass::OnlyCloser { counted };
         }
     }
-    Ok(SeatDecision {
+    CloseClass::Consensus {
         choice: choice.to_string(),
         counted,
-    })
+    }
+}
+
+/// Verify settled non-blocking consensus meeting quorum on `issue`.
+fn verify_close_consensus(issue: &str, card: &Value, closing_seat: &str) -> Result<SeatDecision> {
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| ballots_unreadable(issue, &why))?;
+    close_from_ballots(issue, card, closing_seat, &ballots, &personas)
+}
+
+/// [`verify_close_consensus`] for a regular work ticket.
+///
+/// An explicit `:QUORUM:` of 2 or more keeps every shortfall. Otherwise a
+/// verified deed may close with no ballots, or with ballots that do not
+/// meet the default quorum, and the close is tagged [`DOUBLE_CHECK_TAG`].
+/// A split, a blocking choice, or a ballot read that errors still fails
+/// closed and writes nothing.
+fn verify_regular_close_consensus(
+    issue: &str,
+    card: &Value,
+    closing_seat: &str,
+) -> Result<RegularCloseOutcome> {
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| ballots_unreadable(issue, &why))?;
+    let strict = card_quorum(card).is_some_and(|n| n >= 2);
+    let class = classify_close_ballots(card, closing_seat, &ballots, &personas);
+    match class {
+        CloseClass::Consensus { choice, counted } => {
+            Ok(RegularCloseOutcome::Consensus(SeatDecision {
+                choice,
+                counted,
+            }))
+        }
+        CloseClass::Empty { .. } if !strict => {
+            Ok(RegularCloseOutcome::SingleCaller { counted: None })
+        }
+        CloseClass::UnderCount { counted, .. } | CloseClass::OnlyCloser { counted } if !strict => {
+            Ok(RegularCloseOutcome::SingleCaller {
+                counted: Some(counted),
+            })
+        }
+        other => Ok(RegularCloseOutcome::Consensus(close_from_class(
+            issue, other,
+        )?)),
+    }
+}
+
+/// [`verify_close_consensus`] for ballots already read.
+///
+/// A split is refused for every caller, including a decision close that
+/// already counted two ballots when nobody is present and no cross-seat
+/// close grant names the ticket.
+fn close_from_ballots(
+    issue: &str,
+    card: &Value,
+    closing_seat: &str,
+    ballots: &[Value],
+    personas: &std::collections::BTreeSet<String>,
+) -> Result<SeatDecision> {
+    close_from_class(
+        issue,
+        classify_close_ballots(card, closing_seat, ballots, personas),
+    )
 }
 
 /// Refuse closing a cancelled ticket if existing ballots are split.
@@ -56500,7 +56632,7 @@ pub fn finish(
     let closing = closed_as.is_some();
     // Evidence-based close gate, checked before any write or pending-claim
     // retry. Recorded skeleton signoff steps already passed `signoff_block`.
-    let (close_note, loaded_title) = if closing && !signoff_first {
+    let (close_note, close_tag_action, loaded_title) = if closing && !signoff_first {
         let card = match issue_record(issue) {
             Ok(card) => card,
             Err(err) if tracker_misses(&err, issue) => return Err(unknown_ticket(issue)),
@@ -56516,12 +56648,12 @@ pub fn finish(
         } else {
             assignee.to_string()
         };
-        let note = if status == "cancelled" {
+        let (note, tag_action) = if status == "cancelled" {
             if let Some(why) = open_child_close_refusal(issue) {
                 return Err(policy_label::labelled("children-open", why));
             }
             verify_cancel_ballots(issue)?;
-            None
+            (None, None)
         } else {
             let workflow = {
                 // A panel-child `vissue vote ID --json` returns when the call runs out of time.
@@ -56534,9 +56666,10 @@ pub fn finish(
                     if let Some(why) = workflow_close_refusal(&s) {
                         return Err(policy_label::labelled("workflow-warning", why));
                     }
-                    verify_optional_deed(issue, &card)?.map(|acc| {
+                    let note = verify_optional_deed(issue, &card)?.map(|acc| {
                         format!("closed on verified deed {acc} and passed workflow panel.")
-                    })
+                    });
+                    (note, double_check_untag(&card))
                 }
                 // A workflow parent whose children cannot be read fails closed.
                 Err(e) if workflow_on(issue).is_some() => {
@@ -56563,7 +56696,7 @@ pub fn finish(
                             None => verify_close_consensus(issue, &card, &closing_seat)?,
                         };
                         let verified_deed = verify_optional_deed(issue, &card)?;
-                        Some(match verified_deed {
+                        let note = Some(match verified_deed {
                             Some(acc) => format!(
                                 "closed on verified deed {acc} and consensus ({}; counted {}).",
                                 decision.choice, decision.counted
@@ -56572,21 +56705,45 @@ pub fn finish(
                                 "closed on consensus ({}; counted {}).",
                                 decision.choice, decision.counted
                             ),
-                        })
+                        });
+                        (note, double_check_untag(&card))
                     } else {
                         let verified_deed = verify_cited_deed(issue, &card)?;
-                        let decision = verify_close_consensus(issue, &card, &closing_seat)?;
-                        Some(format!(
-                            "closed on verified deed {verified_deed} and consensus ({}; counted {}).",
-                            decision.choice, decision.counted
-                        ))
+                        let (note, tag_action) = match verify_regular_close_consensus(
+                            issue,
+                            &card,
+                            &closing_seat,
+                        )? {
+                            RegularCloseOutcome::Consensus(decision) => (
+                                format!(
+                                    "closed on verified deed {verified_deed} and consensus ({}; counted {}).",
+                                    decision.choice, decision.counted
+                                ),
+                                double_check_untag(&card),
+                            ),
+                            RegularCloseOutcome::SingleCaller { counted: None } => (
+                                format!(
+                                    "closed on verified deed {verified_deed} by single caller {closing_seat}; tagged {DOUBLE_CHECK_TAG} for follow-up review."
+                                ),
+                                Some(("-t", DOUBLE_CHECK_TAG)),
+                            ),
+                            RegularCloseOutcome::SingleCaller {
+                                counted: Some(counted),
+                            } => (
+                                format!(
+                                    "closed on verified deed {verified_deed} by single caller {closing_seat} (counted {counted}); tagged {DOUBLE_CHECK_TAG} for follow-up review."
+                                ),
+                                Some(("-t", DOUBLE_CHECK_TAG)),
+                            ),
+                        };
+                        (Some(note), tag_action)
                     }
                 }
             }
         };
-        (note, Some(card_title))
+        (note, tag_action, Some(card_title))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let pending = retry_pending_claim(issue);
     let title = match loaded_title {
@@ -56873,7 +57030,12 @@ pub fn finish(
                 format!("finish: could not note the close on the ticket {issue}")
             })?;
         }
-        run_as("vissue", &["update", issue, "-s", state], None)
+        let mut update_args = vec!["update", issue, "-s", state];
+        if let Some((flag, tag)) = close_tag_action {
+            update_args.push(flag);
+            update_args.push(tag);
+        }
+        run_as("vissue", &update_args, None)
             .with_context(|| format!("finish: could not close the ticket {issue}"))?;
         out.push_str(&format!("finished {issue} as {status}\n"));
         out.push_str(&format!("closed the ticket {issue} as {state}\n"));
