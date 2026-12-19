@@ -849,15 +849,15 @@ pub fn promote_lesson(
 
 /// Milliseconds after a write when `LJOS_USER_RULES_SYNC_MS` does not
 /// name a whole number above zero.
-pub(crate) const SYNC_AFTER_WRITE_MS: u64 = 4_000;
+const SYNC_AFTER_WRITE_MS: u64 = 4_000;
 
 /// Milliseconds at session start when `LJOS_USER_RULES_SYNC_MS` does not
 /// name a whole number above zero.
-pub(crate) const SYNC_AT_SESSION_START_MS: u64 = 1_500;
+const SYNC_AT_SESSION_START_MS: u64 = 1_500;
 
 /// Milliseconds for `--sync` when `LJOS_USER_RULES_SYNC_MS` does not name
 /// a whole number above zero.
-pub(crate) const SYNC_NOW_MS: u64 = 8_000;
+const SYNC_NOW_MS: u64 = 8_000;
 
 /// Milliseconds `LJOS_USER_RULES_SYNC_MS` names when `raw` trims to a
 /// `u64` above zero.
