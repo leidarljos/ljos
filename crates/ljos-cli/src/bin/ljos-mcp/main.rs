@@ -344,7 +344,7 @@ fn apply_place(seat: Option<&str>, tracker: Option<&std::path::Path>) {
 /// and per blocking thread, and those stacks stay for the life of the process.
 const WORKER_STACK: usize = 1024 * 1024;
 
-fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
+fn runtime_builder(listening: bool) -> tokio::runtime::Builder {
     let mut builder = if listening {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.worker_threads(2).max_blocking_threads(8);
@@ -357,8 +357,12 @@ fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
     builder
         .thread_stack_size(WORKER_STACK)
         .thread_keep_alive(std::time::Duration::from_secs(2))
-        .enable_all()
-        .build()
+        .enable_all();
+    builder
+}
+
+fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    runtime_builder(listening).build()
 }
 
 /// Clients keep one server per thread for days, so an idle one must be
@@ -452,51 +456,25 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Stack size of the calling thread, from `pthread_getattr_np`.
-    #[cfg(target_os = "linux")]
-    fn stack_size() -> usize {
-        // SAFETY: `attr` is written by `pthread_getattr_np` before it is read,
-        // and `pthread_attr_destroy` runs on that same object.
-        unsafe {
-            let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-            assert_eq!(
-                libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()),
-                0
-            );
-            let mut attr = attr.assume_init();
-            let mut addr = std::ptr::null_mut::<libc::c_void>();
-            let mut size = 0usize;
-            assert_eq!(
-                libc::pthread_attr_getstack(&raw mut attr, &mut addr, &mut size),
-                0
-            );
-            libc::pthread_attr_destroy(&raw mut attr);
-            size
-        }
-    }
-
-    /// Stack size of the calling thread, from `pthread_get_stacksize_np`.
-    #[cfg(target_os = "macos")]
-    fn stack_size() -> usize {
-        // SAFETY: the calling thread is alive for this call, and
-        // `pthread_get_stacksize_np` only reads that thread's stack size.
-        unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Both transports configure `WORKER_STACK` on the Tokio builder.
+    /// Probing `pthread_attr_getstack` inside a multi-test process flakes
+    /// on glibc because NPTL's `stack_cache` recycles exited 2 MiB test
+    /// stacks for 1 MiB requests (`size <= cached <= 4 * size`).
     #[test]
     fn a_listen_blocking_thread_uses_the_stdio_stack() {
+        let want = format!("thread_stack_size: Some({WORKER_STACK})");
+        let stdio_dbg = format!("{:?}", runtime_builder(false));
+        let listen_dbg = format!("{:?}", runtime_builder(true));
+        assert!(stdio_dbg.contains(&want), "stdio builder: {stdio_dbg}");
+        assert!(listen_dbg.contains(&want), "listen builder: {listen_dbg}");
         let rt = runtime(true).expect("listen runtime");
-        let size = rt
-            .block_on(async { tokio::task::spawn_blocking(stack_size).await })
-            .expect("stack probe");
-        assert!(
-            (WORKER_STACK..WORKER_STACK.saturating_add(64 * 1024)).contains(&size),
-            "listen stack {size} is not {WORKER_STACK}"
-        );
+        let ran = rt
+            .block_on(async { tokio::task::spawn_blocking(|| 1usize).await })
+            .expect("blocking task");
+        assert_eq!(ran, 1);
     }
 }
