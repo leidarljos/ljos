@@ -14332,9 +14332,8 @@ pub fn panel_member_argv(prompt_file: &Path, cwd: Option<&str>, persona: &str) -
     panel_runner::member_argv_or_fallback(prompt_file, cwd, persona, &on_path)
 }
 
-/// Maximum concurrent panel member processes to avoid CPU starvation, memory
-/// pressure, and model rate limit exhaustion. Unset defaults to available
-/// parallelism clamped to [1, 4]. Set to 0 to disable concurrency limits.
+/// Available parallelism clamped to [1, 4], the panel count when
+/// `LJOS_PANEL_CONCURRENCY` and `LJOS_MAX_PARALLEL` name none.
 #[must_use]
 fn panel_machine_cap() -> usize {
     std::thread::available_parallelism()
@@ -14370,6 +14369,10 @@ pub(crate) fn parallel_counted(raw: &str) -> Counted {
     panel_limit(Some(raw))
 }
 
+/// Maximum concurrent panel member processes to avoid CPU starvation, memory
+/// pressure, and model rate limit exhaustion. Unset defaults to available
+/// parallelism clamped to [1, 4]. Set to 0 to disable concurrency limits.
+#[must_use]
 pub fn panel_concurrency() -> usize {
     let chosen =
         std::env::var("LJOS_PANEL_CONCURRENCY").or_else(|_| std::env::var("LJOS_MAX_PARALLEL"));
