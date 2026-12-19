@@ -18,33 +18,33 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 The Shard script tests step runs this.
 
-```
+```bash
 scripts/test-shard-test.sh
 ```
 
 The Shard coverage step runs this.
 
-```
+```bash
 scripts/test-shard.sh --check
 ```
 
 The Workspace tests step runs this for that leg.
 
-```
+```bash
 scripts/test-shard.sh "<shard>"
 ```
 
 The `lib` leg builds the `ljos` binary first.
 One lib test runs that binary.
 
-```
+```bash
 cargo build --locked -p ljos --bin ljos
 ```
 
 The `rest` leg builds the `ljos-hud` binary first.
 The `hud_flags` test runs that binary.
 
-```
+```bash
 cargo build --locked -p ljos-hud --bin ljos-hud
 ```
 
