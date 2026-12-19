@@ -268,6 +268,25 @@ fn assert_owner(case: &str, env: &Env, issue: &str, org: &str, expected_holder: 
     );
 }
 
+fn assert_refused(answer: &serde_json::Value, issue: &str, owner: &str) {
+    // A policy refusal carries the label and retry step in the two text
+    // blocks. A protocol error would not say who holds the ticket.
+    assert!(answer.get("error").is_none(), "{answer}");
+    let result = &answer["result"];
+    assert_eq!(result["isError"], false, "{answer}");
+    let blocks = result["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2, "{answer}");
+    let refusal = blocks[0]["text"].as_str().unwrap();
+    let prefix = format!("label claim-conflict: claim: {issue} is held by another ({owner},");
+    assert!(refusal.starts_with(&prefix), "{answer}");
+    assert!(claimed_id(refusal).is_none(), "{refusal}");
+    assert_eq!(
+        blocks[1]["text"],
+        "next: ljos_start did not do its work; follow the step the label names, or tell the person, then call ljos_start again",
+        "{answer}"
+    );
+}
+
 fn run_order(case: &str, first_meta: bool) {
     let env = setup(case);
     let seat = "saddle";
@@ -331,16 +350,7 @@ fn run_order(case: &str, first_meta: bool) {
     // A refusal must leave the task, options, checklist and owner unchanged.
     second["params"]["arguments"]["options"] = serde_json::json!(["ship", "hold"]);
     let refused = call(&second);
-    let refusal = result_text(&refused);
-    assert!(
-        refusal.contains(&first_issue) && refusal.contains("held by another"),
-        "{refusal}"
-    );
-    assert!(claimed_id(&refusal).is_none(), "{refusal}");
-    assert!(
-        refused.get("error").is_some() || refused["result"]["isError"] == true,
-        "{refused}"
-    );
+    assert_refused(&refused, &first_issue, expected_first_holder);
     assert_eq!(env.issue_org(&first_issue), original);
 
     let mut checklist = second.clone();
@@ -348,11 +358,7 @@ fn run_order(case: &str, first_meta: bool) {
     checklist["params"]["arguments"]["issue"] = serde_json::json!(first_issue);
     checklist["params"]["arguments"]["items"] = serde_json::json!(["an unauthorized change"]);
     let denied = call(&checklist);
-    assert!(result_text(&denied).contains("held by another"), "{denied}");
-    assert!(
-        denied.get("error").is_some() || denied["result"]["isError"] == true,
-        "{denied}"
-    );
+    assert_refused(&denied, &first_issue, expected_first_holder);
     assert_eq!(env.issue_org(&first_issue), original);
     assert_owner(case, &env, &first_issue, &original, expected_first_holder);
 
