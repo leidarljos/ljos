@@ -38,8 +38,9 @@ struct Ports {
     store_ro: u16,
     docs_ro: u16,
     drop: u16,
-    /// Local SOCKS5 port in userspace mode when `--socks-port` and
-    /// `LJOS_MESH_SOCKS_PORT` are unset.
+    /// Local SOCKS5 port in userspace mode when neither `--socks-port` nor
+    /// `LJOS_MESH_SOCKS_PORT` gives a port above 0.
+    /// `0` falls through to `1055`.
     socks: u16,
 }
 
