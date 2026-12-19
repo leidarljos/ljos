@@ -109,3 +109,76 @@ fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> 
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".sidecar");
+        fs::create_dir(&dir).unwrap();
+        crate::change_mode(&dir, 0o700).unwrap();
+        (root, dir.join("pack.lock"))
+    }
+
+    #[test]
+    fn reports_identity_without_altering_the_writer() {
+        let (root, lock) = fixture();
+        assert_eq!(inspect(root.path()), None);
+        let pid = std::process::id() as i32;
+        crate::write_file(&lock, format!("{pid}\n")).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Present { pid }));
+        let dead = i32::MAX;
+        let record = format!("{dead}\n");
+        crate::write_file(&lock, &record).unwrap();
+        let meta = lock.metadata().unwrap();
+        let stale = PackWriter::AbsentLocally {
+            pid: dead,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        assert_eq!(inspect(root.path()), Some(stale));
+        assert_eq!(fs::read_to_string(&lock).unwrap(), record);
+        assert_eq!(lock.metadata().unwrap().ino(), meta.ino());
+        assert!(!trusted(&meta, meta.uid().wrapping_add(1)));
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_out_of_range_process_identifiers() {
+        let (root, lock) = fixture();
+        for raw in [
+            "", "0\n", "-1\n", "+1\n", "01\n", "3", "4\r\n", "5 \n", " 6\n", "7\n8\n",
+            "2147483648\n", "12345678901\n",
+        ] {
+            crate::write_file(&lock, raw).unwrap();
+            assert_eq!(inspect(root.path()), Some(PackWriter::Unknown), "{raw:?}");
+        }
+        crate::write_file(&lock, [0xff, b'\n']).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+    }
+
+    #[test]
+    fn refuses_links_and_writable_files_or_directories() {
+        let (root, lock) = fixture();
+        let outside = root.path().join("outside");
+        crate::write_file(&outside, b"1\n").unwrap();
+        #[expect(clippy::disallowed_methods, reason = "fixture for a linked lock")]
+        std::os::unix::fs::symlink(&outside, &lock).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+        assert_eq!(fs::read(&outside).unwrap(), b"1\n");
+
+        let (root, lock) = fixture();
+        crate::write_file(&lock, b"1\n").unwrap();
+        crate::change_mode(&lock, 0o666).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+        crate::change_mode(&lock, 0o600).unwrap();
+        let parent = lock.parent().unwrap();
+        crate::change_mode(parent, 0o770).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+        crate::change_mode(parent, 0o700).unwrap();
+        #[expect(clippy::disallowed_methods, reason = "fixture for a second directory entry")]
+        fs::hard_link(&lock, root.path().join("alias")).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+    }
+}
