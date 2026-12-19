@@ -6810,6 +6810,7 @@ fn main() {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     ljos_cli::output::set_output_kind(output_kind(&argv));
     ljos_cli::output::install_panic_hook();
+    let _ = ljos_cli::raise_open_file_limit();
     ljos_cli::hook_trace::start();
     // A dash `--seat` value names no seat, so it stops the run before `hookd`,
     // the tool server or any command reads the line.

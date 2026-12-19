@@ -376,6 +376,7 @@ fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
 fn main() {
     ljos_cli::output::set_output_kind(ljos_cli::output::Kind::Machine);
     ljos_cli::output::install_panic_hook();
+    let _ = ljos_cli::raise_open_file_limit();
     if let Err(err) = run() {
         ljos_cli::output::say_error(&err);
         std::process::exit(1);

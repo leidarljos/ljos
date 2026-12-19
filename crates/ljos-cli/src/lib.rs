@@ -62459,34 +62459,104 @@ unsafe fn wait_holding(fd: libc::c_int, limit: libc::c_int) {
     libc::_exit(128 + libc::WTERMSIG(status));
 }
 
-/// The upper bound of the linear descriptor walks.
+/// Target soft `RLIMIT_NOFILE` applied at process startup.
+///
+/// macOS defaults the soft limit to 256 even when the hard limit is
+/// `RLIM_INFINITY`, and rejects `setrlimit(RLIMIT_NOFILE, RLIM_INFINITY)`
+/// with `EINVAL`. Raising to macOS `OPEN_MAX` (10,240), clamped to the hard
+/// limit, avoids `EMFILE` under concurrent tracker, packset, and subprocess
+/// work without lowering a higher inherited soft limit.
+const OPEN_FILE_SOFT_TARGET: libc::rlim_t = 10_240;
+
+/// Compute the raised soft `RLIMIT_NOFILE`, or `None` when `cur` already
+/// meets `target` or cannot be raised within `max`.
+pub(crate) const fn raised_nofile_soft(
+    cur: libc::rlim_t,
+    max: libc::rlim_t,
+    target: libc::rlim_t,
+) -> Option<libc::rlim_t> {
+    if cur == libc::RLIM_INFINITY || cur >= target {
+        return None;
+    }
+    let wanted = if max == libc::RLIM_INFINITY || max > target {
+        target
+    } else {
+        max
+    };
+    if wanted <= cur {
+        return None;
+    }
+    Some(wanted)
+}
+
+/// Raise the process soft `RLIMIT_NOFILE` toward [`OPEN_FILE_SOFT_TARGET`]
+/// within the current hard limit.
+///
+/// Returns the new soft limit when raised, or `None` when the soft limit
+/// was already at or above the target, could not be raised within the hard
+/// limit, or the kernel rejected the query or change.
+pub fn raise_open_file_limit() -> Option<libc::rlim_t> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` fills one `rlimit` struct for this process.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    let wanted = raised_nofile_soft(lim.rlim_cur, lim.rlim_max, OPEN_FILE_SOFT_TARGET)?;
+    let next = libc::rlimit {
+        rlim_cur: wanted,
+        rlim_max: lim.rlim_max,
+    };
+    // SAFETY: `setrlimit` raises only `rlim_cur` within `lim.rlim_max`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+        Some(wanted)
+    } else {
+        None
+    }
+}
+
+/// The upper bound of the linear descriptor walks when the open-descriptor
+/// table cannot be listed.
 ///
 /// `close_inherited_files_scan`, the tracker gc walk, and the
-/// `wait_holding` fallback where `close_range(2)` is missing stop below
-/// this bound, so a descriptor at or above it stays open through them.
-/// `close_range` and the Linux `/proc/self/fd` walk have no such cap.
+/// `wait_holding` fallback where `close_range(2)` is missing clamp
+/// `sysconf(_SC_OPEN_MAX)` to this cap, then raise the bound past the
+/// highest open descriptor when the platform lists open descriptors.
+/// `close_range`, the Linux `/proc/self/fd` walk, and the macOS
+/// `proc_pidinfo` walk have no such cap.
 const INHERITED_FD_CAP: libc::c_long = 65_536;
 
 /// The bound [`gc_tracker_past`] passes to its inherited-file close and
 /// its table walk.
 ///
 /// Both sites share this value, computed before `fork`. The floor of 256
-/// raises a smaller `open_max` in [`scan_limit`], and both walks use that
-/// bound.
+/// raises a smaller `open_max` in [`scan_limit`], and any descriptor
+/// currently open above that bound raises the result past it.
 pub(crate) fn tracker_gc_scan_bound() -> libc::c_int {
     open_file_scan_limit(256)
 }
 
-/// Query `sysconf(_SC_OPEN_MAX)` before `fork` and clamp it with
-/// [`scan_limit`].
+/// Query `sysconf(_SC_OPEN_MAX)` before `fork`, clamp it with
+/// [`scan_limit`], and extend it past the highest currently open descriptor.
 ///
 /// POSIX.1-2024 does not list `sysconf(3)` as async-signal-safe, so callers
 /// compute this bound in the parent and pass it into the post-`fork` hook.
+/// Including the highest open descriptor ensures descriptors already open
+/// above a lowered soft `RLIMIT_NOFILE` (such as macOS's 256 default) are
+/// still visited by linear scans.
 pub(crate) fn open_file_scan_limit(floor: libc::c_long) -> libc::c_int {
     // SAFETY: `sysconf(_SC_OPEN_MAX)` runs before `fork` and reads a
     // process limit with no pointer arguments.
     let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    scan_limit(open_max, floor)
+    let base = scan_limit(open_max, floor);
+    // SAFETY: `highest_open_fd` uses only async-signal-safe calls and stack
+    // storage, so test children that call this after `fork` do not allocate.
+    match unsafe { highest_open_fd() } {
+        Some(max_fd) => base.max(max_fd.saturating_add(1)),
+        None => base,
+    }
 }
 
 /// Clamp `open_max` from `sysconf` for a descriptor walk.
@@ -62533,17 +62603,21 @@ pub(crate) unsafe fn close_inherited_files(
     if close_inherited_files_proc(keep_a, keep_b) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if close_inherited_files_macos(keep_a, keep_b) {
+        return;
+    }
     close_inherited_files_scan(keep_a, keep_b, limit);
 }
 
-/// `true` when `/proc/self/fd` listed the table and regular files other
-/// than `keep_a` and `keep_b` were closed.
+/// `true` when `/proc/self/fd` listed the table and `visit` ran for every
+/// open descriptor other than the directory descriptor itself.
 ///
 /// # Safety
 ///
-/// Called after `fork` and before `exec`. It must not allocate.
+/// Async-signal-safe: uses raw syscalls and stack storage with no allocation.
 #[cfg(target_os = "linux")]
-unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+unsafe fn for_each_proc_fd(mut visit: impl FnMut(libc::c_int)) -> bool {
     let path = c"/proc/self/fd";
     #[expect(
         clippy::disallowed_methods,
@@ -62586,8 +62660,8 @@ unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -
             let name = &buf[pos + 19..pos + reclen];
             let name = name.split(|&byte| byte == 0).next().unwrap_or(name);
             if let Some(fd) = fd_from_proc_name(name) {
-                if fd >= 3 && fd != dir && fd != keep_a && fd != keep_b && regular_file(fd) {
-                    libc::close(fd);
+                if fd != dir {
+                    visit(fd);
                 }
             }
             pos += reclen;
@@ -62595,6 +62669,147 @@ unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -
     }
     libc::close(dir);
     true
+}
+
+/// `true` when `/proc/self/fd` listed the table and regular files other
+/// than `keep_a` and `keep_b` were closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+#[cfg(target_os = "linux")]
+unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    for_each_proc_fd(|fd| {
+        // SAFETY: `fd` is an open descriptor other than `dir`; `close` runs only on
+        // regular files at or above 3 other than `keep_a` and `keep_b`.
+        unsafe {
+            if fd >= 3 && fd != keep_a && fd != keep_b && regular_file(fd) {
+                libc::close(fd);
+            }
+        }
+    })
+}
+
+/// Highest currently open descriptor in this process, or `None` when the
+/// table cannot be listed.
+///
+/// # Safety
+///
+/// Async-signal-safe: uses only stack storage and no allocation.
+#[cfg(target_os = "linux")]
+unsafe fn highest_open_fd() -> Option<libc::c_int> {
+    let mut max_fd: libc::c_int = -1;
+    let listed = for_each_proc_fd(|fd| {
+        if fd > max_fd {
+            max_fd = fd;
+        }
+    });
+    if listed && max_fd >= 0 {
+        Some(max_fd)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDLISTFDS: libc::c_int = 1;
+
+#[cfg(target_os = "macos")]
+const MACOS_FD_LIST_CAP: usize = 512;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcFdInfo {
+    proc_fd: i32,
+    proc_fdtype: u32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+/// `true` when `proc_pidinfo(PROC_PIDLISTFDS)` returned the complete open
+/// descriptor table in stack storage and `visit` ran for every descriptor.
+///
+/// # Safety
+///
+/// Async-signal-safe: one `proc_pidinfo` syscall into a stack buffer with
+/// no allocation.
+#[cfg(target_os = "macos")]
+unsafe fn for_each_macos_fd(mut visit: impl FnMut(libc::c_int)) -> bool {
+    let mut buf = [ProcFdInfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; MACOS_FD_LIST_CAP];
+    let buf_bytes = (buf.len() * std::mem::size_of::<ProcFdInfo>()) as libc::c_int;
+    let nbytes = proc_pidinfo(
+        libc::getpid(),
+        PROC_PIDLISTFDS,
+        0,
+        buf.as_mut_ptr().cast(),
+        buf_bytes,
+    );
+    if nbytes <= 0 || nbytes >= buf_bytes {
+        return false;
+    }
+    let count = (nbytes as usize) / std::mem::size_of::<ProcFdInfo>();
+    for entry in &buf[..count] {
+        visit(entry.proc_fd);
+    }
+    true
+}
+
+/// `true` when `proc_pidinfo(PROC_PIDLISTFDS)` listed the table and
+/// regular files other than `keep_a` and `keep_b` were closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+#[cfg(target_os = "macos")]
+unsafe fn close_inherited_files_macos(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    for_each_macos_fd(|fd| {
+        // SAFETY: `fd` is an open descriptor listed by `proc_pidinfo`; `close` runs
+        // only on regular files at or above 3 other than `keep_a` and `keep_b`.
+        unsafe {
+            if fd >= 3 && fd != keep_a && fd != keep_b && regular_file(fd) {
+                libc::close(fd);
+            }
+        }
+    })
+}
+
+/// Highest currently open descriptor in this process, or `None` when the
+/// table cannot be listed in stack storage.
+///
+/// # Safety
+///
+/// Async-signal-safe: uses only stack storage and no allocation.
+#[cfg(target_os = "macos")]
+unsafe fn highest_open_fd() -> Option<libc::c_int> {
+    let mut max_fd: libc::c_int = -1;
+    let listed = for_each_macos_fd(|fd| {
+        if fd > max_fd {
+            max_fd = fd;
+        }
+    });
+    if listed && max_fd >= 0 {
+        Some(max_fd)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+unsafe fn highest_open_fd() -> Option<libc::c_int> {
+    None
 }
 
 /// Decimal directory name under `/proc/self/fd`, or `None`.
@@ -62615,9 +62830,11 @@ fn fd_from_proc_name(name: &[u8]) -> Option<libc::c_int> {
     Some(number)
 }
 
-/// Close regular files from 3 up except `keep_a` and `keep_b`, by walking
-/// the table. Descriptors at or above [`INHERITED_FD_CAP`] stay open when
-/// the soft limit is higher. A keep of `-1` is not a descriptor.
+/// Close regular files in `[3, limit)` except `keep_a` and `keep_b`, by
+/// walking the table. Callers compute `limit` with [`open_file_scan_limit`],
+/// which clamps `sysconf(_SC_OPEN_MAX)` to [`INHERITED_FD_CAP`] and then
+/// extends past the highest open descriptor when the table can be listed. A
+/// keep of `-1` is not a descriptor.
 ///
 /// # Safety
 ///
@@ -63236,6 +63453,8 @@ mod inherited_close_tests {
         Fixed(libc::c_int),
         /// Lower the soft `RLIMIT_NOFILE` to this value, then use the tracker gc bound.
         TrackerGc(libc::rlim_t),
+        /// Lower the soft `RLIMIT_NOFILE` to this value, then use `open_file_scan_limit(0)`.
+        OpenFileZero(libc::rlim_t),
     }
 
     fn write_status(fd: libc::c_int, byte: u8) -> bool {
@@ -63515,6 +63734,9 @@ mod inherited_close_tests {
         unsafe {
             cmd.pre_exec(move || {
                 let mut live = srcs;
+                if targets[..n].iter().any(|&fd| fd >= 256) {
+                    let _ = super::raise_open_file_limit();
+                }
                 if !place_on_targets(&mut live[..n], &targets[..n], keep_a, keep_b) {
                     let fail = [SCAN_DUP_FAILED; PLACED_MAX];
                     return send_bytes(report_write, &fail[..n]);
@@ -63527,6 +63749,13 @@ mod inherited_close_tests {
                             return send_bytes(report_write, &fail[..n]);
                         }
                         super::tracker_gc_scan_bound()
+                    }
+                    ScanBound::OpenFileZero(soft) => {
+                        if !lower_soft_nofile(soft) {
+                            let fail = [SCAN_LIMIT_FAILED; PLACED_MAX];
+                            return send_bytes(report_write, &fail[..n]);
+                        }
+                        super::open_file_scan_limit(0)
                     }
                 };
                 for target in targets[..n].iter().copied() {
@@ -63854,7 +64083,7 @@ mod inherited_close_tests {
         reason = "a hard open-file limit below 512 is reported on the test harness"
     )]
     fn tracker_gc_scan_bound_is_the_floor_under_a_narrow_soft_limit() {
-        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
         // SAFETY: `sysconf(_SC_OPEN_MAX)` reads this process's open-file limit.
         let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         let bound = super::tracker_gc_scan_bound();
@@ -63882,6 +64111,115 @@ mod inherited_close_tests {
                 "hard open-file limit {hard} does not exceed 256; skipping the above-floor step"
             );
         }
+    }
+
+    /// A regular file open at descriptor 300 (past both the soft limit 256
+    /// and the 256 gc floor) is closed by both `tracker_gc_scan_bound` and
+    /// `open_file_scan_limit(0)`.
+    ///
+    /// Without listing the highest open descriptor, both bounds stop at 256
+    /// when soft `RLIMIT_NOFILE` is 256, leaving descriptor 300 open.
+    #[test]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "a hard open-file limit at or below 300 is reported on the test harness"
+    )]
+    fn close_inherited_scan_closes_fd_past_soft_limit_and_gc_floor() {
+        let _env = crate::test_env_lock();
+        let hard = hard_nofile();
+        if hard <= 300 {
+            eprintln!("hard open-file limit {hard} does not exceed 300; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target: libc::c_int = 300;
+        let gc_state = scan_new_file(
+            dir.path(),
+            "leak-gc",
+            target,
+            -1,
+            -1,
+            ScanBound::TrackerGc(256),
+        );
+        expect_descriptor(gc_state, target, false);
+        let zero_state = scan_new_file(
+            dir.path(),
+            "leak-zero",
+            target,
+            -1,
+            -1,
+            ScanBound::OpenFileZero(256),
+        );
+        expect_descriptor(zero_state, target, false);
+    }
+
+    /// `raised_nofile_soft` clamps to the target and hard limit and never
+    /// lowers a soft limit that already meets or exceeds the target.
+    #[test]
+    fn raised_nofile_soft_clamps_to_target_and_hard_limit() {
+        let _env_read = crate::test_env_read_lock();
+        let target = super::OPEN_FILE_SOFT_TARGET;
+        let inf = libc::RLIM_INFINITY;
+        assert_eq!(super::raised_nofile_soft(256, inf, target), Some(target));
+        assert_eq!(super::raised_nofile_soft(256, 4_096, target), Some(4_096));
+        assert_eq!(super::raised_nofile_soft(256, 256, target), None);
+        assert_eq!(super::raised_nofile_soft(target, inf, target), None);
+        assert_eq!(super::raised_nofile_soft(65_536, inf, target), None);
+        assert_eq!(super::raised_nofile_soft(inf, inf, target), None);
+    }
+
+    /// `raise_open_file_limit` raises a 256 soft `RLIMIT_NOFILE` toward
+    /// `OPEN_FILE_SOFT_TARGET` within the hard limit in a forked child.
+    #[test]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "a hard open-file limit at or below 256 is reported on the test harness"
+    )]
+    fn raise_open_file_limit_lifts_256_soft_limit_in_child() {
+        let _env = crate::test_env_lock();
+        let hard = hard_nofile();
+        let Some(want) = super::raised_nofile_soft(256, hard, super::OPEN_FILE_SOFT_TARGET) else {
+            eprintln!("hard open-file limit {hard} does not exceed 256; skipping");
+            return;
+        };
+        let report = Pipe::new();
+        let report_write = report.write;
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.arg("-c").arg("exit 0");
+        // SAFETY: the closure runs in the forked child before exec. The child
+        // has one thread; `getrlimit`, `setrlimit`, and `write` do not
+        // allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                if !lower_soft_nofile(256) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPROTO));
+                }
+                let _ = super::raise_open_file_limit();
+                let mut lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // `getrlimit` fills one `rlimit` struct for this child. The
+                // closure sits in the `unsafe` block above.
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let bytes = lim.rlim_cur.to_ne_bytes();
+                send_bytes(report_write, &bytes)
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|err| panic!("raise child failed: {err}"));
+        let status = child.wait().unwrap();
+        assert!(status.success(), "raise child {status}");
+        let mut buf = [0u8; std::mem::size_of::<libc::rlim_t>()];
+        assert!(
+            read_exact(report.read, &mut buf),
+            "raise child sent no limit"
+        );
+        let got = libc::rlim_t::from_ne_bytes(buf);
+        assert_eq!(got, want, "soft limit after raise");
     }
 }
 
