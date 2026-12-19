@@ -21,6 +21,8 @@
 
 mod ledger;
 mod pack_writer;
+#[cfg(test)]
+mod recovery_tests;
 
 pub use pack_writer::PackWriter;
 use std::collections::{BTreeMap, BTreeSet};
