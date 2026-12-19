@@ -2964,6 +2964,10 @@ enum Cmd {
     /// Needs the `ljos-hud` program. A missing program exits 127. `--hide`
     /// when that program is not installed exits 0. `ljos statusline` prints
     /// the same seat in one line without that program.
+    /// `--size` is width x height, from 320 to 8192, and `--watch-secs` is
+    /// a whole number of seconds from 1 to 3600.
+    /// A flag wins over `LJOS_HUD_SIZE` or `LJOS_HUD_WATCH_SECS`.
+    /// Those win over 1100x720 and 2 seconds. A bad value exits 2.
     ///
     /// Example: `ljos hud`
     Hud {
@@ -2982,6 +2986,18 @@ enum Cmd {
         /// Write a user-local .desktop launcher and Sway overlay include.
         #[arg(long)]
         install_desktop: bool,
+        /// Window size as width x height, from 320 to 8192.
+        ///
+        /// Default is `LJOS_HUD_SIZE`, or 1100x720. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--size` value.
+        #[arg(long, value_name = "WxH", allow_hyphen_values = true)]
+        size: Option<String>,
+        /// Watch period in whole seconds, from 1 to 3600.
+        ///
+        /// Default is `LJOS_HUD_WATCH_SECS`, or 2. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--watch-secs` value.
+        #[arg(long, value_name = "N", allow_hyphen_values = true)]
+        watch_secs: Option<String>,
     },
     /// Print how work on one ticket is meant to run.
     ///
@@ -11352,6 +11368,8 @@ fn run_command() -> Result<()> {
             show,
             hide,
             install_desktop,
+            size,
+            watch_secs,
         } => {
             std::process::exit(ljos_cli::hud::run(ljos_cli::hud::HudLaunch {
                 foreground,
@@ -11359,6 +11377,8 @@ fn run_command() -> Result<()> {
                 show,
                 hide,
                 install_desktop,
+                size,
+                watch_secs,
             }));
         }
         Cmd::Protocol { full } => {

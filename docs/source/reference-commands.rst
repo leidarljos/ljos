@@ -57,8 +57,8 @@ A word that is not a command names the verb it was reaching for as a line that r
    Stores: pack. The memories a task activates: search hits spread along the links, strongest first. The page names the activation and whether the row is a seed. ``--fire`` wires the strongest eight together. ``--ppr`` walks links with Personalized PageRank instead of fixed-depth spreading. ``--as`` walks the links as that persona. ``--json`` prints the rows.
 ``due [--all] [--judge] [--json]``
    Stores: pack. Sweeps the pack first (reviews left due past twice their interval lapse; never-recalled claims missed three times are forgotten), then the claims whose review is due, soonest first. The page says shown N of M and names the seat and the ticket. ``--all`` lists every due memory and grades none. ``--json`` prints the rows. ``--judge`` sends the page to the review judges.
-``hud [--foreground] [--toggle|--show|--hide] [--install-desktop]``
-   Stores: none. Exec sibling ``ljos-hud``. A missing program exits 127. ``--hide`` when that program is not installed exits 0. The musl CLI never links iced.
+``hud [--foreground] [--size WxH] [--watch-secs N] [--toggle|--show|--hide] [--install-desktop]``
+   Stores: none. Exec sibling ``ljos-hud``. ``--size`` sets the window as width x height, each side from 320 to 8192, default ``LJOS_HUD_SIZE`` or 1100x720. ``--watch-secs`` sets the watch period in whole seconds from 1 to 3600, default ``LJOS_HUD_WATCH_SECS`` or 2. A flag wins over its variable, and a variable wins over the default. A bad value exits 2 before a window or a socket is made. ``--hide`` accepts those flags and never opens a window. ``--show`` and ``--toggle`` accept those flags and, when no HUD answers, open a window at that size and watch period. A running HUD keeps its window. A missing program exits 127. ``--hide`` when that program is not installed exits 0. The musl CLI never links iced.
 ``habit [NAME [VALUE]] [--unit U] [--every 7d] [--source S]``
    Stores: pack. With a value, take a reading: the earlier reading is superseded and kept as what it was, the next is due one cadence on; without, list each habit's latest reading with the change since the one before.
 ``graded ID [--lapsed]``
@@ -431,7 +431,7 @@ handover --issue --out --project --scope --since-size --to
 help --all
 hook --brief-once --budget-tokens --drain --event --fail-on-deny --git-commit --git-hook --limit --prompt --runner --text
 hubs --json --limit
-hud --foreground --hide --install-desktop --show --toggle
+hud --foreground --hide --install-desktop --show --size --toggle --watch-secs
 inbox --all --sync
 init --dir --force --json --no-keygen --project --recipient --register --scope
 island --as --fire --json --ppr

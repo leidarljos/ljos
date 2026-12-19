@@ -22,7 +22,9 @@ Variable                                                    Read by
 ``LJOS_CARDS_DIR``                                          the server's cards directory
 ``LJOS_MCP_TOOLS``                                          the tools ``ljos-mcp`` lists; unset, the core set (see :doc:`MCP tools <reference-mcp>`); ``all`` lists every tool; else names split on commas or spaces
 ``LJOS_HUD_BIN``                                            path to ``ljos-hud``; else sibling of ``ljos``, then PATH
+``LJOS_HUD_SIZE``                                           window size for ``ljos-hud``, as width x height; a blank value counts as unset; else 1100x720; each side from 320 to 8192
 ``LJOS_HUD_SOCKET``                                         summon socket; else ``$XDG_RUNTIME_DIR/ljos/hud.sock``
+``LJOS_HUD_WATCH_SECS``                                     seconds between HUD watch polls; a blank value counts as unset; else 2; a whole number from 1 to 3600
 ``LJOS_TRACKER_GIT``                                        ``log`` (aliases ``async``, ``rfc9162``, ``sidecar``) skips hot-path git commits and appends each write to an authenticated RFC 9162 sidecar pack (``.sidecar/pack``, compatible with ``rfc9162-sidecar``), periodically sealing a C2SP checkpoint and batch-committing unflushed paths via ``ljos tracker flush``; ``commit`` commits the ticket's ``issues.org``, and the sitting's and finish's sealed sync log, without pushing; ``off`` skips the commit and push, and the sync in passing; unset, commit and push. A landed commit or push is not printed. A refusal is one sentence. ``--verbose`` prints the lines. ``ljos sync`` by hand always pushes
 ``LJOS_TRACKER_PUSH_WAIT``                                  seconds the tracker push after a claim or finish waits; 5 when unset
 ``LJOS_TRACKER_BATCH_SECS``                                 seconds between tracker commits for notes. A plain note within that time of the checkout's last tracker commit stays on disk and on the pending list. The first note after it, any other tracker write, a push, the exit of the process that held it or the end of the session commits the held notes in one commit that names them. A claim, a ballot or a finish never waits. 60 when unset, ``0`` commits every write
@@ -136,8 +138,10 @@ LJOS variables
 - ``LJOS_HOOK_TRACE`` default unset; an empty value is ignored, and when ``ljos hook`` runs without ``-h``, ``--help``, ``--git-hook``, ``--text``, ``--drain``, ``--apply-book``, ``--finish-session``, ``--brief-once``, ``--judge-worker`` or ``--git-commit`` (including that flag with ``=``), the process appends stdin, stdout and stderr to the named file when that file is private to this user; a symlink is not written
 - ``LJOS_HUD_BIN`` default unset; sibling of ljos, then PATH
 - ``LJOS_HUD_LOG`` default unset; beside the summon socket
+- ``LJOS_HUD_SIZE`` default 1100x720; a blank value counts as unset; each side from 320 to 8192
 - ``LJOS_HUD_SOCKET`` default $XDG_RUNTIME_DIR/ljos/hud.sock
 - ``LJOS_HUD_TRAY`` default on
+- ``LJOS_HUD_WATCH_SECS`` default 2; a blank value counts as unset; a whole number from 1 to 3600
 - ``LJOS_INBOX_SYNC_WAIT`` default 30 seconds
 - ``LJOS_INSTALL_SH`` default unset
 - ``LJOS_INSTALL_URL`` default the published install script

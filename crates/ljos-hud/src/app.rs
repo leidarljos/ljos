@@ -12,8 +12,12 @@ use crate::summon::{self, SummonAction, SummonRequest, SummonServer};
 use crate::theme;
 use crate::view::{self, Pane};
 
-const HUD_W: f32 = 1100.0;
-const HUD_H: f32 = 720.0;
+/// Default window width. A missing flag and variable use this.
+pub(crate) const HUD_W: f32 = 1100.0;
+/// Default window height. A missing flag and variable use this.
+pub(crate) const HUD_H: f32 = 720.0;
+/// Default seconds between watch polls.
+pub(crate) const DEFAULT_WATCH_SECS: u64 = 2;
 
 /// First-paint inputs.
 pub struct BootOpts {
@@ -21,6 +25,12 @@ pub struct BootOpts {
     pub visible: bool,
     /// Bound summon socket, held for process lifetime.
     pub summon: Option<SummonServer>,
+    /// Window width.
+    pub width: f32,
+    /// Window height.
+    pub height: f32,
+    /// Seconds between watch polls.
+    pub watch_secs: u64,
 }
 
 /// iced messages.
@@ -69,10 +79,19 @@ pub struct HudApp {
     watch: WatchStamp,
     /// Island cue draft. Live cue is `snap.cue` after enter.
     cue: String,
+    width: f32,
+    height: f32,
+    watch_secs: u64,
 }
 
 impl HudApp {
-    fn new(visible: bool, summon: Option<SummonServer>) -> Self {
+    fn new(
+        visible: bool,
+        summon: Option<SummonServer>,
+        width: f32,
+        height: f32,
+        watch_secs: u64,
+    ) -> Self {
         Self {
             snap: Snapshot::banner_only(String::new()),
             pane: Pane::Due,
@@ -95,6 +114,9 @@ impl HudApp {
             now_unix: unix_now(),
             watch: WatchStamp::default(),
             cue: String::new(),
+            width,
+            height,
+            watch_secs,
         }
     }
 
@@ -295,7 +317,7 @@ impl HudApp {
 
     fn open_overlay(&mut self) -> Task<Message> {
         self.place_tries = 20;
-        let (id, open) = window::open(overlay_window());
+        let (id, open) = window::open(overlay_to_open(self));
         self.window_id = Some(id);
         self.opening = Some(id);
         open.map(|id| Message::WindowId(Some(id)))
@@ -314,7 +336,7 @@ impl HudApp {
             tasks.push(window::close(id));
         }
         self.visible = true;
-        let (id, open) = window::open(popout_window());
+        let (id, open) = window::open(popout_to_open(self));
         self.popout_id = Some(id);
         self.opening_popout = Some(id);
         tasks.push(open.map(|id| Message::WindowId(Some(id))));
@@ -420,21 +442,31 @@ impl HudApp {
     }
 }
 
+/// Settings `open_overlay` passes to `window::open`.
+fn overlay_to_open(app: &HudApp) -> window::Settings {
+    overlay_window(app.width, app.height)
+}
+
+/// Settings `pop_out` passes to `window::open`.
+fn popout_to_open(app: &HudApp) -> window::Settings {
+    popout_window(app.width, app.height)
+}
+
 /// The pop-out: a decorated window at the compositor's own level.
-pub fn popout_window() -> window::Settings {
+pub fn popout_window(width: f32, height: f32) -> window::Settings {
     let boot = icedtea::app::Boot::new("ljos", POPOUT_APP_ID)
         .decorations(true)
-        .size(HUD_W, HUD_H)
-        .min_size(360.0, 420.0);
+        .size(width, height)
+        .min_size(width.min(360.0), height.min(420.0));
     icedtea::app::bootstrap(&boot).window
 }
 
 /// Undecorated always-on-top overlay. Sway is told to float it over IPC.
-pub fn overlay_window() -> window::Settings {
+pub fn overlay_window(width: f32, height: f32) -> window::Settings {
     let boot = icedtea::app::Boot::new("ljos", OVERLAY_APP_ID)
         .overlay()
-        .size(HUD_W, HUD_H)
-        .min_size(360.0, 420.0);
+        .size(width, height)
+        .min_size(width.min(360.0), height.min(420.0));
     icedtea::app::bootstrap(&boot).window
 }
 
@@ -468,7 +500,13 @@ fn run_iced(opts: BootOpts) -> iced::Result {
 }
 
 fn boot(opts: BootOpts) -> (HudApp, Task<Message>) {
-    let mut app = HudApp::new(opts.visible, opts.summon);
+    let mut app = HudApp::new(
+        opts.visible,
+        opts.summon,
+        opts.width,
+        opts.height,
+        opts.watch_secs,
+    );
     app.tray_quit = crate::tray::start();
     let open = if app.visible {
         app.open_overlay()
@@ -536,7 +574,17 @@ fn delayed_activate(attempt: u8) -> Task<Message> {
     )
 }
 
-fn subscription(_app: &HudApp) -> Subscription<Message> {
+/// The 50 ms frame clock stays. The watch period is the one from boot.
+fn frame_and_watch(watch_secs: u64) -> (Duration, Duration) {
+    (Duration::from_millis(50), Duration::from_secs(watch_secs))
+}
+
+/// Frame clock and watch period that `subscription` arms.
+fn subscription_periods(app: &HudApp) -> (Duration, Duration) {
+    frame_and_watch(app.watch_secs)
+}
+
+fn subscription(app: &HudApp) -> Subscription<Message> {
     let keys = event::listen_with(|event, status, id| match event {
         Event::Window(window::Event::CloseRequested) => Some(Message::Close(id)),
         Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
@@ -547,8 +595,9 @@ fn subscription(_app: &HudApp) -> Subscription<Message> {
         }
         _ => None,
     });
-    let tick = time::every(Duration::from_millis(50)).map(|_| Message::Tick);
-    let watch = time::every(Duration::from_secs(2)).map(|_| Message::Watch);
+    let (frame, watch) = subscription_periods(app);
+    let tick = time::every(frame).map(|_| Message::Tick);
+    let watch = time::every(watch).map(|_| Message::Watch);
     Subscription::batch([keys, tick, watch])
 }
 
@@ -560,7 +609,93 @@ mod tests {
 
     fn empty_app() -> HudApp {
         let _guard = crate::env_lock();
-        HudApp::new(true, None)
+        HudApp::new(true, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS)
+    }
+
+    #[test]
+    fn the_frame_clock_stays_and_the_watch_period_follows() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let (frame, watch) = frame_and_watch(DEFAULT_WATCH_SECS);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(2));
+        let (frame, watch) = frame_and_watch(9);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(9));
+    }
+
+    #[test]
+    fn window_settings_use_the_given_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let overlay = overlay_window(900.0, 600.0);
+        let popout = popout_window(320.0, 8192.0);
+        assert_eq!(overlay.size.width, 900.0);
+        assert_eq!(overlay.size.height, 600.0);
+        assert_eq!(popout.size.width, 320.0);
+        assert_eq!(popout.size.height, 8192.0);
+        let small = overlay_window(320.0, 320.0);
+        let min = small.min_size.expect("minimum size");
+        assert!(min.width <= 320.0);
+        assert!(min.height <= 320.0);
+        assert_eq!(small.size.width, 320.0);
+        assert_eq!(small.size.height, 320.0);
+    }
+
+    fn prod_fn(name: &str) -> String {
+        let src = include_str!("app.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap();
+        let marker = format!("fn {name}(");
+        let start = prod
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &prod[start..];
+        let end = rest[marker.len()..]
+            .find("\nfn ")
+            .map(|at| at + marker.len())
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn the_subscription_uses_the_booted_watch_period() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 9);
+        let (frame, watch) = subscription_periods(&app);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(9));
+        let body = prod_fn("subscription");
+        assert!(body.contains("subscription_periods(app)"), "{body}");
+        assert!(!body.contains("Duration::from_secs(2)"), "{body}");
+    }
+
+    #[test]
+    fn open_overlay_uses_the_booted_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 4);
+        let settings = overlay_to_open(&app);
+        assert_eq!(settings.size.width, 900.0);
+        assert_eq!(settings.size.height, 600.0);
+        let body = prod_fn("open_overlay");
+        assert!(body.contains("overlay_to_open(self)"), "{body}");
+        assert!(!body.contains("HUD_W"), "{body}");
+        assert!(!body.contains("HUD_H"), "{body}");
+    }
+
+    #[test]
+    fn pop_out_uses_the_booted_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 4);
+        let settings = popout_to_open(&app);
+        assert_eq!(settings.size.width, 900.0);
+        assert_eq!(settings.size.height, 600.0);
+        let body = prod_fn("pop_out");
+        assert!(body.contains("popout_to_open(self)"), "{body}");
+        assert!(!body.contains("HUD_W"), "{body}");
+        assert!(!body.contains("HUD_H"), "{body}");
     }
 
     #[test]
@@ -683,7 +818,7 @@ mod tests {
             std::env::set_var("XDG_ACTIVATION_TOKEN", "tok-boot");
             std::env::set_var("DESKTOP_STARTUP_ID", "startup");
         }
-        let app = HudApp::new(true, None);
+        let app = HudApp::new(true, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS);
         assert_eq!(app.pending_activation_token.as_deref(), Some("tok-boot"));
         assert!(std::env::var("XDG_ACTIVATION_TOKEN").is_err());
         assert!(std::env::var("DESKTOP_STARTUP_ID").is_err());
@@ -699,7 +834,7 @@ mod tests {
             std::env::set_var("XDG_ACTIVATION_TOKEN", "tok-hid");
             std::env::set_var("DESKTOP_STARTUP_ID", "startup");
         }
-        let app = HudApp::new(false, None);
+        let app = HudApp::new(false, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS);
         assert_eq!(app.pending_activation_token, None);
         assert!(!app.visible);
         assert!(std::env::var("XDG_ACTIVATION_TOKEN").is_err());

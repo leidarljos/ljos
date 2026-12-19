@@ -478,6 +478,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_HUD_SIZE",
+        default: "1100x720; a blank value counts as unset; each side from 320 to 8192",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_HUD_SOCKET",
         default: "$XDG_RUNTIME_DIR/ljos/hud.sock",
         group: "ljos",
@@ -485,6 +490,11 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_HUD_TRAY",
         default: "on",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_HUD_WATCH_SECS",
+        default: "2; a blank value counts as unset; a whole number from 1 to 3600",
         group: "ljos",
     },
     Var {

@@ -261,8 +261,8 @@ mod tests {
     fn overlay_and_popout_ids_differ() {
         let _process_read = ljos_test_boot::env_read_lock();
         let _process = ljos_test_boot::env_lock();
-        let s = crate::app::overlay_window();
-        let pop = crate::app::popout_window();
+        let s = crate::app::overlay_window(crate::app::HUD_W, crate::app::HUD_H);
+        let pop = crate::app::popout_window(crate::app::HUD_W, crate::app::HUD_H);
         assert!(!s.decorations);
         assert_eq!(s.level, iced::window::Level::AlwaysOnTop);
         assert!(pop.decorations, "the pop-out is a managed window");
