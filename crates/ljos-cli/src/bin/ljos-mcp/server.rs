@@ -1288,7 +1288,7 @@ pub struct FileArgs {
     #[serde(default)]
     pub encrypt: bool,
     /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
-    /// Needs vissue 0.26.0 or later.
+    /// A scope needs `encrypt` set. Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -2212,15 +2212,51 @@ fn empty_store_concrete(query: &str) -> String {
     )
 }
 
-/// How much of one row a tool result keeps. The rest is `ljos search`.
-const ROW_CAP: usize = 4_000;
+/// How much of one search row a tool result keeps when
+/// `LJOS_MCP_ROW_CAP` is unset, empty, zero, or not a string of ASCII
+/// digits. The rest of a longer row is `ljos search`.
+const DEFAULT_ROW_CAP: usize = 4_000;
+
+/// The most characters one search row may keep. Nothing else in this
+/// file bounds the characters of a search row, so a larger
+/// `LJOS_MCP_ROW_CAP` stops here.
+const MAX_ROW_CAP: usize = 100_000;
+
+/// The cap `raw` names, in characters.
+///
+/// Unset, empty, zero, or anything that is not a string of ASCII
+/// digits stays at [`DEFAULT_ROW_CAP`]. That includes a negative number
+/// and a number with a leading `+`. A whole number above
+/// [`MAX_ROW_CAP`] is clamped to that ceiling. Whitespace around a
+/// number is ignored.
+#[must_use]
+fn row_cap_from(raw: Option<&str>) -> usize {
+    let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return DEFAULT_ROW_CAP;
+    };
+    if text.starts_with('-') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return DEFAULT_ROW_CAP;
+    }
+    match text.parse::<u64>() {
+        Ok(0) => DEFAULT_ROW_CAP,
+        Ok(n) => usize::try_from(n).unwrap_or(MAX_ROW_CAP).min(MAX_ROW_CAP),
+        // A whole number that does not fit is past the ceiling.
+        Err(_) => MAX_ROW_CAP,
+    }
+}
+
+/// `LJOS_MCP_ROW_CAP` for this call. It is not cached.
+fn row_cap() -> usize {
+    row_cap_from(std::env::var("LJOS_MCP_ROW_CAP").ok().as_deref())
+}
 
 fn capped_row(text: &str, cut: &mut bool) -> String {
-    if text.chars().count() <= ROW_CAP {
+    let cap = row_cap();
+    if text.chars().count() <= cap {
         return text.to_string();
     }
     *cut = true;
-    let mut out: String = text.chars().take(ROW_CAP).collect();
+    let mut out: String = text.chars().take(cap).collect();
     out.push_str("...");
     out
 }
@@ -6607,6 +6643,46 @@ fn card_named(uri: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use rmcp::handler::server::ServerHandler;
+
+    #[test]
+    fn the_row_cap_stays_at_four_thousand_unless_it_names_a_whole_number() {
+        let _process = crate::process_lock();
+        let cases = [
+            (None, DEFAULT_ROW_CAP),
+            (Some(""), DEFAULT_ROW_CAP),
+            (Some("0"), DEFAULT_ROW_CAP),
+            (Some("-5"), DEFAULT_ROW_CAP),
+            (Some("abc"), DEFAULT_ROW_CAP),
+            (Some("12x"), DEFAULT_ROW_CAP),
+            (Some(" 300 "), 300),
+            (Some("300"), 300),
+            (Some("100000"), MAX_ROW_CAP),
+            (Some("100001"), MAX_ROW_CAP),
+            (Some("999999999999999999999"), MAX_ROW_CAP),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(row_cap_from(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_row_cap_is_read_on_each_call() {
+        let _process = crate::process_lock();
+        let lesson = "k".repeat(500);
+        // SAFETY: this test holds the process environment lock.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "200") };
+        let mut cut = false;
+        let row = capped_row(&lesson, &mut cut);
+        assert!(cut);
+        assert_eq!(row.chars().count(), 203);
+        assert!(row.ends_with("..."));
+        cut = false;
+        // SAFETY: this test holds the process environment lock.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "100000") };
+        let row = capped_row(&lesson, &mut cut);
+        assert!(!cut);
+        assert_eq!(row, lesson);
+    }
 
     #[test]
     fn a_scratch_file_is_private_unique_and_never_left_behind() {

@@ -18,3 +18,8 @@ allow = [
     "anthropic",
     "openai",
 ]
+
+# Synthetic capitalized issue id in block_issue_word / blockers tests from 04a8cfd1.
+context_allow = [
+    "\\bSoftware-62e0\\b",
+]

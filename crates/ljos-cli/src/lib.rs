@@ -10,6 +10,9 @@ ljos_test_boot::harness!();
 #[cfg(test)]
 mod capture_bound_tests;
 
+#[cfg(test)]
+mod deedar_sitting_tests;
+
 use std::path::{Path, PathBuf};
 
 use crate::output_wrap::Width;
@@ -13751,6 +13754,7 @@ fn spawn_judge_worker(
     // hook's session so a late reply finishes after `ljos hook` exits.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             libc::setsid();
             Ok(())
         });
@@ -14484,6 +14488,7 @@ pub(crate) fn detach(bin: &str, args: &[String], log: &Path) -> Result<()> {
     // forked child before exec.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             let pid = libc::fork();
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -14915,6 +14920,7 @@ fn spawn_member(persona: &str, argv: &[String], log: &Path) -> Result<std::proce
     // SAFETY: setsid is async-signal-safe and touches only the child.
     unsafe {
         cmd.pre_exec(|| {
+            close_inherited_files(-1, -1);
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -26932,7 +26938,7 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
         if !intact {
             let why = pack_copy::gate_refusal(trimmed)
                 .unwrap_or_else(|| "the pack would refuse this copy".into());
-            memory_port::keep_prose(trimmed, &note.kind, &why);
+            memory_port::keep_prose_for(&note.seat, trimmed, &note.kind, &why);
         }
         for text in copies {
             let mut item = note_queue::Queued {
@@ -27755,9 +27761,7 @@ pub fn user_fault_for(err: &anyhow::Error, again: &str) -> String {
     if busy_queue_line().is_some()
         && (is_pack_busy(err) || is_write_shed(err) || pack_under_load(err))
     {
-        return busy_queue_line()
-            .unwrap_or("pack busy, try again")
-            .to_string();
+        return busy_queue_line().unwrap_or_else(|| "pack busy, try again".to_string());
     }
     // A file the person named with `--out` is not the store.
     if top.contains("--out ") {
@@ -27993,15 +27997,12 @@ pub fn prompt_hook_wired() -> bool {
 }
 
 /// The lines `ljos remember` prints, for `ljos_remember` to return.
-/// A queued write is the one busy line. Anything stored is the plain
-/// acknowledgement and [`remember_note`].
+/// A queued write is the busy line, and a long lesson adds its piece count.
+/// Anything stored is the plain acknowledgement and [`remember_note`].
 #[must_use]
 pub fn remember_mcp_text(body: &Value) -> String {
-    if body["indexing"].as_str() == Some("waits") {
-        return REMEMBER_INDEX_WAITS_LINE.to_string();
-    }
-    if body["queued"].as_bool() == Some(true) {
-        return REMEMBER_QUEUED_LINE.to_string();
+    if body["indexing"].as_str() == Some("waits") || body["queued"].as_bool() == Some(true) {
+        return remember_queue_lines(body);
     }
     let mut text = format!(
         "{}\n{}",
@@ -28059,20 +28060,66 @@ pub fn memory_busy_line(n: usize) -> String {
 }
 
 fn remember_queued_body(text: &str) -> Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "queued": true,
         "kind": "lesson",
         "text": text,
-    })
+    });
+    attach_piece_count(&mut body, text);
+    body
 }
 
 fn remember_indexing_waits(text: &str) -> Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "indexing": "waits",
         "queued": true,
         "kind": "lesson",
         "text": text,
-    })
+    });
+    attach_piece_count(&mut body, text);
+    body
+}
+
+/// How many pieces a later drain saves `text` as.
+/// A text the pack accepts as one copy is one piece.
+fn lesson_piece_count(text: &str) -> usize {
+    let text = text.trim();
+    if text.is_empty() || pack_copy::pack_copy_ok(text) {
+        return 1;
+    }
+    pack_copy::pack_copies(text).len()
+}
+
+/// Record the piece count on a queued body when the text is more than one.
+fn attach_piece_count(body: &mut Value, text: &str) {
+    let pieces = lesson_piece_count(text);
+    if pieces > 1 {
+        body["pieces"] = Value::from(pieces as u64);
+    }
+}
+
+/// The extra sentence when a queued lesson is more than one piece.
+fn piece_warning(n: usize) -> String {
+    format!(
+        "This text is too long for one memory, so a later call saves it as {n} pieces. \
+         Shorter sentences keep it whole."
+    )
+}
+
+/// The lines a queued remember prints.
+/// One piece is the existing line alone.
+/// More than one piece adds how many a later call saves.
+#[must_use]
+pub fn remember_queue_lines(body: &Value) -> String {
+    let base = if body["indexing"].as_str() == Some("waits") {
+        REMEMBER_INDEX_WAITS_LINE
+    } else {
+        REMEMBER_QUEUED_LINE
+    };
+    match body["pieces"].as_u64() {
+        Some(n) if n > 1 => format!("{base}\n{}", piece_warning(n as usize)),
+        _ => base.to_string(),
+    }
 }
 
 /// Whether the spooled lesson stays on disk after `outcome`.
@@ -28117,6 +28164,31 @@ fn remember_should_queue(err: &anyhow::Error) -> bool {
         || text.contains("another memory call is in flight")
 }
 
+/// What `LJOS_REMEMBER_SPLIT` asks a long lesson to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RememberSplit {
+    /// Cut the lesson on a later call. This is the default.
+    Split,
+    /// Print the pack refusal and queue nothing.
+    Refuse,
+}
+
+/// Read `LJOS_REMEMBER_SPLIT`.
+/// Spaces around the value are ignored, and an empty value is unset.
+/// An unknown value is an error that names `split` and `refuse`.
+fn remember_split_setting() -> Result<RememberSplit> {
+    let Ok(raw) = std::env::var("LJOS_REMEMBER_SPLIT") else {
+        return Ok(RememberSplit::Split);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "split" => Ok(RememberSplit::Split),
+        "refuse" => Ok(RememberSplit::Refuse),
+        _ => Err(anyhow::Error::msg(
+            "LJOS_REMEMBER_SPLIT takes split or refuse.",
+        )),
+    }
+}
+
 /// Post one lesson. The text is written to the note queue before the pack
 /// is called, unless the lesson is public. The client then asks a busy
 /// pack again inside [`search_busy_wait`]. When it stays busy, the copy
@@ -28124,6 +28196,8 @@ fn remember_should_queue(err: &anyhow::Error) -> bool {
 /// that is not answering, and packs turned off, leave that copy. A public
 /// lesson that stays busy is [`REMEMBER_NOT_STORED_LINE`]. A refusal of
 /// the text stays an error and drops the copy.
+/// `LJOS_REMEMBER_SPLIT=refuse` queues no long lesson. One the pack does
+/// not take now is kept whole and the result is the gate's refusal.
 ///
 /// # Errors
 ///
@@ -28134,19 +28208,28 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let split = remember_split_setting()?;
+    let trimmed = text.trim();
+    // Only a queued copy is cut. A pack that answers stores the lesson as
+    // typed, so `refuse` skips the spool and still posts it.
+    let refuse_split = split == RememberSplit::Refuse
+        && !lesson_is_public()
+        && !trimmed.is_empty()
+        && !pack_copy::pack_copy_ok(trimmed);
     // One body for the spool and the post. Building it twice would take
     // the validity window on the first call and send the second without it.
     let claim = remember_claim_body(text)?;
     // Durable before any pack call. A public lesson is not queued.
-    let spooled = if lesson_is_public() {
+    let spooled = if lesson_is_public() || refuse_split {
         false
     } else {
         queue_remember_body("", &claim)?;
         true
     };
     // The post must not enqueue again. That second row had no persona and
-    // a standing horizon, so one remember left two lessons.
-    let _one_row = spooled.then(RememberSpooled::enter);
+    // a standing horizon, so one remember left two lessons. A refused
+    // split has no row, and the post must not write fitted copies either.
+    let _one_row = (spooled || refuse_split).then(RememberSpooled::enter);
     let budget = remember_post_budget();
     // A pack that has not opened yet is waited out on the search warm-up
     // budget. The post budget starts only after that, so a pack that is
@@ -28171,6 +28254,18 @@ pub fn remember_with_retry(
                     "duplicate": true,
                 }))
             }
+            Err(err)
+                if refuse_split
+                    && (is_reported_busy(&err)
+                        || is_memory_starting(&err)
+                        || pack_turned_off(&err)
+                        || remember_should_queue(&err)) =>
+            {
+                let why = pack_copy::gate_refusal(trimmed)
+                    .unwrap_or_else(|| "the pack would refuse this copy".into());
+                memory_port::keep_prose(trimmed, "lesson", &why);
+                Err(anyhow::Error::msg(why))
+            }
             Err(err) if is_reported_busy(&err) && lesson_is_public() => {
                 Err(anyhow::Error::msg(REMEMBER_NOT_STORED_LINE))
             }
@@ -28190,7 +28285,7 @@ pub fn remember_with_retry(
                 }
                 // The spool already wrote this body. Queueing again is the
                 // same row, and the flag still says the write is waiting.
-                note_busy_queue(queue_remember_body("", &claim));
+                note_busy_queue(queue_remember_body("", &claim), lesson_piece_count(text));
                 Ok(remember_queued_body(text))
             }
             Err(err) => Err(err),
@@ -28328,7 +28423,11 @@ fn pack_under_load(err: &anyhow::Error) -> bool {
 /// `1` when a busy writer queued the lesson, `2` when the queue refused it.
 static BUSY_QUEUE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn note_busy_queue(queued: Result<bool>) {
+/// How many pieces the queued lesson will make. One piece stays one copy.
+static QUEUED_PIECES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_busy_queue(queued: Result<bool>, pieces: usize) {
+    QUEUED_PIECES.store(pieces, std::sync::atomic::Ordering::Relaxed);
     let mark = if queued.is_ok() { 1 } else { 2 };
     BUSY_QUEUE.store(mark, std::sync::atomic::Ordering::Relaxed);
 }
@@ -28339,7 +28438,7 @@ fn note_busy_queue(queued: Result<bool>) {
 #[must_use]
 pub fn shed_queue_line(fault: &str) -> String {
     match busy_queue_line() {
-        Some(line) if !line.contains("was not queued") => line.to_string(),
+        Some(line) if !line.contains("was not queued") => line,
         Some(line) => format!("{fault}. {line}"),
         None => fault.to_string(),
     }
@@ -28347,12 +28446,24 @@ pub fn shed_queue_line(fault: &str) -> String {
 
 /// The one line for a lesson queued while the writer was busy.
 /// `None` when this process did not queue one.
+/// A long lesson adds how many pieces a later call saves.
 #[must_use]
-pub fn busy_queue_line() -> Option<&'static str> {
+pub fn busy_queue_line() -> Option<String> {
     match BUSY_QUEUE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Some(REMEMBER_QUEUED_LINE),
+        1 => {
+            let mut body = remember_queued_body("");
+            let pieces = QUEUED_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+            if pieces > 1 {
+                body["pieces"] = Value::from(pieces as u64);
+            }
+            Some(remember_queue_lines(&body))
+        }
         2 => Some(
-            "pack busy: the lesson was not queued. Retry later with `ljos remember` once the writer answers.",
+            concat!(
+                "pack busy: the lesson was not queued. ",
+                "Retry later with `ljos remember` once the writer answers."
+            )
+            .to_string(),
         ),
         _ => None,
     }
@@ -34751,6 +34862,44 @@ pub fn deed_token(raw: &str) -> String {
     word.to_string()
 }
 
+/// The line a seat gets when `deedar` refuses `word` as a deed id.
+///
+/// The text names `verb`, the word as it was typed, and `ljos deed ISSUE`.
+/// `deedar` marks that case by starting its reason with `invalid deed id`.
+/// Pinned `deedar` 0.8.1 says `unknown accession` for an unmatched word,
+/// so the helper leaves that word's error alone.
+/// Any other error is returned unchanged, also when the store URL or the
+/// word carries the phrase somewhere else in the line.
+#[must_use]
+pub fn deed_id_refusal(verb: &str, word: &str, err: anyhow::Error) -> anyhow::Error {
+    if names_invalid_deed_id(&err) {
+        anyhow::Error::msg(deed_id_refusal_line(verb, word))
+    } else {
+        err
+    }
+}
+
+/// Whether one link of `err` is `deedar`'s own `invalid deed id` reason,
+/// bare or after the `deedar failed (exit N): ` that [`run_captured`] adds.
+fn names_invalid_deed_id(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        let why = text
+            .strip_prefix("deedar failed (")
+            .and_then(|rest| rest.split_once("): "))
+            .map_or(text.as_str(), |(_, why)| why);
+        why.starts_with("invalid deed id")
+    })
+}
+
+fn deed_id_refusal_line(verb: &str, word: &str) -> String {
+    format!(
+        "{verb}: {word} is not a deed accession. \
+         `ljos {verb} ACCESSION` takes the id= line `deedar create` prints, \
+         and `ljos deed ISSUE` lists the deeds a ticket cites."
+    )
+}
+
 /// [`require_deed`] that hands back the deed's own id, so a tracker cite
 /// carries `deed-<kind>-<slug>` even when the caller named the deed by its
 /// content digest.
@@ -39920,6 +40069,77 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long `deedar host`, and the whole `deedar evidence` loop, may wait
+/// in a sitting. `ljos doctor` and `ljos timeline` run the same two calls on
+/// the same bound. Both calls take it through `capture_child`.
+/// `attempt_limit` caps it by the time the sitting has left. The deed
+/// store probes in `doctor_seat_at` do not read it: they wait
+/// `habitat_probe_wait`, which `LJOS_PROBE_WAIT` moves.
+const DEEDAR_SITTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The host key row. A 32-byte key asks `deedar host` on `DEEDAR_SITTING_WAIT`.
+/// A stall is named on the row. The row carries `is not a signer` when
+/// `deedar host` says that. Any other refusal stays off the row, and the
+/// key file is still the signing key.
+fn host_key_habitat() -> Habitat {
+    let Some(path) = host_key_path() else {
+        return Habitat {
+            name: "host key",
+            state: "none at ~/.config/deedar/host.key and DEEDAR_HOST_SIGNING_KEY unset; \
+                handovers go out unsigned"
+                .into(),
+            ok: false,
+        };
+    };
+    if !host_key_shows(&path) {
+        return Habitat {
+            name: "host key",
+            state: "DEEDAR_HOST_SIGNING_KEY is set, but its value is not the path \
+                of a key file; set it to that path, or to off for no signing"
+                .into(),
+            ok: false,
+        };
+    }
+    let seed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 32;
+    if !seed {
+        return Habitat {
+            name: "host key",
+            state: format!("{} is not a signing key", path.display()),
+            ok: false,
+        };
+    }
+    let row = |extra: &str, ok: bool| Habitat {
+        name: "host key",
+        state: if extra.is_empty() {
+            format!("{}, the signing key for deeds", path.display())
+        } else {
+            format!("{}, the signing key for deeds; {extra}", path.display())
+        },
+        ok,
+    };
+    // `capture_child` takes the deadline. `run_captured_within` wraps it in a
+    // `Result`.
+    // `attempt_limit` caps `DEEDAR_SITTING_WAIT` by the time the sitting has left.
+    match capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT) {
+        Capture::Stall(stall) => {
+            let line = stall.line.lines().next().unwrap_or("").trim();
+            row(line, false)
+        }
+        Capture::Failed(err) => {
+            let text = err.to_string();
+            if text.contains("is not a signer") {
+                let why = text.lines().next().unwrap_or("").trim().to_string();
+                row(&why, false)
+            } else {
+                // A refused `deedar host` stays off this row.
+                // The key file is still the signing key.
+                row("", true)
+            }
+        }
+        Capture::Ready(_) => row("", true),
+    }
+}
+
 /// The seat's own rows: binaries, pack, host key, deed store, tracker,
 /// claim graph. What a sitting checks; the runner rows are onboarding.
 /// The sparse-index read belongs to `ljos doctor --check-crates`.
@@ -40328,56 +40548,7 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
             }
         }
     }
-    doctor_push(
-        &mut out,
-        match host_key_path() {
-            Some(path) => {
-                let seed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 32;
-                // A key the deed store does not list signs deeds that evidence
-                // refuses. deedar says so; one without the verb is not asked.
-                let unlisted = if seed {
-                    run_captured("deedar", &["host"])
-                        .err()
-                        .map(|e| e.to_string())
-                        .filter(|e| e.contains("is not a signer"))
-                } else {
-                    None
-                };
-                if !host_key_shows(&path) {
-                    Habitat {
-                        name: "host key",
-                        state: "DEEDAR_HOST_SIGNING_KEY is set, but its value is not the path \
-                            of a key file; set it to that path, or to off for no signing"
-                            .into(),
-                        ok: false,
-                    }
-                } else {
-                    Habitat {
-                        name: "host key",
-                        state: match (&unlisted, seed) {
-                            (Some(why), _) => format!(
-                                "{}, the signing key for deeds; {}",
-                                path.display(),
-                                why.lines().next().unwrap_or("").trim()
-                            ),
-                            (None, true) => {
-                                format!("{}, the signing key for deeds", path.display())
-                            }
-                            (None, false) => format!("{} is not a signing key", path.display()),
-                        },
-                        ok: seed && unlisted.is_none(),
-                    }
-                }
-            }
-            None => Habitat {
-                name: "host key",
-                state: "none at ~/.config/deedar/host.key and DEEDAR_HOST_SIGNING_KEY unset; \
-                    handovers go out unsigned"
-                    .into(),
-                ok: false,
-            },
-        },
-    );
+    doctor_push(&mut out, host_key_habitat());
     let claim_graph_down = claim_graph_marked_down();
     let probe_wait = habitat_probe_wait();
     let source = root_source();
@@ -49443,10 +49614,109 @@ pub struct Event {
 ///
 /// # Errors
 ///
-/// The tracker not answering. A deed store or pack that does not answer
-/// leaves its rows out; the tracker's rows are the spine.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
+/// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline_events(issue: &str, limit: usize) -> Result<Vec<Event>> {
     Ok(timeline_of(issue, limit)?.1)
+}
+
+/// One line after a `deedar evidence` stall: the stall, then the deeds left out.
+fn deeds_left_line(stall: &str, left: usize) -> String {
+    let stall = stall.lines().next().unwrap_or(stall).trim();
+    let noun = if left == 1 {
+        "1 deed was left out".to_string()
+    } else {
+        format!("{left} deeds were left out")
+    };
+    format!("{stall}; {noun}")
+}
+
+/// Deed rows for one issue.
+///
+/// `DEEDAR_SITTING_WAIT` is one deadline for the whole loop. Each call is
+/// `capture_child`, which `run_captured_within` wraps in a `Result`, and
+/// `attempt_limit` caps that slice by the time the sitting has left.
+/// A stall stops the loop. Rows already read stay, and one line names
+/// the stall and the deeds left out.
+fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
+    let started = std::time::Instant::now();
+    let mut events = Vec::new();
+    let mut index = 0;
+    while index < accessions.len() {
+        if started.elapsed() >= DEEDAR_SITTING_WAIT {
+            break;
+        }
+        let slice = DEEDAR_SITTING_WAIT.saturating_sub(started.elapsed());
+        let accession = accessions[index];
+        match capture_child("deedar", &["evidence", accession], None, slice) {
+            Capture::Ready(said) => {
+                if let Some(event) = deed_event(accession, &said.stdout, local_offset) {
+                    events.push(event);
+                }
+                index += 1;
+            }
+            Capture::Stall(stall) => {
+                let left = accessions.len() - index;
+                // A child-stall line is `stall_line` on the wait
+                // `capture_child` used. `as_secs` prints `1s` when
+                // that wait is `DEEDAR_SITTING_WAIT` short a few
+                // milliseconds. Name the full wait only when
+                // `started.elapsed()` has reached it and less than
+                // half a second was already spent. Otherwise keep
+                // the line `capture_child` wrote.
+                let spent = DEEDAR_SITTING_WAIT.saturating_sub(slice);
+                let line = if call_deadline::stalled(&stall.line)
+                    && started.elapsed() >= DEEDAR_SITTING_WAIT
+                    && spent < std::time::Duration::from_millis(500)
+                {
+                    call_deadline::stall_line(
+                        "deedar",
+                        &["evidence", accession],
+                        DEEDAR_SITTING_WAIT,
+                    )
+                } else {
+                    stall.line
+                };
+                return (events, Some(deeds_left_line(&line, left)));
+            }
+            // The loop asks the next deed after a refused `deedar evidence`,
+            // inside the same `DEEDAR_SITTING_WAIT`.
+            Capture::Failed(_) => index += 1,
+        }
+    }
+    let left = accessions.len() - index;
+    if left == 0 {
+        return (events, None);
+    }
+    let line = call_deadline::stall_line(
+        "deedar",
+        &["evidence", accessions[index]],
+        DEEDAR_SITTING_WAIT,
+    );
+    (events, Some(deeds_left_line(&line, left)))
+}
+
+/// Sort `events`, keep the newest `limit`, and append a stall line when set.
+fn timeline_window(
+    mut events: Vec<Event>,
+    stall: Option<String>,
+    limit: usize,
+) -> (Vec<Event>, usize) {
+    events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
+    let skip = events.len().saturating_sub(limit);
+    let mut shown = events[skip..].to_vec();
+    let mut matched = events.len();
+    if let Some(line) = stall {
+        shown.push(Event {
+            days: days_of_stamp(Some(&now_local())).unwrap_or(0),
+            clock: String::new(),
+            source: "deed",
+            text: line,
+        });
+        matched += 1;
+    }
+    (shown, matched)
 }
 
 fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)> {
@@ -49459,60 +49729,8 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if accessions.len() <= 1 {
-        for accession in accessions {
-            if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
-                if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
-                    events.push(ev);
-                }
-            }
-        }
-    } else {
-        let workers = accessions.len().min(8);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let wall = WALL_DEADLINE.with(std::cell::Cell::get);
-        let seat = call_seat_now();
-        let conversation = call_conversation_now();
-        let (session, agent) = ballot_sig::call_session_snapshot();
-        let slots: Vec<std::sync::Mutex<Option<Event>>> = (0..accessions.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let ticket = tool_bound::ticket();
-                let seat = seat.clone();
-                let conversation = conversation.clone();
-                let session = session.clone();
-                let agent = agent.clone();
-                let next = &next;
-                let accessions = &accessions;
-                let slots = &slots;
-                s.spawn(move || {
-                    let _bound = ticket.map(tool_bound::Ticket::bind);
-                    let _seat = seat.map(BoundCallSeat::enter);
-                    let _conversation = conversation.map(BoundCallConversation::enter);
-                    let _session = ballot_sig::bind_call_session(session, agent);
-                    let _wall = WallGuard(WALL_DEADLINE.with(|cell| cell.replace(wall)));
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&accession) = accessions.get(idx) else {
-                            break;
-                        };
-                        if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
-                            if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
-                                *slots[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(ev);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        for slot in slots {
-            if let Some(ev) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                events.push(ev);
-            }
-        }
-    }
+    let (deed_rows, stall) = sitting_deed_rows(&accessions);
+    events.extend(deed_rows);
     // An island from a listener that did not take the token is not a
     // memory. The row would otherwise be the listener's text, dated.
     // A sitting already spent its one pack read. Timeline memories come
@@ -49521,18 +49739,14 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         events.extend(related_memory_events(issue, &title, &listing.atoms));
     } else if let Ok(island) = packset_island(&title, false) {
         if !pack().is_ok_and(|client| client.carried()) {
-            events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
-            let matched = events.len();
-            let skip = matched.saturating_sub(limit);
-            return Ok((title, events[skip..].to_vec(), matched));
+            let (shown, matched) = timeline_window(events, stall, limit);
+            return Ok((title, shown, matched));
         }
         let island_atoms = island["island"].as_array().cloned().unwrap_or_default();
         events.extend(related_memory_events(issue, &title, &island_atoms));
     }
-    events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
-    let matched = events.len();
-    let skip = matched.saturating_sub(limit);
-    Ok((title, events[skip..].to_vec(), matched))
+    let (shown, matched) = timeline_window(events, stall, limit);
+    Ok((title, shown, matched))
 }
 
 /// The issue's timeline, the three stores read as one dated list, oldest
@@ -49545,8 +49759,9 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
 ///
 /// # Errors
 ///
-/// The tracker not answering. A deed store or pack that does not answer
-/// leaves its rows out; the tracker's rows are the spine.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
+/// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
     let (title, events, matched) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
@@ -49568,7 +49783,8 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
 ///
 /// # Errors
 ///
-/// The tracker not answering.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
 pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
     let (title, events, matched) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
@@ -52090,11 +52306,11 @@ pub const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::fro
 /// [`BALLOT_PROBE`] runs serially on the main thread after the `vissue`
 /// `--version` probe is joined, so its 2 s follows the 400 ms.
 ///
-/// `deedar host` goes through `run_captured` and stays on
-/// `call_deadline::timeout`. It runs when a signing key is present.
-/// `== timeline` reads the tracker in this process. A cited deed's
-/// `deedar evidence` goes through `run_captured` and stays on
-/// `call_deadline::timeout`, after `== recall`.
+/// `deedar host` and a cited deed's `deedar evidence` go through
+/// `capture_child` with `DEEDAR_SITTING_WAIT`. `attempt_limit` caps
+/// each wait by the time the sitting has left. `deedar host` runs
+/// when a signing key is present. `== timeline` reads the tracker in
+/// this process. `deedar evidence` runs after `== recall`.
 /// `PackSection::enter(SITTING_PACK_READ)` after `doctor_seat` arms a
 /// fresh 1 s pack clock. Before `== recall`, `== due`, the island, and
 /// `== playbook` read the listing `SittingListingGuard` already stored
@@ -56394,6 +56610,10 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // Regular files go before the table walk. An inherited
+            // regular-file `flock(2)` would otherwise stay held until `exec`,
+            // for this whole walk.
+            close_inherited_files(commit_fd, gc_fd);
             let top = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536) as libc::c_int;
             for fd in 3..top {
                 if fd == commit_fd || fd == gc_fd {
@@ -60582,12 +60802,19 @@ fn hold_lock_while_child_runs(
 /// `wait_secs` without the lock both descriptors are closed and the command
 /// runs unlocked.
 ///
+/// Inherited regular files are closed before the wait. `flock(2)` is on the
+/// open file description, and this process was forked while other threads
+/// still had files open. A descriptor left open would keep such a lock after
+/// its owner closed it, for the whole wait ([`TRACKER_FLOCK_WAIT_SECS`] on a
+/// push).
+///
 /// # Safety
 ///
 /// Called after `fork` and before `exec`. It must not allocate. `path` is a
 /// NUL-terminated path that stays alive for this call. `inherited` is a
 /// descriptor inherited from the parent.
 unsafe fn hold_private_lock(path: *const libc::c_char, inherited: libc::c_int, wait_secs: u64) {
+    close_inherited_files(inherited, -1);
     #[expect(
         clippy::disallowed_methods,
         reason = "reopens the lock after fork; it does not publish a file"
@@ -60686,6 +60913,136 @@ unsafe fn wait_holding(fd: libc::c_int) {
         libc::_exit(libc::WEXITSTATUS(status));
     }
     libc::_exit(128 + libc::WTERMSIG(status));
+}
+
+/// Close inherited regular files other than `keep_a` and `keep_b`.
+///
+/// A keep of `-1` is not a descriptor. Sockets and pipes stay open.
+/// `spawn` reads one of them until `exec` reports whether it worked, and
+/// 0, 1 and 2 are already the command's standard streams. A regular file
+/// stays open when dup'd onto one of those; only the extra descriptor
+/// is closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+pub(crate) unsafe fn close_inherited_files(keep_a: libc::c_int, keep_b: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    if close_inherited_files_proc(keep_a, keep_b) {
+        return;
+    }
+    close_inherited_files_scan(keep_a, keep_b);
+}
+
+/// `true` when `/proc/self/fd` listed the table and regular files other
+/// than `keep_a` and `keep_b` were closed.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+#[cfg(target_os = "linux")]
+unsafe fn close_inherited_files_proc(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    let path = c"/proc/self/fd";
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "openat lists descriptors; it does not publish a file"
+    )]
+    let dir = libc::syscall(
+        libc::SYS_openat,
+        libc::AT_FDCWD,
+        path.as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if dir < 0 {
+        return false;
+    }
+    let dir = dir as libc::c_int;
+    let mut buf = [0u8; 2048];
+    loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "getdents64 lists descriptors; it does not publish a file"
+        )]
+        let read = libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len());
+        if read == 0 {
+            break;
+        }
+        if read < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            libc::close(dir);
+            return false;
+        }
+        let end = usize::try_from(read).unwrap_or(0);
+        let mut pos = 0usize;
+        while pos + 19 <= end {
+            let reclen = usize::from(u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]));
+            if reclen < 19 || pos.saturating_add(reclen) > end {
+                break;
+            }
+            let name = &buf[pos + 19..pos + reclen];
+            let name = name.split(|&byte| byte == 0).next().unwrap_or(name);
+            if let Some(fd) = fd_from_proc_name(name) {
+                if fd >= 3 && fd != dir && fd != keep_a && fd != keep_b && regular_file(fd) {
+                    libc::close(fd);
+                }
+            }
+            pos += reclen;
+        }
+    }
+    libc::close(dir);
+    true
+}
+
+/// Decimal directory name under `/proc/self/fd`, or `None`.
+#[cfg(target_os = "linux")]
+fn fd_from_proc_name(name: &[u8]) -> Option<libc::c_int> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut number: libc::c_int = 0;
+    for &byte in name {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        number = number
+            .checked_mul(10)?
+            .checked_add(libc::c_int::from(byte - b'0'))?;
+    }
+    Some(number)
+}
+
+/// Close regular files from 3 up except `keep_a` and `keep_b`, by walking
+/// the table. Descriptors at or above 65536 stay open when the soft limit
+/// is higher. A keep of `-1` is not a descriptor.
+///
+/// # Safety
+///
+/// Called after `fork` and before `exec`. It must not allocate.
+unsafe fn close_inherited_files_scan(keep_a: libc::c_int, keep_b: libc::c_int) {
+    let limit = match libc::sysconf(libc::_SC_OPEN_MAX) {
+        n if n > 0 && n < 65_536 => n as libc::c_int,
+        _ => 65_536,
+    };
+    let mut fd = 3;
+    while fd < limit {
+        if fd != keep_a && fd != keep_b && regular_file(fd) {
+            libc::close(fd);
+        }
+        fd += 1;
+    }
+}
+
+/// Whether `fd` is open and names a regular file.
+///
+/// # Safety
+///
+/// `fstat(2)` on `fd`. A closed descriptor is not a regular file.
+unsafe fn regular_file(fd: libc::c_int) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+    libc::fstat(fd, info.as_mut_ptr()) == 0
+        && (info.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
 /// Close every descriptor from 3 up except `keep` with `close_range(2)`.
@@ -68920,6 +69277,7 @@ fn capture_child(
                 // that process's dispositions.
                 unsafe {
                     cmd.pre_exec(|| {
+                        close_inherited_files(-1, -1);
                         libc::signal(libc::SIGINT, libc::SIG_IGN);
                         libc::signal(libc::SIGHUP, libc::SIG_IGN);
                         Ok(())
@@ -84920,6 +85278,117 @@ Body.\n",
         );
     }
 
+    /// A command blocked on its own `flock(2)` is forked while this process
+    /// still has another lock file open. The waiter must drop that file.
+    /// `flock(2)` is on the open file description, and a descriptor left
+    /// open would keep the lock after its owner closed it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_waiter_for_one_lock_does_not_keep_another_threads_lock() {
+        use std::os::unix::io::AsRawFd;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked.lock");
+        let leaked = dir.path().join("leaked.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let blocker = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&blocked)
+            .unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(blocker.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "the blocking lock"
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let _leaked_open = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&leaked)
+            .unwrap();
+        let blocked_for_waiter = blocked.clone();
+        let waiter = std::thread::spawn(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opens a path that is not a git hook"
+            )]
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&blocked_for_waiter)
+                .unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "starts a program outside git hook code"
+            )]
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null());
+            hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 30);
+            let mut child = cmd.spawn().unwrap();
+            drop(file);
+            child.wait().unwrap()
+        });
+        let want_blocked = std::fs::canonicalize(&blocked).unwrap();
+        let want_leaked = std::fs::canonicalize(&leaked).unwrap();
+        let pids_with = |want: &std::path::Path| -> Vec<u32> {
+            let mut out = Vec::new();
+            let Ok(proc) = std::fs::read_dir("/proc") else {
+                return out;
+            };
+            for ent in proc.flatten() {
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(fds) = std::fs::read_dir(ent.path().join("fd")) else {
+                    continue;
+                };
+                for fd in fds.flatten() {
+                    if std::fs::read_link(fd.path()).ok().as_deref() == Some(want) {
+                        out.push(pid);
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let me = std::process::id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let waiter_pid = loop {
+            if let Some(pid) = pids_with(&want_blocked).into_iter().find(|pid| *pid != me) {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiter did not fork"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let settle = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while pids_with(&want_leaked).contains(&waiter_pid) && std::time::Instant::now() < settle {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = pids_with(&want_leaked);
+        drop(blocker);
+        let status = waiter.join().unwrap();
+        assert!(status.success(), "{status}");
+        assert!(
+            !still.contains(&waiter_pid),
+            "the waiter still holds the other lock file"
+        );
+    }
+
     #[test]
     fn a_second_commit_lock_waits_for_the_first() {
         let _env_read = crate::test_env_read_lock();
@@ -99327,6 +99796,127 @@ lesson, due yesterday, seat ada
         assert!(sent.contains("seat:fortranbot"), "{sent}");
         assert!(!sent.contains("seat:inky"), "{sent}");
         assert!(sent.contains("writer-pack"), "{sent}");
+    }
+
+    /// `LJOS_REMEMBER_SPLIT` trims, treats empty as unset, and names both values.
+    #[test]
+    fn remember_split_setting_reads_trim_and_rejects_a_bad_value() {
+        let _lock = crate::test_env_lock();
+        unsafe { std::env::remove_var("LJOS_REMEMBER_SPLIT") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", "") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", " refuse ") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Refuse);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", " split ") };
+        assert_eq!(remember_split_setting().unwrap(), RememberSplit::Split);
+        unsafe { std::env::set_var("LJOS_REMEMBER_SPLIT", "sideways") };
+        let err = remember_split_setting().unwrap_err().to_string();
+        assert!(err.contains("split"), "{err}");
+        assert!(err.contains("refuse"), "{err}");
+    }
+
+    /// Seat B drains a long lesson seat A queued. The whole text stays in
+    /// A's slot, and the pieces are what the pack is given.
+    #[test]
+    fn flush_note_queue_keeps_a_long_lesson_for_the_seat_that_queued_it() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let long = "memory ".repeat(40);
+        let long = long.trim().to_string();
+        assert_eq!(long.split_whitespace().count(), 40);
+        assert!(!pack_copy::pack_copy_ok(&long), "{long}");
+        let pieces = pack_copy::pack_copies(&long);
+        assert!(pieces.len() > 1, "{pieces:?}");
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (url, _) = serve_http({
+            let posted = std::sync::Arc::clone(&posted);
+            move |req| {
+                let line = req.lines().next().unwrap_or("");
+                if line.contains("POST /v1/atoms") {
+                    let body = req.split_once("\r\n\r\n").map(|(_, raw)| raw).unwrap_or("");
+                    if let Ok(atom) = serde_json::from_str::<Value>(body) {
+                        if let Some(text) = atom["text"].as_str() {
+                            posted.lock().unwrap().push(text.to_string());
+                        }
+                        let seat = atom["source"]["seat"].as_str().unwrap_or("").to_string();
+                        posted.lock().unwrap().push(format!("seat:{seat}"));
+                    }
+                    return (200, r#"{"id":"atom-kept","kind":"lesson"}"#.into());
+                }
+                (200, r#"{"atoms":[]}"#.into())
+            }
+        });
+        let _url = PackUrl::set(&url);
+        let tracker = tempfile::tempdir().unwrap();
+        let _root = HoldEnv::set(&[("VISSUE_ROOT", tracker.path().to_str().unwrap())]);
+        let dir = tempfile::tempdir().unwrap();
+        crate::note_queue::push_in(
+            dir.path(),
+            crate::note_queue::Queued {
+                issue: String::new(),
+                text: long.clone(),
+                workspace: "seat".into(),
+                at: 1,
+                kind: "lesson".into(),
+                supersedes: Vec::new(),
+                seat: "ada".into(),
+                home: String::new(),
+                project: String::new(),
+                persona: String::new(),
+                transient: false,
+                valid_from: String::new(),
+                valid_to: String::new(),
+                body: serde_json::Value::Null,
+                next_retry_at: None,
+                wait_count: 0,
+            },
+        )
+        .unwrap();
+        let done = super::flush_note_queue_in(dir.path()).unwrap();
+        assert!(done.left == 0, "a piece stayed queued: {done:?}");
+        let sent = posted.lock().unwrap().clone();
+        let texts: Vec<&str> = sent
+            .iter()
+            .filter(|line| !line.starts_with("seat:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            texts.len(),
+            pieces.len(),
+            "posted {texts:?} pieces {pieces:?}"
+        );
+        assert!(
+            texts.iter().all(|text| *text != long),
+            "the whole sentence was posted: {texts:?}"
+        );
+        assert!(
+            sent.iter().any(|line| line == "seat:ada"),
+            "a piece was not posted as the seat that queued it: {sent:?}"
+        );
+        let kept_dir = tracker.path().join(".ljos").join("memory").join("kept");
+        let mut kept = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&kept_dir) {
+            for entry in entries.flatten() {
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                if let Ok(row) = serde_json::from_slice::<Value>(&bytes) {
+                    kept.push(row);
+                }
+            }
+        }
+        assert!(
+            kept.iter()
+                .any(|row| row["text"].as_str() == Some(long.as_str())
+                    && row["seat"].as_str() == Some("ada")),
+            "the whole text is not in seat ada's slot under {}:\n{kept:?}",
+            kept_dir.display()
+        );
+        assert!(
+            kept.iter().all(|row| row["seat"].as_str() != Some("inky")),
+            "the draining seat took the copy:\n{kept:?}"
+        );
     }
 
     /// An agent lesson of three sentences is stored as typed. The pack's
@@ -117644,7 +118234,7 @@ lesson, due yesterday, seat ada
         let runtime = dir.path().join("run");
         let state = dir.path().join("state");
         let key_path = dir.path().join("host.key");
-        // deedar 0.8.1 answers `host` only after the store directory
+        // deedar 0.7.1 and later answer `host` only after the store directory
         // exists. create makes that directory; this test asks host first.
         for path in [&project, &home, &config, &runtime, &state, &store] {
             std::fs::create_dir_all(path).unwrap();

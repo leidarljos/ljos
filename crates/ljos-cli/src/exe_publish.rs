@@ -1025,8 +1025,9 @@ impl Stage {
     /// on forever. It exits with 0 or the errno of the call that failed.
     fn fill(&self, fill: Fill) -> Result<(), Error> {
         let stage = self.dir().as_raw_fd();
-        // SAFETY: the child runs `write_staged` and `_exit` only, both of
-        // which make async-signal-safe calls on memory fork copied.
+        // SAFETY: the child closes inherited regular files, then runs
+        // `write_staged` and `_exit`. Those calls are async-signal-safe
+        // and use only memory fork copied.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(named(
@@ -1036,6 +1037,18 @@ impl Stage {
             ));
         }
         if pid == 0 {
+            let copy = match &fill {
+                Fill::Copy(from) => from.as_raw_fd(),
+                Fill::Bytes(_) => -1,
+            };
+            // The write below can block. Drop every other regular file first
+            // so an inherited regular-file `flock(2)` is not held for that
+            // wait. `stage` is a directory. The copied source is the only
+            // regular file this child still needs.
+            // SAFETY: the close is this child's first syscall, before any
+            // other syscall and before `write_staged`, the first call that
+            // can block.
+            unsafe { crate::close_inherited_files(copy, -1) };
             let code = write_staged(stage, &fill);
             // SAFETY: _exit ends the child without running this process's
             // destructors or atexit handlers.

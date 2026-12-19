@@ -1097,7 +1097,7 @@ fn invalid_flag_values_on_search_and_remember_exit_2() {
 #[test]
 fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
     let home = Home::new();
-    let cases: [(&[&str], &str, &str); 7] = [
+    let cases: [(&[&str], &str, &str); 11] = [
         (
             &["send", "bob"],
             "send: the text is empty, so run `ljos send bob \"TEXT\"`.",
@@ -1132,6 +1132,26 @@ fn a_send_reply_or_note_id_is_named_only_when_it_is_plain() {
             &["reply", "tok_live_secret", ""],
             "reply: the text is empty, so run `ljos reply ID \"TEXT\"`.",
             "tok_live_secret",
+        ),
+        (
+            &["send", " bob", " "],
+            "send: the text is empty, so run `ljos send bob \"TEXT\"`.",
+            "",
+        ),
+        (
+            &["send", "--group", " crew", ""],
+            "send: the text is empty, so run `ljos send --group crew \"TEXT\"`.",
+            "",
+        ),
+        (
+            &["send", " tok_live_secret", " "],
+            "send: the text is empty, so run `ljos send SEAT \"TEXT\"`.",
+            "tok_live_secret",
+        ),
+        (
+            &["reply", " 1 ", ""],
+            "reply: the text is empty, so run `ljos reply 1 \"TEXT\"`.",
+            "",
         ),
     ];
     for (args, want, hidden) in cases {

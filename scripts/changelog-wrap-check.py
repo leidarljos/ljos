@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check that changelog fragments and the drafted changelog keep the wrap.
 
-Each fragment in changelog.d must pass `snapper --check -w 70`.
-The towncrier draft must pass `snapper --check -w 72`, since towncrier
-puts each fragment under a bullet and indents its later lines by two
-spaces.
+Each fragment in changelog.d must pass
+`snapper --check -w 70 -f markdown`.
+The towncrier draft must pass `snapper --check -w 72 -f markdown`, since
+towncrier puts each fragment under a bullet and indents its later lines
+by two spaces.
 Sample fragments with pull request numbers then cover the link lines of
 scripts/changelog-template.md: one link, two links on one entry, a
 sublist at two and at zero spaces, a plus sublist, and ordered lists.
@@ -54,13 +55,28 @@ SAMPLES = {
 }
 
 
+FORMAT_FLAG = ("-f", "markdown")
+
+
 def snapper_ok(snapper: str, width: int, path: Path) -> bool:
     run = subprocess.run(
-        [snapper, "--check", "-w", str(width), "-f", "markdown", str(path)],
+        [snapper, "--check", "-w", str(width), *FORMAT_FLAG, str(path)],
         capture_output=True,
         text=True,
     )
     return run.returncode == 0
+
+
+def missing_markdown_flag(path: Path) -> int:
+    need = " ".join(FORMAT_FLAG)
+    bad = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        for span in line.split("`")[1::2]:
+            head, _, argument = span.partition(" ")
+            if head == "snapper" and argument and need not in span:
+                print(f"{path.name}: {span}")
+                bad += 1
+    return bad
 
 
 def draft(towncrier: str, root: Path, version: str) -> str:
@@ -90,6 +106,7 @@ def main() -> int:
         "workspace"
     ]["package"]["version"]
     bad = 0
+    bad += missing_markdown_flag(ROOT / "CONTRIBUTING.md")
 
     fragments = sorted(
         p for p in (ROOT / tool["directory"]).iterdir()

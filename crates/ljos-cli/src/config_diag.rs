@@ -568,6 +568,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_MCP_ROW_CAP",
+        default: "4000, at most 100000; nothing else bounds the characters of a search row",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_MCP_TIMEOUT",
         default: "30 seconds",
         group: "ljos",
@@ -624,7 +629,10 @@ const VARS: &[Var] = &[
     },
     Var {
         name: "LJOS_MESH_SOCKS_PORT",
-        default: "unset; a trimmed port above 0, else ports.socks in mesh.toml when that port is above 0, else 1055",
+        default: concat!(
+            "unset; a trimmed port above 0, else a positive ports.socks in ",
+            "mesh.toml, else 1055"
+        ),
         group: "ljos",
     },
     Var {
@@ -750,6 +758,13 @@ const VARS: &[Var] = &[
     Var {
         name: "LJOS_REGISTRY_CHECK",
         default: "unset; --check-crates skips CI, cloud automation and temporary cache directories unless set to on, and off blocks all registry lookups",
+        group: "ljos",
+    },
+    Var {
+        name: "LJOS_REMEMBER_SPLIT",
+        default: "split; split cuts a long lesson into pieces on a later call, \
+                  and refuse prints the pack refusal and queues nothing when \
+                  the lesson would be split into pieces",
         group: "ljos",
     },
     Var {
@@ -1928,6 +1943,67 @@ mod tests {
         let stop = org.find(end).expect("config ref end");
         let body = &org[start + begin.len()..stop];
         assert_eq!(body, text.trim_end());
+    }
+
+    /// The rst page has each `- =NAME= REST` line of `reference_org`.
+    #[test]
+    fn the_rst_reference_has_each_catalog_line() {
+        let _env_read = crate::test_env_read_lock();
+        let rst = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/source/reference-environment.rst"
+        ))
+        .unwrap();
+        let mut missing = Vec::new();
+        let mut checked = 0_usize;
+        for line in reference_org().lines() {
+            let Some(after) = line.strip_prefix("- =") else {
+                continue;
+            };
+            let Some((name, rest)) = after.split_once('=') else {
+                continue;
+            };
+            checked += 1;
+            let want = format!("- ``{name}``{}", rst_of_org_rest(rest));
+            if !rst.lines().any(|rst_line| rst_line == want) {
+                missing.push(want);
+            }
+        }
+        assert!(checked > 0, "`reference_org` gave no `- =NAME=` line");
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+    }
+
+    /// Org `=verbatim=` in a catalog default, as the rst page writes it.
+    /// `===` is the org spelling of a verbatim equals sign.
+    fn rst_of_org_rest(rest: &str) -> String {
+        let mut out = String::new();
+        let mut rest = rest;
+        while let Some(start) = rest.find('=') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            if let Some(stripped) = after.strip_prefix("==") {
+                out.push_str("``=``");
+                rest = stripped;
+                continue;
+            }
+            let Some(end) = after.find('=') else {
+                out.push('=');
+                rest = after;
+                break;
+            };
+            let inner = &after[..end];
+            if inner.is_empty() {
+                out.push('=');
+                rest = after;
+                continue;
+            }
+            out.push_str("``");
+            out.push_str(inner);
+            out.push_str("``");
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     #[test]

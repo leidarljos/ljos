@@ -8,8 +8,8 @@ mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
 use ljos_cli::public_text::{
-    empty_text_line, failure_time_line, not_word, note_break_line, note_id, quoted_word, reply_run,
-    send_run, shown_word, spaced_word,
+    block_issue_word, empty_text_line, failure_time_line, not_word, note_break_line, note_id,
+    quoted_word, reply_run, send_run, shown_word, spaced_word,
 };
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
@@ -199,7 +199,7 @@ enum MemCmd {
         #[arg(long)]
         stale: bool,
         /// How many days without a recall counts as never recalled. The default is 30.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, allow_negative_numbers = true)]
         days: i64,
         /// Remove the memories the report names. Without this, the command only lists them.
         #[arg(long)]
@@ -701,7 +701,9 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
-        /// Local SOCKS5 port in userspace mode. `LJOS_MESH_SOCKS_PORT`, then `ports.socks` in `mesh.toml`, then `1055`.
+        /// Local SOCKS5 port in userspace mode, above 0.
+        /// `LJOS_MESH_SOCKS_PORT` above 0, then a positive `ports.socks` in
+        /// `mesh.toml`, then `1055`.
         #[arg(long, value_name = "PORT")]
         socks_port: Option<u16>,
         /// Block incoming mesh connections on this node (`--shields-up=true`). `LJOS_MESH_SHIELDS_UP` or `shields_up` in `mesh.toml` when omitted.
@@ -1457,7 +1459,12 @@ enum Cmd {
         /// `drop_weak_cross_seat` still applies. On a meaning ranking, a
         /// dated `--as-of` search carries no cosine, so that line does not
         /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
-        #[arg(long, value_name = "SCORE", default_value = "34")]
+        #[arg(
+            long,
+            value_name = "SCORE",
+            default_value = "34",
+            allow_negative_numbers = true
+        )]
         min_score: f64,
         /// Only this project's tickets and lessons, plus lessons that name no project.
         /// One name. A leading segment that repeats the tracker directory or its org prefix is dropped. Any other slash is refused.
@@ -1756,7 +1763,7 @@ enum Cmd {
         /// The type tag: bug, feature, task, chore, plan, decision, or a type a ticket on the
         /// tracker already carries. Case is ignored and the type is filed in lowercase. Any
         /// other word exits 2.
-        #[arg(short = 't', long = "type")]
+        #[arg(short = 't', long = "type", allow_negative_numbers = true)]
         kind: Option<String>,
         /// The type was checked by `ljos-mcp` before it started this command,
         /// so the tracker is not read for it again.
@@ -1779,7 +1786,12 @@ enum Cmd {
         #[arg(long, value_name = "N", requires = "deadline")]
         quorum: Option<usize>,
         /// RFC 3339 time the ballots are due, with `--quorum`.
-        #[arg(long, value_name = "RFC3339", requires = "quorum")]
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            requires = "quorum",
+            allow_negative_numbers = true
+        )]
         deadline: Option<String>,
         /// The id is already the only line on stdout. Kept for scripts
         /// that pass it.
@@ -1798,8 +1810,13 @@ enum Cmd {
         #[arg(long, conflicts_with = "from")]
         encrypt: bool,
         /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
-        /// Needs vissue 0.26.0 or later.
-        #[arg(long, value_name = "NAME", conflicts_with = "from")]
+        /// Needs `--encrypt`. Needs vissue 0.26.0 or later.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with = "from",
+            requires = "encrypt"
+        )]
         scope: Option<String>,
     },
     /// Append `Options: A, B` to an issue. Two or more, separated by commas.
@@ -2287,7 +2304,7 @@ enum Cmd {
         /// Probability in (0, 1] that the choice is the outcome. Recorded;
         /// `ljos learn` scores it once the outcome is named, and no settle
         /// or push cite weighs it.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         confidence: Option<f64>,
         /// Ids of stored files this ballot used, comma-separated, or `none`.
         /// Omitted means `none`.
@@ -2389,7 +2406,7 @@ enum Cmd {
         /// Name of the voter.
         name: String,
         /// How far the persona moves off its ballot in a settle; 1 is a plain voter.
-        #[arg(long, default_value_t = 0.5)]
+        #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
         anchor: f64,
         /// How this persona reads the work, in a sentence or two.
         #[arg(long, required_unless_present = "retire")]
@@ -2600,7 +2617,12 @@ enum Cmd {
         #[arg(long)]
         stale: bool,
         /// Days untouched before a claim is stale. The default is `LJOS_STALE_DAYS`, or 7.
-        #[arg(long, value_name = "N", requires = "stale")]
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "stale",
+            allow_negative_numbers = true
+        )]
         days: Option<i64>,
         /// Hand the day-counted claims back. Without this, `--days` only prints them.
         #[arg(long, requires = "stale")]
@@ -2848,7 +2870,12 @@ enum Cmd {
         /// With `--quorum`, the RFC 3339 time the ballots were due. Past it
         /// and still short, the vote has lapsed: the tracker notes `quorum
         /// timed out` once and this exits 3.
-        #[arg(long, value_name = "RFC3339", requires = "quorum")]
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            requires = "quorum",
+            allow_negative_numbers = true
+        )]
         deadline: Option<String>,
     },
     /// Sign the record of a cloud run on a ticket.
@@ -3289,7 +3316,7 @@ enum Cmd {
         #[arg(long, requires = "outcome")]
         new_option: bool,
         /// The factor a refuted voter shrinks by when an outcome is named.
-        #[arg(long, default_value_t = LEARN_BETA)]
+        #[arg(long, default_value_t = LEARN_BETA, allow_negative_numbers = true)]
         beta: f64,
         /// Claim generation recorded when the work was taken. Absent: the live one. A stale generation is refused.
         #[arg(long)]
@@ -3532,10 +3559,10 @@ enum Cmd {
         #[arg(long)]
         new_option: bool,
         /// The factor a refuted voter shrinks by.
-        #[arg(long, default_value_t = LEARN_BETA)]
+        #[arg(long, default_value_t = LEARN_BETA, allow_negative_numbers = true)]
         beta: f64,
         /// How far a voter who was wrong for a long time moves back toward a full vote after this step. 0 leaves the new weight as the step set it.
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         share: f64,
         /// `record` (the default) counts each voter's hits and misses so far. `hedge` shrinks a voter who was wrong by `--beta`, then moves `--share` of the way back.
         #[arg(long, default_value = "record")]
@@ -4919,6 +4946,9 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
     } else {
         here.at.join(" ")
     };
+    if let Some(flag) = negative_number_flag(typed, args, &here) {
+        return bad_value_line(&flag, args);
+    }
     if project_flag_typed(typed) {
         if matches!(where_.as_str(), "sitting" | "start") && !args.iter().any(|arg| arg == "--plan")
         {
@@ -4928,7 +4958,7 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
             let shown = project_flag_shown(typed);
             return format!(
                 "ljos: {where_} has no flag {shown}. The verbs that take -p are {}.",
-                english_and(&here.project_verbs)
+                english_and(&here.project_verbs, CommaBeforeAnd::Omit)
             );
         }
     }
@@ -5126,11 +5156,130 @@ fn bad_value(err: &clap::Error, args: &[String]) -> Option<String> {
     } else {
         format!("--{flag}")
     };
+    Some(bad_value_line(&flag, args))
+}
+
+/// The line for a flag that does not accept the value it was given.
+fn bad_value_line(flag: &str, args: &[String]) -> String {
     let cmd = command_path_head(args);
     let help = help_of(&cmd);
-    Some(format!(
-        "{cmd}: {flag} does not accept that value. The values it takes are in `{help}`."
-    ))
+    format!("{cmd}: {flag} does not accept that value. The values it takes are in `{help}`.")
+}
+
+/// The flag a whole negative number was typed after, named as it was typed.
+///
+/// `typed` is the word clap names, and it may be only the first letters of
+/// the number.
+/// The number is the first word that starts with `typed` and that clap did
+/// not already take as the value of a flag that takes a negative number.
+/// A whole number is a dash, then digits, and at most one dot followed by
+/// digits.
+/// The word before it starts with a dash, takes the next word, and refuses
+/// a negative number.
+/// A `--` before that word leaves the no-flag line in place.
+fn negative_number_flag(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let mut at = 0;
+    loop {
+        at += args[at..].iter().position(|arg| arg.starts_with(typed))?;
+        if !taken_as_negative_value(args, at, here) {
+            break;
+        }
+        at += 1;
+    }
+    if !whole_negative_number(&args[at]) {
+        return None;
+    }
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, spelling) = flag_taking_word_at(args, at, here)?;
+    if !here
+        .refused_negative_flags
+        .iter()
+        .any(|name| name == &spelling)
+    {
+        return None;
+    }
+    Some(shown)
+}
+
+/// True when clap reads the word at `at` as the value of the flag before it.
+/// That flag takes a negative number, and the word passes clap's own number
+/// test, so clap did not report this word.
+fn taken_as_negative_value(args: &[String], at: usize, here: &UsageWords) -> bool {
+    if args[..at].iter().any(|arg| arg == "--") {
+        return false;
+    }
+    let Some((_, spelling)) = flag_taking_word_at(args, at, here) else {
+        return false;
+    };
+    here.negative_value_flags
+        .iter()
+        .any(|name| name == &spelling)
+        && args[at].strip_prefix('-').is_some_and(clap_number)
+}
+
+/// The flag word before `at` as shown, and its spelling, when it takes the
+/// next word as its value.
+/// A short flag is spelled by the last letter of the word.
+fn flag_taking_word_at(args: &[String], at: usize, here: &UsageWords) -> Option<(String, String)> {
+    let before = at.checked_sub(1).and_then(|index| args.get(index))?;
+    if !before.starts_with('-') {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(before, here)?;
+    if !takes_next {
+        return None;
+    }
+    let spelling = if before.starts_with("--") {
+        flag_name(before).to_string()
+    } else {
+        let letter = shown.chars().last()?;
+        format!("-{letter}")
+    };
+    Some((shown, spelling))
+}
+
+/// The number test clap uses for a word after a flag that takes a negative
+/// number: digits, at most one dot after the first digit, and at most one
+/// exponent after the first character that is not the last character.
+fn clap_number(text: &str) -> bool {
+    let mut seen_dot = false;
+    let mut exponent = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot && exponent.is_none() && index > 0 => seen_dot = true,
+            b'e' | b'E' if exponent.is_none() && index > 0 => exponent = Some(index),
+            _ => return false,
+        }
+    }
+    exponent.is_none_or(|index| index + 1 != text.len())
+}
+
+/// A dash, then digits, with at most one dot that is followed by digits.
+fn whole_negative_number(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    let Some((lead, rest)) = one_dot(body) else {
+        return false;
+    };
+    all_digits(lead) && rest.is_none_or(all_digits)
+}
+
+/// The text before a single dot, and the text after it when a dot is there.
+fn one_dot(body: &str) -> Option<(&str, Option<&str>)> {
+    match body.split_once('.') {
+        None => Some((body, None)),
+        Some((lead, rest)) if !rest.contains('.') => Some((lead, Some(rest))),
+        Some(_) => None,
+    }
+}
+
+/// True when every byte is an ASCII digit, and the text is not empty.
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The empty-text line when `send` names a group and no text was typed.
@@ -5177,8 +5326,82 @@ fn group_flag_before_separator(args: &[String]) -> Option<String> {
     None
 }
 
+/// `--scope` on `file` before a bare `--`.
+///
+/// clap's missing list names `--encrypt`, not the flag that required it.
+/// A word after `--` is a title, not a flag.
+fn file_saw_scope(args: &[String]) -> bool {
+    if command_path_head(args) != "file" {
+        return false;
+    }
+    for arg in args {
+        if arg == "--" {
+            return false;
+        }
+        let name = arg.split('=').next().unwrap_or(arg.as_str());
+        if name == "--scope" {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first word of a clap missing-argument name, such as `--deadline`.
+fn flag_token(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+/// The clause for a missing name other than `--encrypt`.
+///
+/// `--deadline` and `--quorum` name the flag that required them. Any other
+/// name is printed as clap spelled it, so the value name is kept, and the
+/// repeat marker after a closing `>` is dropped.
+fn other_need(name: &str) -> String {
+    match flag_token(name) {
+        "--deadline" => "--quorum needs --deadline".to_string(),
+        "--quorum" => "--deadline needs --quorum".to_string(),
+        _ => drop_repeat_marker(name),
+    }
+}
+
+/// One line when `file` was given `--scope` and `--encrypt` is missing.
+///
+/// `--encrypt` alone stays `ljos file: --scope needs --encrypt.`.
+/// Each other missing name is named on that same line.
+fn scope_gap_line(args: &[String], names: &[String]) -> Option<String> {
+    if !file_saw_scope(args) {
+        return None;
+    }
+    let mut saw_encrypt = false;
+    let mut others = Vec::new();
+    for name in names {
+        if flag_token(name) == "--encrypt" {
+            saw_encrypt = true;
+        } else {
+            others.push(other_need(name));
+        }
+    }
+    if !saw_encrypt {
+        return None;
+    }
+    if others.is_empty() {
+        return Some("ljos file: --scope needs --encrypt.".to_string());
+    }
+    let mut clauses = Vec::with_capacity(others.len() + 1);
+    clauses.push("--scope needs --encrypt".to_string());
+    clauses.extend(others);
+    Some(format!(
+        "ljos file: {}.",
+        english_and(&clauses, CommaBeforeAnd::Keep)
+    ))
+}
+
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     use clap::error::ContextKind;
+    let names = context_list(err, ContextKind::InvalidArg);
+    if let Some(line) = scope_gap_line(args, &names) {
+        return Some(line);
+    }
     let missing = context_one(err, ContextKind::InvalidArg)
         .or_else(|| {
             context_list(err, ContextKind::InvalidArg)
@@ -5223,7 +5446,7 @@ fn sitting_project_line() -> String {
 }
 
 fn project_verbs_sentence() -> String {
-    english_and(&words_at(&[]).project_verbs)
+    english_and(&words_at(&[]).project_verbs, CommaBeforeAnd::Omit)
 }
 
 fn project_flag_typed(typed: &str) -> bool {
@@ -5240,12 +5463,29 @@ fn args_name_project(args: &[String]) -> bool {
     })
 }
 
-fn english_and(items: &[String]) -> String {
+/// Whether a list joined by `and` keeps the comma before `and`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommaBeforeAnd {
+    /// `A and B`, and `A, B and C`.
+    Omit,
+    /// `A, and B`, and `A, B, and C`.
+    Keep,
+}
+
+/// Join `items` with `and`.
+///
+/// `comma` picks the layout, as [`CommaBeforeAnd`] shows.
+/// A single item is returned as it is.
+/// An empty list is `none`.
+fn english_and(items: &[String], comma: CommaBeforeAnd) -> String {
+    let before_and = match comma {
+        CommaBeforeAnd::Omit => "",
+        CommaBeforeAnd::Keep => ",",
+    };
     match items {
         [] => "none".to_string(),
         [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => format!("{}{before_and} and {last}", rest.join(", ")),
     }
 }
 
@@ -5318,6 +5558,12 @@ struct UsageWords {
     /// a number, and the four in [`LEFT_OUT_FLAGS`], where a value left out
     /// is likelier than a value that starts with two dashes.
     no_dash_flags: Vec<String>,
+    /// Spellings whose parser refuses a negative number.
+    /// An unsigned count, a closed set of values, and [`PRIORITY_FLAG`].
+    refused_negative_flags: Vec<String>,
+    /// Spellings whose next word may be a negative number, through
+    /// `allow_negative_numbers` or `allow_hyphen_values`.
+    negative_value_flags: Vec<String>,
     /// How many words the verb takes by place.
     slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
@@ -5355,6 +5601,8 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         flags: flag_spellings(&cmd),
         value_flags: value_flag_spellings(&cmd),
         no_dash_flags: no_dash_flag_spellings(&cmd),
+        refused_negative_flags: refused_negative_spellings(&cmd),
+        negative_value_flags: negative_value_spellings(&cmd),
         slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
@@ -5485,12 +5733,37 @@ fn value_flag_spellings(cmd: &clap::Command) -> Vec<String> {
 /// `--deadline`.
 const LEFT_OUT_FLAGS: &[&str] = &["--priority", "--type", "--kind", "--deadline"];
 
+/// A spaced number after `--priority` gets the refusal line.
+/// The parser takes any text, so `--priority=-1` is read and not refused here.
+const PRIORITY_FLAG: &str = "--priority";
+
 /// Spellings of the flags that take a value and take no dash word.
 /// A numeric parser is one of those flags. [`LEFT_OUT_FLAGS`] names the rest.
 fn no_dash_flag_spellings(cmd: &clap::Command) -> Vec<String> {
     spellings_where(cmd, |arg| {
         arg.get_action().takes_values() && (parser_reads_a_number(arg) || left_out_flag(arg))
     })
+}
+
+/// Spellings of the value flags that refuse a negative number.
+fn refused_negative_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && refuses_a_negative_number(arg)
+    })
+}
+
+/// Spellings of the value flags whose next word may start with a dash and
+/// a number.
+fn negative_value_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values()
+            && (arg.is_allow_negative_numbers_set() || arg.is_allow_hyphen_values_set())
+    })
+}
+
+/// An unsigned parser, a closed set of values, or [`PRIORITY_FLAG`].
+fn refuses_a_negative_number(arg: &clap::Arg) -> bool {
+    parser_is_unsigned(arg) || closed_value_set(arg) || priority_flag(arg)
 }
 
 fn left_out_flag(arg: &clap::Arg) -> bool {
@@ -5517,7 +5790,36 @@ fn parser_reads_a_number(arg: &clap::Arg) -> bool {
     numeric_type_ids().iter().any(|want| id == *want)
 }
 
-fn numeric_type_ids() -> [std::any::TypeId; 12] {
+/// True when the value parser's type is an unsigned integer.
+fn parser_is_unsigned(arg: &clap::Arg) -> bool {
+    let id = arg.get_value_parser().type_id();
+    unsigned_type_ids().iter().any(|want| id == *want)
+}
+
+/// True when clap lists every value the flag accepts.
+fn closed_value_set(arg: &clap::Arg) -> bool {
+    !arg.get_possible_values().is_empty()
+}
+
+/// True when the long name is [`PRIORITY_FLAG`].
+fn priority_flag(arg: &clap::Arg) -> bool {
+    if let Some(long) = arg.get_long() {
+        if format!("--{long}") == PRIORITY_FLAG {
+            return true;
+        }
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            if format!("--{alias}") == PRIORITY_FLAG {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The five unsigned integer parser ids.
+fn unsigned_type_ids() -> [std::any::TypeId; 5] {
     use std::any::TypeId;
     [
         TypeId::of::<u8>(),
@@ -5525,6 +5827,18 @@ fn numeric_type_ids() -> [std::any::TypeId; 12] {
         TypeId::of::<u32>(),
         TypeId::of::<u64>(),
         TypeId::of::<usize>(),
+    ]
+}
+
+fn numeric_type_ids() -> [std::any::TypeId; 12] {
+    use std::any::TypeId;
+    let unsigned = unsigned_type_ids();
+    [
+        unsigned[0],
+        unsigned[1],
+        unsigned[2],
+        unsigned[3],
+        unsigned[4],
         TypeId::of::<i8>(),
         TypeId::of::<i16>(),
         TypeId::of::<i32>(),
@@ -5535,25 +5849,32 @@ fn numeric_type_ids() -> [std::any::TypeId; 12] {
     ]
 }
 
+/// Long names, aliases and short names of one flag.
+fn arg_spellings(arg: &clap::Arg) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(long) = arg.get_long() {
+        names.push(format!("--{long}"));
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            names.push(format!("--{alias}"));
+        }
+    }
+    if let Some(short) = arg.get_short() {
+        names.push(format!("-{short}"));
+    }
+    if let Some(shorts) = arg.get_all_short_aliases() {
+        for short in shorts {
+            names.push(format!("-{short}"));
+        }
+    }
+    names
+}
+
 fn spellings_where(cmd: &clap::Command, keep: impl Fn(&clap::Arg) -> bool) -> Vec<String> {
     let mut names = Vec::new();
     for arg in cmd.get_arguments().filter(|arg| keep(arg)) {
-        if let Some(long) = arg.get_long() {
-            names.push(format!("--{long}"));
-        }
-        if let Some(aliases) = arg.get_all_aliases() {
-            for alias in aliases {
-                names.push(format!("--{alias}"));
-            }
-        }
-        if let Some(short) = arg.get_short() {
-            names.push(format!("-{short}"));
-        }
-        if let Some(shorts) = arg.get_all_short_aliases() {
-            for short in shorts {
-                names.push(format!("-{short}"));
-            }
-        }
+        names.extend(arg_spellings(arg));
     }
     names.sort();
     names.dedup();
@@ -5973,20 +6294,35 @@ fn warn_other_sitting(wrote: &str, quiet: bool, inferred: bool, finish: bool) {
     }
 }
 
-/// A `block` line that names the edge twice, or names a word that is not an
-/// id.
+/// A `block` line that names no other ticket, names the edge twice, or
+/// names a word that is not an id.
 ///
+/// A bare issue names the command that adds the edge and the one that
+/// drops it. A blank issue is left for the later empty-id check.
 /// Following ids are `--on`.
 /// `--on` or `--off` on the same line is the other way to name that edge.
 /// A word that is not an id and does not look like one is named as extra.
 fn block_usage_line(cmd: &Cmd) -> Option<String> {
-    let Cmd::Block { also, on, off, .. } = cmd else {
+    let Cmd::Block {
+        issue,
+        also,
+        on,
+        off,
+    } = cmd
+    else {
         return None;
     };
     if !also.is_empty() && (on.is_some() || off.is_some()) {
         return Some(
             "block: a following id stands in for --on, so drop --on and --off.".to_string(),
         );
+    }
+    if also.is_empty() && on.is_none() && off.is_none() && !issue.trim().is_empty() {
+        let word = block_issue_word(issue);
+        return Some(format!(
+            "block: name the ticket {word} waits on, so run `ljos block {word} OTHER`, \
+             or `ljos block {word} --off OTHER` to drop an edge."
+        ));
     }
     // A dash word is not taken as an id, though vissue keeps `--x` as one.
     let word = also
@@ -6364,7 +6700,7 @@ fn main() {
             let line = if ljos_cli::is_write_shed(e) {
                 ljos_cli::shed_queue_line(&ljos_cli::pack_fault_line(e))
             } else if let Some(line) = ljos_cli::busy_queue_line() {
-                line.to_string()
+                line
             } else {
                 ljos_cli::PACK_BUSY_LINE.to_string()
             };
@@ -8028,11 +8364,11 @@ fn run_command() -> Result<()> {
                     continue;
                 }
                 if body["indexing"].as_str() == Some("waits") {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_INDEX_WAITS_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if body["queued"].as_bool() == Some(true) {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_QUEUED_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if json {
@@ -8906,7 +9242,8 @@ fn run_command() -> Result<()> {
                 }
             }
             Some((accession, [])) => {
-                let said = run_captured("deedar", &["evidence", accession])?;
+                let said = run_captured("deedar", &["evidence", accession])
+                    .map_err(|err| ljos_cli::deed_id_refusal("evidence", accession, err))?;
                 ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
             }
             _ => bail!("evidence: pass one deed accession, or `record -- COMMAND`"),
@@ -8928,7 +9265,12 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell_raw!("{}", ljos_cli::record::format_check_report(&report));
             }
         },
-        Cmd::Current { accession } => run("deedar", &["current", &accession])?,
+        Cmd::Current { accession } => {
+            let said = run_captured("deedar", &["current", &accession])
+                .map_err(|err| ljos_cli::deed_id_refusal("current", &accession, err))?;
+            ljos_cli::tell_raw!("{}", said.stdout);
+            ljos_cli::say_raw!("{}", said.stderr);
+        }
         Cmd::Deed {
             issue,
             show,
@@ -13142,8 +13484,8 @@ mod usage_hint {
         let _env_read = crate::test_env_read_lock();
         let plain = "ljos: file got the extra word extra, so run `ljos file --help`.";
         // Each of these conflicts with the title or needs another flag.
-        // The body line would not run with it.
-        let refused = ["--from", "--quorum", "--deadline"];
+        // The body line would not run with it. `--scope` needs `--encrypt`.
+        let refused = ["--from", "--quorum", "--deadline", "--scope"];
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         // A number is a valid quorum, and `--deadline` needs `--quorum`.
         // A word in place of the quorum would not run.
@@ -13476,6 +13818,54 @@ mod usage_hint {
         );
         assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
         assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
+
+    #[test]
+    fn english_and_joins_zero_to_four_items_in_both_comma_modes() {
+        let _env_read = crate::test_env_read_lock();
+        let list = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let rows: &[(CommaBeforeAnd, &[&str], &str)] = &[
+            (CommaBeforeAnd::Omit, &[], "none"),
+            (CommaBeforeAnd::Omit, &["A"], "A"),
+            (CommaBeforeAnd::Omit, &["A", "B"], "A and B"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C"], "A, B and C"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C", "D"], "A, B, C and D"),
+            (CommaBeforeAnd::Keep, &[], "none"),
+            (CommaBeforeAnd::Keep, &["A"], "A"),
+            (CommaBeforeAnd::Keep, &["A", "B"], "A, and B"),
+            (CommaBeforeAnd::Keep, &["A", "B", "C"], "A, B, and C"),
+            (
+                CommaBeforeAnd::Keep,
+                &["A", "B", "C", "D"],
+                "A, B, C, and D",
+            ),
+        ];
+        for &(comma, words, want) in rows {
+            assert_eq!(english_and(&list(words), comma), want, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn scope_gap_line_drops_the_repeat_marker_and_keeps_the_value_name() {
+        let _env_read = crate::test_env_read_lock();
+        let args = ["file", "--scope", "team"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "<TEXT>..."])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and <TEXT>.")
+        );
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "--type <KIND>"])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and --type <KIND>.")
+        );
     }
 
     #[test]
@@ -13979,6 +14369,266 @@ mod usage_hint {
                     here.no_dash_flags
                 );
             }
+        }
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    /// A negative number after a count flag names that flag.
+    /// The first word that starts with the typed prefix has to be a whole
+    /// number.
+    /// A `--` before the number leaves it unnamed, and so does a short flag
+    /// whose value is joined on.
+    #[test]
+    fn a_negative_number_after_a_count_flag_names_that_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&["list".to_string()]);
+        let named = |typed: &str, args: &[&str]| negative_number_flag(typed, &words(args), &here);
+        assert_eq!(
+            named("-1", &["list", "--limit", "-1"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(
+            named("-1", &["list", "--limit", "-15"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(
+            named("-0", &["list", "--limit", "-0.5"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(named("-5", &["list", "-n", "-5"]).as_deref(), Some("-n"));
+        assert_eq!(named("-x", &["list", "--limit", "-x"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1x"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1."]), None);
+        assert_eq!(named("-.5", &["list", "--limit", "-.5"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1e2"]), None);
+        assert_eq!(named("-1", &["list", "-n5", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--limit=5", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--json", "-1"]), None);
+        assert_eq!(named("-1", &["list", "-1"]), None);
+        assert_eq!(named("-1", &["list", "-1", "--limit", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--", "--limit", "-1"]), None);
+        let args = words(&["list", "--limit", "-1"]);
+        assert_eq!(flag_sentence("-1", &args), bad_value_line("--limit", &args));
+        let file = words_at(&["file".to_string()]);
+        assert_eq!(
+            negative_number_flag("-5", &words(&["file", "--body", "-5"]), &file),
+            None
+        );
+        assert_eq!(
+            negative_number_flag("-1", &words(&["file", "--priority", "-1"]), &file).as_deref(),
+            Some("--priority")
+        );
+    }
+
+    /// Clap names `-15` as `-1`, so an earlier word with that prefix can be
+    /// a value clap took.
+    /// A number a signed flag took is passed over, and the refused number
+    /// after it is named.
+    /// A word clap did not take as that value stops the search.
+    #[test]
+    fn a_number_a_signed_flag_took_does_not_hide_a_later_refused_one() {
+        let _env_read = crate::test_env_read_lock();
+        let search = words_at(&["search".to_string()]);
+        let named = |typed: &str, args: &[&str]| negative_number_flag(typed, &words(args), &search);
+        let rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-15", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-10", "--limit", "-12"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1.", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e3", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "-n", "-1"],
+                Some("-n"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1x", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score=-1", "-1", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--", "--min-score", "-1", "--limit", "-1"],
+                None,
+            ),
+        ];
+        for (typed, args, want) in rows {
+            assert_eq!(named(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let file = words_at(&["file".to_string()]);
+        let filed = |args: &[&str]| negative_number_flag("-1", &words(args), &file);
+        assert_eq!(
+            filed(&["file", "--type", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(
+            filed(&["file", "-t", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(filed(&["file", "--body", "-1", "--priority", "-1"]), None);
+        let list = words_at(&["list".to_string()]);
+        assert_eq!(
+            negative_number_flag("-1", &words(&["list", "-1", "--limit", "-1"]), &list),
+            None
+        );
+        assert!(clap_number("1"));
+        assert!(clap_number("1."));
+        assert!(clap_number("1.5e3"));
+        assert!(!clap_number(".5"));
+        assert!(!clap_number("1e"));
+        assert!(!clap_number("1x"));
+        assert!(!clap_number("1.2.3"));
+    }
+
+    /// `--limit` and `-n` refuse a negative number, and a spaced number after
+    /// `--priority` is named the same way.
+    /// `--min-score`, `--days` and `--deadline` take the number.
+    #[test]
+    fn the_refusing_list_keeps_unsigned_flags_and_priority() {
+        let _env_read = crate::test_env_read_lock();
+        let list = words_at(&["list".to_string()]);
+        assert!(list
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--limit"));
+        assert!(list.refused_negative_flags.iter().any(|name| name == "-n"));
+        let file = words_at(&["file".to_string()]);
+        assert!(file
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--priority"));
+        assert!(!file
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--deadline"));
+        let search = words_at(&["search".to_string()]);
+        assert!(!search
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--min-score"));
+        let prune = words_at(&["memories".to_string(), "prune".to_string()]);
+        assert!(!prune
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--days"));
+        let release = words_at(&["release".to_string()]);
+        assert!(!release
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--days"));
+        let consensus = words_at(&["consensus".to_string()]);
+        assert!(!consensus
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--deadline"));
+        let note = words_at(&["note".to_string()]);
+        assert!(note
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--kind"));
+    }
+
+    /// A no-dash flag either refuses a negative number or lets clap read one.
+    /// `claims --days` is on a command whose positional already takes a dash word.
+    /// A new signed flag that forgets `allow_negative_numbers` fails here.
+    #[test]
+    fn a_no_dash_flag_refuses_a_negative_or_lets_clap_read_one() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+                pin_negative_numbers(&cmd, &[]);
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn pin_negative_numbers(cmd: &clap::Command, path: &[String]) {
+        let here = words_at(path);
+        let verb = if path.is_empty() {
+            "ljos".to_string()
+        } else {
+            path.join(" ")
+        };
+        let hyphen_positional = cmd
+            .get_arguments()
+            .any(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+        for arg in cmd.get_arguments() {
+            let kept = arg.get_action().takes_values()
+                && (parser_reads_a_number(arg) || left_out_flag(arg));
+            if !kept {
+                continue;
+            }
+            let spellings = arg_spellings(arg);
+            if spellings.is_empty() {
+                continue;
+            }
+            let hits = spellings
+                .iter()
+                .filter(|name| here.refused_negative_flags.iter().any(|have| have == *name))
+                .count();
+            let flag = spellings
+                .iter()
+                .find(|name| name.starts_with("--"))
+                .unwrap_or(&spellings[0]);
+            assert!(
+                hits == 0 || hits == spellings.len(),
+                "{verb} {flag} is split across the refusing list"
+            );
+            let refuses = hits == spellings.len();
+            let allows = arg.is_allow_negative_numbers_set();
+            let signed_behind = !refuses
+                && !allows
+                && hyphen_positional
+                && parser_reads_a_number(arg)
+                && !parser_is_unsigned(arg);
+            assert!(
+                refuses != allows || signed_behind,
+                "{verb} {flag} refuses={refuses} allow_negative_numbers={allows}"
+            );
+        }
+        for sub in cmd.get_subcommands() {
+            let mut next = path.to_vec();
+            next.push(sub.get_name().to_string());
+            pin_negative_numbers(sub, &next);
         }
     }
 }

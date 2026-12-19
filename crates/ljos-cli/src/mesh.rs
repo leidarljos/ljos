@@ -1157,17 +1157,15 @@ fn runtime_dir() -> Option<PathBuf> {
     None
 }
 
-/// `ljos mesh status`: the nodes `tailscale status --json` reports, each
-/// with the tags, addresses and id the daemon gave it, and whether the
-/// command could not read them. A node the JSON marks ephemeral says so.
-/// Nothing here names a particular host. `true` is a missing `tailscale`
-/// or a status call that did not finish. Not being on the mesh is an
-/// answer, so that line is `false`.
-/// The socket [`status_text`] reads: `LJOS_MESH_SOCKET` when set, then the
-/// daemon `ljos mesh up` started, then a managed `leidarljos-mesh` user
-/// service under `XDG_RUNTIME_DIR` (or `/run/user/<uid>` on Linux when
-/// `XDG_RUNTIME_DIR` is unset). `down` never reads this: it only stops
-/// what `up` started in [`state_dir`].
+/// The socket [`status_text`] reads, in order:
+/// `LJOS_MESH_SOCKET` when set and non-empty.
+/// Then the socket of the daemon `ljos mesh up` started when that file
+/// exists.
+/// Then `leidarljos-mesh/tailscaled.sock` under `XDG_RUNTIME_DIR`, or on
+/// Linux under `/run/user/<uid>` when `XDG_RUNTIME_DIR` is unset or empty
+/// and that directory exists, when that socket file exists.
+/// Otherwise the `ljos mesh up` socket path.
+/// `down` never reads this: it only stops what `up` started in [`state_dir`].
 fn status_socket() -> PathBuf {
     if let Some(sock) = std::env::var_os("LJOS_MESH_SOCKET")
         .filter(|s| !s.is_empty())
@@ -1188,6 +1186,12 @@ fn status_socket() -> PathBuf {
     own
 }
 
+/// `ljos mesh status`: the nodes `tailscale status --json` reports, each
+/// with the tags, addresses and id the daemon gave it, and whether the
+/// command could not read them. A node the JSON marks ephemeral says so.
+/// Nothing here names a particular host. `true` is a missing `tailscale`
+/// or a status call that did not finish. Not being on the mesh is an
+/// answer, so that line is `false`.
 #[must_use]
 pub fn status_text() -> (String, bool) {
     let key_env = load().map(|c| c.key_env).unwrap_or_default();

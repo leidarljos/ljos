@@ -294,6 +294,119 @@ fn a_ticket_like_word_after_block_suggests_on() {
     assert!(board.heading(&board.a).blocked_by().is_empty());
 }
 
+fn bare_block_line(word: &str) -> String {
+    format!(
+        "block: name the ticket {word} waits on, so run `ljos block {word} OTHER`, \
+         or `ljos block {word} --off OTHER` to drop an edge."
+    )
+}
+
+fn commands_in(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        rest = &rest[open + 1..];
+        let close = rest
+            .find('`')
+            .unwrap_or_else(|| panic!("unclosed backtick in {line}"));
+        found.push(rest[..close].to_string());
+        rest = &rest[close + 1..];
+    }
+    found
+}
+
+fn with_other(command: &str, other: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .skip(1)
+        .map(|word| {
+            if word == "OTHER" {
+                other.to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_bare_block_names_the_command_to_run() {
+    let board = Board::new();
+    let before = std::fs::read(board.issues_path()).unwrap();
+    let out = board.ljos(&["block", &board.a]);
+    let said = text(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = bare_block_line(&board.a);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(err, format!("{line}\n"), "{said}");
+    assert!(board.heading(&board.a).blocked_by().is_empty(), "{said}");
+    assert_eq!(std::fs::read(board.issues_path()).unwrap(), before);
+
+    let runs = commands_in(err.trim_end());
+    assert_eq!(runs.len(), 2, "{err}");
+    assert!(runs[0].starts_with("ljos "), "{err}");
+    assert!(runs[1].starts_with("ljos "), "{err}");
+    let add = with_other(&runs[0], &board.b);
+    let drop = with_other(&runs[1], &board.b);
+    let add_ref: Vec<&str> = add.iter().map(String::as_str).collect();
+    let added = board.ljos(&add_ref);
+    assert!(added.status.success(), "{}", text(&added));
+    assert_eq!(board.heading(&board.a).blocked_by(), vec![board.b.clone()]);
+    let drop_ref: Vec<&str> = drop.iter().map(String::as_str).collect();
+    let dropped = board.ljos(&drop_ref);
+    assert!(dropped.status.success(), "{}", text(&dropped));
+    assert!(board.heading(&board.a).blocked_by().is_empty());
+}
+
+#[test]
+fn a_bare_block_with_an_id_that_is_not_plain_says_issue() {
+    let board = Board::new();
+    let before = std::fs::read(board.issues_path()).unwrap();
+    let secret = "tok_live_secret";
+    let out = board.ljos(&["block", secret]);
+    let said = text(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(out.stdout.is_empty(), "{said}");
+    assert_eq!(err, format!("{}\n", bare_block_line("ISSUE")), "{said}");
+    assert!(!said.contains(secret), "{said}");
+    assert_eq!(std::fs::read(board.issues_path()).unwrap(), before);
+
+    // " probe-abcd" trims to probe-abcd, so the line names that word.
+    let padded = board.ljos(&["block", " probe-abcd"]);
+    let said = text(&padded);
+    let err = String::from_utf8_lossy(&padded.stderr);
+    assert_eq!(padded.status.code(), Some(2), "{said}");
+    assert!(padded.stdout.is_empty(), "{said}");
+    assert_eq!(
+        err,
+        format!("{}\n", bare_block_line("probe-abcd")),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read(board.issues_path()).unwrap(),
+        before,
+        "{said}"
+    );
+
+    let capital = board.ljos(&["block", "Software-62e0"]);
+    let said = text(&capital);
+    let err = String::from_utf8_lossy(&capital.stderr);
+    assert_eq!(capital.status.code(), Some(2), "{said}");
+    assert!(capital.stdout.is_empty(), "{said}");
+    assert_eq!(
+        err,
+        format!("{}\n", bare_block_line("Software-62e0")),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read(board.issues_path()).unwrap(),
+        before,
+        "{said}"
+    );
+}
+
 #[test]
 fn block_keeps_same_minute_note_state_and_claim_lines_on_all_tickets() {
     let board = Board::new();

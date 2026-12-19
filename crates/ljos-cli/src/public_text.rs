@@ -234,9 +234,13 @@ pub fn empty_text_line(verb: &str, run: &str) -> String {
 }
 
 /// The `send` run text for an empty message.
+/// The seat and the group are trimmed before [`shown_ident`] sees them.
 /// A seat or a group is kept only when [`shown_ident`] takes it.
+/// A group comes first. With no group, a blank or missing seat is `send SEAT`.
 #[must_use]
 pub fn send_run(group: Option<&str>, seat: Option<&str>) -> String {
+    let group = group.map(str::trim);
+    let seat = seat.map(str::trim);
     let keep = |word: &str, fallback: &str| -> String {
         shown_ident(word).unwrap_or(fallback).to_string()
     };
@@ -244,9 +248,17 @@ pub fn send_run(group: Option<&str>, seat: Option<&str>) -> String {
         return format!("send --group {}", keep(name, "NAME"));
     }
     match seat {
-        Some(seat) if !seat.trim().is_empty() => format!("send {}", keep(seat, "SEAT")),
+        Some(seat) if !seat.is_empty() => format!("send {}", keep(seat, "SEAT")),
         _ => "send SEAT".to_string(),
     }
+}
+
+/// The issue word a bare `block` line repeats.
+/// The word is trimmed, then kept only when [`shown_ident`] takes it.
+/// Any other word is `ISSUE`.
+#[must_use]
+pub fn block_issue_word(issue: &str) -> &str {
+    shown_ident(issue.trim()).unwrap_or("ISSUE")
 }
 
 /// The `reply` run text for an empty message.
@@ -4869,6 +4881,19 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_block_issue_word_keeps_a_plain_id_and_hides_the_rest() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(block_issue_word("probe-ab12"), "probe-ab12");
+        assert_eq!(block_issue_word("Software-62e0"), "Software-62e0");
+        assert_eq!(block_issue_word(" probe-abcd"), "probe-abcd");
+        assert_eq!(block_issue_word("tok_live_secret"), "ISSUE");
+        assert_eq!(block_issue_word(""), "ISSUE");
+        let long = "a".repeat(33);
+        assert_eq!(long.len(), 33);
+        assert_eq!(block_issue_word(&long), "ISSUE");
+    }
+
+    #[test]
     fn a_count_is_named_only_when_it_is_digits() {
         let _env_read = crate::test_env_read_lock();
         for word in ["90", "0", "6"] {
@@ -4931,5 +4956,27 @@ mod tests {
         for word in ["bob\u{661}", "\u{661}\u{662}", "\u{ff11}"] {
             assert_eq!(shown_ident(word), None, "{word:?}");
         }
+    }
+
+    #[test]
+    fn send_run_trims_the_seat_and_the_group_before_it_names_them() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(send_run(None, Some("  bob  ")), "send bob");
+        assert_eq!(send_run(None, Some("\tbob\t")), "send bob");
+        assert_eq!(send_run(Some("  crew  "), None), "send --group crew");
+        assert_eq!(send_run(Some("\tcrew\t"), None), "send --group crew");
+        assert_eq!(send_run(None, Some("bob")), "send bob");
+        assert_eq!(send_run(Some("crew"), None), "send --group crew");
+        assert_eq!(send_run(None, Some(" \t ")), "send SEAT");
+        assert_eq!(send_run(None, Some("")), "send SEAT");
+        assert_eq!(send_run(None, None), "send SEAT");
+        assert_eq!(send_run(Some(" \t "), None), "send --group NAME");
+        let secret = "tok_live_secret";
+        let line = send_run(None, Some(" \ttok_live_secret\t "));
+        assert_eq!(line, "send SEAT");
+        assert!(!line.contains(secret), "{line}");
+        let group = send_run(Some(" \ttok_live_secret\t "), None);
+        assert_eq!(group, "send --group NAME");
+        assert!(!group.contains(secret), "{group}");
     }
 }
