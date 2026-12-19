@@ -9,7 +9,8 @@
 //! `ljos finish` returns the stall, and this deadline does not exit the
 //! process. After [`mark_finish`], [`stop`] prints
 //! [`crate::FINISH_TIMEOUT_NEXT_CLI`] on the following line. A stall that
-//! `finish` returns prints that same line on its own line after the stall line.
+//! `finish` returns prints that same line on its own line after the stall line,
+//! unless the returned error says `Nothing was written`.
 //!
 //! A hook, a sitting, and a tool call keep the shorter budget they already
 //! armed. Pack sockets keep theirs too.
@@ -64,7 +65,8 @@ pub fn finish_left() -> Option<Duration> {
 ///
 /// The CLI `ljos finish` sets the flag. MCP `ljos_finish` leaves it unset.
 /// A stall that `finish` returns then prints
-/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
+/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line,
+/// unless the returned error says `Nothing was written`.
 #[must_use]
 pub fn finishing() -> bool {
     FINISH.load(Ordering::Acquire)

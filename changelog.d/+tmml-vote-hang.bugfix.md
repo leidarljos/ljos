@@ -6,6 +6,7 @@ A decision `--close` with nobody present and no cross-seat close grant
 is refused when its read times out, and the ticket stays open.
 A workflow `--close` whose panel-child read times out is refused, and
 nothing is written.
+That refusal does not say the finish did not answer in time.
 When an `--outcome` read times out, `ljos finish` says reading the
 ballots ran out of time or that they were not read, and continues.
 A call the deadline stopped counts as a timeout, and so does the line

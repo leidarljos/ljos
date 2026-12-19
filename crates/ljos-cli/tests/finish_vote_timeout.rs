@@ -581,6 +581,10 @@ fn finish_close_refuses_when_the_panel_child_vote_stalls() {
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(said.contains("status could not be read"), "{said}");
     assert!(said.contains("Nothing was written"), "{said}");
+    assert!(
+        !said.contains("the finish did not answer in time"),
+        "{said}"
+    );
     assert!(!said.contains("closed the ticket"), "{said}");
     let calls = std::fs::read_to_string(&world.log).unwrap();
     assert!(

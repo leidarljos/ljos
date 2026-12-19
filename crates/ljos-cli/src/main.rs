@@ -6824,9 +6824,12 @@ fn main() {
         let line = ljos_cli::user_fault_line(e);
         ljos_cli::say!("{line}");
         // A stall on `ljos finish` prints `FINISH_TIMEOUT_NEXT_CLI`
-        // on the line after the stall line.
+        // on the line after the stall line. A refusal that says
+        // `Nothing was written` has nothing to check on the ticket.
+        let full = format!("{e:#}");
         if ljos_cli::call_deadline::finishing()
-            && ljos_cli::call_deadline::stalled(&format!("{e:#}"))
+            && ljos_cli::call_deadline::stalled(&full)
+            && !full.contains("Nothing was written")
         {
             ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
         }
