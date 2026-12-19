@@ -10,6 +10,9 @@ ljos_test_boot::harness!();
 #[cfg(test)]
 mod capture_bound_tests;
 
+#[cfg(test)]
+mod deedar_sitting_tests;
+
 use std::path::{Path, PathBuf};
 
 use crate::output_wrap::Width;
@@ -39862,6 +39865,77 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long `deedar host`, and the whole `deedar evidence` loop, may wait
+/// in a sitting. `ljos doctor` and `ljos timeline` run the same two calls on
+/// the same bound. Both calls take it through `capture_child`.
+/// `attempt_limit` caps it by the time the sitting has left. The deed
+/// store probes in `doctor_seat_at` do not read it: they wait
+/// `habitat_probe_wait`, which `LJOS_PROBE_WAIT` moves.
+const DEEDAR_SITTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The host key row. A 32-byte key asks `deedar host` on `DEEDAR_SITTING_WAIT`.
+/// A stall is named on the row. The row carries `is not a signer` when
+/// `deedar host` says that. Any other refusal stays off the row, and the
+/// key file is still the signing key.
+fn host_key_habitat() -> Habitat {
+    let Some(path) = host_key_path() else {
+        return Habitat {
+            name: "host key",
+            state: "none at ~/.config/deedar/host.key and DEEDAR_HOST_SIGNING_KEY unset; \
+                handovers go out unsigned"
+                .into(),
+            ok: false,
+        };
+    };
+    if !host_key_shows(&path) {
+        return Habitat {
+            name: "host key",
+            state: "DEEDAR_HOST_SIGNING_KEY is set, but its value is not the path \
+                of a key file; set it to that path, or to off for no signing"
+                .into(),
+            ok: false,
+        };
+    }
+    let seed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 32;
+    if !seed {
+        return Habitat {
+            name: "host key",
+            state: format!("{} is not a signing key", path.display()),
+            ok: false,
+        };
+    }
+    let row = |extra: &str, ok: bool| Habitat {
+        name: "host key",
+        state: if extra.is_empty() {
+            format!("{}, the signing key for deeds", path.display())
+        } else {
+            format!("{}, the signing key for deeds; {extra}", path.display())
+        },
+        ok,
+    };
+    // `capture_child` takes the deadline. `run_captured_within` wraps it in a
+    // `Result`.
+    // `attempt_limit` caps `DEEDAR_SITTING_WAIT` by the time the sitting has left.
+    match capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT) {
+        Capture::Stall(stall) => {
+            let line = stall.line.lines().next().unwrap_or("").trim();
+            row(line, false)
+        }
+        Capture::Failed(err) => {
+            let text = err.to_string();
+            if text.contains("is not a signer") {
+                let why = text.lines().next().unwrap_or("").trim().to_string();
+                row(&why, false)
+            } else {
+                // A refused `deedar host` stays off this row.
+                // The key file is still the signing key.
+                row("", true)
+            }
+        }
+        Capture::Ready(_) => row("", true),
+    }
+}
+
 /// The seat's own rows: binaries, pack, host key, deed store, tracker,
 /// claim graph. What a sitting checks; the runner rows are onboarding.
 /// The sparse-index read belongs to `ljos doctor --check-crates`.
@@ -40270,56 +40344,7 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
             }
         }
     }
-    doctor_push(
-        &mut out,
-        match host_key_path() {
-            Some(path) => {
-                let seed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 32;
-                // A key the deed store does not list signs deeds that evidence
-                // refuses. deedar says so; one without the verb is not asked.
-                let unlisted = if seed {
-                    run_captured("deedar", &["host"])
-                        .err()
-                        .map(|e| e.to_string())
-                        .filter(|e| e.contains("is not a signer"))
-                } else {
-                    None
-                };
-                if !host_key_shows(&path) {
-                    Habitat {
-                        name: "host key",
-                        state: "DEEDAR_HOST_SIGNING_KEY is set, but its value is not the path \
-                            of a key file; set it to that path, or to off for no signing"
-                            .into(),
-                        ok: false,
-                    }
-                } else {
-                    Habitat {
-                        name: "host key",
-                        state: match (&unlisted, seed) {
-                            (Some(why), _) => format!(
-                                "{}, the signing key for deeds; {}",
-                                path.display(),
-                                why.lines().next().unwrap_or("").trim()
-                            ),
-                            (None, true) => {
-                                format!("{}, the signing key for deeds", path.display())
-                            }
-                            (None, false) => format!("{} is not a signing key", path.display()),
-                        },
-                        ok: seed && unlisted.is_none(),
-                    }
-                }
-            }
-            None => Habitat {
-                name: "host key",
-                state: "none at ~/.config/deedar/host.key and DEEDAR_HOST_SIGNING_KEY unset; \
-                    handovers go out unsigned"
-                    .into(),
-                ok: false,
-            },
-        },
-    );
+    doctor_push(&mut out, host_key_habitat());
     let claim_graph_down = claim_graph_marked_down();
     let probe_wait = habitat_probe_wait();
     let source = root_source();
@@ -49235,10 +49260,109 @@ pub struct Event {
 ///
 /// # Errors
 ///
-/// The tracker not answering. A deed store or pack that does not answer
-/// leaves its rows out; the tracker's rows are the spine.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
+/// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline_events(issue: &str, limit: usize) -> Result<Vec<Event>> {
     Ok(timeline_of(issue, limit)?.1)
+}
+
+/// One line after a `deedar evidence` stall: the stall, then the deeds left out.
+fn deeds_left_line(stall: &str, left: usize) -> String {
+    let stall = stall.lines().next().unwrap_or(stall).trim();
+    let noun = if left == 1 {
+        "1 deed was left out".to_string()
+    } else {
+        format!("{left} deeds were left out")
+    };
+    format!("{stall}; {noun}")
+}
+
+/// Deed rows for one issue.
+///
+/// `DEEDAR_SITTING_WAIT` is one deadline for the whole loop. Each call is
+/// `capture_child`, which `run_captured_within` wraps in a `Result`, and
+/// `attempt_limit` caps that slice by the time the sitting has left.
+/// A stall stops the loop. Rows already read stay, and one line names
+/// the stall and the deeds left out.
+fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
+    let started = std::time::Instant::now();
+    let mut events = Vec::new();
+    let mut index = 0;
+    while index < accessions.len() {
+        if started.elapsed() >= DEEDAR_SITTING_WAIT {
+            break;
+        }
+        let slice = DEEDAR_SITTING_WAIT.saturating_sub(started.elapsed());
+        let accession = accessions[index];
+        match capture_child("deedar", &["evidence", accession], None, slice) {
+            Capture::Ready(said) => {
+                if let Some(event) = deed_event(accession, &said.stdout, local_offset) {
+                    events.push(event);
+                }
+                index += 1;
+            }
+            Capture::Stall(stall) => {
+                let left = accessions.len() - index;
+                // A child-stall line is `stall_line` on the wait
+                // `capture_child` used. `as_secs` prints `1s` when
+                // that wait is `DEEDAR_SITTING_WAIT` short a few
+                // milliseconds. Name the full wait only when
+                // `started.elapsed()` has reached it and less than
+                // half a second was already spent. Otherwise keep
+                // the line `capture_child` wrote.
+                let spent = DEEDAR_SITTING_WAIT.saturating_sub(slice);
+                let line = if call_deadline::stalled(&stall.line)
+                    && started.elapsed() >= DEEDAR_SITTING_WAIT
+                    && spent < std::time::Duration::from_millis(500)
+                {
+                    call_deadline::stall_line(
+                        "deedar",
+                        &["evidence", accession],
+                        DEEDAR_SITTING_WAIT,
+                    )
+                } else {
+                    stall.line
+                };
+                return (events, Some(deeds_left_line(&line, left)));
+            }
+            // The loop asks the next deed after a refused `deedar evidence`,
+            // inside the same `DEEDAR_SITTING_WAIT`.
+            Capture::Failed(_) => index += 1,
+        }
+    }
+    let left = accessions.len() - index;
+    if left == 0 {
+        return (events, None);
+    }
+    let line = call_deadline::stall_line(
+        "deedar",
+        &["evidence", accessions[index]],
+        DEEDAR_SITTING_WAIT,
+    );
+    (events, Some(deeds_left_line(&line, left)))
+}
+
+/// Sort `events`, keep the newest `limit`, and append a stall line when set.
+fn timeline_window(
+    mut events: Vec<Event>,
+    stall: Option<String>,
+    limit: usize,
+) -> (Vec<Event>, usize) {
+    events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
+    let skip = events.len().saturating_sub(limit);
+    let mut shown = events[skip..].to_vec();
+    let mut matched = events.len();
+    if let Some(line) = stall {
+        shown.push(Event {
+            days: days_of_stamp(Some(&now_local())).unwrap_or(0),
+            clock: String::new(),
+            source: "deed",
+            text: line,
+        });
+        matched += 1;
+    }
+    (shown, matched)
 }
 
 fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)> {
@@ -49251,60 +49375,8 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if accessions.len() <= 1 {
-        for accession in accessions {
-            if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
-                if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
-                    events.push(ev);
-                }
-            }
-        }
-    } else {
-        let workers = accessions.len().min(8);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let wall = WALL_DEADLINE.with(std::cell::Cell::get);
-        let seat = call_seat_now();
-        let conversation = call_conversation_now();
-        let (session, agent) = ballot_sig::call_session_snapshot();
-        let slots: Vec<std::sync::Mutex<Option<Event>>> = (0..accessions.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let ticket = tool_bound::ticket();
-                let seat = seat.clone();
-                let conversation = conversation.clone();
-                let session = session.clone();
-                let agent = agent.clone();
-                let next = &next;
-                let accessions = &accessions;
-                let slots = &slots;
-                s.spawn(move || {
-                    let _bound = ticket.map(tool_bound::Ticket::bind);
-                    let _seat = seat.map(BoundCallSeat::enter);
-                    let _conversation = conversation.map(BoundCallConversation::enter);
-                    let _session = ballot_sig::bind_call_session(session, agent);
-                    let _wall = WallGuard(WALL_DEADLINE.with(|cell| cell.replace(wall)));
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&accession) = accessions.get(idx) else {
-                            break;
-                        };
-                        if let Ok(said) = run_captured("deedar", &["evidence", accession]) {
-                            if let Some(ev) = deed_event(accession, &said.stdout, local_offset) {
-                                *slots[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(ev);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        for slot in slots {
-            if let Some(ev) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                events.push(ev);
-            }
-        }
-    }
+    let (deed_rows, stall) = sitting_deed_rows(&accessions);
+    events.extend(deed_rows);
     // An island from a listener that did not take the token is not a
     // memory. The row would otherwise be the listener's text, dated.
     // A sitting already spent its one pack read. Timeline memories come
@@ -49313,18 +49385,14 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         events.extend(related_memory_events(issue, &title, &listing.atoms));
     } else if let Ok(island) = packset_island(&title, false) {
         if !pack().is_ok_and(|client| client.carried()) {
-            events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
-            let matched = events.len();
-            let skip = matched.saturating_sub(limit);
-            return Ok((title, events[skip..].to_vec(), matched));
+            let (shown, matched) = timeline_window(events, stall, limit);
+            return Ok((title, shown, matched));
         }
         let island_atoms = island["island"].as_array().cloned().unwrap_or_default();
         events.extend(related_memory_events(issue, &title, &island_atoms));
     }
-    events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
-    let matched = events.len();
-    let skip = matched.saturating_sub(limit);
-    Ok((title, events[skip..].to_vec(), matched))
+    let (shown, matched) = timeline_window(events, stall, limit);
+    Ok((title, shown, matched))
 }
 
 /// The issue's timeline, the three stores read as one dated list, oldest
@@ -49337,8 +49405,9 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
 ///
 /// # Errors
 ///
-/// The tracker not answering. A deed store or pack that does not answer
-/// leaves its rows out; the tracker's rows are the spine.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
+/// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
     let (title, events, matched) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
@@ -49360,7 +49429,8 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
 ///
 /// # Errors
 ///
-/// The tracker not answering.
+/// The tracker not answering. A `deedar evidence` stall keeps the deed rows
+/// already read and adds one line naming the stall and the deeds left out.
 pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
     let (title, events, matched) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
@@ -51882,11 +51952,11 @@ pub const SITTING_TRACKER_RECALL: std::time::Duration = std::time::Duration::fro
 /// [`BALLOT_PROBE`] runs serially on the main thread after the `vissue`
 /// `--version` probe is joined, so its 2 s follows the 400 ms.
 ///
-/// `deedar host` goes through `run_captured` and stays on
-/// `call_deadline::timeout`. It runs when a signing key is present.
-/// `== timeline` reads the tracker in this process. A cited deed's
-/// `deedar evidence` goes through `run_captured` and stays on
-/// `call_deadline::timeout`, after `== recall`.
+/// `deedar host` and a cited deed's `deedar evidence` go through
+/// `capture_child` with `DEEDAR_SITTING_WAIT`. `attempt_limit` caps
+/// each wait by the time the sitting has left. `deedar host` runs
+/// when a signing key is present. `== timeline` reads the tracker in
+/// this process. `deedar evidence` runs after `== recall`.
 /// `PackSection::enter(SITTING_PACK_READ)` after `doctor_seat` arms a
 /// fresh 1 s pack clock. Before `== recall`, `== due`, the island, and
 /// `== playbook` read the listing `SittingListingGuard` already stored
