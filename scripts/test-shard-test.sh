@@ -15,7 +15,12 @@
 # line.
 # A failed build does not start the lib tests.
 # `.github/workflows/ci.yml` names `Shard coverage` before `Workspace tests`.
-# The `cargo test` job compares the result with `success` only.
+# The `test` job sets `fail-fast: false` and does not set `fail-fast: true`.
+# `MCP tool list size`, `Doc samples` and `Doc export builds under Sphinx -W`
+# each carry `matrix.shard == 'rest'`.
+# `scripts/test-shard.sh` enables `set -e`.
+# The `cargo test` job compares `needs.test.result` with `!= "success"` and
+# does not accept `failure`, `cancelled` or `skipped`.
 # The matrix names the shards `--list` accepts, apart from `all`.
 # `rest` fails when the stub has nothing for it to run.
 set -euo pipefail
@@ -356,6 +361,49 @@ if ! grep -F -q 'scripts/test-shard.sh --check' "$ci"; then
 fi
 
 awk '
+  /^  test:$/ { injob = 1; next }
+  injob && /^  [^ ]/ { exit }
+  injob { print }
+' "$ci" > "$tmp/testjob"
+if [ ! -s "$tmp/testjob" ]; then
+  echo "test-shard-test: test job was not found" >&2
+  exit 1
+fi
+if ! grep -F -q 'fail-fast: false' "$tmp/testjob"; then
+  echo "test-shard-test: test job does not set fail-fast false" >&2
+  exit 1
+fi
+if grep -F -q 'fail-fast: true' "$tmp/testjob"; then
+  echo "test-shard-test: test job sets fail-fast true" >&2
+  exit 1
+fi
+
+for rest_step in "MCP tool list size" "Doc samples" "Doc export builds under Sphinx -W"; do
+  awk -v name="$rest_step" '
+    $0 == "      - name: " name { hit = 1; next }
+    hit && /^      - / { exit }
+    hit && /^  [^ ]/ { exit }
+    hit { print }
+  ' "$ci" > "$tmp/step"
+  if [ ! -s "$tmp/step" ]; then
+    echo "test-shard-test: rest step not found: $rest_step" >&2
+    exit 1
+  fi
+  if ! awk -v needle="matrix.shard == 'rest'" '
+    index($0, needle) && index($0, "if:") { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$tmp/step"; then
+    echo "test-shard-test: rest step has no rest condition: $rest_step" >&2
+    exit 1
+  fi
+done
+
+if ! grep -E -q '^set -e' "$script"; then
+  echo "test-shard-test: test-shard.sh does not enable set -e" >&2
+  exit 1
+fi
+
+awk '
   /^  cargo-test:$/ { injob = 1; next }
   injob && /^  [^ ]/ { exit }
   injob { print }
@@ -364,12 +412,20 @@ if [ ! -s "$tmp/aggregate" ]; then
   echo "test-shard-test: cargo test job was not found" >&2
   exit 1
 fi
-if ! grep -F 'needs.test.result' "$tmp/aggregate" | grep -F -q 'success'; then
-  echo "test-shard-test: cargo test job does not compare the result with success" >&2
+if ! grep -F 'needs.test.result' "$tmp/aggregate" | grep -F -q '!= "success"'; then
+  echo "test-shard-test: cargo test job does not compare the result with != \"success\"" >&2
   exit 1
 fi
 if grep -F -q 'skipped' "$tmp/aggregate"; then
   echo "test-shard-test: cargo test job accepts skipped" >&2
+  exit 1
+fi
+if grep -F -q 'failure' "$tmp/aggregate"; then
+  echo "test-shard-test: cargo test job accepts failure" >&2
+  exit 1
+fi
+if grep -F -q 'cancelled' "$tmp/aggregate"; then
+  echo "test-shard-test: cargo test job accepts cancelled" >&2
   exit 1
 fi
 
