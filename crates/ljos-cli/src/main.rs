@@ -7382,7 +7382,14 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Deed { .. }
         | Cmd::Table { .. }
         | Cmd::Notes { cmd: Some(_), .. }
+        | Cmd::OpenPanel { .. }
         | Cmd::Seat { action: Some(_) } => Kind::Write,
+        Cmd::Workflow {
+            action,
+            start,
+            round,
+            ..
+        } if workflow_writes(action, start, *round) => Kind::Write,
         _ => Kind::Keep,
     }
 }

@@ -6175,14 +6175,22 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
         tracker_place::aim_tracker().map_err(anyhow::Error::msg)?;
     }
     let mut who = resolve_seat();
-    // Under Kind::Keep (for example `open-panel`), an unset USER or CI runner
-    // login falls back to `login_user()` ("seat" or "runner"). Replace that
-    // unusable login fallback with the deterministic write fallback so the
-    // check below validates a real seat and still fails closed on a broken
-    // `vissue.toml`.
-    if who.source == "the login user"
+    // Under Kind::Keep (for example `open-panel`, `workflow`, or `vote`), an
+    // unset USER or CI runner login falls back to `login_user()` ("seat" or
+    // "runner"), even when a session id such as `SEAT_SESSION_ID` tagged the
+    // holder. Replace that unusable unnamed fallback with the deterministic
+    // write fallback so the check below validates a real seat and still fails
+    // closed on a broken `vissue.toml`.
+    let unnamed_login_fallback = matches!(who.seat.as_str(), "seat" | "runner")
+        && (who.source == "the login user"
+            || (seat_resolve::named_from_env().is_none()
+                && named_var("VISSUE_AGENT").is_none()
+                && announced_seat().is_none()
+                && seat_from_runner_env().is_none()
+                && who.source != "LJOS_HOLD"));
+    if (who.source == "the login user" || unnamed_login_fallback)
         && validate_seat_name(&who.seat).is_err()
-        && (verb != "vote" || !matches!(who.seat.as_str(), "seat" | "runner"))
+        && (verb != "vote" || !unnamed_login_fallback)
     {
         who = seat_resolve::unresolved_seat();
     }
@@ -6193,7 +6201,7 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
     // that verb.
     if verb != "vote" {
         registered_seat(&who.seat)?;
-    } else if !(who.source == "the login user" && matches!(who.seat.as_str(), "seat" | "runner")) {
+    } else if !unnamed_login_fallback {
         validate_seat_name(&who.seat).map_err(anyhow::Error::msg)?;
     }
     if who.source == "LJOS_HOLD" {

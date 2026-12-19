@@ -502,6 +502,14 @@ fn an_assignee_that_is_another_seat_is_refused() {
 fn release_hands_a_ticket_to_another_named_seat() {
     let b = Bench::new();
     b.roster("seats = [\"saddle\", \"helper\"]\n");
+    let proj_dir = b.tracker.join("Software/proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let issues = proj_dir.join("issues.org");
+    std::fs::write(
+        &issues,
+        "#+TITLE: proj issues\n\n* STARTED Hand back ticket\n:PROPERTIES:\n:ID: proj-aaaa\n:CLAIMED_BY: stranger\n:END:\n",
+    )
+    .unwrap();
     let handed_stranger = b.ljos(
         Some("saddle"),
         &["release", "proj-aaaa", "--assignee", "stranger"],
@@ -514,7 +522,11 @@ fn release_hands_a_ticket_to_another_named_seat() {
     assert!(!err.contains("label seat-unlisted"), "{err}");
     assert!(!err.contains("no seat named stranger"), "{err}");
     assert!(!err.contains("is not this seat"), "{err}");
-    assert!(b.calls().contains("vissue release"), "{}", b.calls());
+    let after = std::fs::read_to_string(&issues).unwrap();
+    assert!(
+        !after.contains(":CLAIMED_BY: stranger"),
+        "release should unstamp stranger's tracker claim: {err}\n{after}"
+    );
 
     let handed = b.ljos(
         Some("saddle"),
