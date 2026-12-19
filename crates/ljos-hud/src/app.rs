@@ -650,8 +650,12 @@ mod tests {
             .find(&marker)
             .unwrap_or_else(|| panic!("missing {name}"));
         let rest = &prod[start..];
-        let end = rest[marker.len()..]
-            .find("\nfn ")
+        let tail = &rest[marker.len()..];
+        // A method ends at the next method in its `impl`, not at the next free function.
+        let end = ["\nfn ", "\n    fn "]
+            .iter()
+            .filter_map(|next| tail.find(next))
+            .min()
             .map(|at| at + marker.len())
             .unwrap_or(rest.len());
         rest[..end].to_string()
@@ -668,6 +672,18 @@ mod tests {
         let body = prod_fn("subscription");
         assert!(body.contains("subscription_periods(app)"), "{body}");
         assert!(!body.contains("Duration::from_secs(2)"), "{body}");
+        assert!(
+            body.contains("let (frame, watch) = subscription_periods(app);"),
+            "{body}"
+        );
+        assert!(
+            body.contains("time::every(frame).map(|_| Message::Tick)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("time::every(watch).map(|_| Message::Watch)"),
+            "{body}"
+        );
     }
 
     #[test]
