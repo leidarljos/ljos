@@ -2570,6 +2570,70 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_writer_retains_the_leaf_until_recovery() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tracker");
+        std::env::set_var("LJOS_TRACKER_GIT", "log");
+        std::env::set_var("LJOS_TRACKER_LOG_KEY", dir.path().join("signing.key"));
+        std::env::set_var("LJOS_TRACKER_GIT_NO_SPAWN", "1");
+        std::env::set_var("VISSUE_ROOT", &root);
+        std::env::set_var("LJOS_SEAT", "tester");
+        let issue = root.join("Software/demo/issues/demo-c4d5.org");
+        std::fs::create_dir_all(issue.parent().unwrap()).unwrap();
+        crate::write_file(
+            &issue,
+            b"* TODO Sample\n:PROPERTIES:\n:ID: demo-c4d5\n:END:\n",
+        )
+        .unwrap();
+
+        let lock = root.join(".sidecar/pack.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let record = format!("{}\n", i32::MAX);
+        crate::write_file(&lock, &record).unwrap();
+        let queued = record_writes(&issue, &[("demo-c4d5".into(), "filed".into())], &[], &[]);
+        assert!(queued.contains("queued"), "{queued}");
+        assert!(queued.contains("absent locally"), "{queued}");
+        let st = status(&root).unwrap();
+        let Some(PackWriter::AbsentLocally { pid, inode, .. }) = st.pack_writer else {
+            panic!("missing lock identity: {:?}", st.pack_writer);
+        };
+        assert_eq!(pid, i32::MAX);
+        assert!(render_status(&st).contains(&format!("inode {inode}")));
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!(json["pack_writer"]["state"], "absent_locally");
+
+        let opts = FlushOptions {
+            no_git: true,
+            push: false,
+            ..FlushOptions::default()
+        };
+        let blocked = flush_tracker_log(&root, opts).unwrap_err().to_string();
+        assert!(blocked.contains("absent locally"), "{blocked}");
+        assert!(blocked.contains("Pending writes are retained"), "{blocked}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), record);
+        assert!(pending_waiting(&root));
+
+        // Simulate the operator removing this fixture's verified stale lock.
+        std::fs::remove_file(&lock).unwrap();
+        let flushed = flush_tracker_log(&root, opts).unwrap();
+        assert!(!flushed.skipped, "{}", flushed.message);
+        assert!(!pending_waiting(&root));
+        assert!(status(&root).unwrap().pack_writer.is_none());
+        flush_tracker_log(&root, opts).unwrap();
+        let entries = read_log(&root, None, 10).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].meta.get("verbs").map(String::as_str),
+            Some("filed")
+        );
+        let report = verify(&root, None).unwrap();
+        assert!(report.ok, "{:?}", report.errors);
+        assert!(report.checkpoint_verified);
+        assert_eq!(report.entries_checked, 1);
+    }
+
+    #[test]
     fn a_busy_pack_lock_queues_the_leaf_and_flush_keeps_it() {
         let _env = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
