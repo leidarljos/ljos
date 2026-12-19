@@ -1,0 +1,278 @@
+//! Exercise checkout rollback and interruption at the durable queue boundary.
+
+use super::*;
+
+const REL: &str = "Software/demo/issues/demo-f00d.org";
+const BOARD: &str = "#+VISSUE_LEDGER:\n#+VISSUE_LINES: 3 6\n* TODO [#C] Sample\n:PROPERTIES:\n:ID:         demo-f00d\n:END:\n#+VISSUE_LEDGER_LOG:\n";
+
+fn fixture(dir: &Path) -> PathBuf {
+    let root = dir.join("tracker");
+    std::fs::create_dir_all(root.join(REL).parent().unwrap()).unwrap();
+    std::env::set_var("LJOS_TRACKER_GIT", "log");
+    std::env::set_var("LJOS_TRACKER_LOG_KEY", dir.join("test.key"));
+    std::env::set_var("LJOS_TRACKER_GIT_NO_SPAWN", "1");
+    std::env::set_var("VISSUE_ROOT", &root);
+    std::env::set_var("LJOS_SEAT", "tester");
+    crate::write_file(root.join(REL), BOARD).unwrap();
+    root
+}
+
+fn spill(root: &Path) {
+    let issue = root.join(REL);
+    let paths = LoggedPaths::from([(
+        REL.to_owned(),
+        (issue, vec![("demo-f00d".to_owned(), "finished".to_owned())]),
+    )]);
+    queue_pending(root, &paths, "tester", unix_now()).unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = crate::program("git")
+        .unwrap()
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn sync_seals_a_pending_only_write_and_replays_an_interrupted_ack_once() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let files = pending_files(&root).unwrap();
+    let receipt = std::fs::read(&files[0]).unwrap();
+    assert!(!root.join(TRACKER_STATE_FILE).exists());
+    let lock = root.join(".sidecar/pack.lock");
+    crate::write_file(&lock, format!("{}\n", i32::MAX)).unwrap();
+    let failed = flush_for_sync(&root).unwrap_err();
+    assert!(
+        format!("{failed:#}").contains("absent locally"),
+        "{failed:#}"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), receipt);
+    std::fs::remove_file(lock).unwrap();
+    assert!(flush_for_sync(&root).unwrap().contains("checkpoint"));
+    assert!(!pending_waiting(&root));
+    // Restore the identical receipt as if the writer exited before unlink.
+    crate::write_file(&files[0], &receipt).unwrap();
+    flush_for_sync(&root).unwrap();
+    let entries = read_log(&root, Some(REL), 0).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].meta["verbs"], "finished");
+    assert!(verify(&root, None).unwrap().ok);
+    assert!(flush_for_sync(&root).unwrap().is_empty());
+    // A separate writer with the same bytes is an independent event.
+    spill(&root);
+    flush_for_sync(&root).unwrap();
+    assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 2);
+}
+
+#[test]
+fn stale_checkout_cannot_settle_a_concurrent_completion() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let issue = root.join(REL);
+    let heading = "* DONE [#C] Sample\n:PROPERTIES:\n:ID:         demo-f00d\n:END:\n";
+    let closed = format!("{BOARD}%% replace {}\n{heading}\n", heading.len());
+    let lock = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
+        .unwrap()
+        .unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            crate::write_file(&issue, &closed).unwrap();
+            spill(&root);
+        });
+        writer.join().unwrap();
+        crate::write_file(&issue, BOARD).unwrap();
+    });
+    drop(lock);
+    let err = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("stale ticket"), "{err:#}");
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "");
+    assert!(try_read_state(&root).unwrap().unflushed_paths.contains(REL));
+    let saved = read_log(&root, Some(REL), 1).unwrap().pop().unwrap();
+    let store = PackStore::open_read(root.join(TRACKER_PACK_FILE)).unwrap();
+    let key = format!("blob/{}", saved.blob.unwrap());
+    let recovered = store.get(&key).unwrap().unwrap();
+    assert_eq!(recovered, closed.as_bytes());
+    drop(store);
+    crate::write_file(&issue, recovered).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), closed);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+    assert!(flush_for_sync(&root).unwrap().is_empty());
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "2");
+}
+
+#[test]
+fn damaged_queue_and_state_remain_available_for_recovery() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let pending = pending_files(&root).unwrap().pop().unwrap();
+    let state = root.join(TRACKER_STATE_FILE);
+    crate::write_file(&state, "{").unwrap();
+    assert!(flush_for_sync(&root).is_err());
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "{");
+    assert!(pending.is_file());
+    std::fs::remove_file(&state).unwrap();
+    for bytes in [
+        "invalid",
+        "rel ../outside\nop put\nseat t\nissues x\nverbs noted\nts 1\nbytes 01\n",
+    ] {
+        crate::write_file(&pending, bytes).unwrap();
+        assert!(flush_for_sync(&root).is_err());
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), bytes);
+        assert!(!state.exists());
+    }
+}
+
+#[test]
+fn an_unacknowledged_receipt_survives_other_paths_and_newer_writes() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let path = pending_files(&root).unwrap().pop().unwrap();
+    let receipt = std::fs::read(&path).unwrap();
+    flush_for_sync(&root).unwrap();
+    let other = "Software/demo/issues/demo-f00e.org";
+    crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
+    let entries = LoggedPaths::from([(
+        other.to_owned(),
+        (
+            root.join(other),
+            vec![("demo-f00e".to_owned(), "noted".to_owned())],
+        ),
+    )]);
+    queue_pending(&root, &entries, "other", unix_now()).unwrap();
+    spill(&root);
+    flush_for_sync(&root).unwrap();
+    let ids = || {
+        read_log(&root, Some(REL), 0)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.index, entry.meta["pending_id"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let original = ids();
+    assert_eq!(original.len(), 2);
+    assert_ne!(original[0].1, original[1].1);
+    crate::write_file(&path, receipt).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(ids(), original);
+    assert_eq!(read_log(&root, Some(other), 0).unwrap().len(), 1);
+    assert!(verify(&root, None).unwrap().ok);
+    assert!(!pending_waiting(&root));
+}
+#[test]
+fn a_longer_divergent_ledger_with_an_org_preamble_cannot_erase_a_completion() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    let issue = root.join(REL);
+    let preamble = format!("#+TITLE: Sample board\n#+VISSUE: demo\n#+TODO: TODO | DONE\n\n{BOARD}");
+    crate::write_file(&issue, &preamble).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "sample"]);
+    let closed = format!("{preamble}%% state 4\nDONE\n");
+    let separate = "a note from a different writer";
+    let note = format!("%% log {}\n{separate}\n", separate.len());
+    crate::write_file(&issue, &closed).unwrap();
+    spill(&root);
+    crate::write_file(&issue, format!("{preamble}{note}")).unwrap();
+    let error = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{error:#}").contains("stale ticket"), "{error:#}");
+    assert!(try_read_state(&root).unwrap().unflushed_paths.contains(REL));
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), preamble);
+    let both = format!("{closed}{note}");
+    crate::write_file(&issue, &both).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), both);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+}
+
+#[test]
+fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let heading = "* DONE [#C] Sample\n:PROPERTIES:\n:ID:         demo-f00d\n:END:\n";
+    let closed = format!("{BOARD}%% replace {}\n{heading}\n", heading.len());
+    crate::write_file(root.join(REL), &closed).unwrap();
+    spill(&root);
+    let path = pending_files(&root).unwrap().pop().unwrap();
+    let first = std::fs::read(&path).unwrap();
+    let seal = || {
+        flush_tracker_log(
+            &root,
+            FlushOptions {
+                no_git: true,
+                push: false,
+                ..FlushOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    // Each nonempty batch seals a change and a signed run manifest.
+    assert_eq!(seal().log_size, 2);
+    let other = "Software/demo/issues/demo-f00e.org";
+    crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
+    let entries = LoggedPaths::from([(
+        other.to_owned(),
+        (
+            root.join(other),
+            (0..512)
+                .map(|n| (format!("demo-{n:04x}"), "noted".to_owned()))
+                .collect(),
+        ),
+    )]);
+    queue_pending(&root, &entries, "other", unix_now()).unwrap();
+    assert_eq!(seal().log_size, 4);
+    crate::write_file(&path, first).unwrap();
+    assert_eq!(seal().log_size, 4);
+    assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 1);
+    assert_eq!(read_log(&root, Some(other), 0).unwrap().len(), 1);
+    let state = try_read_state(&root).unwrap();
+    assert_eq!(state.unflushed_writes, 513);
+    assert_eq!(state.unflushed_ops.len(), 513);
+    assert_eq!(state.unflushed_ops[0].path, REL);
+    crate::write_file(root.join(REL), BOARD).unwrap();
+    let err = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("stale ticket"), "{err:#}");
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    crate::write_file(root.join(REL), &closed).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), closed);
+    let message = git(&root, &["log", "-1", "--format=%B"]);
+    assert!(message.contains("513 batched writes"), "{message}");
+    assert_eq!(message.matches("(log #").count(), 64);
+    assert_eq!(try_read_state(&root).unwrap().unflushed_writes, 0);
+    assert!(verify(&root, None).unwrap().ok);
+}
