@@ -7207,7 +7207,12 @@ fn split_holder_parts(
 /// Best-effort normalized seat suggestion for a rejected input `raw`, when
 /// `seat_slug(raw)` produces a valid, non-reserved seat name different from
 /// `raw` (for example `"anneal_paper"` -> `Some("anneal-paper")`).
+/// A holder tag or scope (`@`, `:`) gets none: its slug would fold the tag
+/// into the seat name.
 fn suggested_seat_name(raw: &str) -> Option<String> {
+    if raw.contains(['@', ':']) {
+        return None;
+    }
     let candidate = seat_slug(raw);
     if candidate.is_empty()
         || candidate == raw
@@ -92184,6 +92189,15 @@ Body.\n",
             assert!(
                 !err.contains("; try `"),
                 "unexpected suggestion for {unrecoverable:?}: {err}"
+            );
+        }
+        for holder in ["caf\u{e9}@tag", "Anneal Paper@abc", "caf\u{e9}:proj-aaaa"] {
+            let err = validate_holder_name(holder)
+                .and_then(|_| validate_seat_name(holder))
+                .unwrap_err();
+            assert!(
+                !err.contains("; try `"),
+                "holder tag folded into a suggestion for {holder:?}: {err}"
             );
         }
         assert!(other_seat(&["seat:anneal-paper".to_string()], "anneal-paper").is_none());
