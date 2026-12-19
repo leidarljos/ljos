@@ -15,7 +15,8 @@ ballot read on a decision `--close` and on `--outcome`.
 A split is refused for every caller, including a decision `--close`
 with nobody present and no cross-seat close grant that already counted
 two ballots.
-That unattended decision `--close` still refuses fewer than two
-ballots.
+That unattended decision `--close` again refuses fewer than two
+ballots, even when the quorum is one, as the protocol says.
+From 1.3.0 it closed on one ballot when the quorum was one.
 `ljos_finish` reports a decision close refused for unread ballots as a
 refused close, and no longer tells the caller to pass `close`.
