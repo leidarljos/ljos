@@ -2149,6 +2149,240 @@ fn a_spaced_negative_on_a_taking_flag_matches_the_joined_form() {
     }
 }
 
+/// A spaced negative on a duration flag names that flag.
+/// The joined form keeps the handler line.
+/// A text flag keeps the no-flag line.
+#[test]
+fn a_spaced_negative_on_a_duration_flag_names_that_flag() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str, &str)] = &[
+        (&["reap", "--idle", "-5m"], "reap", "--idle"),
+        (&["reap", "--idle", "-2"], "reap", "--idle"),
+        (&["reap", "--idle", "-5x"], "reap", "--idle"),
+        (
+            &["release", "--stale", "--older-than", "-1d"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--older-than", "-2"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--older-than", "-1x"],
+            "release",
+            "--older-than",
+        ),
+        (&["habit", "steps", "--every", "-2d"], "habit", "--every"),
+        (&["habit", "steps", "--every", "-2"], "habit", "--every"),
+        (&["habit", "steps", "--every", "-5x"], "habit", "--every"),
+    ];
+    for (args, verb, flag) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            value_refused(verb, flag),
+            "{args:?}\n{said}"
+        );
+    }
+    let joined: &[(&[&str], &str)] = &[
+        (
+            &["reap", "--idle=-5m"],
+            "reap: --idle wants a number and s, m, h or d",
+        ),
+        (
+            &["reap", "--idle=-2"],
+            "reap: --idle wants a number and s, m, h or d",
+        ),
+        (
+            &["reap", "--idle=-5x"],
+            "reap: --idle wants a number and s, m, h or d",
+        ),
+        (
+            &["release", "--stale", "--older-than=-1d"],
+            "release: --older-than wants a duration such as 900, 15m, 6h or 2d",
+        ),
+        (
+            &["release", "--stale", "--older-than=-2"],
+            "release: --older-than wants a duration such as 900, 15m, 6h or 2d",
+        ),
+        (
+            &["release", "--stale", "--older-than=-1x"],
+            "release: --older-than wants a duration such as 900, 15m, 6h or 2d",
+        ),
+        (
+            &["habit", "steps", "3", "--every=-2"],
+            "habit: --every must be positive",
+        ),
+        (
+            &["habit", "steps", "3", "--every=-2d"],
+            "habit: --every must be positive",
+        ),
+        (
+            &["habit", "steps", "3", "--every=-5x"],
+            "habit: unknown unit \"x\" in --every; write d, h, w, m or s",
+        ),
+    ];
+    for (args, line) in joined {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), *line, "{args:?}\n{said}");
+    }
+    for args in [
+        &["habit", "steps", "--every=-2"][..],
+        &["habit", "steps", "--every=-2d"][..],
+        &["habit", "steps", "--every=-5x"][..],
+    ] {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        let line = one_line(&out.stderr);
+        assert!(
+            !line.contains("does not accept that value"),
+            "{args:?}\n{said}"
+        );
+    }
+    let plain: &[(&[&str], &str, &str)] = &[
+        (
+            &["file", "-p", "demo", "--body", "-5m", "t"],
+            "file",
+            "<flag>",
+        ),
+        (&["habit", "steps", "--unit", "-3"], "habit", "<flag>"),
+        (&["list", "--limit", "-1x"], "list", "<flag>"),
+    ];
+    for (args, verb, word) in plain {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            no_such_flag(verb, word),
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// A spaced number on the habit reading matches the form after `--`.
+/// The trust weight does the same.
+/// `habit -3` and `trust -0.5 bob 0.5` keep the no-flag line.
+#[test]
+fn a_spaced_negative_on_a_number_word_matches_the_separator_form() {
+    let pairs: &[(&[&str], &[&str])] = &[
+        (&["habit", "steps", "-3"], &["habit", "steps", "--", "-3"]),
+        (
+            &["trust", "alice", "bob", "-0.5"],
+            &["trust", "alice", "bob", "--", "-0.5"],
+        ),
+    ];
+    for (spaced, dashed) in pairs {
+        let left = Home::new().run(spaced, &[]);
+        let right = Home::new().run(dashed, &[]);
+        let left_said = text(&left);
+        let right_said = text(&right);
+        assert_eq!(
+            left.status.code(),
+            right.status.code(),
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+        assert_eq!(
+            left.stdout, right.stdout,
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+        assert_eq!(
+            left.stderr, right.stderr,
+            "{spaced:?}\n{left_said}{right_said}"
+        );
+        assert!(
+            !left_said.contains("does not accept that value"),
+            "{spaced:?}\n{left_said}"
+        );
+    }
+    let home = Home::new();
+    let kept: &[(&[&str], &str)] = &[
+        (&["habit", "-3"], "habit"),
+        (&["habit", "-3", "--every", "-2"], "habit"),
+        (&["habit", "-3", "--every", "-2d"], "habit"),
+        (&["trust", "-0.5", "bob", "0.5"], "trust"),
+    ];
+    for (args, verb) in kept {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            no_such_flag(verb, "<flag>"),
+            "{args:?}\n{said}"
+        );
+    }
+}
+
+/// An earlier number that shares clap's prefix does not hide a duration flag.
+/// The line names that flag and does not use the no-flag line.
+/// The earlier number is a reading or a value a signed flag took.
+#[test]
+fn an_earlier_number_does_not_hide_a_refused_duration_flag() {
+    let home = Home::new();
+    let rows: &[(&[&str], &str, &str)] = &[
+        (
+            &["habit", "steps", "-2", "--every", "-2d"],
+            "habit",
+            "--every",
+        ),
+        (
+            &["habit", "steps", "-2", "--every", "-2"],
+            "habit",
+            "--every",
+        ),
+        (
+            &["release", "--stale", "--days", "-1", "--older-than", "-1d"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--days", "-15", "--older-than", "-1d"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--days", "-1", "--older-than", "-15d"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--days", "-5", "--older-than", "-5m"],
+            "release",
+            "--older-than",
+        ),
+        (
+            &["release", "--stale", "--days", "-1", "--older-than", "-1x"],
+            "release",
+            "--older-than",
+        ),
+    ];
+    for (args, verb, flag) in rows {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(
+            one_line(&out.stderr),
+            value_refused(verb, flag),
+            "{args:?}\n{said}"
+        );
+        assert!(!said.contains("has no flag"), "{args:?}\n{said}");
+    }
+}
+
 /// A word near `help`, or a near-miss of another flag, after a flag that
 /// takes no dash word gets the unknown-flag line.
 /// The output does not name a closest flag.
