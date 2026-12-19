@@ -62396,9 +62396,11 @@ unsafe fn close_all_but(_keep: libc::c_int) -> bool {
 
 /// The pipe a forked child uses to report regular files still open.
 ///
-/// One `0x01` byte per regular file, then a `0x00` byte. The zero byte lets
-/// the parent tell a count of zero from a child that has not written. The
-/// write end is a pipe, so the close leaves it open.
+/// One `0x01` byte per regular file, then a `0x00` byte, then the scan
+/// bound as four native-endian bytes. The zero byte lets the parent tell a
+/// count of zero from a child that has not written. The bound is the limit
+/// the child was given, so a literal at the call is visible to the parent.
+/// The write end is a pipe, so the close leaves it open.
 #[cfg(test)]
 pub(crate) struct InheritedReport {
     read: libc::c_int,
@@ -62457,7 +62459,11 @@ fn write_report_byte(fd: libc::c_int, byte: u8) {
     }
 }
 
-/// Write one byte per regular file still open, then a zero byte.
+/// Write one byte per regular file still open, a zero byte, then `limit`.
+///
+/// The four bytes after the zero are `limit` in native endian order. The
+/// parent reads the count without taking those bytes, then reads the bound
+/// the child was given. A call that passes a literal writes that literal.
 ///
 /// # Safety
 ///
@@ -62479,9 +62485,15 @@ pub(crate) unsafe fn report_inherited_regular_files_for_test(limit: libc::c_int)
         fd += 1;
     }
     write_report_byte(wr, 0);
+    for byte in limit.to_ne_bytes() {
+        write_report_byte(wr, byte);
+    }
 }
 
-/// How many regular files the child reported, after its zero byte.
+/// How many regular files the child reported, up to its zero byte.
+///
+/// The read takes one byte at a time and stops on that zero, so the four
+/// bound bytes that follow stay in the pipe for [`inherited_report_bound`].
 #[cfg(test)]
 pub(crate) fn inherited_regular_count(report: &InheritedReport) -> usize {
     let mut buf = [0u8; 80];
@@ -62506,8 +62518,9 @@ pub(crate) fn inherited_regular_count(report: &InheritedReport) -> usize {
             }
             break;
         }
-        // SAFETY: `buf` has room from `got` and the read end is open.
-        let n = unsafe { libc::read(report.read, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        // SAFETY: one byte of `buf` and the read end is open. A longer read
+        // would take the bound bytes that follow the terminating zero.
+        let n = unsafe { libc::read(report.read, buf[got..].as_mut_ptr().cast(), 1) };
         if n > 0 {
             got += usize::try_from(n).unwrap_or(0);
             if buf[..got].contains(&0) {
@@ -62529,6 +62542,51 @@ pub(crate) fn inherited_regular_count(report: &InheritedReport) -> usize {
         .take_while(|byte| **byte != 0)
         .filter(|byte| **byte == 1)
         .count()
+}
+
+/// The scan bound the child wrote after its terminating zero byte.
+///
+/// [`inherited_regular_count`] stops on that zero and leaves these four
+/// bytes unread. Reading them byte-exact keeps the count and the bound
+/// from taking each other's bytes. The wait matches the count: poll until
+/// the deadline, then one byte.
+#[cfg(test)]
+pub(crate) fn inherited_report_bound(report: &InheritedReport) -> libc::c_int {
+    let mut buf = [0u8; 4];
+    let mut got = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while got < buf.len() && std::time::Instant::now() < deadline {
+        let mut poll = libc::pollfd {
+            fd: report.read,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait_ms = std::cmp::max(i32::try_from(left.as_millis()).unwrap_or(i32::MAX), 1);
+        // SAFETY: `poll` points at one `pollfd` for the read end this report owns.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        if ready == 0 {
+            break;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        // SAFETY: one byte of `buf` and the read end is open.
+        let n = unsafe { libc::read(report.read, buf[got..].as_mut_ptr().cast(), 1) };
+        if n == 1 {
+            got += 1;
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    assert_eq!(got, 4, "the child sent no scan bound ({got} bytes)");
+    libc::c_int::from_ne_bytes(buf)
 }
 
 #[cfg(test)]
@@ -62921,14 +62979,6 @@ mod inherited_close_tests {
         }
     }
 
-    fn send_status(fd: libc::c_int, byte: u8) -> std::io::Result<()> {
-        if write_status(fd, byte) {
-            Ok(())
-        } else {
-            Err(std::io::Error::from_raw_os_error(libc::EPIPE))
-        }
-    }
-
     /// Lower the soft open-file limit in this process. The caller is the
     /// forked child, which exits without restoring it.
     fn lower_soft_nofile(soft: libc::rlim_t) -> bool {
@@ -62945,14 +62995,6 @@ mod inherited_close_tests {
         // SAFETY: `setrlimit` stores that soft limit. The child exits, so
         // the parent keeps the limit it had.
         unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 }
-    }
-
-    fn read_status(fd: libc::c_int, target: libc::c_int) -> u8 {
-        let mut got = [0u8; 1];
-        // SAFETY: the read end is open and `got` is one byte.
-        let n = unsafe { libc::read(fd, got.as_mut_ptr().cast(), 1) };
-        assert_eq!(n, 1, "descriptor {target} sent no status");
-        got[0]
     }
 
     fn expect_descriptor(state: u8, target: libc::c_int, want_open: bool) {
@@ -62973,97 +63015,218 @@ mod inherited_close_tests {
         }
     }
 
-    /// Copy `fd` below `target` when it sits on a placed descriptor.
+    /// The most descriptors one child places.
     ///
-    /// The caller closes `fd` when the result differs. `dup` takes the
-    /// lowest free number, and the result must stay off `target` and off
-    /// both keep slots.
-    fn parked_clear(
-        fd: libc::c_int,
-        target: libc::c_int,
-        keep_a: libc::c_int,
-        keep_b: libc::c_int,
-    ) -> libc::c_int {
-        if fd < target && fd != keep_a && fd != keep_b {
-            return fd;
-        }
-        // SAFETY: `dup` copies `fd` onto the lowest free descriptor.
-        let parked = unsafe { libc::dup(fd) };
+    /// The child copies them into a fixed array, so the walk after `fork`
+    /// does not allocate.
+    const PLACED_MAX: usize = 2;
+
+    /// Copy `fd` to a free descriptor at or above `min`.
+    ///
+    /// `F_DUPFD` moves a pipe end off a slot the scan will place. The
+    /// caller closes `fd` after the copy.
+    fn park_above(fd: libc::c_int, min: libc::c_int) -> libc::c_int {
+        // SAFETY: `F_DUPFD` copies `fd` onto a free descriptor at or above `min`.
+        let parked = unsafe { libc::fcntl(fd, libc::F_DUPFD, min) };
         assert!(
-            parked >= 0 && parked < target && parked != keep_a && parked != keep_b,
-            "descriptor {fd} could not be parked clear of {target}"
+            parked >= min,
+            "descriptor {fd} could not be parked at or above {min}: {}",
+            std::io::Error::last_os_error()
         );
         parked
     }
 
-    /// Park one report-pipe end off `target` and off either keep slot.
-    fn clear_pipe_end(
+    /// One past the highest target or keep, and at least 3.
+    ///
+    /// A parked descriptor sits above every slot the child will `dup2`
+    /// onto, and above either keep, so the copy does not land on one of them.
+    fn above_placed(
+        targets: &[libc::c_int],
+        keep_a: libc::c_int,
+        keep_b: libc::c_int,
+    ) -> libc::c_int {
+        let mut min = 3;
+        for fd in targets.iter().copied().chain([keep_a, keep_b]) {
+            if fd >= min {
+                min = fd.saturating_add(1);
+            }
+        }
+        min
+    }
+
+    /// Park one report-pipe end off every placed descriptor and either keep.
+    ///
+    /// A pipe is not a regular file, so the scan leaves it open wherever it
+    /// sits. The parked number only has to differ from each target and from
+    /// either keep. It does not have to sit below the target. A target of 3
+    /// uses the same helper as 199, 200, and 240.
+    fn park_pipe_end(
         slot: &mut libc::c_int,
-        target: libc::c_int,
+        targets: &[libc::c_int],
         keep_a: libc::c_int,
         keep_b: libc::c_int,
     ) {
         let fd = *slot;
-        let parked = parked_clear(fd, target, keep_a, keep_b);
-        if parked != fd {
-            *slot = parked;
-            // SAFETY: `fd` is a pipe end this test opened and just duplicated.
-            unsafe {
-                libc::close(fd);
-            }
+        let blocks = fd == keep_a || fd == keep_b || targets.contains(&fd);
+        if !blocks {
+            return;
+        }
+        let parked = park_above(fd, above_placed(targets, keep_a, keep_b));
+        *slot = parked;
+        // SAFETY: `fd` is a pipe end this test opened and just duplicated.
+        unsafe {
+            libc::close(fd);
         }
     }
 
-    /// `keep_a`, `keep_b`, and the report pipe are not the placed descriptor.
+    /// The report pipe is open and is none of the placed descriptors, sources, or keeps.
+    ///
+    /// The ends may sit above the target. A pipe is not a regular file, so
+    /// the scan does not close it there.
     fn assert_slots_clear(
-        src: libc::c_int,
-        target: libc::c_int,
+        srcs: &[libc::c_int],
+        targets: &[libc::c_int],
         keep_a: libc::c_int,
         keep_b: libc::c_int,
         report_read: libc::c_int,
         report_write: libc::c_int,
     ) {
-        assert!(
-            report_read < target && report_write < target,
-            "report pipe {report_read} {report_write} overlaps {target}"
-        );
+        assert!(fd_is_open(report_read), "report read end is closed");
+        assert!(fd_is_open(report_write), "report write end is closed");
         assert_ne!(
             report_read, report_write,
             "report pipe ends share a descriptor"
         );
-        assert_ne!(report_read, src, "descriptor {src} is the report read end");
-        assert_ne!(
-            report_write, src,
-            "descriptor {src} is the report write end"
-        );
-        for slot in [keep_a, keep_b] {
-            if slot < 0 {
-                continue;
+        for slot in [report_read, report_write] {
+            assert!(
+                !targets.contains(&slot),
+                "report pipe {slot} overlaps a placed descriptor"
+            );
+            assert!(
+                !srcs.contains(&slot),
+                "report pipe {slot} overlaps a source file"
+            );
+            for keep in [keep_a, keep_b] {
+                if keep < 0 {
+                    continue;
+                }
+                assert_ne!(slot, keep, "descriptor {keep} is a report pipe end");
             }
-            assert_ne!(
-                report_read, slot,
-                "descriptor {slot} is the report read end"
-            );
-            assert_ne!(
-                report_write, slot,
-                "descriptor {slot} is the report write end"
-            );
-            assert_ne!(src, slot, "descriptor {slot} is the source file");
         }
     }
 
-    /// Place `src` at `target` with `dup2` in a forked child, then scan.
-    fn scan_placed_fd(
-        src: libc::c_int,
-        target: libc::c_int,
+    /// Move a source that sits on a target or a keep, then `dup2` each one.
+    ///
+    /// `dup2` onto a target closes whatever already had that number. Moving
+    /// first keeps the other source when the opened file landed on a target,
+    /// including descriptor 3. Nothing here allocates.
+    fn place_on_targets(
+        srcs: &mut [libc::c_int],
+        targets: &[libc::c_int],
+        keep_a: libc::c_int,
+        keep_b: libc::c_int,
+    ) -> bool {
+        let mut floor = above_placed(targets, keep_a, keep_b);
+        for src in srcs.iter_mut() {
+            let hits = targets.contains(&*src) || *src == keep_a || *src == keep_b;
+            if !hits {
+                continue;
+            }
+            // SAFETY: `F_DUPFD` copies `*src` to a free descriptor at or above `floor`.
+            let parked = unsafe { libc::fcntl(*src, libc::F_DUPFD, floor) };
+            if parked < 0 {
+                return false;
+            }
+            if parked != *src {
+                // SAFETY: `*src` is a source descriptor this child inherited.
+                unsafe { libc::close(*src) };
+            }
+            *src = parked;
+            if parked >= floor {
+                floor = parked.saturating_add(1);
+            }
+        }
+        for (src, target) in srcs.iter().copied().zip(targets.iter().copied()) {
+            // SAFETY: `dup2` places `src` on `target`.
+            if unsafe { libc::dup2(src, target) } < 0 {
+                return false;
+            }
+            if src != target {
+                // SAFETY: `src` is the descriptor just copied onto `target`.
+                unsafe { libc::close(src) };
+            }
+        }
+        true
+    }
+
+    /// Write `bytes` on the report pipe.
+    ///
+    /// The child calls this after `fork`. One `write` per byte stays within
+    /// the async-signal-safe set and does not allocate.
+    fn send_bytes(fd: libc::c_int, bytes: &[u8]) -> std::io::Result<()> {
+        for byte in bytes {
+            if !write_status(fd, *byte) {
+                return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read `n` status bytes the child wrote.
+    ///
+    /// The parent's write end is still open, so this reads `n` bytes instead
+    /// of reading to the end of the pipe.
+    fn read_status_bytes(fd: libc::c_int, n: usize) -> Vec<u8> {
+        let mut got = vec![0u8; n];
+        let mut filled = 0usize;
+        while filled < n {
+            // SAFETY: `got` has room from `filled` and the read end is open.
+            let nread = unsafe { libc::read(fd, got[filled..].as_mut_ptr().cast(), n - filled) };
+            if nread > 0 {
+                filled += usize::try_from(nread).unwrap_or(0);
+                continue;
+            }
+            if nread < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("scan child sent {filled} of {n} status bytes");
+        }
+        got
+    }
+
+    /// Place each `(src, target)` pair and scan, in one forked child.
+    ///
+    /// One status byte comes back per target, in order. A source that already
+    /// has a target's number is moved with `F_DUPFD` before `dup2`. The
+    /// report pipe is parked off those slots when it collides with one.
+    fn scan_placed_fds(
+        placed: &[(libc::c_int, libc::c_int)],
         keep_a: libc::c_int,
         keep_b: libc::c_int,
         bound: ScanBound,
-    ) -> u8 {
+    ) -> Vec<u8> {
+        assert!(
+            !placed.is_empty() && placed.len() <= PLACED_MAX,
+            "place at most {PLACED_MAX} descriptors"
+        );
+        let n = placed.len();
+        let mut srcs = [0; PLACED_MAX];
+        let mut targets = [0; PLACED_MAX];
+        for (i, (src, target)) in placed.iter().copied().enumerate() {
+            srcs[i] = src;
+            targets[i] = target;
+        }
         let mut report = Pipe::new();
-        clear_pipe_end(&mut report.read, target, keep_a, keep_b);
-        clear_pipe_end(&mut report.write, target, keep_a, keep_b);
-        assert_slots_clear(src, target, keep_a, keep_b, report.read, report.write);
+        park_pipe_end(&mut report.read, &targets[..n], keep_a, keep_b);
+        park_pipe_end(&mut report.write, &targets[..n], keep_a, keep_b);
+        assert_slots_clear(
+            &srcs[..n],
+            &targets[..n],
+            keep_a,
+            keep_b,
+            report.read,
+            report.write,
+        );
         let report_write = report.write;
         let mut cmd = crate::program("sh").unwrap();
         cmd.arg("-c").arg("exit 0");
@@ -63074,39 +63237,57 @@ mod inherited_close_tests {
         // does not allocate.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::dup2(src, target) < 0 {
-                    return send_status(report_write, SCAN_DUP_FAILED);
-                }
-                if src != target {
-                    libc::close(src);
+                let mut live = srcs;
+                if !place_on_targets(&mut live[..n], &targets[..n], keep_a, keep_b) {
+                    let fail = [SCAN_DUP_FAILED; PLACED_MAX];
+                    return send_bytes(report_write, &fail[..n]);
                 }
                 let limit = match bound {
                     ScanBound::Fixed(limit) => limit,
                     ScanBound::TrackerGc(soft) => {
                         if !lower_soft_nofile(soft) {
-                            return send_status(report_write, SCAN_LIMIT_FAILED);
+                            let fail = [SCAN_LIMIT_FAILED; PLACED_MAX];
+                            return send_bytes(report_write, &fail[..n]);
                         }
                         super::tracker_gc_scan_bound()
                     }
                 };
-                if !fd_is_open(target) {
-                    return send_status(report_write, SCAN_MISSING);
+                for target in targets[..n].iter().copied() {
+                    if !fd_is_open(target) {
+                        let fail = [SCAN_MISSING; PLACED_MAX];
+                        return send_bytes(report_write, &fail[..n]);
+                    }
                 }
                 super::close_inherited_files_scan(keep_a, keep_b, limit);
-                let byte = if fd_is_open(target) {
-                    SCAN_OPEN
-                } else {
-                    SCAN_CLOSED
-                };
-                send_status(report_write, byte)
+                let mut out = [0u8; PLACED_MAX];
+                for (i, target) in targets[..n].iter().copied().enumerate() {
+                    out[i] = if fd_is_open(target) {
+                        SCAN_OPEN
+                    } else {
+                        SCAN_CLOSED
+                    };
+                }
+                send_bytes(report_write, &out[..n])
             });
         }
         let mut child = cmd
             .spawn()
-            .unwrap_or_else(|err| panic!("descriptor {target} child failed: {err}"));
+            .unwrap_or_else(|err| panic!("scan child failed: {err}"));
         let status = child.wait().unwrap();
-        assert!(status.success(), "descriptor {target} child {status}");
-        read_status(report.read, target)
+        assert!(status.success(), "scan child {status}");
+        read_status_bytes(report.read, n)
+    }
+
+    /// Place `src` at `target` with `dup2` in a forked child, then scan.
+    fn scan_placed_fd(
+        src: libc::c_int,
+        target: libc::c_int,
+        keep_a: libc::c_int,
+        keep_b: libc::c_int,
+        bound: ScanBound,
+    ) -> u8 {
+        let states = scan_placed_fds(&[(src, target)], keep_a, keep_b, bound);
+        states[0]
     }
 
     fn scan_new_file(
@@ -63120,9 +63301,34 @@ mod inherited_close_tests {
         let path = dir.join(name);
         crate::write_file(&path, b"x").unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let src = file.as_raw_fd();
-        assert_ne!(src, target, "descriptor {target} is the source file");
-        scan_placed_fd(src, target, keep_a, keep_b, bound)
+        // A source that landed on `target` is moved in the child before `dup2`.
+        scan_placed_fd(file.as_raw_fd(), target, keep_a, keep_b, bound)
+    }
+
+    /// Open one regular file per name and scan those descriptors in one child.
+    ///
+    /// The files stay open until the child has reported, so the descriptors
+    /// it inherited are the ones just opened. Opening two files lets a keep
+    /// case verify that the kept slot stays open while another file closes.
+    fn scan_new_files(
+        dir: &std::path::Path,
+        specs: &[(&str, libc::c_int)],
+        keep_a: libc::c_int,
+        keep_b: libc::c_int,
+        bound: ScanBound,
+    ) -> Vec<u8> {
+        let mut files = Vec::with_capacity(specs.len());
+        let mut placed = Vec::with_capacity(specs.len());
+        for (name, target) in specs {
+            let path = dir.join(name);
+            crate::write_file(&path, b"x").unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            placed.push((file.as_raw_fd(), *target));
+            files.push(file);
+        }
+        let states = scan_placed_fds(&placed, keep_a, keep_b, bound);
+        drop(files);
+        states
     }
 
     /// The tracker gc floor closes a regular file the soft limit would hide.
@@ -63181,29 +63387,222 @@ mod inherited_close_tests {
         expect_descriptor(state, target, true);
     }
 
-    /// `keep_a` and `keep_b` stay open one below the limit and at the limit.
+    /// A regular file at descriptor 3 is inside the scan and is closed.
+    ///
+    /// The scan starts at 3. A start of 4 leaves this file open. In the
+    /// child, descriptor 3 may be the pipe `spawn` uses to report an exec
+    /// error. `dup2` over it closes that pipe, and the parent sees the same
+    /// end-of-file it sees after a good exec. The status still comes back
+    /// on the report pipe.
     #[test]
-    fn close_inherited_scan_keeps_both_slots_at_the_limit_edges() {
+    fn close_inherited_scan_closes_the_lowest_descriptor() {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
-        let below = SCAN_EDGE - 1;
-        let at = SCAN_EDGE;
-        let cases = [
-            ("keep-a-below", below, below, -1),
-            ("keep-b-below", below, -1, below),
-            ("keep-a-at", at, at, -1),
-            ("keep-b-at", at, -1, at),
-        ];
-        for (name, target, keep_a, keep_b) in cases {
-            let state = scan_new_file(
-                dir.path(),
-                name,
-                target,
-                keep_a,
-                keep_b,
-                ScanBound::Fixed(SCAN_EDGE),
+        let target: libc::c_int = 3;
+        let state = scan_new_file(
+            dir.path(),
+            "lowest",
+            target,
+            -1,
+            -1,
+            ScanBound::Fixed(SCAN_EDGE),
+        );
+        expect_descriptor(state, target, false);
+    }
+
+    /// [`expect_descriptor`] with the case name in the failure.
+    ///
+    /// The keep cases share one test. The message names which slot failed.
+    fn expect_named(state: u8, target: libc::c_int, want_open: bool, case: &str) {
+        let open = match state {
+            SCAN_CLOSED => false,
+            SCAN_OPEN => true,
+            SCAN_MISSING => panic!("{case}: descriptor {target} was not open before the scan"),
+            SCAN_DUP_FAILED => panic!("{case}: descriptor {target} could not be placed"),
+            SCAN_LIMIT_FAILED => {
+                panic!("{case}: descriptor {target} soft open-file limit could not be lowered")
+            }
+            other => panic!("{case}: descriptor {target} returned status {other}"),
+        };
+        if want_open {
+            assert!(open, "{case}: descriptor {target} was closed");
+        } else {
+            assert!(!open, "{case}: descriptor {target} stayed open");
+        }
+    }
+
+    /// Keeping 3, 100, or 199 leaves that regular file open while another
+    /// regular file in the same child closes.
+    ///
+    /// The walk stops below `limit`, so it never visits that boundary slot
+    /// and skips the keep check there.
+    /// [`close_inherited_scan_leaves_the_fd_at_the_limit_open`] pins the
+    /// boundary slot itself. The files at 3 and 100 close when a keep is
+    /// honored only at `limit - 1`.
+    #[test]
+    fn close_inherited_scan_keeps_a_slot_across_the_range() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let slots: [libc::c_int; 3] = [3, 100, 199];
+        for keep_at in slots {
+            let other: libc::c_int = if keep_at == 100 { 3 } else { 100 };
+            let cases = [("keep-a", keep_at, -1), ("keep-b", -1, keep_at)];
+            for (which, keep_a, keep_b) in cases {
+                let case = format!("{which} at {keep_at}");
+                let keep_name = format!("{which}-{keep_at}");
+                let other_name = format!("other-{which}-{keep_at}");
+                let states = scan_new_files(
+                    dir.path(),
+                    &[(&keep_name, keep_at), (&other_name, other)],
+                    keep_a,
+                    keep_b,
+                    ScanBound::Fixed(SCAN_EDGE),
+                );
+                expect_named(states[0], keep_at, true, &case);
+                expect_named(states[1], other, false, &format!("closed beside {case}"));
+            }
+        }
+    }
+
+    /// The tracker gc bound a child read after lowering its soft limit.
+    enum SoftBound {
+        /// Four native-endian bytes from [`super::tracker_gc_scan_bound`].
+        Value(libc::c_int),
+        /// The hard limit is below the requested soft limit.
+        Refused,
+    }
+
+    /// Read `buf.len()` bytes from the report pipe.
+    ///
+    /// Returns `false` on EOF or a read error other than `EINTR`. Because
+    /// the parent keeps the write end open, a child that fails to write
+    /// blocks here rather than causing a short read; callers reach this
+    /// after the child wrote four bytes or `spawn` returned an error.
+    fn read_exact(fd: libc::c_int, buf: &mut [u8]) -> bool {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            // SAFETY: `buf` has room from `filled` and the read end is open.
+            let nread =
+                unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
+            if nread > 0 {
+                filled += usize::try_from(nread).unwrap_or(0);
+                continue;
+            }
+            if nread < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Fork a child that lowers its soft open-file limit and writes the
+    /// tracker gc bound.
+    ///
+    /// The parent keeps its own limit. The child makes no allocation after
+    /// `fork`. A hard limit below `soft` is [`SoftBound::Refused`], which is
+    /// not a numeric bound.
+    fn tracker_bound_at_soft(soft: libc::rlim_t) -> SoftBound {
+        let report = Pipe::new();
+        let report_write = report.write;
+        let mut cmd = crate::program("sh").unwrap();
+        cmd.arg("-c").arg("exit 0");
+        // SAFETY: the closure runs in the forked child before exec. The child
+        // has one thread. `getrlimit`, `setrlimit` and `write` do not allocate.
+        // `tracker_gc_scan_bound` calls `sysconf(_SC_OPEN_MAX)`, which is
+        // `getrlimit` on glibc and macOS libc and does not allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                if !lower_soft_nofile(soft) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPROTO));
+                }
+                let bytes = super::tracker_gc_scan_bound().to_ne_bytes();
+                send_bytes(report_write, &bytes)
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.raw_os_error() == Some(libc::EPROTO) => return SoftBound::Refused,
+            Err(err) => panic!("bound child failed: {err}"),
+        };
+        let status = child.wait().unwrap();
+        assert!(status.success(), "bound child {status}");
+        let mut buf = [0u8; 4];
+        assert!(
+            read_exact(report.read, &mut buf),
+            "bound child sent no bound"
+        );
+        SoftBound::Value(libc::c_int::from_ne_bytes(buf))
+    }
+
+    /// The hard `RLIMIT_NOFILE` of this process.
+    ///
+    /// The above-floor step uses it when it is too low to request 512.
+    fn hard_nofile() -> libc::rlim_t {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` fills one `rlimit` for this process.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        assert_eq!(got, 0, "getrlimit RLIMIT_NOFILE");
+        lim.rlim_max
+    }
+
+    /// The child bound at `soft` is `want`.
+    ///
+    /// A refused limit fails these steps. The 128 and 256 steps are the
+    /// floor, and this test requires those two limits to be settable. The
+    /// 512 step decides for itself when the hard limit is too low.
+    fn assert_soft_bound(soft: libc::rlim_t, want: libc::c_int) {
+        match tracker_bound_at_soft(soft) {
+            SoftBound::Value(got) => assert_eq!(got, want, "soft {soft}"),
+            SoftBound::Refused => panic!("soft {soft} could not be set"),
+        }
+    }
+
+    /// Under a narrow soft limit the tracker gc bound is the floor 256,
+    /// and above that floor it is the real limit.
+    ///
+    /// The child lowers only its own soft limit. The child checks at soft
+    /// 128 and soft 256 reject any floor other than 256, and above the floor
+    /// the bound is the limit the child set. The parent check matches
+    /// `scan_limit` of the unchanged `open_max` with floor 256; when
+    /// `open_max` is large, both sides return the 65536 cap for any positive
+    /// floor.
+    #[test]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "a hard open-file limit below 512 is reported on the test harness"
+    )]
+    fn tracker_gc_scan_bound_is_the_floor_under_a_narrow_soft_limit() {
+        let _env_read = crate::test_env_read_lock();
+        // SAFETY: `sysconf(_SC_OPEN_MAX)` reads this process's open-file limit.
+        let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        let bound = super::tracker_gc_scan_bound();
+        assert_eq!(
+            bound,
+            super::scan_limit(open_max, 256),
+            "parent bound {bound} for open_max {open_max}"
+        );
+        assert!(
+            (256..=65_536).contains(&bound),
+            "parent bound {bound} is outside 256..=65536"
+        );
+        assert_soft_bound(128, 256);
+        assert_soft_bound(256, 256);
+        let hard = hard_nofile();
+        if hard >= 512 {
+            assert_soft_bound(512, 512);
+        } else if hard > 256 {
+            let soft = hard;
+            let want = libc::c_int::try_from(soft).expect("hard limit fits");
+            eprintln!("hard open-file limit {hard} is below 512; checking {soft}");
+            assert_soft_bound(soft, want);
+        } else {
+            eprintln!(
+                "hard open-file limit {hard} does not exceed 256; skipping the above-floor step"
             );
-            expect_descriptor(state, target, true);
         }
     }
 }
@@ -79847,6 +80246,122 @@ mod tests {
         );
         drop(leak);
         assert_eq!(count, 2, "the grandchild left {count} regular files open");
+    }
+
+    /// Restores the previous soft `RLIMIT_NOFILE` when dropped.
+    ///
+    /// `gc_tracker_past` reads that limit in the parent. The test sets it
+    /// and must put the old value back on panic as well as on return,
+    /// before the process-state lock is released.
+    struct SoftNofile {
+        old: libc::rlimit,
+    }
+
+    impl SoftNofile {
+        /// Set the soft open-file limit to `soft`.
+        ///
+        /// `None` when `setrlimit` refuses. The process limit is unchanged
+        /// on that path.
+        fn set(soft: libc::rlim_t) -> Option<Self> {
+            let mut old = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `getrlimit` fills one `rlimit` for this process.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) } != 0 {
+                return None;
+            }
+            if old.rlim_max < soft {
+                return None;
+            }
+            let next = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: old.rlim_max,
+            };
+            // SAFETY: `setrlimit` stores that soft limit. `Drop` puts `old` back.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } != 0 {
+                return None;
+            }
+            Some(Self { old })
+        }
+    }
+
+    impl Drop for SoftNofile {
+        fn drop(&mut self) {
+            // SAFETY: `old` is the limit `set` read before it changed it.
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &self.old);
+            }
+        }
+    }
+
+    /// Waits until the tracker gc locks are free.
+    ///
+    /// The soft-limit guard restores the process limit when it drops.
+    /// `GcLockWait` is declared after `SoftNofile`, so `GcLockWait` drops
+    /// first and the wait finishes before the limit is restored, including
+    /// when a later assertion panics.
+    struct GcLockWait {
+        gc: std::path::PathBuf,
+        commit: std::path::PathBuf,
+    }
+
+    impl GcLockWait {
+        fn wait(&self) -> bool {
+            wait_until(std::time::Duration::from_secs(30), || {
+                gc_lock_free(&self.gc) && gc_lock_free(&self.commit)
+            })
+        }
+    }
+
+    impl Drop for GcLockWait {
+        fn drop(&mut self) {
+            let _ = self.wait();
+        }
+    }
+
+    /// The bound `gc_tracker_past` passes is the tracker gc bound for the
+    /// process soft limit.
+    ///
+    /// The grandchild writes that bound after the regular-file report. The
+    /// soft limit here is 512, so the bound is 512. A literal 256 at the
+    /// call reports 256.
+    #[test]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "a skipped open-file limit is reported on the test harness"
+    )]
+    fn gc_tracker_past_scans_to_the_tracker_gc_bound() {
+        let _env = crate::test_env_lock();
+        let _soft = match SoftNofile::set(512) {
+            Some(guard) => guard,
+            None => {
+                eprintln!("soft open-file limit 512 could not be set");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seeded_tracker(root);
+        let loose = super::loose_object_bytes(root).unwrap();
+        assert!(loose >= 1, "{loose}");
+        let report = super::inherited_report();
+        assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Started);
+        let locks = GcLockWait {
+            gc: super::git_common_dir(root)
+                .unwrap()
+                .join(super::TRACKER_GC_LOCK),
+            commit: root.join(super::TRACKER_LOCK),
+        };
+        let _count = super::inherited_regular_count(&report);
+        let reported = super::inherited_report_bound(&report);
+        assert!(locks.wait(), "the gc did not release the locks");
+        let live = super::tracker_gc_scan_bound();
+        assert_eq!(
+            reported, live,
+            "gc reported {reported}, tracker_gc_scan_bound is {live}"
+        );
+        assert_eq!(reported, 512, "gc reported {reported}");
     }
 
     /// `ps -o stat=` for `pid`, with the padding removed. The first character
