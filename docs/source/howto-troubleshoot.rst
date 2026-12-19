@@ -266,6 +266,16 @@ A sitting checks each seat binary with ``--version`` for 0.4 s.
 It gives the deed store, tracker and claim graph 2 s each, and the
 ballot check ``vissue vote --help`` 2 s.
 ``LJOS_PROBE_WAIT`` sets every one of those probes to that many seconds.
+``LJOS_PROBE_WAIT`` does not move the 2 s wait of ``deedar host`` on
+``ljos doctor`` or of ``deedar evidence`` on ``ljos timeline``.
+``LJOS_CALL_TIMEOUT`` still cuts that wait.
+A stalled ``deedar host`` names
+``deed store did not answer in 2s; nothing was written`` on the host key
+row.
+A stalled ``deedar evidence`` adds one line after the timeline rows that
+names the stall and how many deeds were left out, like
+``deed store did not answer in 2s; nothing was written; 1 deed was left out``
+for one deed or ``2 deeds were left out`` for two.
 ``LJOS_CALL_TIMEOUT`` and an armed budget still cut each probe.
 Raise ``LJOS_PROBE_WAIT`` on a loaded box when a row reads
 ``/usr/local/bin/vissue --version timed out``, with the path the probe

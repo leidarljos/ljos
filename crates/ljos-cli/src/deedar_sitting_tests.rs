@@ -423,3 +423,344 @@ fn deedar_evidence_shared_budget() {
         tool_bound::failure()
     );
 }
+
+fn real_rows(events: &[super::Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| !event.text.contains("left out"))
+        .count()
+}
+
+fn shown_pair(page: &str) -> (usize, usize) {
+    let line = page
+        .lines()
+        .find(|line| line.contains(" shown "))
+        .unwrap_or_else(|| panic!("no count line:\n{page}"));
+    let after = line
+        .split(" shown ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("count line: {line}"));
+    let mut words = after.split_whitespace();
+    let shown: usize = words
+        .next()
+        .unwrap_or_else(|| panic!("count line: {line}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("count line: {line}"));
+    let of = words.next().unwrap_or_else(|| panic!("count line: {line}"));
+    assert_eq!(of, "of", "count line: {line}");
+    let total: usize = words
+        .next()
+        .unwrap_or_else(|| panic!("count line: {line}"))
+        .trim_end_matches(',')
+        .parse()
+        .unwrap_or_else(|_| panic!("count line: {line}"));
+    (shown, total)
+}
+
+fn open_tracker(root: &Path) {
+    // SAFETY: the caller keeps `env_guard`.
+    unsafe {
+        std::env::set_var("VISSUE_ROOT", root);
+        std::env::set_var("ISSUE_ROOT", root);
+        std::env::set_var("HOME", root);
+    }
+}
+
+fn timeline_page(root: &Path, id: &str, limit: usize) -> String {
+    open_tracker(root);
+    super::timeline(id, limit, crate::output_wrap::Width::FIXED)
+        .unwrap_or_else(|err| panic!("{err:#}"))
+}
+
+fn timeline_body(root: &Path, id: &str, limit: usize) -> serde_json::Value {
+    open_tracker(root);
+    let raw = super::timeline_json(id, limit).unwrap_or_else(|err| panic!("{err:#}"));
+    serde_json::from_str(raw.trim()).unwrap_or_else(|err| panic!("{err}: {raw}"))
+}
+
+/// The page names one deed left out, and it does not say `1 deeds`.
+#[test]
+fn one_deed_left_out_is_singular() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"deedar $*\" >> '{}'\n\
+             if [ \"$1\" = evidence ] && [ \"$2\" = deed-a ]; then\n\
+               printf '%s\\n' 'time=1700000000' 'producedBy=ada'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = evidence ]; then sleep 10; fi\n\
+             echo head\n\
+             exit 0\n",
+            log.display()
+        ),
+    );
+    issue(root.path(), "sample-one", "deed-a deed-b");
+    let (_bound, _listing) = arm(root.path(), &guard);
+    let (elapsed, _events) = read_timeline(root.path(), "sample-one");
+    let page = timeline_page(root.path(), "sample-one", 20);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "timeline held for {elapsed:?}\n{page}"
+    );
+    assert!(
+        page.contains("deed-a produced by ada"),
+        "first deed missing:\n{page}"
+    );
+    assert!(
+        page.contains("1 deed was left out"),
+        "singular line missing:\n{page}"
+    );
+    assert!(!page.contains("1 deeds"), "plural for one deed:\n{page}");
+}
+
+/// A refused evidence call is skipped.
+/// The next deed is on the page, with no stall and no deed left out.
+#[test]
+fn refused_evidence_keeps_the_next_deed() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"deedar $*\" >> '{}'\n\
+             if [ \"$1\" = evidence ] && [ \"$2\" = deed-a ]; then\n\
+               echo 'refused' >&2\n\
+               exit 1\n\
+             fi\n\
+             if [ \"$1\" = evidence ] && [ \"$2\" = deed-b ]; then\n\
+               printf '%s\\n' 'time=1700000000' 'producedBy=ada'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            log.display()
+        ),
+    );
+    issue(root.path(), "sample-refuse", "deed-a deed-b");
+    let (_bound, _listing) = arm(root.path(), &guard);
+    let page = timeline_page(root.path(), "sample-refuse", 20);
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        page.contains("deed-b produced by ada"),
+        "second deed missing:\n{page}\n{calls}"
+    );
+    assert!(!page.contains("left out"), "a deed was left out:\n{page}");
+    assert!(
+        !page.contains("did not answer"),
+        "stall line on a refusal:\n{page}"
+    );
+    assert!(
+        calls.contains("deedar evidence deed-a") && calls.contains("deedar evidence deed-b"),
+        "the loop did not ask both deeds:\n{calls}"
+    );
+}
+
+/// `deedar host` says the key is not a signer.
+/// The host key row names the key path, ends with that line, and is not ok.
+#[test]
+fn host_row_ends_with_not_a_signer() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let why = "configured host is not a signer";
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = host ]; then\n\
+               echo '{why}' >&2\n\
+               exit 1\n\
+             fi\n\
+             echo deedar\n\
+             exit 0\n"
+        ),
+    );
+    let key = host_key(root.path());
+    let (_bound, _listing) = arm(root.path(), &guard);
+    // SAFETY: `guard` keeps the environment lock.
+    unsafe {
+        std::env::set_var("DEEDAR_HOST_SIGNING_KEY", &key);
+        std::env::set_var("HOME", root.path());
+    }
+    let rows = super::doctor_seat();
+    let row = rows
+        .iter()
+        .find(|row| row.name == "host key")
+        .unwrap_or_else(|| panic!("no host key row: {rows:?}"));
+    assert!(!row.ok, "host key row: {}", row.state);
+    assert!(
+        row.state.contains(&key.display().to_string()),
+        "key path missing: {}",
+        row.state
+    );
+    assert!(
+        row.state.ends_with(why),
+        "row does not end with the refusal: {}",
+        row.state
+    );
+}
+
+/// A different `deedar host` refusal stays off the host key row.
+/// The row stays ok.
+#[test]
+fn host_row_omits_a_different_refusal() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    script(
+        root.path(),
+        "deedar",
+        "#!/bin/sh\n\
+         if [ \"$1\" = host ]; then\n\
+           echo 'refused by policy' >&2\n\
+           exit 1\n\
+         fi\n\
+         echo deedar\n\
+         exit 0\n",
+    );
+    let key = host_key(root.path());
+    let (_bound, _listing) = arm(root.path(), &guard);
+    // SAFETY: `guard` keeps the environment lock.
+    unsafe {
+        std::env::set_var("DEEDAR_HOST_SIGNING_KEY", &key);
+        std::env::set_var("HOME", root.path());
+    }
+    let rows = super::doctor_seat();
+    let row = rows
+        .iter()
+        .find(|row| row.name == "host key")
+        .unwrap_or_else(|| panic!("no host key row: {rows:?}"));
+    assert!(row.ok, "host key row: {}", row.state);
+    assert!(
+        !row.state.contains("refused by policy"),
+        "refusal landed on the row: {}",
+        row.state
+    );
+    assert!(
+        row.state.contains(&key.display().to_string()),
+        "key path missing: {}",
+        row.state
+    );
+}
+
+/// A stall is printed and left out of `shown N of M`.
+/// `older events remain` stays absent when no real event was cut.
+#[test]
+fn stall_row_is_outside_the_shown_count() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    evidence_script(root.path(), &log, false);
+    issue(root.path(), "sample-count", "deed-a deed-b deed-c");
+    let (_bound, _listing) = arm(root.path(), &guard);
+    let (elapsed, events) = read_timeline(root.path(), "sample-count");
+    let real = real_rows(&events);
+    assert!(
+        events.iter().any(|event| event.text.contains("left out")),
+        "stall missing: {events:?}"
+    );
+    assert!(real > 0, "no real events: {events:?}");
+    let page = timeline_page(root.path(), "sample-count", 20);
+    let (shown, total) = shown_pair(&page);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "timeline held for {elapsed:?}\n{page}"
+    );
+    assert_eq!((shown, total), (real, real), "{page}");
+    assert!(!page.contains("older events remain"), "{page}");
+    let json = timeline_body(root.path(), "sample-count", 20);
+    assert_eq!(json["shown"].as_u64(), Some(real as u64), "{json}");
+    assert_eq!(json["matched"].as_u64(), Some(real as u64), "{json}");
+    let texts = json["events"].as_array().cloned().unwrap_or_default();
+    assert!(
+        texts
+            .iter()
+            .any(|event| event["text"].as_str().unwrap_or("").contains("left out")),
+        "json dropped the stall: {json}"
+    );
+}
+
+/// A short limit cuts real events and still prints the stall.
+/// The count stays on the real events.
+#[test]
+fn short_limit_counts_real_events_and_keeps_the_stall() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    evidence_script(root.path(), &log, true);
+    issue(root.path(), "sample-cut", "deed-a deed-b deed-c");
+    let (_bound, _listing) = arm(root.path(), &guard);
+    let (_elapsed, events) = read_timeline(root.path(), "sample-cut");
+    let real = real_rows(&events);
+    assert!(real > 1, "need a cut: {events:?}");
+    let page = timeline_page(root.path(), "sample-cut", 1);
+    let (shown, total) = shown_pair(&page);
+    assert_eq!((shown, total), (1, real), "{page}");
+    assert!(page.contains("older events remain"), "{page}");
+    assert!(page.contains("left out"), "stall missing:\n{page}");
+    let json = timeline_body(root.path(), "sample-cut", 1);
+    assert_eq!(json["shown"].as_u64(), Some(1), "{json}");
+    assert_eq!(json["matched"].as_u64(), Some(real as u64), "{json}");
+}
+
+/// The first evidence call spends 1850 ms in setup, answers, and keeps its pipe open.
+/// The join then runs past the 2 s wait, so the loop stops before the next deed.
+#[test]
+fn evidence_loop_stops_before_the_next_call() {
+    let _env_read = crate::test_env_read_lock();
+    let guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("calls.log");
+    script(
+        root.path(),
+        "deedar",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"deedar $*\" >> '{}'\n\
+             if [ \"$1\" = evidence ] && [ \"$2\" = deed-a ]; then\n\
+               printf '%s\\n' 'time=1700000000' 'producedBy=ada'\n\
+               sleep 5 &\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            log.display()
+        ),
+    );
+    issue(root.path(), "sample-stop", "deed-a deed-b");
+    let (_bound, _listing) = arm(root.path(), &guard);
+    let _delay = super::delay_setup_for_test(Duration::from_millis(1850));
+    let started = Instant::now();
+    let page = timeline_page(root.path(), "sample-stop", 20);
+    let elapsed = started.elapsed();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        elapsed < Duration::from_millis(5000),
+        "timeline held for {elapsed:?}\n{page}\n{calls}"
+    );
+    assert!(
+        page.contains("deed-a produced by ada"),
+        "first deed did not return after {elapsed:?}:\n{page}\n{calls}"
+    );
+    assert!(
+        !calls.contains("deed-b"),
+        "the next deed was asked after {elapsed:?}:\n{calls}\n{page}"
+    );
+    assert!(
+        page.contains("did not answer in 2s") && page.contains("1 deed was left out"),
+        "full-wait line missing after {elapsed:?}:\n{page}\n{calls}"
+    );
+    assert!(!page.contains("1 deeds"), "plural for one deed:\n{page}");
+}

@@ -39880,10 +39880,13 @@ fn check_vissue_ballot_protocol(path: &Path) -> Result<()> {
 }
 
 /// How long `deedar host`, and the whole `deedar evidence` loop, may wait
-/// in a sitting. `ljos doctor` and `ljos timeline` run the same two calls on
-/// the same bound. Both calls take it through `capture_child`.
-/// `attempt_limit` caps it by the time the sitting has left. The deed
-/// store probes in `doctor_seat_at` do not read it: they wait
+/// in a sitting.
+/// `ljos doctor`, through `host_key_habitat`, runs `deedar host`.
+/// `ljos timeline`, through `sitting_deed_rows`, runs the `deedar evidence` loop.
+/// Each runs one of the two, not both.
+/// Both calls take it through `capture_child`.
+/// `attempt_limit` caps it by the time the sitting has left.
+/// The deed store probes in `doctor_seat_at` do not read it: they wait
 /// `habitat_probe_wait`, which `LJOS_PROBE_WAIT` moves.
 const DEEDAR_SITTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -39930,7 +39933,10 @@ fn host_key_habitat() -> Habitat {
     // `capture_child` takes the deadline. `run_captured_within` wraps it in a
     // `Result`.
     // `attempt_limit` caps `DEEDAR_SITTING_WAIT` by the time the sitting has left.
-    match capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT) {
+    // `hook_timed` names the stage `run_captured_as` would use.
+    match hook_timed("exec deedar host", || {
+        capture_child("deedar", &["host"], None, DEEDAR_SITTING_WAIT)
+    }) {
         Capture::Stall(stall) => {
             let line = stall.line.lines().next().unwrap_or("").trim();
             row(line, false)
@@ -49312,7 +49318,9 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
         }
         let slice = DEEDAR_SITTING_WAIT.saturating_sub(started.elapsed());
         let accession = accessions[index];
-        match capture_child("deedar", &["evidence", accession], None, slice) {
+        match hook_timed("exec deedar evidence", || {
+            capture_child("deedar", &["evidence", accession], None, slice)
+        }) {
             Capture::Ready(said) => {
                 if let Some(event) = deed_event(accession, &said.stdout, local_offset) {
                     events.push(event);
@@ -49361,15 +49369,18 @@ fn sitting_deed_rows(accessions: &[&str]) -> (Vec<Event>, Option<String>) {
 }
 
 /// Sort `events`, keep the newest `limit`, and append a stall line when set.
+/// The matched count is the real events.
+/// The returned line is that stall, so a later count can leave it out.
 fn timeline_window(
     mut events: Vec<Event>,
     stall: Option<String>,
     limit: usize,
-) -> (Vec<Event>, usize) {
+) -> (Vec<Event>, usize, Option<String>) {
     events.sort_by(|a, b| (a.days, &a.clock).cmp(&(b.days, &b.clock)));
     let skip = events.len().saturating_sub(limit);
     let mut shown = events[skip..].to_vec();
-    let mut matched = events.len();
+    let matched = events.len();
+    let carried = stall.clone();
     if let Some(line) = stall {
         shown.push(Event {
             days: days_of_stamp(Some(&now_local())).unwrap_or(0),
@@ -49377,12 +49388,11 @@ fn timeline_window(
             source: "deed",
             text: line,
         });
-        matched += 1;
     }
-    (shown, matched)
+    (shown, matched, carried)
 }
 
-fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)> {
+fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize, Option<String>)> {
     let v = tracker_show_json(issue)?;
     let title = v["title"].as_str().unwrap_or(issue).to_string();
     let mut events = tracker_events(&v);
@@ -49402,14 +49412,14 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
         events.extend(related_memory_events(issue, &title, &listing.atoms));
     } else if let Ok(island) = packset_island(&title, false) {
         if !pack().is_ok_and(|client| client.carried()) {
-            let (shown, matched) = timeline_window(events, stall, limit);
-            return Ok((title, shown, matched));
+            let (shown, matched, stall) = timeline_window(events, stall, limit);
+            return Ok((title, shown, matched, stall));
         }
         let island_atoms = island["island"].as_array().cloned().unwrap_or_default();
         events.extend(related_memory_events(issue, &title, &island_atoms));
     }
-    let (shown, matched) = timeline_window(events, stall, limit);
-    Ok((title, shown, matched))
+    let (shown, matched, stall) = timeline_window(events, stall, limit);
+    Ok((title, shown, matched, stall))
 }
 
 /// The issue's timeline, the three stores read as one dated list, oldest
@@ -49426,7 +49436,7 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize)>
 /// already read and adds one line naming the stall and the deeds left out.
 /// A pack miss leaves its rows out. The tracker's rows are the spine.
 pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
-    let (title, events, matched) = timeline_of(issue, limit)?;
+    let (title, events, matched, stall) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
     let events: Vec<Event> = events
         .into_iter()
@@ -49437,6 +49447,7 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
         issue,
         &title,
         matched,
+        stall.as_deref(),
         &now_local(),
         width,
     ))
@@ -49449,10 +49460,11 @@ pub fn timeline(issue: &str, limit: usize, width: Width) -> Result<String> {
 /// The tracker not answering. A `deedar evidence` stall keeps the deed rows
 /// already read and adds one line naming the stall and the deeds left out.
 pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
-    let (title, events, matched) = timeline_of(issue, limit)?;
+    let (title, events, matched, stall) = timeline_of(issue, limit)?;
     let nonce = fence_nonce();
     let now = now_local();
     let today = days_of_stamp(Some(&now)).unwrap_or(0);
+    let shown = shown_without_stall(&events, stall.as_deref());
     let mut last: Option<i64> = None;
     let rows: Vec<Value> = events
         .into_iter()
@@ -49475,7 +49487,7 @@ pub fn timeline_json(issue: &str, limit: usize) -> Result<String> {
         serde_json::json!({
             "issue": issue,
             "title": title,
-            "shown": rows.len(),
+            "shown": shown,
             "matched": matched,
             "events": rows,
         })
@@ -49490,26 +49502,37 @@ fn gap_of(last: Option<i64>, days: i64) -> String {
     }
 }
 
+/// Real events on the page.
+/// `stall` is the line the window appended, and that row is not counted.
+fn shown_without_stall(events: &[Event], stall: Option<&str>) -> usize {
+    match stall {
+        Some(line) => events.iter().filter(|event| event.text != line).count(),
+        None => events.len(),
+    }
+}
+
 fn format_timeline(
     events: &[Event],
     issue: &str,
     title: &str,
     matched: usize,
+    stall: Option<&str>,
     now: &str,
     width: Width,
 ) -> String {
     let today = days_of_stamp(Some(now)).unwrap_or(0);
+    let shown = shown_without_stall(events, stall);
     let mut out = scan::line_with_title_for(&format!("timeline of {issue}: "), title, width);
     out.push('\n');
     out.push_str(&scan::count_line(
         "events",
-        events.len(),
+        shown,
         matched,
         "oldest first",
         width,
     ));
     out.push('\n');
-    if events.len() < matched {
+    if shown < matched {
         out.push_str(&scan::wrap_for(
             &format!("older events remain, so run `ljos timeline {issue} -n {matched}`."),
             width,
@@ -50013,7 +50036,10 @@ cited so far. The section waits 2 s, and a stall prints\n   \
         name: "timeline",
         optional: false,
         step: "`== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three\n   \
-stores. A sitting also lists up to eight memories that name the issue; `ljos timeline` without a sitting prints them all.",
+stores. A sitting also lists up to eight memories that name the issue; \
+`ljos timeline` without a sitting prints them all.\n   \
+A `deedar` call that does not answer in 2 s adds one line after the rows, \
+naming the stall and how many deeds were left out.",
     },
 ];
 
@@ -113524,6 +113550,7 @@ mod claim_chunks_tests {
             "ljos-633g",
             title,
             0,
+            None,
             "2026-11-15",
             crate::output_wrap::Width::FIXED,
         );

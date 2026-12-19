@@ -177,6 +177,7 @@ sitting that gets that far.
    `recall: tracker did not answer in 2s; nothing was written`.
 13. `== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three
    stores. A sitting also lists up to eight memories that name the issue; `ljos timeline` without a sitting prints them all.
+   A `deedar` call that does not answer in 2 s adds one line after the rows, naming the stall and how many deeds were left out.
 
 A decision is handed to the panel by the sitting. An issue tagged
 `decision`, typed `decision`, or with a body line opening `Options:`
