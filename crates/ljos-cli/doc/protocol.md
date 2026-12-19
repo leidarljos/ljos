@@ -181,6 +181,35 @@ The check lets a person at their own terminal through.
 `ljos cloud up` installs no git hook and sets no `core.hooksPath`, so on a
 cloud seat git runs only the hooks the repository and the login name.
 
+### Check a blocked tracker pack
+
+`ljos tracker status` reads the pack without taking the write lock.
+The `pack_writer` field in its JSON output describes
+`.sidecar/pack.lock`.
+The separate `.sidecar/ljos-pack.lock` coordinates local writers
+through an advisory lock.
+
+A present PID may still hold the pack.
+An unknown writer means the lock or its owner cannot be verified.
+Leave both kinds of lock in place.
+A PID reported as absent locally can still be active on another host
+or in a different PID namespace.
+The device and inode identify the file that was inspected.
+
+If the writer exited, stop writers across all hosts sharing the
+tracker and check for open handles to the pack and its lock.
+Confirm the original process has exited in the right namespace.
+Recheck the PID, device, inode, owner and access modes.
+Check that the lock is a regular file with a single link.
+Any change calls for a new inspection.
+Only the operator who verified the stale file and has permission to
+remove it should move that exact lock to trash.
+Leave the pack, the advisory lock and pending files in place.
+
+Run `ljos tracker flush --no-git --no-push` to seal the pending
+writes and `ljos tracker verify` to check the log and checkpoint.
+Resume writers only when verification succeeds.
+
 ## During the work
 
 - Every artefact the work produces is a deed, then a citation:
