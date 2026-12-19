@@ -85331,7 +85331,7 @@ Body.\n",
             let mut cmd = std::process::Command::new("sh");
             cmd.args(["-c", "exit 0"])
                 .stdin(std::process::Stdio::null());
-            hold_lock_while_child_runs(&mut cmd, file.as_raw_fd(), 30);
+            hold_lock_while_child_runs(&mut cmd, &blocked_for_waiter, file.as_raw_fd(), 30);
             let mut child = cmd.spawn().unwrap();
             drop(file);
             child.wait().unwrap()
