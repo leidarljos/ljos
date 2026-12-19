@@ -186,16 +186,16 @@ jobs:
           command -v age-keygen
       - name: Sourcing sibling-tools puts the pins on PATH
         run: bash scripts/sibling-source-check.sh "${{ runner.temp }}/sibling-bin"
+      - name: Shard script tests
+        run: scripts/test-shard-test.sh
+      - name: Shard coverage
+        run: scripts/test-shard.sh --check
       # A test that runs git in this checkout writes its .git/config, and
       # the next commit here runs hooks from a temp home that is gone.
       # Without --no-fail-fast one failing lib test stopped cargo before
       # any tests/*.rs ran (run 41565021207).
       # A missing age-keygen, emacs, packsetd or vissue skips unless this is set,
       # so this job cannot pass a test that did not run.
-      - name: Shard script tests
-        run: scripts/test-shard-test.sh
-      - name: Shard coverage
-        run: scripts/test-shard.sh --check
       - name: Workspace tests
         id: tests
         env:
