@@ -5955,7 +5955,7 @@ pub fn derived_seat(who: &Seat) -> Option<Derived> {
 /// before a write falls back to another rule. An empty env var is treated as
 /// unset. The legacy subagent fallback `example-host-sand-sub` in `LJOS_SEAT`
 /// or `VISSUE_AGENT` still falls through to a fallback seat.
-pub(crate) fn validate_explicit_cli_seat() -> Result<()> {
+pub fn validate_explicit_cli_seat() -> Result<()> {
     if let Some(raw) = seat_resolve::raw_cli_seat_flag() {
         validate_seat_name(&raw).map_err(anyhow::Error::msg)?;
         return Ok(());
@@ -5970,7 +5970,7 @@ pub(crate) fn validate_explicit_cli_seat() -> Result<()> {
     }
     if let Ok(raw) = std::env::var("VISSUE_AGENT") {
         if !raw.is_empty() && raw.trim() != "example-host-sand-sub" {
-            validate_seat_name(&raw).map_err(anyhow::Error::msg)?;
+            validate_holder_name(&raw).map_err(anyhow::Error::msg)?;
         }
     }
     Ok(())
@@ -6015,7 +6015,10 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
     // unusable login fallback with the deterministic write fallback so the
     // check below validates a real seat and still fails closed on a broken
     // `vissue.toml`.
-    if verb != "vote" && who.source == "the login user" && validate_seat_name(&who.seat).is_err() {
+    if who.source == "the login user"
+        && validate_seat_name(&who.seat).is_err()
+        && (verb != "vote" || !matches!(who.seat.as_str(), "seat" | "runner"))
+    {
         who = seat_resolve::unresolved_seat();
     }
     // A seat taken from the process or the login is still the seat that
@@ -6088,6 +6091,16 @@ fn keep_policy(verb: &str, err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn is_safe_session_holder_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw.is_ascii()
+        && !raw.contains("..")
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':')
+        })
+}
+
 pub fn write_assignee(
     verb: &str,
     checked: &Seat,
@@ -6101,6 +6114,12 @@ pub fn write_assignee(
                 policy_label::labelled("seat-unresolved", SUBAGENT_NO_SEAT),
             ));
         }
+    }
+    if checked.source.contains("LJOS_SESSION_ID")
+        && assignee == checked.holder
+        && is_safe_session_holder_token(&assignee)
+    {
+        return Ok(assignee);
     }
     if let Err(why) = validate_holder_name(&assignee) {
         bail!("{verb}: {why}");
@@ -8867,17 +8886,23 @@ fn git_hooks_step(dry: bool, place: Option<OnboardPlace<'_>>) -> Step {
 /// `NAME-shell`, the holder a runner that stamps no conversation id
 /// shares. Padded to the eight characters a session id needs.
 fn shared_holder_id(name: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let mut id = format!("{safe}{SHARED_HOLDER_SUFFIX}");
+    let mut safe = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            safe.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            safe.push('-');
+            prev_dash = true;
+        }
+    }
+    let safe = safe.trim_matches('-');
+    let mut id = if safe.is_empty() {
+        "seat-shell".to_string()
+    } else {
+        format!("{safe}{SHARED_HOLDER_SUFFIX}")
+    };
     while id.len() < 8 {
         id.push_str("-seat");
     }
@@ -53256,7 +53281,16 @@ fn other_live_hold_conflicts(
         };
         return live_hold_conflicts(Some(held), target, ours);
     }
-    live_hold_conflicts(other_conv, target, ours)
+    if !same_holder(&other_hold.assignee, holder) {
+        return true;
+    }
+    if live_hold_conflicts(other_conv, target, ours) {
+        return true;
+    }
+    if target.is_empty() && other_conv.is_none_or(str::is_empty) {
+        return !hold_is_this_conversation(other_hold);
+    }
+    false
 }
 
 /// Scan every `hold-*` file for `issue` in the current claim graph scope
@@ -58231,7 +58265,7 @@ fn spawn_background_push(
                 let work_path = cstring_path(&paths.work)?;
                 let work_tmp_path = cstring_path(&paths.work_tmp)?;
                 let own_path = cstring_path(&own)?;
-                let tracker_path = match tracker_lock_path(dir) {
+                let tracker_path = match tracker_lock_path(&own) {
                     Some(path) => Some(cstring_path(&path)?),
                     None => None,
                 };
@@ -59701,7 +59735,7 @@ unsafe fn publication_linux_zombie(pid: u64) -> bool {
     if fd < 0 {
         let err = publication_errno();
         if err == libc::ENOENT || err == libc::ESRCH {
-            return libc::access(b"/proc/self/stat\0".as_ptr().cast(), libc::F_OK) == 0;
+            return libc::access(c"/proc/self/stat".as_ptr(), libc::F_OK) == 0;
         }
         return false;
     }
@@ -59717,7 +59751,7 @@ unsafe fn publication_linux_zombie(pid: u64) -> bool {
     libc::close(fd);
     if n <= 0 {
         if n == 0 || read_err == libc::ESRCH || read_err == libc::ENOENT {
-            return libc::access(b"/proc/self/stat\0".as_ptr().cast(), libc::F_OK) == 0;
+            return libc::access(c"/proc/self/stat".as_ptr(), libc::F_OK) == 0;
         }
         return false;
     }
@@ -82439,7 +82473,11 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let _g = env_guard();
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+            std::env::set_var("LJOS_SEAT", "acme");
+        };
+        seat_resolve::reset_for_test();
         let ljos = dir.path().join("ljos");
         std::fs::create_dir_all(&ljos).unwrap();
         let rec = |name: &str, holder: &str, at: &str, node: &str| {
@@ -90514,6 +90552,57 @@ Body.\n",
         let alice = super::records_in(&holders, dir.path(), &[], "alice", "-", &|_| true);
         assert_eq!(alice.len(), 1);
         assert_eq!(alice[0].0, "proj-seat-iso");
+    }
+
+    #[test]
+    fn other_live_hold_conflicts_blocks_distinct_untagged_session_holders() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        unsafe { std::env::set_var("LJOS_SEAT", "saddle") };
+        seat_resolve::reset_for_test();
+        let hold = Hold {
+            assignee: "conv-alpha-01".to_string(),
+            seat: "saddle".to_string(),
+            pid: u32::MAX,
+            comm: "bash".to_string(),
+            since: "2026-12-18T00:00:00Z".to_string(),
+        };
+        assert!(
+            super::other_live_hold_conflicts(&hold, Some(""), "conv-beta-02", "", &[]),
+            "distinct untagged session holders on the same seat must conflict"
+        );
+        assert!(
+            super::other_live_hold_conflicts(&hold, Some(""), "saddle", "", &[]),
+            "live untagged session hold must conflict with bare-seat retry"
+        );
+        let same_bare = Hold {
+            assignee: "saddle".to_string(),
+            seat: "saddle".to_string(),
+            pid: u32::MAX,
+            comm: "bash".to_string(),
+            since: "2026-12-18T00:00:00Z".to_string(),
+        };
+        assert!(
+            super::other_live_hold_conflicts(&same_bare, Some(""), "saddle", "", &[]),
+            "unrelated live process bare hold must conflict when neither carries a conversation id"
+        );
+    }
+
+    #[test]
+    fn write_assignee_allows_safe_ljos_session_id_with_underscore() {
+        let _env_read = crate::test_env_read_lock();
+        let checked = Seat {
+            seat: "saddle".to_string(),
+            holder: "my_box-shell".to_string(),
+            source: "LJOS_SEAT and LJOS_SESSION_ID".to_string(),
+        };
+        assert_eq!(
+            super::write_assignee("claim", &checked, "my_box-shell".to_string(), false).unwrap(),
+            "my_box-shell"
+        );
+        assert!(super::write_assignee("claim", &checked, "../evil".to_string(), false).is_err());
+        assert!(super::write_assignee("claim", &checked, "saddle\n".to_string(), false).is_err());
+        assert_eq!(super::shared_holder_id("my--box"), "my-box-shell");
     }
 
     #[test]

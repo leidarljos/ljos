@@ -3370,7 +3370,9 @@ mod tests {
             "conv-rival-m2id",
             "2099-01-01T00:00:00Z",
         );
+        let _ancestry = RestoreAncestry;
         let (_, self_comm) = crate::parent_and_comm(std::process::id()).expect("this process");
+        crate::act_for_ancestry(Some(vec![(std::process::id(), self_comm.clone())]));
         retarget_hold("hold-rival", std::process::id(), &self_comm);
         assert_eq!(
             crate::live_held_issue()

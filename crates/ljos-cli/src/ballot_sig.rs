@@ -806,14 +806,6 @@ fn pin_path_for(issue: &str) -> Option<PathBuf> {
     Some(pin_root_for(issue)?.join(PIN_FILE))
 }
 
-/// Pinned keys on [`pin_root_for`], empty when that file is absent.
-fn pins_for(issue: &str) -> BTreeMap<String, String> {
-    pin_root_for(issue)
-        .as_deref()
-        .map(pins_in)
-        .unwrap_or_default()
-}
-
 /// The issue is in the tracker [`pin_root_for`] would pin. A missing id
 /// must fail before [`signing_key`] writes `.ljos-seat-keys`.
 ///

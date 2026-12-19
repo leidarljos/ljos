@@ -7934,6 +7934,9 @@ fn run_command() -> Result<()> {
     let checked = ljos_cli::hook_timed("write_seat", || {
         tracker_write(&cmd).map(ljos_cli::write_seat).transpose()
     })?;
+    if checked.is_none() && non_tracker_write(&cmd) {
+        ljos_cli::validate_explicit_cli_seat()?;
+    }
     let _seated = checked.as_ref().map(ljos_cli::Seated::enter);
     let assignee_for = |verb: &str, passed: Option<&str>, delegates: bool| -> Result<String> {
         let name = cli_assignee(passed);
@@ -11735,6 +11738,21 @@ fn tracker_write(cmd: &Cmd) -> Option<&'static str> {
         } => "secret compact",
         _ => return None,
     })
+}
+
+fn non_tracker_write(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Remember { .. }
+            | Cmd::Prefer { .. }
+            | Cmd::Send { .. }
+            | Cmd::Reply { .. }
+            | Cmd::Rule { .. }
+            | Cmd::Habit { value: Some(_), .. }
+            | Cmd::Seat {
+                action: Some(SeatAction::Grant { .. }),
+            }
+    )
 }
 
 fn forward_vissue(argv: &[String], stdin: Option<&[u8]>, binary_stdout: bool) -> Result<()> {

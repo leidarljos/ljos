@@ -1643,6 +1643,7 @@ fn saved_vault(dir: &Path, snap: &VaultSnap, why: &str, recovery: &VaultRecovery
     unstall(&vault_unapplied(dir, Some(&commit), stored, why, recovery))
 }
 
+#[cfg(test)]
 fn ensure_vault(dir: &Path, snap: Option<&VaultSnap>) -> Result<(), String> {
     let stash_before = snap.and_then(|s| s.stash_before.as_deref());
     ensure_vault_with_stash(dir, snap, stash_before)
@@ -2197,7 +2198,7 @@ fn finished_autostash(dir: &Path) -> Option<(PathBuf, String)> {
 /// apply that does not land leaves the stash in place and returns the
 /// reason.
 fn restore_autostash(dir: &Path, hash: &str) -> Result<(), String> {
-    let _window = abort_window_for_cleanup();
+    let _window = abort_window_fresh();
     restore_autostash_now(dir, hash).map_err(|err| unstall(&err))
 }
 
@@ -2357,19 +2358,25 @@ fn with_cleanup_if_unlocked(dir: &Path, err: String) -> String {
 
 fn abort_rebase(dir: &Path) -> Result<(), String> {
     let _window = abort_window_for_cleanup();
-    if !rebase_in_progress(dir) {
+    let rebase_merge = git_dir_file(dir, "rebase-merge").map_err(|err| unstall(&err))?;
+    let rebase_apply = git_dir_file(dir, "rebase-apply").map_err(|err| unstall(&err))?;
+    if !rebase_merge.exists() && !rebase_apply.exists() {
         return Ok(());
     }
     let out = git(dir, &["rebase", "--abort"]);
-    if out.status.success() {
-        if !rebase_in_progress(dir) {
+    if !output_stalled(&out) && out.status.success() {
+        if !rebase_merge.exists() && !rebase_apply.exists() {
             return Ok(());
         }
         return Err("rebase state still exists after `git rebase --abort`".to_string());
     }
     // A killed autostash rebase has no `head-name`, so `--abort` cannot
     // run and does not put the edits back. Apply them here.
-    if let Some((_, hash)) = finished_autostash(dir) {
+    let autostash = {
+        let _fresh = abort_window_fresh();
+        finished_autostash(dir)
+    };
+    if let Some((_, hash)) = autostash {
         return restore_autostash(dir, &hash);
     }
     Err(unstall(&first_line(&output_text(&out))))
@@ -2380,15 +2387,18 @@ fn abort_merge(dir: &Path) -> Result<(), String> {
     // An autostash conflict leaves unmerged paths and no `MERGE_HEAD`.
     // `git merge --abort` then fails with `MERGE_HEAD missing` and hides
     // the stash the caller already reported.
-    if !merge_in_progress(dir) {
+    let merge_head = git_dir_file(dir, "MERGE_HEAD").map_err(|err| unstall(&err))?;
+    if !merge_head.exists() {
         return Ok(());
     }
     let out = git(dir, &["merge", "--abort"]);
-    if out.status.success() || !merge_in_progress(dir) {
-        Ok(())
-    } else {
-        Err(unstall(&first_line(&output_text(&out))))
+    if !output_stalled(&out) && (out.status.success() || !merge_head.exists()) {
+        if !merge_head.exists() {
+            return Ok(());
+        }
+        return Err("merge state still exists after `git merge --abort`".to_string());
     }
+    Err(unstall(&first_line(&output_text(&out))))
 }
 
 fn upstream_set(dir: &Path) -> bool {
@@ -4076,6 +4086,17 @@ mod tests {
         assert!(!crate::call_deadline::stalled(&merge_err), "{merge_err}");
         assert!(merge_in_progress(&repo3), "{merge_err}");
         std::fs::remove_file(repo3.join(".git/index.lock")).unwrap();
+        // A spent abort window must fail closed rather than collapsing `git_dir_file`
+        // errors into `!merge_in_progress` and returning Ok(()).
+        {
+            let _push = PushDeadline::arm(Instant::now() + Duration::from_secs(5));
+            let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            let prev = ABORT_UNTIL.with(|cell| cell.replace(Some(past)));
+            let spent_err = abort_merge(&repo3).unwrap_err();
+            ABORT_UNTIL.with(|cell| cell.set(prev));
+            assert!(!crate::call_deadline::stalled(&spent_err), "{spent_err}");
+        }
+        assert!(merge_in_progress(&repo3));
         abort_merge(&repo3).unwrap();
         assert!(!merge_in_progress(&repo3));
     }
