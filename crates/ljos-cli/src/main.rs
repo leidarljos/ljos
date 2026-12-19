@@ -701,7 +701,9 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
-        /// Local SOCKS5 port in userspace mode, above 0.
+        /// Local SOCKS5 port in userspace mode. `0`, like an omitted flag,
+        /// falls through to the next source.
+        ///
         /// `LJOS_MESH_SOCKS_PORT` above 0, then a positive `ports.socks` in
         /// `mesh.toml`, then `1055`.
         #[arg(long, value_name = "PORT")]
