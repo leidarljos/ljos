@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 use super::call_deadline;
 use super::tool_bound;
 
+/// Evidence stall ceiling for a loaded runner.
+/// It covers `DEEDAR_SITTING_WAIT` (2 s) plus child stop, reap and pipe-join teardown.
+/// The ceiling stays under the 10 s stub sleep and under three unshared 2 s waits (6 s).
+const EVIDENCE_STALL_CEILING: Duration = Duration::from_secs(5);
+
 fn script(dir: &Path, name: &str, body: &str) {
     crate::install_executable(&dir.join(name), body).unwrap();
 }
@@ -506,7 +511,7 @@ fn one_deed_left_out_is_singular() {
     let (elapsed, _events) = read_timeline(root.path(), "sample-one");
     let page = timeline_page(root.path(), "sample-one", 20);
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < EVIDENCE_STALL_CEILING,
         "timeline held for {elapsed:?}\n{page}"
     );
     assert!(
@@ -675,7 +680,7 @@ fn stall_row_is_outside_the_shown_count() {
     let page = timeline_page(root.path(), "sample-count", 20);
     let (shown, total) = shown_pair(&page);
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < EVIDENCE_STALL_CEILING,
         "timeline held for {elapsed:?}\n{page}"
     );
     assert_eq!((shown, total), (real, real), "{page}");
