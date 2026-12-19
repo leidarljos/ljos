@@ -21,6 +21,10 @@ pub struct HudLaunch {
     pub hide: bool,
     /// Write a user-local .desktop launcher and Sway overlay include.
     pub install_desktop: bool,
+    /// Window size as width x height, when the user passed `--size`.
+    pub size: Option<String>,
+    /// Watch period in whole seconds, when the user passed `--watch-secs`.
+    pub watch_secs: Option<String>,
 }
 
 /// Locate `ljos-hud`. Missing means exit 127.
@@ -314,6 +318,35 @@ pub fn missing_bin_message() -> &'static str {
     "ljos-hud is not installed. Install it with:\n  cargo install ljos-hud"
 }
 
+/// Arguments forwarded to `ljos-hud`. Absent options are left off.
+pub fn hud_args(opts: &HudLaunch) -> Vec<String> {
+    let mut args = Vec::new();
+    if opts.foreground {
+        args.push("--foreground".to_string());
+    }
+    if opts.toggle {
+        args.push("--toggle".to_string());
+    } else if opts.show {
+        args.push("--show".to_string());
+    } else if opts.hide {
+        args.push("--hide".to_string());
+    }
+    if opts.install_desktop {
+        args.push("--install-desktop".to_string());
+    }
+    // Two words. `allow_hyphen_values` on `ljos-hud` keeps a leading dash
+    // as the value, the same way `--size=VALUE` does.
+    if let Some(size) = &opts.size {
+        args.push("--size".to_string());
+        args.push(size.clone());
+    }
+    if let Some(watch) = &opts.watch_secs {
+        args.push("--watch-secs".to_string());
+        args.push(watch.clone());
+    }
+    args
+}
+
 /// Dispatch `ljos hud`. `--help` is answered by clap before this runs.
 pub fn run(opts: HudLaunch) -> i32 {
     // Hide with no HUD binary is success (compositor bind miss).
@@ -337,19 +370,7 @@ pub fn run(opts: HudLaunch) -> i32 {
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = std::process::Command::new(&bin);
-    if opts.foreground {
-        cmd.arg("--foreground");
-    }
-    if opts.toggle {
-        cmd.arg("--toggle");
-    } else if opts.show {
-        cmd.arg("--show");
-    } else if opts.hide {
-        cmd.arg("--hide");
-    }
-    if opts.install_desktop {
-        cmd.arg("--install-desktop");
-    }
+    cmd.args(hud_args(&opts));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -421,6 +442,38 @@ mod tests {
             ..HudLaunch::default()
         });
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn launcher_forwards_size_and_watch_when_set() {
+        let _env_read = crate::test_env_read_lock();
+        let args = hud_args(&HudLaunch {
+            foreground: true,
+            size: Some("900x600".to_string()),
+            watch_secs: Some("5".to_string()),
+            ..HudLaunch::default()
+        });
+        assert_eq!(
+            args,
+            ["--foreground", "--size", "900x600", "--watch-secs", "5"]
+        );
+    }
+
+    #[test]
+    fn launcher_forwards_a_dash_value_as_its_own_word() {
+        let _env_read = crate::test_env_read_lock();
+        let args = hud_args(&HudLaunch {
+            size: Some("-1x720".to_string()),
+            watch_secs: Some("-1".to_string()),
+            ..HudLaunch::default()
+        });
+        assert_eq!(args, ["--size", "-1x720", "--watch-secs", "-1"]);
+    }
+
+    #[test]
+    fn launcher_omits_size_and_watch_when_unset() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(hud_args(&HudLaunch::default()).is_empty());
     }
 
     #[test]

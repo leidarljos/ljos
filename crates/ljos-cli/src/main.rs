@@ -2284,7 +2284,7 @@ enum Cmd {
     Reap {
         /// How long a claim may sit with no claim or tracker commit: 6h, 90m, 2d.
         #[arg(long, default_value = "6h")]
-        idle: String,
+        idle: DurationText,
         /// Release and mail. Absent: print what would happen.
         #[arg(long)]
         apply: bool,
@@ -2629,7 +2629,7 @@ enum Cmd {
         yes: bool,
         /// Quiet longer than this before a claim is released: `900`, `15m`, `6h` or `2d`. The default is `LJOS_LEASE_SECS`, 900 seconds.
         #[arg(long, value_name = "DURATION", requires = "stale")]
-        older_than: Option<String>,
+        older_than: Option<DurationText>,
         /// Print what would be released and change nothing.
         #[arg(long, requires = "stale")]
         dry_run: bool,
@@ -2913,6 +2913,7 @@ enum Cmd {
         /// Who is being weighed. A seat or a persona name.
         to: String,
         /// How much FROM counts TO, from just above 0 up to 1.
+        #[arg(allow_negative_numbers = true)]
         weight: f64,
         /// Ids of stored files this row stands on. Repeat for several.
         #[arg(long)]
@@ -2963,6 +2964,10 @@ enum Cmd {
     /// Needs the `ljos-hud` program. A missing program exits 127. `--hide`
     /// when that program is not installed exits 0. `ljos statusline` prints
     /// the same seat in one line without that program.
+    /// `--size` is width x height, from 320 to 8192, and `--watch-secs` is
+    /// a whole number of seconds from 1 to 3600.
+    /// A flag wins over `LJOS_HUD_SIZE` or `LJOS_HUD_WATCH_SECS`.
+    /// Those win over 1100x720 and 2 seconds. A bad value exits 2.
     ///
     /// Example: `ljos hud`
     Hud {
@@ -2981,6 +2986,18 @@ enum Cmd {
         /// Write a user-local .desktop launcher and Sway overlay include.
         #[arg(long)]
         install_desktop: bool,
+        /// Window size as width x height, from 320 to 8192.
+        ///
+        /// Default is `LJOS_HUD_SIZE`, or 1100x720. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--size` value.
+        #[arg(long, value_name = "WxH", allow_hyphen_values = true)]
+        size: Option<String>,
+        /// Watch period in whole seconds, from 1 to 3600.
+        ///
+        /// Default is `LJOS_HUD_WATCH_SECS`, or 2. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--watch-secs` value.
+        #[arg(long, value_name = "N", allow_hyphen_values = true)]
+        watch_secs: Option<String>,
     },
     /// Print how work on one ticket is meant to run.
     ///
@@ -3204,13 +3221,14 @@ enum Cmd {
         /// The habit's name; absent, list every habit.
         name: Option<String>,
         /// The reading; absent, show the habit.
+        #[arg(allow_negative_numbers = true)]
         value: Option<f64>,
         /// The unit the reading is in, for the reader.
         #[arg(long, default_value = "")]
         unit: String,
         /// How often a reading is taken: 7d, 24h, 2w, 30m. The next is due one cadence on.
         #[arg(long, default_value = "7d")]
-        every: String,
+        every: DurationText,
         /// Where the reading came from: a job id, a run, a file.
         #[arg(long, default_value = "")]
         source: String,
@@ -4946,7 +4964,9 @@ fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]
     } else {
         here.at.join(" ")
     };
-    if let Some(flag) = negative_number_flag(typed, args, &here) {
+    if let Some(flag) = negative_number_flag(typed, args, &here)
+        .or_else(|| negative_duration_flag(typed, args, &here))
+    {
         return bad_value_line(&flag, args);
     }
     if project_flag_typed(typed) {
@@ -5268,6 +5288,45 @@ fn whole_negative_number(word: &str) -> bool {
     all_digits(lead) && rest.is_none_or(all_digits)
 }
 
+/// The flag a negative duration word was typed after, as it was typed.
+///
+/// A duration word is a dash, then digits, then ASCII letters.
+/// The flag before that word takes the next word, and its parser is a duration.
+/// An earlier word that only shares clap's prefix is passed over.
+/// A `--` before the word leaves the flag unnamed.
+fn negative_duration_flag(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    for (at, word) in args.iter().enumerate().skip(1) {
+        if word == "--" {
+            return None;
+        }
+        if !word.starts_with(typed) || !whole_negative_duration(word) {
+            continue;
+        }
+        let Some((shown, spelling)) = flag_taking_word_at(args, at, here) else {
+            continue;
+        };
+        if here.duration_flags.iter().any(|name| name == &spelling) {
+            return Some(shown);
+        }
+    }
+    None
+}
+
+/// A dash, then digits, then ASCII letters.
+///
+/// The letters may be empty, so a bare `-2` counts.
+/// A dot, or a digit after a letter, does not.
+fn whole_negative_duration(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    let split = body
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(body.len());
+    let (digits, letters) = body.split_at(split);
+    !digits.is_empty() && letters.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
 /// The text before a single dot, and the text after it when a dot is there.
 fn one_dot(body: &str) -> Option<(&str, Option<&str>)> {
     match body.split_once('.') {
@@ -5559,11 +5618,15 @@ struct UsageWords {
     /// is likelier than a value that starts with two dashes.
     no_dash_flags: Vec<String>,
     /// Spellings whose parser refuses a negative number.
-    /// An unsigned count, a closed set of values, and [`PRIORITY_FLAG`].
+    /// An unsigned count, a closed set, a duration, and [`PRIORITY_FLAG`].
     refused_negative_flags: Vec<String>,
     /// Spellings whose next word may be a negative number, through
     /// `allow_negative_numbers` or `allow_hyphen_values`.
     negative_value_flags: Vec<String>,
+    /// Spellings whose parser is [`DurationText`].
+    /// A letter-suffix duration word is refused only on these flags.
+    /// A bare number such as `-2` is also refused on an unsigned flag.
+    duration_flags: Vec<String>,
     /// How many words the verb takes by place.
     slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
@@ -5603,6 +5666,7 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         no_dash_flags: no_dash_flag_spellings(&cmd),
         refused_negative_flags: refused_negative_spellings(&cmd),
         negative_value_flags: negative_value_spellings(&cmd),
+        duration_flags: duration_flag_spellings(&cmd),
         slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
@@ -5761,9 +5825,12 @@ fn negative_value_spellings(cmd: &clap::Command) -> Vec<String> {
     })
 }
 
-/// An unsigned parser, a closed set of values, or [`PRIORITY_FLAG`].
+/// An unsigned parser, a closed set, a duration, or [`PRIORITY_FLAG`].
 fn refuses_a_negative_number(arg: &clap::Arg) -> bool {
-    parser_is_unsigned(arg) || closed_value_set(arg) || priority_flag(arg)
+    parser_is_unsigned(arg)
+        || closed_value_set(arg)
+        || priority_flag(arg)
+        || parser_is_duration(arg)
 }
 
 fn left_out_flag(arg: &clap::Arg) -> bool {
@@ -5794,6 +5861,39 @@ fn parser_reads_a_number(arg: &clap::Arg) -> bool {
 fn parser_is_unsigned(arg: &clap::Arg) -> bool {
     let id = arg.get_value_parser().type_id();
     unsigned_type_ids().iter().any(|want| id == *want)
+}
+
+/// Text a duration flag carries.
+/// Parsing accepts every word, so the joined form still reaches the handler.
+#[derive(Clone, Debug)]
+struct DurationText(String);
+
+impl std::str::FromStr for DurationText {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(Self(text.to_string()))
+    }
+}
+
+impl std::ops::Deref for DurationText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// True when the value parser's type is [`DurationText`].
+fn parser_is_duration(arg: &clap::Arg) -> bool {
+    arg.get_value_parser().type_id() == std::any::TypeId::of::<DurationText>()
+}
+
+/// Spellings of the flags whose parser is [`DurationText`].
+fn duration_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && parser_is_duration(arg)
+    })
 }
 
 /// True when clap lists every value the flag accepts.
@@ -8037,6 +8137,204 @@ fn dispatch_hook(seat_flag: Option<String>, hook: HookArgs) -> Result<()> {
     run_hook(hook)
 }
 
+/// The usage line when a spaced negative would be taken as a flag value.
+///
+/// A positional with `allow_negative_numbers` makes clap hand a negative
+/// number to a flag that is still waiting for its value.
+/// That flag did not allow the number, so the line is the unknown-argument
+/// line.
+/// A number that is not sitting in that flag's value is left for clap.
+fn swallowed_negative_line(args: &[std::ffi::OsString]) -> Option<String> {
+    if !args_have_negative_number(args) {
+        return None;
+    }
+    let parsed: Vec<String> = args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let typed: Vec<String> = std::env::args().skip(1).collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || swallowed_negative_line_inner(&parsed, &typed))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// True when a word before `--` is a dash followed by a clap number.
+fn args_have_negative_number(args: &[std::ffi::OsString]) -> bool {
+    let mut ended = false;
+    for arg in args.iter().skip(1) {
+        let word = arg.to_string_lossy();
+        if word == "--" {
+            ended = true;
+            continue;
+        }
+        if !ended && clap_negative_number(&word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn swallowed_negative_line_inner(parsed: &[String], typed: &[String]) -> Option<String> {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut next_pos = 1usize;
+    let mut index = 0usize;
+    while index < parsed.len() {
+        let word = &parsed[index];
+        if word == "--" {
+            return None;
+        }
+        if next_pos == 1 {
+            if let Some(sub) = cmd.find_subcommand(word).cloned() {
+                cmd = sub;
+                cmd.build();
+                index += 1;
+                continue;
+            }
+        }
+        if let Some(flag) = flag_named(&cmd, word) {
+            if value_is_attached(word) || value_limit(flag) == 0 {
+                index += 1;
+                continue;
+            }
+            match negative_in_flag_values(&cmd, flag, parsed, typed, next_pos, &mut index) {
+                Swallow::Line(line) => return Some(line),
+                Swallow::Halt => return None,
+                Swallow::Next => continue,
+            }
+        }
+        if word.starts_with('-')
+            && (!clap_negative_number(word) || !positional_allows_negative(&cmd, next_pos))
+        {
+            return None;
+        }
+        next_pos += 1;
+        index += 1;
+    }
+    None
+}
+
+/// What a flag's values do to the walk.
+enum Swallow {
+    /// Clap would take the number as the flag's value.
+    /// The line is the unknown-argument line for that number.
+    Line(String),
+    /// Clap would stop, so a later word is not read.
+    Halt,
+    /// The values are taken. Keep walking.
+    Next,
+}
+
+/// The line for a negative number clap would give to `flag`, if there is one.
+///
+/// `index` points at the flag word and moves past the values clap would take.
+fn negative_in_flag_values(
+    cmd: &clap::Command,
+    flag: &clap::Arg,
+    parsed: &[String],
+    typed: &[String],
+    next_pos: usize,
+    index: &mut usize,
+) -> Swallow {
+    let allows = flag.is_allow_negative_numbers_set() || flag.is_allow_hyphen_values_set();
+    let limit = value_limit(flag);
+    let mut taken = 0usize;
+    *index += 1;
+    while taken < limit && *index < parsed.len() {
+        let next = &parsed[*index];
+        if next == "--" {
+            return Swallow::Halt;
+        }
+        if clap_negative_number(next) {
+            if !allows && positional_allows_negative(cmd, next_pos) {
+                return Swallow::Line(flag_sentence(next, typed));
+            }
+            if !allows {
+                return Swallow::Halt;
+            }
+            taken += 1;
+            *index += 1;
+            continue;
+        }
+        if next.starts_with('-') {
+            break;
+        }
+        taken += 1;
+        *index += 1;
+    }
+    Swallow::Next
+}
+
+fn value_limit(arg: &clap::Arg) -> usize {
+    if !arg.get_action().takes_values() {
+        return 0;
+    }
+    arg.get_num_args()
+        .map(|range| range.max_values())
+        .unwrap_or(1)
+}
+
+fn value_is_attached(word: &str) -> bool {
+    if word.starts_with("--") {
+        return word.contains('=');
+    }
+    word.strip_prefix('-')
+        .is_some_and(|rest| rest.chars().nth(1).is_some())
+}
+
+fn flag_named<'a>(cmd: &'a clap::Command, word: &str) -> Option<&'a clap::Arg> {
+    if let Some(name) = word.strip_prefix("--") {
+        let name = name.split_once('=').map(|(name, _)| name).unwrap_or(name);
+        if name.is_empty() || clap_negative_number(word) {
+            return None;
+        }
+        return cmd.get_arguments().find(|arg| long_matches(arg, name));
+    }
+    let rest = word.strip_prefix('-')?;
+    let letter = rest.chars().next()?;
+    if clap_negative_number(word) {
+        return None;
+    }
+    cmd.get_arguments().find(|arg| short_matches(arg, letter))
+}
+
+fn long_matches(arg: &clap::Arg, name: &str) -> bool {
+    arg.get_long() == Some(name)
+        || arg
+            .get_all_aliases()
+            .is_some_and(|aliases| aliases.contains(&name))
+}
+
+fn short_matches(arg: &clap::Arg, letter: char) -> bool {
+    arg.get_short() == Some(letter)
+        || arg
+            .get_all_short_aliases()
+            .is_some_and(|aliases| aliases.contains(&letter))
+}
+
+fn positional_allows_negative(cmd: &clap::Command, index: usize) -> bool {
+    cmd.get_positionals()
+        .any(|arg| arg.get_index() == Some(index) && arg.is_allow_negative_numbers_set())
+}
+
+/// A dash and a number, as clap decides for `allow_negative_numbers`.
+///
+/// A lone dash has an empty body, so it is not a number.
+fn clap_negative_number(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    if word.starts_with("--") || body.is_empty() {
+        return false;
+    }
+    clap_number(body)
+}
+
 fn run_command() -> Result<()> {
     // The tool server answers before the seat, the tracker or the pack is
     // read. Those can exit, block or write, and `initialize` needs none of
@@ -8077,6 +8375,15 @@ fn run_command() -> Result<()> {
     // fall through, so those messages stay as they are.
     if let Some(hook) = hook_parsed_alone(&args) {
         return dispatch_hook(seat_flag, hook);
+    }
+    // A positional that allows a negative number makes clap give that
+    // number to a flag still waiting for a value.
+    // The flag did not allow it, so print the unknown-argument line.
+    if let Some(line) = swallowed_negative_line(&args) {
+        let recorded: Vec<String> = std::env::args().skip(1).collect();
+        ljos_cli::memory_port::record_memory_error(&recorded, &line);
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
     }
     // Help, version and a missing argument exit here, before any write.
     // A memory subcommand that clap cannot parse still records the error.
@@ -9548,7 +9855,7 @@ fn run_command() -> Result<()> {
                 (Some(n), Some(d)) => Some((n, d)),
                 _ => None,
             };
-            let (id, text, persisted, candidate) = match ljos_cli::file_issue_with_encryption(
+            let created = ljos_cli::file_issue_with_encryption(
                 &project,
                 parent.as_deref(),
                 kind.as_deref(),
@@ -9561,8 +9868,9 @@ fn run_command() -> Result<()> {
                 qd,
                 encrypt,
                 scope.as_deref(),
-            ) {
-                Ok(filed) => filed,
+            );
+            let (id, text, persisted, candidate, filed) = match created {
+                Ok(parts) => parts,
                 Err(err) => {
                     // A tracker that did not answer has written nothing.
                     // The id must not appear on stdout, and the status is
@@ -9577,19 +9885,22 @@ fn run_command() -> Result<()> {
                     return Err(ticket_error(err));
                 }
             };
+            // `filed` is the name `vissue create` already received.
+            // The gone and other-tracker lines and `ensure_project_line` print it;
+            // `passed_over` is printed verbatim as `file_placement` built it.
             // A failure above printed nothing that says the ticket was filed.
             if !id.is_empty() {
                 if let Some(gone) = &dropped {
-                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {project}");
+                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {filed}");
                 } else if let Some(id) = &other_tracker {
                     ljos_cli::say!(
-                        "held issue {id} is on another tracker; filed at the top of {project}"
+                        "held issue {id} is on another tracker; filed at the top of {filed}"
                     );
                 } else if let Some(line) = &passed_over {
                     ljos_cli::say_raw!("{line}");
                 }
             }
-            let mut rest = ljos_cli::ensure_project_line(&text, &project);
+            let mut rest = ljos_cli::ensure_project_line(&text, &filed);
             if let (Some((n, d)), false) = (qd, id.is_empty()) {
                 let note = format!("{}{n} by {}", ljos_cli::reap::QUORUM_NOTE, d.trim());
                 let _ = std::fmt::Write::write_fmt(
@@ -11059,6 +11370,8 @@ fn run_command() -> Result<()> {
             show,
             hide,
             install_desktop,
+            size,
+            watch_secs,
         } => {
             std::process::exit(ljos_cli::hud::run(ljos_cli::hud::HudLaunch {
                 foreground,
@@ -11066,6 +11379,8 @@ fn run_command() -> Result<()> {
                 show,
                 hide,
                 install_desktop,
+                size,
+                watch_secs,
             }));
         }
         Cmd::Protocol { full } => {
@@ -14630,5 +14945,312 @@ mod usage_hint {
             next.push(sub.get_name().to_string());
             pin_negative_numbers(sub, &next);
         }
+    }
+
+    /// A duration flag refuses a negative number.
+    /// A plain string flag does not.
+    /// The habit reading and the trust weight let clap read a negative number.
+    #[test]
+    fn duration_flags_refuse_a_negative_and_a_plain_string_flag_does_not() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+                pin_duration_flags(&cmd, &[]);
+                let habit = cmd.find_subcommand("habit").expect("habit");
+                assert!(
+                    habit.get_arguments().any(|arg| {
+                        value_name_is(arg, "VALUE") && arg.is_allow_negative_numbers_set()
+                    }),
+                    "habit VALUE"
+                );
+                assert!(
+                    habit.get_arguments().any(|arg| {
+                        value_name_is(arg, "NAME") && !arg.is_allow_negative_numbers_set()
+                    }),
+                    "habit NAME"
+                );
+                let trust = cmd.find_subcommand("trust").expect("trust");
+                assert!(
+                    trust.get_arguments().any(|arg| {
+                        value_name_is(arg, "WEIGHT") && arg.is_allow_negative_numbers_set()
+                    }),
+                    "trust WEIGHT"
+                );
+                assert!(
+                    trust.get_arguments().any(|arg| {
+                        value_name_is(arg, "FROM") && !arg.is_allow_negative_numbers_set()
+                    }),
+                    "trust FROM"
+                );
+                for (verb, flag) in [
+                    ("reap", "idle"),
+                    ("release", "older-than"),
+                    ("habit", "every"),
+                ] {
+                    let sub = cmd.find_subcommand(verb).expect(verb);
+                    let arg = sub
+                        .get_arguments()
+                        .find(|arg| arg.get_long() == Some(flag))
+                        .expect(flag);
+                    assert!(parser_is_duration(arg), "{verb} --{flag}");
+                    let words = words_at(&[verb.to_string()]);
+                    let spelling = format!("--{flag}");
+                    assert!(
+                        words
+                            .refused_negative_flags
+                            .iter()
+                            .any(|name| name == &spelling),
+                        "{verb} {spelling} {:?}",
+                        words.refused_negative_flags
+                    );
+                }
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn value_name_is(arg: &clap::Arg, want: &str) -> bool {
+        arg.get_value_names()
+            .is_some_and(|names| names.iter().any(|name| name.eq_ignore_ascii_case(want)))
+    }
+
+    fn pin_duration_flags(cmd: &clap::Command, path: &[String]) {
+        let here = words_at(path);
+        let verb = if path.is_empty() {
+            "ljos".to_string()
+        } else {
+            path.join(" ")
+        };
+        for arg in cmd.get_arguments() {
+            if !arg.get_action().takes_values() {
+                continue;
+            }
+            let spellings = arg_spellings(arg);
+            if spellings.is_empty() && !arg.is_positional() {
+                continue;
+            }
+            let duration = parser_is_duration(arg);
+            let string_parser =
+                arg.get_value_parser().type_id() == std::any::TypeId::of::<String>();
+            let hits = spellings
+                .iter()
+                .filter(|name| here.refused_negative_flags.iter().any(|have| have == *name))
+                .count();
+            let long = arg.get_long().unwrap_or("");
+            let want_duration = matches!(
+                (verb.as_str(), long),
+                ("reap", "idle") | ("release", "older-than") | ("habit", "every")
+            );
+            assert_eq!(
+                duration, want_duration,
+                "{verb} --{long} duration={duration}"
+            );
+            if duration {
+                assert_eq!(
+                    hits,
+                    spellings.len(),
+                    "{verb} {spellings:?} is a duration and is not refused: {:?}",
+                    here.refused_negative_flags
+                );
+            }
+            if string_parser && !spellings.is_empty() {
+                let already = priority_flag(arg) || closed_value_set(arg);
+                if already {
+                    assert_eq!(hits, spellings.len(), "{verb} {spellings:?}");
+                } else {
+                    assert_eq!(
+                        hits, 0,
+                        "{verb} {spellings:?} is a plain string flag in {:?}",
+                        here.refused_negative_flags
+                    );
+                }
+                assert!(
+                    !duration,
+                    "{verb} {spellings:?} is both a string and a duration"
+                );
+            }
+            if verb == "habit" && value_name_is(arg, "VALUE") {
+                assert!(
+                    arg.is_allow_negative_numbers_set(),
+                    "habit VALUE refuses a negative number"
+                );
+            }
+            if verb == "habit" && value_name_is(arg, "NAME") {
+                assert!(
+                    !arg.is_allow_negative_numbers_set(),
+                    "habit NAME takes a negative number"
+                );
+            }
+            if verb == "trust" && value_name_is(arg, "WEIGHT") {
+                assert!(
+                    arg.is_allow_negative_numbers_set(),
+                    "trust WEIGHT refuses a negative number"
+                );
+            }
+            if verb == "trust" && value_name_is(arg, "FROM") {
+                assert!(
+                    !arg.is_allow_negative_numbers_set(),
+                    "trust FROM takes a negative number"
+                );
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            let mut next = path.to_vec();
+            next.push(sub.get_name().to_string());
+            pin_duration_flags(sub, &next);
+        }
+    }
+
+    /// A duration word is a dash, then digits, then ASCII letters.
+    #[test]
+    fn a_whole_negative_duration_is_a_dash_then_digits_then_letters() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(whole_negative_duration("-5m"));
+        assert!(whole_negative_duration("-1d"));
+        assert!(whole_negative_duration("-2"));
+        assert!(whole_negative_duration("-30m"));
+        assert!(whole_negative_duration("-5x"));
+        assert!(whole_negative_duration("-1x"));
+        assert!(!whole_negative_duration("-x"));
+        assert!(!whole_negative_duration("-5.5"));
+        assert!(!whole_negative_duration("-1e2"));
+        assert!(!whole_negative_duration("--5"));
+        assert!(!whole_negative_duration("5m"));
+        assert!(!whole_negative_duration("-"));
+        assert!(!whole_negative_duration("-5m2"));
+        assert!(!whole_negative_duration("-m"));
+    }
+
+    /// A lone dash is not a number the swallowed walk reads.
+    /// The number test clap uses still accepts an empty body.
+    /// A signed flag that was given that dash is passed over.
+    #[test]
+    fn a_lone_dash_is_not_a_swallowed_number() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(!clap_negative_number("-"));
+        assert!(clap_negative_number("-2"));
+        assert!(!clap_negative_number("-2d"));
+        assert!(clap_number(""));
+        let release = words_at(&["release".to_string()]);
+        let days = words(&["release", "--stale", "--days", "-"]);
+        assert!(taken_as_negative_value(&days, 3, &release));
+        let habit = words_at(&["habit".to_string()]);
+        let reading = words(&["habit", "steps", "-"]);
+        assert!(!taken_as_negative_value(&reading, 2, &habit));
+    }
+
+    /// A leading negative number on a positional that does not allow one
+    /// stops the swallowed walk so clap prints the no-flag line.
+    #[test]
+    fn an_illegal_leading_negative_stops_the_swallowed_walk() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let bad_num = words(&["habit", "-3", "--every", "-2"]);
+                assert_eq!(swallowed_negative_line_inner(&bad_num, &bad_num), None);
+                let bad_dur = words(&["habit", "-3", "--every", "-2d"]);
+                assert_eq!(swallowed_negative_line_inner(&bad_dur, &bad_dur), None);
+                let ok_name = words(&["habit", "steps", "--every", "-2"]);
+                assert_eq!(
+                    swallowed_negative_line_inner(&ok_name, &ok_name),
+                    Some(bad_value_line("--every", &ok_name))
+                );
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// An earlier number that shares clap's prefix does not hide a duration flag.
+    /// The match is the duration flag's own value, not the first prefix.
+    /// A `--` before that value leaves the flag unnamed.
+    #[test]
+    fn an_earlier_number_does_not_hide_a_later_duration_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let habit = words_at(&["habit".to_string()]);
+        let named =
+            |typed: &str, args: &[&str]| negative_duration_flag(typed, &words(args), &habit);
+        let rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-2",
+                &["habit", "steps", "-2", "--every", "-2d"],
+                Some("--every"),
+            ),
+            (
+                "-2",
+                &["habit", "steps", "-2", "--every", "-2"],
+                Some("--every"),
+            ),
+            (
+                "-2",
+                &["habit", "steps", "-20", "--every", "-2"],
+                Some("--every"),
+            ),
+            ("-2", &["habit", "steps", "--every", "-2d"], Some("--every")),
+            ("-2", &["habit", "steps", "-2"], None),
+            ("-2", &["habit", "steps", "--", "--every", "-2d"], None),
+            ("-5", &["habit", "steps", "--unit", "-5m"], None),
+        ];
+        for (typed, args, want) in rows {
+            assert_eq!(named(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let release = words_at(&["release".to_string()]);
+        let aged =
+            |typed: &str, args: &[&str]| negative_duration_flag(typed, &words(args), &release);
+        let release_rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-15", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-15d"],
+                Some("--older-than"),
+            ),
+            (
+                "-5",
+                &["release", "--stale", "--days", "-5", "--older-than", "-5m"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-1x"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            ("-1", &["release", "--stale", "--days", "-1"], None),
+        ];
+        for (typed, args, want) in release_rows {
+            assert_eq!(aged(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let habit_line = words(&["habit", "steps", "-2", "--every", "-2d"]);
+        assert_eq!(
+            flag_sentence("-2", &habit_line),
+            bad_value_line("--every", &habit_line)
+        );
+        let release_line = words(&["release", "--stale", "--days", "-1", "--older-than", "-1d"]);
+        assert_eq!(
+            flag_sentence("-1", &release_line),
+            bad_value_line("--older-than", &release_line)
+        );
     }
 }
