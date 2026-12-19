@@ -77,4 +77,5 @@ They still run.
              Print help (see a summary with '-h')
 
    Example: `ljos doctor`
+
 .. END ljos-sample help
