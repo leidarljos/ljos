@@ -44,8 +44,11 @@ echo "tailscaled $*"
 env
 echo daemon >> "$FAKE_MESH/daemons"
 echo $$ > "$FAKE_MESH/daemon.pid"
-: > "$sock"
-exec sleep "$FAKE_LIFE"
+cd "${sock%/*}" || exit 1
+exec perl -MIO::Socket::UNIX -e '
+    my $listener = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 1) or die $!;
+    sleep $ARGV[1];
+' "${sock##*/}" "$FAKE_LIFE"
 "#;
 
 /// The login server's side of a join, kept in `$FAKE_MESH`. `FAKE_ECHO`
@@ -1019,12 +1022,13 @@ fn mesh_status_reads_the_managed_runtime_socket_without_letting_down_log_it_out(
     let world = World::new();
     let managed_dir = world.path("run/leidarljos-mesh");
     std::fs::create_dir_all(&managed_dir).unwrap();
+    let _listener =
+        std::os::unix::net::UnixListener::bind(managed_dir.join("tailscaled.sock")).unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "writes test fixtures outside git hook code"
     )]
     {
-        std::fs::write(managed_dir.join("tailscaled.sock"), "").unwrap();
         std::fs::write(world.path("fake/node"), "laptop-local").unwrap();
     }
     let out = world.ljos(&["mesh", "status"]).output().unwrap();

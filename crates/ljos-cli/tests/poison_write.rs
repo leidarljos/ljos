@@ -725,15 +725,27 @@ fn with_held_issue(node: &str, body: impl FnOnce()) {
     let ljos = dir.path().join("ljos");
     std::fs::create_dir_all(&ljos).unwrap();
     let holder = ljos_cli::holder_name();
+    let seat = ljos_cli::seat_name();
+    let pid = std::process::id();
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap_or_else(|_| {
+        std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let comm = comm.trim();
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(
         ljos.join(format!("hold-{holder}")),
-        format!("{holder}\nseat\n1\nljos\n2026-10-22T00:00:00Z\n{node}\n"),
+        format!("{holder}\n{seat}\n{pid}\n{comm}\n2026-10-22T00:00:00Z\n{node}\n"),
     )
     .unwrap();
+    assert_eq!(ljos_cli::recorded_sitting().as_deref(), Some(node));
     body();
     match prev {
         Some(prev) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", prev) },

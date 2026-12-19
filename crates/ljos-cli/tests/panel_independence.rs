@@ -2837,11 +2837,17 @@ fn a_named_person_is_the_casters_persona_ballot() {
     assert_ne!(person, "saddle");
     let issue = "demo-as-person";
     let session = "sess-person-0001";
-    let own = world.ljos(
-        &person,
-        "sess-login-0001",
-        &["vote", issue, "--for", "ship", "--used", "none"],
-    );
+    // A login such as "runner" is a person, but cannot be a seat. Seed
+    // the person's ballot through this fixture's tracker.
+    let own = world
+        .program(
+            "vissue",
+            "clerk",
+            &[("VISSUE_AGENT", &person)],
+            &["vote", issue, "--for", "ship"],
+        )
+        .output()
+        .unwrap();
     assert!(own.status.success(), "{}", text(&own));
     let cast = world.ljos(
         "saddle",
@@ -2860,6 +2866,12 @@ fn a_named_person_is_the_casters_persona_ballot() {
     assert!(
         !said.contains(&format!("ballot signed by {person}")),
         "{said}"
+    );
+    let both = std::fs::read_to_string(world.state.join("ballots.json")).unwrap();
+    assert!(both.contains(&format!("\"agent\": \"{person}\"")), "{both}");
+    assert!(
+        both.contains(&format!("\"agent\": \"{persona}\"")),
+        "{both}"
     );
     let withdrawn = world.ljos(
         "saddle",

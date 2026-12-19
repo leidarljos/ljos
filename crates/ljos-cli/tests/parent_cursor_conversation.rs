@@ -181,12 +181,22 @@ fn a_parent_cursor_id_does_not_attribute_a_sitting_under_env_i() {
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
     )]
-    std::fs::write(tracker.join("vissue.toml"), "seats = [\"alice\"]\n").unwrap();
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "seats = [\"alice\", \"bea\"]\n",
+    )
+    .unwrap();
+    let layout = vissue_core::Layout::new(&tracker, "Software");
+    vissue_core::ops::create(&layout, "probe", "probe work", Default::default()).unwrap();
+    let doc =
+        vissue_core::IssueDoc::parse_file("probe", &layout.project_issues_path("probe")).unwrap();
+    let issue = doc.headings[0].id.clone();
+    vissue_core::ops::claim_as(&layout, &issue, false, "alice").unwrap();
     script(
         &bin_dir,
         "vissue",
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"probe-sit\",\"title\":\"probe\",\"state\":\"TODO\"}}' ;;\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) printf '%s\\n' '[{{\"agent\":\"alice\",\"choice\":\"approve\"}}]' ;;\n  note) printf '%s: noted\\n' \"$2\" >&2 ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  show) printf '%s\\n' '{{\"id\":\"{issue}\",\"title\":\"probe\",\"state\":\"STARTED\",\"claimed_by\":\"alice\"}}' ;;\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  vote) printf '%s\\n' '[{{\"agent\":\"alice\",\"choice\":\"approve\"}},{{\"agent\":\"bea\",\"choice\":\"approve\"}}]' ;;\n  note) printf '%s: noted\\n' \"$2\" >&2 ;;\nesac\nexit 0\n",
             tracker.display()
         ),
     );
@@ -221,11 +231,6 @@ fn a_parent_cursor_id_does_not_attribute_a_sitting_under_env_i() {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", said(&out));
     }
-    let layout = vissue_core::Layout::new(&tracker, "Software");
-    vissue_core::ops::create(&layout, "probe", "probe work", Default::default()).unwrap();
-    let doc =
-        vissue_core::IssueDoc::parse_file("probe", &layout.project_issues_path("probe")).unwrap();
-    let issue = doc.headings[0].id.clone();
     let parent_id = "0199c0de-cursor-parent-only";
     let bin = env!("CARGO_BIN_EXE_ljos");
     // Each call is a child of this shell, which carries the id and the
