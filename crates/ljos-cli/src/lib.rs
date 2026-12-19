@@ -63569,8 +63569,8 @@ mod inherited_close_tests {
     /// 128 and soft 256 reject any floor other than 256, and above the floor
     /// the bound is the limit the child set. The parent check matches
     /// `scan_limit` of the unchanged `open_max` with floor 256; when
-    /// `open_max` is large, both sides return the 65536 cap for any positive
-    /// floor.
+    /// `open_max` is at or above 65536, both sides return that cap for any
+    /// positive floor.
     #[test]
     #[expect(
         clippy::disallowed_macros,
