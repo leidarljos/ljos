@@ -143,3 +143,42 @@ fn damaged_queue_and_state_remain_available_for_recovery() {
         assert!(!state.exists());
     }
 }
+
+#[test]
+fn an_unacknowledged_receipt_survives_other_paths_and_newer_writes() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let path = pending_files(&root).unwrap().pop().unwrap();
+    let receipt = std::fs::read(&path).unwrap();
+    flush_for_sync(&root).unwrap();
+    let other = "Software/demo/issues/demo-f00e.org";
+    crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
+    let entries = LoggedPaths::from([(
+        other.to_owned(),
+        (
+            root.join(other),
+            vec![("demo-f00e".to_owned(), "noted".to_owned())],
+        ),
+    )]);
+    queue_pending(&root, &entries, "other", unix_now()).unwrap();
+    spill(&root);
+    flush_for_sync(&root).unwrap();
+    let ids = || {
+        read_log(&root, Some(REL), 0)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.index, entry.meta["pending_id"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let original = ids();
+    assert_eq!(original.len(), 2);
+    assert_ne!(original[0].1, original[1].1);
+    crate::write_file(&path, receipt).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(ids(), original);
+    assert_eq!(read_log(&root, Some(other), 0).unwrap().len(), 1);
+    assert!(verify(&root, None).unwrap().ok);
+    assert!(!pending_waiting(&root));
+}
