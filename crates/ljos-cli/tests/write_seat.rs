@@ -501,10 +501,19 @@ fn an_assignee_that_is_another_seat_is_refused() {
 #[test]
 fn release_hands_a_ticket_to_another_named_seat() {
     let b = Bench::new();
+    script(
+        &b.root,
+        "claimdag",
+        &format!(
+            "#!/bin/sh\necho \"claimdag $*\" >> '{}'\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  release) echo gen=3 ;;\n  complete) echo done ;;\nesac\nexit 0\n",
+            b.log.display()
+        ),
+    );
     b.roster("seats = [\"saddle\", \"helper\"]\n");
     let proj_dir = b.tracker.join("Software/proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
     let issues = proj_dir.join("issues.org");
+    #[expect(clippy::disallowed_methods, reason = "writes test fixture tracker")]
     std::fs::write(
         &issues,
         "#+TITLE: proj issues\n\n* STARTED Hand back ticket\n:PROPERTIES:\n:ID: proj-aaaa\n:CLAIMED_BY: stranger\n:END:\n",

@@ -6185,7 +6185,9 @@ pub fn write_seat(verb: &str) -> Result<Seat> {
     let unnamed_login_fallback = matches!(who.seat.as_str(), "seat" | "runner")
         && (who.source == "the login user"
             || (seat_resolve::named_from_env().is_none()
-                && named_var("VISSUE_AGENT").is_none()
+                && named_var("VISSUE_AGENT")
+                    .and_then(|name| seat_resolve::usable(&name))
+                    .is_none()
                 && announced_seat().is_none()
                 && seat_from_runner_env().is_none()
                 && who.source != "LJOS_HOLD"));
