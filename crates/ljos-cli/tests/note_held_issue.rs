@@ -127,6 +127,71 @@ fn a_note_with_no_id_goes_on_the_held_issue() {
     );
 }
 
+/// Two threads use the same parent process and leave the optional
+/// conversation line empty. The holder tag identifies each sitting.
+#[test]
+fn a_shared_parent_cannot_select_another_threads_ticket() {
+    let hab = Hab::new();
+    let run = hab.dir.path().join("run/ljos");
+    std::fs::create_dir_all(&run).unwrap();
+    let pid = std::process::id();
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let stamp = |thread: &str, issue: &str, day: u8| {
+        let holder = ljos_cli::holder_for_session("saddle", thread);
+        let path = run.join(format!("hold-{holder}"));
+        ljos_cli::write_file(
+            &path,
+            format!(
+                "{holder}\nsaddle\n{pid}\n{}\n2026-01-{day:02}T00:00:00Z\n{issue}\n-\n\n\n",
+                comm.trim()
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let first = "first-work-123";
+    let second = "second-work-456";
+    let mine = stamp(first, "proj-aaaa", 1);
+    let other = stamp(second, "proj-bbbb", 2);
+    let original = std::fs::read(&other).unwrap();
+    let note = |thread: &str, text: &str| {
+        hab.command(env!("CARGO_BIN_EXE_ljos"))
+            .env("WORK_THREAD_ID", thread)
+            .args(["note", text])
+            .output()
+            .unwrap()
+    };
+    for (thread, text, issue) in [
+        (first, "first message", "proj-aaaa"),
+        (second, "second message", "proj-bbbb"),
+    ] {
+        let out = note(thread, text);
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            hab.calls()
+                .lines()
+                .any(|line| line == format!("vissue note {issue} {text}")),
+            "{}",
+            hab.calls()
+        );
+    }
+    std::fs::remove_file(mine).unwrap();
+    let out = note(first, "after release");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(ljos_cli::NO_OPEN_SITTING),
+        "{out:?}"
+    );
+    assert_eq!(
+        hab.calls()
+            .lines()
+            .filter(|line| line.starts_with("vissue note "))
+            .count(),
+        2
+    );
+    assert_eq!(std::fs::read(other).unwrap(), original);
+}
+
 /// The same hold, and a first word that is an id. The note goes on that
 /// id, not on the hold.
 #[test]
