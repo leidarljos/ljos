@@ -18868,7 +18868,9 @@ fn wait_for_encoder(bound: std::time::Duration) -> bool {
     let mut misses = 0;
     loop {
         // A status that arrived cold is still loading, so the poll
-        // continues. A read that failed is a writer busy with the load,
+        // continues. A failed encode, `answering: false`, stops it, as in
+        // `encoder_poll_once`: waiting out the bound would not make it
+        // answer. A read that failed is a writer busy with the load,
         // which sheds it with a 408, or a quiet socket. It is asked again
         // inside the clock that is left, up to `STATUS_POLL_MISSES` times
         // in a row, so one shed read does not end the poll while the
@@ -18891,6 +18893,9 @@ fn wait_for_encoder(bound: std::time::Duration) -> bool {
                 note_encoder_answered(&status);
                 if encoder_has_answered(&status) {
                     return true;
+                }
+                if encoder_failed(&status) {
+                    return false;
                 }
                 misses = 0;
             }
@@ -80332,6 +80337,35 @@ mod tests {
                 "{page}"
             );
         }
+    }
+
+    /// A failed encode seen by the warm-up poll ends the poll at once, so
+    /// a cold search does not sit out `LJOS_SEARCH_WAIT` on an encoder that
+    /// will not answer, and the page stays a word page.
+    #[test]
+    fn a_failed_encode_ends_the_warm_up_poll() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, searches) = cold_then_failed_stub(WORDS_PAGE);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "3");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let started = std::time::Instant::now();
+        let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+        let took = started.elapsed();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(ranking.mode, "lexical");
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            took < std::time::Duration::from_millis(1500),
+            "the poll waited {took:?} on a failed encode"
+        );
     }
 
     /// A stale `answering: true` beside a stopped child is still loading

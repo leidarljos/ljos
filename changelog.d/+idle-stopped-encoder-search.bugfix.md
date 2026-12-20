@@ -12,7 +12,7 @@ Recall and `ljos_search` said memory is busy before.
 When a search returns word matches while the encoder starts, the
 command now searches again once status says the encoder answered.
 Only a true `answering` counts as an answer, so a failed encode stays
-a word page.
+a word page and ends the wait for the encoder.
 A status read that the writer sheds or lets time out is asked again, a
 few times, inside the clock that is left.
 A page that stays word-ranked after the encoder answered says the
