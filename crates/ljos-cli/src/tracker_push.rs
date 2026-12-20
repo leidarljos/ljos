@@ -1,9 +1,9 @@
 //! Push a tracker checkout without losing another seat's edits.
 //!
 //! Seats share one tracker. A later push is rejected as non-fast-forward.
-//! The push fetches and rebases with autostash. Edits outside the tracker
-//! are checked after that rebase and put back when git left them only in
-//! the stash. When that rebase stops on a conflict, issue org files are
+//! A push rebases with autostash only to integrate remote commits.
+//! Ljos checks edits outside the tracker and recovers those Git leaves
+//! in the stash. When the rebase stops on a conflict, issue org files are
 //! merged field by field. Atom logs are re-exported by the `ljos-atoms`
 //! driver, which writes this machine's log again rather than keeping
 //! either side. A file that still has two headings with one `:ID:` is
@@ -1766,6 +1766,19 @@ fn ensure_vault_now(dir: &Path, snap: Option<&VaultSnap>) -> VaultOutcome {
 }
 
 fn rebase_onto(dir: &Path, onto: &str) -> Result<(), String> {
+    // Even a no-op rebase with autostash can replace a file under an
+    // open editor. Only a settled checkout with no commits to integrate
+    // can omit the replay. The caller still folds and checks markers.
+    if git(dir, &["merge-base", "--is-ancestor", onto, "HEAD"])
+        .status
+        .success()
+        && replay_idle(dir)
+    {
+        let index = git(dir, &["ls-files", "--unmerged", "-z"]);
+        if index.status.success() && index.stdout.is_empty() {
+            return Ok(());
+        }
+    }
     let snap = vault_snap(dir)?;
     let stash_before = match &snap {
         Some(snap) => snap.stash_before.clone(),
@@ -3450,6 +3463,49 @@ mod tests {
     fn stash_hashes(dir: &std::path::Path) -> String {
         let list = git(dir, &["stash", "list", "--format=%H"]);
         String::from_utf8_lossy(&list.stdout).into_owned()
+    }
+
+    #[test]
+    fn direct_push_leaves_a_concurrent_writers_open_file_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _env = crate::test_env_lock();
+        let (_dir, work, _other) = diverging_pair();
+        let path = work.join("issues.org");
+        crate::write_file(&path, "committed\n").unwrap();
+        git_must(&work, &["commit", "-q", "-am", "ticket"]);
+        crate::write_file(&path, "in progress\n").unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let inode = handle.metadata().unwrap().ino();
+        publish_explicit(&work, "origin", "main").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "in progress\n");
+        let sent = git(&work, &["show", "origin/main:issues.org"]);
+        assert_eq!(sent.stdout, b"committed\n");
+        assert!(stash_hashes(&work).trim().is_empty());
+    }
+
+    #[test]
+    fn a_current_branch_preserves_both_versions_of_a_partly_staged_note() {
+        let _env = crate::test_env_lock();
+        let (_dir, work, _other) = diverging_pair();
+        let note = work.join("note.md");
+        crate::write_file(&note, "staged\n").unwrap();
+        git_must(&work, &["add", "note.md"]);
+        crate::write_file(&note, "editing\n").unwrap();
+        integrate_from(&work, "origin", "origin/main").unwrap();
+        assert_eq!(git(&work, &["show", ":note.md"]).stdout, b"staged\n");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "editing\n");
+        assert!(stash_hashes(&work).trim().is_empty());
+
+        crate::write_file(work.join("issues.org"), "<<<<<<< HEAD\n").unwrap();
+        let err = integrate_from(&work, "origin", "origin/main").unwrap_err();
+        assert!(
+            err.contains("issues.org still has conflict markers"),
+            "{err}"
+        );
+        assert_eq!(git(&work, &["show", ":note.md"]).stdout, b"staged\n");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "editing\n");
     }
 
     /// A remote edit on another line of a dirty vault file merges. The
