@@ -22,6 +22,8 @@ times out still says memory is busy.
 encoder loads, including a row that shares no query word.
 A dated `ljos_search` does the same, and its reading does not call
 those rows word matches.
+An empty `ljos_search` page while the encoder loads names the
+`ljos search` command to rerun, not the MCP server's own command.
 A new `ljos_search` or `ljos_recall` call starts with no failed encode
 from an earlier call on the same worker thread, so a shed status read
 does not report an earlier call's reason.

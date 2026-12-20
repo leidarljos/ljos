@@ -755,6 +755,11 @@ fn a_loading_child_with_time_left_names_loading_on_fast_ljos_search() {
             && !reading.contains("Matched by the memory search."),
         "{reading}"
     );
+    // The server's own arguments are not the search it ran.
+    assert!(
+        reading.contains("rerun `ljos search kiln`") && !reading.contains("rerun `ljos`"),
+        "{reading}"
+    );
 }
 
 /// Status is a failed encode until `shed` is set, then every read is the

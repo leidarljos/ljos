@@ -2923,9 +2923,9 @@ impl LjosServer {
                     ljos_cli::ranking_now()
                 };
                 if let Some(ranking) = seen {
-                    let line = ljos_cli::search_rank_for_person(&ljos_cli::search_rank_line(
-                        &ranking, &hits,
-                    ));
+                    let line = ljos_cli::search_rank_for_person(
+                        &ljos_cli::search_rank_line_with_rerun(&ranking, &hits, &again),
+                    );
                     let note = server.search_rank_note(&line);
                     // A missing encoder is named once. A failed encode or a
                     // loading child uses the same sentence `ljos search`

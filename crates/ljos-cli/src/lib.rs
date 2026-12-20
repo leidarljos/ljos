@@ -17338,6 +17338,14 @@ const ENCODER_FAILED_REASON: &str = "encoder failed";
 /// because the line is about the encoder and not about a match.
 #[must_use]
 pub fn search_rank_line(ranking: &Ranking, hits: &[Hit]) -> String {
+    search_rank_line_with_rerun(ranking, hits, &current_invocation())
+}
+
+/// [`search_rank_line`] with `rerun` as the command an empty page names
+/// while the encoder loads. The MCP server's own arguments are not the
+/// search it ran, so it passes the `ljos search` command for its query.
+#[must_use]
+pub fn search_rank_line_with_rerun(ranking: &Ranking, hits: &[Hit], rerun: &str) -> String {
     if hits.is_empty() {
         if ranking.mode == "lexical"
             && matches!(
@@ -17352,14 +17360,14 @@ pub fn search_rank_line(ranking: &Ranking, hits: &[Hit]) -> String {
                     | MEMORY_WARMING_REASON
             )
         {
-            return ranking_sentence(ranking, false);
+            return ranking_sentence(ranking, false, rerun);
         }
         return String::new();
     }
     if ranking.mode != "lexical" {
         return format!("{}\n", semantic_match_line(hits));
     }
-    ranking_sentence(ranking, true)
+    ranking_sentence(ranking, true, rerun)
 }
 
 /// Say on stderr how the rows about to be printed were ranked. A writer
@@ -17445,10 +17453,10 @@ fn semantic_match_line(hits: &[Hit]) -> &'static str {
 /// which knows whether rows were printed.
 #[must_use]
 pub fn ranking_line(ranking: &Ranking) -> String {
-    ranking_sentence(ranking, false)
+    ranking_sentence(ranking, false, &current_invocation())
 }
 
-fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
+fn ranking_sentence(ranking: &Ranking, shown: bool, rerun: &str) -> String {
     if ranking.mode != "lexical" {
         return format!("{NEUTRAL_MATCH_LINE}\n");
     }
@@ -17464,7 +17472,7 @@ fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
             | MEMORY_STARTING_REASON
             | MEMORY_WARMING_REASON
     ) {
-        return format!("{}\n", lexical_reason(ranking, shown));
+        return format!("{}\n", lexical_reason_with_rerun(ranking, shown, rerun));
     }
     // The pack answered and returned none of these rows. Words are how the
     // local snapshot is stored. The line says that, and does not ask for a
@@ -17485,6 +17493,11 @@ fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
 /// not failed: rows are word matches, and an empty page names the command
 /// to run again. A failed encode uses one sentence for both.
 fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
+    lexical_reason_with_rerun(ranking, shown, &current_invocation())
+}
+
+/// [`lexical_reason`] with `rerun` as the command an empty page names.
+fn lexical_reason_with_rerun(ranking: &Ranking, shown: bool, rerun: &str) -> String {
     if ranking.reason == ENCODER_LOADING_REASON {
         // A print-time read can fail once the clock is spent. The line then
         // keeps the failed encode this command already saw, including the
@@ -17501,9 +17514,9 @@ fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
             return word_match_line(status.as_ref(), answered);
         }
         if answered {
-            return encoder_ready_line(&current_invocation());
+            return encoder_ready_line(rerun);
         }
-        return encoder_loading_line(status.as_ref(), &current_invocation());
+        return encoder_loading_line(status.as_ref(), rerun);
     }
     if ranking.reason == ENCODER_FAILED_REASON {
         // This ranking was already classified, and that read stored the
