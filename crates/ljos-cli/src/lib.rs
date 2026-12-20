@@ -16392,14 +16392,28 @@ pub fn recorded_sitting() -> Option<String> {
     held_from_records(&conversation_holders())
 }
 
-/// The names this conversation's claims can be held under: the holders
-/// the runner records above this process name, then [`holder_name`].
+/// A process can serve several threads. When the holder tag identifies
+/// the caller and the hold has no conversation line, neither the shared
+/// PID nor its seat record can identify the caller's ticket. Delegated
+/// calls still need the chain to find their parent's sitting.
+fn sitting_ancestry() -> Vec<(u32, String)> {
+    if cursor_conversation().is_none()
+        && runner_session_id().is_some_and(|id| {
+            !subagent_id(&id) && holder_name() == holder_for_session(&seat_name(), &id)
+        })
+    {
+        return Vec::new();
+    }
+    own_ancestry()
+}
+
+/// The names this conversation's claims can be held under.
 fn conversation_holders() -> Vec<String> {
     // The record the runner's own server left names the holder its claims
     // were made under. A hook's environment can carry session variables
     // the server's did not, which hash to another holder that holds
     // nothing, so the record is asked first.
-    let mut holders: Vec<String> = runner_record_holders(&own_ancestry());
+    let mut holders = runner_record_holders(&sitting_ancestry());
     let own = holder_name();
     if !holders.contains(&own) {
         holders.push(own);
@@ -49049,7 +49063,7 @@ fn graph_scope_of(dir: Option<&str>) -> String {
 fn held_from_records(holders: &[String]) -> Option<String> {
     let seat = seat_name();
     let graph = claim_graph_scope();
-    held_from_records_in(holders, &runtime_dir(), &own_ancestry(), &seat, &graph)
+    held_from_records_in(holders, &runtime_dir(), &sitting_ancestry(), &seat, &graph)
 }
 
 /// [`held_from_records`] over one directory and one chain of ancestors. A
@@ -49148,7 +49162,8 @@ pub fn live_held_issues() -> Vec<(String, Hold)> {
         }
         return records_in(&holders, &dir, &chain, &seat, &graph, &hold_alive);
     }
-    let mut holders: Vec<String> = runner_record_holders(&own_ancestry());
+    let chain = sitting_ancestry();
+    let mut holders = runner_record_holders(&chain);
     let own = holder_name();
     if !holders.contains(&own) {
         holders.push(own);
@@ -49156,7 +49171,7 @@ pub fn live_held_issues() -> Vec<(String, Hold)> {
     records_in(
         &holders,
         &runtime_dir(),
-        &own_ancestry(),
+        &chain,
         &seat_name(),
         &claim_graph_scope(),
         &hold_alive,
