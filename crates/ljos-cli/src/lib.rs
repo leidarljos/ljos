@@ -42244,7 +42244,7 @@ fn host_oom_warning(kernel: &str, count: u64, servers: &str) -> String {
     let noun = if count == 1 { "kill" } else { "kills" };
     format!(
         "{kernel}, {servers}. The kernel recorded {count} OOM {noun} since boot. \
-         The counter has no timestamps, so run `journalctl -k -b` to see when memory ran out."
+         The counter has no timestamps, so run `journalctl -k -b`."
     )
 }
 
