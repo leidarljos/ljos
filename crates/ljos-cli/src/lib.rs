@@ -86102,9 +86102,15 @@ mod tests {
     #[test]
     fn a_host_warning_names_one_command_without_guessing_the_kill_time() {
         let _env_read = crate::test_env_read_lock();
-        for (n, text) in [(1, "1 OOM kill since boot"), (12, "12 OOM kills since boot")] {
+        for (n, text) in [
+            (1, "1 OOM kill since boot"),
+            (12, "12 OOM kills since boot"),
+        ] {
             let row = super::host_oom_warning("6.12", n, "2 ljos-mcp, 70 MB resident");
-            assert!(row.starts_with("6.12, 2 ljos-mcp, 70 MB resident."), "{row}");
+            assert!(
+                row.starts_with("6.12, 2 ljos-mcp, 70 MB resident."),
+                "{row}"
+            );
             assert!(row.contains(text), "{row}");
             assert_eq!(row.matches("so run ").count(), 1, "{row}");
             assert!(row.contains("so run `journalctl -k -b`"), "{row}");
