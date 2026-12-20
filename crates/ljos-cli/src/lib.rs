@@ -42231,15 +42231,21 @@ fn host_row() -> Habitat {
         state: if n == 0 {
             format!("{kernel}; no OOM kills since boot; {mcp}")
         } else if recent {
-            format!(
-                "{kernel}; {n} OOM kills since boot, the last within a day (/proc/vmstat oom_kill); \
-                 {mcp}; the kernel is killing processes, read `journalctl -k -b` before the load"
-            )
+            host_oom_warning(&kernel, n, &mcp)
         } else {
             format!("{kernel}; {n} OOM kills since boot, none in the last day; {mcp}")
         },
         ok: !recent,
     }
+}
+
+/// A first sample of the kernel counter cannot date the most recent kill.
+fn host_oom_warning(kernel: &str, count: u64, servers: &str) -> String {
+    let noun = if count == 1 { "kill" } else { "kills" };
+    format!(
+        "{kernel}, {servers}. The kernel recorded {count} OOM {noun} since boot. \
+         The counter has no timestamps, so run `journalctl -k -b` to see when memory ran out."
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -86091,6 +86097,19 @@ mod tests {
         assert!(super::record_for(&ours, &shell, "t".into()).is_some());
         // A record from before the ids line is taken as it stands.
         assert!(super::record_for("acme-cli\nsess-old\n", &mine, "t".into()).is_some());
+    }
+
+    #[test]
+    fn a_host_warning_names_one_command_without_guessing_the_kill_time() {
+        let _env_read = crate::test_env_read_lock();
+        for (n, text) in [(1, "1 OOM kill since boot"), (12, "12 OOM kills since boot")] {
+            let row = super::host_oom_warning("6.12", n, "2 ljos-mcp, 70 MB resident");
+            assert!(row.starts_with("6.12, 2 ljos-mcp, 70 MB resident."), "{row}");
+            assert!(row.contains(text), "{row}");
+            assert_eq!(row.matches("so run ").count(), 1, "{row}");
+            assert!(row.contains("so run `journalctl -k -b`"), "{row}");
+            assert!(!row.contains("within a day"), "{row}");
+        }
     }
 
     #[test]
