@@ -835,7 +835,9 @@ When search still has no meaning rank it uses word search over the listing
 a hook last kept on this machine and prints one line on stderr:
 `` Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`. ``
 A writer that has not opened, or is not running, gets the same sentence with
-`starting` or `not running`. A recall and a sitting print it once.
+`starting` or `not running`. A cold encoder, including one packsetd stopped
+while idle, gets `LJOS_SEARCH_WAIT` seconds on top of the 3 s warm cap, and a
+timeout there says `warming up`. A recall and a sitting print it once.
 When no words match on a busy writer, the command exits 1.
 A tracker write does not spend that wait.
 A sitting prints that listing and its recall before the review sweep.

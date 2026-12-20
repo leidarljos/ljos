@@ -1425,7 +1425,11 @@ enum Cmd {
     /// ranks by words and prints the `busy` line. When no words match on a
     /// busy pack, the command exits 1.
     /// A warm `/v1/search` waits at most 3 seconds, or `LJOS_SEARCH_BUSY_WAIT` when that is a longer whole number of seconds.
-    /// The word fallback also runs when packsetd sheds the read, or when `/v1/search` exceeds `LJOS_SEARCH_BUSY_WAIT` or that 3 second warm budget, whichever is longer.
+    /// The word fallback also runs when packsetd sheds the read, or when a warm `/v1/search`
+    /// exceeds `LJOS_SEARCH_BUSY_WAIT` or that 3 second warm budget, whichever is longer.
+    /// A cold encoder, including one packsetd stopped while idle, gets `LJOS_SEARCH_WAIT`
+    /// seconds on top of the warm budget. When that runs out, the stderr line says
+    /// `Memory is warming up` and not `Memory is busy`.
     /// Set `LJOS_SEARCH_BUSY_WAIT` to a larger whole number of seconds to wait longer.
     /// `PACKSET_EMBED_QUERY_WAIT_MS` sets how long a search on packsetd waits for its
     /// embed encoder; that setting is in packset 0.20.0 and later.

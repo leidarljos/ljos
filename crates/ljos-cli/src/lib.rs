@@ -14250,19 +14250,33 @@ pub fn admits_local(h: &Hit, s: DenseSignal, cue: &str, best: f64) -> bool {
 ///
 /// # Errors
 ///
-/// The fallback search's error.
+/// The fallback search's error. A search that asked for the cold budget
+/// and still timed out is [`is_encoder_warming`], so the caller says the
+/// memory is warming up and does not report a busy pack.
 pub fn search_with_signals(cue: &str, limit: u32) -> Result<Vec<(Hit, DenseSignal)>> {
     let raw = (|| -> Result<Option<Vec<(Hit, DenseSignal)>>> {
         let client = match pack() {
             Ok(client) => client,
             Err(_) => return Ok(None),
         };
-        let ms = std::env::var("PACKSET_TIMEOUT_MS")
+        let env_ms = std::env::var("PACKSET_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .unwrap_or(HOOK_RERANK_BUDGET_MS);
-        let timeout = std::time::Duration::from_millis(ms);
+            .filter(|ms| *ms > 0);
+        let mut cold = false;
+        let timeout = match env_ms {
+            Some(ms) => std::time::Duration::from_millis(ms),
+            None if std::env::var_os("LJOS_IN_HOOK").is_none() => {
+                let status = read_encoder_status();
+                if status.as_ref().is_some_and(encoder_cold) {
+                    cold = true;
+                    cold_request_budget(status.as_ref())
+                } else {
+                    std::time::Duration::from_millis(HOOK_RERANK_BUDGET_MS)
+                }
+            }
+            None => std::time::Duration::from_millis(HOOK_RERANK_BUDGET_MS),
+        };
         // A 401 or 403 is the writer's answer. Falling through to another
         // search hides it behind an empty page, and the model never sees
         // the command that fixes the token.
@@ -14273,6 +14287,7 @@ pub fn search_with_signals(cue: &str, limit: u32) -> Result<Vec<(Hit, DenseSigna
             {
                 return Err(err);
             }
+            Err(err) if cold && cold_search_exhausted(&err) => return Err(encoder_warming_err()),
             Err(_) => return Ok(None),
         };
         let found: Option<Vec<(Hit, DenseSignal)>> = body["hits"].as_array().and_then(|hits| {
@@ -17059,17 +17074,44 @@ const ENCODER_WARMING_KEY: &str = "encoder-warming";
 /// How long one warm-up stands before another may start.
 const ENCODER_WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Whether the pack's encoder has not answered since packsetd started: it is
-/// on, its binary is there, and no dense call came back yet. A search then
-/// waits for the model to load, and on a new machine for its download. A
-/// status without the `answering` field, from an older packsetd, says nothing
-/// about it, and is not cold.
+/// Whether status says the encoder child is stopped, idle-reaped, or loading.
+///
+/// packsetd 0.17.4 through 0.20.0 report an idle stop by clearing
+/// `answering` to null, and send none of `running`, `idle_stopped`, or
+/// `state`. Those three are read for a later writer that names its child.
+/// Such a writer is cold on those words even when a stale `answering`
+/// value is still true.
+fn encoder_stopped(status: &Value) -> bool {
+    let embedder = &status["embedder"];
+    embedder["running"].as_bool() == Some(false)
+        || embedder["idle_stopped"].as_bool() == Some(true)
+        || embedder["state"].as_str().is_some_and(|state| {
+            matches!(
+                state.to_ascii_lowercase().as_str(),
+                "stopped" | "idle" | "cold" | "starting" | "loading"
+            )
+        })
+        || encoder_actively_loading(status)
+}
+
+/// Whether the pack's encoder is cold.
+///
+/// It is on, its binary is there, and it is not answering. That covers a
+/// writer that has not had a dense answer yet and one whose encoder child
+/// was stopped after idle. A failed encoder (`answering` false) is not
+/// cold: the next search will not start it. A status without `answering`,
+/// from an older packsetd, is not cold unless it explicitly says the child
+/// is stopped.
 #[must_use]
 pub fn encoder_cold(status: &Value) -> bool {
     let embedder = &status["embedder"];
-    !encoder_binary_missing(status)
-        && embedder["available"].as_bool().unwrap_or(false)
-        && embedder.get("answering").is_some_and(Value::is_null)
+    if encoder_binary_missing(status)
+        || !embedder["available"].as_bool().unwrap_or(false)
+        || embedder["answering"].as_bool() == Some(false)
+    {
+        return false;
+    }
+    embedder.get("answering").is_some_and(Value::is_null) || encoder_stopped(status)
 }
 
 /// Whether status explicitly says there is no encoder program to start.
@@ -17129,12 +17171,16 @@ pub fn warm_command(exe: &Path) -> std::process::Command {
     command
 }
 
-/// Whether status says the encoder has answered at least once. A missing
-/// `answering` field is an older packsetd and is not an answer.
+/// Whether status says the encoder has answered at least once and its
+/// child is not stopped or loading.
+///
+/// Only a true `answering` is an answer. A missing field is an older
+/// packsetd. A null one is a child that has not answered, or that an idle
+/// stop dropped. A false one is a failed encode, as [`encoder_failed`]
+/// reads it. A true `answering` beside a stopped or loading child, as
+/// [`encoder_stopped`] reads it, is not an answer either.
 fn encoder_has_answered(status: &Value) -> bool {
-    status["embedder"]
-        .get("answering")
-        .is_some_and(|value| !value.is_null())
+    !encoder_stopped(status) && status["embedder"]["answering"].as_bool() == Some(true)
 }
 
 /// The command that drops a writer whose encoder child has died and starts
@@ -17238,6 +17284,7 @@ pub fn search_rank_line(ranking: &Ranking, hits: &[Hit]) -> String {
                     | PACK_OFF_REASON
                     | MEMORY_SEARCH_BUSY_REASON
                     | MEMORY_STARTING_REASON
+                    | MEMORY_WARMING_REASON
             )
         {
             return ranking_sentence(ranking, false);
@@ -17350,6 +17397,7 @@ fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
             | PACK_OFF_REASON
             | MEMORY_SEARCH_BUSY_REASON
             | MEMORY_STARTING_REASON
+            | MEMORY_WARMING_REASON
     ) {
         return format!("{}\n", lexical_reason(ranking, shown));
     }
@@ -17372,9 +17420,16 @@ fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
 /// word matches, and an empty page names the command to run again.
 fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
     if ranking.reason == ENCODER_LOADING_REASON {
+        // The read can fail once the clock is spent. The line then follows
+        // the latest status this command saw, so an encoder that answered
+        // is not reported as still loading.
         let status = read_encoder_status();
+        let answered = latest_encoder_answered();
         if shown {
-            return word_match_while_loading(status.as_ref());
+            return word_match_line(status.as_ref(), answered);
+        }
+        if answered {
+            return encoder_ready_line(&current_invocation());
         }
         return encoder_loading_line(status.as_ref(), &current_invocation());
     }
@@ -17429,6 +17484,10 @@ pub fn busy_fallback_reading(wait_secs: u64) -> String {
 /// The ranking reason when the pack has not opened and the warm-up budget
 /// ran out. The line is [`degraded::STARTING_LINE`].
 pub const MEMORY_STARTING_REASON: &str = "memory is still starting";
+
+/// The ranking reason when a cold encoder search still times out.
+/// The line is [`degraded::WARMING_LINE`].
+pub const MEMORY_WARMING_REASON: &str = "memory is warming up";
 
 fn pack_off_search_line(shown: bool) -> String {
     let what = if shown {
@@ -17664,6 +17723,12 @@ pub fn encoder_retry_secs(status: Option<&Value>) -> Option<u64> {
 pub const WORD_MATCH_WHILE_LOADING: &str =
     "These are word matches; the encoder has not answered yet.";
 
+/// What a search prints when it shows word-ranked rows from before the
+/// encoder answered, and status now says the encoder has answered. The
+/// rows are the early page, so the line says to search again.
+pub const WORD_MATCH_AFTER_LOADING: &str =
+    "These are word matches; the encoder is ready now, so search again.";
+
 fn encoder_actively_loading(status: &Value) -> bool {
     let embedder = &status["embedder"];
     embedder["loading"].as_bool() == Some(true)
@@ -17674,8 +17739,20 @@ fn encoder_actively_loading(status: &Value) -> bool {
 }
 
 /// What a search prints when it shows rows while the encoder is cold.
+///
+/// Status that already says the encoder answered reads
+/// [`WORD_MATCH_AFTER_LOADING`], so the line is not stale.
 #[must_use]
 pub fn word_match_while_loading(status: Option<&Value>) -> String {
+    word_match_line(status, false)
+}
+
+/// [`word_match_while_loading`], with `answered` set when a status read
+/// earlier in the command already said the encoder answered.
+fn word_match_line(status: Option<&Value>, answered: bool) -> String {
+    if answered || status.is_some_and(encoder_has_answered) {
+        return WORD_MATCH_AFTER_LOADING.to_string();
+    }
     if let Some(secs) = encoder_retry_secs(status) {
         return format!("These are word matches; the encoder is loading (about {secs} s left).");
     }
@@ -17694,12 +17771,21 @@ pub fn word_match_while_loading(status: Option<&Value>) -> String {
 /// that command.
 #[must_use]
 pub fn encoder_loading_line(status: Option<&Value>, rerun: &str) -> String {
+    if status.is_some_and(encoder_has_answered) {
+        return encoder_ready_line(rerun);
+    }
     match encoder_retry_secs(status) {
         Some(secs) => {
             format!("The encoder is loading and is ready in about {secs} s, so rerun `{rerun}`.")
         }
         None => format!("The encoder is loading, so rerun `{rerun}` when it is ready."),
     }
+}
+
+/// What an empty page prints once the encoder has answered: the command
+/// to run again, with no claim that the encoder is loading.
+fn encoder_ready_line(rerun: &str) -> String {
+    format!("The encoder is ready now, so rerun `{rerun}`.")
 }
 
 fn encoder_failed_search_line(reason: &str) -> String {
@@ -17757,6 +17843,35 @@ impl std::error::Error for PackStarting {}
 
 pub(crate) fn starting_transport_error() -> packset_client::Error {
     packset_client::Error::Io(std::io::Error::other(PackStarting))
+}
+
+/// A cold encoder search that used its warm-up budget and still timed out.
+/// The type is the signal. The display text is [`degraded::WARMING_LINE`].
+#[derive(Debug)]
+struct EncoderWarming;
+
+impl std::fmt::Display for EncoderWarming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(degraded::WARMING_LINE)
+    }
+}
+
+impl std::error::Error for EncoderWarming {}
+
+pub(crate) fn encoder_warming_err() -> anyhow::Error {
+    anyhow::Error::new(EncoderWarming)
+}
+
+/// Whether `err` is a cold encoder search that still timed out.
+#[must_use]
+pub fn is_encoder_warming(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<EncoderWarming>().is_some())
+}
+
+/// Whether a cold encoder search ended in a timeout, a shed, or a deadline.
+fn cold_search_exhausted(err: &anyhow::Error) -> bool {
+    is_pack_busy(err) || is_deadline_miss(err) || is_reported_busy(err) || is_read_shed(err)
 }
 
 /// Whether `err` is a pack that has not opened.
@@ -18093,9 +18208,11 @@ pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
 
 fn search_hits_settled(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     SEARCH_WAITED_MS.with(|cell| cell.set(0));
+    ENCODER_LATEST.with(|cell| cell.set(None));
     let _ = search_call::left();
-    if read_encoder_status().as_ref().is_some_and(encoder_cold) {
-        return search_after_warmup(query, limit);
+    let status = read_encoder_status();
+    if status.as_ref().is_some_and(encoder_cold) {
+        return search_after_warmup(query, limit, status.as_ref());
     }
     match search_direct_retry(query, limit) {
         Ok(hits) => {
@@ -18109,36 +18226,61 @@ fn search_hits_settled(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     }
 }
 
-/// The first search starts a stopped encoder and is ranked by words.
-/// Once the encoder has answered, one more search is the semantic one.
-/// The wait is [`search_wait`], and it leaves two seconds of the clock
-/// for that second search.
+/// Socket budget for one search while the encoder is cold or idle-stopped.
+///
+/// [`search_budget`] already grants [`search_wait`] plus the warm budget.
+/// The socket used to ignore that and stop at 3 s, so the first search
+/// after an idle stop timed out while the encoder child was respawning.
+fn cold_request_budget(status: Option<&Value>) -> std::time::Duration {
+    let warm = warm_search_budget();
+    let cold = search_wait().saturating_add(warm).max(warm);
+    let budget = match warmup_bound(status) {
+        Some(bound) => cold.max(bound.saturating_add(warm)),
+        None => cold,
+    };
+    budget
+        .min(search_call::left())
+        .max(std::time::Duration::from_millis(50))
+}
+
+/// The first search starts a stopped encoder and may use the cold budget.
+/// A hit that carries an encoder cosine is the semantic answer only once
+/// status says the encoder has answered. A cosine while status is still
+/// cold is the loading page. Otherwise the wait is [`search_wait`],
+/// leaving two seconds for a second search once the encoder has answered.
+/// When that leaves no time to wait, status is still read once, so an
+/// encoder that answered during the first search gets the second search.
 ///
 /// A status that names a remaining time inside [`search_warmup_wait`]
 /// takes [`search_after_bounded_wait`] and does not add this wait on top.
-fn search_after_warmup(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
-    let status = read_encoder_status();
-    if let Some(bound) = warmup_bound(status.as_ref()) {
+fn search_after_warmup(
+    query: &str,
+    limit: u32,
+    status: Option<&Value>,
+) -> Result<(Vec<Hit>, Ranking)> {
+    if let Some(bound) = warmup_bound(status) {
         return search_after_bounded_wait(query, limit, bound);
     }
-    // A pack that accepted and did not answer has already spent its
-    // request. Waiting out the encoder on top of that is a second timeout.
-    let first = match search_direct_retry(query, limit) {
-        Err(err) if is_pack_busy(&err) || is_deadline_miss(&err) || is_reported_busy(&err) => {
-            return Err(err);
+    let cold_budget = cold_request_budget(status);
+    // A request that already ran out of time is not asked again on top of
+    // that timeout. While the encoder is the reason, the line says warming
+    // up. A lexical answer stays, and a later search is the semantic one.
+    let first = match search_direct_retry_with_budget(query, limit, cold_budget) {
+        Ok(hits)
+            if carries_cosine(&hits)
+                && read_encoder_status().is_some_and(|status| encoder_has_answered(&status)) =>
+        {
+            return Ok((hits, semantic_ranking()));
         }
+        Err(err) if cold_search_exhausted(&err) => return Err(encoder_warming_err()),
         other => other,
     };
     let reserve = std::time::Duration::from_secs(2);
     let left = pack_link::clock_left().unwrap_or(search_wait().saturating_add(reserve));
     let wait = search_wait().min(left.saturating_sub(reserve));
-    let warm = if wait.is_zero() {
-        false
-    } else {
-        wait_for_encoder(wait)
-    };
+    let warm = wait_for_encoder(wait);
     if warm {
-        match search_direct_retry(query, limit) {
+        match search_direct_retry_with_budget(query, limit, cold_budget) {
             Ok(hits) => return Ok((hits, semantic_ranking())),
             Err(err) if !search_can_fall_back(&err) => return Err(err),
             Err(_) => {}
@@ -18219,7 +18361,10 @@ fn encoder_poll_once(left: std::time::Duration) -> EncoderPoll {
     let Some(status) = status else {
         return EncoderPoll::Loading;
     };
-    if status["embedder"]["answering"].as_bool() == Some(true) {
+    note_encoder_answered(&status);
+    // A stale `answering: true` left beside a stopped child is still cold.
+    // `answering: false` is a failed encode, which is not ready.
+    if status["embedder"]["answering"].as_bool() == Some(true) && !encoder_stopped(&status) {
         return EncoderPoll::Ready;
     }
     if encoder_failed(&status) || !encoder_cold(&status) {
@@ -18281,16 +18426,25 @@ fn search_after_bounded_wait(
     }
     match search_direct_retry(query, limit) {
         Ok(hits) => Ok((hits, lexical_ranking(ENCODER_LOADING_REASON))),
+        Err(err) if cold_search_exhausted(&err) => Err(encoder_warming_err()),
         Err(err) => Err(err),
     }
 }
 
 fn search_direct_retry(query: &str, limit: u32) -> Result<Vec<Hit>> {
+    search_direct_retry_with_budget(query, limit, warm_search_budget())
+}
+
+fn search_direct_retry_with_budget(
+    query: &str,
+    limit: u32,
+    request_budget: std::time::Duration,
+) -> Result<Vec<Hit>> {
     let wait_budget = search_busy_wait();
     let started = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(80);
     loop {
-        match search_direct(query, limit) {
+        match search_direct_with_budget(query, limit, request_budget) {
             Ok(hits) => return Ok(hits),
             Err(err)
                 if is_pack_busy(&err)
@@ -18327,7 +18481,11 @@ fn opening_search_err(err: packset_client::Error) -> anyhow::Error {
     }
 }
 
-fn search_direct(query: &str, limit: u32) -> Result<Vec<Hit>> {
+fn search_direct_with_budget(
+    query: &str,
+    limit: u32,
+    request_budget: std::time::Duration,
+) -> Result<Vec<Hit>> {
     let client = pack()?;
     if seat_has_no_token(&client) {
         if let Err(err) = client.health() {
@@ -18337,13 +18495,12 @@ fn search_direct(query: &str, limit: u32) -> Result<Vec<Hit>> {
             }
         }
     }
-    // One request stays inside the warm search budget even when the
-    // command clock is longer. A longer `LJOS_SEARCH_BUSY_WAIT` widens
-    // that budget. A silent accept does not hold the whole clock.
-    let warm = warm_search_budget();
+    // A warm search stays inside the warm budget. A cold encoder search
+    // passes the cold budget, so the first search after an idle stop can
+    // finish inside the command clock instead of the 3 s warm cap.
     let timeout = pack_link::clock_left()
-        .unwrap_or(warm)
-        .min(warm)
+        .unwrap_or(request_budget)
+        .min(request_budget)
         .max(std::time::Duration::from_millis(50));
     let workspace = client.workspace();
     let limit_s = limit.to_string();
@@ -18631,9 +18788,27 @@ fn forget_encoder_restart(status: &Value) {
     }
 }
 
+thread_local! {
+    /// What the latest `/v1/status` read in this command said about the
+    /// encoder. `None` until a read arrives. A read that fails leaves it
+    /// alone, so the line printed at the end follows the latest status the
+    /// command knows, not a read the spent clock cut short.
+    static ENCODER_LATEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_encoder_answered(status: &Value) {
+    let answered = encoder_has_answered(status);
+    ENCODER_LATEST.with(|cell| cell.set(Some(answered)));
+}
+
+fn latest_encoder_answered() -> bool {
+    ENCODER_LATEST.with(|cell| cell.get()) == Some(true)
+}
+
 fn read_encoder_status() -> Option<Value> {
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
+    note_encoder_answered(&status);
     Some(status)
 }
 
@@ -18690,30 +18865,69 @@ fn restart_dead_encoder_now() {}
 /// the model load. The caller has already listed them.
 fn wait_for_encoder(bound: std::time::Duration) -> bool {
     let started = std::time::Instant::now();
+    let mut misses = 0;
     loop {
-        // A missing status is a pack that did not answer. Polling it for
-        // the rest of the bound would sit out a quiet socket. A status
-        // that arrived cold is still loading, so the poll continues.
-        let status = with_pack_timeout(200, || {
+        // A status that arrived cold is still loading, so the poll
+        // continues. A read that failed is a writer busy with the load,
+        // which sheds it with a 408, or a quiet socket. It is asked again
+        // inside the clock that is left, up to `STATUS_POLL_MISSES` times
+        // in a row, so one shed read does not end the poll while the
+        // encoder may already have answered.
+        let read_ms = pack_link::clock_left().map_or(STATUS_POLL_READ_MS, |left| {
+            let reserve = std::time::Duration::from_millis(STATUS_POLL_RESERVE_MS);
+            let spare = left.saturating_sub(reserve);
+            u64::try_from(spare.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(STATUS_POLL_READ_MS)
+        });
+        if read_ms == 0 {
+            return false;
+        }
+        let status = with_pack_timeout(read_ms, || {
             pack().ok().and_then(|client| client.status(None).ok())
         });
-        let Some(status) = status else {
+        match status {
+            Some(status) => {
+                note_encoder_answered(&status);
+                if encoder_has_answered(&status) {
+                    return true;
+                }
+                misses = 0;
+            }
+            None => {
+                misses += 1;
+                if misses >= STATUS_POLL_MISSES {
+                    return false;
+                }
+            }
+        }
+        if side_remaining_ms() == Some(0) {
             return false;
+        }
+        let pause = if misses == 0 {
+            if started.elapsed() >= bound {
+                return false;
+            }
+            std::time::Duration::from_millis(40).min(bound.saturating_sub(started.elapsed()))
+        } else {
+            std::time::Duration::from_millis(50)
         };
-        if encoder_has_answered(&status) {
-            return true;
-        }
-        if started.elapsed() >= bound || side_remaining_ms() == Some(0) {
-            return false;
-        }
-        let pause =
-            std::time::Duration::from_millis(40).min(bound.saturating_sub(started.elapsed()));
         if pause.is_zero() {
             return false;
         }
         std::thread::sleep(pause);
     }
 }
+
+/// Longest one status read waits in [`wait_for_encoder`]. A writer that is
+/// busy loading the model can shed a shorter read with a 408.
+const STATUS_POLL_READ_MS: u64 = 500;
+
+/// Failed status reads in a row that end [`wait_for_encoder`].
+const STATUS_POLL_MISSES: u32 = 3;
+
+/// Command clock a status read leaves for the search that follows it.
+const STATUS_POLL_RESERVE_MS: u64 = 100;
 
 /// How long an encoder that answered warm is taken as warm for the
 /// ordering of a prompt's recall. The status call still runs each prompt.
@@ -23433,7 +23647,7 @@ fn wake_writer() {
             clear_health_fails();
         }
         Err(err) => match degraded::of_error(&err) {
-            Some(degraded::State::Busy | degraded::State::Starting) => {}
+            Some(degraded::State::Busy | degraded::State::Starting | degraded::State::Warming) => {}
             Some(degraded::State::Down) => {
                 clear_health_fails();
                 let _ = ensure_writer();
@@ -24049,10 +24263,15 @@ pub fn is_deadline_miss(err: &anyhow::Error) -> bool {
 }
 
 /// The pack answered and will not take another blind try: it shed the
-/// call, or the deadline passed.
+/// call, the deadline passed, or a cold encoder search used its warm-up
+/// budget and timed out.
 #[must_use]
 pub fn pack_settled(err: &anyhow::Error) -> bool {
-    is_pack_busy(err) || is_read_shed(err) || is_write_shed(err) || is_deadline_miss(err)
+    is_pack_busy(err)
+        || is_read_shed(err)
+        || is_write_shed(err)
+        || is_deadline_miss(err)
+        || is_encoder_warming(err)
 }
 
 fn timeout_cause(cause: &(dyn std::error::Error + 'static)) -> bool {
@@ -24918,7 +25137,11 @@ fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
             if writer_busy(&err)
                 || matches!(
                     degraded::of_error(&err),
-                    Some(degraded::State::Busy | degraded::State::Starting)
+                    Some(
+                        degraded::State::Busy
+                            | degraded::State::Starting
+                            | degraded::State::Warming
+                    )
                 ) =>
         {
             Err(err)
@@ -41136,7 +41359,11 @@ fn doctor_seat_at(registry_lookup: Option<bool>) -> Vec<Habitat> {
                         if is_read_shed(&e)
                             || matches!(
                                 degraded::of_error(&e),
-                                Some(degraded::State::Busy | degraded::State::Starting)
+                                Some(
+                                    degraded::State::Busy
+                                        | degraded::State::Starting
+                                        | degraded::State::Warming
+                                )
                             )
                             || (writer_slow(&e)
                                 && degraded::of_error(&e) != Some(degraded::State::Down)) =>
@@ -49900,6 +50127,9 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
     let mut degraded_state: Option<degraded::State> = None;
     let mut ask = |what: &dyn Fn() -> Result<Vec<Hit>>| -> Result<Vec<Hit>> {
         match what() {
+            // A cold encoder that timed out keeps its own state, so the
+            // page says warming up and not busy.
+            Err(err) if is_encoder_warming(&err) => Err(err),
             Err(err) if is_memory_starting(&err) || is_reported_busy(&err) => Err(err),
             Err(err) if is_deadline_miss(&err) || is_read_shed(&err) => Err(err),
             // Busy stays busy and does not start a writer. Down falls
@@ -49937,7 +50167,11 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
             if person
                 && matches!(
                     degraded::of_error(&err),
-                    Some(degraded::State::Starting | degraded::State::Busy)
+                    Some(
+                        degraded::State::Starting
+                            | degraded::State::Warming
+                            | degraded::State::Busy
+                    )
                 ) =>
         {
             degraded_state = degraded::of_error(&err);
@@ -54386,20 +54620,27 @@ fn claim_waits(err: &anyhow::Error) -> bool {
         || text.contains("nothing was claimed")
 }
 
-/// Whether `err` is the memory pack or its encoder not answering.
-/// A bad query is not this.
+/// Whether `err` is the memory pack or its encoder unavailable or timed out.
+///
+/// An unrelated error that merely mentions `packset`, the port, or
+/// `encoder` is not this, so the command reports what failed.
 #[must_use]
 pub fn pack_memory_down(err: &anyhow::Error) -> bool {
-    if is_pack_busy(err) {
+    if is_pack_busy(err)
+        || is_read_shed(err)
+        || is_reported_busy(err)
+        || is_deadline_miss(err)
+        || pack_unreachable(err)
+    {
         return true;
     }
-    let text = format!("{err:#}");
+    let text = format!("{err:#}").to_ascii_lowercase();
     text.contains("connection refused")
         || text.contains("closed the socket")
-        || text.contains("packset")
-        || text.contains(&format!(":{PACK_DEFAULT_PORT}"))
-        || text.contains("encoder")
         || text.contains("memory-unavailable")
+        || text.contains("packsetd is not running")
+        || text.contains("packsetd did not answer")
+        || text.contains("the encoder is down")
 }
 
 /// The file that remembers a claim the sitting could not stamp.
@@ -79457,6 +79698,925 @@ mod tests {
             search_budget(),
             std::time::Duration::from_secs(60),
             "default call deadline"
+        );
+    }
+
+    /// An idle-stopped encoder reports `answering: null` and `running: false`.
+    /// Its first search can take more than 3 s while the child respawns.
+    /// `search_hits` uses the cold budget instead of the 3 s warm cap.
+    #[test]
+    fn idle_stopped_encoder_search_waits_past_three_seconds() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let warmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&warmed);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (200, WARM_STATUS.to_string());
+                }
+                let stopped = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":null,"running":false,"#,
+                    r#""state":"stopped"}}"#,
+                );
+                return (200, stopped.to_string());
+            }
+            if path == "/v1/search" {
+                std::thread::sleep(std::time::Duration::from_millis(3300));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let body = concat!(
+                    r#"{"hits":[{"id":"a1","text":"idle stop recovery","#,
+                    r#""score":0.9,"kind":"lesson","dense_rank":1,"cosine":0.82}]}"#,
+                );
+                return (200, body.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+        let budget = search_budget();
+        assert_eq!(budget, std::time::Duration::from_secs(6));
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) =
+            search_hits("idle stop recovery", 5).expect("cold search waits past 3 s");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(ranking.mode, "semantic");
+    }
+
+    /// A word page returned while the encoder wakes is not labeled semantic.
+    /// The search that follows, once the encoder has answered, is.
+    #[test]
+    fn lexical_page_during_idle_stop_is_not_labeled_semantic() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flag = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return (200, WARM_STATUS.to_string());
+                }
+                let stopped = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":null,"running":false}}"#,
+                );
+                return (200, stopped.to_string());
+            }
+            if path == "/v1/search" {
+                let seen = flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if seen == 0 {
+                    let body = concat!(
+                        r#"{"hits":[{"id":"words","text":"idle stop words","#,
+                        r#""score":0.4,"kind":"lesson"}]}"#,
+                    );
+                    return (200, body.to_string());
+                }
+                let body = concat!(
+                    r#"{"hits":[{"id":"dense","text":"idle stop meaning","#,
+                    r#""score":0.9,"kind":"lesson","dense_rank":1,"cosine":0.82}]}"#,
+                );
+                return (200, body.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) =
+            search_hits("idle stop meaning", 5).expect("follow-up search is semantic");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("dense"));
+        assert_eq!(ranking.mode, "semantic");
+    }
+
+    /// A cold encoder search that still times out reports warming up.
+    #[test]
+    fn cold_encoder_timeout_reports_warming_not_busy() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                let stopped = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":null,"running":false,"#,
+                    r#""state":"stopped"}}"#,
+                );
+                return (200, stopped.to_string());
+            }
+            if path == "/v1/search" {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                return (200, r#"{"hits":[]}"#.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+        let short = std::time::Duration::from_millis(250);
+        let _deadline = pack_link::CommandDeadline::enter(short);
+        let _clock = pack_link::PackClock::enter(short);
+        let err = search_hits("still warming", 5).unwrap_err();
+        assert!(is_encoder_warming(&err), "{err:#}");
+        assert_eq!(
+            degraded::of_error(&err),
+            Some(degraded::State::Warming),
+            "{err:#}"
+        );
+        let line = degraded::WARMING_LINE.to_ascii_lowercase();
+        assert!(line.contains("warming up"), "{line}");
+        assert!(!line.contains("busy"), "{line}");
+    }
+
+    /// Errors that only mention packset, the port, or the encoder are not
+    /// a down memory pack.
+    #[test]
+    fn pack_memory_down_excludes_unrelated_packset_and_encoder_errors() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        for text in [
+            "packset returned HTTP 500 internal error",
+            "http://127.0.0.1:8761/v1/search: invalid JSON",
+            "encoder config syntax error",
+        ] {
+            let err = anyhow::anyhow!("{text}");
+            assert!(!pack_memory_down(&err), "should not match: {text}");
+            assert_eq!(degraded::of_error(&err), None, "should not degrade: {text}");
+        }
+        for text in [
+            "memory-unavailable: the encoder is down",
+            "connection refused",
+            "closed the socket",
+            "packsetd is not running",
+        ] {
+            let err = anyhow::anyhow!("{text}");
+            assert!(pack_memory_down(&err), "should match: {text}");
+        }
+    }
+
+    /// `encoder_cold` treats null `answering` and an explicit stopped or idle
+    /// child as cold. A warm encoder and a failed encoder stay non-cold.
+    #[test]
+    fn encoder_cold_recognizes_stopped_and_idle_states() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let cold_cases = [
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":null}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":true,"running":false}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":true,"idle_stopped":true}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":true,"state":"stopped"}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":true,"state":"idle"}}"#,
+            ),
+        ];
+        for raw in cold_cases {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert!(encoder_cold(&v), "expected cold: {raw}");
+        }
+        let non_cold_cases = [
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":true}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/e","#,
+                r#""available":true,"answering":false,"running":false}}"#,
+            ),
+            concat!(
+                r#"{"embedder":{"enabled":true,"binary":null,"#,
+                r#""available":false,"answering":null}}"#,
+            ),
+        ];
+        for raw in non_cold_cases {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert!(!encoder_cold(&v), "expected non-cold: {raw}");
+        }
+    }
+
+    /// A cosine while `answering` is still null is a word page.
+    /// The search makes one `/v1/search`, and the page stays lexical.
+    /// Once status says the encoder has answered, that page is semantic.
+    #[test]
+    fn cosine_page_while_answering_is_null_is_not_semantic() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&answered);
+        let (url, log) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (200, WARM_STATUS.to_string());
+                }
+                let stopped = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":null}}"#,
+                );
+                return (200, stopped.to_string());
+            }
+            if path == "/v1/search" {
+                let body = concat!(
+                    r#"{"hits":[{"id":"dense","text":"cold cosine page","#,
+                    r#""score":0.9,"kind":"lesson","dense_rank":1,"cosine":0.82}]}"#,
+                );
+                return (200, body.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.path().join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) =
+            search_hits("cold cosine page", 5).expect("a cold cosine page still returns");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("dense"));
+        assert_eq!(hits[0].text, "cold cosine page");
+        assert_eq!(ranking.mode, "lexical");
+        assert_eq!(ranking.reason, ENCODER_LOADING_REASON);
+        let searches = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("/v1/search"))
+            .count();
+        assert_eq!(searches, 1, "one search while answering is null: {log:?}");
+        answered.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (hits, ranking) =
+            search_hits("cold cosine page", 5).expect("an answered encoder is semantic");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("dense"));
+        assert_eq!(ranking.mode, "semantic");
+    }
+
+    /// Status for an encoder child that has not answered: new, or dropped by
+    /// an idle stop.
+    const COLD_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":null}}"#,
+    );
+
+    /// Point the pack at a stub with auth off, and drop the keys that would
+    /// override the search clocks a cold-encoder test sets for itself.
+    fn cold_pack_env(home: &std::path::Path, url: &str) {
+        std::env::set_var("HOME", home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("XDG_RUNTIME_DIR", home.join("run"));
+        std::env::set_var("PACKSET_URL", url);
+        std::env::set_var("PACKSET_AUTH", "off");
+        std::env::set_var("PACKSET_WORKSPACE", "seat");
+        for key in [
+            "PACKSET_TOKEN",
+            "PACKSET_TOKEN_FILE",
+            "PACKSET_TIMEOUT_MS",
+            "LJOS_MCP_TIMEOUT",
+            "LJOS_MCP_TIMEOUT_MS",
+            "LJOS_OFF",
+            "LJOS_IN_HOOK",
+            "LJOS_TEST_PACK_REFUSAL",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+
+    const WORDS_PAGE: &str = concat!(
+        r#"{"hits":[{"id":"words","text":"early words","#,
+        r#""score":0.4,"kind":"lesson"}]}"#,
+    );
+    const DENSE_PAGE: &str = concat!(
+        r#"{"hits":[{"id":"dense","text":"later meaning","#,
+        r#""score":0.9,"kind":"lesson","dense_rank":1,"cosine":0.82}]}"#,
+    );
+    /// A stopped child beside a stale `answering: true`.
+    const STOPPED_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"running":false}}"#,
+    );
+
+    /// A stub pack for the cold-encoder tests. Status is cold until the
+    /// first search is served, then warm. With `status_flake` the first
+    /// status read after that is a 408, the writer's shed of a read it
+    /// could not start in time. The first search answers `first`. Each later
+    /// search sleeps `later_ms` and answers `later`.
+    fn cold_then_warm_stub(
+        first: &'static str,
+        later_ms: u64,
+        later: &'static str,
+        status_flake: bool,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let searches = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let flaked = AtomicBool::new(false);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if seen.load(Ordering::SeqCst) == 0 {
+                    return (200, COLD_STATUS.to_string());
+                }
+                if status_flake && !flaked.swap(true, Ordering::SeqCst) {
+                    let body = r#"{"error":"the deadline passed before this request ran"}"#;
+                    return (408, body.to_string());
+                }
+                return (200, WARM_STATUS.to_string());
+            }
+            if path == "/v1/search" {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (200, first.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(later_ms));
+                return (200, later.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        (url, searches)
+    }
+
+    /// A stub pack whose status is `status` and whose search sleeps `ms`.
+    fn slow_search_stub(status: &'static str, ms: u64) -> String {
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                return (200, status.to_string());
+            }
+            if path == "/v1/search" {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                return (200, DENSE_PAGE.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        url
+    }
+
+    /// The writer sheds the first status read after the first search with a
+    /// 408 while it loads the model. The poll asks again, sees the encoder
+    /// answered, and the second search ranks by meaning.
+    #[test]
+    fn a_shed_status_read_is_asked_again_before_the_second_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, searches) = cold_then_warm_stub(WORDS_PAGE, 0, DENSE_PAGE, true);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) =
+            search_hits("shed status", 5).expect("a shed status read is asked again");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("dense"));
+        assert_eq!(ranking.mode, "semantic");
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The second search timed out after status said the encoder answered.
+    /// The line printed for the word page still says the encoder is ready.
+    #[test]
+    fn a_timed_out_second_search_keeps_the_ready_label() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, searches) = cold_then_warm_stub(WORDS_PAGE, 4000, DENSE_PAGE, false);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) = search_hits("slow second", 5).expect("the early word page stands");
+        assert_eq!(hits[0].id.as_deref(), Some("words"));
+        assert_eq!(ranking.reason, ENCODER_LOADING_REASON);
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            search_rank_line(&ranking, &hits).trim_end(),
+            WORD_MATCH_AFTER_LOADING
+        );
+    }
+
+    /// The sentence for a word page and for an empty page follows the
+    /// latest status the command read, also when the read at print time
+    /// fails.
+    #[test]
+    fn the_ranking_line_follows_the_latest_status_read() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        cold_pack_env(home.path(), "http://127.0.0.1:9");
+        let warm: Value = serde_json::from_str(WARM_STATUS).unwrap();
+        let cold: Value = serde_json::from_str(COLD_STATUS).unwrap();
+        let ranking = lexical_ranking(ENCODER_LOADING_REASON);
+        let rerun = current_invocation();
+        ENCODER_LATEST.with(|cell| cell.set(None));
+        assert_eq!(
+            lexical_reason(&ranking, false),
+            encoder_loading_line(None, &rerun)
+        );
+        note_encoder_answered(&warm);
+        assert_eq!(lexical_reason(&ranking, false), encoder_ready_line(&rerun));
+        assert_eq!(lexical_reason(&ranking, true), WORD_MATCH_AFTER_LOADING);
+        assert_eq!(
+            encoder_loading_line(Some(&warm), &rerun),
+            encoder_ready_line(&rerun)
+        );
+        note_encoder_answered(&cold);
+        assert_eq!(lexical_reason(&ranking, true), WORD_MATCH_WHILE_LOADING);
+        assert!(!encoder_ready_line(&rerun).contains("loading"));
+    }
+
+    /// Status for an encoder whose last encode failed.
+    const FAILED_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":false}}"#,
+    );
+
+    /// A stub pack whose status is cold until the first search is served
+    /// and says the last encode failed after that. The first search answers
+    /// `first`.
+    fn cold_then_failed_stub(
+        first: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let searches = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if seen.load(Ordering::SeqCst) == 0 {
+                    return (200, COLD_STATUS.to_string());
+                }
+                return (200, FAILED_STATUS.to_string());
+            }
+            if path == "/v1/search" {
+                seen.fetch_add(1, Ordering::SeqCst);
+                return (200, first.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        (url, searches)
+    }
+
+    /// `answering: false` is a failed encode, and not an answer. A cosine
+    /// page or a word page read while status says so stays a word page,
+    /// and the poll does not ask for a second search.
+    #[test]
+    fn a_failed_encode_is_not_an_answer_and_the_page_is_not_semantic() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let failed: Value = serde_json::from_str(FAILED_STATUS).unwrap();
+        assert!(encoder_failed(&failed));
+        assert!(!encoder_has_answered(&failed));
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        for page in [DENSE_PAGE, WORDS_PAGE] {
+            let (url, searches) = cold_then_failed_stub(page);
+            cold_pack_env(home.path(), &url);
+            std::env::set_var("LJOS_SEARCH_WAIT", "0");
+            let budget = search_budget();
+            let _deadline = pack_link::CommandDeadline::enter(budget);
+            let _clock = pack_link::PackClock::enter(budget);
+            let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+            assert_eq!(hits.len(), 1, "{page}");
+            assert_eq!(ranking.mode, "lexical", "{page}");
+            assert_eq!(
+                searches.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{page}"
+            );
+        }
+    }
+
+    /// A stale `answering: true` beside a stopped child is still loading
+    /// to the poll.
+    #[test]
+    fn a_stale_answering_true_beside_a_stopped_child_is_not_ready() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, _) = serve_http(|req| {
+            let line = req.lines().next().unwrap_or("");
+            if line.contains("/v1/status") {
+                return (200, STOPPED_STATUS.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        let poll = encoder_poll_once(std::time::Duration::from_millis(400));
+        assert!(matches!(poll, EncoderPoll::Loading));
+    }
+
+    /// A ranked search on a cold encoder waits past one second for the
+    /// semantic page. A later search is the one-second fallback and does
+    /// not supply that page, so the test fails when the cold budget is
+    /// dropped.
+    #[test]
+    fn search_ranked_cold_encoder_waits_past_one_second() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                return (200, COLD_STATUS.to_string());
+            }
+            if path == "/v1/search" {
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1300));
+                    return (200, DENSE_PAGE.to_string());
+                }
+                return (200, WORDS_PAGE.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("PACKSET_TOKEN", "seat-token");
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        let hits = search_ranked("cold but answering", 5)
+            .expect("a cold search that answers after 1.3 s is waited for");
+        assert!(
+            hits.iter().any(|hit| hit.id.as_deref() == Some("dense")),
+            "{hits:?}"
+        );
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A ranked search timeout reports warming up only for a cold encoder
+    /// outside a hook. A warm encoder, and a hook on a cold one, keep the
+    /// error that was.
+    #[test]
+    fn a_ranked_timeout_is_warming_only_for_a_cold_encoder_outside_a_hook() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        for (status, hook) in [(WARM_STATUS, false), (COLD_STATUS, true)] {
+            let url = slow_search_stub(status, 2500);
+            cold_pack_env(home.path(), &url);
+            std::env::set_var("PACKSET_TOKEN", "seat-token");
+            std::env::set_var("LJOS_SEARCH_WAIT", "0");
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+            std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+            if hook {
+                std::env::set_var("LJOS_IN_HOOK", "1");
+            }
+            if let Err(err) = search_ranked("no warming here", 5) {
+                assert!(!is_encoder_warming(&err), "hook {hook}: {err:#}");
+            }
+        }
+    }
+
+    /// Rows ranked before the encoder answered say it has not answered only
+    /// while status still says so. Once status says it answered, the line
+    /// says the encoder is ready.
+    #[test]
+    fn word_match_line_is_not_stale_once_the_encoder_answered() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let cold: Value = serde_json::from_str(COLD_STATUS).unwrap();
+        assert_eq!(
+            word_match_while_loading(Some(&cold)),
+            WORD_MATCH_WHILE_LOADING
+        );
+        let warm: Value = serde_json::from_str(WARM_STATUS).unwrap();
+        assert!(encoder_has_answered(&warm));
+        assert_eq!(
+            word_match_while_loading(Some(&warm)),
+            WORD_MATCH_AFTER_LOADING
+        );
+        let stopped: Value = serde_json::from_str(concat!(
+            r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+            r#""available":true,"answering":true,"running":false}}"#,
+        ))
+        .unwrap();
+        assert!(!encoder_has_answered(&stopped));
+        assert_eq!(
+            word_match_while_loading(Some(&stopped)),
+            WORD_MATCH_WHILE_LOADING
+        );
+        assert!(!WORD_MATCH_AFTER_LOADING.contains("not answered"));
+    }
+
+    /// A first search that leaves no time to wait still reads status once.
+    /// The encoder answered while that search ran, so the second search
+    /// returns the semantic page and the word page is not kept.
+    #[test]
+    fn answered_encoder_with_no_wait_left_gets_the_second_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if seen.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return (200, WARM_STATUS.to_string());
+                }
+                return (200, COLD_STATUS.to_string());
+            }
+            if path == "/v1/search" {
+                let before = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if before == 0 {
+                    let body = concat!(
+                        r#"{"hits":[{"id":"words","text":"no wait words","#,
+                        r#""score":0.4,"kind":"lesson"}]}"#,
+                    );
+                    return (200, body.to_string());
+                }
+                let body = concat!(
+                    r#"{"hits":[{"id":"dense","text":"no wait meaning","#,
+                    r#""score":0.9,"kind":"lesson","dense_rank":1,"cosine":0.82}]}"#,
+                );
+                return (200, body.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) =
+            search_hits("no wait left", 5).expect("an answered encoder is asked again");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("dense"));
+        assert_eq!(ranking.mode, "semantic");
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The ranked search MCP and recall use reports warming up, and not a
+    /// busy pack, when the cold encoder search used its budget and timed out.
+    #[test]
+    fn search_ranked_cold_timeout_reports_warming_not_busy() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                return (200, COLD_STATUS.to_string());
+            }
+            if path == "/v1/search" {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                return (200, r#"{"hits":[]}"#.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("PACKSET_TOKEN", "seat-token");
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+        let err = search_ranked("still warming", 5).unwrap_err();
+        assert!(
+            searches.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the cold search never reached /v1/search"
+        );
+        assert!(is_encoder_warming(&err), "{err:#}");
+        assert_eq!(
+            degraded::of_error(&err),
+            Some(degraded::State::Warming),
+            "{err:#}"
+        );
+        assert!(pack_settled(&err), "{err:#}");
+    }
+
+    /// A recall whose cold encoder search times out notes the warming-up
+    /// ranking. It does not turn the timeout into a busy pack.
+    #[test]
+    fn recall_cold_encoder_timeout_reports_warming_not_busy() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        let issue_dir = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let (url, _) = serve_http(move |req| {
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("/health") {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if first.contains("/v1/status") {
+                return (200, COLD_STATUS.to_string());
+            }
+            if first.contains("/v1/atoms") {
+                return (200, r#"{"atoms":[]}"#.to_string());
+            }
+            if first.contains("/v1/search") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                return (200, r#"{"hits":[]}"#.to_string());
+            }
+            (404, r#"{"error":"missing"}"#.to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("PACKSET_TOKEN", "seat-token");
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+        let _bins = super::set_path(super::path_without(&["vissue"]));
+        let root = issue_dir.path().to_str().unwrap();
+        let _roots = HoldEnv::set(&[
+            ("ISSUE_ROOT", root),
+            ("VISSUE_ROOT", root),
+            ("VISSUE_NO_ROUTE", "1"),
+            ("LJOS_SEAT", "inky"),
+        ]);
+        let _ = recall_memories("sample-k2p2", crate::output_wrap::Width::FIXED)
+            .expect("a warming recall still answers");
+        let ranking = ranking_now().expect("the recall noted its ranking");
+        assert_eq!(ranking.reason, MEMORY_WARMING_REASON);
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cold recall asked /v1/search more than once"
         );
     }
 
@@ -115378,6 +116538,7 @@ lesson, due yesterday, seat ada
         let rows = [hit("oak", "Oak Tree on Nov 23 is the morning plan.", 0.2)];
         for (reason, state) in [
             (MEMORY_STARTING_REASON, degraded::State::Starting),
+            (MEMORY_WARMING_REASON, degraded::State::Warming),
             (MEMORY_SEARCH_BUSY_REASON, degraded::State::Busy),
             (WRITER_BUSY_REASON, degraded::State::Busy),
             (WRITER_DOWN_REASON, degraded::State::Down),
@@ -116449,6 +117610,7 @@ lesson, due yesterday, seat ada
                     401 => "401 Unauthorized",
                     403 => "403 Forbidden",
                     404 => "404 Not Found",
+                    408 => "408 Request Timeout",
                     429 => "429 Too Many Requests",
                     _ => "500 Internal Server Error",
                 };
