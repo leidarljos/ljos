@@ -459,6 +459,418 @@ fn a_busy_pack_names_the_search_to_run_again() {
     assert!(session.alive());
 }
 
+fn serve_lines(handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("/");
+                let (code, payload) = handler(path);
+                let phrase = match code {
+                    200 => "OK",
+                    408 => "Request Timeout",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {phrase}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Status is cold until the first search, then a failed encode.
+fn cold_then_failed_pack(page: &'static str) -> String {
+    let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            let body = if searches.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":false,"#,
+                    r#""error":"the runtime is missing"}}"#,
+                )
+            } else {
+                concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":null}}"#,
+                )
+            };
+            (200, body.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
+/// `answering: true` beside a positive `remaining_ms`, and a fast search.
+fn fast_loading_pack(page: &'static str) -> String {
+    serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            let body = concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                r#""available":true,"answering":true,"remaining_ms":4000}}"#,
+            );
+            (200, body.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
+/// `answering: true` beside a positive `remaining_ms`, and a slow search.
+fn slow_loading_pack() -> String {
+    serve_lines(|path| {
+        if path.starts_with("/v1/search") {
+            std::thread::sleep(Duration::from_millis(2000));
+            (200, r#"{"hits":[]}"#.to_string())
+        } else if path.starts_with("/v1/status") {
+            let body = concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                r#""available":true,"answering":true,"remaining_ms":4000}}"#,
+            );
+            (200, body.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
+/// Status reads during one `ljos_search`.
+///
+/// The rank probe reads status and does not note it. The search then
+/// notes a failed encode. `ranking_now` is the writer's HTTP 408. A
+/// later read, the one a second sentence read would make, is warm.
+fn failed_then_shed_then_warm(page: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    let url = serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // 0 is the rank probe. 1 notes the failure. 2 is the shed
+            // `ranking_now` reads. Anything after that is warm.
+            if n <= 1 {
+                let body = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":false,"#,
+                    r#""error":"the runtime is missing"}}"#,
+                );
+                (200, body.to_string())
+            } else if n == 2 {
+                (
+                    408,
+                    r#"{"error":"the deadline passed before this request ran"}"#.to_string(),
+                )
+            } else {
+                let body = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":true}}"#,
+                );
+                (200, body.to_string())
+            }
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    });
+    (url, reads)
+}
+
+#[test]
+fn a_failed_ranking_keeps_the_writer_reason_on_ljos_search_after_a_shed() {
+    let words = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let (url, reads) = failed_then_shed_then_warm(words);
+    let mut session = Session::open(&[
+        ("PACKSET_URL", &url),
+        ("LJOS_SEARCH_WAIT", "0"),
+        ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+        ("LJOS_SEARCH_BUSY_WAIT", "0"),
+        // Zero leaves the search path to read status, which notes the failure
+        // before `ranking_now` is shed.
+        ("PACKSET_TIMEOUT_MS", "0"),
+    ]);
+    let search = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("The encoder failed (the runtime is missing)")
+            && reading.contains("these rows match words")
+            && !reading.contains("the last encode did not answer")
+            && !reading.contains("not answered"),
+        "{reading} status_reads={}",
+        reads.load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn a_failed_encode_after_the_first_page_is_named_on_ljos_search() {
+    let words = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let url = cold_then_failed_pack(words);
+    let mut session = Session::open(&[("PACKSET_URL", &url)]);
+    let search = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("The encoder failed (the runtime is missing)")
+            && reading.contains("these rows match words")
+            && reading.contains("packset stop && packset ensure")
+            && !reading.contains("not answered"),
+        "{reading}"
+    );
+    let empty_url = cold_then_failed_pack(r#"{"hits":[]}"#);
+    let mut empty = Session::open(&[("PACKSET_URL", &empty_url)]);
+    let search = call(
+        &mut empty,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("The encoder failed (the runtime is missing)")
+            && reading.contains("these rows match words"),
+        "{reading}"
+    );
+}
+
+#[test]
+fn a_loading_child_with_time_left_warms_ljos_search() {
+    let url = slow_loading_pack();
+    let mut session = Session::open(&[
+        ("PACKSET_URL", &url),
+        ("LJOS_SEARCH_BUSY_WAIT", "0"),
+        ("LJOS_CALL_TIMEOUT", "1"),
+        // A positive PACKSET_TIMEOUT_MS skips the cold-encoder budget.
+        ("PACKSET_TIMEOUT_MS", "0"),
+    ]);
+    let search = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(reading, ljos_cli::degraded::WARMING_LINE, "{reading}");
+    assert!(!reading.contains("busy"), "{reading}");
+}
+
+#[test]
+fn a_loading_child_with_time_left_names_loading_on_fast_ljos_search() {
+    let words = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let url = fast_loading_pack(words);
+    let mut session = Session::open(&[
+        ("PACKSET_URL", &url),
+        ("LJOS_SEARCH_WAIT", "0"),
+        ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+        ("LJOS_SEARCH_BUSY_WAIT", "0"),
+    ]);
+    let search = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("These are word matches; the encoder is loading")
+            && !reading.contains("Matched by the memory search."),
+        "{reading}"
+    );
+    let empty_url = fast_loading_pack(r#"{"hits":[]}"#);
+    let mut empty = Session::open(&[
+        ("PACKSET_URL", &empty_url),
+        ("LJOS_SEARCH_WAIT", "0"),
+        ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+        ("LJOS_SEARCH_BUSY_WAIT", "0"),
+    ]);
+    let search = call(
+        &mut empty,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let reading = search["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("The encoder is loading")
+            && !reading.contains("Matched by the memory search."),
+        "{reading}"
+    );
+}
+
+/// Status is a failed encode until `shed` is set, then every read is the
+/// writer's HTTP 408.
+fn failed_until_shed(page: &'static str) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&shed);
+    let url = serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                (
+                    408,
+                    r#"{"error":"the deadline passed before this request ran"}"#.to_string(),
+                )
+            } else {
+                let body = concat!(
+                    r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                    r#""available":true,"answering":false,"#,
+                    r#""error":"the runtime is missing"}}"#,
+                );
+                (200, body.to_string())
+            }
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    });
+    (url, shed)
+}
+
+/// One session runs two calls. The first notes a failed encode. The
+/// second one's status reads are all shed, so it has no failure of its own
+/// to name and must not repeat the first call's reason.
+#[test]
+fn a_second_ljos_search_does_not_name_the_first_calls_failed_encode() {
+    let words = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let (url, shed) = failed_until_shed(words);
+    let mut session = Session::open(&[("PACKSET_URL", &url), ("PACKSET_TIMEOUT_MS", "0")]);
+    let first = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(first["result"]["isError"], true, "{first}");
+    let reading = first["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reading.contains("The encoder failed (the runtime is missing)"),
+        "{reading}"
+    );
+    shed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let second = call(
+        &mut session,
+        3,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada"}),
+    );
+    assert_ne!(second["result"]["isError"], true, "{second}");
+    let reading = second["result"]["structuredContent"]["reading"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !reading.contains("The encoder failed") && !reading.contains("the runtime is missing"),
+        "{reading}"
+    );
+}
+
+/// A dated `ljos_search` keeps the pack rows while the encoder loads, as
+/// `ljos search --as-of` does, and does not call them word matches.
+#[test]
+fn a_dated_ljos_search_keeps_its_rows_while_the_encoder_loads() {
+    let words = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]},"#,
+        r#"{"id":"k2","kind":"lesson","text":"a tuesday weather report","#,
+        r#""score":0.7,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let url = fast_loading_pack(words);
+    let mut session = Session::open(&[
+        ("PACKSET_URL", &url),
+        ("LJOS_SEARCH_WAIT", "0"),
+        ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+        ("LJOS_SEARCH_BUSY_WAIT", "0"),
+    ]);
+    let search = call(
+        &mut session,
+        2,
+        "ljos_search",
+        serde_json::json!({"query": "kiln", "seat": "ada", "as_of": "2026-01-01"}),
+    );
+    assert_ne!(search["result"]["isError"], true, "{search}");
+    let page = &search["result"]["structuredContent"];
+    let reading = page["reading"].as_str().unwrap_or("");
+    assert!(
+        !reading.contains("word matches") && !reading.contains("encoder is loading"),
+        "{reading}"
+    );
+    let mut texts = Vec::new();
+    for row in page["rows"].as_array().into_iter().flatten() {
+        texts.push(row["text"].as_str().unwrap_or(""));
+    }
+    assert_eq!(
+        texts,
+        vec!["the kiln fires at dusk", "a tuesday weather report"],
+        "{page}"
+    );
+}
+
 #[test]
 fn a_busy_pack_with_a_word_match_is_one_result_line() {
     let url = busy_lesson();

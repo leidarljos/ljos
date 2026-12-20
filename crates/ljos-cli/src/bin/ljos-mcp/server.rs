@@ -2786,6 +2786,9 @@ impl LjosServer {
     ) -> Result<Json<SearchPage>, McpError> {
         let server = self.clone();
         ljos_cli::tool_bound::blocking(move || -> Result<Json<SearchPage>, McpError> {
+            // A worker thread serves many calls. A failed encode an earlier
+            // call noted must not answer this call's shed status read.
+            ljos_cli::clear_encoder_latest();
             let min_score = match args.min_score {
                 None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
                 Some(score) if score.is_finite() && score >= 0.0 => score,
@@ -2905,13 +2908,35 @@ impl LjosServer {
                 )
                 .to_string()
             };
-            if !busy_fallback {
-                if let Some(ranking) = ljos_cli::ranking_now() {
+            // A timed-out search already names warming or busy. Prepending
+            // the fast-search loading line would disagree with `ljos search`.
+            if !waiting {
+                // A dated read keeps the pack's rows, as `ljos search --as-of`
+                // does. A loading child is not a word ranking there, so the
+                // page is not called word matches.
+                let seen = if dated {
+                    match ljos_cli::ranking_now_for_pack_order() {
+                        ljos_cli::PackOrderRank::KeepRows { .. } => None,
+                        ljos_cli::PackOrderRank::Rank(ranking) => Some(ranking),
+                    }
+                } else {
+                    ljos_cli::ranking_now()
+                };
+                if let Some(ranking) = seen {
                     let line = ljos_cli::search_rank_for_person(&ljos_cli::search_rank_line(
                         &ranking, &hits,
                     ));
                     let note = server.search_rank_note(&line);
-                    if note.contains("encoder not installed") && !reading.contains(note.as_str()) {
+                    // A missing encoder is named once. A failed encode or a
+                    // loading child uses the same sentence `ljos search`
+                    // prints, on a page of rows and on an empty page.
+                    let names_failure = note.starts_with("The encoder failed");
+                    let names_loading = note.starts_with("These are word matches; the encoder")
+                        || note.starts_with("The encoder is loading")
+                        || note.starts_with("The encoder is ready now");
+                    if (note.contains("encoder not installed") || names_failure || names_loading)
+                        && !reading.contains(note.as_str())
+                    {
                         reading = format!("{note}\n{reading}");
                     }
                 }
@@ -3417,6 +3442,7 @@ impl LjosServer {
         Parameters(args): Parameters<IssueArgs>,
     ) -> Result<Json<Said>, McpError> {
         ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            ljos_cli::clear_encoder_latest();
             ljos_cli::log_recall("recall", &args.issue);
             // The same answer as `ljos recall`: the tracker's working set, then
             // the memories on the issue, then code context when a graphify

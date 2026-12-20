@@ -17251,21 +17251,72 @@ fn clear_forced_ranking() {
     FORCED_RANKING.with(|cell| cell.set(None));
 }
 
-/// The ranking the pack will use now. `None` when the writer did not answer.
-/// A word fallback this command already took is that ranking.
+/// The ranking the pack will use now.
+///
+/// `None` when no status has arrived and this command has not already seen
+/// a failed encode. A word fallback this command already took is that
+/// ranking. A child that is still loading, including `answering: true`
+/// with time left, is a word ranking. A print-time read that the writer
+/// sheds keeps a failed encode already seen.
 #[must_use]
 pub fn ranking_now() -> Option<Ranking> {
     if let Some(ranking) = FORCED_RANKING.with(|cell| cell.get()) {
         return Some(ranking);
     }
-    let status = read_encoder_status()?;
-    Some(if encoder_failed(&status) {
+    if let Some(status) = read_encoder_status() {
+        return Some(ranking_for_status(&status));
+    }
+    latest_encoder_failure().map(|_| lexical_ranking(ENCODER_FAILED_REASON))
+}
+
+/// Ranking for `ljos search --as-of` and `--rerank`.
+///
+/// Those commands print the pack as it stood, or the cross-encoder's
+/// order. A child that is still loading is no reason to re-score that
+/// page or to drop a row that shares no query word, so the ranking is
+/// semantic and the rows stay. A failed or missing encoder is still a
+/// word ranking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackOrderRank {
+    /// Leave the pack rows in place and print `ranking`.
+    KeepRows {
+        /// Semantic ranking. The page is not a word ranking.
+        ranking: Ranking,
+    },
+    /// Rank the rows with the word path or the fused path.
+    Rank(Ranking),
+}
+
+/// [`ranking_now`] for a search that keeps the pack's own order.
+#[must_use]
+pub fn ranking_now_for_pack_order() -> PackOrderRank {
+    let seen = ranking_now();
+    let loading = seen
+        .as_ref()
+        .is_some_and(|ranking| ranking.reason == ENCODER_LOADING_REASON);
+    if loading {
+        PackOrderRank::KeepRows {
+            ranking: semantic_ranking(),
+        }
+    } else {
+        PackOrderRank::Rank(seen.unwrap_or_else(semantic_ranking))
+    }
+}
+
+/// Ranking for one status body.
+///
+/// A failed encode, a missing encoder, and a child that is still loading
+/// are word rankings. Anything else is semantic.
+fn ranking_for_status(status: &Value) -> Ranking {
+    if encoder_failed(status) {
         lexical_ranking(ENCODER_FAILED_REASON)
-    } else if encoder_lexical(&status) {
+    } else if encoder_lexical(status) {
         lexical_ranking("encoder unavailable")
+    } else if encoder_cold(status) {
+        lexical_ranking(ENCODER_LOADING_REASON)
     } else {
         semantic_ranking()
-    })
+    }
 }
 
 /// The ranking reason while the encoder is present and has not answered.
@@ -17430,14 +17481,21 @@ fn ranking_sentence(ranking: &Ranking, shown: bool) -> String {
 
 /// The sentence [`ranking_line`] prints, and the `reason` field of `--json`.
 ///
-/// `shown` is whether the page has rows. It changes only a load: rows are
-/// word matches, and an empty page names the command to run again.
+/// `shown` is whether the page has rows. It changes only a load that has
+/// not failed: rows are word matches, and an empty page names the command
+/// to run again. A failed encode uses one sentence for both.
 fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
     if ranking.reason == ENCODER_LOADING_REASON {
-        // The read can fail once the clock is spent. The line then follows
-        // the latest status this command saw, so an encoder that answered
-        // is not reported as still loading.
+        // A print-time read can fail once the clock is spent. The line then
+        // keeps the failed encode this command already saw, including the
+        // writer's reason. A fresh read that shows the child answering or
+        // still loading replaces that stored failure. A failed encode is
+        // not a load. The line names the failure and that the rows match
+        // words. An empty page says the same.
         let status = read_encoder_status();
+        if let Some(reason) = failure_for_print(status.as_ref()) {
+            return encoder_failed_search_line(&reason);
+        }
         let answered = latest_encoder_answered();
         if shown {
             return word_match_line(status.as_ref(), answered);
@@ -17448,9 +17506,14 @@ fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
         return encoder_loading_line(status.as_ref(), &current_invocation());
     }
     if ranking.reason == ENCODER_FAILED_REASON {
-        let why = read_encoder_status()
-            .as_ref()
-            .map(embedder_failure_reason)
+        // This ranking was already classified, and that read stored the
+        // writer's reason. A second read can show the child answering or
+        // still loading. `failure_for_print` then returns nothing, and the
+        // line would name the generic last encode instead of the stored
+        // reason. Recall and `ljos_search` print the stored reason. The
+        // loading arm above is what replaces a stored failure on the page
+        // `ljos search` prints.
+        let why = latest_encoder_failure()
             .unwrap_or_else(|| "the last encode did not answer".to_string());
         return encoder_failed_search_line(&why);
     }
@@ -17743,6 +17806,16 @@ pub const WORD_MATCH_WHILE_LOADING: &str =
 pub const WORD_MATCH_AFTER_LOADING: &str =
     "These are word matches; the encoder is ready now, so search again.";
 
+/// Whether status says the encoder child is loading.
+///
+/// A `loading` flag, a state word of `loading`, or any `load` object
+/// counts. A `load` object still counts when `load.remaining_ms` is zero.
+/// A positive embedder `remaining_ms` counts, and so does a positive
+/// `eta_ms` when `remaining_ms` is absent. `answering: true` beside that
+/// positive time is still a load, so a search treats the child as cold
+/// and reports warming up when it times out. An embedder `remaining_ms`
+/// of zero is not a load. Beside `answering: true` and with no other load
+/// signal, that child stays warm, and a timeout is busy.
 fn encoder_actively_loading(status: &Value) -> bool {
     let embedder = &status["embedder"];
     embedder["loading"].as_bool() == Some(true)
@@ -17750,6 +17823,7 @@ fn encoder_actively_loading(status: &Value) -> bool {
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("loading"))
         || embedder["load"].is_object()
+        || embedder_remaining_ms(status).is_some_and(|ms| ms > 0)
 }
 
 /// What a search prints when it shows rows while the encoder is cold.
@@ -18222,7 +18296,7 @@ pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
 
 fn search_hits_settled(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     SEARCH_WAITED_MS.with(|cell| cell.set(0));
-    ENCODER_LATEST.with(|cell| cell.set(None));
+    clear_encoder_latest();
     let _ = search_call::left();
     let status = read_encoder_status();
     if status.as_ref().is_some_and(encoder_cold) {
@@ -18375,7 +18449,7 @@ fn encoder_poll_once(left: std::time::Duration) -> EncoderPoll {
     let Some(status) = status else {
         return EncoderPoll::Loading;
     };
-    note_encoder_answered(&status);
+    note_encoder_status(&status);
     // A stale `answering: true` left beside a stopped child is still cold.
     // `answering: false` is a failed encode, which is not ready.
     if status["embedder"]["answering"].as_bool() == Some(true) && !encoder_stopped(&status) {
@@ -18802,27 +18876,81 @@ fn forget_encoder_restart(status: &Value) {
     }
 }
 
+/// What the latest `/v1/status` read in this command observed.
+///
+/// A failed encode keeps the writer's reason. A later read that shows the
+/// child answering, or still loading, replaces that failure. A read that
+/// does not arrive leaves the previous observation in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EncoderSeen {
+    /// `answering` is true and the child is not stopped or loading.
+    Answered,
+    /// The child has not answered. That includes a load still in progress.
+    Unanswered,
+    /// `answering` is false, with the writer's reason when it sent one.
+    Failed(String),
+}
+
 thread_local! {
     /// What the latest `/v1/status` read in this command said about the
     /// encoder. `None` until a read arrives. A read that fails leaves it
     /// alone, so the line printed at the end follows the latest status the
     /// command knows, not a read the spent clock cut short.
-    static ENCODER_LATEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static ENCODER_LATEST: std::cell::RefCell<Option<EncoderSeen>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-fn note_encoder_answered(status: &Value) {
-    let answered = encoder_has_answered(status);
-    ENCODER_LATEST.with(|cell| cell.set(Some(answered)));
+/// Forget the encoder status this thread last noted.
+///
+/// A caller that runs many calls on one worker thread, such as the MCP
+/// server, calls this once as a call starts, before its first status
+/// read. A print-time read that the writer sheds then cannot report an
+/// earlier call's failed encode. `search_ranked` leaves it alone, so a
+/// failure noted inside one call still reaches the line that call prints.
+pub fn clear_encoder_latest() {
+    ENCODER_LATEST.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn note_encoder_status(status: &Value) {
+    let seen = if encoder_failed(status) {
+        EncoderSeen::Failed(embedder_failure_reason(status))
+    } else if encoder_has_answered(status) {
+        EncoderSeen::Answered
+    } else {
+        EncoderSeen::Unanswered
+    };
+    ENCODER_LATEST.with(|cell| *cell.borrow_mut() = Some(seen));
 }
 
 fn latest_encoder_answered() -> bool {
-    ENCODER_LATEST.with(|cell| cell.get()) == Some(true)
+    ENCODER_LATEST.with(|cell| matches!(cell.borrow().as_ref(), Some(EncoderSeen::Answered)))
+}
+
+fn latest_encoder_failure() -> Option<String> {
+    ENCODER_LATEST.with(|cell| match cell.borrow().as_ref() {
+        Some(EncoderSeen::Failed(reason)) => Some(reason.clone()),
+        _ => None,
+    })
+}
+
+/// The failure to print for this status read.
+///
+/// A body that is not `answering: false` replaces a stored failure, so a
+/// child that is answering or still loading is not reported as failed.
+/// `answering: false` uses that body's reason. A missing body keeps the
+/// reason already seen.
+fn failure_for_print(status: Option<&Value>) -> Option<String> {
+    match status {
+        Some(seen) if encoder_failed(seen) => Some(embedder_failure_reason(seen)),
+        Some(_) => None,
+        None => latest_encoder_failure(),
+    }
 }
 
 fn read_encoder_status() -> Option<Value> {
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
-    note_encoder_answered(&status);
+    note_encoder_status(&status);
     Some(status)
 }
 
@@ -18904,7 +19032,7 @@ fn wait_for_encoder(bound: std::time::Duration) -> bool {
         });
         match status {
             Some(status) => {
-                note_encoder_answered(&status);
+                note_encoder_status(&status);
                 if encoder_has_answered(&status) {
                     return true;
                 }
@@ -80134,6 +80262,21 @@ mod tests {
         r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
         r#""available":true,"answering":true,"running":false}}"#,
     );
+    /// A load with time left beside a stale `answering: true`.
+    const LOADING_REMAINING_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"remaining_ms":4000}}"#,
+    );
+    /// The same load named with `eta_ms`.
+    const LOADING_ETA_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"eta_ms":900}}"#,
+    );
+    /// A reported time left of zero beside `answering: true`.
+    const LOAD_OVER_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"remaining_ms":0}}"#,
+    );
 
     /// A stub pack for the cold-encoder tests. Status is cold until the
     /// first search is served, then warm. With `status_flake` the first
@@ -80268,19 +80411,19 @@ mod tests {
         let cold: Value = serde_json::from_str(COLD_STATUS).unwrap();
         let ranking = lexical_ranking(ENCODER_LOADING_REASON);
         let rerun = current_invocation();
-        ENCODER_LATEST.with(|cell| cell.set(None));
+        clear_encoder_latest();
         assert_eq!(
             lexical_reason(&ranking, false),
             encoder_loading_line(None, &rerun)
         );
-        note_encoder_answered(&warm);
+        note_encoder_status(&warm);
         assert_eq!(lexical_reason(&ranking, false), encoder_ready_line(&rerun));
         assert_eq!(lexical_reason(&ranking, true), WORD_MATCH_AFTER_LOADING);
         assert_eq!(
             encoder_loading_line(Some(&warm), &rerun),
             encoder_ready_line(&rerun)
         );
-        note_encoder_answered(&cold);
+        note_encoder_status(&cold);
         assert_eq!(lexical_reason(&ranking, true), WORD_MATCH_WHILE_LOADING);
         assert!(!encoder_ready_line(&rerun).contains("loading"));
     }
@@ -80291,11 +80434,42 @@ mod tests {
         r#""available":true,"answering":false}}"#,
     );
 
+    /// A failed encode that names the writer's reason.
+    const FAILED_REASON_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":false,"#,
+        r#""error":"the runtime is missing"}}"#,
+    );
+
+    /// A failed encode that names its cause under `reason` and sends no
+    /// `error` field.
+    const FAILED_JSON_REASON_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":false,"#,
+        r#""reason":"the model weights are absent"}}"#,
+    );
+
+    /// A `load` object whose own `remaining_ms` is zero.
+    const LOAD_OBJECT_ZERO_STATUS: &str = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"#,
+        r#""load":{"remaining_ms":0}}}"#,
+    );
+
     /// A stub pack whose status is cold until the first search is served
     /// and says the last encode failed after that. The first search answers
     /// `first`.
     fn cold_then_failed_stub(
         first: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        cold_then_status_stub(first, FAILED_STATUS)
+    }
+
+    /// [`cold_then_failed_stub`] with the status after the first search set
+    /// to `after`.
+    fn cold_then_status_stub(
+        first: &'static str,
+        after: &'static str,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let searches = std::sync::Arc::new(AtomicUsize::new(0));
@@ -80311,7 +80485,7 @@ mod tests {
                 if seen.load(Ordering::SeqCst) == 0 {
                     return (200, COLD_STATUS.to_string());
                 }
-                return (200, FAILED_STATUS.to_string());
+                return (200, after.to_string());
             }
             if path == "/v1/search" {
                 seen.fetch_add(1, Ordering::SeqCst);
@@ -80320,6 +80494,45 @@ mod tests {
             (200, "{}".to_string())
         });
         (url, searches)
+    }
+
+    /// Cold until the search. Status after that is `after` until `shed` is
+    /// set, and HTTP 408 after that. The count is how many reads were shed.
+    fn cold_then_shed_stub(
+        first: &'static str,
+        after: &'static str,
+        shed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let searches = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&searches);
+        let sheds = std::sync::Arc::new(AtomicUsize::new(0));
+        let shed_count = std::sync::Arc::clone(&sheds);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                if seen.load(Ordering::SeqCst) == 0 {
+                    return (200, COLD_STATUS.to_string());
+                }
+                if shed.load(Ordering::SeqCst) {
+                    shed_count.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":"the deadline passed before this request ran"}"#;
+                    return (408, body.to_string());
+                }
+                return (200, after.to_string());
+            }
+            if path == "/v1/search" {
+                seen.fetch_add(1, Ordering::SeqCst);
+                return (200, first.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        (url, sheds)
     }
 
     /// `answering: false` is a failed encode, and not an answer. A cosine
@@ -80380,6 +80593,496 @@ mod tests {
         assert!(
             took < std::time::Duration::from_millis(1500),
             "the poll waited {took:?} on a failed encode"
+        );
+    }
+
+    /// The sentence on stderr and the `--json` reason are the same text.
+    fn assert_failed_sentence(ranking: &Ranking, hits: &[Hit], sentence: &str) {
+        let shown = search_rank_line(ranking, hits);
+        assert_eq!(shown.trim_end(), sentence, "{shown}");
+        assert!(!shown.contains("not answered"), "{shown}");
+        assert!(shown.contains("match words"), "{shown}");
+        let doc: Value = serde_json::from_str(search_json(hits, Some(ranking)).trim())
+            .unwrap_or_else(|err| panic!("{err}: {shown}"));
+        assert_eq!(doc["ranking"], "lexical", "{doc}");
+        assert_eq!(doc["reason"], sentence, "{doc}");
+    }
+
+    /// A failed encode seen after the first page is named, with the
+    /// writer's reason, on the rows and on an empty page. It is not
+    /// reported as an encoder that has not answered yet.
+    #[test]
+    fn a_failed_encode_after_the_first_page_names_the_failure() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, _) = cold_then_status_stub(WORDS_PAGE, FAILED_REASON_STATUS);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+        assert_eq!(ranking.mode, "lexical");
+        let said = encoder_failed_search_line("the runtime is missing");
+        assert_failed_sentence(&ranking, &hits, &said);
+        assert_failed_sentence(&ranking, &[], &said);
+    }
+
+    /// A failed encode with no reason from the writer still says it failed.
+    #[test]
+    fn a_failed_encode_without_a_writer_reason_names_the_last_encode() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, _) = cold_then_failed_stub(WORDS_PAGE);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+        let said = encoder_failed_search_line("the last encode did not answer");
+        assert_failed_sentence(&ranking, &hits, &said);
+        assert_failed_sentence(&ranking, &[], &said);
+    }
+
+    /// The embedder `reason` key is the failure text when `error` is absent.
+    /// Dropping `reason` from [`embedder_failure_reason`] fails this test.
+    #[test]
+    fn embedder_failure_reason_reads_the_reason_key_without_error() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let status: Value = serde_json::from_str(FAILED_JSON_REASON_STATUS).unwrap();
+        assert!(status["embedder"].get("error").is_none());
+        assert_eq!(
+            embedder_failure_reason(&status),
+            "the model weights are absent"
+        );
+    }
+
+    /// A failed encode that reports its cause under `reason` names that text
+    /// on a page of rows, on an empty page, and in `--json`.
+    #[test]
+    fn a_failed_encode_names_the_reason_key_without_error() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, _) = cold_then_status_stub(WORDS_PAGE, FAILED_JSON_REASON_STATUS);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+        assert_eq!(ranking.mode, "lexical");
+        let said = encoder_failed_search_line("the model weights are absent");
+        assert_failed_sentence(&ranking, &hits, &said);
+        assert_failed_sentence(&ranking, &[], &said);
+    }
+
+    /// A print-time status read that the writer sheds with HTTP 408 keeps
+    /// the failed encode and the writer reason the search already saw.
+    #[test]
+    fn a_shed_print_time_status_read_keeps_a_seen_failed_encode() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let shed = std::sync::Arc::new(AtomicBool::new(false));
+        let (url, sheds) = cold_then_shed_stub(
+            WORDS_PAGE,
+            FAILED_REASON_STATUS,
+            std::sync::Arc::clone(&shed),
+        );
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        let budget = search_budget();
+        let _deadline = pack_link::CommandDeadline::enter(budget);
+        let _clock = pack_link::PackClock::enter(budget);
+        let (hits, ranking) = search_hits("failed encode", 5).expect("the first page stands");
+        assert!(
+            latest_encoder_failure().is_some(),
+            "the search did not see the failed encode"
+        );
+        shed.store(true, Ordering::SeqCst);
+        let said = encoder_failed_search_line("the runtime is missing");
+        assert_failed_sentence(&ranking, &hits, &said);
+        assert_failed_sentence(&ranking, &[], &said);
+        assert!(
+            sheds.load(Ordering::SeqCst) >= 1,
+            "the print-time read was not an HTTP 408"
+        );
+    }
+
+    /// A fresh status that shows the child answering, or still loading,
+    /// replaces a failed encode this command already saw.
+    #[test]
+    fn a_fresh_status_replaces_a_failed_encode_already_seen() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let failed: Value = serde_json::from_str(FAILED_REASON_STATUS).unwrap();
+        let ranking = lexical_ranking(ENCODER_LOADING_REASON);
+        let warm_url = slow_search_stub(WARM_STATUS, 0);
+        cold_pack_env(home.path(), &warm_url);
+        note_encoder_status(&failed);
+        let ready = lexical_reason(&ranking, true);
+        assert_eq!(ready, WORD_MATCH_AFTER_LOADING);
+        assert!(!ready.contains("The encoder failed"), "{ready}");
+        let cold_url = slow_search_stub(COLD_STATUS, 0);
+        cold_pack_env(home.path(), &cold_url);
+        note_encoder_status(&failed);
+        let loading = lexical_reason(&ranking, true);
+        assert_eq!(loading, WORD_MATCH_WHILE_LOADING);
+        assert!(!loading.contains("The encoder failed"), "{loading}");
+        let empty = lexical_reason(&ranking, false);
+        assert!(!empty.contains("The encoder failed"), "{empty}");
+        assert!(empty.contains("loading"), "{empty}");
+    }
+
+    /// The writer's shed body. HTTP 408, the same text the other stubs use.
+    const SHED_BODY: &str = r#"{"error":"the deadline passed before this request ran"}"#;
+
+    /// A stub pack whose status follows `phase`. Phase 0 answers `first`,
+    /// phase 1 is the writer's HTTP 408 shed, and any later phase answers
+    /// `later`. The test moves the phase between calls.
+    fn status_phase_stub(
+        first: &'static str,
+        later: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let phase = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&phase);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/health" {
+                return (200, HEALTH_OPEN.to_string());
+            }
+            if path == "/v1/status" {
+                return match seen.load(Ordering::SeqCst) {
+                    0 => (200, first.to_string()),
+                    1 => (408, SHED_BODY.to_string()),
+                    _ => (200, later.to_string()),
+                };
+            }
+            (200, "{}".to_string())
+        });
+        (url, phase)
+    }
+
+    /// `ranking_now` keeps a failed encode this command already saw when its
+    /// own status read is shed with HTTP 408. With nothing stored, that
+    /// shed read leaves no ranking.
+    #[test]
+    fn ranking_now_keeps_a_seen_failed_encode_when_its_status_read_is_shed() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        use std::sync::atomic::Ordering;
+        clear_forced_ranking();
+        clear_encoder_latest();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, phase) = status_phase_stub(FAILED_REASON_STATUS, WARM_STATUS);
+        cold_pack_env(home.path(), &url);
+        let seen = ranking_now().expect("the failed body answers");
+        assert_eq!(seen.mode, "lexical");
+        assert_eq!(seen.reason, ENCODER_FAILED_REASON);
+        assert_eq!(
+            latest_encoder_failure().as_deref(),
+            Some("the runtime is missing")
+        );
+        phase.store(1, Ordering::SeqCst);
+        let kept = ranking_now().expect("a shed read keeps the failed encode");
+        assert_eq!(kept.mode, "lexical");
+        assert_eq!(kept.reason, ENCODER_FAILED_REASON);
+        clear_encoder_latest();
+        assert!(
+            ranking_now().is_none(),
+            "a shed read with nothing stored leaves no ranking"
+        );
+    }
+
+    /// A new call on a reused thread starts with no failed encode. The
+    /// earlier call noted one, and this call's status read is shed with
+    /// HTTP 408, so it has no ranking and no stale reason.
+    #[test]
+    fn a_new_call_on_a_reused_thread_does_not_report_an_earlier_failed_encode() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        use std::sync::atomic::Ordering;
+        clear_forced_ranking();
+        clear_encoder_latest();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let (url, phase) = status_phase_stub(FAILED_REASON_STATUS, WARM_STATUS);
+        cold_pack_env(home.path(), &url);
+        let first = ranking_now().expect("the failed body answers");
+        assert_eq!(first.reason, ENCODER_FAILED_REASON);
+        assert_eq!(
+            latest_encoder_failure().as_deref(),
+            Some("the runtime is missing")
+        );
+        phase.store(1, Ordering::SeqCst);
+        clear_encoder_latest();
+        assert!(
+            ranking_now().is_none(),
+            "a shed read in a new call reported an earlier call's failed encode"
+        );
+        assert!(latest_encoder_failure().is_none());
+    }
+
+    /// A stored failure, then a shed read, then a warm or still-loading
+    /// status. The text line and the `--json` reason keep the writer's
+    /// reason. They do not fall back to the generic last encode.
+    #[test]
+    fn a_failed_ranking_keeps_the_stored_reason_after_a_shed_and_a_warm_read() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        use std::sync::atomic::Ordering;
+        clear_forced_ranking();
+        clear_encoder_latest();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let said = encoder_failed_search_line("the runtime is missing");
+        for later in [WARM_STATUS, LOADING_REMAINING_STATUS] {
+            clear_forced_ranking();
+            clear_encoder_latest();
+            let (url, phase) = status_phase_stub(FAILED_REASON_STATUS, later);
+            cold_pack_env(home.path(), &url);
+            let first = ranking_now().expect("the failed body answers");
+            assert_eq!(first.reason, ENCODER_FAILED_REASON, "{later}");
+            phase.store(1, Ordering::SeqCst);
+            let ranking = ranking_now().expect("a shed read keeps the failed encode");
+            assert_eq!(ranking.mode, "lexical", "{later}");
+            assert_eq!(ranking.reason, ENCODER_FAILED_REASON, "{later}");
+            phase.store(2, Ordering::SeqCst);
+            assert_eq!(ranking_line(&ranking), format!("{said}\n"), "{later}");
+            assert_eq!(lexical_reason(&ranking, true), said, "{later}");
+            assert_eq!(lexical_reason(&ranking, false), said, "{later}");
+            let recall: Value = serde_json::from_str(recall_json("text", Some(&ranking)).trim())
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(recall["ranking"], "lexical", "{later}: {recall}");
+            assert_eq!(recall["reason"], said, "{later}: {recall}");
+            let search: Value = serde_json::from_str(search_json(&[], Some(&ranking)).trim())
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(search["reason"], said, "{later}: {search}");
+            assert!(!said.contains("the last encode did not answer"));
+        }
+    }
+
+    /// `--as-of` and `--rerank` take a semantic ranking while the encoder
+    /// loads, and they keep the pack rows. Recall still sees the loading
+    /// word ranking. A failed encode stays a word ranking. A warm child
+    /// stays semantic and is ranked the usual way.
+    #[test]
+    fn a_pack_order_search_keeps_rows_while_the_encoder_loads() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_forced_ranking();
+        clear_encoder_latest();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        for status in [COLD_STATUS, LOADING_REMAINING_STATUS, LOADING_ETA_STATUS] {
+            let url = slow_search_stub(status, 0);
+            cold_pack_env(home.path(), &url);
+            clear_forced_ranking();
+            clear_encoder_latest();
+            let now = ranking_now().expect("status answers");
+            assert_eq!(now.mode, "lexical", "{status}");
+            assert_eq!(now.reason, ENCODER_LOADING_REASON, "{status}");
+            match ranking_now_for_pack_order() {
+                PackOrderRank::KeepRows { ranking } => {
+                    assert_eq!(ranking.mode, "semantic", "{status}");
+                    assert_eq!(ranking.reason, "", "{status}");
+                }
+                PackOrderRank::Rank(ranking) => {
+                    panic!("a loading child was ranked {ranking:?} for {status}");
+                }
+            }
+        }
+        let url = slow_search_stub(FAILED_REASON_STATUS, 0);
+        cold_pack_env(home.path(), &url);
+        clear_forced_ranking();
+        clear_encoder_latest();
+        match ranking_now_for_pack_order() {
+            PackOrderRank::Rank(ranking) => {
+                assert_eq!(ranking.mode, "lexical");
+                assert_eq!(ranking.reason, ENCODER_FAILED_REASON);
+            }
+            PackOrderRank::KeepRows { .. } => {
+                panic!("a failed encode left the pack rows unranked");
+            }
+        }
+        let url = slow_search_stub(WARM_STATUS, 0);
+        cold_pack_env(home.path(), &url);
+        clear_forced_ranking();
+        clear_encoder_latest();
+        match ranking_now_for_pack_order() {
+            PackOrderRank::Rank(ranking) => assert_eq!(ranking.mode, "semantic"),
+            PackOrderRank::KeepRows { .. } => panic!("a warm child left the pack rows unranked"),
+        }
+    }
+
+    /// `ranking_now` reports a fast search against a loading child as
+    /// loading, which is what `ljos recall` prints. Zero time left stays
+    /// semantic.
+    #[test]
+    fn ranking_now_reports_a_loading_child_on_a_fast_search() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        for status in [LOADING_REMAINING_STATUS, LOADING_ETA_STATUS] {
+            let url = slow_search_stub(status, 0);
+            cold_pack_env(home.path(), &url);
+            std::env::set_var("LJOS_SEARCH_WAIT", "0");
+            std::env::set_var("LJOS_SEARCH_WARMUP_WAIT", "0");
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+            let budget = search_budget();
+            let _deadline = pack_link::CommandDeadline::enter(budget);
+            let _clock = pack_link::PackClock::enter(budget);
+            let (hits, search_ranking) = search_hits("still loading", 5).expect("the page stands");
+            clear_forced_ranking();
+            let ranking = ranking_now().expect("status answers");
+            assert_eq!(search_ranking.reason, ENCODER_LOADING_REASON, "{status}");
+            assert_eq!(ranking.mode, "lexical", "{status}");
+            assert_eq!(ranking.reason, ENCODER_LOADING_REASON, "{status}");
+            let recall = ranking_line(&ranking);
+            assert!(recall.contains("loading"), "{recall}");
+            assert!(!recall.contains(NEUTRAL_MATCH_LINE), "{recall}");
+            let search_line = search_rank_line(&search_ranking, &hits);
+            assert!(
+                search_line.contains("These are word matches; the encoder is loading"),
+                "{search_line}"
+            );
+            let doc: Value = serde_json::from_str(search_json(&hits, Some(&search_ranking)).trim())
+                .unwrap_or_else(|err| panic!("{err}"));
+            let reason = doc["reason"].as_str().unwrap_or("");
+            assert!(reason.contains("loading"), "{reason}");
+        }
+        let url = slow_search_stub(LOAD_OVER_STATUS, 0);
+        cold_pack_env(home.path(), &url);
+        clear_forced_ranking();
+        let ranking = ranking_now().expect("status answers");
+        assert_eq!(ranking.mode, "semantic");
+        assert!(ranking_line(&ranking).contains(NEUTRAL_MATCH_LINE));
+    }
+
+    /// A `load` object is still a load when its `remaining_ms` is zero.
+    /// A top-level `remaining_ms` of zero beside `answering: true` is not.
+    #[test]
+    fn a_load_object_with_zero_remaining_ms_stays_loading() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let loading: Value = serde_json::from_str(LOAD_OBJECT_ZERO_STATUS).unwrap();
+        assert!(encoder_actively_loading(&loading));
+        assert!(encoder_cold(&loading));
+        let row = encoder_status_row(&loading);
+        assert!(row.state.starts_with("loading"), "{}", row.state);
+        assert!(!row.ok, "{}", row.state);
+        let over: Value = serde_json::from_str(LOAD_OVER_STATUS).unwrap();
+        assert!(!encoder_actively_loading(&over));
+        assert!(!encoder_cold(&over));
+        assert_eq!(encoder_status_row(&over).state, "loaded");
+    }
+
+    /// A positive time left beside `answering: true` is a load. The search
+    /// says warming up when it times out, and so does the ranked search
+    /// recall and `ljos_search` use. Zero time left, and a warm child,
+    /// do not.
+    #[test]
+    fn a_loading_child_with_time_left_reports_warming_not_busy() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+        let loading: Value = serde_json::from_str(LOADING_REMAINING_STATUS).unwrap();
+        let row = encoder_status_row(&loading);
+        assert!(row.state.starts_with("loading"), "{}", row.state);
+        assert!(!row.ok, "{}", row.state);
+        let warming = |status: &'static str| {
+            let url = slow_search_stub(status, 1500);
+            cold_pack_env(home.path(), &url);
+            std::env::set_var("LJOS_SEARCH_WAIT", "0");
+            std::env::set_var("LJOS_SEARCH_WARMUP_WAIT", "0");
+            std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+            let short = std::time::Duration::from_millis(250);
+            let _deadline = pack_link::CommandDeadline::enter(short);
+            let _clock = pack_link::PackClock::enter(short);
+            let err = search_hits("still loading", 5).unwrap_err();
+            assert!(is_encoder_warming(&err), "{err:#}");
+            assert_eq!(
+                degraded::of_error(&err),
+                Some(degraded::State::Warming),
+                "{err:#}"
+            );
+            assert!(!err.to_string().contains("busy"), "{err:#}");
+        };
+        warming(LOADING_REMAINING_STATUS);
+        warming(LOADING_ETA_STATUS);
+        let url = slow_search_stub(LOADING_REMAINING_STATUS, 2500);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("PACKSET_TOKEN", "seat-token");
+        std::env::set_var("LJOS_CALL_TIMEOUT", "1");
+        let err = search_ranked("still loading", 5).unwrap_err();
+        assert!(is_encoder_warming(&err), "ranked: {err:#}");
+        let finished = |status: &'static str| {
+            let url = slow_search_stub(status, 0);
+            cold_pack_env(home.path(), &url);
+            std::env::set_var("LJOS_SEARCH_WAIT", "0");
+            std::env::remove_var("LJOS_CALL_TIMEOUT");
+            let budget = search_budget();
+            let _deadline = pack_link::CommandDeadline::enter(budget);
+            let _clock = pack_link::PackClock::enter(budget);
+            let (_hits, ranking) = search_hits("load over", 5).expect("the page stands");
+            assert_eq!(ranking.mode, "semantic", "{status}");
+        };
+        finished(LOAD_OVER_STATUS);
+        finished(WARM_STATUS);
+        let url = slow_search_stub(WARM_STATUS, 1500);
+        cold_pack_env(home.path(), &url);
+        std::env::set_var("LJOS_SEARCH_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_WARMUP_WAIT", "0");
+        std::env::set_var("LJOS_SEARCH_BUSY_WAIT", "0");
+        let short = std::time::Duration::from_millis(250);
+        let _deadline = pack_link::CommandDeadline::enter(short);
+        let _clock = pack_link::PackClock::enter(short);
+        let err = search_hits("warm child", 5).unwrap_err();
+        assert!(!is_encoder_warming(&err), "{err:#}");
+        assert_eq!(
+            degraded::of_error(&err),
+            Some(degraded::State::Busy),
+            "{err:#}"
         );
     }
 

@@ -9360,7 +9360,9 @@ fn run_command() -> Result<()> {
             // A search of now asks for relevance, so a plain-language task
             // surfaces the lesson that names its concept. A dated search
             // stays the pack as it stood, and `--rerank` keeps the
-            // cross-encoder.
+            // cross-encoder. While the encoder is loading, those two leave
+            // the rows in that order, including a row that shares no query
+            // word.
             let fetched = if dated {
                 packset_search_as_of(&asked, fetch, as_of.as_deref(), rerank)
                     .map(|hits| (hits, None))
@@ -9369,15 +9371,16 @@ fn run_command() -> Result<()> {
             } else {
                 packset_search_as_of(&asked, fetch, None, true).map(|hits| (hits, None))
             };
+            let mut keep_pack_rows = false;
             let (mut hits, mut ranking) = match fetched {
                 Ok((hits, Some(ranking))) => (hits, ranking),
-                Ok((hits, None)) => (
-                    hits,
-                    ljos_cli::ranking_now().unwrap_or(ljos_cli::Ranking {
-                        mode: "semantic",
-                        reason: "",
-                    }),
-                ),
+                Ok((hits, None)) => match ljos_cli::ranking_now_for_pack_order() {
+                    ljos_cli::PackOrderRank::KeepRows { ranking } => {
+                        keep_pack_rows = true;
+                        (hits, ranking)
+                    }
+                    ljos_cli::PackOrderRank::Rank(ranking) => (hits, ranking),
+                },
                 // A 401 names `packset` in the command that replaces the
                 // writer. That word is also how a down pack is recognised,
                 // and this refusal is not a down pack: the writer answered.
@@ -9472,8 +9475,12 @@ fn run_command() -> Result<()> {
             }
             // A word ranking re-scores the rows it was given. The fused
             // path keeps the pack's order. The tracker page reorders by
-            // coverage after that pack order.
-            let (mut close_miss, unrelated) = if ranking.mode == "lexical" {
+            // coverage after that pack order. A loading encoder on
+            // `--as-of` or `--rerank` does neither: the pack rows stay,
+            // including one that shares no query word.
+            let (mut close_miss, unrelated) = if keep_pack_rows {
+                (None, false)
+            } else if ranking.mode == "lexical" {
                 let missed = match ljos_cli::word_rank::order_hits(&mut hits, &asked, attempts) {
                     ljos_cli::word_rank::WordList::NoClose { suggest } => Some(suggest),
                     ljos_cli::word_rank::WordList::Kept | ljos_cli::word_rank::WordList::None => {

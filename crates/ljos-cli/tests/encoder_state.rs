@@ -344,6 +344,38 @@ fn a_loading_search_with_rows_says_they_are_word_matches() {
     }
 }
 
+/// `--as-of` and `--rerank` keep the pack order while the encoder loads.
+/// A row that shares no word with the query stays, behind the row that does.
+#[test]
+fn a_dated_or_reranked_search_keeps_a_row_that_shares_no_query_word() {
+    let embedder = r#"{"available":true,"answering":null,"enabled":true,"remaining_ms":120000}"#;
+    let pack = concat!(
+        r#"{"hits":["#,
+        r#"{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","score":0.8,"#,
+        r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
+        r#""ballots":2,"of":2},"#,
+        r#"{"id":"k2","kind":"lesson","text":"a tuesday weather report","score":0.7,"#,
+        r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
+        r#""ballots":2,"of":2}],"rank":"fused"}"#,
+    );
+    let seat = serve_hits(embedder, pack);
+    let dated = ["search", "--as-of", "2026-01-01", "kiln"];
+    let reranked = ["search", "--rerank", "kiln"];
+    for args in [&dated[..], &reranked[..]] {
+        let (code, stdout, stderr, _) = run(&seat, args);
+        let said = format!("{stdout}{stderr}");
+        assert!(code == 0, "{args:?}: {said}");
+        let first = stdout.find("the kiln fires at dusk");
+        let second = stdout.find("a tuesday weather report");
+        assert!(first.is_some() && second.is_some(), "{args:?}: {said}");
+        assert!(first < second, "{args:?}: {said}");
+        assert!(
+            !stderr.contains("These are word matches"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// An empty page while the encoder is loading still names the command to
 /// run again, with the remaining time when the writer sends one.
 #[test]
