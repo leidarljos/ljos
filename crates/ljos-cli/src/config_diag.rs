@@ -894,6 +894,11 @@ const VARS: &[Var] = &[
         group: "ljos",
     },
     Var {
+        name: "LJOS_TEST_SHARD_SLOW",
+        default: "ljos:release_runner",
+        group: "ljos",
+    },
+    Var {
         name: "LJOS_TEST_WRITER_DIRECTORY",
         default: "unset",
         group: "ljos",
@@ -2671,6 +2676,18 @@ mod tests {
             "LJOS_SEAT"
         );
         assert_eq!(nearest("quorun", key_names()), "quorum");
+    }
+
+    #[test]
+    fn the_shard_selector_is_known_and_a_typo_still_gets_a_suggestion() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(known_var("LJOS_TEST_SHARD_SLOW"));
+        let typo = "LJOS_TEST_SHARD_SLO";
+        assert!(!known_var(typo));
+        assert_eq!(
+            nearest(typo, VARS.iter().map(|var| var.name)),
+            "LJOS_TEST_SHARD_SLOW"
+        );
     }
 
     #[test]

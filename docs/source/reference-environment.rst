@@ -222,6 +222,7 @@ LJOS variables
 - ``LJOS_TEST_HOSTNAME`` default unset
 - ``LJOS_TEST_REQUIRE_TOOLS`` default unset
 - ``LJOS_TEST_SESSION`` default unset
+- ``LJOS_TEST_SHARD_SLOW`` default ljos:release_runner
 - ``LJOS_TEST_WRITER_DIRECTORY`` default unset
 - ``LJOS_TRACKER_BATCH_SECS`` default 60 seconds
 - ``LJOS_TRACKER_DIR`` default unset
