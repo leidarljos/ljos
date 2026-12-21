@@ -236,6 +236,36 @@ fn each_completion_script_parses() {
     }
 }
 
+/// `status` is a visible alias of `doctor`. A hidden alias still runs, but
+/// the shells would no longer offer it.
+#[test]
+fn each_shell_script_offers_status_as_the_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let doctor = "'Check that ljos is ready, and print the rows that need action'";
+    let shells = [
+        ("bash", "ljos,status)".to_string()),
+        (
+            "zsh",
+            "'status:Check that ljos is ready, and print the rows that need action'".to_string(),
+        ),
+        ("fish", format!("-f -a \"status\" -d {doctor}")),
+        (
+            "powershell",
+            format!("[CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, {doctor})"),
+        ),
+        ("elvish", format!("cand status {doctor}")),
+    ];
+    for (shell, line) in shells {
+        let out = run(dir.path(), &["completions", shell]);
+        assert!(out.status.success(), "{shell}: {}", text(&out));
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            body.contains(&line),
+            "{shell} completion script does not offer status as doctor: {line}"
+        );
+    }
+}
+
 #[test]
 fn seat_and_ticket_completion_reads_a_small_tracker() {
     let dir = tempfile::tempdir().unwrap();

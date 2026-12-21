@@ -14,6 +14,11 @@ use vissue_core::LogEntry;
 
 use anyhow::{bail, Context, Result};
 
+/// The line when the claim graph gives no list to read. Nothing was handed
+/// back, so the same command is the retry.
+const GRAPH_UNLISTED: &str =
+    "release: the claim graph did not list the claims, so no claim was handed back; run `ljos release --stale` again";
+
 /// Quiet claims a sitting or an inbox prints before the `+N more` line.
 ///
 /// A sitting already ends on the claim it just took. Three forgotten
@@ -176,13 +181,23 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
 /// or not a count of days.
 #[must_use]
 pub fn stale_days_from_env() -> i64 {
-    std::env::var("LJOS_STALE_DAYS")
-        .ok()
-        .map(|raw| raw.trim().to_string())
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| raw.parse().ok())
-        .filter(|days: &i64| *days >= 0)
+    i64::try_from(stale_days_counted(std::env::var("LJOS_STALE_DAYS").ok().as_deref()).value())
         .unwrap_or(DEFAULT_STALE_DAYS)
+}
+
+/// `LJOS_STALE_DAYS` as a count of days. A negative number and other text
+/// stay at [`DEFAULT_STALE_DAYS`]. `0` is kept.
+#[must_use]
+pub(crate) fn stale_days_counted(raw: Option<&str>) -> crate::Counted {
+    let fallback = u64::try_from(DEFAULT_STALE_DAYS).unwrap_or(7);
+    match raw
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<i64>().ok())
+    {
+        Some(days) if days >= 0 => crate::Counted::Used(u64::try_from(days).unwrap_or(u64::MAX)),
+        _ => crate::Counted::Ignored(fallback),
+    }
 }
 
 fn load_tracker() -> Result<Vec<IssueRec>> {
@@ -528,22 +543,20 @@ pub fn release_quiet(
     let listed = match crate::run_captured("claimdag", &["list", "--json"]) {
         Ok(said) => said.stdout,
         Err(err) => {
-            let text = format!("{err:#}");
-            if crate::call_deadline::stalled(&text) {
-                bail!(
-                    "{}",
+            if crate::call_deadline::is_stall(&err) {
+                return Err(crate::call_deadline::stall_error(
                     crate::call_deadline::stall_line(
                         "claimdag",
                         &["list", "--json"],
                         crate::call_deadline::timeout(),
-                    )
-                );
+                    ),
+                ));
             }
-            bail!("release: the claim graph did not answer");
+            bail!("{GRAPH_UNLISTED}");
         }
     };
-    let rows: Vec<serde_json::Value> = serde_json::from_str(listed.trim())
-        .map_err(|_| anyhow::anyhow!("release: the claim graph did not answer"))?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(listed.trim()).map_err(|_| anyhow::anyhow!("{GRAPH_UNLISTED}"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

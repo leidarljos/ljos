@@ -7,6 +7,10 @@ mod help_groups;
 mod release_review;
 mod shell_complete;
 use ljos_cli::output_wrap::Width;
+use ljos_cli::public_text::{
+    block_issue_word, empty_text_line, failure_time_line, not_word, note_break_line, note_id,
+    quoted_word, reply_run, send_run, shown_word, spaced_word,
+};
 use ljos_cli::{
     begin_sitting_preclaim, brief, bump_plan, calibrate, cards, claim, claim_next, cli_assignee,
     compact_sitting_block, complete, conflicts, consensus_steps_for, copy_playbook, due_report,
@@ -195,12 +199,94 @@ enum MemCmd {
         #[arg(long)]
         stale: bool,
         /// How many days without a recall counts as never recalled. The default is 30.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, allow_negative_numbers = true)]
         days: i64,
         /// Remove the memories the report names. Without this, the command only lists them.
         #[arg(long)]
         apply: bool,
         /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrackerCmd {
+    /// Show the RFC 9162 sidecar status, checkpoint state, and pending unflushed writes.
+    ///
+    /// The pack is the sidecar log of tracker writes.
+    ///
+    /// Example: `ljos tracker status`
+    Status {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Print the status report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recent tracker writes recorded in the RFC 9162 sidecar.
+    ///
+    /// The pack is the sidecar log of tracker writes.
+    /// The file is `.sidecar/pack`.
+    ///
+    /// Example: `ljos tracker log -n 20`
+    Log {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Filter to entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Maximum number of recent entries to print (0 for all).
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+        /// Print entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the C2SP checkpoint signature, RFC 9162 consistency and inclusion proofs, and SHA-256 blobs.
+    ///
+    /// Example: `ljos tracker verify`
+    Verify {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Verify only entries matching this root-relative path or suffix.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Print the verification report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seal the RFC 9162 sidecar, sign a C2SP checkpoint, and batch-commit unflushed writes to git.
+    ///
+    /// The pack is the sidecar log of tracker writes.
+    ///
+    /// Example: `ljos tracker flush`
+    Flush {
+        /// Tracker root directory. Absent, resolves `ISSUE_ROOT` / `VISSUE_ROOT` or current workspace.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Commit without pushing even when a safe remote exists.
+        #[arg(long)]
+        no_push: bool,
+        /// Seal and checkpoint the sidecar without creating a git commit.
+        #[arg(long)]
+        no_git: bool,
+        /// Compact `.sidecar/pack` after sealing.
+        #[arg(long)]
+        compact: bool,
+        /// Seal and checkpoint even when no unflushed tracker paths are pending.
+        #[arg(long)]
+        force: bool,
+        /// Non-blocking lock acquisition: exit cleanly if another flush is already running.
+        #[arg(long)]
+        background: bool,
+        /// Suppress stdout output on success.
+        #[arg(long)]
+        quiet: bool,
+        /// Print the flush report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -615,7 +701,11 @@ enum MeshCmd {
         /// Name of this node. The system hostname when omitted.
         #[arg(long, value_name = "NAME")]
         hostname: Option<String>,
-        /// Local SOCKS5 port in userspace mode. `LJOS_MESH_SOCKS_PORT`, then `ports.socks` in `mesh.toml`, then `1055`.
+        /// Local SOCKS5 port in userspace mode. `0`, like an omitted flag,
+        /// falls through to the next source.
+        ///
+        /// `LJOS_MESH_SOCKS_PORT` above 0, then a positive `ports.socks` in
+        /// `mesh.toml`, then `1055`.
         #[arg(long, value_name = "PORT")]
         socks_port: Option<u16>,
         /// Block incoming mesh connections on this node (`--shields-up=true`). `LJOS_MESH_SHIELDS_UP` or `shields_up` in `mesh.toml` when omitted.
@@ -691,7 +781,7 @@ enum RecordCmd {
 enum SeatAction {
     /// Add a seat name to the tracker's seat list.
     ///
-    /// The list is the `seats` table in the tracker's `vissue.toml`. A seat that is not on it cannot write once the list exists.
+    /// The list is the `seats` table in the tracker's `vissue.toml`. Any valid seat can write, listed or not. A file that does not read refuses the write.
     ///
     /// Example: `LJOS_SEAT=alice ljos seat add alice`
     Add {
@@ -834,6 +924,9 @@ struct ReadyArgs {
     /// That ticket is named when it is not a plan.
     #[arg(long, conflicts_with = "json")]
     mine: bool,
+    /// Only tickets nobody holds.
+    #[arg(long, conflicts_with = "mine")]
+    unclaimed: bool,
     /// How many tickets to print. `-n` is this flag. The default page prints 20.
     #[arg(short = 'n', long, value_name = "N", conflicts_with_all = ["all", "mine"])]
     limit: Option<usize>,
@@ -1236,7 +1329,11 @@ enum Cmd {
     /// printed on that empty page. A ticket is included when its title, body
     /// or notes cover the query. A title that shares only one common word
     /// with a longer query is left out. A distinctive word, or two shared
-    /// words, still matches. The notes band needs every query term. An exact
+    /// words, still matches. The notes band needs every query term in one
+    /// body, one logbook entry, or one drawer, or in the title plus that
+    /// unit. Words scattered across separate notes are not a notes match.
+    /// A notes-band ticket from another seat ranks behind this seat's rows
+    /// and behind a memory or a title match. An exact
     /// or near title leads and is ordered by project only, while the encoder
     /// is loading and after, so the equal-coverage keys apply to every other
     /// row. When the tracker orders the page, every other row is ordered by
@@ -1287,7 +1384,9 @@ enum Cmd {
     /// filed on the current ticket's project or a project the query names.
     /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
     /// `--as-of` search carries no cosine, so that line does not keep such
-    /// a row. A word ranking skips `drop_weak_cross_seat`. When that floor
+    /// a row. A plain word ranking skips `drop_weak_cross_seat`. After a
+    /// failed or missing encoder, `--as-of` and `--rerank` rank by words
+    /// and still apply it. When that floor
     /// removes every row, the line is `No relevant matches for "QUERY".`
     /// and it names `--min-score 0`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
@@ -1327,6 +1426,17 @@ enum Cmd {
     /// prints the `not running` line, and exits 0. A pack that stays busy
     /// ranks by words and prints the `busy` line. When no words match on a
     /// busy pack, the command exits 1.
+    /// A warm `/v1/search` waits at most 3 seconds, or `LJOS_SEARCH_BUSY_WAIT` when that is a longer whole number of seconds.
+    /// The word fallback also runs when packsetd sheds the read, or when a warm `/v1/search`
+    /// exceeds `LJOS_SEARCH_BUSY_WAIT` or that 3 second warm budget, whichever is longer.
+    /// A cold encoder, including one packsetd stopped while idle, gets `LJOS_SEARCH_WAIT`
+    /// seconds on top of the warm budget. When that runs out, the stderr line says
+    /// `Memory is warming up` and not `Memory is busy`.
+    /// Set `LJOS_SEARCH_BUSY_WAIT` to a larger whole number of seconds to wait longer.
+    /// `PACKSET_EMBED_QUERY_WAIT_MS` sets how long a search on packsetd waits for its
+    /// embed encoder; that setting is in packset 0.20.0 and later.
+    /// `--explain` names that wait when the search fell back as busy.
+    /// `--mine` keeps this seat's lessons and tickets and leaves another seat's rows out, before the limit.
     #[command(after_help = "Example: `ljos search \"lexical default\"`")]
     Search {
         /// Words to look for.
@@ -1370,16 +1480,43 @@ enum Cmd {
         /// filed on the current ticket's project or a project the query names.
         /// `drop_weak_cross_seat` still applies. On a meaning ranking, a
         /// dated `--as-of` search carries no cosine, so that line does not
-        /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
-        #[arg(long, value_name = "SCORE", default_value = "34")]
+        /// keep such a row. A plain word ranking skips
+        /// `drop_weak_cross_seat`. After a failed or missing encoder,
+        /// `--as-of` and `--rerank` rank by words and still apply it.
+        #[arg(
+            long,
+            value_name = "SCORE",
+            default_value = "34",
+            allow_negative_numbers = true
+        )]
         min_score: f64,
         /// Only this project's tickets and lessons, plus lessons that name no project.
         /// One name. A leading segment that repeats the tracker directory or its org prefix is dropped. Any other slash is refused.
         /// An unknown name exits 1 and names the projects.
         #[arg(short = 'p', long, value_name = "PROJECT")]
         project: Option<String>,
+        /// Only this seat's lessons and tickets. Another seat's rows are
+        /// left out, before the limit.
+        #[arg(long)]
+        mine: bool,
         /// Search the text of long notes instead of memory. Pages changed since the local index last read them are read again first.
-        #[arg(long, conflicts_with_all = ["json", "porcelain", "rerank", "as_of", "valid_at", "explain", "source_machine", "source_seat", "import_id", "attempts", "project"])]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "json",
+                "porcelain",
+                "rerank",
+                "as_of",
+                "valid_at",
+                "explain",
+                "source_machine",
+                "source_seat",
+                "import_id",
+                "attempts",
+                "project",
+                "mine"
+            ]
+        )]
         long: bool,
     },
     /// List memories that contradict each other.
@@ -1517,8 +1654,10 @@ enum Cmd {
     ///
     /// The id names that stored file. `at=` is the produced time in ISO 8601
     /// with this machine's offset. `record -- COMMAND` runs the repo's test
-    /// command and stores a passing record for the current tip, which
-    /// `git push` requires.
+    /// command and stores a passing record for the current tip in
+    /// `.git/ljos-evidence`. With `test` set in `.ljos/gates.toml`, a push
+    /// whose tip has no passing run of that command warns, and still runs. A
+    /// force, delete or dry-run push does not add that warning.
     ///
     /// Example: `ljos evidence ACCESSION`
     Evidence {
@@ -1628,6 +1767,13 @@ enum Cmd {
     /// skipped is one sentence naming the command to run. `--verbose` prints
     /// the tracker and sync lines. `--json` keeps those lines in fields.
     ///
+    /// When no `-p` is given and the project comes from `LJOS_PROJECT` or
+    /// `vissue identity`, `file`, `file --top` and `file --from` print
+    /// `project NAME: SOURCE` to stderr. `NAME` is the project the ticket is
+    /// filed in, and `SOURCE` names where that project came from. `file --from`
+    /// prints one such line per project. A `-p` that you typed prints no
+    /// such line.
+    ///
     /// `--from FILE` files one ticket per row of a JSONL or CSV file with
     /// the columns title, body, tags, parent, priority and type, in one
     /// tracker commit, and prints the new ids one per line. `-p`, `-t`,
@@ -1665,9 +1811,15 @@ enum Cmd {
         /// held issue's files at its top level.
         #[arg(short, long)]
         project: Option<String>,
-        /// The type tag: bug, task, feature, decision.
-        #[arg(short = 't', long = "type")]
+        /// The type tag: bug, feature, task, chore, plan, decision, or a type a ticket on the
+        /// tracker already carries. Case is ignored and the type is filed in lowercase. Any
+        /// other word exits 2.
+        #[arg(short = 't', long = "type", allow_negative_numbers = true)]
         kind: Option<String>,
+        /// The type was checked by `ljos-mcp` before it started this command,
+        /// so the tracker is not read for it again.
+        #[arg(long = "type-checked", hide = true, requires = "kind")]
+        type_checked: bool,
         /// Comma-separated tags.
         #[arg(long)]
         tags: Option<String>,
@@ -1685,7 +1837,12 @@ enum Cmd {
         #[arg(long, value_name = "N", requires = "deadline")]
         quorum: Option<usize>,
         /// RFC 3339 time the ballots are due, with `--quorum`.
-        #[arg(long, value_name = "RFC3339", requires = "quorum")]
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            requires = "quorum",
+            allow_negative_numbers = true
+        )]
         deadline: Option<String>,
         /// The id is already the only line on stdout. Kept for scripts
         /// that pass it.
@@ -1700,10 +1857,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+        /// Needs vissue 0.26.0 or later.
         #[arg(long, conflicts_with = "from")]
         encrypt: bool,
         /// Recipient scope for an encrypted ticket, configured in `vissue.toml`.
-        #[arg(long, value_name = "NAME", conflicts_with = "from")]
+        /// Needs `--encrypt`. Needs vissue 0.26.0 or later.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with = "from",
+            requires = "encrypt"
+        )]
         scope: Option<String>,
     },
     /// Append `Options: A, B` to an issue. Two or more, separated by commas.
@@ -1740,7 +1904,7 @@ enum Cmd {
     ///
     /// `ljos note TEXT...` notes on the issue this conversation holds.
     /// With none open, it exits 1 and names `ljos sitting ISSUE`.
-    /// An empty id exits 1 and writes nothing.
+    /// An empty id exits 1 and writes nothing. An empty text exits 2.
     /// `ljos note ID TEXT...` notes on ID. When ID is not that issue, the
     /// note is still written and stderr names both. `--quiet` leaves that
     /// line off. A first word that is an id `vissue create` mints is the
@@ -1773,7 +1937,7 @@ enum Cmd {
     )]
     Note {
         /// The note, or an issue id and then the note. With `--file`, only the id.
-        #[arg(value_name = "WORDS", required_unless_present = "file", num_args = 1..)]
+        #[arg(value_name = "TEXT", required_unless_present = "file", num_args = 1..)]
         words: Vec<String>,
         /// Keep this file as a long note on the ticket. `-` reads stdin.
         #[arg(long, value_name = "PATH")]
@@ -1862,13 +2026,15 @@ enum Cmd {
     },
     /// Write to one seat (`SEAT TEXT...`), or to a group with `--group NAME`.
     ///
+    /// An empty message exits 2.
+    ///
     /// Example: `ljos send bob "the codec is chosen"`
     Send {
         /// The seat and the message, or with `--group` the message alone.
-        #[arg(value_name = "WORDS", required = true, num_args = 1..)]
+        #[arg(value_name = "SEAT TEXT", required = true, num_args = 1..)]
         words: Vec<String>,
         /// Write to every other member of this group.
-        #[arg(long)]
+        #[arg(long, value_name = "NAME")]
         group: Option<String>,
         /// Show this ahead of other mail on the next prompt.
         #[arg(long)]
@@ -1887,7 +2053,10 @@ enum Cmd {
     /// `ljos inbox --all` shows mail already read. `ljos reply` still
     /// answers it. `ljos hook --prompt` writes a receipt for each message
     /// it shows. A memory store that does not answer is an error and the exit is
-    /// non-zero. The pack is this seat's memory store. A memory store that runs
+    /// non-zero. The pack is this seat's memory store. A pack that does not
+    /// answer before the command writes says nothing was written and to run
+    /// the command again; after `--sync` it says the pack did not answer
+    /// after the tracker fetch. A memory store that runs
     /// out of time prints `pack busy, try again` and exits 75.
     ///
     /// Example: `ljos inbox`
@@ -1917,6 +2086,8 @@ enum Cmd {
         id: String,
     },
     /// Answer a message. The reply goes to its sender and keeps its issue.
+    ///
+    /// An empty reply exits 2.
     ///
     /// Example: `ljos reply 1 agreed`
     Reply {
@@ -2074,7 +2245,9 @@ enum Cmd {
     /// The id breaks the last tie.
     /// The page prints the first 20, headed `ready  shown X of Y`.
     /// `-n N` prints N tickets. `--limit N` is the same flag. `--all` prints every ticket.
-    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`, `-p` and `--mine`.
+    /// `--unclaimed` lists only tickets nobody holds, and it conflicts with `--mine`.
+    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`,
+    /// `-p`, `--unclaimed` and `--mine`.
     /// A page that shows every ticket prints no such line.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
@@ -2090,6 +2263,9 @@ enum Cmd {
     /// A ticket this seat holds comes first, then higher priority, then the newest note, claim or filing.
     /// The page prints the first 20, headed `ready  shown X of Y`.
     /// `-n N` prints N tickets. `--limit N` is the same flag. `--all` prints every ticket.
+    /// `--unclaimed` lists only tickets nobody holds, and it conflicts with `--mine`.
+    /// A page that leaves tickets out ends with one line naming `--limit`, `--all`,
+    /// `-p`, `--unclaimed` and `--mine`.
     /// `-p PROJECT` keeps one project.
     /// `--json` prints `shown`, `total` and `rows` for that same page and that same order.
     /// `--mine` names the next unfinished item of each plan this seat holds.
@@ -2164,7 +2340,7 @@ enum Cmd {
     Reap {
         /// How long a claim may sit with no claim or tracker commit: 6h, 90m, 2d.
         #[arg(long, default_value = "6h")]
-        idle: String,
+        idle: DurationText,
         /// Release and mail. Absent: print what would happen.
         #[arg(long)]
         apply: bool,
@@ -2184,7 +2360,7 @@ enum Cmd {
         /// Probability in (0, 1] that the choice is the outcome. Recorded;
         /// `ljos learn` scores it once the outcome is named, and no settle
         /// or push cite weighs it.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         confidence: Option<f64>,
         /// Ids of stored files this ballot used, comma-separated, or `none`.
         /// Omitted means `none`.
@@ -2286,7 +2462,7 @@ enum Cmd {
         /// Name of the voter.
         name: String,
         /// How far the persona moves off its ballot in a settle; 1 is a plain voter.
-        #[arg(long, default_value_t = 0.5)]
+        #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
         anchor: f64,
         /// How this persona reads the work, in a sentence or two.
         #[arg(long, required_unless_present = "retire")]
@@ -2497,14 +2673,19 @@ enum Cmd {
         #[arg(long)]
         stale: bool,
         /// Days untouched before a claim is stale. The default is `LJOS_STALE_DAYS`, or 7.
-        #[arg(long, value_name = "N", requires = "stale")]
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "stale",
+            allow_negative_numbers = true
+        )]
         days: Option<i64>,
         /// Hand the day-counted claims back. Without this, `--days` only prints them.
         #[arg(long, requires = "stale")]
         yes: bool,
         /// Quiet longer than this before a claim is released: `900`, `15m`, `6h` or `2d`. The default is `LJOS_LEASE_SECS`, 900 seconds.
         #[arg(long, value_name = "DURATION", requires = "stale")]
-        older_than: Option<String>,
+        older_than: Option<DurationText>,
         /// Print what would be released and change nothing.
         #[arg(long, requires = "stale")]
         dry_run: bool,
@@ -2745,7 +2926,12 @@ enum Cmd {
         /// With `--quorum`, the RFC 3339 time the ballots were due. Past it
         /// and still short, the vote has lapsed: the tracker notes `quorum
         /// timed out` once and this exits 3.
-        #[arg(long, value_name = "RFC3339", requires = "quorum")]
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            requires = "quorum",
+            allow_negative_numbers = true
+        )]
         deadline: Option<String>,
     },
     /// Sign the record of a cloud run on a ticket.
@@ -2783,6 +2969,7 @@ enum Cmd {
         /// Who is being weighed. A seat or a persona name.
         to: String,
         /// How much FROM counts TO, from just above 0 up to 1.
+        #[arg(allow_negative_numbers = true)]
         weight: f64,
         /// Ids of stored files this row stands on. Repeat for several.
         #[arg(long)]
@@ -2805,7 +2992,21 @@ enum Cmd {
     /// interactively when you want to check published versions on
     /// `https://index.crates.io/`; do not pass it indiscriminately in scripts,
     /// loops, CI, or ephemeral hosts.
-    #[command(after_help = "Example: `ljos doctor`")]
+    ///
+    /// `ljos status` runs this same check.
+    ///
+    /// For `LJOS_REGISTRY_CHECK`, `LJOS_PROBE_WAIT`,
+    /// `LJOS_USER_RULES_SYNC_MS`, `LJOS_CLAIM_NOW`, and the single-default
+    /// numeric settings this command checks, a value the reader does not
+    /// keep ends with `; ignored, ... is in effect`.
+    ///
+    /// A value of those settings stopped at a ceiling ends with
+    /// `; clamped to ...`.
+    ///
+    /// When an environment variable overrides `mcp.row_cap`, `mcp.idle_drop`,
+    /// or `mcp.orphan_idle`, that file row ends with `; overridden by` that
+    /// variable and the value in effect.
+    #[command(visible_alias = "status", after_help = "Example: `ljos doctor`")]
     Doctor {
         /// Print every row, the ones that answer included.
         #[arg(long, visible_alias = "verbose")]
@@ -2831,6 +3032,10 @@ enum Cmd {
     /// Needs the `ljos-hud` program. A missing program exits 127. `--hide`
     /// when that program is not installed exits 0. `ljos statusline` prints
     /// the same seat in one line without that program.
+    /// `--size` is width x height, from 320 to 8192, and `--watch-secs` is
+    /// a whole number of seconds from 1 to 3600.
+    /// A flag wins over `LJOS_HUD_SIZE` or `LJOS_HUD_WATCH_SECS`.
+    /// Those win over 1100x720 and 2 seconds. A bad value exits 2.
     ///
     /// Example: `ljos hud`
     Hud {
@@ -2849,6 +3054,18 @@ enum Cmd {
         /// Write a user-local .desktop launcher and Sway overlay include.
         #[arg(long)]
         install_desktop: bool,
+        /// Window size as width x height, from 320 to 8192.
+        ///
+        /// Default is `LJOS_HUD_SIZE`, or 1100x720. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--size` value.
+        #[arg(long, value_name = "WxH", allow_hyphen_values = true)]
+        size: Option<String>,
+        /// Watch period in whole seconds, from 1 to 3600.
+        ///
+        /// Default is `LJOS_HUD_WATCH_SECS`, or 2. This flag wins.
+        // `allow_hyphen_values` keeps a leading dash as the `--watch-secs` value.
+        #[arg(long, value_name = "N", allow_hyphen_values = true)]
+        watch_secs: Option<String>,
     },
     /// Print how work on one ticket is meant to run.
     ///
@@ -2870,7 +3087,8 @@ enum Cmd {
     /// when that login is missing. A session with no id that would share the
     /// bare runner name says so.
     /// `add` writes a row in the tracker's vissue.toml. The first `add`
-    /// starts the list, and a seat that is not on it cannot write.
+    /// starts the list. A seat that is not on it can still write.
+    /// A file that does not read refuses the write.
     /// `grant` records a quoted yes to close. `--via` has to be this
     /// process's seat.
     ///
@@ -3071,13 +3289,14 @@ enum Cmd {
         /// The habit's name; absent, list every habit.
         name: Option<String>,
         /// The reading; absent, show the habit.
+        #[arg(allow_negative_numbers = true)]
         value: Option<f64>,
         /// The unit the reading is in, for the reader.
         #[arg(long, default_value = "")]
         unit: String,
         /// How often a reading is taken: 7d, 24h, 2w, 30m. The next is due one cadence on.
         #[arg(long, default_value = "7d")]
-        every: String,
+        every: DurationText,
         /// Where the reading came from: a job id, a run, a file.
         #[arg(long, default_value = "")]
         source: String,
@@ -3108,6 +3327,9 @@ enum Cmd {
         /// No parent for the plan, even while an issue is held.
         #[arg(long, requires = "plan")]
         top: bool,
+        /// File the plan without `:ORDERED: t` so independent items may run in parallel via `ljos schedule`.
+        #[arg(long, requires = "plan")]
+        parallel: bool,
         /// The project the plan is filed in. Pass it with `--plan`. Absent: this checkout's prefix, else Software.
         /// One name. A leading segment that repeats the tracker directory or its org prefix is dropped. Any other slash is refused.
         #[arg(short = 'p', long)]
@@ -3143,7 +3365,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once the proof and settled consensus are in place.
+    ///
+    /// The deed is the stored record of finished work.
     ///
     /// A sitting is one conversation's claim on an issue.
     /// On a ticket this sitting claimed that is not a `checklist` heading, the claim is handed back.
@@ -3178,7 +3402,7 @@ enum Cmd {
         #[arg(long, requires = "outcome")]
         new_option: bool,
         /// The factor a refuted voter shrinks by when an outcome is named.
-        #[arg(long, default_value_t = LEARN_BETA)]
+        #[arg(long, default_value_t = LEARN_BETA, allow_negative_numbers = true)]
         beta: f64,
         /// Claim generation recorded when the work was taken. Absent: the live one. A stale generation is refused.
         #[arg(long)]
@@ -3186,7 +3410,7 @@ enum Cmd {
         /// The name that holds it. Absent: this conversation's holder (`ljos seat`).
         #[arg(long)]
         assignee: Option<String>,
-        /// Complete the claim and close the tracker ticket. A runner is refused unless a standing grant covers this seat and this ticket. CANCELLED with `--status cancelled`. With `--status failed` the claim is handed back and the ticket stays open. Only when the work is accepted or dropped, not when the work session ends.
+        /// Complete the claim and close the tracker ticket. For `--status done`, requires no open children, a verified deed, and settled consensus (or passed workflow or signoff checks). CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
         #[arg(long)]
         close: bool,
         /// Link the memories the ticket's title activates, say whether they
@@ -3348,6 +3572,54 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Plan conflict-free parallel execution waves over open tickets, or audit one ticket's touched file scope.
+    ///
+    /// Combines open tracker tickets, `:BLOCKED_BY:` and `:ORDERED:` dependencies, `:FILES:` and `:TARGET:` scopes, and active tracker and claim-graph holds into parallel worker shards. With `--audit ISSUE`, checks git-touched paths under `--repo-root` against the ticket's declared `:FILES:` scopes and exits 1 when any touched path falls outside scope.
+    ///
+    /// Example: `ljos schedule --workers 4 --json`
+    Schedule {
+        /// Limit the schedule to tickets in one project.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Maximum concurrent shards per wave.
+        #[arg(long, default_value_t = 4, value_name = "K")]
+        workers: usize,
+        /// Do not cluster siblings and parents with the same `:PARENT:` into one shard.
+        #[arg(long)]
+        no_group_subtrees: bool,
+        /// Policy for unscoped open tickets: warn, serialize, or project-lock.
+        #[arg(long, default_value = "warn", value_name = "POLICY")]
+        unscoped: String,
+        /// Ignore active tracker claims and claim-graph holds instead of fencing conflicting tickets.
+        #[arg(long)]
+        no_fence_active: bool,
+        /// Infer file scopes from title and body path tokens that exist under `--repo-root` when `:FILES:` is empty.
+        #[arg(long)]
+        infer_paths: bool,
+        /// Repository directory used for `--infer-paths` and `--audit`. Defaults to the current directory.
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+        /// Audit git-touched paths under `--repo-root` against one ticket's declared `:FILES:` scopes.
+        #[arg(long, value_name = "ISSUE")]
+        audit: Option<String>,
+        /// Print the wave schedule or scope audit report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, verify, or flush the RFC 9162 tracker sidecar log and batched git commits.
+    ///
+    /// The pack is the sidecar log of tracker writes.
+    /// When `LJOS_TRACKER_GIT=log` (or `async`, `rfc9162`, `sidecar`), tracker
+    /// mutations append to `.sidecar/pack` (readable by `rfc9162-sidecar`) with
+    /// zero hot-path git subprocesses, and periodically seal a C2SP checkpoint
+    /// and batch-commit unflushed paths into one git commit with `RFC9162-*`
+    /// trailers.
+    ///
+    /// Example: `ljos tracker status`
+    Tracker {
+        #[command(subcommand)]
+        cmd: TrackerCmd,
+    },
     /// Record that one due review was graded.
     ///
     /// The memory counts as recalled, unless `--lapsed` says the review was missed.
@@ -3373,10 +3645,10 @@ enum Cmd {
         #[arg(long)]
         new_option: bool,
         /// The factor a refuted voter shrinks by.
-        #[arg(long, default_value_t = LEARN_BETA)]
+        #[arg(long, default_value_t = LEARN_BETA, allow_negative_numbers = true)]
         beta: f64,
         /// How far a voter who was wrong for a long time moves back toward a full vote after this step. 0 leaves the new weight as the step set it.
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         share: f64,
         /// `record` (the default) counts each voter's hits and misses so far. `hedge` shrinks a voter who was wrong by `--beta`, then moves `--share` of the way back.
         #[arg(long, default_value = "record")]
@@ -3433,27 +3705,532 @@ fn statusline_tty_hint() -> &'static str {
 fn usage_sentence(err: &clap::Error) -> Option<String> {
     use clap::error::{ContextKind, ErrorKind};
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        err.kind(),
+        ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+    ) {
+        if let Some(line) = separator_sentence(&args) {
+            return Some(line);
+        }
+    }
     match err.kind() {
         ErrorKind::InvalidSubcommand => {
             let typed = context_one(err, ContextKind::InvalidSubcommand)?;
-            Some(command_sentence(&typed, &args))
+            // clap calls a dash word on `mesh -- -x` a subcommand.
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else {
+                Some(command_sentence(&typed, &args))
+            }
         }
         ErrorKind::UnknownArgument => {
-            let typed = context_one(err, ContextKind::InvalidArg)?;
-            if typed.starts_with('-') {
+            let Some(typed) = context_one(err, ContextKind::InvalidArg) else {
+                return blank_word_sentence(err, &args);
+            };
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else if typed.starts_with('-') {
                 Some(flag_sentence(&typed, &args))
             } else {
                 Some(command_sentence(&typed, &args))
             }
         }
+        // clap calls a dash word after the issue of `notes` a subcommand that
+        // conflicts with the issue, as in `ljos notes proj-1 -- --`.
+        // A verb that takes a title reads a word after the `--` as a value that
+        // conflicts with a flag before it, as in
+        // `ljos file --from rows.jsonl -- --from`.
+        ErrorKind::ArgumentConflict => {
+            let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
+                return conflict_word_sentence(&args);
+            };
+            if typed.starts_with('-') && after_separator(&typed, &args) {
+                Some(separator_word_sentence(&typed, &args))
+            } else {
+                None
+            }
+        }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
-            value_sentence(err, &args).or_else(|| bad_value(err, &args))
+            let empty = match err.get(ContextKind::InvalidValue) {
+                Some(clap::error::ContextValue::String(text)) => text.is_empty(),
+                _ => false,
+            };
+            let dashed = if empty {
+                dash_after_value_flag(err, &args)
+            } else {
+                None
+            };
+            dashed
+                .or_else(|| value_sentence(err, &args))
+                .or_else(|| bad_value(err, &args))
         }
-        ErrorKind::MissingRequiredArgument => {
-            missing_shell(&args).or_else(|| missing_argument(err, &args))
-        }
+        ErrorKind::MissingRequiredArgument => missing_shell(&args)
+            .or_else(|| missing_send_group(&args))
+            .or_else(|| missing_argument(err, &args)),
         _ => None,
     }
+}
+
+/// The line for a command typed after a leading `--`, or `None` when a
+/// command comes before it.
+///
+/// `--` ends the ljos flags, so clap reads the first word after it as the
+/// command, and a flag there names no command.
+/// A word right after a flag before `--` is that flag's value, unless it
+/// names a command.
+/// The run line moves the first word that names a command in front of the
+/// `--`.
+/// The search skips the word right after `--seat` or after a flag that
+/// takes a value in every command.
+/// It also skips the word after a `vissue claims` flag that takes a value,
+/// such as `--root`, which no ljos command names.
+/// The command may forward the other words.
+/// A word ljos does not keep stays after the `--` when the line runs, as
+/// `ljos claims -- --root <value>` does.
+/// `--seat` and `--in-repo` go in front of the command.
+/// A flag of the command, such as `--mine` or `--json`, goes right after
+/// it.
+/// The tracker rejects those words after `--`.
+/// When neither line runs, the line names the help for that command.
+/// A claims forward that vissue refuses is not named.
+/// Values print as `<value>`, and the check reads the words as typed.
+fn separator_sentence(args: &[String]) -> Option<String> {
+    let at = args.iter().position(|arg| arg == "--")?;
+    let commands = words_at(&[]).commands;
+    let is_command = |word: &str| commands.iter().any(|name| name == word);
+    let mut seat_name = false;
+    let mut after_flag = false;
+    for word in &args[..at] {
+        if seat_name {
+            seat_name = false;
+        } else if word == "--seat" {
+            seat_name = true;
+        } else if !word.starts_with('-') && (!after_flag || is_command(word)) {
+            return None;
+        }
+        after_flag = word.starts_with('-') && !word.contains('=');
+    }
+    let say = |line: &[String]| {
+        format!(
+            "ljos: a command goes before --, so run `{}`.",
+            line.join(" ")
+        )
+    };
+    let rest = &args[at + 1..];
+    let value_flags = value_flags_everywhere();
+    let found = (0..rest.len()).find(|&index| {
+        is_command(&rest[index])
+            && (index == 0
+                || !(value_flags.contains(&rest[index - 1])
+                    || claims_flag_takes_value(&rest[index - 1])))
+    });
+    let Some(found) = found else {
+        return Some("ljos: a command goes before --, so run `ljos help`.".to_string());
+    };
+    let facts = separator_facts(rest[found..].to_vec());
+    let pre = &args[..at];
+    let others: Vec<String> = rest[..found]
+        .iter()
+        .chain(&rest[found + facts.path.len()..])
+        .cloned()
+        .collect();
+    let mut first = RunLine::start();
+    first.extend(pre);
+    first.path(&facts.path);
+    if !others.is_empty() {
+        first.push("--".to_string(), "--");
+        first.extend(&others);
+    }
+    // clap accepts a forwarded `--seat`, `--mine` or `--json`.
+    // vissue rejects the first two after `--`, and ljos reads `--json`.
+    // Those words stay off the trailing `--`.
+    let claim = facts.path.len() == 1 && facts.path[0] == "claims";
+    let kept = others
+        .iter()
+        .any(|word| ljos_keeps(word) || facts.takes(word).is_some() || facts.glued(word).is_some());
+    if !kept && (others.is_empty() || facts.forwards) && run_line_runs(&first.typed) {
+        return Some(say(&first.shown));
+    }
+    let mut front = RunLine::start();
+    let mut moved = RunLine::default();
+    let mut tail = RunLine::default();
+    // `--in-repo` takes no value, so the bare switch stands in only for a
+    // value that turns it on.
+    // `--in-repo=false` or `--in-repo=0` names no run line.
+    let mut in_repo_off = false;
+    let mut words = pre.iter().chain(&others);
+    while let Some(word) = words.next() {
+        let name = word.split('=').next().unwrap_or(word);
+        let bare = name.len() == word.len();
+        if name == "--seat" {
+            front.push(separator_word(word), word);
+            if let Some(value) = bare.then(|| words.next()).flatten() {
+                front.push("<value>".to_string(), value);
+            }
+        } else if name == "--in-repo" {
+            if bare || matches!(&word[name.len() + 1..], "1" | "true") {
+                front.push(name.to_string(), name);
+            } else {
+                in_repo_off = true;
+            }
+        } else if let Some(short) = facts.glued(word) {
+            moved.push(format!("{short}<value>"), word);
+        } else if let Some(takes) = facts.takes(word) {
+            moved.push(separator_word(word), word);
+            if let Some(value) = (takes && bare).then(|| words.next()).flatten() {
+                moved.push("<value>".to_string(), value);
+            }
+        } else {
+            tail.push(separator_word(word), word);
+        }
+    }
+    let forwarded = !tail.typed.is_empty();
+    let mut second = front;
+    second.path(&facts.path);
+    second.append(moved);
+    if forwarded {
+        second.push("--".to_string(), "--");
+        second.append(tail);
+    }
+    if !in_repo_off && (!forwarded || facts.forwards) && run_line_runs(&second.typed) {
+        return Some(say(&second.shown));
+    }
+    // vissue refuses this forward, and no claims flag of ljos explains it.
+    // The hint names nothing when a flag comes first after `--`.
+    // With `claims` first, clap reports `claims` itself, and the next line
+    // would offer the neighbor `claim`, so that order names the help.
+    if claim
+        && found != 0
+        && claims_forward_refused(&others)
+        && !claims_words_own(pre)
+        && !claims_words_own(&others)
+    {
+        return None;
+    }
+    let mut help = vec!["ljos".to_string(), "help".to_string()];
+    help.extend(facts.path.iter().cloned());
+    Some(say(&help))
+}
+
+/// A run line as it prints, beside the same line as typed.
+/// The check parses the typed words, so `--days=3` is a day count there.
+#[derive(Default)]
+struct RunLine {
+    shown: Vec<String>,
+    typed: Vec<String>,
+}
+
+impl RunLine {
+    fn start() -> Self {
+        RunLine {
+            shown: vec!["ljos".to_string()],
+            typed: vec!["ljos".to_string()],
+        }
+    }
+
+    /// One word that prints as `shown`.
+    fn push(&mut self, shown: String, typed: &str) {
+        self.shown.push(shown);
+        self.typed.push(typed.to_string());
+    }
+
+    /// Words that print as [`separator_words`] shows them.
+    fn extend(&mut self, words: &[String]) {
+        self.shown.extend(separator_words(words));
+        self.typed.extend_from_slice(words);
+    }
+
+    /// The command path, which prints as typed.
+    fn path(&mut self, words: &[String]) {
+        self.shown.extend_from_slice(words);
+        self.typed.extend_from_slice(words);
+    }
+
+    fn append(&mut self, other: RunLine) {
+        self.shown.extend(other.shown);
+        self.typed.extend(other.typed);
+    }
+}
+
+/// The flag spellings that take a value in every command that has them, and
+/// `--seat`.
+/// The separator line skips the word after one of them when it looks for
+/// the command, so `ljos -- --seat file claims` names `claims`.
+/// A flag that takes no value somewhere, as `--json` does, is left out.
+fn value_flags_everywhere() -> Vec<String> {
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut cmd = Cli::command();
+            cmd.build();
+            let mut takes = std::collections::BTreeMap::<String, bool>::new();
+            let mut stack = vec![cmd];
+            while let Some(cmd) = stack.pop() {
+                let values = value_flag_spellings(&cmd);
+                for name in flag_spellings(&cmd) {
+                    let value = values.contains(&name);
+                    *takes.entry(name).or_insert(value) &= value;
+                }
+                stack.extend(cmd.get_subcommands().cloned());
+            }
+            let mut names: Vec<String> = takes
+                .into_iter()
+                .filter_map(|(name, value)| value.then_some(name))
+                .collect();
+            names.push("--seat".to_string());
+            names
+        })
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Whether ljos keeps `word`, so the hint must not place it after `--`.
+///
+/// `--seat` and `--in-repo` are process flags.
+/// `--mine`, `--stale` and `--days` stay in ljos and never go to vissue.
+/// vissue rejects them.
+fn ljos_keeps(word: &str) -> bool {
+    let name = word.split('=').next().unwrap_or(word);
+    name == "--seat" || name == "--in-repo" || CLAIMS_OWN_FLAGS.contains(&name)
+}
+
+/// The words of a run line as the line prints them.
+/// The word after `--seat` is a seat name, so it prints as `<value>`.
+fn separator_words(words: &[String]) -> Vec<String> {
+    let mut seat_name = false;
+    words
+        .iter()
+        .map(|word| {
+            if std::mem::take(&mut seat_name) {
+                return "<value>".to_string();
+            }
+            seat_name = word == "--seat";
+            separator_word(word)
+        })
+        .collect()
+}
+
+/// One word of a run line as the line prints it.
+///
+/// A flag prints when its name is at most 24 letters, digits and dashes, as
+/// `--mine` and `-hunter2` are.
+/// The value after its `=` prints as `<value>`, and so does every other
+/// word.
+/// The line never repeats a path, a long token or a word with a quote.
+fn separator_word(word: &str) -> String {
+    let name = word.split('=').next().unwrap_or(word);
+    let plain = name.starts_with('-')
+        && name.len() <= 24
+        && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
+    if !plain {
+        "<value>".to_string()
+    } else if name.len() < word.len() {
+        format!("{name}=<value>")
+    } else {
+        name.to_string()
+    }
+}
+
+/// What the separator line reads from the command tree.
+struct SeparatorFacts {
+    /// The command and the subcommand names right after it.
+    path: Vec<String>,
+    /// That command's flag spellings, each with whether it takes a value.
+    flags: Vec<(String, bool)>,
+    /// Whether that command takes dash-led words after `--`, as `claims` does
+    /// for `vissue claims`.
+    forwards: bool,
+}
+
+impl SeparatorFacts {
+    /// Whether the flag of the command that `word` names takes a value.
+    /// `None` when the command has no such flag.
+    fn takes(&self, word: &str) -> Option<bool> {
+        let name = word.split('=').next().unwrap_or(word);
+        self.flags
+            .iter()
+            .find(|(flag, _)| flag.as_str() == name)
+            .map(|&(_, takes)| takes)
+    }
+
+    /// The short flag of the command that `word` names with its value glued
+    /// on, as `-pdemo` names `-p`.
+    /// `None` unless that flag takes a value, so `-hunter2` stays one word.
+    fn glued<'a>(&self, word: &'a str) -> Option<&'a str> {
+        let name = flag_name(word);
+        let glued = !word.starts_with("--") && !word.contains('=') && name.len() < word.len();
+        (glued && self.takes(name) == Some(true)).then_some(name)
+    }
+}
+
+/// The facts for the command `words` start with.
+/// The tree is built on the 8 MiB thread [`words_at`] uses.
+fn separator_facts(words: Vec<String>) -> SeparatorFacts {
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || separator_facts_inner(&words))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+fn separator_facts_inner(words: &[String]) -> SeparatorFacts {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut path = Vec::new();
+    for word in words {
+        let Some(sub) = cmd.find_subcommand(word).cloned() else {
+            break;
+        };
+        path.push(word.clone());
+        cmd = sub;
+    }
+    let mut flags = Vec::new();
+    for arg in cmd.get_arguments() {
+        let takes = arg.get_action().takes_values();
+        let longs = arg
+            .get_long()
+            .into_iter()
+            .chain(arg.get_all_aliases().unwrap_or_default());
+        flags.extend(longs.map(|long| (format!("--{long}"), takes)));
+        let shorts = arg
+            .get_short()
+            .into_iter()
+            .chain(arg.get_all_short_aliases().unwrap_or_default());
+        flags.extend(shorts.map(|short| (format!("-{short}"), takes)));
+    }
+    let forwards = cmd
+        .get_arguments()
+        .any(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+    SeparatorFacts {
+        path,
+        flags,
+        forwards,
+    }
+}
+
+/// Whether `line` runs as a command.
+/// The process flags come off first, as they do in `run_command`.
+/// Help and version count, since neither is a usage error.
+/// A `claims` line runs only when [`claims_line_runs`] says so, and not
+/// with both `--mine` and `--json`, which `run_command` refuses.
+fn run_line_runs(line: &[String]) -> bool {
+    let raw: Vec<std::ffi::OsString> = line.iter().map(Into::into).collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let (_, _, args) = take_process_flags(&raw);
+            match Cli::command()
+                .try_get_matches_from(args)
+                .and_then(|matches| Cli::from_arg_matches(&matches))
+            {
+                Ok(Cli {
+                    cmd:
+                        Cmd::Claims {
+                            mine,
+                            stale,
+                            json,
+                            by,
+                            agent,
+                            project,
+                            args,
+                            ..
+                        },
+                }) => {
+                    !(mine && json) && claims_line_runs(mine, stale, &by, &agent, &project, &args)
+                }
+                Ok(_) => true,
+                Err(err) => matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ),
+            }
+        })
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Whether a parsed `ljos claims` runs.
+/// Each forwarded word is a `vissue claims` flag or the value of one, since
+/// vissue takes no other word, and [`claims_forward_refused`] passes it.
+/// Every flag that takes a value has one.
+/// The line mixes no `--mine` or `--stale` with a forward, as
+/// [`claims_usage_line`] requires.
+fn claims_line_runs(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> bool {
+    if claims_forward_refused(args) {
+        return false;
+    }
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if claims_flag_takes_value(word) && words.next().is_none() {
+            return false;
+        }
+    }
+    !claims_mixed(mine, stale, by, agent, project, args)
+}
+
+/// Whether `words` are a claims forward that vissue 0.25.0 refuses.
+///
+/// A bare value is refused, and so is a flag vissue does not take.
+/// So is `=` on a flag that takes no value, as `--json=true` does.
+/// `--in-repo=1` is refused here; the line parks the name in front.
+fn claims_forward_refused(words: &[String]) -> bool {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--" || !word.starts_with('-') || !vissue_claims_flag(word) {
+            return true;
+        }
+        let takes = matches!(
+            flag_name(word),
+            "--by" | "--agent" | "-p" | "-P" | "--project" | "--root" | "--prefix"
+        );
+        if word.contains('=') {
+            if !takes {
+                return true;
+            }
+        } else if claims_flag_takes_value(word) {
+            match words.next() {
+                Some(value) if value != "--" && !value.starts_with('-') => {}
+                Some(_) => return true,
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `words` name `--mine`, `--stale` or `--days`.
+fn claims_words_own(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|word| CLAIMS_OWN_FLAGS.contains(&flag_name(word)))
+}
+
+/// Whether a claims line mixes `--mine` or `--stale` with a forward.
+fn claims_mixed(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> bool {
+    let forwarded = by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
+    (mine || stale) && forwarded
 }
 
 /// The page `ljos ready` and `ljos list` print.
@@ -3462,6 +4239,7 @@ fn print_ready(args: ReadyArgs) -> Result<()> {
         project,
         json,
         mine,
+        unclaimed,
         limit,
         all,
     } = args;
@@ -3472,7 +4250,14 @@ fn print_ready(args: ReadyArgs) -> Result<()> {
         );
     } else {
         let page = ljos_cli::scan::for_reader(
-            &ljos_cli::ready_view(project.as_deref(), json, limit, all, Width::stdout())?,
+            &ljos_cli::ready_view(
+                project.as_deref(),
+                json,
+                limit,
+                all,
+                unclaimed,
+                Width::stdout(),
+            )?,
             human_color(),
         );
         ljos_cli::emit_raw!("{page}");
@@ -3494,11 +4279,13 @@ fn root_synonym(typed: &str) -> Option<&'static str> {
         "close" => Some("finish"),
         "create" | "new" => Some("file"),
         "delete" | "rm" | "remove" => Some("forget"),
-        "status" => Some("doctor"),
+        "stat" | "status" => Some("doctor"),
         "stats" => Some("digest"),
         "edit" => Some("memories"),
         "memorize" | "memorise" => Some("remember"),
         "review" => Some("proposals"),
+        "view" | "info" | "get" | "details" | "describe" | "children" => Some("show"),
+        "unclaim" | "unassign" => Some("release"),
         _ => None,
     }
 }
@@ -3532,12 +4319,13 @@ fn recall_words_sentence(args: &[String]) -> String {
     }
 }
 
-/// The three verbs for a lessons word, each as a line that runs.
+/// The three verbs for a lessons word.
 ///
 /// The words after it are not repeated, since they may be private.
 fn lessons_sentence(typed: &str) -> String {
+    let word = spaced_word(typed);
     format!(
-        "ljos: no command {typed}. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`."
+        "ljos: no command{word}. To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`."
     )
 }
 
@@ -3609,22 +4397,281 @@ fn start_of_verb<'a>(word: &str, names: &'a [String]) -> Option<&'a str> {
     found.next().is_none().then_some(first.as_str())
 }
 
-/// `issues`, `tickets` and `todo` are not commands.
+/// `issues`, `tickets`, `todo` and `board` are not commands.
 ///
 /// A person reaching for a board means the ready list. Claims is where a
 /// ticket already in hand shows up. The word is not run. `list` and `ls`
 /// are commands, and run.
+///
+/// `mail`, `mailbox`, `message` and `messages` are not commands either.
+/// Reading mail is `inbox` and writing it is `send`, so the line names both.
 fn listing_sentence(typed: &str) -> Option<String> {
     match typed.to_ascii_lowercase().as_str() {
-        "issues" | "tickets" | "todo" => Some(format!(
-            "ljos: no command {typed}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held."
+        "issues" | "tickets" | "todo" | "board" => Some(format!(
+            "ljos: no command{}, and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.",
+            spaced_word(typed)
+        )),
+        "mail" | "mailbox" | "message" | "messages" => Some(format!(
+            "ljos: no command{}. To read mail run `ljos inbox`, and to send a message \
+             run `ljos send SEAT TEXT`, or `ljos send --group NAME TEXT` to write to a group.",
+            spaced_word(typed)
         )),
         _ => None,
     }
 }
 
+/// Whether `vissue claims` takes this flag. `ljos claims` forwards the
+/// words after its own flags, and maps `--agent` to `--by` on the way.
+/// The list is the pinned vissue's, with `-P`, the hidden short alias of
+/// `--project`: vissue takes it, and its help does not print it. A
+/// `bare_ljos` test checks that the pinned vissue takes `-P`.
+fn vissue_claims_flag(arg: &str) -> bool {
+    matches!(
+        flag_name(arg),
+        "--" | "--by"
+            | "--agent"
+            | "-p"
+            | "-P"
+            | "--project"
+            | "--root"
+            | "--prefix"
+            | "--json"
+            | "--no-route"
+            | "-h"
+            | "--help"
+    )
+}
+
+/// Whether this `vissue claims` flag takes the next word as its value.
+/// A value joined to it, as in `--root=/x` or `-pdemo`, is not the next word.
+fn claims_flag_takes_value(arg: &str) -> bool {
+    let name = flag_name(arg);
+    name.len() == arg.len()
+        && matches!(
+            name,
+            "--by" | "--agent" | "-p" | "-P" | "--project" | "--root" | "--prefix"
+        )
+}
+
+/// The first word of `args` that `vissue claims` would refuse as a flag.
+/// The words after `--` are not flags, and neither is the value after a
+/// flag that takes one, so the check lets `--prefix -x` through. A `--`
+/// in the place of that value still ends the scan, as vissue's parser
+/// reads it as the separator and not as the value.
+fn unknown_claims_flag(args: &[String]) -> Option<&String> {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            continue;
+        }
+        if !vissue_claims_flag(arg) {
+            return Some(arg);
+        }
+        if claims_flag_takes_value(arg) && words.next().is_some_and(|value| value == "--") {
+            return None;
+        }
+    }
+    None
+}
+
+/// The words the `ljos claims` flag check reads: the forwarded words, with
+/// the `--` clap drops put back. clap keeps a `--` once the trailing words
+/// have started, but drops one that comes before them, as in
+/// `ljos claims -- --bogus`. When the command line `typed` ends with `args`
+/// and the word before them is `--`, that `--` goes back in front. Only the
+/// check reads it: `vissue claims` takes options only and refuses any word
+/// after a leading `--`, so the forward sends clap's words.
+fn claims_words(args: &[String], typed: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    let before = typed.len().checked_sub(args.len() + 1);
+    if let Some(at) = before {
+        if !args.is_empty() && typed[at] == "--" && typed[at + 1..] == *args {
+            words.push("--".to_string());
+        }
+    }
+    words.extend_from_slice(args);
+    words
+}
+
+/// The flags of `ljos claims` that stay in ljos and never go to vissue.
+const CLAIMS_OWN_FLAGS: [&str; 3] = ["--mine", "--stale", "--days"];
+
+/// The flags `vissue claims` takes that `ljos claims` does not name itself.
+const VISSUE_CLAIMS_ONLY: [&str; 3] = ["--root", "--prefix", "--no-route"];
+
+/// The flags of [`VISSUE_CLAIMS_ONLY`] that take no value.
+const VISSUE_CLAIMS_BARE: [&str; 1] = ["--no-route"];
+
+/// The line for a word of `words` that `vissue claims` would refuse.
+///
+/// clap passes every word from the first one it does not know on to
+/// vissue, so `--mine`, `--stale` or `--days` after a vissue flag lands
+/// there. That flag is ljos's own, so the line says it does not go with
+/// the vissue flag rather than that claims has no such flag. It skips
+/// `--agent` and the value after it, as the forward sends `--agent` to
+/// vissue as `--by`, and it stops at `--`, even a `--` in the place of
+/// that value, as vissue reads it as the separator. Any other word gets
+/// the mistyped-flag line, which picks the closest from the flags of
+/// claims and the ones only vissue takes.
+fn claims_flag_sentence(typed: &str, words: &[String], typed_args: &[String]) -> String {
+    if CLAIMS_OWN_FLAGS.contains(&flag_name(typed)) {
+        let own = flag_shown(typed);
+        let mut rest = words.iter();
+        let mut passed = None;
+        while let Some(word) = rest.next() {
+            if word == "--" {
+                break;
+            }
+            if !word.starts_with('-') || !vissue_claims_flag(word) {
+                continue;
+            }
+            if flag_name(word) != "--agent" {
+                passed = Some(word);
+                break;
+            }
+            if claims_flag_takes_value(word) {
+                match rest.next() {
+                    Some(value) if value != "--" => {}
+                    _ => break,
+                }
+            }
+        }
+        return match passed {
+            Some(word) => format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            ),
+            None => format!(
+                "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+            ),
+        };
+    }
+    flag_sentence_with(typed, typed_args, &VISSUE_CLAIMS_ONLY, &VISSUE_CLAIMS_BARE)
+}
+
+/// Where the words after the `claims` command start in `typed`, the
+/// command line after the program name. The command is the first word
+/// that is not a flag or the name after `--seat`, so a seat named
+/// `claims` does not move the scan.
+fn claims_command_end(typed: &[String]) -> usize {
+    let mut seat_name = false;
+    for (at, word) in typed.iter().enumerate() {
+        if seat_name {
+            seat_name = false;
+        } else if word == "--seat" {
+            seat_name = true;
+        } else if !word.starts_with('-') {
+            return at + 1;
+        }
+    }
+    0
+}
+
+/// The line for `--mine` or `--stale` given with a word that goes to
+/// `vissue claims`. It names the first word of `typed` after the `claims`
+/// command that is not a flag of ljos's own: `--agent` as typed, a flag
+/// vissue takes as one passed to vissue, and anything else as the words passed.
+/// A `--` in the place of the value of `--days` ends the scan, as it
+/// does in the scan of `claims_flag_sentence`.
+fn claims_mix_sentence(own: &str, typed: &[String]) -> String {
+    let mut words = typed[claims_command_end(typed)..].iter();
+    let mut first = None;
+    while let Some(word) = words.next() {
+        let name = flag_name(word);
+        if name == "--days" && name.len() == word.len() {
+            match words.next() {
+                Some(value) if value != "--" => continue,
+                _ => break,
+            }
+        }
+        if CLAIMS_OWN_FLAGS.contains(&name) || name == "--json" {
+            continue;
+        }
+        first = Some(word);
+        break;
+    }
+    match first {
+        Some(word) if flag_name(word) == "--agent" => {
+            format!("ljos: claims {own} does not go with --agent, so drop one of them.")
+        }
+        Some(word) if word != "--" && word.starts_with('-') && vissue_claims_flag(word) => {
+            format!(
+                "ljos: claims {own} does not go with {}, which is passed to vissue claims, so drop one of them.",
+                flag_shown(word)
+            )
+        }
+        _ => format!(
+            "ljos: claims {own} does not go with the words passed to vissue claims, so drop one of them."
+        ),
+    }
+}
+
+/// The usage line for a `claims` mix, or `None` when the command may run.
+///
+/// The missing-tracker line comes later, so in a checkout that has no
+/// tracker, `claims --mine --in-repo --root` names `--root`.
+/// The run line for a mistyped flag reads the line as typed, so it keeps
+/// `--seat NAME` and `--in-repo` in their places.
+fn claims_usage_line(
+    mine: bool,
+    stale: bool,
+    by: &Option<String>,
+    agent: &Option<String>,
+    project: &Option<String>,
+    args: &[String],
+) -> Option<String> {
+    let typed_args = parsed_command_line();
+    let words = claims_words(args, &typed_args);
+    if let Some(typed) = unknown_claims_flag(&words) {
+        return Some(claims_flag_sentence(typed, &words, &typed_command_line()));
+    }
+    if claims_mixed(mine, stale, by, agent, project, args) {
+        let own = if mine { "--mine" } else { "--stale" };
+        return Some(claims_mix_sentence(own, &typed_args));
+    }
+    None
+}
+
+/// The words `ljos claims` sends to `vissue claims`, with ljos's `--agent`
+/// spelled `--by`. A flag's value and every word after `--` go as typed.
+fn claims_forward_words(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut value = false;
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            out.push(arg.clone());
+        } else if arg == "--" {
+            literal = true;
+            value = false;
+            out.push(arg.clone());
+        } else if value {
+            value = false;
+            out.push(arg.clone());
+        } else {
+            value = arg.starts_with('-') && claims_flag_takes_value(arg);
+            out.push(match arg.as_str() {
+                "--agent" => "--by".to_string(),
+                a => a
+                    .strip_prefix("--agent=")
+                    .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
+            });
+        }
+    }
+    out
+}
+
 fn command_sentence(typed: &str, args: &[String]) -> String {
-    let path = command_words(args, typed);
+    // An earlier copy of the word can be the verb, as in
+    // `ljos file title file`, so the path ends at the last copy.
+    let end = args
+        .iter()
+        .rposition(|arg| arg == typed)
+        .unwrap_or(args.len());
+    let path = command_words_rest(&args[..end]);
     let here = words_at(&path);
     if here.at == ["recall"] && here.commands.is_empty() {
         return recall_words_sentence(args);
@@ -3643,12 +4690,51 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     } else {
         None
     };
-    let picked = picked.or_else(|| pick_verb(typed, &here.commands));
+    // A word already in the path is not a mistyped command.
+    // Matching it would rewrite the verb, as in `ljos mesh mesh`.
+    // `pick_verb` ignores case, so this check does too.
+    let in_path = here.at.iter().any(|word| word.eq_ignore_ascii_case(typed));
+    let picked = picked.or_else(|| {
+        if in_path {
+            None
+        } else {
+            pick_verb(typed, &here.commands)
+        }
+    });
     match picked {
         Some(name) => {
-            let rewritten = rewrite_arg(args, typed, &name, &here.at);
-            let word = shown_word(typed).map_or(String::new(), |word| format!(" {word}"));
+            let rewritten = rewrite_arg(args, typed, &name, &here);
+            let word = spaced_word(typed);
+            if rewritten.split(' ').any(|word| word == "--") && !line_parses(&rewritten) {
+                // A `--` before the command makes clap read it as a value.
+                if args[..end].iter().any(|arg| arg == "--") {
+                    return separator_help_sentence(typed, &name, &here);
+                }
+                // The command came before the `--`, but its words after it do not run.
+                let help = std::iter::once("ljos help")
+                    .chain(here.at.iter().map(String::as_str))
+                    .chain([name.as_str()])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return format!(
+                    "ljos: no command{word}, and the closest is {name}, so run `{help}`."
+                );
+            }
             format!("ljos: no command{word}, and the closest is {name}, so run `{rewritten}`.")
+        }
+        // A verb with no subcommands under it has no command to mistype.
+        // The word is one past the last one the verb takes.
+        None if !here.at.is_empty() && here.commands.is_empty() => {
+            extra_word_sentence(typed, args, &here)
+        }
+        // `pick_verb` skips a word that is already a command.
+        // A command typed exactly after a `--` is named here.
+        // No command before that `--` keeps the separator line.
+        // A command before the `--` still names the help.
+        None if args.iter().any(|arg| arg == "--")
+            && here.commands.iter().any(|command| command == typed) =>
+        {
+            separator_sentence(args).unwrap_or_else(|| separator_help_sentence(typed, typed, &here))
         }
         None => {
             let help = if here.at.is_empty() {
@@ -3661,16 +4747,304 @@ fn command_sentence(typed: &str, args: &[String]) -> String {
     }
 }
 
+/// The words a usage line uses for an extra word.
+/// It names the word itself only when [`shown_word`] takes it.
+fn extra_word_phrase(typed: &str) -> String {
+    shown_word(typed).map_or_else(
+        || "an extra word".to_string(),
+        |word| format!("the extra word {word}"),
+    )
+}
+
+/// The line for a word past the last one a verb takes.
+///
+/// clap reports that word as an unknown argument.
+/// A mistyped command is a different kind, and both reach
+/// [`command_sentence`].
+/// Here the verb is right and the word is extra.
+/// A word after the title of `file` is most often the body, so that line
+/// moves it to `--body`.
+fn extra_word_sentence(typed: &str, args: &[String], here: &UsageWords) -> String {
+    let verb = here.at.join(" ");
+    let help = format!("ljos {verb} --help");
+    let phrase = match typed.trim() {
+        "" => "an empty word".to_string(),
+        "--" => "a second --".to_string(),
+        _ => extra_word_phrase(typed),
+    };
+    if verb == "file" && !args.iter().any(|arg| flag_name(arg) == "--body") {
+        let line = body_line(args, typed, here);
+        if let Some(line) = line.filter(|line| line_parses(line)) {
+            return format!(
+                "ljos: file got {phrase} after its title, so run `{line}` to make it the body, or see `{help}`."
+            );
+        }
+    }
+    format!("ljos: {verb} got {phrase}, so run `{help}`.")
+}
+
+/// The command, with the extra word `typed` moved to `--body`.
+/// It is `None` when the line cannot be read well enough to print a command
+/// that runs.
+///
+/// The extra word is found by its place: the first word past the command
+/// words and the ones the verb takes.
+/// A flag value equal to it stays where it is.
+/// A command word stays at its own place and nowhere else.
+/// Flag names stay too.
+/// Every other word is `<value>`, so no typed text is repeated.
+/// `--body` goes before a `--`, where it is still a flag.
+/// A word past the extra one is dropped, since `--body` takes one value.
+fn body_line(args: &[String], typed: &str, here: &UsageWords) -> Option<String> {
+    let mut words = vec!["ljos".to_string()];
+    let mut taken = 0;
+    let mut value_next = false;
+    let mut separator = None;
+    let mut body_at = None;
+    for arg in args {
+        if value_next {
+            value_next = false;
+            words.push("<value>".to_string());
+        } else if separator.is_none() && arg == "--" {
+            separator = Some(words.len());
+            words.push(arg.clone());
+        } else if separator.is_none() && arg.len() > 1 && arg.starts_with('-') {
+            let (shown, takes_next) = flag_word(arg, here)?;
+            value_next = takes_next;
+            words.push(shown);
+        } else {
+            taken += 1;
+            if taken <= here.at.len() {
+                if *arg != here.at[taken - 1] {
+                    return None;
+                }
+                words.push(arg.clone());
+            } else if taken == here.at.len() + here.slots + 1 {
+                if arg != typed {
+                    return None;
+                }
+                body_at = Some(separator.unwrap_or(words.len()));
+            } else if taken <= here.at.len() + here.slots {
+                words.push("<value>".to_string());
+            }
+        }
+    }
+    words.insert(body_at?, "--body <value>".to_string());
+    Some(words.join(" "))
+}
+
+/// Whether clap takes `line`, a whole command, with each `<value>` filled
+/// in.
+/// `--from` conflicts with the title and `--body`.
+/// A line that keeps it would not run, so it is not printed.
+///
+/// Each value is filled with a word.
+/// A number would pass `--quorum`, so a line with it would be printed and
+/// then refused once a word went in.
+fn line_parses(line: &str) -> bool {
+    let words: Vec<String> = line
+        .replace("<value>", "V")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    words_parse(words)
+}
+
+/// Whether clap takes `words`, with `ljos` first.
+fn words_parse(words: Vec<String>) -> bool {
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || Cli::try_parse_from(words).is_ok())
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// Whether `typed` comes after a `--` that follows a command word.
+/// clap reads every word there as a value.
+/// So a word there that starts with a dash is an extra word.
+/// A `--` with no command before it is a different mistake.
+/// The words are the ones clap sees, with `--seat` and its name taken off.
+/// clap names the first copy of a word.
+/// So a copy before the `--` is the word it names.
+/// A joined copy, as in `--bogus=foo`, is a copy of `--bogus`.
+/// A flag the verb takes is no copy, since clap accepts it.
+/// Then the word after the `--` is the extra one.
+fn after_separator(typed: &str, args: &[String]) -> bool {
+    let kept = clap_words(args);
+    let Some(at) = kept.iter().position(|arg| arg == "--") else {
+        return false;
+    };
+    let words = command_words_rest(&kept[..at]);
+    if words.is_empty() || !kept[at + 1..].iter().any(|arg| arg == typed) {
+        return false;
+    }
+    let copy = kept[..at]
+        .iter()
+        .any(|arg| flag_name(arg) == flag_name(typed));
+    !copy
+        || words_at(&words)
+            .flags
+            .iter()
+            .any(|flag| flag == flag_name(typed))
+}
+
+/// The command line as clap reads it, with `--seat` and its name taken off
+/// the way `take_seat_flag` does before parsing.
+fn clap_words(args: &[String]) -> Vec<String> {
+    let raw: Vec<std::ffi::OsString> = std::iter::once("ljos".to_string())
+        .chain(args.iter().cloned())
+        .map(std::ffi::OsString::from)
+        .collect();
+    take_seat_flag(&raw)
+        .1
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The line for a dash word that comes first after a `--` and conflicts with
+/// a flag before it, as in `ljos file --from rows.jsonl -- --from`.
+/// clap reads the word as the title, and `--from` conflicts with the title.
+/// The words before the `--` must run alone, so that word is the whole
+/// conflict. Any other conflict keeps clap's error.
+/// Words before the `--` that run alone hold a command, so the word after
+/// it is past that command, and no copy test is needed here.
+fn conflict_word_sentence(args: &[String]) -> Option<String> {
+    let kept = clap_words(args);
+    let at = kept.iter().position(|arg| arg == "--")?;
+    let typed = kept.get(at + 1)?;
+    if !typed.starts_with('-') {
+        return None;
+    }
+    let before: Vec<String> = std::iter::once("ljos".to_string())
+        .chain(kept[..at].iter().cloned())
+        .collect();
+    words_parse(before).then(|| separator_word_sentence(typed, args))
+}
+
+/// The line for a dash word after a `--` that follows a command.
+/// clap reads it as a value, so the verb got an extra word.
+/// The verb is the command words before the `--`.
+/// A verb with commands under it gets this line too.
+fn separator_word_sentence(typed: &str, args: &[String]) -> String {
+    let at = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let here = words_at(&command_words_rest(&args[..at]));
+    extra_word_sentence(typed, args, &here)
+}
+
+/// The line for a mistyped command after a `--`.
+/// It is used when the swapped line keeps that `--` and does not parse.
+/// clap reads every word after the `--` as a value.
+/// So the line names the help for the command.
+/// A typed word that is itself a command names that command.
+fn separator_help_sentence(typed: &str, name: &str, here: &UsageWords) -> String {
+    let name = if here.commands.iter().any(|command| command == typed) {
+        typed
+    } else {
+        name
+    };
+    let mut help = vec!["ljos".to_string(), "help".to_string()];
+    help.extend(here.at.iter().cloned());
+    help.push(name.to_string());
+    format!(
+        "ljos: a command goes before --, so run `{}`.",
+        help.join(" ")
+    )
+}
+
+/// The line for an empty word past the last one a verb takes, as in
+/// `ljos file title ""`.
+/// [`context_one`] drops a word that is empty or only spaces.
+/// Without this line, clap's own error would print.
+/// A verb with commands under it keeps clap's error.
+fn blank_word_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
+    let clap::error::ContextValue::String(typed) = err.get(clap::error::ContextKind::InvalidArg)?
+    else {
+        return None;
+    };
+    if !typed.trim().is_empty() {
+        return None;
+    }
+    let end = args.iter().rposition(|arg| arg == typed)?;
+    let here = words_at(&command_words_rest(&args[..end]));
+    (!here.at.is_empty() && here.commands.is_empty())
+        .then(|| extra_word_sentence(typed, args, &here))
+}
+
+/// Repeats a flag word for a usage line.
+/// The bool is true when the next word is the flag's value.
+/// A flag the verb does not take gives `None`.
+///
+/// A value in the same word prints as `<value>`: `--parent=<value>`, and
+/// `-p<value>` for a short flag with its value joined on.
+/// One short word can hold more than one flag, as in `-qp`.
+fn flag_word(arg: &str, here: &UsageWords) -> Option<(String, bool)> {
+    let known = |name: &str| here.flags.iter().any(|flag| flag.as_str() == name);
+    let takes = |name: &str| here.value_flags.iter().any(|flag| flag.as_str() == name);
+    if arg.starts_with("--") {
+        let name = flag_name(arg);
+        if !known(name) {
+            return None;
+        }
+        if arg.len() > name.len() {
+            return Some((format!("{name}=<value>"), false));
+        }
+        return Some((name.to_string(), takes(name)));
+    }
+    let mut shown = "-".to_string();
+    for (at, letter) in arg.char_indices().skip(1) {
+        let name = format!("-{letter}");
+        if !known(name.as_str()) {
+            return None;
+        }
+        shown.push(letter);
+        if takes(name.as_str()) {
+            let rest = &arg[at + letter.len_utf8()..];
+            if rest.is_empty() {
+                return Some((shown, true));
+            }
+            let joined = if rest.starts_with('=') {
+                "=<value>"
+            } else {
+                "<value>"
+            };
+            return Some((format!("{shown}{joined}"), false));
+        }
+    }
+    Some((shown, false))
+}
+
 fn flag_sentence(typed: &str, args: &[String]) -> String {
+    flag_sentence_with(typed, args, &[], &[])
+}
+
+/// [`flag_sentence`], with `more` added to the flags the closest one is
+/// picked from. `ljos claims` adds the flags only `vissue claims` takes.
+/// A closest flag in `bare` takes no value, so the line drops a `=value`
+/// typed with the mistyped flag.
+fn flag_sentence_with(typed: &str, args: &[String], more: &[&str], bare: &[&str]) -> String {
     let path = command_words(args, typed);
     let here = words_at(&path);
-    let bare = flag_name(typed).trim_start_matches('-').to_string();
-    let names = flag_names(&here.flags);
+    let stem = flag_name(typed).trim_start_matches('-').to_string();
+    let mut flags = here.flags.clone();
+    flags.extend(more.iter().map(|flag| (*flag).to_string()));
+    let names = flag_names(&flags);
     let where_ = if here.at.is_empty() {
         "ljos".to_string()
     } else {
         here.at.join(" ")
     };
+    if let Some(flag) = negative_number_flag(typed, args, &here)
+        .or_else(|| negative_duration_flag(typed, args, &here))
+    {
+        return bad_value_line(&flag, args);
+    }
     if project_flag_typed(typed) {
         if matches!(where_.as_str(), "sitting" | "start") && !args.iter().any(|arg| arg == "--plan")
         {
@@ -3680,15 +5054,48 @@ fn flag_sentence(typed: &str, args: &[String]) -> String {
             let shown = project_flag_shown(typed);
             return format!(
                 "ljos: {where_} has no flag {shown}. The verbs that take -p are {}.",
-                english_and(&here.project_verbs)
+                english_and(&here.project_verbs, CommaBeforeAnd::Omit)
             );
         }
     }
     let shown = flag_shown(typed);
-    match closest(&bare, &names) {
+    // After a flag that takes no dash word, a word that starts with two
+    // dashes and is no flag of the verb gets the unknown-flag line, even
+    // one close to a real flag. The closest arm would repeat the command
+    // without the value, so `near` is none.
+    let near =
+        if args.iter().position(|arg| arg == typed).is_some_and(|at| {
+            value_flag_before(at, args, &here).is_some_and(|(_, no_dash)| no_dash)
+        }) {
+            None
+        } else {
+            closest(&stem, &names)
+        };
+    // `--hello` is two edits from `--help`, so that closest line would hide this one.
+    // A flag closer than `help` keeps the closest line.
+    if matches!(near, None | Some("help")) {
+        if let Some(line) = dash_value_line(typed, args, &here) {
+            return line;
+        }
+    }
+    match near {
         Some(name) => {
-            let flag = flag_text(typed, name, &here.flags);
-            let rewritten = rewrite_arg(args, typed, flag, &here.at);
+            let flag = flag_text(typed, name, &flags);
+            let rewritten = if bare.contains(&flag) {
+                let plain: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        if arg == typed {
+                            flag_name(arg).to_string()
+                        } else {
+                            arg.clone()
+                        }
+                    })
+                    .collect();
+                rewrite_arg(&plain, flag_name(typed), flag, &here)
+            } else {
+                rewrite_arg(args, typed, flag, &here)
+            };
             format!(
                 "ljos: {where_} has no flag {shown}, and the closest is {flag}, so run `{rewritten}`."
             )
@@ -3702,6 +5109,96 @@ fn flag_sentence(typed: &str, args: &[String]) -> String {
             format!("ljos: {where_} has no flag {shown}, so run `{help}`.")
         }
     }
+}
+
+/// The line for a dash word right after a flag that takes a value, as in
+/// `ljos file -p demo --body --hello title`.
+/// clap reads `--hello` as a flag, so `--body` got no value.
+/// `--body=--hello` gives the flag that value.
+/// A short word, as in `ljos log --seat -x`, keeps the flag line.
+fn dash_value_line(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let at = args.iter().position(|arg| arg == typed)?;
+    dash_value_line_at(at, args, here)
+}
+
+/// The value flag just before the word at `at`, when that flag takes the
+/// next word and no earlier word is `--`.
+/// The bool is true when the flag takes no dash word.
+/// A short flag that does take a dash word returns `None`, so the joined
+/// form stays a long-flag hint.
+/// `None` when the word at `at` does not follow such a flag.
+fn value_flag_before(at: usize, args: &[String], here: &UsageWords) -> Option<(String, bool)> {
+    let typed = args.get(at)?;
+    if !typed.starts_with("--") {
+        return None;
+    }
+    let flag = args[..at].last()?;
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(flag, here)?;
+    if !takes_next {
+        return None;
+    }
+    // A cluster's last letter is the one that takes the next word.
+    let spelling = if flag.starts_with("--") {
+        flag_name(flag).to_string()
+    } else {
+        let letter = shown.chars().last()?;
+        format!("-{letter}")
+    };
+    let no_dash = here.no_dash_flags.iter().any(|name| name == &spelling);
+    if !flag.starts_with("--") && !no_dash {
+        return None;
+    }
+    Some((shown, no_dash))
+}
+
+/// [`dash_value_line`] for the word at `at`, which can repeat an earlier word.
+/// A flag that takes no dash word gets no line. After it, a word that starts
+/// with two dashes and is no flag of the verb gets the unknown-flag line,
+/// even a word close to a real flag.
+/// A switch after it keeps clap's missing-value error.
+fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<String> {
+    let (shown, no_dash) = value_flag_before(at, args, here)?;
+    if no_dash {
+        return None;
+    }
+    let typed = args.get(at)?;
+    Some(format!(
+        "ljos: {} read {typed} as a flag, so write `{shown}={typed}` to give {shown} that value.",
+        here.at.join(" ")
+    ))
+}
+
+/// clap's empty invalid value: the next word was a flag, as in
+/// `ljos file -p demo --body --json title`.
+/// The flag is the one clap names, so a switch before it, as in
+/// `ljos file --top --body --json title`, is passed over.
+/// A bare `--`, as in `ljos file --body -- title`, is no value, so clap's
+/// error stays.
+/// So does a flag with a value of its own, as in
+/// `ljos file --priority --body text title`: the value was left out.
+/// A switch after a flag that takes no dash word, as in
+/// `ljos file --priority --json title` or `ljos list --limit --json`, keeps
+/// clap's error: [`dash_value_line_at`] builds no joined form.
+/// A word that starts with two dashes and is no flag of the verb is not this
+/// case. [`flag_sentence_with`] prints the unknown-flag line for it, even
+/// when the word is close to a real flag.
+fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
+    let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
+    let named = named.split_whitespace().next()?;
+    let at = args
+        .windows(2)
+        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
+        + 1;
+    let typed = &args[at];
+    let here = words_at(&command_words(args, typed));
+    let takes_value = flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next);
+    if typed.contains('=') || takes_value {
+        return None;
+    }
+    dash_value_line_at(at, args, &here)
 }
 
 fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
@@ -3728,14 +5225,15 @@ fn value_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
         .filter(|name| options.iter().any(|have| have == *name))
         .map(str::to_string)
         .or_else(|| closest(&typed, &options).map(str::to_string));
+    let here = words_at(&path);
     let line = match picked {
         Some(name) => {
-            let rewritten = rewrite_arg(args, &typed, &name, &path);
-            let word = shown_word(&typed).map_or(String::new(), |word| format!(" {word}"));
+            let rewritten = rewrite_arg(args, &typed, &name, &here);
+            let word = spaced_word(&typed);
             format!("ljos: no shell{word}, and the closest is {name}, so run `{rewritten}`.")
         }
         None => {
-            let rewritten = rewrite_arg(args, &typed, "bash", &path);
+            let rewritten = rewrite_arg(args, &typed, "bash", &here);
             format!("ljos: that is not a shell, so run `{rewritten}`.")
         }
     };
@@ -3754,15 +5252,291 @@ fn bad_value(err: &clap::Error, args: &[String]) -> Option<String> {
     } else {
         format!("--{flag}")
     };
+    Some(bad_value_line(&flag, args))
+}
+
+/// The line for a flag that does not accept the value it was given.
+fn bad_value_line(flag: &str, args: &[String]) -> String {
     let cmd = command_path_head(args);
     let help = help_of(&cmd);
+    format!("{cmd}: {flag} does not accept that value. The values it takes are in `{help}`.")
+}
+
+/// The flag a whole negative number was typed after, named as it was typed.
+///
+/// `typed` is the word clap names, and it may be only the first letters of
+/// the number.
+/// The number is the first word that starts with `typed` and that clap did
+/// not already take as the value of a flag that takes a negative number.
+/// A whole number is a dash, then digits, and at most one dot followed by
+/// digits.
+/// The word before it starts with a dash, takes the next word, and refuses
+/// a negative number.
+/// A `--` before that word leaves the no-flag line in place.
+fn negative_number_flag(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    let mut at = 0;
+    loop {
+        at += args[at..].iter().position(|arg| arg.starts_with(typed))?;
+        if !taken_as_negative_value(args, at, here) {
+            break;
+        }
+        at += 1;
+    }
+    if !whole_negative_number(&args[at]) {
+        return None;
+    }
+    if args[..at].iter().any(|arg| arg == "--") {
+        return None;
+    }
+    let (shown, spelling) = flag_taking_word_at(args, at, here)?;
+    if !here
+        .refused_negative_flags
+        .iter()
+        .any(|name| name == &spelling)
+    {
+        return None;
+    }
+    Some(shown)
+}
+
+/// True when clap reads the word at `at` as the value of the flag before it.
+/// That flag takes a negative number, and the word passes clap's own number
+/// test, so clap did not report this word.
+fn taken_as_negative_value(args: &[String], at: usize, here: &UsageWords) -> bool {
+    if args[..at].iter().any(|arg| arg == "--") {
+        return false;
+    }
+    let Some((_, spelling)) = flag_taking_word_at(args, at, here) else {
+        return false;
+    };
+    here.negative_value_flags
+        .iter()
+        .any(|name| name == &spelling)
+        && args[at].strip_prefix('-').is_some_and(clap_number)
+}
+
+/// The flag word before `at` as shown, and its spelling, when it takes the
+/// next word as its value.
+/// A short flag is spelled by the last letter of the word.
+fn flag_taking_word_at(args: &[String], at: usize, here: &UsageWords) -> Option<(String, String)> {
+    let before = at.checked_sub(1).and_then(|index| args.get(index))?;
+    if !before.starts_with('-') {
+        return None;
+    }
+    let (shown, takes_next) = flag_word(before, here)?;
+    if !takes_next {
+        return None;
+    }
+    let spelling = if before.starts_with("--") {
+        flag_name(before).to_string()
+    } else {
+        let letter = shown.chars().last()?;
+        format!("-{letter}")
+    };
+    Some((shown, spelling))
+}
+
+/// The number test clap uses for a word after a flag that takes a negative
+/// number: digits, at most one dot after the first digit, and at most one
+/// exponent after the first character that is not the last character.
+fn clap_number(text: &str) -> bool {
+    let mut seen_dot = false;
+    let mut exponent = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot && exponent.is_none() && index > 0 => seen_dot = true,
+            b'e' | b'E' if exponent.is_none() && index > 0 => exponent = Some(index),
+            _ => return false,
+        }
+    }
+    exponent.is_none_or(|index| index + 1 != text.len())
+}
+
+/// A dash, then digits, with at most one dot that is followed by digits.
+fn whole_negative_number(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    let Some((lead, rest)) = one_dot(body) else {
+        return false;
+    };
+    all_digits(lead) && rest.is_none_or(all_digits)
+}
+
+/// The flag a negative duration word was typed after, as it was typed.
+///
+/// A duration word is a dash, then digits, then ASCII letters.
+/// The flag before that word takes the next word, and its parser is a duration.
+/// An earlier word that only shares clap's prefix is passed over.
+/// A `--` before the word leaves the flag unnamed.
+fn negative_duration_flag(typed: &str, args: &[String], here: &UsageWords) -> Option<String> {
+    for (at, word) in args.iter().enumerate().skip(1) {
+        if word == "--" {
+            return None;
+        }
+        if !word.starts_with(typed) || !whole_negative_duration(word) {
+            continue;
+        }
+        let Some((shown, spelling)) = flag_taking_word_at(args, at, here) else {
+            continue;
+        };
+        if here.duration_flags.iter().any(|name| name == &spelling) {
+            return Some(shown);
+        }
+    }
+    None
+}
+
+/// A dash, then digits, then ASCII letters.
+///
+/// The letters may be empty, so a bare `-2` counts.
+/// A dot, or a digit after a letter, does not.
+fn whole_negative_duration(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    let split = body
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(body.len());
+    let (digits, letters) = body.split_at(split);
+    !digits.is_empty() && letters.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// The text before a single dot, and the text after it when a dot is there.
+fn one_dot(body: &str) -> Option<(&str, Option<&str>)> {
+    match body.split_once('.') {
+        None => Some((body, None)),
+        Some((lead, rest)) if !rest.contains('.') => Some((lead, Some(rest))),
+        Some(_) => None,
+    }
+}
+
+/// True when every byte is an ASCII digit, and the text is not empty.
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The empty-text line when `send` names a group and no text was typed.
+///
+/// Clap stops before `Cmd::Send` on the missing text, and the
+/// missing-argument line would ask for a seat. The group form takes no
+/// seat, so the line is the one an empty group message already prints.
+/// `--group NAME` and `--group=NAME` count only before a bare `--`.
+/// No `--group`, or a `--group` with an empty value, is left for the
+/// seat form. A name that is not plain prints `NAME`.
+fn missing_send_group(args: &[String]) -> Option<String> {
+    if command_path_head(args) != "send" {
+        return None;
+    }
+    let name = match group_flag_before_separator(args) {
+        None => return None,
+        Some(name) if name.is_empty() => return None,
+        Some(name) => name,
+    };
+    Some(empty_text_line("send", &send_run(Some(&name), None)))
+}
+
+/// The group typed before a bare `--`, or `Some("")` when `--group` has
+/// no value. `None` when no `--group` was typed.
+fn group_flag_before_separator(args: &[String]) -> Option<String> {
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            return None;
+        }
+        if let Some(value) = arg.strip_prefix("--group=") {
+            return Some(value.to_string());
+        }
+        if arg == "--group" {
+            let Some(value) = rest.next() else {
+                return Some(String::new());
+            };
+            if value.starts_with('-') {
+                return Some(String::new());
+            }
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// `--scope` on `file` before a bare `--`.
+///
+/// clap's missing list names `--encrypt`, not the flag that required it.
+/// A word after `--` is a title, not a flag.
+fn file_saw_scope(args: &[String]) -> bool {
+    if command_path_head(args) != "file" {
+        return false;
+    }
+    for arg in args {
+        if arg == "--" {
+            return false;
+        }
+        let name = arg.split('=').next().unwrap_or(arg.as_str());
+        if name == "--scope" {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first word of a clap missing-argument name, such as `--deadline`.
+fn flag_token(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+/// The clause for a missing name other than `--encrypt`.
+///
+/// `--deadline` and `--quorum` name the flag that required them. Any other
+/// name is printed as clap spelled it, so the value name is kept, and the
+/// repeat marker after a closing `>` is dropped.
+fn other_need(name: &str) -> String {
+    match flag_token(name) {
+        "--deadline" => "--quorum needs --deadline".to_string(),
+        "--quorum" => "--deadline needs --quorum".to_string(),
+        _ => drop_repeat_marker(name),
+    }
+}
+
+/// One line when `file` was given `--scope` and `--encrypt` is missing.
+///
+/// `--encrypt` alone stays `ljos file: --scope needs --encrypt.`.
+/// Each other missing name is named on that same line.
+fn scope_gap_line(args: &[String], names: &[String]) -> Option<String> {
+    if !file_saw_scope(args) {
+        return None;
+    }
+    let mut saw_encrypt = false;
+    let mut others = Vec::new();
+    for name in names {
+        if flag_token(name) == "--encrypt" {
+            saw_encrypt = true;
+        } else {
+            others.push(other_need(name));
+        }
+    }
+    if !saw_encrypt {
+        return None;
+    }
+    if others.is_empty() {
+        return Some("ljos file: --scope needs --encrypt.".to_string());
+    }
+    let mut clauses = Vec::with_capacity(others.len() + 1);
+    clauses.push("--scope needs --encrypt".to_string());
+    clauses.extend(others);
     Some(format!(
-        "{cmd}: {flag} does not accept that value. The values it takes are in `{help}`."
+        "ljos file: {}.",
+        english_and(&clauses, CommaBeforeAnd::Keep)
     ))
 }
 
 fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     use clap::error::ContextKind;
+    let names = context_list(err, ContextKind::InvalidArg);
+    if let Some(line) = scope_gap_line(args, &names) {
+        return Some(line);
+    }
     let missing = context_one(err, ContextKind::InvalidArg)
         .or_else(|| {
             context_list(err, ContextKind::InvalidArg)
@@ -3783,9 +5557,18 @@ fn missing_argument(err: &clap::Error, args: &[String]) -> Option<String> {
     {
         return Some(sitting_project_line());
     }
+    let missing = drop_repeat_marker(&missing);
     Some(format!(
         "{cmd} needs {missing}. `{help}` lists what to pass."
     ))
+}
+
+/// clap marks a repeated value as `<TEXT>...`. The missing-argument line
+/// ends in a period, so the marker would print four dots. Only the marker
+/// right after a closing `>` goes, wherever it sits in the list; `...`
+/// inside a name stays.
+fn drop_repeat_marker(missing: &str) -> String {
+    missing.replace(">...", ">")
 }
 
 /// `-p` on `sitting` files a plan. Without `--plan` the line says so and
@@ -3798,7 +5581,7 @@ fn sitting_project_line() -> String {
 }
 
 fn project_verbs_sentence() -> String {
-    english_and(&words_at(&[]).project_verbs)
+    english_and(&words_at(&[]).project_verbs, CommaBeforeAnd::Omit)
 }
 
 fn project_flag_typed(typed: &str) -> bool {
@@ -3815,12 +5598,29 @@ fn args_name_project(args: &[String]) -> bool {
     })
 }
 
-fn english_and(items: &[String]) -> String {
+/// Whether a list joined by `and` keeps the comma before `and`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommaBeforeAnd {
+    /// `A and B`, and `A, B and C`.
+    Omit,
+    /// `A, and B`, and `A, B, and C`.
+    Keep,
+}
+
+/// Join `items` with `and`.
+///
+/// `comma` picks the layout, as [`CommaBeforeAnd`] shows.
+/// A single item is returned as it is.
+/// An empty list is `none`.
+fn english_and(items: &[String], comma: CommaBeforeAnd) -> String {
+    let before_and = match comma {
+        CommaBeforeAnd::Omit => "",
+        CommaBeforeAnd::Keep => ",",
+    };
     match items {
         [] => "none".to_string(),
         [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => format!("{}{before_and} and {last}", rest.join(", ")),
     }
 }
 
@@ -3887,6 +5687,24 @@ struct UsageWords {
     at: Vec<String>,
     commands: Vec<String>,
     flags: Vec<String>,
+    /// The flag spellings that take a value, as `--parent` or `-p`.
+    value_flags: Vec<String>,
+    /// The flag spellings that take no joined form: those whose parser reads
+    /// a number, and the four in [`LEFT_OUT_FLAGS`], where a value left out
+    /// is likelier than a value that starts with two dashes.
+    no_dash_flags: Vec<String>,
+    /// Spellings whose parser refuses a negative number.
+    /// An unsigned count, a closed set, a duration, and [`PRIORITY_FLAG`].
+    refused_negative_flags: Vec<String>,
+    /// Spellings whose next word may be a negative number, through
+    /// `allow_negative_numbers` or `allow_hyphen_values`.
+    negative_value_flags: Vec<String>,
+    /// Spellings whose parser is [`DurationText`].
+    /// A letter-suffix duration word is refused only on these flags.
+    /// A bare number such as `-2` is also refused on an unsigned flag.
+    duration_flags: Vec<String>,
+    /// How many words the verb takes by place.
+    slots: usize,
     /// What an id-taking verb expected, and the command from its example line.
     form: Option<(String, String)>,
     /// Verbs whose short flag `-p` names a project, in name order.
@@ -3920,6 +5738,12 @@ fn words_at_inner(path: &[String]) -> UsageWords {
         at,
         commands: child_names(&cmd),
         flags: flag_spellings(&cmd),
+        value_flags: value_flag_spellings(&cmd),
+        no_dash_flags: no_dash_flag_spellings(&cmd),
+        refused_negative_flags: refused_negative_spellings(&cmd),
+        negative_value_flags: negative_value_spellings(&cmd),
+        duration_flags: duration_flag_spellings(&cmd),
+        slots: cmd.get_positionals().count(),
         form: ticket_form(&cmd),
         project_verbs,
     }
@@ -4035,24 +5859,198 @@ fn child_names(cmd: &clap::Command) -> Vec<String> {
 }
 
 fn flag_spellings(cmd: &clap::Command) -> Vec<String> {
-    let mut names = Vec::new();
-    for arg in cmd.get_arguments() {
-        if let Some(long) = arg.get_long() {
-            names.push(format!("--{long}"));
+    spellings_where(cmd, |_| true)
+}
+
+/// The spellings of the flags that take a value.
+fn value_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| arg.get_action().takes_values())
+}
+
+/// Text flags kept with the numeric parsers.
+/// A value left out is likelier than a value that starts with two dashes.
+/// `--priority` is a letter. `--type` and `--kind` are text, and so is
+/// `--deadline`.
+const LEFT_OUT_FLAGS: &[&str] = &["--priority", "--type", "--kind", "--deadline"];
+
+/// A spaced number after `--priority` gets the refusal line.
+/// The parser takes any text, so `--priority=-1` is read and not refused here.
+const PRIORITY_FLAG: &str = "--priority";
+
+/// Spellings of the flags that take a value and take no dash word.
+/// A numeric parser is one of those flags. [`LEFT_OUT_FLAGS`] names the rest.
+fn no_dash_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && (parser_reads_a_number(arg) || left_out_flag(arg))
+    })
+}
+
+/// Spellings of the value flags that refuse a negative number.
+fn refused_negative_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && refuses_a_negative_number(arg)
+    })
+}
+
+/// Spellings of the value flags whose next word may start with a dash and
+/// a number.
+fn negative_value_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values()
+            && (arg.is_allow_negative_numbers_set() || arg.is_allow_hyphen_values_set())
+    })
+}
+
+/// An unsigned parser, a closed set, a duration, or [`PRIORITY_FLAG`].
+fn refuses_a_negative_number(arg: &clap::Arg) -> bool {
+    parser_is_unsigned(arg)
+        || closed_value_set(arg)
+        || priority_flag(arg)
+        || parser_is_duration(arg)
+}
+
+fn left_out_flag(arg: &clap::Arg) -> bool {
+    if let Some(long) = arg.get_long() {
+        let spelling = format!("--{long}");
+        if LEFT_OUT_FLAGS.contains(&spelling.as_str()) {
+            return true;
         }
-        if let Some(aliases) = arg.get_all_aliases() {
-            for alias in aliases {
-                names.push(format!("--{alias}"));
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            let spelling = format!("--{alias}");
+            if LEFT_OUT_FLAGS.contains(&spelling.as_str()) {
+                return true;
             }
         }
-        if let Some(short) = arg.get_short() {
+    }
+    false
+}
+
+/// True when the value parser's type is a number.
+fn parser_reads_a_number(arg: &clap::Arg) -> bool {
+    let id = arg.get_value_parser().type_id();
+    numeric_type_ids().iter().any(|want| id == *want)
+}
+
+/// True when the value parser's type is an unsigned integer.
+fn parser_is_unsigned(arg: &clap::Arg) -> bool {
+    let id = arg.get_value_parser().type_id();
+    unsigned_type_ids().iter().any(|want| id == *want)
+}
+
+/// Text a duration flag carries.
+/// Parsing accepts every word, so the joined form still reaches the handler.
+#[derive(Clone, Debug)]
+struct DurationText(String);
+
+impl std::str::FromStr for DurationText {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(Self(text.to_string()))
+    }
+}
+
+impl std::ops::Deref for DurationText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// True when the value parser's type is [`DurationText`].
+fn parser_is_duration(arg: &clap::Arg) -> bool {
+    arg.get_value_parser().type_id() == std::any::TypeId::of::<DurationText>()
+}
+
+/// Spellings of the flags whose parser is [`DurationText`].
+fn duration_flag_spellings(cmd: &clap::Command) -> Vec<String> {
+    spellings_where(cmd, |arg| {
+        arg.get_action().takes_values() && parser_is_duration(arg)
+    })
+}
+
+/// True when clap lists every value the flag accepts.
+fn closed_value_set(arg: &clap::Arg) -> bool {
+    !arg.get_possible_values().is_empty()
+}
+
+/// True when the long name is [`PRIORITY_FLAG`].
+fn priority_flag(arg: &clap::Arg) -> bool {
+    if let Some(long) = arg.get_long() {
+        if format!("--{long}") == PRIORITY_FLAG {
+            return true;
+        }
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            if format!("--{alias}") == PRIORITY_FLAG {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The five unsigned integer parser ids.
+fn unsigned_type_ids() -> [std::any::TypeId; 5] {
+    use std::any::TypeId;
+    [
+        TypeId::of::<u8>(),
+        TypeId::of::<u16>(),
+        TypeId::of::<u32>(),
+        TypeId::of::<u64>(),
+        TypeId::of::<usize>(),
+    ]
+}
+
+fn numeric_type_ids() -> [std::any::TypeId; 12] {
+    use std::any::TypeId;
+    let unsigned = unsigned_type_ids();
+    [
+        unsigned[0],
+        unsigned[1],
+        unsigned[2],
+        unsigned[3],
+        unsigned[4],
+        TypeId::of::<i8>(),
+        TypeId::of::<i16>(),
+        TypeId::of::<i32>(),
+        TypeId::of::<i64>(),
+        TypeId::of::<isize>(),
+        TypeId::of::<f32>(),
+        TypeId::of::<f64>(),
+    ]
+}
+
+/// Long names, aliases and short names of one flag.
+fn arg_spellings(arg: &clap::Arg) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(long) = arg.get_long() {
+        names.push(format!("--{long}"));
+    }
+    if let Some(aliases) = arg.get_all_aliases() {
+        for alias in aliases {
+            names.push(format!("--{alias}"));
+        }
+    }
+    if let Some(short) = arg.get_short() {
+        names.push(format!("-{short}"));
+    }
+    if let Some(shorts) = arg.get_all_short_aliases() {
+        for short in shorts {
             names.push(format!("-{short}"));
         }
-        if let Some(shorts) = arg.get_all_short_aliases() {
-            for short in shorts {
-                names.push(format!("-{short}"));
-            }
-        }
+    }
+    names
+}
+
+fn spellings_where(cmd: &clap::Command, keep: impl Fn(&clap::Arg) -> bool) -> Vec<String> {
+    let mut names = Vec::new();
+    for arg in cmd.get_arguments().filter(|arg| keep(arg)) {
+        names.extend(arg_spellings(arg));
     }
     names.sort();
     names.dedup();
@@ -4188,12 +6186,12 @@ fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
     let mut words = Vec::new();
     let mut skip_seat = false;
     for arg in args {
-        if stop.is_some_and(|stop| arg == stop) {
-            break;
-        }
         if skip_seat {
             skip_seat = false;
             continue;
+        }
+        if stop.is_some_and(|stop| arg == stop) {
+            break;
         }
         if arg == "--seat" {
             skip_seat = true;
@@ -4210,7 +6208,10 @@ fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
 /// The command with `from` swapped for `to`. Every other word the person
 /// typed is kept only when it is a command word or a flag name. A value
 /// stays out of the line, since it may be private.
-fn rewrite_arg(args: &[String], from: &str, to: &str, known: &[String]) -> String {
+/// A short word with more than one letter is shown as [`flag_word`] shows
+/// it, so `-n5` stays `-n<value>` and `-qp` keeps its `p`.
+fn rewrite_arg(args: &[String], from: &str, to: &str, here: &UsageWords) -> String {
+    let known = &here.at;
     let mut words = vec!["ljos".to_string()];
     let mut replaced = false;
     let mut literal = false;
@@ -4226,13 +6227,20 @@ fn rewrite_arg(args: &[String], from: &str, to: &str, known: &[String]) -> Strin
             literal = true;
             words.push(arg.clone());
         } else if arg.starts_with('-') {
-            let name = flag_shown(arg);
-            let value = arg.contains('=');
-            words.push(if value {
-                format!("{name}=<value>")
-            } else {
-                name
-            });
+            let short = (!arg.starts_with("--") && arg.chars().count() > 2)
+                .then(|| flag_word(arg, here))
+                .flatten();
+            words.push(short.map_or_else(
+                || {
+                    let name = flag_shown(arg);
+                    if arg.contains('=') {
+                        format!("{name}=<value>")
+                    } else {
+                        name
+                    }
+                },
+                |(shown, _)| shown,
+            ));
         } else if known.contains(arg) || arg == to {
             words.push(shell_word(arg));
         } else {
@@ -4251,16 +6259,13 @@ fn push_value(words: &mut Vec<String>) {
     }
 }
 
-/// A word of the person's that is safe to repeat: letters only, short, and
-/// nothing the public-text screen refuses. A value is never one.
-fn shown_word(word: &str) -> Option<&str> {
-    let plain = !word.is_empty()
-        && word.len() <= 24
-        && word
-            .chars()
-            .all(|ch| ch.is_ascii_alphabetic() || matches!(ch, '-' | '_'));
-    (plain && !ljos_cli::public_text::refuses(word, &ljos_cli::public_text::Screen::default()))
-        .then_some(word)
+/// The line for a `--runner` of `ljos hook` that names no runner.
+fn no_runner_line(runner: &str) -> String {
+    format!(
+        "hook: no runner{}; --runner takes {}",
+        quoted_word(runner),
+        ljos_cli::runner_hooks::RUNNERS.join(", ")
+    )
 }
 
 /// The flag without any `=value` or glued short value.
@@ -4280,16 +6285,12 @@ fn flag_name(typed: &str) -> &str {
 }
 
 /// A flag name to repeat. The name only, never its value.
+/// The body after the dashes is shown when [`shown_word`] takes it.
+/// Otherwise the line prints `<flag>`.
 fn flag_shown(typed: &str) -> String {
     let name = flag_name(typed);
     let body = name.trim_start_matches('-');
-    let plain = !body.is_empty()
-        && body.len() <= 32
-        && body
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
-    let clean = !ljos_cli::public_text::refuses(body, &ljos_cli::public_text::Screen::default());
-    if plain && clean {
+    if shown_word(body).is_some() {
         name.to_string()
     } else {
         "<flag>".to_string()
@@ -4396,10 +6397,7 @@ fn note_target(words: &[String]) -> Result<(String, String, bool)> {
         bail!("{}", ljos_cli::EMPTY_TICKET_ID);
     }
     if rest.is_empty() && first.contains('\n') {
-        bail!(
-            "note: an id argument must be one ticket id, and {:?} is not one.",
-            first
-        );
+        bail!("{}", note_break_line(first));
     }
     if minted_issue_id(first) {
         return explicit_note(first, rest);
@@ -4472,12 +6470,22 @@ fn warn_other_sitting(wrote: &str, quiet: bool, inferred: bool, finish: bool) {
     }
 }
 
-/// A `block` line that names the edge twice, or names a word that is not an id.
+/// A `block` line that names no other ticket, names the edge twice, or
+/// names a word that is not an id.
 ///
-/// Following ids are `--on`. `--on` or `--off` on the same line is the other
-/// way to name that edge. A word that is not an id is still not a command.
+/// A bare issue names the command that adds the edge and the one that
+/// drops it. A blank issue is left for the later empty-id check.
+/// Following ids are `--on`.
+/// `--on` or `--off` on the same line is the other way to name that edge.
+/// A word that is not an id and does not look like one is named as extra.
 fn block_usage_line(cmd: &Cmd) -> Option<String> {
-    let Cmd::Block { also, on, off, .. } = cmd else {
+    let Cmd::Block {
+        issue,
+        also,
+        on,
+        off,
+    } = cmd
+    else {
         return None;
     };
     if !also.is_empty() && (on.is_some() || off.is_some()) {
@@ -4485,13 +6493,26 @@ fn block_usage_line(cmd: &Cmd) -> Option<String> {
             "block: a following id stands in for --on, so drop --on and --off.".to_string(),
         );
     }
-    let word = also.iter().find(|word| !vissue_id(word))?;
+    if also.is_empty() && on.is_none() && off.is_none() && !issue.trim().is_empty() {
+        let word = block_issue_word(issue);
+        return Some(format!(
+            "block: name the ticket {word} waits on, so run `ljos block {word} OTHER`, \
+             or `ljos block {word} --off OTHER` to drop an edge."
+        ));
+    }
+    // A dash word is not taken as an id, though vissue keeps `--x` as one.
+    let word = also
+        .iter()
+        .find(|word| word.starts_with('-') || !vissue_id(word))?;
     if ticket_like(word) {
         return Some(
             "block: that looks like a ticket id, so run `ljos block ISSUE --on ID`.".to_string(),
         );
     }
-    Some("ljos: that is not a command, so run `ljos block --help`.".to_string())
+    Some(format!(
+        "ljos: block got {}, which is not a ticket id, so run `ljos block --help`.",
+        extra_word_phrase(word)
+    ))
 }
 
 /// `ljos sitting TITLE` without `--plan`, when TITLE is not a ticket id.
@@ -4533,10 +6554,73 @@ fn blank_ticket_line(cmd: &Cmd) -> Option<&'static str> {
     blank.then_some(ljos_cli::EMPTY_TICKET_ID)
 }
 
+/// An empty `send` or `reply` text is a usage error, as an empty note is:
+/// print the command to run and exit [`USAGE_STATUS`]. `run` is that command
+/// without `ljos` and the text.
+fn exit_on_empty_text(verb: &str, run: &str, text: &str) {
+    if text.trim().is_empty() {
+        ljos_cli::say!("{}", empty_text_line(verb, run));
+        std::process::exit(USAGE_STATUS);
+    }
+}
+
+/// For `ljos file -t WORD`: a known type is put in the spelling it is filed
+/// under, and a word that is neither built in nor in use on the tracker gets
+/// the refusal line. `None` when this command is not `file`, the type is
+/// absent or known, or `ljos-mcp` checked it already (`--type-checked`).
+/// A checked type is still filed in lowercase, since the flag can be typed.
+fn settle_file_type(cmd: &mut Cmd, types: &mut ljos_cli::file_type::Settler) -> Option<String> {
+    let Cmd::File {
+        kind: Some(kind),
+        type_checked,
+        ..
+    } = cmd
+    else {
+        return None;
+    };
+    if *type_checked {
+        *kind = kind.trim().to_lowercase();
+        return None;
+    }
+    match types.settle(kind) {
+        Ok(spelling) => {
+            *kind = spelling;
+            None
+        }
+        Err(refusal) => Some(refusal.cli_line()),
+    }
+}
+
+/// Settle every `--from` row type before the seat notice or any write.
+///
+/// A known type is replaced by the spelling it is filed under. Any other
+/// type prints the row line and exits [`USAGE_STATUS`].
+fn settle_from_rows(
+    rows: &mut [ljos_cli::bulk_file::Row],
+    types: &mut ljos_cli::file_type::Settler,
+) {
+    for row in rows.iter_mut() {
+        let Some(kind) = row.kind.as_mut() else {
+            continue;
+        };
+        match types.settle(kind) {
+            Ok(spelling) => *kind = spelling,
+            Err(refusal) => {
+                ljos_cli::say!("{}", refusal.row_line(row.line));
+                std::process::exit(USAGE_STATUS);
+            }
+        }
+    }
+}
+
 fn explicit_note(id: &str, rest: &[String]) -> Result<(String, String, bool)> {
+    // clap took the `--` that opened the text. A `--` after it is text.
     let text = rest.join(" ");
-    if text.is_empty() {
-        bail!("ljos note: pass the note after {id}");
+    if text.trim().is_empty() {
+        // A usage error, as an empty `remember`, `prefer` or `search` is.
+        let shown = note_id(id);
+        ljos_cli::say!("note: the text is empty, so run `ljos note {shown} \"TEXT\"`.");
+        std::process::exit(USAGE_STATUS);
     }
     Ok((id.to_string(), text, false))
 }
@@ -4661,6 +6745,21 @@ fn render_write(full: &str, detail: bool, json: bool, id: Option<&str>) -> Strin
     }
 }
 
+/// [`render_write`] for a note. A pin mismatch adds `unsigned` and `signing`
+/// to the JSON object. The text form already carries the sentence.
+fn render_note_write(
+    full: &str,
+    detail: bool,
+    json: bool,
+    mismatch: Option<&ljos_cli::ballot_sig::SigningMismatch>,
+) -> String {
+    let rendered = render_write(full, detail, json, None);
+    match (json, mismatch) {
+        (true, Some(mismatch)) => ljos_cli::ballot_sig::attach_signing_json(&rendered, mismatch),
+        _ => rendered,
+    }
+}
+
 /// The id `ljos search` prints, and the text that was stored.
 fn stored_claim(body: &serde_json::Value, fallback: &str) -> (String, String) {
     let id = body["id"].as_str().unwrap_or("");
@@ -4719,7 +6818,14 @@ fn main() {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     ljos_cli::output::set_output_kind(output_kind(&argv));
     ljos_cli::output::install_panic_hook();
+    let _ = ljos_cli::raise_open_file_limit();
     ljos_cli::hook_trace::start();
+    // A dash `--seat` value names no seat, so it stops the run before `hookd`,
+    // the tool server or any command reads the line.
+    if let Some(line) = dash_seat_line(&argv) {
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
     // Both run before the seat's environment, the tracker or the pack is
     // read: the server stays small, and a hook call waits its turn before
     // it costs anything.
@@ -4747,12 +6853,14 @@ fn main() {
             } else {
                 ljos_cli::emit!("label {}: {}", label.label, label.detail);
             }
-            // A seat that was not resolved or is not on the roster, and
-            // an unseen mail recipient, are failed commands. 2 is the
-            // status a bad invocation already uses, so a script that
-            // checks the status sees the failure. Every workflow warning,
-            // a passed round and a Hold included, wrote nothing and exits
-            // 1. Other labels are notes and still exit 0.
+            // A seat that was not resolved, a roster file that does not
+            // read, and an unseen mail recipient, are failed commands. 2
+            // is the status a bad invocation already uses, so a script
+            // that checks the status sees the failure. Every workflow
+            // warning, a passed round and a Hold included, wrote nothing
+            // and exits 1. The `ballots-unread` label, a decision `--close`
+            // whose ballot read timed out, wrote nothing and exits 1. Other
+            // labels are notes and still exit 0.
             if matches!(
                 label.label,
                 "seat-unresolved" | "seat-unlisted" | "recipient-unseen"
@@ -4761,7 +6869,7 @@ fn main() {
             {
                 std::process::exit(USAGE_STATUS);
             }
-            if label.label == "workflow-warning" {
+            if label.label == "workflow-warning" || label.label == "ballots-unread" {
                 std::process::exit(1);
             }
             return;
@@ -4792,7 +6900,7 @@ fn main() {
             let line = if ljos_cli::is_write_shed(e) {
                 ljos_cli::shed_queue_line(&ljos_cli::pack_fault_line(e))
             } else if let Some(line) = ljos_cli::busy_queue_line() {
-                line.to_string()
+                line
             } else {
                 ljos_cli::PACK_BUSY_LINE.to_string()
             };
@@ -4801,11 +6909,13 @@ fn main() {
         }
         if let Some(line) = ljos_cli::plain_server_fault(e) {
             ljos_cli::say_fault(&line);
-            std::process::exit(if ljos_cli::writer_retries(&line) {
-                ljos_cli::PACK_BUSY_EXIT
-            } else {
-                1
-            });
+            std::process::exit(
+                if ljos_cli::writer_retries(&line) || ljos_cli::quiet_mail_retries(e) {
+                    ljos_cli::PACK_BUSY_EXIT
+                } else {
+                    1
+                },
+            );
         }
         // A gate whose hook fails answers allow in the runner's JSON with
         // the note that says why, and exits 0: a broken ljos blocks nothing.
@@ -4813,10 +6923,9 @@ fn main() {
         let line = ljos_cli::user_fault_line(e);
         ljos_cli::say!("{line}");
         // A stall on `ljos finish` prints `FINISH_TIMEOUT_NEXT_CLI`
-        // on the line after the stall line.
-        if ljos_cli::call_deadline::finishing()
-            && ljos_cli::call_deadline::stalled(&format!("{e:#}"))
-        {
+        // on the line after the stall line. A refusal that says
+        // `Nothing was written` has nothing to check on the ticket.
+        if ljos_cli::call_deadline::finish_timeout_next(e) {
             ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
         }
         if ljos_cli::fault_detail() {
@@ -5010,7 +7119,7 @@ fn show_help(all: bool, topic: &[String]) -> Result<()> {
             Some(real) => {
                 let mut fixed: Vec<&str> = topic[..i].iter().map(String::as_str).collect();
                 fixed.push(&real);
-                let word = shown_word(name).map_or(String::new(), |word| format!(" {word}"));
+                let word = spaced_word(name);
                 format!(
                     "ljos: no command{word}, and the closest is {real}, so run `ljos help {}`.",
                     fixed.join(" ")
@@ -5110,8 +7219,13 @@ fn queued_lesson_may_go(cmd: &Cmd) -> bool {
             | Cmd::Mcp { .. }
             | Cmd::Completions { .. }
             | Cmd::Doctor { .. }
+            | Cmd::Seat { .. }
+            | Cmd::Ready(_)
+            | Cmd::List(_)
             | Cmd::Audit { .. }
             | Cmd::Flow { .. }
+            | Cmd::Schedule { .. }
+            | Cmd::Tracker { .. }
             | Cmd::Init { .. }
             | Cmd::Seal { .. }
             | Cmd::Unseal { .. }
@@ -5171,10 +7285,18 @@ fn mcp_serve_args() -> Option<Vec<std::ffi::OsString>> {
 /// Pull `--seat NAME` off the command line. It names this process, and
 /// it wins over `LJOS_SEAT`. `log`, `memories` and `proposals` keep a
 /// `--seat` that comes after the command, because there it filters.
+/// The command is the first word that is not a flag or the name after
+/// `--seat`, so `ljos --seat ada log --seat bob` keeps `--seat bob`.
+/// Flags end at `--`, so a `--seat` after it stays.
 fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi::OsString>) {
     let mut command_at = None;
+    let mut seat_name = false;
     for (index, arg) in args.iter().enumerate().skip(1) {
-        if !arg.to_string_lossy().starts_with('-') {
+        if seat_name {
+            seat_name = false;
+        } else if arg == "--seat" {
+            seat_name = true;
+        } else if !arg.to_string_lossy().starts_with('-') {
             command_at = Some(index);
             break;
         }
@@ -5195,6 +7317,10 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
     let mut index = 1;
     while index < args.len() {
         let arg = args[index].to_string_lossy();
+        if arg == "--" {
+            kept.extend_from_slice(&args[index..]);
+            break;
+        }
         let after = command_at.is_some_and(|at| index > at);
         let steal = !(keep_later && after) && (arg == "--seat" || arg.starts_with("--seat="));
         if steal {
@@ -5213,6 +7339,65 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
         index += 1;
     }
     (seat, kept)
+}
+
+/// The line for a `--seat` whose value starts with a dash, or `None` for a
+/// seat name.
+///
+/// A flag or a `--` after `--seat` is not a seat name.
+/// Taking it would drop that word from the command and set a seat no one
+/// meant.
+/// The value is repeated only when it is short and plain, as a flag is.
+fn seat_value_line(value: &str) -> Option<String> {
+    if !value.starts_with('-') {
+        return None;
+    }
+    let plain = value.len() <= 24
+        && value
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-');
+    let shown = if plain { value } else { "a word" };
+    Some(format!(
+        "ljos: --seat got {shown}, which starts with a dash, so put a seat name right after --seat."
+    ))
+}
+
+/// The line for a `--seat` value that starts with a dash on `argv`.
+/// `main` reads it before `ljos hookd` and `ljos mcp` start, since neither
+/// reads the seat later.
+fn dash_seat_line(argv: &[std::ffi::OsString]) -> Option<String> {
+    let (seat, _, _) = take_process_flags(argv);
+    seat.as_deref().and_then(seat_value_line)
+}
+
+/// Take `--seat NAME` and then `--in-repo` off the command line.
+/// `main` parses what this leaves, and the claims scan reads the same.
+fn take_process_flags(
+    args: &[std::ffi::OsString],
+) -> (Option<String>, bool, Vec<std::ffi::OsString>) {
+    let (seat, args) = take_seat_flag(args);
+    let (in_repo, args) = take_in_repo_flag(&args);
+    (seat, in_repo, args)
+}
+
+/// The words after the program name as the parser reads them.
+/// The flags [`take_process_flags`] takes are already gone.
+fn parsed_command_line() -> Vec<String> {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let (_, _, args) = take_process_flags(&raw);
+    args.iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The words after the program name as typed, with `--seat NAME` and
+/// `--in-repo` still in them.
+fn typed_command_line() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Pull `--in-repo` off the command line so any tracker verb can explicitly
@@ -5254,6 +7439,10 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
+        | Cmd::Tracker {
+            cmd: TrackerCmd::Status { .. } | TrackerCmd::Log { .. } | TrackerCmd::Verify { .. },
+        }
         | Cmd::Secret {
             cmd: SecretCmd::List { .. } | SecretCmd::Get { .. } | SecretCmd::Verify { .. },
         }
@@ -5284,7 +7473,14 @@ fn seat_kind(cmd: &Cmd) -> ljos_cli::seat_resolve::Kind {
         | Cmd::Deed { .. }
         | Cmd::Table { .. }
         | Cmd::Notes { cmd: Some(_), .. }
+        | Cmd::OpenPanel { .. }
         | Cmd::Seat { action: Some(_) } => Kind::Write,
+        Cmd::Workflow {
+            action,
+            start,
+            round,
+            ..
+        } if workflow_writes(action, start, *round) => Kind::Write,
         _ => Kind::Keep,
     }
 }
@@ -5382,10 +7578,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     if let Some(runner) = runner.as_deref() {
         ljos_cli::log_recall("hook", event.as_deref().unwrap_or("-"));
         if !ljos_cli::runner_hooks::is_runner(runner) {
-            anyhow::bail!(
-                "hook: no runner {runner:?}; --runner takes {}",
-                ljos_cli::runner_hooks::RUNNERS.join(", ")
-            );
+            anyhow::bail!("{}", no_runner_line(runner));
         }
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ljos_cli::runner_hooks::relay(runner, &input, limit, event.as_deref())
@@ -5930,7 +8123,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             if call.event == "UserPromptSubmit" {
                 if let Some(line) = ljos_cli::prompt_writer_line() {
-                    ctx = line;
+                    ctx = ljos_cli::with_writer_line(&ctx, line);
                 }
             }
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)
@@ -6064,6 +8257,204 @@ fn dispatch_hook(seat_flag: Option<String>, hook: HookArgs) -> Result<()> {
     run_hook(hook)
 }
 
+/// The usage line when a spaced negative would be taken as a flag value.
+///
+/// A positional with `allow_negative_numbers` makes clap hand a negative
+/// number to a flag that is still waiting for its value.
+/// That flag did not allow the number, so the line is the unknown-argument
+/// line.
+/// A number that is not sitting in that flag's value is left for clap.
+fn swallowed_negative_line(args: &[std::ffi::OsString]) -> Option<String> {
+    if !args_have_negative_number(args) {
+        return None;
+    }
+    let parsed: Vec<String> = args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let typed: Vec<String> = std::env::args().skip(1).collect();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || swallowed_negative_line_inner(&parsed, &typed))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+/// True when a word before `--` is a dash followed by a clap number.
+fn args_have_negative_number(args: &[std::ffi::OsString]) -> bool {
+    let mut ended = false;
+    for arg in args.iter().skip(1) {
+        let word = arg.to_string_lossy();
+        if word == "--" {
+            ended = true;
+            continue;
+        }
+        if !ended && clap_negative_number(&word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn swallowed_negative_line_inner(parsed: &[String], typed: &[String]) -> Option<String> {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut next_pos = 1usize;
+    let mut index = 0usize;
+    while index < parsed.len() {
+        let word = &parsed[index];
+        if word == "--" {
+            return None;
+        }
+        if next_pos == 1 {
+            if let Some(sub) = cmd.find_subcommand(word).cloned() {
+                cmd = sub;
+                cmd.build();
+                index += 1;
+                continue;
+            }
+        }
+        if let Some(flag) = flag_named(&cmd, word) {
+            if value_is_attached(word) || value_limit(flag) == 0 {
+                index += 1;
+                continue;
+            }
+            match negative_in_flag_values(&cmd, flag, parsed, typed, next_pos, &mut index) {
+                Swallow::Line(line) => return Some(line),
+                Swallow::Halt => return None,
+                Swallow::Next => continue,
+            }
+        }
+        if word.starts_with('-')
+            && (!clap_negative_number(word) || !positional_allows_negative(&cmd, next_pos))
+        {
+            return None;
+        }
+        next_pos += 1;
+        index += 1;
+    }
+    None
+}
+
+/// What a flag's values do to the walk.
+enum Swallow {
+    /// Clap would take the number as the flag's value.
+    /// The line is the unknown-argument line for that number.
+    Line(String),
+    /// Clap would stop, so a later word is not read.
+    Halt,
+    /// The values are taken. Keep walking.
+    Next,
+}
+
+/// The line for a negative number clap would give to `flag`, if there is one.
+///
+/// `index` points at the flag word and moves past the values clap would take.
+fn negative_in_flag_values(
+    cmd: &clap::Command,
+    flag: &clap::Arg,
+    parsed: &[String],
+    typed: &[String],
+    next_pos: usize,
+    index: &mut usize,
+) -> Swallow {
+    let allows = flag.is_allow_negative_numbers_set() || flag.is_allow_hyphen_values_set();
+    let limit = value_limit(flag);
+    let mut taken = 0usize;
+    *index += 1;
+    while taken < limit && *index < parsed.len() {
+        let next = &parsed[*index];
+        if next == "--" {
+            return Swallow::Halt;
+        }
+        if clap_negative_number(next) {
+            if !allows && positional_allows_negative(cmd, next_pos) {
+                return Swallow::Line(flag_sentence(next, typed));
+            }
+            if !allows {
+                return Swallow::Halt;
+            }
+            taken += 1;
+            *index += 1;
+            continue;
+        }
+        if next.starts_with('-') {
+            break;
+        }
+        taken += 1;
+        *index += 1;
+    }
+    Swallow::Next
+}
+
+fn value_limit(arg: &clap::Arg) -> usize {
+    if !arg.get_action().takes_values() {
+        return 0;
+    }
+    arg.get_num_args()
+        .map(|range| range.max_values())
+        .unwrap_or(1)
+}
+
+fn value_is_attached(word: &str) -> bool {
+    if word.starts_with("--") {
+        return word.contains('=');
+    }
+    word.strip_prefix('-')
+        .is_some_and(|rest| rest.chars().nth(1).is_some())
+}
+
+fn flag_named<'a>(cmd: &'a clap::Command, word: &str) -> Option<&'a clap::Arg> {
+    if let Some(name) = word.strip_prefix("--") {
+        let name = name.split_once('=').map(|(name, _)| name).unwrap_or(name);
+        if name.is_empty() || clap_negative_number(word) {
+            return None;
+        }
+        return cmd.get_arguments().find(|arg| long_matches(arg, name));
+    }
+    let rest = word.strip_prefix('-')?;
+    let letter = rest.chars().next()?;
+    if clap_negative_number(word) {
+        return None;
+    }
+    cmd.get_arguments().find(|arg| short_matches(arg, letter))
+}
+
+fn long_matches(arg: &clap::Arg, name: &str) -> bool {
+    arg.get_long() == Some(name)
+        || arg
+            .get_all_aliases()
+            .is_some_and(|aliases| aliases.contains(&name))
+}
+
+fn short_matches(arg: &clap::Arg, letter: char) -> bool {
+    arg.get_short() == Some(letter)
+        || arg
+            .get_all_short_aliases()
+            .is_some_and(|aliases| aliases.contains(&letter))
+}
+
+fn positional_allows_negative(cmd: &clap::Command, index: usize) -> bool {
+    cmd.get_positionals()
+        .any(|arg| arg.get_index() == Some(index) && arg.is_allow_negative_numbers_set())
+}
+
+/// A dash and a number, as clap decides for `allow_negative_numbers`.
+///
+/// A lone dash has an empty body, so it is not a number.
+fn clap_negative_number(word: &str) -> bool {
+    let Some(body) = word.strip_prefix('-') else {
+        return false;
+    };
+    if word.starts_with("--") || body.is_empty() {
+        return false;
+    }
+    clap_number(body)
+}
+
 fn run_command() -> Result<()> {
     // The tool server answers before the seat, the tracker or the pack is
     // read. Those can exit, block or write, and `initialize` needs none of
@@ -6086,8 +8477,7 @@ fn run_command() -> Result<()> {
         return Ok(());
     }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let (seat_flag, args) = take_seat_flag(&raw);
-    let (in_repo_flag, args) = take_in_repo_flag(&args);
+    let (seat_flag, in_repo_flag, args) = take_process_flags(&raw);
     if in_repo_flag {
         std::env::set_var("LJOS_IN_REPO", "1");
         std::env::set_var("VISSUE_IN_REPO", "1");
@@ -6106,12 +8496,21 @@ fn run_command() -> Result<()> {
     if let Some(hook) = hook_parsed_alone(&args) {
         return dispatch_hook(seat_flag, hook);
     }
+    // A positional that allows a negative number makes clap give that
+    // number to a flag still waiting for a value.
+    // The flag did not allow it, so print the unknown-argument line.
+    if let Some(line) = swallowed_negative_line(&args) {
+        let recorded: Vec<String> = std::env::args().skip(1).collect();
+        ljos_cli::memory_port::record_memory_error(&recorded, &line);
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
     // Help, version and a missing argument exit here, before any write.
     // A memory subcommand that clap cannot parse still records the error.
     let parsed = Cli::command()
         .try_get_matches_from(args)
         .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
-    let cmd = match parsed {
+    let mut cmd = match parsed {
         Ok((cli, _)) => cli.cmd,
         Err(err) => {
             let shown = matches!(
@@ -6134,6 +8533,25 @@ fn run_command() -> Result<()> {
             std::process::exit(err.exit_code());
         }
     };
+    // A claims mix is a bad invocation.
+    // Name it before a missing in-repo tracker is required, so
+    // `claims --mine --in-repo --root` names `--root` in a checkout that has
+    // no tracker.
+    if let Cmd::Claims {
+        mine,
+        stale,
+        by,
+        agent,
+        project,
+        args,
+        ..
+    } = &cmd
+    {
+        if let Some(line) = claims_usage_line(*mine, *stale, by, agent, project, args) {
+            ljos_cli::say!("{line}");
+            std::process::exit(USAGE_STATUS);
+        }
+    }
     if in_repo_flag
         && !matches!(
             cmd,
@@ -6168,6 +8586,27 @@ fn run_command() -> Result<()> {
     if let Some(line) = block_usage_line(&cmd) {
         ljos_cli::say!("{line}");
         std::process::exit(USAGE_STATUS);
+    }
+    // A type the tracker does not know is refused before the seat notice,
+    // a `--from` read, or any tracker call. vissue took any word and filed
+    // it as the type.
+    // One read of the tracker serves `-t` and every `--from` row's type.
+    let mut file_types = ljos_cli::file_type::Settler::default();
+    if let Some(line) = settle_file_type(&mut cmd, &mut file_types) {
+        ljos_cli::say!("{line}");
+        std::process::exit(USAGE_STATUS);
+    }
+    // A `--from` row is settled here too, before `prepare`, the refresh
+    // stamps and the seat notice. The settled rows are what the File arm
+    // files, so the file is not read again.
+    let mut from_rows = None;
+    if let Cmd::File {
+        from: Some(path), ..
+    } = &cmd
+    {
+        let mut rows = ljos_cli::bulk_file::read_rows(path)?;
+        settle_from_rows(&mut rows, &mut file_types);
+        from_rows = Some(rows);
     }
     ljos_cli::seat_resolve::prepare(seat_flag, seat_kind(&cmd));
     // A lesson left while the pack was busy goes out on the next call
@@ -6224,6 +8663,8 @@ fn run_command() -> Result<()> {
         Cmd::Doctor { .. }
         | Cmd::Audit { .. }
         | Cmd::Flow { .. }
+        | Cmd::Schedule { .. }
+        | Cmd::Tracker { .. }
         | Cmd::Init { .. }
         | Cmd::Seal { .. }
         | Cmd::Unseal { .. }
@@ -6256,6 +8697,9 @@ fn run_command() -> Result<()> {
     let checked = ljos_cli::hook_timed("write_seat", || {
         tracker_write(&cmd).map(ljos_cli::write_seat).transpose()
     })?;
+    if checked.is_none() && non_tracker_write(&cmd) {
+        ljos_cli::validate_explicit_cli_seat()?;
+    }
     let _seated = checked.as_ref().map(ljos_cli::Seated::enter);
     let assignee_for = |verb: &str, passed: Option<&str>, delegates: bool| -> Result<String> {
         let name = cli_assignee(passed);
@@ -6347,11 +8791,11 @@ fn run_command() -> Result<()> {
                     continue;
                 }
                 if body["indexing"].as_str() == Some("waits") {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_INDEX_WAITS_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if body["queued"].as_bool() == Some(true) {
-                    ljos_cli::tell!("{}", ljos_cli::REMEMBER_QUEUED_LINE);
+                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
                     continue;
                 }
                 if json {
@@ -6616,12 +9060,12 @@ fn run_command() -> Result<()> {
                 let trimmed = raw.trim();
                 if !ljos_cli::admit::is_valid_status(trimmed) {
                     let bad = if trimmed.is_empty() {
-                        "an empty value"
+                        ", not an empty value".to_string()
                     } else {
-                        trimmed
+                        not_word(trimmed)
                     };
                     ljos_cli::say!(
-                        "proposals: --status takes {}, not {bad}.",
+                        "proposals: --status takes {}{bad}.",
                         ljos_cli::admit::proposal_status_list()
                     );
                     std::process::exit(USAGE_STATUS);
@@ -6848,6 +9292,7 @@ fn run_command() -> Result<()> {
             attempts,
             min_score,
             project,
+            mine,
             long,
         } => {
             if long {
@@ -6876,7 +9321,8 @@ fn run_command() -> Result<()> {
             if let Some(at) = as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !ljos_cli::valid_as_of(at) {
                     ljos_cli::say!(
-                        "search: --as-of {at:?} is not a date; write YYYY-MM-DD or RFC 3339."
+                        "search: --as-of{} is not a date; write YYYY-MM-DD or RFC 3339.",
+                        quoted_word(at)
                     );
                     std::process::exit(USAGE_STATUS);
                 }
@@ -6885,7 +9331,10 @@ fn run_command() -> Result<()> {
                 Some("any") => None,
                 Some(d) => {
                     if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
-                        ljos_cli::say!("search: --valid-at takes YYYY-MM-DD or any, not {d}.");
+                        ljos_cli::say!(
+                            "search: --valid-at takes YYYY-MM-DD or any{}.",
+                            not_word(d)
+                        );
                         std::process::exit(USAGE_STATUS);
                     }
                     Some(d.to_string())
@@ -6931,7 +9380,8 @@ fn run_command() -> Result<()> {
             // A search of now asks for relevance, so a plain-language task
             // surfaces the lesson that names its concept. A dated search
             // stays the pack as it stood, and `--rerank` keeps the
-            // cross-encoder.
+            // cross-encoder. Both drop a row that does not bear on the
+            // query while the encoder is loading and after it has answered.
             let fetched = if dated {
                 packset_search_as_of(&asked, fetch, as_of.as_deref(), rerank)
                     .map(|hits| (hits, None))
@@ -6940,15 +9390,13 @@ fn run_command() -> Result<()> {
             } else {
                 packset_search_as_of(&asked, fetch, None, true).map(|hits| (hits, None))
             };
+            let mut pack_order_rows = false;
             let (mut hits, mut ranking) = match fetched {
                 Ok((hits, Some(ranking))) => (hits, ranking),
-                Ok((hits, None)) => (
-                    hits,
-                    ljos_cli::ranking_now().unwrap_or(ljos_cli::Ranking {
-                        mode: "semantic",
-                        reason: "",
-                    }),
-                ),
+                Ok((hits, None)) => {
+                    pack_order_rows = true;
+                    (hits, ljos_cli::ranking_now_for_pack_order())
+                }
                 // A 401 names `packset` in the command that replaces the
                 // writer. That word is also how a down pack is recognised,
                 // and this refusal is not a down pack: the writer answered.
@@ -7029,6 +9477,9 @@ fn run_command() -> Result<()> {
                 rerun_flags.push("--min-score".to_string());
                 rerun_flags.push(min_score.to_string());
             }
+            if mine {
+                rerun_flags.push("--mine".to_string());
+            }
             if !dated || filter.active() {
                 ljos_cli::memory_port::merge_search(
                     &mut hits,
@@ -7039,8 +9490,11 @@ fn run_command() -> Result<()> {
                 );
             }
             // A word ranking re-scores the rows it was given. The fused
-            // path keeps the pack's order. The tracker page reorders by
-            // coverage after that pack order.
+            // path keeps the pack's order and drops a row that does not
+            // bear on the query. `--as-of` and `--rerank` do that while
+            // the encoder is loading and after it has answered. A failed
+            // or missing encoder on those two ranks by words first, then
+            // drops the same rows.
             let (mut close_miss, unrelated) = if ranking.mode == "lexical" {
                 let missed = match ljos_cli::word_rank::order_hits(&mut hits, &asked, attempts) {
                     ljos_cli::word_rank::WordList::NoClose { suggest } => Some(suggest),
@@ -7048,14 +9502,19 @@ fn run_command() -> Result<()> {
                         None
                     }
                 };
-                (missed, false)
+                let unrelated = pack_order_rows
+                    && ljos_cli::filter_pack_order_hits(
+                        &mut hits,
+                        &asked,
+                        attempts,
+                        sitting.as_deref(),
+                    );
+                (missed, unrelated)
             } else {
-                ljos_cli::refine_default_hits(&mut hits, &asked, attempts);
-                ljos_cli::drop_word_floor(&mut hits, &asked, false);
-                let unrelated = ljos_cli::drop_weak_cross_seat_for(
+                let unrelated = ljos_cli::filter_pack_order_hits(
                     &mut hits,
                     &asked,
-                    false,
+                    attempts,
                     sitting.as_deref(),
                 );
                 (None, unrelated)
@@ -7078,6 +9537,10 @@ fn run_command() -> Result<()> {
             ljos_cli::conceal_search_noise(&mut hits, attempts);
             if let Some(project) = project.as_deref() {
                 ljos_cli::keep_project(&mut hits, project);
+            }
+            if mine {
+                let seat = ljos_cli::seat_name();
+                hits.retain(|hit| ljos_cli::other_seat(&hit.entities, &seat).is_none());
             }
             let floor_emptied =
                 ljos_cli::word_rank::apply_relevance_floor(&mut hits, &asked, min_score);
@@ -7189,18 +9652,55 @@ fn run_command() -> Result<()> {
                     ljos_cli::emit_raw!("{page}");
                 }
             }
+            if explain && busy_words && !json && !porcelain {
+                let wait = ljos_cli::search_busy_wait().as_secs();
+                let mut page = ljos_cli::scan::wrap_for(
+                    &ljos_cli::busy_fallback_reading(wait),
+                    Width::stdout(),
+                );
+                if !page.ends_with('\n') {
+                    page.push('\n');
+                }
+                ljos_cli::emit_raw!("{}", ljos_cli::scan::for_reader(&page, human_color()));
+            }
             if busy_miss {
                 std::process::exit(1);
             }
         }
-        Cmd::Evidence { args } => {
-            if args.len() == 1 {
-                let said = run_captured("deedar", &["evidence", &args[0]])?;
-                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
-            } else {
-                bail!("evidence: pass one deed accession");
+        Cmd::Evidence { args } => match args.split_first() {
+            Some((verb, rest)) if verb == "record" => {
+                // The `--` in front of the command can reach this list.
+                let argv = match rest {
+                    [dash, command @ ..] if dash == "--" => command,
+                    _ => rest,
+                };
+                let cwd = ljos_cli::process_cwd()
+                    .context("evidence record: the working directory is not readable")?;
+                let run =
+                    ljos_cli::gates::record_evidence(argv, &cwd).map_err(anyhow::Error::msg)?;
+                match &run.path {
+                    Some(path) => ljos_cli::tell!(
+                        "evidence: recorded a passing run on {} in {}",
+                        run.sha,
+                        path.display()
+                    ),
+                    None => {
+                        ljos_cli::say!(
+                            "evidence: the command exited {}, so no run was recorded on {}",
+                            run.exit,
+                            run.sha
+                        );
+                        std::process::exit(if run.exit > 0 { run.exit } else { 1 });
+                    }
+                }
             }
-        }
+            Some((accession, [])) => {
+                let said = run_captured("deedar", &["evidence", accession])
+                    .map_err(|err| ljos_cli::deed_id_refusal("evidence", accession, err))?;
+                ljos_cli::tell_raw!("{}", ljos_cli::evidence_here(&said.stdout));
+            }
+            _ => bail!("evidence: pass one deed accession, or `record -- COMMAND`"),
+        },
         Cmd::Record { cmd } => match cmd {
             RecordCmd::Check {
                 tracker: Some(root),
@@ -7218,7 +9718,12 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell_raw!("{}", ljos_cli::record::format_check_report(&report));
             }
         },
-        Cmd::Current { accession } => run("deedar", &["current", &accession])?,
+        Cmd::Current { accession } => {
+            let said = run_captured("deedar", &["current", &accession])
+                .map_err(|err| ljos_cli::deed_id_refusal("current", &accession, err))?;
+            ljos_cli::tell_raw!("{}", said.stdout);
+            ljos_cli::say_raw!("{}", said.stderr);
+        }
         Cmd::Deed {
             issue,
             show,
@@ -7366,6 +9871,7 @@ fn run_command() -> Result<()> {
             top,
             project,
             kind,
+            type_checked: _,
             tags,
             priority,
             body,
@@ -7380,10 +9886,13 @@ fn run_command() -> Result<()> {
         } => {
             // The same seat line `ljos remember` prints. A seat taken from
             // the most recent write that is still the fallback, and the
-            // commit line alone does not say to name one.
+            // commit line alone does not say to name one. Row types were
+            // settled before this, so a refusal never reaches it.
             ljos_cli::seat_resolve::announce_named_unknown(&ljos_cli::whoami());
-            if let Some(from) = from {
-                let rows = ljos_cli::bulk_file::read_rows(&from)?;
+            if let Some(_from) = from {
+                let rows = from_rows
+                    .take()
+                    .expect("file --from rows are read before the seat notice");
                 if let Some(parent) = parent.as_deref() {
                     stop_ticket(parent);
                 }
@@ -7413,6 +9922,10 @@ fn run_command() -> Result<()> {
                     );
                 }
                 let filed = ljos_cli::bulk_file::file_rows(&placed, &defaults)?;
+                notes.extend(ljos_cli::bulk_file::unnamed_source_lines(
+                    &placed,
+                    &filed.row_projects,
+                ));
                 ljos_cli::seat_resolve::note_seat_write(&ljos_cli::seat_name());
                 for id in &filed.ids {
                     ljos_cli::emit!("{id}");
@@ -7452,7 +9965,7 @@ fn run_command() -> Result<()> {
                 other_tracker,
             } = file_hold(top || named_parent)?;
             let no_hold = held.is_none();
-            let (parent, mut project, passed_over) =
+            let (parent, mut project, mut passed_over) =
                 ljos_cli::file_placement(top, parent, project, held);
             if project.is_none()
                 && parent.is_none()
@@ -7463,25 +9976,38 @@ fn run_command() -> Result<()> {
                 anyhow::bail!("{}", passed_over.unwrap_or_default().trim_end());
             }
             // A plain file with no hold and no `-p` may still name one
-            // project through `LJOS_PROJECT`.
+            // project through `LJOS_PROJECT`. The source line is printed
+            // once the ticket exists.
             if project.is_none() && no_hold && !top && !named_parent && !named_project {
-                project = std::env::var("LJOS_PROJECT")
-                    .ok()
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty());
+                if let Some(raw) = ljos_cli::env_project() {
+                    if passed_over.is_none() {
+                        if let Some(filed) = ljos_cli::env_project_filed() {
+                            passed_over = Some(format!(
+                                "project {filed}: {}\n",
+                                ljos_cli::ProjectSource::LjosProject.label()
+                            ));
+                        }
+                    }
+                    project = Some(raw);
+                }
             }
             let project = match project {
                 Some(project) => project,
-                // `--top` still needs a project the caller named. A plain
-                // file, with no checkout prefix and no hold, uses the
-                // seat's default project. Nothing is asked. The line is
-                // printed once the ticket exists, so a missing tracker
-                // stays one error line.
-                None if top => ljos_cli::seat_tracker_project_no_cwd().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no project: name one with -p, or a parent with --parent, so run `ljos file \"TITLE\" -p NAME`."
-                    )
-                })?,
+                // `--top` uses the seat default when nothing else named one.
+                // The source line is stored in `passed_over` and printed once
+                // the ticket exists, so a missing tracker stays one error line.
+                None if top => {
+                    let (name, source) = ljos_cli::seat_default_project().ok_or_else(|| {
+                        anyhow::anyhow!(concat!(
+                            "no project: name one with -p, or a parent with --parent, ",
+                            "so run `ljos file \"TITLE\" -p NAME`."
+                        ))
+                    })?;
+                    if passed_over.is_none() {
+                        passed_over = Some(format!("project {name}: {}\n", source.label()));
+                    }
+                    name
+                }
                 // A plain file still needs a known project from the sitting,
                 // config, or `LJOS_PROJECT`.
                 None => anyhow::bail!(
@@ -7492,7 +10018,7 @@ fn run_command() -> Result<()> {
                 (Some(n), Some(d)) => Some((n, d)),
                 _ => None,
             };
-            let (id, text, persisted, candidate) = match ljos_cli::file_issue_with_encryption(
+            let created = ljos_cli::file_issue_with_encryption(
                 &project,
                 parent.as_deref(),
                 kind.as_deref(),
@@ -7505,8 +10031,9 @@ fn run_command() -> Result<()> {
                 qd,
                 encrypt,
                 scope.as_deref(),
-            ) {
-                Ok(filed) => filed,
+            );
+            let (id, text, persisted, candidate, filed) = match created {
+                Ok(parts) => parts,
                 Err(err) => {
                     // A tracker that did not answer has written nothing.
                     // The id must not appear on stdout, and the status is
@@ -7521,19 +10048,51 @@ fn run_command() -> Result<()> {
                     return Err(ticket_error(err));
                 }
             };
+            // `filed` is the name `vissue create` already received.
+            // The gone and other-tracker lines print `ensure_at`.
+            // The source line names the spelling the tracker filed.
+            // `ensure_project_line` receives that same spelling.
+            // A route with no source line keeps `filed`.
+            let filed_spelling = if id.is_empty() {
+                None
+            } else {
+                let fallback = passed_over
+                    .as_deref()
+                    .and_then(ljos_cli::source_line_project)
+                    .map(str::to_string);
+                if let Some(fallback) = fallback {
+                    let spelled = ljos_cli::filed_project_spelling(&text, &id, &fallback);
+                    if let Some(line) = passed_over.clone() {
+                        passed_over = Some(ljos_cli::source_line_with_project(&line, &spelled));
+                    }
+                    Some(spelled)
+                } else {
+                    None
+                }
+            };
+            let ensure_at = filed_spelling.as_deref().unwrap_or(filed.as_str());
             // A failure above printed nothing that says the ticket was filed.
             if !id.is_empty() {
+                let source_line = passed_over
+                    .as_deref()
+                    .filter(|line| ljos_cli::source_line_project(line).is_some());
                 if let Some(gone) = &dropped {
-                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {project}");
+                    ljos_cli::say!("held issue {gone} is gone; filed at the top of {ensure_at}");
+                    if let Some(line) = source_line {
+                        ljos_cli::say_raw!("{line}");
+                    }
                 } else if let Some(id) = &other_tracker {
                     ljos_cli::say!(
-                        "held issue {id} is on another tracker; filed at the top of {project}"
+                        "held issue {id} is on another tracker; filed at the top of {ensure_at}"
                     );
+                    if let Some(line) = source_line {
+                        ljos_cli::say_raw!("{line}");
+                    }
                 } else if let Some(line) = &passed_over {
                     ljos_cli::say_raw!("{line}");
                 }
             }
-            let mut rest = ljos_cli::ensure_project_line(&text, &project);
+            let mut rest = ljos_cli::ensure_project_line(&text, ensure_at);
             if let (Some((n, d)), false) = (qd, id.is_empty()) {
                 let note = format!("{}{n} by {}", ljos_cli::reap::QUORUM_NOTE, d.trim());
                 let _ = std::fmt::Write::write_fmt(
@@ -7647,14 +10206,19 @@ fn run_command() -> Result<()> {
                 stop_ticket(&issue);
                 // The note is the tracker write. Reconciling a claim the
                 // graph did not take waits until that write has landed, and
-                // only for a short bound. The tracker prints `{id}: noted`
-                // and nothing else is added to that confirmation: a second
-                // `noted on` line used to follow it.
-                let captured = ljos_cli::run_for(
-                    "vissue",
-                    &["note", &issue, &text],
-                    ljos_cli::tracker_verb_wait(),
-                )?;
+                // only for a short bound. The tracker prints `{id}: noted`.
+                // A pin that refuses the signature is part of that
+                // confirmation: the note was stored unsigned. The mismatch
+                // names the machine, the seat and the pin row, and the pin
+                // is not replaced. A second `noted on` line used to follow
+                // the confirmation.
+                // Text that starts with a dash goes after `--`, so vissue
+                // does not read it as a flag.
+                let guard: &[&str] = if text.starts_with('-') { &["--"] } else { &[] };
+                let mut argv = vec!["note", issue.as_str()];
+                argv.extend(guard);
+                argv.push(text.as_str());
+                let captured = ljos_cli::run_for("vissue", &argv, ljos_cli::tracker_verb_wait())?;
                 ljos_cli::say_raw!("{}", captured.stderr);
                 warn_other_sitting(&issue, quiet, inferred, false);
                 let mut said = format!("{issue}: noted\n");
@@ -7662,14 +10226,19 @@ fn run_command() -> Result<()> {
                 if let Some(line) = ljos_cli::assist_note_line(&issue) {
                     said.push_str(&line);
                 }
-                match ljos_cli::ballot_sig::sign_own_ballot(&issue) {
-                    Ok(line) => said.push_str(&line),
-                    Err(e) => ljos_cli::say!("ljos note: {e:#}"),
-                }
+                // The note is already stored. A signing-key mismatch stays
+                // in this success text, including `--json` and the MCP
+                // tool text, and does not replace the pin. The same text
+                // says the note was stored unsigned.
+                let signed = ljos_cli::ballot_sig::note_sign_report(&issue);
+                said.push_str(&signed.text);
                 said.push_str(&ljos_cli::persist_tracker(&issue, "noted"));
                 ljos_cli::stamp_note_seat(&issue);
                 ljos_cli::seat_resolve::note_seat_write(&ljos_cli::seat_name());
-                ljos_cli::tell_raw!("{}", render_write(&said, git_detail(verbose), json, None));
+                ljos_cli::tell_raw!(
+                    "{}",
+                    render_note_write(&said, git_detail(verbose), json, signed.mismatch.as_ref())
+                );
             }
         }
         Cmd::Slot {
@@ -7688,6 +10257,14 @@ fn run_command() -> Result<()> {
         Cmd::Log { seat } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_log(Some(&seat))?),
         Cmd::Usage { since } => ljos_cli::tell_raw!("{}", ljos_cli::tracker_usage(&since)?),
         Cmd::Digest { since, json, mark } => {
+            // A value the digest cannot read is a usage error: one line, exit 2.
+            if since
+                .as_deref()
+                .is_some_and(|raw| !ljos_cli::digest::since_reads(raw))
+            {
+                ljos_cli::say!("{}", ljos_cli::digest::SINCE_LINE);
+                std::process::exit(USAGE_STATUS);
+            }
             ljos_cli::emit_raw!(
                 "{}",
                 ljos_cli::digest::digest_cli(since.as_deref(), json, mark, Width::stdout())?
@@ -7704,12 +10281,14 @@ fn run_command() -> Result<()> {
                 (None, words.join(" "))
             } else {
                 let mut words = words;
-                if words.len() < 2 {
+                if words.is_empty() {
                     bail!("send: name a seat and the message");
                 }
                 let seat = words.remove(0);
                 (Some(seat), words.join(" "))
             };
+            let run = send_run(group.as_deref(), seat.as_deref());
+            exit_on_empty_text("send", &run, &text);
             ljos_cli::tell_raw!(
                 "{}",
                 ljos_cli::mail::send(&ljos_cli::mail::Send {
@@ -7730,10 +10309,13 @@ fn run_command() -> Result<()> {
             id,
             text,
             interrupt,
-        } => ljos_cli::tell_raw!(
-            "{}",
-            ljos_cli::mail::reply(&id, &text.join(" "), interrupt)?
-        ),
+        } => {
+            let text = text.join(" ");
+            if !id.trim().is_empty() {
+                exit_on_empty_text("reply", &reply_run(id.trim()), &text);
+            }
+            ljos_cli::tell_raw!("{}", ljos_cli::mail::reply(&id, &text, interrupt)?)
+        }
         Cmd::Group { name, add, remove } => {
             ljos_cli::tell_raw!("{}", ljos_cli::mail::group(&name, &add, &remove)?)
         }
@@ -7876,13 +10458,10 @@ fn run_command() -> Result<()> {
             project,
             args,
         } => {
-            let forwarded =
-                by.is_some() || agent.is_some() || project.is_some() || !args.is_empty();
-            if (mine || stale) && forwarded {
-                bail!(
-                    "claims: --by and -p belong to `vissue claims`, so drop them with --mine and --stale"
-                );
-            }
+            // The words after the known flags go to `vissue claims`.
+            // `claims_usage_line` checked them before this match, ahead of the
+            // missing-tracker exit.
+            // The forward below sends `args`.
             if mine {
                 if json {
                     bail!("claims: --json is for --stale");
@@ -7908,15 +10487,7 @@ fn run_command() -> Result<()> {
                 return Ok(());
             }
             // vissue names the holder filter `--by`; `--agent` is ljos's word.
-            let mapped: Vec<String> = args
-                .iter()
-                .map(|a| match a.as_str() {
-                    "--agent" => "--by".to_string(),
-                    a => a
-                        .strip_prefix("--agent=")
-                        .map_or_else(|| a.to_string(), |v| format!("--by={v}")),
-                })
-                .collect();
+            let mapped = claims_forward_words(&args);
             let mut argv = vec!["claims".to_string()];
             if json {
                 argv.push("--json".to_string());
@@ -8236,10 +10807,16 @@ fn run_command() -> Result<()> {
             script,
         } => {
             let restart = ljos_cli::plugin::Restart::parse(&restart).with_context(|| {
-                format!("restart {restart}: permanent, transient, or temporary")
+                format!(
+                    "restart{}: permanent, transient, or temporary",
+                    spaced_word(restart.trim())
+                )
             })?;
             let exit = ljos_cli::plugin::ExitKind::parse(&exit).ok_or_else(|| {
-                anyhow::anyhow!("supervise: --exit takes clean or crash, not {exit}.")
+                anyhow::anyhow!(
+                    "supervise: --exit takes clean or crash{}.",
+                    not_word(exit.trim())
+                )
             })?;
             let failures = failures
                 .split(',')
@@ -8247,7 +10824,7 @@ fn run_command() -> Result<()> {
                 .map(|s| {
                     s.trim()
                         .parse::<u64>()
-                        .with_context(|| format!("failure time {s}"))
+                        .with_context(|| failure_time_line(s.trim()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut sup = ljos_cli::plugin::Supervisor {
@@ -8995,6 +11572,8 @@ fn run_command() -> Result<()> {
             show,
             hide,
             install_desktop,
+            size,
+            watch_secs,
         } => {
             std::process::exit(ljos_cli::hud::run(ljos_cli::hud::HudLaunch {
                 foreground,
@@ -9002,6 +11581,8 @@ fn run_command() -> Result<()> {
                 show,
                 hide,
                 install_desktop,
+                size,
+                watch_secs,
             }));
         }
         Cmd::Protocol { full } => {
@@ -9220,6 +11801,7 @@ fn run_command() -> Result<()> {
             issue,
             plan,
             top,
+            parallel,
             project,
             items,
             assignee,
@@ -9248,7 +11830,13 @@ fn run_command() -> Result<()> {
                 task
             });
             let issue = if let Some(title) = plan {
-                let opened = ljos_cli::plan::open_plan(project.as_deref(), &title, &items, top)?;
+                let opened = ljos_cli::plan::open_plan_with_mode(
+                    project.as_deref(),
+                    &title,
+                    &items,
+                    top,
+                    parallel,
+                )?;
                 let quiet_plan = ljos_cli::without_routine_git(&opened.text);
                 opened_next = quiet_plan
                     .lines()
@@ -9453,8 +12041,11 @@ fn run_command() -> Result<()> {
             let rows = match method.trim().to_ascii_lowercase().as_str() {
                 "ds" | "dawid-skene" => calibrate(&project, rounds)?,
                 "dmi" => ljos_cli::sota::calibrate_dmi(&project, splits)?,
-                other => {
-                    ljos_cli::say!("calibrate: --method takes ds or dmi, not {other}.");
+                _ => {
+                    ljos_cli::say!(
+                        "calibrate: --method takes ds or dmi{}.",
+                        not_word(method.trim())
+                    );
                     std::process::exit(USAGE_STATUS);
                 }
             };
@@ -9561,6 +12152,122 @@ fn run_command() -> Result<()> {
                 ljos_cli::emit_raw!("{}", ljos_cli::sota::format_flow(&report));
             }
         }
+        Cmd::Schedule {
+            project,
+            workers,
+            no_group_subtrees,
+            unscoped,
+            no_fence_active,
+            infer_paths,
+            repo_root,
+            audit,
+            json,
+        } => {
+            let resolved_root = repo_root.as_deref().map(ljos_cli::from_start);
+            if let Some(issue) = audit {
+                stop_ticket(&issue);
+                let root = resolved_root
+                    .unwrap_or_else(|| ljos_cli::from_start(std::path::Path::new(".")));
+                let report = ljos_cli::schedule::audit_scope(&issue, &root)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render_audit(&report));
+                }
+                if !report.clean {
+                    std::process::exit(1);
+                }
+            } else {
+                let policy = ljos_cli::schedule::parse_unscoped_policy(&unscoped)?;
+                let req = ljos_cli::schedule::ScheduleRequest {
+                    project,
+                    workers,
+                    group_subtrees: !no_group_subtrees,
+                    unscoped: policy,
+                    fence_active: !no_fence_active,
+                    infer_paths,
+                    repo_root: resolved_root.or_else(|| {
+                        infer_paths.then(|| ljos_cli::from_start(std::path::Path::new(".")))
+                    }),
+                };
+                let report = ljos_cli::schedule::plan(&req)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::schedule::render(&report));
+                }
+            }
+        }
+        Cmd::Tracker { cmd } => match cmd {
+            TrackerCmd::Status { root, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let st = ljos_cli::sidecar_log::status(&resolved)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_status(&st));
+                }
+            }
+            TrackerCmd::Log {
+                root,
+                path,
+                limit,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let entries = ljos_cli::sidecar_log::read_log(&resolved, path.as_deref(), limit)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_log(&entries));
+                }
+            }
+            TrackerCmd::Verify { root, path, json } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let report = ljos_cli::sidecar_log::verify(&resolved, path.as_deref())?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    ljos_cli::emit_raw!("{}", ljos_cli::sidecar_log::render_verify(&report));
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            }
+            TrackerCmd::Flush {
+                root,
+                no_push,
+                no_git,
+                compact,
+                force,
+                background,
+                quiet,
+                json,
+            } => {
+                let resolved = ljos_cli::sidecar_log::active_tracker_root(
+                    root.as_deref().map(ljos_cli::from_start).as_deref(),
+                )?;
+                let opts = ljos_cli::sidecar_log::FlushOptions {
+                    push: !no_push && ljos_cli::sidecar_log::push_enabled(),
+                    compact,
+                    force,
+                    background,
+                    no_git,
+                };
+                let report = ljos_cli::sidecar_log::flush_tracker_log(&resolved, opts)?;
+                if json {
+                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
+                } else if !quiet {
+                    ljos_cli::emit!("{}", report.message);
+                }
+            }
+        },
 
         Cmd::Graded { id, lapsed } => {
             let v = graded(&id, !lapsed)?;
@@ -9890,6 +12597,21 @@ fn tracker_write(cmd: &Cmd) -> Option<&'static str> {
         } => "secret compact",
         _ => return None,
     })
+}
+
+fn non_tracker_write(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Remember { .. }
+            | Cmd::Prefer { .. }
+            | Cmd::Send { .. }
+            | Cmd::Reply { .. }
+            | Cmd::Rule { .. }
+            | Cmd::Habit { value: Some(_), .. }
+            | Cmd::Seat {
+                action: Some(SeatAction::Grant { .. }),
+            }
+    )
 }
 
 fn forward_vissue(argv: &[String], stdin: Option<&[u8]>, binary_stdout: bool) -> Result<()> {
@@ -10224,6 +12946,588 @@ fn prompt_as_text(limit: usize, budget_tokens: Option<usize>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod seat_flag {
+    use super::*;
+
+    fn take(args: &[&str]) -> (Option<String>, Vec<String>) {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let (seat, kept) = take_seat_flag(&raw);
+        let kept = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        (seat, kept)
+    }
+
+    #[test]
+    fn the_name_after_seat_is_not_the_command() {
+        let _env_read = crate::test_env_read_lock();
+        // `log` filters by its own `--seat`, so that one stays.
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos", "log", "--seat", "bob"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            take(&["ljos", "--seat=ada", "log", "--seat", "bob"]),
+            take(&["ljos", "--seat", "ada", "log", "--seat", "bob"])
+        );
+        // A seat named `log` does not keep a later `--seat` for `claims`.
+        assert_eq!(
+            take(&["ljos", "--seat", "log", "claims", "--seat", "ada"]),
+            (
+                Some("ada".to_string()),
+                vec!["ljos".to_string(), "claims".to_string()]
+            )
+        );
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn a_seat_after_the_separator_stays() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            take(&["ljos", "claims", "--", "--seat", "ada"]),
+            (None, words(&["ljos", "claims", "--", "--seat", "ada"]))
+        );
+        assert_eq!(
+            take(&["ljos", "--seat", "ada", "claims", "--", "--seat=bob"]),
+            (
+                Some("ada".to_string()),
+                words(&["ljos", "claims", "--", "--seat=bob"])
+            )
+        );
+    }
+
+    #[test]
+    fn a_seat_value_that_starts_with_a_dash_is_refused() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| {
+            format!(
+                "ljos: --seat got {shown}, which starts with a dash, so put a seat name right after --seat."
+            )
+        };
+        assert_eq!(seat_value_line("--").as_deref(), Some(line("--").as_str()));
+        assert_eq!(
+            seat_value_line("--no-rote").as_deref(),
+            Some(line("--no-rote").as_str())
+        );
+        assert_eq!(
+            seat_value_line("-x=/srv/secret").as_deref(),
+            Some(line("a word").as_str())
+        );
+        assert_eq!(seat_value_line("ada"), None);
+        assert_eq!(seat_value_line("ada-2"), None);
+        // The value is still taken off the line, so nothing else reads it.
+        assert_eq!(
+            take(&["ljos", "claims", "--seat", "--no-rote", "--no-rote"]),
+            (
+                Some("--no-rote".to_string()),
+                words(&["ljos", "claims", "--no-rote"])
+            )
+        );
+    }
+
+    #[test]
+    fn a_command_after_a_leading_separator_moves_in_front() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            separator_sentence(&words(&["--", "--seat", "ada", "claims"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos --seat <value> claims`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["--seat", "ada", "--", "claims", "--mine"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos --seat <value> claims --mine`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["--", "--seat=ada", "nonsense"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos help`.")
+        );
+        assert_eq!(
+            separator_sentence(&words(&["claims", "--", "--seat", "ada"])),
+            None
+        );
+        assert_eq!(separator_sentence(&words(&["claims", "--mine"])), None);
+    }
+
+    /// A dash word after the separator prints only as a short plain flag name.
+    /// A path, a long token, a space or a quote prints as `<value>`.
+    /// So does a seat name that starts with a dash.
+    /// `evidence` forwards any word, so its rows show what prints.
+    #[test]
+    fn the_separator_line_repeats_no_value() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--", "--foo;id", "evidence"][..],
+                "ljos evidence -- <value>",
+            ),
+            (
+                &["--", "--token-abcdefghijklmnopqrstuvwxyzX", "evidence"],
+                "ljos evidence -- <value>",
+            ),
+            (
+                &["--", "--seat", "--file/srv/secret", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (
+                &["--", "--token secret", "evidence"],
+                "ljos evidence -- <value>",
+            ),
+            (&["--", "--tok'en", "evidence"], "ljos evidence -- <value>"),
+            (
+                &["--", "--seat", "-hunter2", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (
+                &["--seat", "-hunter2", "--", "claims"],
+                "ljos --seat <value> claims",
+            ),
+            (&["--", "-hunter2", "evidence"], "ljos evidence -- -hunter2"),
+            (&["--", "-pdemo", "claims"], "ljos claims -p<value>"),
+            (&["--", "claims", "-Pdemo"], "ljos claims -P<value>"),
+            (&["-pdemo", "--", "claims"], "ljos claims -p<value>"),
+            (
+                &["--", "--root", "/srv/secret", "claims"],
+                "ljos claims -- --root <value>",
+            ),
+            (
+                &["--", "--root=/srv/secret", "claims"],
+                "ljos claims -- --root=<value>",
+            ),
+            (&["--", "--seat", "ada", "mcp"], "ljos --seat <value> mcp"),
+            (&["--", "x", "help"], "ljos help help"),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// The command the separator line names parses.
+    /// A flag of that command moves after it, and a command that forwards
+    /// nothing after `--` gets no `--`.
+    /// When no line parses, the line names the help for that command.
+    #[test]
+    fn the_separator_line_names_a_command_that_parses() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--mine", "--", "claims"][..], "ljos claims --mine"),
+            (
+                &["--project=demo", "--", "claims"],
+                "ljos claims --project=<value>",
+            ),
+            (&["--", "help", "--all"], "ljos help --all"),
+            (
+                &["--seat", "ada", "--mine", "--", "claims"],
+                "ljos --seat <value> claims --mine",
+            ),
+            (
+                &["--seat", "ada", "--", "claims", "--mine"],
+                "ljos --seat <value> claims --mine",
+            ),
+            (&["--", "--stale", "claims"], "ljos claims --stale"),
+            (&["--days=3", "--", "claims"], "ljos help claims"),
+            (&["--", "--mine", "--json", "claims"], "ljos help claims"),
+            (&["--mine", "--", "claims", "--json"], "ljos help claims"),
+            (
+                &["--", "--stale", "--json", "claims"],
+                "ljos claims --stale --json",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// A `--` with no command before it still ends the flags, so the `--seat`
+    /// after it stays.
+    /// `--in-repo` after a `--` stays too, and `--seat` comes off before
+    /// `--in-repo` is looked for.
+    #[test]
+    fn the_separator_holds_with_no_command_before_it() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            take(&["ljos", "--", "--seat", "ada"]),
+            (None, words(&["ljos", "--", "--seat", "ada"]))
+        );
+        let raw: Vec<std::ffi::OsString> = ["ljos", "claims", "--", "--in-repo"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let (in_repo, kept) = take_in_repo_flag(&raw);
+        assert!(!in_repo);
+        assert_eq!(kept.len(), 4);
+        let raw: Vec<std::ffi::OsString> = ["ljos", "--seat", "--in-repo", "claims"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let (seat, in_repo, kept) = take_process_flags(&raw);
+        assert_eq!(seat.as_deref(), Some("--in-repo"));
+        assert!(!in_repo);
+        assert_eq!(
+            kept,
+            vec![std::ffi::OsString::from("ljos"), "claims".into()]
+        );
+    }
+
+    /// A claims flag ljos reads goes before `--`, and `--in-repo` goes in
+    /// front.
+    /// Every other word after `--` is a `vissue claims` flag or its value, or
+    /// the line names the help.
+    /// So does a forward mixed with `--mine` or `--stale`.
+    /// A word vissue refuses names nothing.
+    #[test]
+    fn claims_words_after_the_separator_are_ones_vissue_takes() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--", "claims", "--json"][..], "ljos claims --json"),
+            (&["--", "--json", "claims"], "ljos claims --json"),
+            (&["--", "claims", "-p", "demo"], "ljos claims -p <value>"),
+            (&["--", "--in-repo=1", "claims"], "ljos --in-repo claims"),
+            (&["--", "claims", "--root"], "ljos help claims"),
+            (
+                &["--", "claims", "--prefix", "x", "--no-route"],
+                "ljos claims -- --prefix <value> --no-route",
+            ),
+            (&["--mine", "--", "claims", "--root"], "ljos help claims"),
+            (
+                &["--mine", "--", "claims", "--no-route"],
+                "ljos help claims",
+            ),
+            (
+                &["--", "--stale", "claims", "--prefix=x"],
+                "ljos help claims",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+        // vissue refuses this word, so the hint names nothing.
+        assert_eq!(
+            separator_sentence(&words(&["--", "--not-a-flag", "claims"])),
+            None
+        );
+        // A `--days` beside it, in either spelling, is a claims flag of ljos,
+        // so the line names the help.
+        for typed in [
+            &["--", "--not-a-flag", "--days", "3", "claims"][..],
+            &["--", "--not-a-flag", "--days=3", "claims"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line("ljos help claims")),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// Shape 4: a dash value after `--` is not a claims line.
+    #[test]
+    fn claims_hint_vissue_refuses_a_dash_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--foo;id", "claims"][..],
+            &["--", "--/srv/secret", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// Shape 5: a long token after `--` is not a claims line.
+    #[test]
+    fn claims_hint_vissue_refuses_a_long_token() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            separator_sentence(&words(&[
+                "--",
+                "--token-abcdefghijklmnopqrstuvwxyz",
+                "claims"
+            ])),
+            None
+        );
+    }
+
+    /// `--json=true` is a value on a flag that takes none.
+    #[test]
+    fn claims_hint_vissue_refuses_a_json_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--json=true", "claims"][..],
+            &["--", "--json=<value>", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// An unknown flag, and a bare value, are not claims lines.
+    #[test]
+    fn claims_hint_vissue_refuses_an_unknown_flag() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--not-a-flag", "claims"][..],
+            &["--", "--foo", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+    }
+
+    /// With `claims` first after `--`, a word vissue refuses names the help
+    /// for `claims`.
+    /// clap reports `claims` itself there, and the closest command to it is
+    /// `claim`, so no line would otherwise name a command that parses.
+    #[test]
+    fn claims_first_after_the_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let help = "ljos: a command goes before --, so run `ljos help claims`.";
+        for typed in [
+            &["--", "claims", "x"][..],
+            &["--", "claims", "--json=true"],
+            &["--", "claims", "--not-a-flag"],
+            &["--", "claims", "--foo;id"],
+            &["--", "claims", "--root", "-hunter2"],
+            &["--", "claims", "--no-route=true"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)).as_deref(),
+                Some(help),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// vissue reads a dash word after `--root` or `--prefix` as a flag, and
+    /// refuses `=` on `--no-route`.
+    /// Neither line is named, so the dash word is not repeated.
+    #[test]
+    fn claims_hint_vissue_refuses_a_dash_flag_value() {
+        let _env_read = crate::test_env_read_lock();
+        for typed in [
+            &["--", "--root", "--foo", "claims"][..],
+            &["--", "--prefix", "--x", "claims"],
+            &["--", "--root", "-hunter2", "claims"],
+            &["--", "--root", "--no-route", "claims"],
+            &["--", "--prefix", "--", "claims"],
+            &["--", "--no-route=true", "claims"],
+            &["--", "--no-route=1", "claims"],
+        ] {
+            assert_eq!(separator_sentence(&words(typed)), None, "{typed:?}");
+        }
+        assert_eq!(
+            separator_sentence(&words(&["--no-route=true", "--", "claims"])).as_deref(),
+            Some("ljos: a command goes before --, so run `ljos help claims`.")
+        );
+    }
+
+    /// `--in-repo=1` and `--in-repo=true` go in front as `--in-repo`.
+    #[test]
+    fn claims_hint_vissue_refuses_in_repo_equals() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for typed in [
+            &["--", "--in-repo=1", "claims"][..],
+            &["--", "--in-repo=true", "claims"],
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line("ljos --in-repo claims")),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// `--in-repo=0` and `--in-repo=false` mean the switch is off, so no line
+    /// names the bare `--in-repo`.
+    #[test]
+    fn an_in_repo_value_that_turns_it_off_names_no_run_line() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (&["--", "--in-repo=0", "claims"][..], None),
+            (&["--", "--in-repo=false", "claims"], None),
+            (
+                &["--in-repo=false", "--", "claims"],
+                Some("ljos help claims"),
+            ),
+            (&["--", "claims", "--in-repo=0"], Some("ljos help claims")),
+            (
+                &["--", "--in-repo=false", "evidence"],
+                Some("ljos help evidence"),
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                shown.map(line),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// A word right after a flag before `--` is that flag's value, unless it
+    /// names a command.
+    /// After `--`, a word right after `--seat` or a flag that always takes a
+    /// value names no command, and neither does one after `--root` or
+    /// `--prefix`.
+    #[test]
+    fn a_flag_value_names_no_command() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--project", "demo", "--", "claims"][..],
+                Some("ljos claims --project <value>"),
+            ),
+            (
+                &["-p", "demo", "--", "claims"],
+                Some("ljos claims -p <value>"),
+            ),
+            (
+                &["--by", "ada", "--", "claims"],
+                Some("ljos claims --by <value>"),
+            ),
+            (
+                &["--agent", "ada", "--", "claims"],
+                Some("ljos claims --agent <value>"),
+            ),
+            (
+                &["--stale", "--days", "3", "--", "claims"],
+                Some("ljos claims --stale --days <value>"),
+            ),
+            (
+                &["--", "--seat", "file", "claims"],
+                Some("ljos --seat <value> claims"),
+            ),
+            (
+                &["--", "--project", "file", "claims"],
+                Some("ljos claims --project <value>"),
+            ),
+            (
+                &["--", "--root", "file", "claims"],
+                Some("ljos claims -- --root <value>"),
+            ),
+            (
+                &["--", "--prefix", "list", "claims"],
+                Some("ljos claims -- --prefix <value>"),
+            ),
+            (
+                &["--", "--prefix", "help", "claims"],
+                Some("ljos claims -- --prefix <value>"),
+            ),
+            (&["--by", "list", "--", "claims"], None),
+            (&["demo", "--", "claims"], None),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                shown.map(line),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// The check parses the words as typed, so a day count parses.
+    /// The line still prints `<value>` for it.
+    #[test]
+    fn the_separator_check_reads_the_typed_values() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |shown: &str| format!("ljos: a command goes before --, so run `{shown}`.");
+        for (typed, shown) in [
+            (
+                &["--stale", "--days=3", "--", "claims"][..],
+                "ljos claims --stale --days=<value>",
+            ),
+            (
+                &["--", "claims", "--stale", "--days=3"],
+                "ljos claims --stale --days=<value>",
+            ),
+            (
+                &["--stale", "--days=soon", "--", "claims"],
+                "ljos help claims",
+            ),
+        ] {
+            assert_eq!(
+                separator_sentence(&words(typed)),
+                Some(line(shown)),
+                "{typed:?}"
+            );
+        }
+    }
+
+    /// `main` reads a dash seat value off the whole line, so `hookd` and `mcp`
+    /// never start with one.
+    #[test]
+    fn a_dash_seat_value_is_read_before_any_command() {
+        let _env_read = crate::test_env_read_lock();
+        let line =
+            "ljos: --seat got --, which starts with a dash, so put a seat name right after --seat.";
+        let raw =
+            |typed: &[&str]| -> Vec<std::ffi::OsString> { typed.iter().map(Into::into).collect() };
+        for typed in [
+            &["ljos", "hookd", "--seat", "--"][..],
+            &["ljos", "--seat", "--", "mcp"],
+            &["ljos", "mcp", "--seat", "--"],
+        ] {
+            assert_eq!(
+                dash_seat_line(&raw(typed)).as_deref(),
+                Some(line),
+                "{typed:?}"
+            );
+        }
+        assert_eq!(
+            dash_seat_line(&raw(&["ljos", "mcp", "--seat", "ada"])),
+            None
+        );
+        assert_eq!(dash_seat_line(&raw(&["ljos", "hookd"])), None);
+    }
+
+    #[test]
+    fn the_process_flags_come_off_after_the_command_too() {
+        let _env_read = crate::test_env_read_lock();
+        let typed = [
+            "ljos",
+            "claims",
+            "--mine",
+            "--seat",
+            "ada",
+            "--in-repo",
+            "--root",
+        ];
+        let raw: Vec<std::ffi::OsString> = typed.iter().map(Into::into).collect();
+        let (seat, in_repo, kept) = take_process_flags(&raw);
+        let kept: Vec<String> = kept
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            (seat, in_repo, kept),
+            (
+                Some("ada".to_string()),
+                true,
+                words(&["ljos", "claims", "--mine", "--root"])
+            )
+        );
+    }
+}
+
+#[cfg(test)]
 mod help_list {
     use super::*;
 
@@ -10293,6 +13597,20 @@ mod help_list {
             );
         }
         assert!(short.contains("`ljos help --all` lists every command."));
+        // A command's other names are on its row, and only on its row, on
+        // the short list and under `help --all` alike.
+        for page in [&short, &all] {
+            let row = |name: &str| {
+                page.lines()
+                    .find(|line| line.split_whitespace().next() == Some(name))
+                    .unwrap_or_else(|| panic!("{name} has no row\n{page}"))
+                    .to_string()
+            };
+            assert!(row("doctor").ends_with(" [alias: status]"), "{page}");
+            assert!(row("list").ends_with(" [alias: ls]"), "{page}");
+            assert!(!row("ready").contains("[alias"), "{page}");
+            assert_eq!(page.matches("[alias").count(), 2, "{page}");
+        }
         assert_eq!(
             cmd.get_about().map(|text| text.to_string()).as_deref(),
             Some(ABOUT_LINE)
@@ -10301,8 +13619,1025 @@ mod help_list {
 }
 
 #[cfg(test)]
+mod file_type_flag {
+    use super::*;
+
+    #[test]
+    fn a_known_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        // Parsing builds the whole command tree, which needs more than a
+        // test thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from(["ljos", "file", "-t", "Bug", "Pick a codec"])
+                    .expect("parse")
+                    .cmd;
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("bug"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+
+    #[test]
+    fn a_checked_type_is_filed_in_lowercase() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::try_parse_from([
+                    "ljos",
+                    "file",
+                    "-t",
+                    "Relic",
+                    "--type-checked",
+                    "Pick a codec",
+                ])
+                .expect("parse")
+                .cmd;
+                let mut types = ljos_cli::file_type::Settler::default();
+                assert_eq!(settle_file_type(&mut cmd, &mut types), None);
+                let Cmd::File { kind, .. } = cmd else {
+                    panic!("not file");
+                };
+                assert_eq!(kind.as_deref(), Some("relic"));
+            })
+            .expect("spawn");
+        ran.join().expect("the type check panicked");
+    }
+}
+
+#[cfg(test)]
 mod usage_hint {
     use super::*;
+
+    /// The run line in the extra-word line for `args`, the words after `ljos`,
+    /// when clap names `typed` as the extra word.
+    fn file_body_run(args: &[&str], typed: &str) -> String {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let line = command_sentence(typed, &args);
+        let run = line
+            .split_once("so run `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(run, _)| run.to_string());
+        run.unwrap_or_else(|| panic!("no run line: {line}"))
+    }
+
+    /// The run line, with each `<value>` filled in, parses as `file`.
+    /// `--body` gets `BODY` and every other value gets `V`, so the title must
+    /// be `V`.
+    fn file_body_parses(run: &str) {
+        let filled = run
+            .replace("--body <value>", "--body BODY")
+            .replace("<value>", "V");
+        let words: Vec<String> = filled.split_whitespace().map(str::to_string).collect();
+        // Parsing builds the whole command tree, which needs more than a test
+        // thread's 2 MiB stack.
+        let ran = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let cli =
+                    Cli::try_parse_from(words).unwrap_or_else(|err| panic!("{filled}: {err}"));
+                let Cmd::File { title, body, .. } = cli.cmd else {
+                    panic!("{filled}: not file");
+                };
+                assert_eq!(title.as_deref(), Some("V"), "{filled}");
+                assert_eq!(body.as_deref(), Some("BODY"), "{filled}");
+            })
+            .expect("spawn");
+        ran.join().expect("the run line did not parse");
+    }
+
+    #[test]
+    fn a_body_line_after_the_separator_runs() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "--", "a title", "extra"], "extra");
+        assert_eq!(run, "ljos file --body <value> -- <value>");
+        file_body_parses(&run);
+    }
+
+    /// A second `--` after the title of `file` is an extra word, and so is an
+    /// empty one.
+    /// Each line names it and moves it to `--body`.
+    #[test]
+    fn a_second_separator_or_an_empty_word_after_the_title_is_extra() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("--", &words(&["file", "--", "t", "--", "x"])),
+            "ljos: file got a second -- after its title, so run \
+             `ljos file --body <value> -- <value>` to make it the body, or see \
+             `ljos file --help`."
+        );
+        assert_eq!(
+            command_sentence("", &words(&["file", "t", ""])),
+            "ljos: file got an empty word after its title, so run \
+             `ljos file <value> --body <value>` to make it the body, or see \
+             `ljos file --help`."
+        );
+        file_body_parses(&file_body_run(&["file", "--", "t", "--", "x"], "--"));
+        file_body_parses(&file_body_run(&["file", "t", ""], ""));
+    }
+
+    /// A dash word is a value only after a `--` that follows a command.
+    #[test]
+    fn a_dash_word_after_the_separator_of_a_command_is_a_value() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(after_separator(
+            "--",
+            &words(&["file", "--", "t", "--", "x"])
+        ));
+        assert!(after_separator(
+            "-x",
+            &words(&["show", "demo-1", "--", "-x"])
+        ));
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "--bogus", "--", "t"])
+        ));
+        assert!(!after_separator(
+            "--seat",
+            &words(&["--", "--seat", "ada", "claims"])
+        ));
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "t", "--bogus"])
+        ));
+        // clap names the first copy, which comes before the `--`.
+        assert!(!after_separator(
+            "--bogus",
+            &words(&["file", "--bogus", "--", "--bogus"])
+        ));
+        assert!(!after_separator("-x", &words(&["file", "-x", "--", "-x"])));
+        // A seat name is not a copy.
+        assert!(after_separator(
+            "-x",
+            &words(&["--seat", "-x", "show", "demo-1", "--", "-x"])
+        ));
+        // A seat name equal to the word is not the word after the `--`.
+        assert!(!after_separator(
+            "-x",
+            &words(&["--seat", "-x", "file", "--", "t"])
+        ));
+    }
+
+    /// A flag the verb takes is accepted before the `--`, so the same word
+    /// after it is the extra one.
+    /// Every spelling of `file` is covered, short and long.
+    /// A joined copy of an unknown flag is still the copy clap names.
+    /// A seat value that `log` or `mesh pull` keeps is still that copy.
+    #[test]
+    fn a_flag_the_verb_takes_before_the_separator_is_not_the_copy() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args) in [
+            ("--top", &["file", "--top", "t", "--", "--top"][..]),
+            ("--json", &["file", "--json", "t", "--", "--json"]),
+            ("-q", &["file", "-q", "t", "--", "-q"]),
+            ("-p", &["file", "-p", "demo", "t", "--", "-p"]),
+            (
+                "--parent",
+                &["file", "--parent", "demo", "t", "--", "--parent"],
+            ),
+            (
+                "--parent",
+                &["file", "--parent=demo", "t", "--", "--parent"],
+            ),
+            ("--json", &["show", "demo-1", "--json", "--", "--json"]),
+            ("--all", &["show", "demo-1", "--all", "--", "--all"]),
+            ("--verbose", &["file", "--verbose", "t", "--", "--verbose"]),
+            ("-t", &["file", "-t", "bug", "t", "--", "-t"]),
+            ("--type", &["file", "--type", "bug", "t", "--", "--type"]),
+            ("--body", &["file", "t", "--body", "hello", "--", "--body"]),
+            (
+                "--project",
+                &["file", "--project", "demo", "t", "--", "--project"],
+            ),
+            (
+                "--parent",
+                &["file", "t", "--parent", "x", "--", "--parent"],
+            ),
+            ("--seat", &["log", "--seat", "bob", "--", "--seat"]),
+            // `--seat` and its name are taken off before clap reads the line.
+            ("--seat", &["--seat", "ada", "file", "t", "--", "--seat"]),
+            ("--seat", &["file", "--seat", "ada", "t", "--", "--seat"]),
+            // A process `--seat` before `log` is taken off, so its name is not a copy.
+            ("-x", &["--seat", "-x", "log", "--", "-x"]),
+        ] {
+            assert!(after_separator(typed, &words(args)), "{args:?}");
+        }
+        // The same holds for every other spelling `file` accepts.
+        let file_flags = words_at(&words(&["file"]));
+        for flag in &file_flags.flags {
+            let args = vec![
+                "file".to_string(),
+                flag.clone(),
+                "t".to_string(),
+                "--".to_string(),
+                flag.clone(),
+            ];
+            assert!(after_separator(flag, &args), "{flag}");
+        }
+        for (typed, args) in [
+            ("--bogus", &["file", "--bogus=foo", "--", "--bogus"][..]),
+            ("-x", &["file", "-xfoo", "--", "-x"]),
+            ("--bogus", &["file", "t", "--bogus=foo", "--", "--bogus"]),
+            // A command that keeps its own `--seat` leaves the word to clap.
+            ("-x", &["log", "--seat", "-x", "--", "extra"]),
+            ("-x", &["mesh", "pull", "--seat", "-x", "--", "/tmp"]),
+            // That kept value is the copy when the same flag is repeated after `--`.
+            ("-x", &["log", "--seat", "-x", "--", "-x"]),
+            ("-x", &["mesh", "pull", "--seat", "-x", "--", "-x"]),
+        ] {
+            assert!(!after_separator(typed, &words(args)), "{args:?}");
+        }
+    }
+
+    /// The name after `--seat` is not a word of the command line, even when it
+    /// is spelled like the stop word.
+    #[test]
+    fn a_seat_name_spelled_like_the_flag_does_not_end_the_path() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_words(&words(&["--seat", "-x", "file", "-x"]), "-x"),
+            ["file"]
+        );
+        assert_eq!(
+            flag_sentence("-x", &words(&["--seat", "-x", "file", "-x"])),
+            "ljos: file has no flag -x, so run `ljos file --help`."
+        );
+    }
+
+    /// An exact command after a leading `--` keeps the separator line.
+    /// A command before the `--` names the help for the one after it.
+    /// A line that does not run names the help too.
+    #[test]
+    fn a_command_after_a_leading_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args, help) in [
+            ("--seat", &["--", "--seat", "ada", "claims"][..], "seat"),
+            ("seat", &["--", "seat", "word"], "seat"),
+            // A command typed exactly is named too.
+            ("up", &["mesh", "--", "up"], "mesh up"),
+            ("add", &["seat", "--", "add", "ada"], "seat add"),
+        ] {
+            assert_eq!(
+                command_sentence(typed, &words(args)),
+                format!("ljos: a command goes before --, so run `ljos help {help}`."),
+                "{args:?}"
+            );
+            assert!(line_parses(&format!("ljos help {help}")), "{help}");
+        }
+        // `pick_verb` returns none for these exact commands.
+        // The line is the one a leading `--` shows.
+        for (typed, args, shown) in [
+            ("mesh", &["--", "mesh", "up"][..], "ljos mesh up"),
+            // `doctor` has no nearby spelling.
+            ("doctor", &["--", "doctor"], "ljos doctor"),
+        ] {
+            let line = format!("ljos: a command goes before --, so run `{shown}`.");
+            assert_eq!(command_sentence(typed, &words(args)), line, "{args:?}");
+            assert_eq!(
+                separator_sentence(&words(args)).as_deref(),
+                Some(line.as_str()),
+                "{args:?}"
+            );
+            assert!(line_parses(shown), "{shown}");
+        }
+        assert!(!line_parses("ljos -- seat <value>"));
+    }
+
+    /// A mistyped command before a `--` is not told to go before it.
+    /// When the swapped line does not run, the line names the help.
+    /// A swapped line that runs is still named.
+    #[test]
+    fn a_mistyped_command_before_the_separator_names_its_help() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("upp", &words(&["mesh", "upp", "--", "x"])),
+            "ljos: no command upp, and the closest is up, so run `ljos help mesh up`."
+        );
+        assert!(line_parses("ljos help mesh up"));
+        assert_eq!(
+            command_sentence("upp", &words(&["mesh", "--", "upp"])),
+            "ljos: a command goes before --, so run `ljos help mesh up`."
+        );
+        assert_eq!(
+            command_sentence("ad", &words(&["seat", "ad", "--", "x"])),
+            "ljos: no command ad, and the closest is add, so run `ljos seat add -- <value>`."
+        );
+        assert!(line_parses("ljos seat add -- <value>"));
+    }
+
+    #[test]
+    fn a_body_line_keeps_a_joined_short_value() {
+        let _env_read = crate::test_env_read_lock();
+        for (flag, shown) in [
+            ("-pdemo", "-p<value>"),
+            ("-tbug", "-t<value>"),
+            ("-p=demo", "-p=<value>"),
+        ] {
+            let run = file_body_run(&["file", flag, "a title", "extra"], "extra");
+            assert_eq!(run, format!("ljos file {shown} <value> --body <value>"));
+            file_body_parses(&run);
+        }
+    }
+
+    /// Each case runs the extra-word line and parses the run line it prints.
+    fn file_body_cases(cases: &[(&[&str], &str, &str)]) {
+        for (args, typed, want) in cases {
+            let run = file_body_run(args, typed);
+            assert_eq!(run, *want, "{args:?}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_moves_the_extra_word_by_place() {
+        let _env_read = crate::test_env_read_lock();
+        // A flag value equal to the extra word is a value, wherever it is.
+        file_body_cases(&[
+            (
+                &["file", "a title", "notes", "--parent", "notes"][..],
+                "notes",
+                "ljos file <value> --body <value> --parent <value>",
+            ),
+            (
+                &["file", "a title", "extra", "--project", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value> --project <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_spelled_like_the_verb_is_a_value() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent", "file", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent <value> <value> --body <value>",
+            ),
+            (
+                &["file", "file", "extra"][..],
+                "extra",
+                "ljos file <value> --body <value>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn every_value_flag_of_file_skips_its_value() {
+        let _env_read = crate::test_env_read_lock();
+        let plain = "ljos: file got the extra word extra, so run `ljos file --help`.";
+        // Each of these conflicts with the title or needs another flag.
+        // The body line would not run with it. `--scope` needs `--encrypt`.
+        let refused = ["--from", "--quorum", "--deadline", "--scope"];
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // A number is a valid quorum, and `--deadline` needs `--quorum`.
+        // A word in place of the quorum would not run.
+        let pair = [
+            "file",
+            "--quorum",
+            "2",
+            "--deadline",
+            "2026-01-01T00:00:00Z",
+            "a title",
+            "extra",
+        ];
+        assert_eq!(command_sentence("extra", &words(&pair)), plain);
+        let here = words_at(&["file".to_string()]);
+        for flag in here.value_flags.iter().filter(|flag| *flag != "--body") {
+            let typed = ["file", flag.as_str(), "1", "a title", "extra"];
+            let args: Vec<String> = typed.iter().map(|arg| arg.to_string()).collect();
+            if refused.contains(&flag.as_str()) {
+                assert_eq!(command_sentence("extra", &args), plain, "{flag}");
+                continue;
+            }
+            let run = file_body_run(&typed, "extra");
+            let want = format!("ljos file {flag} <value> <value> --body <value>");
+            assert_eq!(run, want, "{flag}");
+            file_body_parses(&run);
+        }
+    }
+
+    #[test]
+    fn a_body_line_keeps_long_values_and_short_clusters() {
+        let _env_read = crate::test_env_read_lock();
+        file_body_cases(&[
+            (
+                &["file", "--parent=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --parent=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "--project=demo", "a title", "extra"][..],
+                "extra",
+                "ljos file --project=<value> <value> --body <value>",
+            ),
+            (
+                &["file", "-qpdemo", "a title", "extra"][..],
+                "extra",
+                "ljos file -qp<value> <value> --body <value>",
+            ),
+        ]);
+    }
+
+    /// The word at the extra place must be the word clap named.
+    /// Any other word gives the plain line.
+    #[test]
+    fn a_body_line_needs_the_named_word_at_the_extra_place() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("other", &words(&["file", "a title", "extra"])),
+            "ljos: file got the extra word other, so run `ljos file --help`."
+        );
+    }
+
+    /// Each suggested command parses, or asks for help, so following it cannot
+    /// lead back to the line that printed it.
+    #[test]
+    fn a_suggested_line_parses_so_it_cannot_loop() {
+        let _env_read = crate::test_env_read_lock();
+        for (args, typed) in [
+            (&["mesh", "mesh"][..], "mesh"),
+            (&["mesh", "xyzzy"][..], "xyzzy"),
+            (&["mesh", "pull", "pull"][..], "pull"),
+            (&["shwo", "demo-kiln"][..], "shwo"),
+            (&["file", "a title", "file"][..], "file"),
+            (&["show", "demo-kiln", "show"][..], "show"),
+        ] {
+            let list: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let line = command_sentence(typed, &list);
+            let run = file_body_run(args, typed);
+            let words: Vec<String> = run
+                .replace("<value>", "V")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let ran = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || match Cli::try_parse_from(words) {
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            clap::error::ErrorKind::DisplayHelp
+                                | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                })
+                .expect("spawn")
+                .join()
+                .expect("the parse panicked");
+            assert!(ran.is_ok(), "{args:?}: {line}\n{ran:?}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("mesh", &words(&["mesh", "mesh"])),
+            "ljos: that is not a command, so run `ljos mesh --help`."
+        );
+    }
+
+    /// A repeated verb in another case is still the verb, not a command
+    /// near it.
+    #[test]
+    fn a_repeated_verb_in_another_case_is_not_matched() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for typed in ["MESH", "Mesh"] {
+            assert_eq!(
+                command_sentence(typed, &words(&["mesh", typed])),
+                "ljos: that is not a command, so run `ljos mesh --help`.",
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            command_sentence("FILE", &words(&["file", "a title", "FILE"])),
+            "ljos: file got the extra word FILE after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
+        );
+    }
+
+    #[test]
+    fn a_body_line_drops_a_second_extra_word() {
+        let _env_read = crate::test_env_read_lock();
+        let run = file_body_run(&["file", "a title", "one", "two"], "one");
+        assert_eq!(run, "ljos file <value> --body <value>");
+        file_body_parses(&run);
+    }
+
+    #[test]
+    fn an_extra_word_equal_to_the_verb_is_named_as_extra() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence("file", &words(&["file", "a title", "file"])),
+            "ljos: file got the extra word file after its title, so run `ljos file <value> --body <value>` to make it the body, or see `ljos file --help`."
+        );
+        assert_eq!(
+            command_sentence("show", &words(&["show", "demo-kiln", "show"])),
+            "ljos: show got the extra word show, so run `ljos show --help`."
+        );
+        file_body_parses(&file_body_run(&["file", "a title", "file"], "file"));
+    }
+
+    /// The extra word is named only when it is short and plain.
+    /// Tokens, paths, long words and quoted words print as `an extra word`.
+    #[test]
+    fn an_extra_word_is_named_only_when_it_is_plain() {
+        let _env_read = crate::test_env_read_lock();
+        for (typed, phrase) in [
+            ("hello", "the extra word hello"),
+            ("re-run", "the extra word re-run"),
+            ("Re-Run", "an extra word"),
+            ("RE-run", "an extra word"),
+            ("Hello", "the extra word Hello"),
+            ("FILE", "the extra word FILE"),
+            ("tok_live_secret", "an extra word"),
+            ("ghp-AbCdEfGhIjKlMnOpQrSt", "an extra word"),
+            ("pk-live-Abcdefghi", "an extra word"),
+            ("QwErTyUiOpAsDfGhJkLzXcVb", "an extra word"),
+            ("hELLO", "an extra word"),
+            ("/srv/secret", "an extra word"),
+            ("/", "an extra word"),
+            ("a/b", "an extra word"),
+            ("docs/notes", "an extra word"),
+            ("abcdefghijklmnopqrstuvwxyz", "an extra word"),
+            ("it's", "an extra word"),
+            ("\"body\"", "an extra word"),
+        ] {
+            assert_eq!(extra_word_phrase(typed), phrase, "{typed}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_sentence(
+                "tok_live_secret",
+                &words(&["show", "demo-kiln", "tok_live_secret"])
+            ),
+            "ljos: show got an extra word, so run `ljos show --help`."
+        );
+    }
+
+    /// Every line that names a typed word back takes it from [`shown_word`].
+    /// A word is named only when it is short, plain and in one case.
+    #[test]
+    fn a_typed_word_is_named_only_when_short_plain_and_in_one_case() {
+        let _env_read = crate::test_env_read_lock();
+        for word in [
+            "hello",
+            "re-run",
+            "Hello",
+            "FILE",
+            "search-search-search-abc",
+            "ba-sh",
+            "Re-run",
+            "RE-RUN",
+        ] {
+            assert_eq!(shown_word(word), Some(word), "{word}");
+        }
+        for word in [
+            "tok_live_secret",
+            "note_add",
+            "ba_sh",
+            "ghp-AbCdEfGhIjKlMnOpQrSt",
+            "ShoW",
+            "BaSh",
+            "hELLO",
+            "RE-run",
+            "Re-Run",
+            "search-search-search-abcd",
+            "abcdefghijklmnopqrstuvwxyz",
+            "",
+            "hello.",
+            "re.run",
+            "end.of",
+            "a.b",
+            "hello world",
+            "hello1",
+        ] {
+            assert_eq!(shown_word(word), None, "{word}");
+        }
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for (typed, args, start) in [
+            (
+                "ShoW",
+                &["ShoW", "demo-1"][..],
+                "ljos: no command, and the closest is show,",
+            ),
+            (
+                "note_add",
+                &["note_add", "x"],
+                "ljos: no command, and the closest is note,",
+            ),
+        ] {
+            let line = command_sentence(typed, &words(args));
+            assert!(line.starts_with(start), "{line}");
+            assert!(!line.contains(typed), "{line}");
+        }
+    }
+
+    /// `lessons_sentence` and `listing_sentence` fold the case of a word to
+    /// find it in a list, and then name the word as typed only through
+    /// [`shown_word`].
+    #[test]
+    fn a_lessons_or_listing_word_is_named_only_through_shown_word() {
+        let _env_read = crate::test_env_read_lock();
+        let lessons = "To find lessons run `ljos search \"<words>\"`, to save one run `ljos remember \"The lexical default is BM25+.\"`, and to review the ones waiting run `ljos proposals`.";
+        let listing =
+            "and the closest is ready, so run `ljos ready`. `ljos claims` lists what is held.";
+        for (typed, named) in [
+            ("lessons", " lessons"),
+            ("Lessons", " Lessons"),
+            ("LESSONS", " LESSONS"),
+            ("lore", " lore"),
+            ("LeSsOnS", ""),
+            ("lEsSoNs", ""),
+            ("leSSOns", ""),
+            ("LeArNiNgS", ""),
+            ("LoRe", ""),
+        ] {
+            assert_eq!(
+                lessons_sentence(typed),
+                format!("ljos: no command{named}. {lessons}"),
+                "{typed}"
+            );
+        }
+        for (typed, named) in [
+            ("issues", " issues"),
+            ("ISSUES", " ISSUES"),
+            ("Todo", " Todo"),
+            ("IsSuEs", ""),
+            ("iSsues", ""),
+            ("ToDo", ""),
+            ("bOaRd", ""),
+        ] {
+            assert_eq!(
+                listing_sentence(typed),
+                Some(format!("ljos: no command{named}, {listing}")),
+                "{typed}"
+            );
+        }
+        assert_eq!(listing_sentence("show"), None);
+    }
+
+    /// A line for a flag value names the word only through [`shown_word`].
+    #[test]
+    fn a_value_line_names_a_word_only_through_shown_word() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(spaced_word("show"), " show");
+        assert_eq!(spaced_word("ShoW"), "");
+        assert_eq!(quoted_word("bogus"), " \"bogus\"");
+        assert_eq!(quoted_word("tok_live_secret"), "");
+        assert_eq!(quoted_word("ghp-AbCdEfGhIjKlMnOpQrSt"), "");
+        assert_eq!(not_word("bogus"), ", not bogus");
+        assert_eq!(not_word("tok_live_secret"), "");
+        assert_eq!(not_word("2026-02-31"), "");
+        let runners = ljos_cli::runner_hooks::RUNNERS.join(", ");
+        assert_eq!(
+            no_runner_line("bogus"),
+            format!("hook: no runner \"bogus\"; --runner takes {runners}")
+        );
+        for typed in ["tok_live_secret", "ghp-AbCdEfGhIjKlMnOpQrSt", "ShoW"] {
+            assert_eq!(
+                no_runner_line(typed),
+                format!("hook: no runner; --runner takes {runners}"),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_repeat_marker_after_a_name_is_dropped() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(drop_repeat_marker("<TEXT>..."), "<TEXT>");
+        assert_eq!(drop_repeat_marker("<ID>, <TEXT>..."), "<ID>, <TEXT>");
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --out <OUT>"),
+            "<IDS>, --out <OUT>"
+        );
+        assert_eq!(
+            drop_repeat_marker("<IDS>..., --tag <TAG>..."),
+            "<IDS>, --tag <TAG>"
+        );
+        assert_eq!(drop_repeat_marker("--range <A...B>"), "--range <A...B>");
+        assert_eq!(drop_repeat_marker("<NAME>"), "<NAME>");
+    }
+
+    #[test]
+    fn english_and_joins_zero_to_four_items_in_both_comma_modes() {
+        let _env_read = crate::test_env_read_lock();
+        let list = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let rows: &[(CommaBeforeAnd, &[&str], &str)] = &[
+            (CommaBeforeAnd::Omit, &[], "none"),
+            (CommaBeforeAnd::Omit, &["A"], "A"),
+            (CommaBeforeAnd::Omit, &["A", "B"], "A and B"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C"], "A, B and C"),
+            (CommaBeforeAnd::Omit, &["A", "B", "C", "D"], "A, B, C and D"),
+            (CommaBeforeAnd::Keep, &[], "none"),
+            (CommaBeforeAnd::Keep, &["A"], "A"),
+            (CommaBeforeAnd::Keep, &["A", "B"], "A, and B"),
+            (CommaBeforeAnd::Keep, &["A", "B", "C"], "A, B, and C"),
+            (
+                CommaBeforeAnd::Keep,
+                &["A", "B", "C", "D"],
+                "A, B, C, and D",
+            ),
+        ];
+        for &(comma, words, want) in rows {
+            assert_eq!(english_and(&list(words), comma), want, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn scope_gap_line_drops_the_repeat_marker_and_keeps_the_value_name() {
+        let _env_read = crate::test_env_read_lock();
+        let args = ["file", "--scope", "team"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "<TEXT>..."])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and <TEXT>.")
+        );
+        assert_eq!(
+            scope_gap_line(&args, &names(&["--encrypt", "--type <KIND>"])).as_deref(),
+            Some("ljos file: --scope needs --encrypt, and --type <KIND>.")
+        );
+    }
+
+    #[test]
+    fn claims_forwards_only_the_flags_vissue_claims_takes() {
+        let _env_read = crate::test_env_read_lock();
+        for arg in [
+            "--root",
+            "--root=/srv/tracker",
+            "--prefix",
+            "--no-route",
+            "--json",
+            "--by=ada",
+            "--agent",
+            "-p",
+            "-pdemo",
+            "-P",
+            "-Pdemo",
+            "--project=demo",
+            "--",
+            "-h",
+            "--help",
+        ] {
+            assert!(vissue_claims_flag(arg), "{arg}");
+        }
+        for arg in ["--bogus", "--stal", "--roots", "--mine", "-x"] {
+            assert!(!vissue_claims_flag(arg), "{arg}");
+        }
+    }
+
+    #[test]
+    fn claims_skips_option_values_and_the_words_after_the_separator() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let first = |list: &[&str]| unknown_claims_flag(&words(list)).cloned();
+        for passes in [
+            &["--prefix", "-x"][..],
+            &["--root", "-r", "--by", "-ada", "--json"],
+            &["-P", "demo"],
+            &["-p", "-q"],
+            &["--", "--bogus"],
+            &["--json", "--", "-x"],
+            &["--prefix", "--", "--bogus"],
+            &["--agent", "-x"],
+            &["-P", "-q"],
+            &["--project", "-q"],
+        ] {
+            assert_eq!(first(passes), None, "{passes:?}");
+        }
+        assert_eq!(first(&["-", "--bogus"]).as_deref(), Some("-"));
+        assert_eq!(first(&["--prefix=-x", "-x"]).as_deref(), Some("-x"));
+        assert_eq!(first(&["-pdemo", "--bogus"]).as_deref(), Some("--bogus"));
+        assert_eq!(
+            first(&["--prefix", "-x", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--no-route", "--bogus"]).as_deref(),
+            Some("--bogus")
+        );
+        assert_eq!(
+            first(&["--json", "--bogus", "--", "-y"]).as_deref(),
+            Some("--bogus")
+        );
+    }
+
+    #[test]
+    fn claims_names_its_own_flags_and_the_closest_vissue_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        assert_eq!(
+            line("--mine", &["--root", "/x", "--mine"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["--prefix", "p-", "--stale"]),
+            "ljos: claims --stale does not go with --prefix, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--days", &["--no-route", "--days", "3"]),
+            "ljos: claims --days does not go with --no-route, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--mine", &["demo", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The forward sends `--agent` as `--by`, so the line never names it.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            line("--stale", &["demo", "--agent=ada", "--root", "/x", "--stale"]),
+            "ljos: claims --stale does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        for (typed, flag) in [
+            ("--rot", "--root"),
+            ("--prefx", "--prefix"),
+            ("--no-rote", "--no-route"),
+        ] {
+            let said = line(typed, &[typed, "x"]);
+            assert!(
+                said.contains(&format!(
+                    "the closest is {flag}, so run `ljos claims {flag}"
+                )),
+                "{typed}: {said}"
+            );
+        }
+        assert_eq!(
+            line("--bogus", &["--bogus"]),
+            "ljos: claims has no flag --bogus, so run `ljos claims --help`."
+        );
+        // Only claims picks from the vissue flags.
+        let ready = flag_sentence("--rot", &words(&["ready", "--rot"]));
+        assert!(!ready.contains("--root"), "{ready}");
+    }
+
+    #[test]
+    fn claims_lines_skip_values_and_name_what_was_typed() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let line = |typed: &str, forwarded: &[&str]| {
+            let mut all = vec!["claims"];
+            all.extend_from_slice(forwarded);
+            claims_flag_sentence(typed, &words(forwarded), &words(&all))
+        };
+        let passed =
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them.";
+        // The word after `--agent` is its value.
+        assert_eq!(
+            line("--mine", &["demo", "--agent", "--json", "--mine"]),
+            passed
+        );
+        assert_eq!(line("--mine", &["demo", "--agent=ada", "--mine"]), passed);
+        // `--by` goes to vissue as typed, so the line names it.
+        assert_eq!(
+            line("--mine", &["demo", "--by", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --by, which is passed to vissue claims, so drop one of them."
+        );
+        // The scan stops at `--`.
+        assert_eq!(line("--mine", &["demo", "--mine", "--", "--root"]), passed);
+        // A `--` where the value of `--agent` goes is the separator, not
+        // the value, so the scan stops there too.
+        assert_eq!(
+            line("--mine", &["demo", "--mine", "--agent", "--", "--root"]),
+            passed
+        );
+        assert_eq!(
+            line(
+                "--mine",
+                &["demo", "--mine", "--agent", "ada", "--", "--root"]
+            ),
+            passed
+        );
+
+        let mix = |own: &str, typed: &[&str]| claims_mix_sentence(own, &words(typed));
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--agent", "ada", "--mine"]),
+            "ljos: claims --mine does not go with --agent, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "3", "-p", "demo"]),
+            "ljos: claims --stale does not go with -p, which is passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--stale", &["claims", "--stale", "--days", "--", "--root"]),
+            "ljos: claims --stale does not go with the words passed to vissue claims, so drop one of them."
+        );
+        assert_eq!(
+            mix("--mine", &["claims", "--mine", "demo"]),
+            "ljos: claims --mine does not go with the words passed to vissue claims, so drop one of them."
+        );
+        // The command is found by its place, so a seat named claims does
+        // not move the scan.
+        assert_eq!(
+            mix("--mine", &["--seat", "claims", "claims", "--mine", "--root"]),
+            "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them."
+        );
+        // `--seat=NAME` and `--in-repo` take no next word.
+        // `--json` is ljos's own, in either spelling, so each line names `--root`.
+        for typed in [
+            &["claims", "--mine", "--json=true", "--root"][..],
+            &["--seat=claims", "claims", "--mine", "--root"],
+            &["--in-repo", "claims", "--mine", "--root"],
+            &["claims", "--mine", "--json", "--root"],
+        ] {
+            assert_eq!(
+                mix("--mine", typed),
+                "ljos: claims --mine does not go with --root, which is passed to vissue claims, so drop one of them.",
+                "{typed:?}"
+            );
+        }
+
+        let sent = |args: &[&str]| claims_forward_words(&words(args));
+        assert_eq!(sent(&["--agent", "ada"]), words(&["--by", "ada"]));
+        assert_eq!(
+            sent(&["--agent=ada", "--json"]),
+            words(&["--by=ada", "--json"])
+        );
+        assert_eq!(
+            sent(&["--prefix", "--agent"]),
+            words(&["--prefix", "--agent"])
+        );
+        assert_eq!(
+            sent(&["--root", "/x", "--", "--agent"]),
+            words(&["--root", "/x", "--", "--agent"])
+        );
+
+        assert_eq!(
+            line("--no-rote=/x", &["--no-rote=/x"]),
+            "ljos: claims has no flag --no-rote, and the closest is --no-route, so run `ljos claims --no-route`."
+        );
+    }
+
+    #[test]
+    fn claims_puts_back_the_separator_clap_drops() {
+        let _env_read = crate::test_env_read_lock();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let back = |args: &[&str], typed: &[&str]| claims_words(&words(args), &words(typed));
+        assert_eq!(
+            back(&["--bogus"], &["claims", "--", "--bogus"]),
+            words(&["--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["-x"], &["claims", "--json", "--", "-x"]),
+            words(&["--", "-x"])
+        );
+        assert_eq!(
+            back(
+                &["--prefix", "--", "--bogus"],
+                &["claims", "--prefix", "--", "--bogus"]
+            ),
+            words(&["--prefix", "--", "--bogus"])
+        );
+        assert_eq!(
+            back(&["--root", "/x"], &["claims", "--json", "--root", "/x"]),
+            words(&["--root", "/x"])
+        );
+        assert!(back(&[], &["claims", "--"]).is_empty());
+        // Only the word right before the forwarded words is clap's dropped
+        // `--`, and only when the command line ends with those words.
+        assert_eq!(
+            back(&["-x"], &["claims", "--", "--json", "-x"]),
+            words(&["-x"])
+        );
+        assert_eq!(back(&["-x"], &["claims", "--", "-y"]), words(&["-x"]));
+    }
 
     #[test]
     fn statusline_at_a_terminal_names_the_pipe() {
@@ -10338,27 +14673,55 @@ mod usage_hint {
     }
 
     #[test]
-    fn find_add_and_note_add_name_real_commands() {
+    fn every_synonym_names_its_own_real_command() {
         let _env_read = crate::test_env_read_lock();
-        assert_eq!(root_synonym("find"), Some("search"));
-        assert_eq!(root_synonym("FIND"), Some("search"));
-        assert_eq!(root_synonym("add"), Some("remember"));
-        assert_eq!(root_synonym("save"), Some("remember"));
-        assert_eq!(root_synonym("store"), Some("remember"));
-        assert_eq!(root_synonym("note-add"), Some("note"));
-        assert_eq!(root_synonym("add-note"), Some("note"));
         assert!(root_synonym("serch").is_none());
         assert!(root_synonym("finsh").is_none());
         let here = words_at(&[]);
-        for word in [
-            "find", "query", "lookup", "add", "save", "store", "note-add", "add-note",
+        // Each word names the one command it stands for, so a row moved onto
+        // another real command fails here and not only in the hint text.
+        for (word, want) in [
+            ("find", "search"),
+            ("query", "search"),
+            ("lookup", "search"),
+            ("add", "remember"),
+            ("save", "remember"),
+            ("store", "remember"),
+            ("note-add", "note"),
+            ("add-note", "note"),
+            ("close", "finish"),
+            ("create", "file"),
+            ("new", "file"),
+            ("delete", "forget"),
+            ("rm", "forget"),
+            ("remove", "forget"),
+            ("stat", "doctor"),
+            ("status", "doctor"),
+            ("stats", "digest"),
+            ("edit", "memories"),
+            ("memorize", "remember"),
+            ("memorise", "remember"),
+            ("review", "proposals"),
+            ("view", "show"),
+            ("info", "show"),
+            ("get", "show"),
+            ("details", "show"),
+            ("describe", "show"),
+            ("children", "show"),
+            ("unclaim", "release"),
+            ("unassign", "release"),
         ] {
-            let real = root_synonym(word).unwrap();
+            let Some(real) = root_synonym(word) else {
+                panic!("{word} is no longer a synonym, and it should name {want}");
+            };
+            assert_eq!(real, want, "{word} names {real}, not {want}");
             assert!(
                 here.commands.iter().any(|name| name == real),
                 "{word} -> {real} is not a command"
             );
         }
+        // After the loop, so a dropped find fails there with its name.
+        assert_eq!(root_synonym("FIND"), Some("search"));
         assert_eq!(closest("finsh", &here.commands), Some("finish"));
         assert_eq!(closest("serch", &here.commands), Some("search"));
         let search = words_at(&["search".to_string()]);
@@ -10396,5 +14759,700 @@ mod usage_hint {
         assert!(line.contains("`ljos search \"<words>\"`"), "{line}");
         assert!(line.contains("`ljos remember "), "{line}");
         assert!(line.contains("`ljos proposals`"), "{line}");
+    }
+
+    /// The mail words are not commands, and the line names inbox and send.
+    /// `MaIl` is the same line with no word after `no command`. A word that
+    /// only starts with mail, and inbox and send in any case, get no line.
+    #[test]
+    fn mail_words_name_inbox_and_send_and_both_are_commands() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&[]);
+        for name in ["inbox", "send"] {
+            assert!(
+                here.commands.iter().any(|command| command == name),
+                "{name} is not a command"
+            );
+        }
+        for name in ["mail", "mailbox", "message", "messages"] {
+            assert!(
+                !here.commands.iter().any(|command| command == name),
+                "{name} is a command"
+            );
+        }
+        let tail = "To read mail run `ljos inbox`, \
+                    and to send a message run `ljos send SEAT TEXT`, \
+                    or `ljos send --group NAME TEXT` to write to a group.";
+        for word in ["mail", "mailbox", "message", "messages", "MAIL", "Mail"] {
+            let line = listing_sentence(word).unwrap_or_else(|| panic!("{word} has no line"));
+            assert!(line.contains("`ljos inbox`"), "{word}: {line}");
+            assert_eq!(line, format!("ljos: no command {word}. {tail}"), "{word}");
+            assert!(line.contains("`ljos send SEAT TEXT`"), "{word}: {line}");
+            assert!(
+                line.contains("`ljos send --group NAME TEXT`"),
+                "{word}: {line}"
+            );
+        }
+        let mixed = listing_sentence("MaIl").unwrap_or_else(|| panic!("MaIl has no line"));
+        assert!(mixed.contains("`ljos inbox`"), "{mixed}");
+        assert_eq!(mixed, format!("ljos: no command. {tail}"));
+        assert!(mixed.contains("`ljos send SEAT TEXT`"), "{mixed}");
+        assert!(mixed.contains("`ljos send --group NAME TEXT`"), "{mixed}");
+        assert!(!mixed.contains("MaIl"), "{mixed}");
+        for word in [
+            "mails", "mailer", "mailing", "inbox", "send", "INBOX", "Send",
+        ] {
+            assert_eq!(listing_sentence(word), None, "{word}");
+        }
+    }
+
+    /// Each numeric parser, and the text flags a value is likelier left out
+    /// of, is read from the clap command.
+    /// Short spellings of those flags are in the list too.
+    /// `--tags`, `--parent`, `--body` and `--seat` are not in that list.
+    #[test]
+    fn the_no_dash_list_is_read_from_the_clap_parsers() {
+        let _env_read = crate::test_env_read_lock();
+        let has: &[(&[&str], &[&str])] = &[
+            (&["list"], &["--limit", "-n"]),
+            (&["ready"], &["--limit", "-n"]),
+            (&["search"], &["--limit", "-n", "--min-score"]),
+            (&["wake"], &["--timeout"]),
+            (&["mesh", "up"], &["--socks-port"]),
+            (&["memories", "prune"], &["--days"]),
+            (&["claims"], &["--days"]),
+            (&["release"], &["--days"]),
+            (&["flow"], &["--window"]),
+            (&["schedule"], &["--workers"]),
+            (&["hook"], &["--limit", "--budget-tokens"]),
+            (&["tracker", "log"], &["--limit", "-n"]),
+            (&["timeline"], &["--limit", "-n"]),
+            (&["conflicts"], &["--limit", "-n"]),
+            (&["hubs"], &["--limit", "-n"]),
+            (
+                &["file"],
+                &["--quorum", "--priority", "--type", "-t", "--deadline"],
+            ),
+            (&["consensus"], &["--quorum", "--deadline"]),
+            (&["note"], &["--kind"]),
+            (&["vote"], &["--confidence"]),
+            (&["finish"], &["--beta", "--gen"]),
+            (&["learn"], &["--beta", "--share"]),
+            (&["calibrate"], &["--rounds", "--splits"]),
+            (&["complete"], &["--gen"]),
+            (&["claim"], &["--slack"]),
+            (&["persona"], &["--anchor"]),
+            (&["panel"], &["--designers"]),
+            (&["handover"], &["--since-size"]),
+            (&["table"], &["--version"]),
+            (&["supervise"], &["--max-restarts", "--window", "--at"]),
+        ];
+        let absent: &[(&[&str], &[&str])] = &[
+            (&["file"], &["--tags", "--parent", "--body", "-p"]),
+            (&["log"], &["--seat"]),
+            (&["mesh", "pull"], &["--seat"]),
+            (&["mesh", "push"], &["--seat"]),
+            (&["proposals"], &["--seat"]),
+            (&["memories", "list"], &["--seat"]),
+            (&["memories", "review"], &["--seat"]),
+            (&["memories", "tui"], &["--seat"]),
+            (&["bump-plan"], &["--parent"]),
+        ];
+        let words = |path: &[&str]| {
+            path.iter()
+                .map(|word| (*word).to_string())
+                .collect::<Vec<_>>()
+        };
+        for (path, flags) in has {
+            let here = words_at(&words(path));
+            for flag in *flags {
+                assert!(
+                    here.no_dash_flags.iter().any(|name| name == *flag),
+                    "{path:?} missing {flag}: {:?}",
+                    here.no_dash_flags
+                );
+            }
+        }
+        for (path, flags) in absent {
+            let here = words_at(&words(path));
+            for flag in *flags {
+                assert!(
+                    here.flags.iter().any(|name| name == *flag),
+                    "{path:?} has no {flag}"
+                );
+                assert!(
+                    !here.no_dash_flags.iter().any(|name| name == *flag),
+                    "{path:?} includes {flag}: {:?}",
+                    here.no_dash_flags
+                );
+            }
+        }
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    /// A negative number after a count flag names that flag.
+    /// The first word that starts with the typed prefix has to be a whole
+    /// number.
+    /// A `--` before the number leaves it unnamed, and so does a short flag
+    /// whose value is joined on.
+    #[test]
+    fn a_negative_number_after_a_count_flag_names_that_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let here = words_at(&["list".to_string()]);
+        let named = |typed: &str, args: &[&str]| negative_number_flag(typed, &words(args), &here);
+        assert_eq!(
+            named("-1", &["list", "--limit", "-1"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(
+            named("-1", &["list", "--limit", "-15"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(
+            named("-0", &["list", "--limit", "-0.5"]).as_deref(),
+            Some("--limit")
+        );
+        assert_eq!(named("-5", &["list", "-n", "-5"]).as_deref(), Some("-n"));
+        assert_eq!(named("-x", &["list", "--limit", "-x"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1x"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1."]), None);
+        assert_eq!(named("-.5", &["list", "--limit", "-.5"]), None);
+        assert_eq!(named("-1", &["list", "--limit", "-1e2"]), None);
+        assert_eq!(named("-1", &["list", "-n5", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--limit=5", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--json", "-1"]), None);
+        assert_eq!(named("-1", &["list", "-1"]), None);
+        assert_eq!(named("-1", &["list", "-1", "--limit", "-1"]), None);
+        assert_eq!(named("-1", &["list", "--", "--limit", "-1"]), None);
+        let args = words(&["list", "--limit", "-1"]);
+        assert_eq!(flag_sentence("-1", &args), bad_value_line("--limit", &args));
+        let file = words_at(&["file".to_string()]);
+        assert_eq!(
+            negative_number_flag("-5", &words(&["file", "--body", "-5"]), &file),
+            None
+        );
+        assert_eq!(
+            negative_number_flag("-1", &words(&["file", "--priority", "-1"]), &file).as_deref(),
+            Some("--priority")
+        );
+    }
+
+    /// Clap names `-15` as `-1`, so an earlier word with that prefix can be
+    /// a value clap took.
+    /// A number a signed flag took is passed over, and the refused number
+    /// after it is named.
+    /// A word clap did not take as that value stops the search.
+    #[test]
+    fn a_number_a_signed_flag_took_does_not_hide_a_later_refused_one() {
+        let _env_read = crate::test_env_read_lock();
+        let search = words_at(&["search".to_string()]);
+        let named = |typed: &str, args: &[&str]| negative_number_flag(typed, &words(args), &search);
+        let rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-15", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-10", "--limit", "-12"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1.", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e3", "--limit", "-1"],
+                Some("--limit"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1", "-n", "-1"],
+                Some("-n"),
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1x", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score", "-1e", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--min-score=-1", "-1", "--limit", "-1"],
+                None,
+            ),
+            (
+                "-1",
+                &["search", "x", "--", "--min-score", "-1", "--limit", "-1"],
+                None,
+            ),
+        ];
+        for (typed, args, want) in rows {
+            assert_eq!(named(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let file = words_at(&["file".to_string()]);
+        let filed = |args: &[&str]| negative_number_flag("-1", &words(args), &file);
+        assert_eq!(
+            filed(&["file", "--type", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(
+            filed(&["file", "-t", "-1", "--priority", "-1"]).as_deref(),
+            Some("--priority")
+        );
+        assert_eq!(filed(&["file", "--body", "-1", "--priority", "-1"]), None);
+        let list = words_at(&["list".to_string()]);
+        assert_eq!(
+            negative_number_flag("-1", &words(&["list", "-1", "--limit", "-1"]), &list),
+            None
+        );
+        assert!(clap_number("1"));
+        assert!(clap_number("1."));
+        assert!(clap_number("1.5e3"));
+        assert!(!clap_number(".5"));
+        assert!(!clap_number("1e"));
+        assert!(!clap_number("1x"));
+        assert!(!clap_number("1.2.3"));
+    }
+
+    /// `--limit` and `-n` refuse a negative number, and a spaced number after
+    /// `--priority` is named the same way.
+    /// `--min-score`, `--days` and `--deadline` take the number.
+    #[test]
+    fn the_refusing_list_keeps_unsigned_flags_and_priority() {
+        let _env_read = crate::test_env_read_lock();
+        let list = words_at(&["list".to_string()]);
+        assert!(list
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--limit"));
+        assert!(list.refused_negative_flags.iter().any(|name| name == "-n"));
+        let file = words_at(&["file".to_string()]);
+        assert!(file
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--priority"));
+        assert!(!file
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--deadline"));
+        let search = words_at(&["search".to_string()]);
+        assert!(!search
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--min-score"));
+        let prune = words_at(&["memories".to_string(), "prune".to_string()]);
+        assert!(!prune
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--days"));
+        let release = words_at(&["release".to_string()]);
+        assert!(!release
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--days"));
+        let consensus = words_at(&["consensus".to_string()]);
+        assert!(!consensus
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--deadline"));
+        let note = words_at(&["note".to_string()]);
+        assert!(note
+            .refused_negative_flags
+            .iter()
+            .any(|name| name == "--kind"));
+    }
+
+    /// A no-dash flag either refuses a negative number or lets clap read one.
+    /// `claims --days` is on a command whose positional already takes a dash word.
+    /// A new signed flag that forgets `allow_negative_numbers` fails here.
+    #[test]
+    fn a_no_dash_flag_refuses_a_negative_or_lets_clap_read_one() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+                pin_negative_numbers(&cmd, &[]);
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn pin_negative_numbers(cmd: &clap::Command, path: &[String]) {
+        let here = words_at(path);
+        let verb = if path.is_empty() {
+            "ljos".to_string()
+        } else {
+            path.join(" ")
+        };
+        let hyphen_positional = cmd
+            .get_arguments()
+            .any(|arg| arg.is_positional() && arg.is_allow_hyphen_values_set());
+        for arg in cmd.get_arguments() {
+            let kept = arg.get_action().takes_values()
+                && (parser_reads_a_number(arg) || left_out_flag(arg));
+            if !kept {
+                continue;
+            }
+            let spellings = arg_spellings(arg);
+            if spellings.is_empty() {
+                continue;
+            }
+            let hits = spellings
+                .iter()
+                .filter(|name| here.refused_negative_flags.iter().any(|have| have == *name))
+                .count();
+            let flag = spellings
+                .iter()
+                .find(|name| name.starts_with("--"))
+                .unwrap_or(&spellings[0]);
+            assert!(
+                hits == 0 || hits == spellings.len(),
+                "{verb} {flag} is split across the refusing list"
+            );
+            let refuses = hits == spellings.len();
+            let allows = arg.is_allow_negative_numbers_set();
+            let signed_behind = !refuses
+                && !allows
+                && hyphen_positional
+                && parser_reads_a_number(arg)
+                && !parser_is_unsigned(arg);
+            assert!(
+                refuses != allows || signed_behind,
+                "{verb} {flag} refuses={refuses} allow_negative_numbers={allows}"
+            );
+        }
+        for sub in cmd.get_subcommands() {
+            let mut next = path.to_vec();
+            next.push(sub.get_name().to_string());
+            pin_negative_numbers(sub, &next);
+        }
+    }
+
+    /// A duration flag refuses a negative number.
+    /// A plain string flag does not.
+    /// The habit reading and the trust weight let clap read a negative number.
+    #[test]
+    fn duration_flags_refuse_a_negative_and_a_plain_string_flag_does_not() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+                pin_duration_flags(&cmd, &[]);
+                let habit = cmd.find_subcommand("habit").expect("habit");
+                assert!(
+                    habit.get_arguments().any(|arg| {
+                        value_name_is(arg, "VALUE") && arg.is_allow_negative_numbers_set()
+                    }),
+                    "habit VALUE"
+                );
+                assert!(
+                    habit.get_arguments().any(|arg| {
+                        value_name_is(arg, "NAME") && !arg.is_allow_negative_numbers_set()
+                    }),
+                    "habit NAME"
+                );
+                let trust = cmd.find_subcommand("trust").expect("trust");
+                assert!(
+                    trust.get_arguments().any(|arg| {
+                        value_name_is(arg, "WEIGHT") && arg.is_allow_negative_numbers_set()
+                    }),
+                    "trust WEIGHT"
+                );
+                assert!(
+                    trust.get_arguments().any(|arg| {
+                        value_name_is(arg, "FROM") && !arg.is_allow_negative_numbers_set()
+                    }),
+                    "trust FROM"
+                );
+                for (verb, flag) in [
+                    ("reap", "idle"),
+                    ("release", "older-than"),
+                    ("habit", "every"),
+                ] {
+                    let sub = cmd.find_subcommand(verb).expect(verb);
+                    let arg = sub
+                        .get_arguments()
+                        .find(|arg| arg.get_long() == Some(flag))
+                        .expect(flag);
+                    assert!(parser_is_duration(arg), "{verb} --{flag}");
+                    let words = words_at(&[verb.to_string()]);
+                    let spelling = format!("--{flag}");
+                    assert!(
+                        words
+                            .refused_negative_flags
+                            .iter()
+                            .any(|name| name == &spelling),
+                        "{verb} {spelling} {:?}",
+                        words.refused_negative_flags
+                    );
+                }
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn value_name_is(arg: &clap::Arg, want: &str) -> bool {
+        arg.get_value_names()
+            .is_some_and(|names| names.iter().any(|name| name.eq_ignore_ascii_case(want)))
+    }
+
+    fn pin_duration_flags(cmd: &clap::Command, path: &[String]) {
+        let here = words_at(path);
+        let verb = if path.is_empty() {
+            "ljos".to_string()
+        } else {
+            path.join(" ")
+        };
+        for arg in cmd.get_arguments() {
+            if !arg.get_action().takes_values() {
+                continue;
+            }
+            let spellings = arg_spellings(arg);
+            if spellings.is_empty() && !arg.is_positional() {
+                continue;
+            }
+            let duration = parser_is_duration(arg);
+            let string_parser =
+                arg.get_value_parser().type_id() == std::any::TypeId::of::<String>();
+            let hits = spellings
+                .iter()
+                .filter(|name| here.refused_negative_flags.iter().any(|have| have == *name))
+                .count();
+            let long = arg.get_long().unwrap_or("");
+            let want_duration = matches!(
+                (verb.as_str(), long),
+                ("reap", "idle") | ("release", "older-than") | ("habit", "every")
+            );
+            assert_eq!(
+                duration, want_duration,
+                "{verb} --{long} duration={duration}"
+            );
+            if duration {
+                assert_eq!(
+                    hits,
+                    spellings.len(),
+                    "{verb} {spellings:?} is a duration and is not refused: {:?}",
+                    here.refused_negative_flags
+                );
+            }
+            if string_parser && !spellings.is_empty() {
+                let already = priority_flag(arg) || closed_value_set(arg);
+                if already {
+                    assert_eq!(hits, spellings.len(), "{verb} {spellings:?}");
+                } else {
+                    assert_eq!(
+                        hits, 0,
+                        "{verb} {spellings:?} is a plain string flag in {:?}",
+                        here.refused_negative_flags
+                    );
+                }
+                assert!(
+                    !duration,
+                    "{verb} {spellings:?} is both a string and a duration"
+                );
+            }
+            if verb == "habit" && value_name_is(arg, "VALUE") {
+                assert!(
+                    arg.is_allow_negative_numbers_set(),
+                    "habit VALUE refuses a negative number"
+                );
+            }
+            if verb == "habit" && value_name_is(arg, "NAME") {
+                assert!(
+                    !arg.is_allow_negative_numbers_set(),
+                    "habit NAME takes a negative number"
+                );
+            }
+            if verb == "trust" && value_name_is(arg, "WEIGHT") {
+                assert!(
+                    arg.is_allow_negative_numbers_set(),
+                    "trust WEIGHT refuses a negative number"
+                );
+            }
+            if verb == "trust" && value_name_is(arg, "FROM") {
+                assert!(
+                    !arg.is_allow_negative_numbers_set(),
+                    "trust FROM takes a negative number"
+                );
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            let mut next = path.to_vec();
+            next.push(sub.get_name().to_string());
+            pin_duration_flags(sub, &next);
+        }
+    }
+
+    /// A duration word is a dash, then digits, then ASCII letters.
+    #[test]
+    fn a_whole_negative_duration_is_a_dash_then_digits_then_letters() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(whole_negative_duration("-5m"));
+        assert!(whole_negative_duration("-1d"));
+        assert!(whole_negative_duration("-2"));
+        assert!(whole_negative_duration("-30m"));
+        assert!(whole_negative_duration("-5x"));
+        assert!(whole_negative_duration("-1x"));
+        assert!(!whole_negative_duration("-x"));
+        assert!(!whole_negative_duration("-5.5"));
+        assert!(!whole_negative_duration("-1e2"));
+        assert!(!whole_negative_duration("--5"));
+        assert!(!whole_negative_duration("5m"));
+        assert!(!whole_negative_duration("-"));
+        assert!(!whole_negative_duration("-5m2"));
+        assert!(!whole_negative_duration("-m"));
+    }
+
+    /// A lone dash is not a number the swallowed walk reads.
+    /// The number test clap uses still accepts an empty body.
+    /// A signed flag that was given that dash is passed over.
+    #[test]
+    fn a_lone_dash_is_not_a_swallowed_number() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(!clap_negative_number("-"));
+        assert!(clap_negative_number("-2"));
+        assert!(!clap_negative_number("-2d"));
+        assert!(clap_number(""));
+        let release = words_at(&["release".to_string()]);
+        let days = words(&["release", "--stale", "--days", "-"]);
+        assert!(taken_as_negative_value(&days, 3, &release));
+        let habit = words_at(&["habit".to_string()]);
+        let reading = words(&["habit", "steps", "-"]);
+        assert!(!taken_as_negative_value(&reading, 2, &habit));
+    }
+
+    /// A leading negative number on a positional that does not allow one
+    /// stops the swallowed walk so clap prints the no-flag line.
+    #[test]
+    fn an_illegal_leading_negative_stops_the_swallowed_walk() {
+        let _env_read = crate::test_env_read_lock();
+        let ran = std::thread::Builder::new()
+            .name("ljos-usage".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let bad_num = words(&["habit", "-3", "--every", "-2"]);
+                assert_eq!(swallowed_negative_line_inner(&bad_num, &bad_num), None);
+                let bad_dur = words(&["habit", "-3", "--every", "-2d"]);
+                assert_eq!(swallowed_negative_line_inner(&bad_dur, &bad_dur), None);
+                let ok_name = words(&["habit", "steps", "--every", "-2"]);
+                assert_eq!(
+                    swallowed_negative_line_inner(&ok_name, &ok_name),
+                    Some(bad_value_line("--every", &ok_name))
+                );
+            })
+            .expect("usage hint thread");
+        if let Err(payload) = ran.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// An earlier number that shares clap's prefix does not hide a duration flag.
+    /// The match is the duration flag's own value, not the first prefix.
+    /// A `--` before that value leaves the flag unnamed.
+    #[test]
+    fn an_earlier_number_does_not_hide_a_later_duration_flag() {
+        let _env_read = crate::test_env_read_lock();
+        let habit = words_at(&["habit".to_string()]);
+        let named =
+            |typed: &str, args: &[&str]| negative_duration_flag(typed, &words(args), &habit);
+        let rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-2",
+                &["habit", "steps", "-2", "--every", "-2d"],
+                Some("--every"),
+            ),
+            (
+                "-2",
+                &["habit", "steps", "-2", "--every", "-2"],
+                Some("--every"),
+            ),
+            (
+                "-2",
+                &["habit", "steps", "-20", "--every", "-2"],
+                Some("--every"),
+            ),
+            ("-2", &["habit", "steps", "--every", "-2d"], Some("--every")),
+            ("-2", &["habit", "steps", "-2"], None),
+            ("-2", &["habit", "steps", "--", "--every", "-2d"], None),
+            ("-5", &["habit", "steps", "--unit", "-5m"], None),
+        ];
+        for (typed, args, want) in rows {
+            assert_eq!(named(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let release = words_at(&["release".to_string()]);
+        let aged =
+            |typed: &str, args: &[&str]| negative_duration_flag(typed, &words(args), &release);
+        let release_rows: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-15", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-15d"],
+                Some("--older-than"),
+            ),
+            (
+                "-5",
+                &["release", "--stale", "--days", "-5", "--older-than", "-5m"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--days", "-1", "--older-than", "-1x"],
+                Some("--older-than"),
+            ),
+            (
+                "-1",
+                &["release", "--stale", "--older-than", "-1d"],
+                Some("--older-than"),
+            ),
+            ("-1", &["release", "--stale", "--days", "-1"], None),
+        ];
+        for (typed, args, want) in release_rows {
+            assert_eq!(aged(typed, args).as_deref(), *want, "{args:?}");
+        }
+        let habit_line = words(&["habit", "steps", "-2", "--every", "-2d"]);
+        assert_eq!(
+            flag_sentence("-2", &habit_line),
+            bad_value_line("--every", &habit_line)
+        );
+        let release_line = words(&["release", "--stale", "--days", "-1", "--older-than", "-1d"]);
+        assert_eq!(
+            flag_sentence("-1", &release_line),
+            bad_value_line("--older-than", &release_line)
+        );
     }
 }

@@ -1,0 +1,22 @@
+tag_prefix = "v"
+branch_whitelist = ["main", "develop"]
+ignore_merge_commits = true
+
+[git_hooks]
+
+[changelog]
+path = "CHANGELOG.md"
+authors = []
+
+[commit_types]
+feat = { changelog_title = "Features" }
+fix = { changelog_title = "Bug Fixes" }
+perf = { changelog_title = "Performance" }
+refactor = { changelog_title = "Refactoring" }
+docs = { changelog_title = "Documentation" }
+test = { changelog_title = "Tests" }
+build = { changelog_title = "Build" }
+ci = { changelog_title = "CI" }
+chore = { changelog_title = "Chores" }
+style = { changelog_title = "Style" }
+revert = { changelog_title = "Reverts" }

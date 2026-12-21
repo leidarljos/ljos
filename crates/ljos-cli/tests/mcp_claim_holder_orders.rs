@@ -124,32 +124,6 @@ fn assert_seat_tag_shape(holder: &str) {
     );
 }
 
-fn issue_file_for(tracker: &std::path::Path, id: &str) -> Option<PathBuf> {
-    let mut stack = vec![tracker.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.file_name().and_then(|n| n.to_str()) != Some("issues.org") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if text.contains(&format!(":ID:         {id}")) {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
 struct Env {
     _root: tempfile::TempDir,
     path: String,
@@ -183,6 +157,16 @@ impl Env {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.spawn().unwrap()
+    }
+
+    fn issue_org(&self, id: &str) -> String {
+        let layout = vissue_core::Layout::new(&self.tracker, "Software");
+        let project = self.repo.file_name().unwrap().to_str().unwrap();
+        let doc = vissue_core::IssueDoc::parse_file(project, &layout.project_issues_path(project))
+            .unwrap();
+        assert_eq!(doc.headings.len(), 1, "a start must not fork the issue");
+        assert_eq!(doc.headings[0].id, id);
+        doc.render_string()
     }
 
     fn claimdag_get(&self, issue: &str) -> String {
@@ -254,6 +238,55 @@ fn setup(case: &str) -> Env {
     }
 }
 
+fn assert_owner(case: &str, env: &Env, issue: &str, org: &str, expected_holder: &str) {
+    let starts = started_ids(org);
+    let claims = claim_rows(org);
+    let get = env.claimdag_get(issue);
+    let expected_actor = ljos_cli::work_id(&format!("{expected_holder}:{issue}"));
+    assert_eq!(
+        starts,
+        vec![issue.to_owned()],
+        "{case} started ids mismatch\n{org}"
+    );
+    assert_eq!(claims.len(), 1, "{case} claim rows mismatch\n{org}");
+    assert_eq!(
+        claims[0], expected_holder,
+        "{case} claim row mismatch\nclaims={claims:?}\norg:\n{org}"
+    );
+    let first_line = get.lines().next().unwrap_or_default();
+    let status = first_line.split_whitespace().nth(1);
+    assert_eq!(
+        status,
+        Some("claimed"),
+        "{case} claimdag status column mismatch\nget:\n{get}\norg:\n{org}"
+    );
+    assert!(
+        first_line
+            .split_whitespace()
+            .any(|field| field == format!("assignee={expected_actor}")),
+        "{case} claimdag occupancy mismatch\nexpected assignee={expected_actor}\nget:\n{get}\norg:\n{org}"
+    );
+}
+
+fn assert_refused(answer: &serde_json::Value, issue: &str, owner: &str) {
+    // A policy refusal carries the label and retry step in the two text
+    // blocks. A protocol error would not say who holds the ticket.
+    assert!(answer.get("error").is_none(), "{answer}");
+    let result = &answer["result"];
+    assert_eq!(result["isError"], false, "{answer}");
+    let blocks = result["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2, "{answer}");
+    let refusal = blocks[0]["text"].as_str().unwrap();
+    let prefix = format!("label claim-conflict: claim: {issue} is held by another ({owner},");
+    assert!(refusal.starts_with(&prefix), "{answer}");
+    assert!(claimed_id(refusal).is_none(), "{refusal}");
+    assert_eq!(
+        blocks[1]["text"],
+        "next: ljos_start did not do its work; follow the step the label names, or tell the person, then call ljos_start again",
+        "{answer}"
+    );
+}
+
 fn run_order(case: &str, first_meta: bool) {
     let env = setup(case);
     let seat = "saddle";
@@ -295,19 +328,58 @@ fn run_order(case: &str, first_meta: bool) {
         "params":{"name":"ljos_start","arguments":{"seat":seat,"task":"meta start","repo":env.repo.display().to_string()},"_meta":{"session_id":session}}
     });
 
-    let (first_rsp, second_rsp) = if first_meta {
-        writeln!(stdin, "{meta}").unwrap();
-        let first = read_response(&stdout, 3);
-        writeln!(stdin, "{plain}").unwrap();
-        let second = read_response(&stdout, 2);
-        (first, second)
+    let (first, mut second, expected_first_holder, expected_holder) = if first_meta {
+        (meta, plain, session_holder.as_str(), seat)
     } else {
-        writeln!(stdin, "{plain}").unwrap();
-        let first = read_response(&stdout, 2);
-        writeln!(stdin, "{meta}").unwrap();
-        let second = read_response(&stdout, 3);
-        (first, second)
+        (plain, meta, seat, session_holder.as_str())
     };
+    let mut call = |request: &serde_json::Value| {
+        writeln!(stdin, "{request}").unwrap();
+        read_response(&stdout, request["id"].as_u64().unwrap())
+    };
+    let first_text = result_text(&call(&first));
+    let first_issue = claimed_id(&first_text).unwrap_or_default();
+    assert!(
+        !first_issue.is_empty(),
+        "{case} first call did not claim an issue\n{first_text}"
+    );
+    let original = env.issue_org(&first_issue);
+    assert_owner(case, &env, &first_issue, &original, expected_first_holder);
+
+    // A bare caller and a tagged caller are distinct even on one connection.
+    // A refusal must leave the task, options, checklist and owner unchanged.
+    second["params"]["arguments"]["options"] = serde_json::json!(["ship", "hold"]);
+    let refused = call(&second);
+    assert_refused(&refused, &first_issue, expected_first_holder);
+    assert_eq!(env.issue_org(&first_issue), original);
+
+    let mut checklist = second.clone();
+    checklist["id"] = serde_json::json!(4);
+    checklist["params"]["arguments"]["issue"] = serde_json::json!(first_issue);
+    checklist["params"]["arguments"]["items"] = serde_json::json!(["an unauthorized change"]);
+    let denied = call(&checklist);
+    assert_refused(&denied, &first_issue, expected_first_holder);
+    assert_eq!(env.issue_org(&first_issue), original);
+    assert_owner(case, &env, &first_issue, &original, expected_first_holder);
+
+    // Only the owner releases the ticket. The second caller then takes
+    // the same ticket, with one tracker entry and one matching graph actor.
+    let mut release = first.clone();
+    release["id"] = serde_json::json!(5);
+    release["params"]["name"] = serde_json::json!("ljos_release");
+    release["params"]["arguments"] = serde_json::json!({"seat": seat, "node": first_issue});
+    let released = call(&release);
+    assert!(
+        released["result"]["structuredContent"]["text"].is_string(),
+        "{released}"
+    );
+    let vacant = env.issue_org(&first_issue);
+    assert!(started_ids(&vacant).is_empty(), "{vacant}");
+    assert!(claim_rows(&vacant).is_empty(), "{vacant}");
+    second["id"] = serde_json::json!(6);
+    second["params"]["arguments"]["issue"] = serde_json::json!(first_issue);
+    second["params"]["arguments"]["options"] = serde_json::json!([]);
+    let second_text = result_text(&call(&second));
     drop(stdin);
     drop(stdout);
     let wait_deadline = Instant::now() + READ_TIMEOUT;
@@ -325,14 +397,7 @@ fn run_order(case: &str, first_meta: bool) {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!stderr.contains("panicked"), "{stderr}");
 
-    let first_text = result_text(&first_rsp);
-    let second_text = result_text(&second_rsp);
-    let first_issue = claimed_id(&first_text).unwrap_or_default();
     let second_issue = claimed_id(&second_text).unwrap_or_default();
-    assert!(
-        !first_issue.is_empty(),
-        "{case} first call did not claim an issue\n{first_text}"
-    );
     assert_eq!(
         first_issue, second_issue,
         "{case} issue ids mismatch\nfirst:\n{first_text}\nsecond:\n{second_text}"
@@ -340,11 +405,6 @@ fn run_order(case: &str, first_meta: bool) {
     let issue = second_issue;
     let first_holder = started_under(&first_text, &issue).unwrap_or_default();
     let second_holder = started_under(&second_text, &issue).unwrap_or_default();
-    let (expected_first_holder, expected_holder) = if first_meta {
-        (session_holder.as_str(), seat)
-    } else {
-        (seat, session_holder.as_str())
-    };
     if first_meta {
         assert_seat_tag_shape(&first_holder);
     } else {
@@ -358,44 +418,11 @@ fn run_order(case: &str, first_meta: bool) {
         second_holder, expected_holder,
         "{case} second caller holder mismatch\nsecond:\n{second_text}"
     );
-    let org = issue_file_for(&env.tracker, &issue)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    let starts = started_ids(&org);
-    let claims = claim_rows(&org);
+    let org = env.issue_org(&issue);
+    assert_owner(case, &env, &issue, &org, expected_holder);
     if !first_meta {
-        assert_seat_tag_shape(&claims[0]);
+        assert_seat_tag_shape(&claim_rows(&org)[0]);
     }
-    let get = env.claimdag_get(&issue);
-    let expected_actor = ljos_cli::work_id(&format!("{expected_holder}:{issue}"));
-    eprintln!(
-        "{case}\nfirst:\n{}\nsecond:\n{}\nstderr:\n{stderr}\nstarted={starts:?}\nclaims={claims:?}\nexpected_first_holder={expected_first_holder}\nexpected_holder={expected_holder}\nexpected_actor={expected_actor}\nclaimdag_get:\n{get}\nissues.org:\n{org}",
-        first_text,
-        second_text
-    );
-    assert_eq!(
-        starts,
-        vec![issue.clone()],
-        "{case} started ids mismatch\n{org}"
-    );
-    assert_eq!(claims.len(), 1, "{case} claim rows mismatch\n{org}");
-    assert_eq!(
-        claims[0], expected_holder,
-        "{case} claim row mismatch\nclaims={claims:?}\norg:\n{org}"
-    );
-    let first_line = get.lines().next().unwrap_or_default();
-    let status = first_line.split_whitespace().nth(1);
-    assert_eq!(
-        status,
-        Some("claimed"),
-        "{case} claimdag status column mismatch\nget:\n{get}\norg:\n{org}"
-    );
-    assert!(
-        first_line
-            .split_whitespace()
-            .any(|field| field == format!("assignee={expected_actor}")),
-        "{case} claimdag occupancy mismatch\nexpected assignee={expected_actor}\nget:\n{get}\norg:\n{org}"
-    );
 }
 
 #[test]

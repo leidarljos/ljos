@@ -26,6 +26,9 @@ pub struct Row {
     pub parent: Option<String>,
     pub priority: Option<char>,
     pub kind: Option<String>,
+    /// The row number the parser's errors give this row: its line in JSON
+    /// Lines, blank lines counted, or its CSV record with the header as 1.
+    pub line: usize,
 }
 
 /// Values a row leaves out: the `ljos file` flags given with `--from`.
@@ -102,7 +105,10 @@ pub fn parse_jsonl(text: &str) -> Result<Vec<Row>> {
         let Some(object) = value.as_object() else {
             bail!("file --from: row {line} is not a JSON object");
         };
-        let mut row = Row::default();
+        let mut row = Row {
+            line,
+            ..Row::default()
+        };
         for (key, value) in object {
             let text = match value {
                 serde_json::Value::Null => String::new(),
@@ -162,7 +168,10 @@ pub fn parse_csv_rows(what: &str, bytes: &[u8]) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     for (at, cells) in csv.rows.iter().enumerate() {
         let line = at + 2;
-        let mut row = Row::default();
+        let mut row = Row {
+            line,
+            ..Row::default()
+        };
         for (name, cell) in csv.header.iter().zip(cells) {
             set(&mut row, line, name.trim(), cell)?;
         }
@@ -280,6 +289,8 @@ pub struct Placed {
     pub row: Row,
     pub project: String,
     pub parent: Option<String>,
+    /// Set when the row took `LJOS_PROJECT` or `vissue identity`.
+    pub source: Option<crate::ProjectSource>,
 }
 
 /// Where each row goes, by the rules a single `ljos file` follows: a row
@@ -288,8 +299,11 @@ pub struct Placed {
 /// unless `-p` or the checkout names another project,
 /// and is otherwise filed in `-p`, else the checkout's project, else
 /// `LJOS_PROJECT`. `--top` keeps a row with no parent at the top of its
-/// project. The second value is each distinct line
-/// [`crate::file_placement`] printed about a placement.
+/// project. The second value is each distinct line about a placement.
+/// [`crate::file_placement`] supplies its line.
+/// A row placed from `LJOS_PROJECT` or `vissue identity` records that source.
+/// The source line is built once the rows exist, and it names the spelling
+/// each of those rows was filed under.
 ///
 /// # Errors
 ///
@@ -303,8 +317,8 @@ pub fn place_rows(
     let no_hold = held.is_none();
     let mut placed = Vec::with_capacity(rows.len());
     let mut notes: Vec<String> = Vec::new();
-    for (at, row) in rows.iter().enumerate() {
-        let line = at + 1;
+    for row in rows {
+        let line = row.line;
         let parent = row.parent.clone().or_else(|| defaults.parent.clone());
         let named_parent = parent.is_some();
         let top_row = top && !named_parent;
@@ -315,20 +329,26 @@ pub fn place_rows(
                 bail!("file --from: row {line}: {}", note.trim_end());
             }
         }
+        let mut source = None;
         let project = project.or_else(|| {
             if !no_hold || top_row || named_parent || defaults.project.is_some() {
                 return None;
             }
-            std::env::var("LJOS_PROJECT")
-                .ok()
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
+            let raw = crate::env_project()?;
+            if crate::env_project_filed().is_some() {
+                source = Some(crate::ProjectSource::LjosProject);
+            }
+            Some(raw)
         });
         let project = match project {
             Some(project) => project,
-            None if top_row => crate::seat_tracker_project_no_cwd().with_context(|| {
-                format!("file --from: row {line}: no project, so pass `-p NAME`")
-            })?,
+            None if top_row => {
+                let (name, src) = crate::seat_default_project().with_context(|| {
+                    format!("file --from: row {line}: no project, so pass `-p NAME`")
+                })?;
+                source = Some(src);
+                name
+            }
             None => bail!(
                 "file --from: row {line}: no project, so pass `-p NAME` or give the row a parent"
             ),
@@ -342,6 +362,7 @@ pub fn place_rows(
             row: row.clone(),
             project,
             parent,
+            source,
         });
     }
     Ok((placed, notes))
@@ -352,6 +373,8 @@ pub struct Filed {
     pub ids: Vec<String>,
     /// Each project a row went to, in the order first used.
     pub projects: Vec<String>,
+    /// The project each placed row was filed in, in row order.
+    pub row_projects: Vec<String>,
     pub persisted: String,
 }
 
@@ -582,14 +605,16 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
     let projected = vissue_core::projection::boards(layout.root()).unwrap_or_default();
     let mut boards: Vec<Board> = Vec::new();
     let mut at_board = Vec::with_capacity(placed.len());
-    for (at, place) in placed.iter().enumerate() {
-        let line = at + 1;
+    let mut row_projects = Vec::with_capacity(placed.len());
+    for place in placed {
+        let line = place.row.line;
         let named = crate::project_name(&place.project)
             .map_err(|e| anyhow::anyhow!("file --from: row {line}: {e}"))?;
         let project = vissue_core::store::resolve_existing_project_case(&layout, &named)
             .with_context(|| {
                 format!("file --from: row {line}: no project {named:?} in the tracker")
             })?;
+        row_projects.push(project.clone());
         if let Some(i) = boards.iter().position(|b| b.project == project) {
             at_board.push(i);
             continue;
@@ -620,7 +645,7 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
     }
     let mut ids: Vec<String> = Vec::with_capacity(placed.len());
     for (at, place) in placed.iter().enumerate() {
-        let line = at + 1;
+        let line = place.row.line;
         let board = at_board[at];
         let row = &place.row;
         let kind = row.kind.clone().or_else(|| defaults.kind.clone());
@@ -698,8 +723,30 @@ pub fn file_rows(placed: &[Placed], defaults: &Defaults) -> Result<Filed> {
     Ok(Filed {
         ids,
         projects: boards.into_iter().map(|b| b.project).collect(),
+        row_projects,
         persisted,
     })
+}
+
+/// One `project NAME: SOURCE` line for each distinct project the unnamed
+/// rows were filed in.
+///
+/// `row_projects` is the spelling [`file_rows`] resolved for each row.
+/// Rows with no source are skipped.
+/// The same project is named once.
+#[must_use]
+pub fn unnamed_source_lines(placed: &[Placed], row_projects: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (place, project) in placed.iter().zip(row_projects) {
+        let Some(source) = place.source else {
+            continue;
+        };
+        let line = format!("project {project}: {}\n", source.label());
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -717,6 +764,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("row 1: unknown column \"owner\""), "{e}");
+    }
+
+    #[test]
+    fn a_row_keeps_the_number_its_errors_name() {
+        let _env_read = crate::test_env_read_lock();
+        let rows = parse_jsonl("{\"title\":\"a\"}\n\n{\"title\":\"b\"}\n").unwrap();
+        assert_eq!(rows.iter().map(|r| r.line).collect::<Vec<_>>(), [1, 3]);
+        let rows = parse_csv_rows("s.csv", b"title,type\na,bug\nb,epic\n").unwrap();
+        assert_eq!(rows.iter().map(|r| r.line).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]
@@ -953,5 +1009,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(e, "file --from: row 3: priority \"Z\" is not A, B or C");
+    }
+
+    #[test]
+    fn a_placement_error_names_the_row_its_parser_gave() {
+        let _env_read = crate::test_env_read_lock();
+        let defaults = Defaults {
+            project: Some("../demo".to_string()),
+            ..Defaults::default()
+        };
+        for rows in [
+            parse_csv_rows("s.csv", b"title\nGlaze the pots\n").unwrap(),
+            parse_jsonl("\n{\"title\":\"Glaze the pots\"}\n").unwrap(),
+        ] {
+            let e = place_rows(&rows, &defaults, false, None)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                "file --from: row 2: project: pass -p demo, not -p ../demo"
+            );
+        }
     }
 }

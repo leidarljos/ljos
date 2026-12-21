@@ -173,7 +173,7 @@ fn check(pack: &str) {
     let sat_said = text_of(&sat);
     assert!(
         sat_said.contains(
-            "claim graph did not answer; the claim is in the tracker and reconciles later"
+            "claim graph did not answer; the claim is saved in the tracker, so there is nothing to run again"
         ),
         "{sat_said}"
     );

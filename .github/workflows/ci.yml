@@ -69,6 +69,16 @@ jobs:
           python -m pip install --disable-pip-version-check -q 'towncrier==26.9.0'
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           towncrier build --draft --version "$version"
+      # Fragments fill at 70 columns and the draft at 72. Snapper then
+      # leaves every link line and indented line as it is. The samples in
+      # the script cover sublists and ordered lists.
+      - name: Changelog keeps the snapper wrap
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q 'snapper-fmt==0.12.0'
+          python3 scripts/changelog-wrap-check.py
       # A patch cannot carry a feature or a removal, and a change has
       # at most one entry. See CONTRIBUTING.md, Changelog entries.
       - name: Changelog matches the version bump
@@ -106,10 +116,15 @@ jobs:
           SHA: ${{ github.sha }}
         run: scripts/identity-history.sh "$SHA"
   test:
-    name: cargo test
+    name: cargo test (${{ matrix.shard }})
     if: github.ref_type != 'tag'
     # CPU runner. The packset binary is built on its own; packset-embed is not.
     runs-on: ubuntu-24.04
+    # Keep going after one shard fails so the others still report.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lib, runner, rest]
     # Line tables keep file:line backtraces and drop the full DWARF that
     # filled the disk while linking test binaries (runs 41463392955 and
     # 41475421230).
@@ -171,6 +186,10 @@ jobs:
           command -v age-keygen
       - name: Sourcing sibling-tools puts the pins on PATH
         run: bash scripts/sibling-source-check.sh "${{ runner.temp }}/sibling-bin"
+      - name: Shard script tests
+        run: scripts/test-shard-test.sh
+      - name: Shard coverage
+        run: scripts/test-shard.sh --check
       # A test that runs git in this checkout writes its .git/config, and
       # the next commit here runs hooks from a temp home that is gone.
       # Without --no-fail-fast one failing lib test stopped cargo before
@@ -178,12 +197,13 @@ jobs:
       # A missing age-keygen, emacs, packsetd or vissue skips unless this is set,
       # so this job cannot pass a test that did not run.
       - name: Workspace tests
+        id: tests
         env:
           LJOS_TEST_REQUIRE_TOOLS: "1"
         run: |
           set -euo pipefail
           git config --local --list > "${{ runner.temp }}/git-config-before"
-          cargo test --workspace --no-fail-fast
+          scripts/test-shard.sh "${{ matrix.shard }}"
           # .gitignore hides seat state a test leaves in a crate, so git
           # status would not show it.
           stray=$(find crates -mindepth 2 -maxdepth 2 -name ljos)
@@ -193,7 +213,10 @@ jobs:
           fi
           git config --local --list > "${{ runner.temp }}/git-config-after"
           diff -u "${{ runner.temp }}/git-config-before" "${{ runner.temp }}/git-config-after"
+      # Run after a passing or a failing Workspace tests step, and not
+      # when that step was skipped or the job was cancelled.
       - name: MCP tool list size
+        if: ${{ matrix.shard == 'rest' && !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           set -euo pipefail
           python3 -m venv "${{ runner.temp }}/tok"
@@ -203,14 +226,17 @@ jobs:
       # the two-agents how-to. A committed block that was typed by hand, or
       # that a command no longer prints, fails the diff.
       - name: Doc samples
+        if: ${{ success() && matrix.shard == 'rest' }}
         run: |
           set -euo pipefail
           python3 docs/scripts/gen_samples.py
           git diff --exit-code
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ success() && matrix.shard == 'rest' }}
         with:
           python-version: "3.12"
       - name: Doc export builds under Sphinx -W
+        if: ${{ success() && matrix.shard == 'rest' }}
         env:
           CHECK_DOCS_EXPORT_REQUIRED: "1"
           PYTHONDONTWRITEBYTECODE: "1"
@@ -219,6 +245,23 @@ jobs:
           sudo apt-get install -y --no-install-recommends pandoc
           python3 -m pip install -q -r docs/requirements.txt
           bash docs/scripts/check_docs_export.sh
+
+  # Matrix checks are named per shard. This is the single check named
+  # cargo test, and it fails unless every shard passed. A tag push
+  # skips the test job, so this job skips too.
+  cargo-test:
+    name: cargo test
+    needs: test
+    if: ${{ always() && github.ref_type != 'tag' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every shard passed
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            printf 'cargo test shards finished as %s\n' "${{ needs.test.result }}" >&2
+            exit 1
+          fi
 
   # A push that passed the tests keeps a bookworm build for fourteen days.
   # The cargo line is the linux line from release.yml. Debian 12 is the

@@ -21,6 +21,12 @@
 //! query terms, is added to the page by `ensure_matches`, and then it
 //! competes on that coverage.
 //!
+//! A notes match covers every query word in one body, one logbook entry,
+//! or one drawer, or in the title plus that unit. Words scattered across
+//! separate notes do not. Coverage of that row reads the title plus that
+//! one unit. A notes-band ticket from another seat ranks behind this
+//! seat's rows and behind a memory or a title match.
+//!
 //! The seat's own project is the one `LJOS_PROJECT`, the checkout or
 //! `vissue identity` names, and the repo it runs in. That project and a
 //! project the query names are nearest, then a project the seat's facts
@@ -44,7 +50,9 @@
 //! this seat's. The one local case is a tracker whose `seats` roster names
 //! only this seat. An empty roster is not that case: any seat may write.
 
-use crate::word_rank::{Cover, Have, QueryTerms, TermBag};
+#[cfg(test)]
+use crate::word_rank::Have;
+use crate::word_rank::{Cover, QueryTerms, TermBag};
 use packset_client::Hit;
 use std::collections::{BTreeMap, BTreeSet};
 use vissue_core::views::IssueRec;
@@ -312,6 +320,9 @@ struct Ticket<'r> {
     full: bool,
     /// The query names the ticket's project.
     named: bool,
+    /// Title plus the body, logbook entry, or drawer that covers the most
+    /// query words. A notes-band row is scored from this text.
+    best: String,
 }
 
 impl Ticket<'_> {
@@ -350,12 +361,15 @@ fn read_tickets<'r>(records: &'r [IssueRec], query: &str) -> Vec<Ticket<'r>> {
             let named = *named
                 .entry(project)
                 .or_insert_with(|| QueryTerms::of(project).any_in(&query_bag));
+            let title = rec.heading.title.trim();
+            let (notes_hit, best) = notes_unit(&asked, title, &rec.heading, &mut blob);
             blob.clear();
-            blob.read(rec.heading.title.trim());
+            blob.read(title);
             each_note(&rec.heading, |text| blob.read(text));
             let band = title_bag
                 .as_ref()
-                .and_then(|bag| band_with(&asked, rec.heading.title.trim(), bag, &blob));
+                .and_then(|bag| band_title(&asked, title, bag))
+                .or_else(|| notes_hit.then_some(Band::Notes));
             let mut cover = 0;
             let mut generic = true;
             for (hit, generic_term) in asked.terms.hits(&blob).zip(&asked.generic) {
@@ -372,6 +386,7 @@ fn read_tickets<'r>(records: &'r [IssueRec], query: &str) -> Vec<Ticket<'r>> {
                 generic: cover > 0 && generic,
                 full: total > 0 && cover == total,
                 named,
+                best,
             }
         })
         .collect()
@@ -903,11 +918,15 @@ fn covered_in(query: &QueryTerms, text: &str) -> Vec<String> {
     query.covered(&cover)
 }
 
-/// Query terms one row covers. A ticket reads its title, body and notes.
-/// A memory reads its text.
+/// Query terms one row covers. A memory reads its text. A ticket reads its
+/// title, body and notes, except a notes-band ticket, which reads the title
+/// plus the one unit that covers the most query words.
 fn hit_terms(query: &QueryTerms, hit: &Hit, index: &BTreeMap<&str, &Ticket<'_>>) -> Vec<String> {
     if is_ticket_hit(hit) {
         if let Some(ticket) = hit.id.as_deref().and_then(|id| index.get(id).copied()) {
+            if ticket.band == Some(Band::Notes) {
+                return covered_in(query, &ticket.best);
+            }
             return covered_in(query, &match_text(ticket.rec));
         }
     }
@@ -965,7 +984,8 @@ fn coverage_by_id(
 /// Exact and near titles stay first. That lead is ordered by project only,
 /// so the equal-coverage keys apply to every other row. When the tracker
 /// orders the page, every other row is ordered by coverage, the sum of
-/// page-local `word_rank::idf` of the query terms it covers. On equal
+/// page-local `word_rank::idf` of the query terms it covers. Foreign notes-band
+/// tickets sort behind those rows. On equal
 /// coverage this seat's rows come first, then a newer filing, claim, or
 /// note from this seat, then a nearer project, then the earlier order.
 /// Owned rows are sorted by weight, recency, then id before that stable
@@ -1108,9 +1128,24 @@ fn place_rows(
     for hit in weighed.far {
         tail.push((2, hit));
     }
+    // A notes-band ticket from another seat stays behind this seat's rows
+    // and behind a memory or a title match. Coverage of one note does not
+    // put it ahead of those rows.
+    let foreign_notes = |hit: &Hit| -> bool {
+        let Some(id) = hit.id.as_deref() else {
+            return false;
+        };
+        let Some(ticket) = index.get(id).copied() else {
+            return false;
+        };
+        ticket.band == Some(Band::Notes)
+            && is_ticket_hit(hit)
+            && crate::other_seat(&hit.entities, mine).is_some()
+    };
     tail.sort_by(|left, right| {
-        weight(&right.1)
-            .total_cmp(&weight(&left.1))
+        u8::from(foreign_notes(&left.1))
+            .cmp(&u8::from(foreign_notes(&right.1)))
+            .then_with(|| weight(&right.1).total_cmp(&weight(&left.1)))
             .then_with(|| left.0.cmp(&right.0))
             .then_with(|| recency(&right.1).cmp(&recency(&left.1)))
     });
@@ -1131,9 +1166,9 @@ fn band(query: &str, title: &str, notes: &str, corpus: &[&str]) -> Option<Band> 
     band_with(&asked, title, &TermBag::of(title), &blob)
 }
 
-/// `title` is trimmed. `title_bag` is its terms, and `blob` is the terms
-/// of the title, body and notes.
-fn band_with(asked: &Asked, title: &str, title_bag: &TermBag, blob: &impl Have) -> Option<Band> {
+/// `title` is trimmed. `title_bag` is its terms. Exact, near and title
+/// bands read the title only.
+fn band_title(asked: &Asked, title: &str, title_bag: &TermBag) -> Option<Band> {
     if asked.text.is_empty() || title.is_empty() {
         return None;
     }
@@ -1162,8 +1197,61 @@ fn band_with(asked: &Asked, title: &str, title_bag: &TermBag, blob: &impl Have) 
     } else {
         false
     };
-    if title_hit {
-        return Some(Band::Title);
+    title_hit.then_some(Band::Title)
+}
+
+/// Whether every query word sits in one body, logbook entry, or drawer,
+/// or in the title plus that unit. The text is the title plus the unit
+/// that covers the most query words.
+fn notes_unit(
+    asked: &Asked,
+    title: &str,
+    heading: &vissue_core::IssueHeading,
+    cover: &mut Cover,
+) -> (bool, String) {
+    let mut best_n = 0usize;
+    let mut best = title.to_string();
+    let mut matched = false;
+    if asked.words.is_empty() {
+        return (false, best);
+    }
+    each_note(heading, |unit| {
+        if unit.is_empty() {
+            return;
+        }
+        cover.clear();
+        if !title.is_empty() {
+            cover.read(title);
+        }
+        cover.read(unit);
+        let n = asked
+            .word_terms
+            .iter()
+            .filter(|terms| terms.any_in(cover))
+            .count();
+        if n > best_n {
+            best_n = n;
+            best = if title.is_empty() {
+                unit.to_string()
+            } else {
+                format!("{title}\n{unit}")
+            };
+        }
+        matched |= n == asked.words.len();
+    });
+    (matched, best)
+}
+
+/// `title` is trimmed. `title_bag` is its terms, and `blob` is the terms
+/// of one text the notes band may read. The joined-note tests use this.
+/// A search reads each unit instead.
+#[cfg(test)]
+fn band_with(asked: &Asked, title: &str, title_bag: &TermBag, blob: &impl Have) -> Option<Band> {
+    if let Some(band) = band_title(asked, title, title_bag) {
+        return Some(band);
+    }
+    if asked.text.is_empty() || title.is_empty() || asked.words.is_empty() {
+        return None;
     }
     asked
         .word_terms
@@ -1284,6 +1372,39 @@ fn content_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The band `read_tickets` stores for each ticket, in tracker order, and
+/// the title plus the unit that covers the most query words. One pass
+/// builds the title corpus. The current analyzer decides, even inside a
+/// test that has selected the older one.
+#[cfg(test)]
+fn bands_of(records: &[IssueRec], query: &str) -> Vec<(String, Option<Band>, String)> {
+    crate::word_rank::without_old_terms(|| {
+        let titles: Vec<&str> = records
+            .iter()
+            .map(|rec| rec.heading.title.trim())
+            .filter(|title| !title.is_empty())
+            .collect();
+        let bags: Vec<TermBag> = titles.iter().map(|title| TermBag::of(title)).collect();
+        let corpus: Vec<&TermBag> = bags.iter().collect();
+        let asked = Asked::new(query, &corpus);
+        let queries: Vec<&QueryTerms> = std::iter::once(&asked.terms)
+            .chain(&asked.word_terms)
+            .collect();
+        let mut cover = Cover::of(&queries);
+        records
+            .iter()
+            .map(|rec| {
+                let title = rec.heading.title.trim();
+                let title_bag = TermBag::of(title);
+                let (notes_hit, best) = notes_unit(&asked, title, &rec.heading, &mut cover);
+                let band = band_title(&asked, title, &title_bag)
+                    .or_else(|| notes_hit.then_some(Band::Notes));
+                (rec.heading.id.clone(), band, best)
+            })
+            .collect()
+    })
+}
+
 fn edit_within(left: &str, right: &str, max: usize) -> bool {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();
@@ -1386,5 +1507,219 @@ mod tests {
         assert!(stamp_ord("[2026-11-16 Mon 18:30]") > stamp_ord("[2026-11-01 Sun 09:00]"));
         assert_eq!(stamp_ord("not a stamp"), 0);
         assert_eq!(stamp_ord(""), 0);
+    }
+
+    fn filed(id: &str, title: &str, body: &str, notes: &[&str]) -> vissue_core::views::IssueRec {
+        use std::path::PathBuf;
+        use vissue_core::views::IssueRec;
+        use vissue_core::{IssueHeading, LogEntry};
+        let logbook = notes
+            .iter()
+            .enumerate()
+            .map(|(index, text)| LogEntry {
+                timestamp: format!("[2026-11-0{} Sun 09:00]", index + 1),
+                from_state: None,
+                to_state: None,
+                note: Some((*text).to_string()),
+                raw: None,
+            })
+            .collect();
+        IssueRec {
+            project: "ljos".to_string(),
+            heading: IssueHeading {
+                id: id.to_string(),
+                title: title.to_string(),
+                state: "TODO".to_string(),
+                priority: 'B',
+                properties: std::collections::BTreeMap::new(),
+                org_tags: Vec::new(),
+                statistics: None,
+                property_order: Vec::new(),
+                extra_drawers: Vec::new(),
+                body: body.to_string(),
+                logbook,
+                line_start: 0,
+                line_end: 0,
+            },
+            path: PathBuf::from("/srv/tracker/ljos/issues.org"),
+            tag_settings: vissue_core::org::TagSettings::default(),
+        }
+    }
+
+    fn band_of(records: &[vissue_core::views::IssueRec], query: &str, id: &str) -> Option<Band> {
+        super::read_tickets(records, query)
+            .into_iter()
+            .find(|ticket| ticket.rec.heading.id == id)
+            .and_then(|ticket| ticket.band)
+    }
+
+    #[test]
+    fn notes_band_needs_every_word_in_one_unit() {
+        let _env_read = crate::test_env_read_lock();
+        let scattered = filed(
+            "scattered",
+            "Quarterly planning",
+            "",
+            &[
+                "relayed the draft",
+                "approval is pending",
+                "tag the release",
+            ],
+        );
+        assert_ne!(
+            band_of(&[scattered], "relayed approval tag", "scattered"),
+            Some(Band::Notes)
+        );
+        let one_note = filed(
+            "one-note",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln"],
+        );
+        assert_eq!(
+            band_of(&[one_note], "relayed approval tag", "one-note"),
+            Some(Band::Notes)
+        );
+        let body = filed(
+            "in-body",
+            "Quarterly planning",
+            "relayed approval tag for the kiln",
+            &[],
+        );
+        assert_eq!(
+            band_of(&[body], "relayed approval tag", "in-body"),
+            Some(Band::Notes)
+        );
+        let with_title = filed(
+            "with-title",
+            "Update the checklist",
+            "",
+            &["relayed approval landed"],
+        );
+        assert_eq!(
+            band_of(&[with_title], "update relayed approval", "with-title"),
+            Some(Band::Notes)
+        );
+        let split = filed(
+            "split",
+            "Update the checklist",
+            "",
+            &["relayed the draft", "approval landed"],
+        );
+        assert_ne!(
+            band_of(&[split], "update relayed approval", "split"),
+            Some(Band::Notes)
+        );
+    }
+
+    #[test]
+    fn a_foreign_notes_ticket_does_not_outrank_this_seat() {
+        let _env_read = crate::test_env_read_lock();
+        let own = filed("own-1", "Relayed approval checklist", "", &["filed by ada"]);
+        let mut foreign = filed(
+            "foreign-1",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln", "filed by bao"],
+        );
+        foreign.project = "kiln".to_string();
+        let records = [own, foreign];
+        let mut hits = vec![packset_client::Hit {
+            id: Some("mem".to_string()),
+            text: "relayed approval for the seat".to_string(),
+            score: 0.5,
+            kind: "lesson".to_string(),
+            ts: None,
+            entities: Vec::new(),
+            ballots: None,
+            of: None,
+            rerank_score: None,
+            labels: Vec::new(),
+        }];
+        super::merge_records(&mut hits, "relayed approval tag", &records, || {
+            super::Here {
+                mine: "ada".to_string(),
+                cwd: None,
+                roster: vec!["ada".to_string(), "bao".to_string()],
+                home: Vec::new(),
+            }
+        });
+        let at = |id: &str| {
+            hits.iter()
+                .position(|hit| hit.id.as_deref() == Some(id))
+                .expect(id)
+        };
+        assert!(at("mem") < at("foreign-1"), "{hits:?}");
+        assert!(at("own-1") < at("foreign-1"), "{hits:?}");
+        assert_eq!(
+            band_of(&records, "relayed approval tag", "foreign-1"),
+            Some(Band::Notes)
+        );
+    }
+
+    /// A notes-band ticket whose logbook names no seat is ordered by weight.
+    /// It is not another seat's row. The same words with `filed by bao` are.
+    #[test]
+    fn a_notes_ticket_with_no_seat_is_not_foreign() {
+        let _env_read = crate::test_env_read_lock();
+        let seatless = filed(
+            "seatless",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln"],
+        );
+        let mut bao = filed(
+            "bao-notes",
+            "Quarterly planning",
+            "",
+            &["relayed approval tag for the kiln", "filed by bao"],
+        );
+        bao.project = "kiln".to_string();
+        let records = [seatless, bao];
+        let mut hits = vec![packset_client::Hit {
+            id: Some("mem".to_string()),
+            text: "relayed approval for the seat".to_string(),
+            score: 0.5,
+            kind: "lesson".to_string(),
+            ts: None,
+            entities: Vec::new(),
+            ballots: None,
+            of: None,
+            rerank_score: None,
+            labels: Vec::new(),
+        }];
+        super::merge_records(&mut hits, "relayed approval tag", &records, || {
+            super::Here {
+                mine: "ada".to_string(),
+                cwd: None,
+                roster: vec!["ada".to_string(), "bao".to_string()],
+                home: Vec::new(),
+            }
+        });
+        let at = |id: &str| {
+            hits.iter()
+                .position(|hit| hit.id.as_deref() == Some(id))
+                .expect(id)
+        };
+        assert_eq!(
+            band_of(&records, "relayed approval tag", "seatless"),
+            Some(Band::Notes)
+        );
+        assert_eq!(
+            band_of(&records, "relayed approval tag", "bao-notes"),
+            Some(Band::Notes)
+        );
+        assert!(
+            at("seatless") < at("mem"),
+            "a notes ticket that names no seat was pushed behind the memory: {hits:?}"
+        );
+        assert!(
+            at("mem") < at("bao-notes"),
+            "a notes ticket that names bao was not behind the memory: {hits:?}"
+        );
+        assert!(
+            at("seatless") < at("bao-notes"),
+            "the seatless notes ticket did not stay ahead of bao: {hits:?}"
+        );
     }
 }

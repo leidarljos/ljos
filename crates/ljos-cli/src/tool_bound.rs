@@ -88,6 +88,11 @@ struct State {
     /// When `HOLD_LIMIT` ends first, the read falls through to the clock.
     #[cfg(test)]
     hold_after: AtomicUsize,
+    /// Set by [`Ticket::expire_once_file`].
+    /// Once this file exists, a `remaining` read expires the bound and
+    /// reads zero. Reads before it exists keep the clock.
+    #[cfg(test)]
+    expire_file: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn fresh(deadline: Instant, stage: String) -> Arc<State> {
@@ -104,6 +109,8 @@ fn fresh(deadline: Instant, stage: String) -> Arc<State> {
         reads: AtomicUsize::new(0),
         #[cfg(test)]
         hold_after: AtomicUsize::new(0),
+        #[cfg(test)]
+        expire_file: Mutex::new(None),
     })
 }
 
@@ -154,6 +161,17 @@ impl Ticket {
     pub(crate) fn hold_after(&self, nth: usize) {
         self.0.hold_after.store(nth, Ordering::Release);
     }
+
+    /// Once `path` exists, the next `remaining` read expires the bound, so
+    /// it and every later read return zero.
+    /// A read before then keeps the clock, however many reads came first.
+    /// A child can write `path` as it starts.
+    /// The bound then expires after the spawn.
+    /// No count of earlier reads matters, and no thread has to see the file
+    /// in time.
+    pub(crate) fn expire_once_file(&self, path: &std::path::Path) {
+        *locked(&self.0.expire_file) = Some(path.to_path_buf());
+    }
 }
 
 fn bind_thread(state: Arc<State>) -> ThreadGuard {
@@ -177,20 +195,55 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// How long a tool call may run.
 #[must_use]
 pub fn budget() -> Duration {
-    if let Some(ms) = positive("LJOS_MCP_TIMEOUT_MS") {
-        return Duration::from_millis(ms);
-    }
-    if let Some(secs) = positive("LJOS_MCP_TIMEOUT") {
-        return Duration::from_secs(secs);
-    }
-    DEFAULT
+    timeout_span(
+        std::env::var("LJOS_MCP_TIMEOUT_MS").ok().as_deref(),
+        std::env::var("LJOS_MCP_TIMEOUT").ok().as_deref(),
+    )
+    .1
 }
 
-fn positive(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|n| *n > 0)
+/// `LJOS_MCP_TIMEOUT_MS`, else `LJOS_MCP_TIMEOUT`, else [`DEFAULT`].
+/// Zero and other text are skipped. A positive millisecond value wins.
+#[must_use]
+pub(crate) fn timeout_span(
+    raw_ms: Option<&str>,
+    raw_secs: Option<&str>,
+) -> (crate::Counted, Duration) {
+    if let Some(ms) = raw_ms.and_then(crate::positive_text) {
+        return (crate::Counted::Used(ms), Duration::from_millis(ms));
+    }
+    if let Some(secs) = raw_secs.and_then(crate::positive_text) {
+        return (crate::Counted::Used(secs), Duration::from_secs(secs));
+    }
+    (crate::Counted::Ignored(0), DEFAULT)
+}
+
+/// How `LJOS_MCP_TIMEOUT_MS` was read, given the seconds variable in the
+/// process environment.
+#[must_use]
+pub(crate) fn timeout_ms_read(raw: &str) -> (crate::Counted, Duration) {
+    let secs = std::env::var("LJOS_MCP_TIMEOUT").ok();
+    let (_, span) = timeout_span(Some(raw), secs.as_deref());
+    if crate::positive_text(raw).is_some() {
+        (crate::Counted::Used(0), span)
+    } else {
+        (crate::Counted::Ignored(0), span)
+    }
+}
+
+/// How `LJOS_MCP_TIMEOUT` was read, given the millisecond variable in the
+/// process environment. A positive millisecond value wins, so this text
+/// is ignored even when it is a positive number of seconds.
+#[must_use]
+pub(crate) fn timeout_secs_read(raw: &str) -> (crate::Counted, Duration) {
+    let ms = std::env::var("LJOS_MCP_TIMEOUT_MS").ok();
+    let ms_wins = ms.as_deref().and_then(crate::positive_text).is_some();
+    let (_, span) = timeout_span(ms.as_deref(), Some(raw));
+    if crate::positive_text(raw).is_some() && !ms_wins {
+        (crate::Counted::Used(0), span)
+    } else {
+        (crate::Counted::Ignored(0), span)
+    }
 }
 
 /// Whether this task or thread is inside a tool call's bound.
@@ -386,12 +439,19 @@ impl Drop for HoldDrive {
 }
 
 /// Returns `Some(Duration::ZERO)` when a test has expired this bound.
+/// Once the `expire_once_file` file exists, a read expires it first.
 /// A `hold_after` of `0` keeps the clock.
 /// A counted read from `hold_after` on waits in `hold_until` first.
 /// Returns `None` to keep the clock.
 #[cfg(test)]
 fn forced_remaining() -> Option<Duration> {
     let state = current()?;
+    let file_spent = locked(&state.expire_file)
+        .as_deref()
+        .is_some_and(std::path::Path::is_file);
+    if file_spent {
+        state.expired.store(true, Ordering::Release);
+    }
     if state.expired.load(Ordering::Acquire) {
         return Some(Duration::ZERO);
     }
@@ -565,9 +625,13 @@ pub async fn blocking<T: Send + 'static>(
 ) -> Result<T, tokio::task::JoinError> {
     let ticket = ticket();
     let seat = crate::call_seat_now();
+    let conversation = crate::call_conversation_now();
+    let (session, agent) = crate::ballot_sig::call_session_snapshot();
     tokio::task::spawn_blocking(move || {
         let _guard = ticket.map(Ticket::bind);
         let _seat = seat.map(crate::BoundCallSeat::enter);
+        let _conversation = conversation.map(crate::BoundCallConversation::enter);
+        let _session = crate::ballot_sig::bind_call_session(session, agent);
         f()
     })
     .await
@@ -841,6 +905,29 @@ mod tests {
         assert_eq!(reads, 3, "clock reads {reads}");
         assert_eq!(steps.as_slice(), &[Duration::from_millis(1); 3]);
         assert!(elapsed < HOLD_LIMIT, "elapsed {elapsed:?}");
+    }
+
+    /// Reads before the file exists keep the clock, however many there are.
+    /// The `attempt_limit` read before a spawn is one of them.
+    /// Once the file exists, each read returns zero with no hold.
+    #[test]
+    fn a_file_expiry_reads_zero_only_once_the_file_exists() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let _bound = arm(Duration::from_secs(30));
+        ticket().expect("armed").expire_once_file(&marker);
+        for _ in 0..8 {
+            let left = remaining().expect("clock");
+            assert!(left > Duration::from_secs(20), "clock {left:?}");
+        }
+        crate::write_file(&marker, b"").unwrap();
+        let drive = HoldDrive::arm(Instant::now());
+        assert_eq!(remaining(), Some(Duration::ZERO));
+        assert_eq!(remaining(), Some(Duration::ZERO));
+        let (reads, steps) = drive.seen();
+        assert_eq!(reads, 0, "clock reads {reads}");
+        assert!(steps.is_empty(), "hold steps {steps:?}");
     }
 
     /// `poll_sleep_with` fires `expire_after` only on an equal step count.

@@ -8,13 +8,18 @@ issue_format = "[#{issue}](https://github.com/leidarljos/ljos/pull/{issue})"
 underlines = ["", "", ""]
 # Towncrier 26.9.0 reads `ignore = []` as a list, so `build.py` sets
 # `strict=(config.ignore is not None)` and `find_fragments` raises
-# `ClickException` for a name whose category is absent from the
-# configured types. The skip set is `.gitignore`, `.gitkeep`, `.keep`,
-# `readme`, `readme.md` and `readme.rst`, matched with `fnmatch` on the
-# lower-cased name, plus each `ignore` entry. The template basename is
-# added to that set only when `config.template` is a `str`. This file
-# loads `('towncrier.templates', 'default.md')`.
+# `ClickException` for a name outside the skip set whose category is
+# absent from the configured types. `.gitkeep`, `README.md` and the
+# rest of that set are exempt. The skip set is `.gitignore`,
+# `.gitkeep`, `.keep`, `readme`, `readme.md` and `readme.rst`, matched
+# with `fnmatch` on the lower-cased name, plus each `ignore` entry. The
+# template basename is added to that set only when `config.template` is
+# a `str`. This file names `scripts/changelog-template.md`, so
+# towncrier also skips a fragment named `changelog-template.md`.
+# `scripts/changelog-check.py` adds `os.path.basename` of that path, so
+# it skips the same name. Never give a fragment that name.
 ignore = []
+template = "scripts/changelog-template.md"
 
 [[tool.towncrier.type]]
 directory = "feature"

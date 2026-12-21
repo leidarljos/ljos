@@ -6,6 +6,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/doc_text.rs"]
+mod doc_text;
+
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -57,9 +60,12 @@ fn environment_docs_name_packset_off_install_output() {
         ),
     ] {
         let text = page(rel);
-        assert!(text.contains(off), "{rel} does not name the off output");
         assert!(
-            text.contains(address),
+            doc_text::has_sentence(&text, off),
+            "{rel} does not name the off output"
+        );
+        assert!(
+            doc_text::has_sentence(&text, address),
             "{rel} does not name the writer output"
         );
     }
@@ -81,6 +87,53 @@ fn getting_started_distinguishes_open_non_plan_sittings() {
             "{rel} does not name the output after the sitting ends"
         );
     }
+}
+
+#[test]
+fn reference_docs_name_the_mail_words_in_both_places() {
+    for (rel, sentence) in [
+        (
+            "docs/orgmode/reference-commands.org",
+            "=ljos mail=, =ljos mailbox=, =ljos message= and =ljos messages= \
+             are not commands, and each names =ljos inbox= to read and =ljos send= to write.",
+        ),
+        (
+            "docs/source/reference-commands.rst",
+            "``ljos mail``, ``ljos mailbox``, ``ljos message`` and ``ljos messages`` \
+             are not commands, and each names ``ljos inbox`` to read and ``ljos send`` to write.",
+        ),
+    ] {
+        let text = page(rel);
+        let wanted = doc_text::words(sentence);
+        let paragraph = doc_text::paragraphs(&text)
+            .into_iter()
+            .find(|paragraph| paragraph.contains("A word that is not a command names the verb"))
+            .unwrap_or_else(|| panic!("{rel} has no unknown-word paragraph"));
+        assert!(
+            paragraph.contains(&wanted),
+            "{rel} unknown-word paragraph does not name the mail words"
+        );
+        let entry = entry_words(&text, "inbox [--all] [--sync [COMMIT]]")
+            .unwrap_or_else(|| panic!("{rel} has no inbox entry"));
+        assert!(
+            entry.contains(&wanted),
+            "{rel} inbox entry does not name the mail words"
+        );
+    }
+}
+
+/// The words of the command entry whose first line holds `head`.
+/// The command list has no blank lines, so its paragraph is the whole
+/// list.
+/// An entry is the line that holds `head` and the indented lines under
+/// it.
+fn entry_words(text: &str, head: &str) -> Option<String> {
+    let mut lines = text.lines().skip_while(|line| !line.contains(head));
+    let first = lines.next()?;
+    let body =
+        lines.take_while(|line| line.starts_with(char::is_whitespace) && !line.trim().is_empty());
+    let entry: Vec<&str> = std::iter::once(first).chain(body).collect();
+    Some(doc_text::words(&entry.join(" ")))
 }
 
 #[cfg(unix)]

@@ -433,3 +433,31 @@ fn a_warning_does_not_change_the_exit_of_recall_or_remember() {
     let (hook, _) = world.hook(&[]);
     assert_eq!(hook, 0, "hook failed");
 }
+
+#[test]
+fn doctor_says_when_the_row_cap_variable_is_ignored() {
+    let world = world();
+    let (_, out, err) = world.run(&["doctor"], &[("LJOS_MCP_ROW_CAP", "+300")]);
+    let text = format!("{out}{err}");
+    assert!(
+        text.contains("LJOS_MCP_ROW_CAP is +300 from LJOS_MCP_ROW_CAP; ignored, 4000 is in effect"),
+        "{text}"
+    );
+    assert!(
+        text.contains("LJOS_SEAT is saddle from LJOS_SEAT"),
+        "{text}"
+    );
+}
+
+#[test]
+fn doctor_says_when_the_row_cap_key_is_ignored() {
+    let world = world();
+    world.write_user("[mcp]\nrow_cap = -1\n");
+    let (_, out, err) = world.run(&["doctor"], &[]);
+    let text = format!("{out}{err}");
+    let needle = format!(
+        "mcp.row_cap is -1 from {}; ignored, 4000 is in effect",
+        world.user_toml().display()
+    );
+    assert!(text.contains(&needle), "{text}");
+}

@@ -178,9 +178,10 @@ fn print_assets_uses_the_release_pin_unless_latest() {
             .any(|line| line == "vissue-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"),
         "{text}"
     );
+    let (_, vissue_pin) = pinned.iter().find(|(name, _)| name == "vissue").unwrap();
+    let pinned_stem = format!("vissue-v{vissue_pin}-");
     assert!(
-        text.lines()
-            .all(|line| !line.starts_with("vissue-v0.25.0-")),
+        text.lines().all(|line| !line.starts_with(&pinned_stem)),
         "{text}"
     );
 }
@@ -1391,10 +1392,12 @@ fn install_with_no_coding_tool_leaves_a_seat_a_sitting_opens_on() {
         eprintln!("skipped: packsetd is not installed");
         return;
     }
-    let packsetd = on_path("packsetd")
-        .unwrap_or_else(|| panic!("packsetd is not on PATH; CI builds it from packset develop"));
-    let packset = on_path("packset")
-        .unwrap_or_else(|| panic!("packset is not on PATH; CI builds it from packset develop"));
+    let packsetd = on_path("packsetd").unwrap_or_else(|| {
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh")
+    });
+    let packset = on_path("packset").unwrap_or_else(|| {
+        panic!("packset is not on PATH; CI builds it with scripts/sibling-tools.sh")
+    });
     let machine = Machine::new();
     let progs = machine.root.join("progs");
     std::fs::create_dir_all(&progs).unwrap();
@@ -2544,7 +2547,7 @@ fn a_source_build_is_announced_on_one_line_per_crate() {
     assert!(
         built
             .iter()
-            .any(|line| line.contains("building vissue-cli 0.25.0 from source")),
+            .any(|line| line.contains("building vissue-cli 0.27.3 from source")),
         "{text}"
     );
     assert!(
@@ -2669,7 +2672,7 @@ fn a_bare_tag_without_a_release_does_not_start_a_source_build() {
     );
 }
 
-/// The release pin names vissue 0.25.0, and that version has a GitHub
+/// The release pin names vissue 0.27.3, and that version has a GitHub
 /// release. The script installs that archive. It does not build from
 /// source, and it does not fall back to another tag. Cargo is not started.
 #[test]
@@ -2684,9 +2687,9 @@ fn a_default_pin_installs_its_release_archive() {
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -2822,7 +2825,7 @@ exit 0
         .unwrap();
     let text = said(&out);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("vissue v0.25.0"), "{text}");
+    assert!(text.contains("vissue v0.27.3"), "{text}");
     assert!(!text.contains("has no release archive"), "{text}");
     assert!(!text.contains("from source"), "{text}");
     assert!(!cargo_log.exists(), "cargo was started:\n{text}");
@@ -3114,9 +3117,9 @@ fn from_checkout_installs_ljos_and_the_sibling_tools() {
             "packset-v0.18.2",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3294,9 +3297,9 @@ fn a_missing_attestation_is_not_a_failed_check() {
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.25.0", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.4.0", &["deedar"][..]),
-        ("claimdag-v0.8.0", &["claimdag"][..]),
+        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
+        ("deedar-v0.8.1", &["deedar"][..]),
+        ("claimdag-v0.10.0", &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3435,7 +3438,7 @@ exit 1
         "{text}"
     );
     assert!(
-        text.contains("deedar-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"),
+        text.contains("deedar-v0.8.1-x86_64-unknown-linux-gnu.tar.gz"),
         "{text}"
     );
     assert!(

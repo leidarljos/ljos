@@ -6,7 +6,10 @@
 //! [`SearchCall`] on a thread starts a fresh deadline when it begins and
 //! clears it on drop.
 //! A guard inside it shares the outer deadline. A read outside any guard
-//! gets a whole [`call_deadline::timeout`] and keeps none of it.
+//! gets a whole [`call_deadline::timeout`] and keeps none of it, unless a
+//! tool call's bound is already armed. That bound is shorter, and the
+//! search waits have to share it. A blocking worker that only watched
+//! [`call_deadline::timeout`] would stay busy after the tool had timed out.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -69,11 +72,25 @@ impl Drop for SearchCall {
 
 /// Time left on this call's deadline, counted from where the outermost
 /// [`SearchCall`] began, so the reads before a search spend it too.
+///
+/// An armed [`crate::tool_bound`] caps the result. The search sleeps and
+/// the busy retries read this, so a tool call that has already spent its
+/// budget does not keep a blocking worker for the whole call timeout.
 pub(crate) fn left() -> Duration {
-    match DEADLINE.with(Cell::get) {
+    let own = match DEADLINE.with(Cell::get) {
         Some(deadline) => deadline.saturating_duration_since(Instant::now()),
         None => call_deadline::timeout(),
+    };
+    match crate::tool_bound::remaining() {
+        Some(bound) => own.min(bound),
+        None => own,
     }
+}
+
+/// The next busy-retry pause: what [`wait_budget`] still has, and no more
+/// than [`left`].
+pub(crate) fn retry_slice(wait_budget: Duration, elapsed: Duration) -> Duration {
+    wait_budget.saturating_sub(elapsed).min(left())
 }
 
 /// How deep the guards nested on this thread since [`forget_deepest`].
@@ -189,6 +206,53 @@ mod tests {
         let whole = left();
         assert!(!armed(), "a read outside a guard arms nothing");
         assert!(whole >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_tool_bound_caps_the_search_deadline() {
+        let _env_read = crate::test_env_read_lock();
+        crate::tool_bound::disarm();
+        let _bound = crate::tool_bound::arm(Duration::from_millis(40));
+        let _call = SearchCall::enter();
+        let left = left();
+        assert!(
+            left <= Duration::from_millis(40),
+            "search deadline {left:?} outlives the tool bound"
+        );
+        assert!(left < call_deadline::timeout());
+        let slice = retry_slice(Duration::from_secs(30), Duration::ZERO);
+        assert!(
+            slice <= Duration::from_millis(40),
+            "busy retry {slice:?} outlives the tool bound"
+        );
+    }
+
+    #[test]
+    fn a_tool_bound_caps_a_read_that_stores_no_search_deadline() {
+        let _env_read = crate::test_env_read_lock();
+        crate::tool_bound::disarm();
+        let _bound = crate::tool_bound::arm(Duration::from_millis(40));
+        assert!(!armed(), "the read stores no search deadline");
+        let capped = left();
+        assert!(
+            capped <= Duration::from_millis(40),
+            "unscoped read {capped:?} ignored the tool bound"
+        );
+        drop(_bound);
+        assert!(!armed());
+        assert!(left() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_busy_retry_without_a_tool_bound_keeps_its_budget() {
+        let _env_read = crate::test_env_read_lock();
+        crate::tool_bound::disarm();
+        let budget = Duration::from_millis(250);
+        assert_eq!(
+            retry_slice(budget, Duration::from_millis(100)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(retry_slice(budget, budget), Duration::ZERO);
     }
 
     #[test]

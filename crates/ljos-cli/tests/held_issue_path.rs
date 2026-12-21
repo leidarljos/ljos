@@ -117,7 +117,15 @@ impl Seat {
         self.run(&[&["file"], args].concat())
     }
 
+    fn file_env(&self, args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
+        self.run_env(&[&["file"], args].concat(), extra)
+    }
+
     fn run(&self, args: &[&str]) -> std::process::Output {
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
         let home = self.dir.path().join("home");
         let path = format!(
             "{}:{}",
@@ -128,8 +136,8 @@ impl Seat {
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"
         )]
-        return Command::new(env!("CARGO_BIN_EXE_ljos"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+        cmd.args(args)
             .env_clear()
             .env("PATH", &path)
             .env("HOME", &home)
@@ -143,9 +151,11 @@ impl Seat {
             .env("LJOS_TRACKER_GIT", "off")
             .env("PACKSET_URL", "off")
             .env("LJOS_OFF", "1")
-            .current_dir(self.dir.path())
-            .output()
-            .unwrap();
+            .current_dir(self.dir.path());
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().unwrap()
     }
 
     fn creates(&self) -> Vec<String> {
@@ -288,7 +298,7 @@ fn a_held_alias_files_under_the_id_on_disk() {
     let creates = seat.creates();
     assert_eq!(creates.len(), 1, "{creates:?}");
     assert!(
-        creates[0].contains("-p hle-mm ") && creates[0].contains("--parent Software/hle-mm-yled"),
+        creates[0].contains("-p hle-mm ") && creates[0].contains("--parent=Software/hle-mm-yled"),
         "{creates:?}"
     );
 }
@@ -309,4 +319,49 @@ fn show_finds_the_legacy_id_and_the_bare_id() {
     assert!(!missed.status.success(), "{said}");
     assert!(said.contains("not found"), "{said}");
     assert!(said.contains("ljos ready"), "{said}");
+}
+
+#[test]
+fn a_missing_hold_names_the_project_the_create_receives() {
+    let seat = Seat::new("0");
+    seat.hold("gone-zzzz");
+    let out = seat.file_env(&["a ticket"], &[("LJOS_PROJECT", "Software/seatproj")]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("held issue gone-zzzz is gone; filed at the top of seatproj"),
+        "{said}"
+    );
+    assert!(!said.contains("Software/seatproj"), "{said}");
+    assert!(said.contains("project: seatproj"), "{said}");
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+    assert!(!creates[0].contains("--parent"), "{creates:?}");
+}
+
+#[test]
+fn another_tracker_names_the_project_the_create_receives() {
+    let seat = Seat::new("0");
+    let elsewhere = seat.tracker_root().join("elsewhere");
+    seat.hold_tracker("demo-bist", &elsewhere);
+    let out = seat.file_env(&["Pick a codec"], &[("LJOS_PROJECT", "seatproj/")]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("held issue demo-bist is on another tracker; filed at the top of seatproj"),
+        "{said}"
+    );
+    assert!(!said.contains("seatproj/"), "{said}");
+    assert!(said.contains("project: seatproj"), "{said}");
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("vissue create -p seatproj "),
+        "{creates:?}"
+    );
+    assert!(!creates[0].contains("--parent"), "{creates:?}");
 }

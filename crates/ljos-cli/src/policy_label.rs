@@ -172,6 +172,12 @@ mod tests {
         let label = as_policy(&err).expect("label");
         assert_eq!(label.label, "playbook-warning");
         assert!(err.to_string().contains("unknown name"), "{err}");
+        let token = crate::parse_playbook_name("tok_live_secret").unwrap_err();
+        assert!(
+            token.to_string().contains("that name is unknown"),
+            "{token}"
+        );
+        assert!(!token.to_string().contains("tok_live_secret"), "{token}");
     }
 
     #[test]

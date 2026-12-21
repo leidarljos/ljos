@@ -2009,16 +2009,117 @@ pub fn note_tool_call(runner: &Proc) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `runner` is the runner a person started, rather than a process
-/// a recorded tool call still owns. The same runner process that recorded
-/// a mark is that opener. Any other process that shares the mark's cgroup
-/// or session and is not older than the mark is the tool call. No marks
-/// means the person has not made a tool call in this runtime yet.
-fn confirm_runner(runner: &Proc) -> Result<(), String> {
-    let here = here_evidence()?;
-    let marks = tool_marks()?;
-    let chain = ancestors();
-    for mark in &marks {
+/// The unified cgroup v2 path in a `/proc/<pid>/cgroup` body.
+///
+/// A hybrid v1+v2 file has several lines. The v2 line starts with `0::`.
+/// A trailing `\r` or `\n` is not part of the path.
+fn cgroup_v2_path(raw: &str) -> Option<&str> {
+    raw.lines().find_map(|line| {
+        let path = line.strip_prefix("0::")?;
+        let path = path.trim_end_matches(['\r', '\n']);
+        Some(path)
+    })
+}
+
+/// Whether `here_cgroup` is the same cgroup as `mark_cgroup` or a cgroup v2
+/// child of it. A `/proc/<pid>/cgroup` body may be one `0::/path` line or a
+/// hybrid v1+v2 file; the unified path is the `0::` line.
+///
+/// A mark of `0::/` is the root cgroup. `"/user".strip_prefix("/")` leaves
+/// `user`, which does not start with `/`, so the root is matched on its
+/// own. A prefix that is not a path boundary (`/user` against `/user.slice`)
+/// is not a child.
+fn same_or_child_cgroup(mark_cgroup: &str, here_cgroup: &str) -> bool {
+    if mark_cgroup.is_empty() || here_cgroup.is_empty() {
+        return false;
+    }
+    if mark_cgroup == here_cgroup {
+        return true;
+    }
+    let (Some(mark_path), Some(here_path)) =
+        (cgroup_v2_path(mark_cgroup), cgroup_v2_path(here_cgroup))
+    else {
+        return false;
+    };
+    if mark_path.is_empty() || here_path.is_empty() {
+        return false;
+    }
+    if mark_path == here_path {
+        return true;
+    }
+    if mark_path == "/" {
+        return here_path.starts_with('/');
+    }
+    here_path
+        .strip_prefix(mark_path)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Processes strictly above `runner` in `chain`, or the full `chain` when
+/// `runner` itself is not listed (a unit test passing only ancestors above
+/// the runner).
+fn ancestors_above<'a>(runner: &Proc, chain: &'a [Proc]) -> &'a [Proc] {
+    let start = chain
+        .iter()
+        .position(|proc| proc.pid == runner.pid && proc.start == runner.start)
+        .map_or(0, |idx| idx + 1);
+    chain.get(start..).unwrap_or(&[])
+}
+
+/// Ancestors in `above` before the first init or subreaper.
+///
+/// Empty when that parent is the first ancestor: the runner was reparented
+/// straight onto init. Otherwise the last element is the direct child of
+/// init, the process whose start time says whether the session is a human
+/// terminal from before the tool call or a wrapper spawned with it.
+fn below_init(above: &[Proc]) -> &[Proc] {
+    let end = above
+        .iter()
+        .position(is_init_or_subreaper)
+        .unwrap_or(above.len());
+    &above[..end]
+}
+
+/// Whether `parent` is init or a non-terminal process subreaper that adopts
+/// orphaned double-forked tool-call children.
+fn is_init_or_subreaper(parent: &Proc) -> bool {
+    parent.pid == 1
+        || matches!(
+            parent.comm.as_str(),
+            "systemd" | "init" | "tini" | "dumb-init" | "catatonit" | "s6-svscan" | "docker-init"
+        )
+}
+
+/// Pure decision for [`confirm_runner`]: whether `runner` is a runner a
+/// person started rather than a process owned by a recorded tool call.
+///
+/// Refuses:
+/// 1. Any runner that descends from a marked tool-call shell (`shell_pid > 0`)
+///    or from the marked runner itself (`runner_pid > 0`), catching in-tree
+///    `setsid` and new-pty sub-runners even across cgroup migration.
+/// 2. Any younger runner sharing the mark's session id (`mark.sid == here.sid`).
+/// 3. Any younger runner in a cross-sid shared or child cgroup when the
+///    ancestor walk is truncated or does not end at pid 1, when the runner
+///    sits directly under init or a subreaper, or when that init-child
+///    started at or after the tool call. `(setsid sh -c 'claude' &)` and a
+///    nested `python3 -> sh -> claude` wrapper are that init-child. A human
+///    pane under `foot`, `tmux` or `herdr` is not: that terminal started
+///    before the mark.
+///
+/// # Errors
+///
+/// Why `runner` is still inside a recorded tool call.
+fn confirm_runner_at(
+    runner: &Proc,
+    here: &Here,
+    marks: &[ToolMark],
+    chain: &[Proc],
+) -> Result<(), String> {
+    let above = ancestors_above(runner, chain);
+    let incomplete = chain.last().is_none_or(|proc| proc.pid != 1);
+    let below = below_init(above);
+
+    for mark in marks {
         if mark.runner_pid == runner.pid && mark.runner_start == runner.start {
             continue;
         }
@@ -2032,8 +2133,33 @@ fn confirm_runner(runner: &Proc) -> Result<(), String> {
                 runner.comm, runner.pid
             ));
         }
-        let same_place = mark.sid == here.sid || mark.cgroup == here.cgroup;
-        if same_place && runner.start >= mark.at {
+        if mark.runner_pid > 0
+            && chain
+                .iter()
+                .any(|proc| proc.pid == mark.runner_pid && proc.start == mark.runner_start)
+        {
+            return Err(format!(
+                "{} (pid {}) descends from a recorded tool call",
+                runner.comm, runner.pid
+            ));
+        }
+        if mark.sid == here.sid && runner.start >= mark.at {
+            return Err(format!(
+                "{} (pid {}) shares a recorded tool call's cgroup or session and is not older than that tool call",
+                runner.comm, runner.pid
+            ));
+        }
+        // The direct child of init is the top of `below`. A start at or
+        // after the mark is a wrapper spawned with the tool call, not a
+        // terminal that was already there.
+        let reparented = match below.last() {
+            None => true,
+            Some(top) => top.start >= mark.at,
+        };
+        if same_or_child_cgroup(&mark.cgroup, &here.cgroup)
+            && runner.start >= mark.at
+            && (incomplete || reparented)
+        {
             return Err(format!(
                 "{} (pid {}) shares a recorded tool call's cgroup or session and is not older than that tool call",
                 runner.comm, runner.pid
@@ -2041,6 +2167,16 @@ fn confirm_runner(runner: &Proc) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `runner` is the runner a person started, rather than a process
+/// a recorded tool call still owns. No marks means the person has not made
+/// a tool call in this runtime yet.
+fn confirm_runner(runner: &Proc) -> Result<(), String> {
+    let here = here_evidence()?;
+    let marks = tool_marks()?;
+    let chain = ancestors();
+    confirm_runner_at(runner, &here, &marks, &chain)
 }
 
 /// The runner that spawned this `ljos hook` itself, or why none did: the
@@ -2991,6 +3127,443 @@ mod tests {
             write("group", &format!("{group}{extra}"));
             assert_eq!(read(1000), None, "{extra}");
         }
+    }
+
+    #[test]
+    fn same_or_child_cgroup_treats_the_root_as_a_parent() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(cgroup_v2_path("0::/\n"), Some("/"));
+        assert_eq!(cgroup_v2_path("0::/app.slice\n"), Some("/app.slice"));
+        assert_eq!(
+            cgroup_v2_path("0::/app.slice/sub\n"),
+            Some("/app.slice/sub")
+        );
+        assert_eq!(
+            cgroup_v2_path("12:pids:/user.slice\n0::/app.slice\n"),
+            Some("/app.slice")
+        );
+        assert_eq!(cgroup_v2_path("0::/app.slice\r\n"), Some("/app.slice"));
+        assert!(same_or_child_cgroup("0::/\n", "0::/app.slice\n"));
+        assert!(same_or_child_cgroup(
+            "0::/app.slice\n",
+            "0::/app.slice/sub\n"
+        ));
+        assert!(same_or_child_cgroup(
+            "12:pids:/user.slice\n0::/app.slice\n",
+            "0::/app.slice/sub\n"
+        ));
+        assert!(same_or_child_cgroup(
+            "12:pids:/user.slice\n0::/app.slice\n",
+            "0::/app.slice\n"
+        ));
+        assert!(!same_or_child_cgroup(
+            "0::/app.slice\n",
+            "0::/other.slice\n"
+        ));
+        assert!(!same_or_child_cgroup(
+            "12:pids:/user.slice\n0::/app.slice\n",
+            "12:pids:/user.slice\n"
+        ));
+        assert!(same_or_child_cgroup("0::/", "0::/"));
+        assert!(same_or_child_cgroup(
+            "0::/",
+            "0::/user.slice/user-1000.slice/app.slice/foot-server.service"
+        ));
+        assert!(!same_or_child_cgroup("0::/", "0::"));
+        assert!(same_or_child_cgroup("0::/app.slice", "0::/app.slice"));
+        assert!(same_or_child_cgroup(
+            "0::/app.slice",
+            "0::/app.slice/foot-server.service"
+        ));
+        assert!(!same_or_child_cgroup("0::/user", "0::/user.slice"));
+        assert!(!same_or_child_cgroup("0::/app.slice", "0::/other.slice"));
+        assert!(!same_or_child_cgroup("", "0::/app.slice"));
+        assert!(!same_or_child_cgroup("0::/app.slice", ""));
+        assert!(!same_or_child_cgroup(
+            "1:name=systemd:/app",
+            "1:name=systemd:/app/child"
+        ));
+        assert!(same_or_child_cgroup(
+            "1:name=systemd:/app",
+            "1:name=systemd:/app"
+        ));
+    }
+
+    #[test]
+    fn confirm_runner_at_allows_separate_human_pane_in_shared_terminal_cgroup() {
+        let _env_read = crate::test_env_read_lock();
+        let foot_cg = concat!(
+            "0::/user.slice/user-1000.slice/user@1000.service/",
+            "app.slice/foot-server.service"
+        );
+        let mark = ToolMark {
+            sid: 34_809,
+            at: 1_000,
+            runner_pid: 34_820,
+            runner_start: 900,
+            shell_pid: 0,
+            shell_start: 0,
+            cgroup: foot_cg.into(),
+        };
+        let runner_b = Proc {
+            pid: 2_195_479,
+            start: 5_000,
+            comm: "node".into(),
+        };
+        let here_b = Here {
+            sid: 2_195_478,
+            cgroup: foot_cg.into(),
+        };
+        // Pane opened before or after the mark: parent is a shell, then
+        // herdr, foot, and init. A shared terminal cgroup is not the tool call.
+        let chain_old_shell = vec![
+            runner_b.clone(),
+            Proc {
+                pid: 2_195_478,
+                start: 4_999,
+                comm: "sh".into(),
+            },
+            Proc {
+                pid: 2_195_092,
+                start: 4_900,
+                comm: "grok.real".into(),
+            },
+            Proc {
+                pid: 13_564,
+                start: 100,
+                comm: "bash".into(),
+            },
+            Proc {
+                pid: 13_549,
+                start: 90,
+                comm: "herdr".into(),
+            },
+            Proc {
+                pid: 7_125,
+                start: 80,
+                comm: "foot".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        assert!(confirm_runner_at(
+            &runner_b,
+            &here_b,
+            std::slice::from_ref(&mark),
+            &chain_old_shell
+        )
+        .is_ok());
+
+        let chain_new_shell = vec![
+            runner_b.clone(),
+            Proc {
+                pid: 2_195_478,
+                start: 4_999,
+                comm: "bash".into(),
+            },
+            Proc {
+                pid: 13_549,
+                start: 90,
+                comm: "herdr".into(),
+            },
+            Proc {
+                pid: 7_125,
+                start: 80,
+                comm: "foot".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        assert!(confirm_runner_at(
+            &runner_b,
+            &here_b,
+            std::slice::from_ref(&mark),
+            &chain_new_shell
+        )
+        .is_ok());
+
+        // The direct child of init is the terminal, and it started before
+        // the mark. A shell opened later in that terminal is still a person.
+        let human = Here {
+            sid: 500,
+            cgroup: foot_cg.into(),
+        };
+        let human_runner = Proc {
+            pid: 800,
+            start: 5_000,
+            comm: "claude".into(),
+        };
+        for terminal in ["foot", "tmux", "herdr"] {
+            let chain = vec![
+                human_runner.clone(),
+                Proc {
+                    pid: 500,
+                    start: 4_900,
+                    comm: "zsh".into(),
+                },
+                Proc {
+                    pid: 40,
+                    start: 50,
+                    comm: terminal.into(),
+                },
+                Proc {
+                    pid: 1,
+                    start: 1,
+                    comm: "systemd".into(),
+                },
+            ];
+            assert!(
+                confirm_runner_at(&human_runner, &human, std::slice::from_ref(&mark), &chain)
+                    .is_ok(),
+                "{terminal} started before the mark, so this is a human pane"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_runner_at_refuses_same_sid_descendant_setsid_and_double_fork_daemon() {
+        let _env_read = crate::test_env_read_lock();
+        let foot_cg = concat!(
+            "0::/user.slice/user-1000.slice/user@1000.service/",
+            "app.slice/foot-server.service"
+        );
+        let mark = ToolMark {
+            sid: 34_809,
+            at: 1_000,
+            runner_pid: 34_820,
+            runner_start: 900,
+            shell_pid: 0,
+            shell_start: 0,
+            cgroup: foot_cg.into(),
+        };
+        let young = Proc {
+            pid: 50_000,
+            start: 2_000,
+            comm: "grok".into(),
+        };
+
+        // Same-sid younger runner is refused even with a normal bash parent.
+        let same_sid_here = Here {
+            sid: 34_809,
+            cgroup: foot_cg.into(),
+        };
+        let normal_chain = vec![
+            young.clone(),
+            Proc {
+                pid: 40_000,
+                start: 1_500,
+                comm: "bash".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        let err = confirm_runner_at(
+            &young,
+            &same_sid_here,
+            std::slice::from_ref(&mark),
+            &normal_chain,
+        )
+        .expect_err("same-sid younger runner must be refused");
+        assert!(err.contains("shares a recorded tool call"), "{err}");
+
+        // In-tree setsid child under the marked runner is refused in a new
+        // sid and a new cgroup.
+        let escaped_here = Here {
+            sid: 99_999,
+            cgroup: "0::/other.slice".into(),
+        };
+        let descendant_chain = vec![
+            young.clone(),
+            Proc {
+                pid: 45_000,
+                start: 1_200,
+                comm: "sh".into(),
+            },
+            Proc {
+                pid: 34_820,
+                start: 900,
+                comm: "claude".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        let err = confirm_runner_at(
+            &young,
+            &escaped_here,
+            std::slice::from_ref(&mark),
+            &descendant_chain,
+        )
+        .expect_err("in-tree setsid descendant of marked runner must be refused");
+        assert!(err.contains("descends from a recorded tool call"), "{err}");
+
+        // Double-forked daemon reparented to a subreaper, in the same or a
+        // child cgroup, is refused.
+        let cross_sid_same_cg = Here {
+            sid: 88_888,
+            cgroup: foot_cg.into(),
+        };
+        let child_cg_here = Here {
+            sid: 88_888,
+            cgroup: format!("{foot_cg}/sub.scope"),
+        };
+        for reparent in [
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+            Proc {
+                pid: 2_200,
+                start: 10,
+                comm: "systemd".into(),
+            },
+            Proc {
+                pid: 3_300,
+                start: 20,
+                comm: "tini".into(),
+            },
+        ] {
+            let orphan_chain = vec![young.clone(), reparent];
+            assert!(
+                confirm_runner_at(
+                    &young,
+                    &cross_sid_same_cg,
+                    std::slice::from_ref(&mark),
+                    &orphan_chain,
+                )
+                .is_err(),
+                "double-fork reparented to subreaper must be refused"
+            );
+            assert!(
+                confirm_runner_at(
+                    &young,
+                    &child_cg_here,
+                    std::slice::from_ref(&mark),
+                    &orphan_chain,
+                )
+                .is_err(),
+                "child-cgroup reparented daemon must be refused"
+            );
+        }
+
+        // Ancestor walk hitting DEPTH without pid 1 fails closed.
+        let deep_chain: Vec<Proc> = (0..DEPTH)
+            .map(|i| Proc {
+                pid: u32::try_from(60_000 + i).expect("pid fits"),
+                start: 1_500,
+                comm: "bash".into(),
+            })
+            .collect();
+        assert_eq!(deep_chain.len(), DEPTH);
+        assert!(
+            confirm_runner_at(
+                &young,
+                &cross_sid_same_cg,
+                std::slice::from_ref(&mark),
+                &deep_chain,
+            )
+            .is_err(),
+            "depth-truncated ancestor walk must fail closed"
+        );
+
+        // A short walk that never reaches pid 1 is incomplete even when it
+        // is shorter than DEPTH and the nearest parent is not init.
+        let short_chain = vec![
+            young.clone(),
+            Proc {
+                pid: 40_000,
+                start: 1_500,
+                comm: "bash".into(),
+            },
+            Proc {
+                pid: 7_125,
+                start: 80,
+                comm: "foot".into(),
+            },
+        ];
+        assert!(
+            confirm_runner_at(
+                &young,
+                &cross_sid_same_cg,
+                std::slice::from_ref(&mark),
+                &short_chain,
+            )
+            .is_err(),
+            "a walk that does not reach pid 1 must fail closed"
+        );
+
+        // `( setsid sh -c 'claude' & )`: sh is the direct child of init and
+        // started at or after the mark.
+        let wrapped_chain = vec![
+            young.clone(),
+            Proc {
+                pid: 900,
+                start: 1_500,
+                comm: "sh".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        let err = confirm_runner_at(
+            &young,
+            &cross_sid_same_cg,
+            std::slice::from_ref(&mark),
+            &wrapped_chain,
+        )
+        .expect_err("setsid wrapper under init must be refused");
+        assert!(err.contains("shares a recorded tool call"), "{err}");
+
+        // Nested `python3 -> sh -> claude`, all spawned with the tool call.
+        // The direct child of init is python3, not an older terminal.
+        let nested = vec![
+            young.clone(),
+            Proc {
+                pid: 800,
+                start: 1_800,
+                comm: "sh".into(),
+            },
+            Proc {
+                pid: 700,
+                start: 1_600,
+                comm: "python3".into(),
+            },
+            Proc {
+                pid: 1,
+                start: 1,
+                comm: "systemd".into(),
+            },
+        ];
+        let err = confirm_runner_at(
+            &young,
+            &cross_sid_same_cg,
+            std::slice::from_ref(&mark),
+            &nested,
+        )
+        .expect_err("nested wrapper under init must be refused");
+        assert!(err.contains("shares a recorded tool call"), "{err}");
+
+        // The opener itself (same runner pid and start) is always allowed.
+        let opener = Proc {
+            pid: 34_820,
+            start: 900,
+            comm: "claude".into(),
+        };
+        assert!(confirm_runner_at(&opener, &same_sid_here, &[mark], &normal_chain).is_ok());
     }
 
     /// A process younger than a recorded tool call, in that call's cgroup

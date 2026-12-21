@@ -17,6 +17,8 @@ use std::cell::Cell;
 pub enum State {
     /// It answered that it has not opened yet.
     Starting,
+    /// The encoder is warming up after start or an idle stop.
+    Warming,
     /// It is up and shed the call, or did not answer in time.
     Busy,
     /// Nothing is listening, or it closed the connection.
@@ -24,6 +26,10 @@ pub enum State {
 }
 
 pub const STARTING_LINE: &str = "Memory is starting, so these results are ranked by words. If this persists, run `ljos doctor`.";
+pub const WARMING_LINE: &str = concat!(
+    "Memory is warming up, so these results are ranked by words. ",
+    "If this persists, run `ljos doctor`.",
+);
 pub const BUSY_LINE: &str =
     "Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`.";
 pub const DOWN_LINE: &str = "Memory is not running, so these results are ranked by words. If this persists, run `ljos doctor`.";
@@ -39,6 +45,7 @@ impl State {
     pub const fn line(self) -> &'static str {
         match self {
             Self::Starting => STARTING_LINE,
+            Self::Warming => WARMING_LINE,
             Self::Busy => BUSY_LINE,
             Self::Down => DOWN_LINE,
         }
@@ -49,6 +56,7 @@ impl State {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Starting => crate::MEMORY_STARTING_REASON,
+            Self::Warming => crate::MEMORY_WARMING_REASON,
             Self::Busy => crate::MEMORY_SEARCH_BUSY_REASON,
             Self::Down => crate::WRITER_DOWN_REASON,
         }
@@ -59,6 +67,7 @@ impl State {
     pub fn of_reason(reason: &str) -> Option<Self> {
         match reason {
             crate::MEMORY_STARTING_REASON => Some(Self::Starting),
+            crate::MEMORY_WARMING_REASON => Some(Self::Warming),
             crate::MEMORY_SEARCH_BUSY_REASON | crate::WRITER_BUSY_REASON => Some(Self::Busy),
             crate::WRITER_DOWN_REASON => Some(Self::Down),
             _ => None,
@@ -78,6 +87,9 @@ pub fn of_error(err: &anyhow::Error) -> Option<State> {
     }
     if crate::is_memory_starting(err) {
         return Some(State::Starting);
+    }
+    if crate::is_encoder_warming(err) {
+        return Some(State::Warming);
     }
     // One place decides a failed handshake. Nothing listening is down,
     // the same fact as a reset. A listener that is up and slow stays
@@ -105,7 +117,7 @@ pub fn of_error(err: &anyhow::Error) -> Option<State> {
     let closed = format!("{err:#}")
         .to_ascii_lowercase()
         .contains("closed the socket");
-    if crate::pack_unreachable(err) || closed || crate::pack_down_message(err).is_some() {
+    if crate::pack_unreachable(err) || closed || crate::writer_is_down(err) {
         return Some(State::Down);
     }
     crate::pack_memory_down(err).then_some(State::Busy)
@@ -162,6 +174,7 @@ mod tests {
         assert!(!said());
         assert!(say(State::Starting));
         assert!(!say(State::Starting));
+        assert!(!say(State::Warming));
         assert!(!say(State::Busy));
         assert!(!say(State::Down));
         assert!(said());
@@ -171,7 +184,7 @@ mod tests {
     #[test]
     fn every_line_names_the_doctor_and_none_runs_over_a_line() {
         let _env_read = crate::test_env_read_lock();
-        for state in [State::Starting, State::Busy, State::Down] {
+        for state in [State::Starting, State::Warming, State::Busy, State::Down] {
             let line = state.line();
             assert!(line.contains("run `ljos doctor`"), "{line}");
             assert!(!line.contains('\n'), "{line}");

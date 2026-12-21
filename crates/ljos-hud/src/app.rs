@@ -12,8 +12,12 @@ use crate::summon::{self, SummonAction, SummonRequest, SummonServer};
 use crate::theme;
 use crate::view::{self, Pane};
 
-const HUD_W: f32 = 1100.0;
-const HUD_H: f32 = 720.0;
+/// Default window width. A missing flag and variable use this.
+pub(crate) const HUD_W: f32 = 1100.0;
+/// Default window height. A missing flag and variable use this.
+pub(crate) const HUD_H: f32 = 720.0;
+/// Default seconds between watch polls.
+pub(crate) const DEFAULT_WATCH_SECS: u64 = 2;
 
 /// First-paint inputs.
 pub struct BootOpts {
@@ -21,6 +25,12 @@ pub struct BootOpts {
     pub visible: bool,
     /// Bound summon socket, held for process lifetime.
     pub summon: Option<SummonServer>,
+    /// Window width.
+    pub width: f32,
+    /// Window height.
+    pub height: f32,
+    /// Seconds between watch polls.
+    pub watch_secs: u64,
 }
 
 /// iced messages.
@@ -69,10 +79,23 @@ pub struct HudApp {
     watch: WatchStamp,
     /// Island cue draft. Live cue is `snap.cue` after enter.
     cue: String,
+    width: f32,
+    height: f32,
+    watch_secs: u64,
+    /// A habitat load is already running. Tick must not start another.
+    load_inflight: bool,
+    /// One follow-up load. `Some(cue)` remembers the cue across the in-flight snapshot.
+    queued_load: Option<Option<String>>,
 }
 
 impl HudApp {
-    fn new(visible: bool, summon: Option<SummonServer>) -> Self {
+    fn new(
+        visible: bool,
+        summon: Option<SummonServer>,
+        width: f32,
+        height: f32,
+        watch_secs: u64,
+    ) -> Self {
         Self {
             snap: Snapshot::banner_only(String::new()),
             pane: Pane::Due,
@@ -95,16 +118,33 @@ impl HudApp {
             now_unix: unix_now(),
             watch: WatchStamp::default(),
             cue: String::new(),
+            width,
+            height,
+            watch_secs,
+            load_inflight: false,
+            queued_load: None,
         }
     }
 
     fn clamp_selected(&mut self) {
         let n = match self.pane {
             Pane::Due => self.snap.due.len(),
-            Pane::Claims => self.snap.claims.len(),
+            Pane::Claims => {
+                if self.snap.claims_ok {
+                    self.snap.claims.len()
+                } else {
+                    1
+                }
+            }
             Pane::Trust => self.snap.graph.nodes.len(),
             Pane::Island => self.snap.island.len().saturating_add(self.snap.hits.len()),
-            Pane::Deeds => self.snap.events.len().saturating_add(1),
+            Pane::Deeds => {
+                let mut n = self.snap.events.len().saturating_add(1);
+                if !self.snap.deeds_ok {
+                    n = n.saturating_add(1);
+                }
+                n
+            }
         };
         if n == 0 {
             self.selected = 0;
@@ -137,8 +177,11 @@ impl HudApp {
                 Task::none()
             }
             Message::Tick => {
-                self.now = ljos_cli::now_utc();
-                self.now_unix = unix_now();
+                let now_unix = unix_now();
+                if now_unix != self.now_unix {
+                    self.now = ljos_cli::now_utc();
+                    self.now_unix = unix_now();
+                }
                 if self
                     .tray_quit
                     .as_ref()
@@ -150,34 +193,41 @@ impl HudApp {
                 if let Some(req) = summon::try_recv() {
                     return self.on_summon(req);
                 }
-                if work_bin_mtime() != self.watch.work_mtime {
-                    return load_snap_with(self.keep_cue());
-                }
-                Task::none()
+                let changed = work_bin_mtime() != self.watch.work_mtime;
+                self.reload_if_changed(changed)
             }
             Message::Watch => {
                 let stamp = WatchStamp::read();
-                let load = self.watch.needs_load(&stamp);
-                self.watch = stamp;
-                if load {
-                    return load_snap_with(self.keep_cue());
+                let changed = self.watch.needs_load(&stamp);
+                if self.load_inflight {
+                    return self.reload_if_changed(changed);
                 }
-                Task::none()
+                self.watch = stamp;
+                if changed {
+                    self.start_load(self.keep_cue())
+                } else {
+                    Task::none()
+                }
             }
-            Message::Refresh => load_snap_with(self.keep_cue()),
+            Message::Refresh => self.start_load(self.keep_cue()),
             Message::CueChanged(s) => {
-                self.cue = s;
+                self.cue = clip_cue(s);
                 Task::none()
             }
             Message::CueActivate => {
                 let live = self.cue.trim().to_string();
                 self.snap.cue = live.clone();
-                load_snap_with(if live.is_empty() { None } else { Some(live) })
+                self.start_load(if live.is_empty() { None } else { Some(live) })
             }
             Message::Snap(snap) => {
+                let queued = self.queued_load.take();
                 self.snap = *snap;
                 self.watch = WatchStamp::read();
+                self.load_inflight = false;
                 self.clamp_selected();
+                if let Some(cue) = queued {
+                    return self.start_load(cue);
+                }
                 Task::none()
             }
             Message::ActivateRetry(attempt) => self.apply_activation(attempt),
@@ -225,6 +275,28 @@ impl HudApp {
             None
         } else {
             Some(self.snap.cue.clone())
+        }
+    }
+
+    /// Start one load. A second request while one is running is kept, not stacked.
+    fn start_load(&mut self, cue: Option<String>) -> Task<Message> {
+        if self.load_inflight {
+            self.queued_load = Some(cue);
+            return Task::none();
+        }
+        self.load_inflight = true;
+        self.queued_load = None;
+        load_snap_with(cue)
+    }
+
+    fn reload_if_changed(&mut self, changed: bool) -> Task<Message> {
+        match reload_for(self.load_inflight, self.queued_load.is_some(), changed) {
+            Reload::Idle => Task::none(),
+            Reload::Queue => {
+                self.queued_load = Some(self.keep_cue());
+                Task::none()
+            }
+            Reload::Start => self.start_load(self.keep_cue()),
         }
     }
 
@@ -295,7 +367,7 @@ impl HudApp {
 
     fn open_overlay(&mut self) -> Task<Message> {
         self.place_tries = 20;
-        let (id, open) = window::open(overlay_window());
+        let (id, open) = window::open(overlay_to_open(self));
         self.window_id = Some(id);
         self.opening = Some(id);
         open.map(|id| Message::WindowId(Some(id)))
@@ -314,7 +386,7 @@ impl HudApp {
             tasks.push(window::close(id));
         }
         self.visible = true;
-        let (id, open) = window::open(popout_window());
+        let (id, open) = window::open(popout_to_open(self));
         self.popout_id = Some(id);
         self.opening_popout = Some(id);
         tasks.push(open.map(|id| Message::WindowId(Some(id))));
@@ -412,7 +484,7 @@ impl HudApp {
                 self.selected = 0;
             }
             (_, Some("P") | Some("p")) => return self.pop_out(),
-            (_, Some("r")) => return load_snap_with(self.keep_cue()),
+            (_, Some("r")) => return self.start_load(self.keep_cue()),
             (Key::Named(Named::Escape), _) | (_, Some("q")) => return self.hide(),
             _ => {}
         }
@@ -420,21 +492,31 @@ impl HudApp {
     }
 }
 
+/// Settings `open_overlay` passes to `window::open`.
+fn overlay_to_open(app: &HudApp) -> window::Settings {
+    overlay_window(app.width, app.height)
+}
+
+/// Settings `pop_out` passes to `window::open`.
+fn popout_to_open(app: &HudApp) -> window::Settings {
+    popout_window(app.width, app.height)
+}
+
 /// The pop-out: a decorated window at the compositor's own level.
-pub fn popout_window() -> window::Settings {
+pub fn popout_window(width: f32, height: f32) -> window::Settings {
     let boot = icedtea::app::Boot::new("ljos", POPOUT_APP_ID)
         .decorations(true)
-        .size(HUD_W, HUD_H)
-        .min_size(360.0, 420.0);
+        .size(width, height)
+        .min_size(width.min(360.0), height.min(420.0));
     icedtea::app::bootstrap(&boot).window
 }
 
 /// Undecorated always-on-top overlay. Sway is told to float it over IPC.
-pub fn overlay_window() -> window::Settings {
+pub fn overlay_window(width: f32, height: f32) -> window::Settings {
     let boot = icedtea::app::Boot::new("ljos", OVERLAY_APP_ID)
         .overlay()
-        .size(HUD_W, HUD_H)
-        .min_size(360.0, 420.0);
+        .size(width, height)
+        .min_size(width.min(360.0), height.min(420.0));
     icedtea::app::bootstrap(&boot).window
 }
 
@@ -468,14 +550,51 @@ fn run_iced(opts: BootOpts) -> iced::Result {
 }
 
 fn boot(opts: BootOpts) -> (HudApp, Task<Message>) {
-    let mut app = HudApp::new(opts.visible, opts.summon);
+    let mut app = HudApp::new(
+        opts.visible,
+        opts.summon,
+        opts.width,
+        opts.height,
+        opts.watch_secs,
+    );
     app.tray_quit = crate::tray::start();
+    app.load_inflight = true;
     let open = if app.visible {
         app.open_overlay()
     } else {
         Task::none()
     };
     (app, Task::batch([open, load_snap_with(None)]))
+}
+
+/// What a habitat change does while a load may already be running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Idle,
+    Start,
+    Queue,
+}
+
+fn reload_for(inflight: bool, queued: bool, changed: bool) -> Reload {
+    if !changed {
+        Reload::Idle
+    } else if !inflight {
+        Reload::Start
+    } else if queued {
+        Reload::Idle
+    } else {
+        Reload::Queue
+    }
+}
+
+/// Island cues are a sentence, not a paste of a file.
+fn clip_cue(s: String) -> String {
+    const MAX: usize = 512;
+    if s.chars().nth(MAX).is_none() {
+        s
+    } else {
+        s.chars().take(MAX).collect()
+    }
 }
 
 fn update(app: &mut HudApp, message: Message) -> Task<Message> {
@@ -536,7 +655,17 @@ fn delayed_activate(attempt: u8) -> Task<Message> {
     )
 }
 
-fn subscription(_app: &HudApp) -> Subscription<Message> {
+/// The 50 ms frame clock stays. The watch period is the one from boot.
+fn frame_and_watch(watch_secs: u64) -> (Duration, Duration) {
+    (Duration::from_millis(50), Duration::from_secs(watch_secs))
+}
+
+/// Frame clock and watch period that `subscription` arms.
+fn subscription_periods(app: &HudApp) -> (Duration, Duration) {
+    frame_and_watch(app.watch_secs)
+}
+
+fn subscription(app: &HudApp) -> Subscription<Message> {
     let keys = event::listen_with(|event, status, id| match event {
         Event::Window(window::Event::CloseRequested) => Some(Message::Close(id)),
         Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
@@ -547,8 +676,9 @@ fn subscription(_app: &HudApp) -> Subscription<Message> {
         }
         _ => None,
     });
-    let tick = time::every(Duration::from_millis(50)).map(|_| Message::Tick);
-    let watch = time::every(Duration::from_secs(2)).map(|_| Message::Watch);
+    let (frame, watch) = subscription_periods(app);
+    let tick = time::every(frame).map(|_| Message::Tick);
+    let watch = time::every(watch).map(|_| Message::Watch);
     Subscription::batch([keys, tick, watch])
 }
 
@@ -560,7 +690,109 @@ mod tests {
 
     fn empty_app() -> HudApp {
         let _guard = crate::env_lock();
-        HudApp::new(true, None)
+        HudApp::new(true, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS)
+    }
+
+    #[test]
+    fn the_frame_clock_stays_and_the_watch_period_follows() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let (frame, watch) = frame_and_watch(DEFAULT_WATCH_SECS);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(2));
+        let (frame, watch) = frame_and_watch(9);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(9));
+    }
+
+    #[test]
+    fn window_settings_use_the_given_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let overlay = overlay_window(900.0, 600.0);
+        let popout = popout_window(320.0, 8192.0);
+        assert_eq!(overlay.size.width, 900.0);
+        assert_eq!(overlay.size.height, 600.0);
+        assert_eq!(popout.size.width, 320.0);
+        assert_eq!(popout.size.height, 8192.0);
+        let small = overlay_window(320.0, 320.0);
+        let min = small.min_size.expect("minimum size");
+        assert!(min.width <= 320.0);
+        assert!(min.height <= 320.0);
+        assert_eq!(small.size.width, 320.0);
+        assert_eq!(small.size.height, 320.0);
+    }
+
+    fn prod_fn(name: &str) -> String {
+        let src = include_str!("app.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap();
+        let marker = format!("fn {name}(");
+        let start = prod
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &prod[start..];
+        let tail = &rest[marker.len()..];
+        // A method ends at the next method in its `impl`, not at the next free function.
+        let end = ["\nfn ", "\n    fn "]
+            .iter()
+            .filter_map(|next| tail.find(next))
+            .min()
+            .map(|at| at + marker.len())
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn the_subscription_uses_the_booted_watch_period() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 9);
+        let (frame, watch) = subscription_periods(&app);
+        assert_eq!(frame, Duration::from_millis(50));
+        assert_eq!(watch, Duration::from_secs(9));
+        let body = prod_fn("subscription");
+        assert!(body.contains("subscription_periods(app)"), "{body}");
+        assert!(!body.contains("Duration::from_secs(2)"), "{body}");
+        assert!(
+            body.contains("let (frame, watch) = subscription_periods(app);"),
+            "{body}"
+        );
+        assert!(
+            body.contains("time::every(frame).map(|_| Message::Tick)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("time::every(watch).map(|_| Message::Watch)"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn open_overlay_uses_the_booted_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 4);
+        let settings = overlay_to_open(&app);
+        assert_eq!(settings.size.width, 900.0);
+        assert_eq!(settings.size.height, 600.0);
+        let body = prod_fn("open_overlay");
+        assert!(body.contains("overlay_to_open(self)"), "{body}");
+        assert!(!body.contains("HUD_W"), "{body}");
+        assert!(!body.contains("HUD_H"), "{body}");
+    }
+
+    #[test]
+    fn pop_out_uses_the_booted_size() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let app = HudApp::new(false, None, 900.0, 600.0, 4);
+        let settings = popout_to_open(&app);
+        assert_eq!(settings.size.width, 900.0);
+        assert_eq!(settings.size.height, 600.0);
+        let body = prod_fn("pop_out");
+        assert!(body.contains("popout_to_open(self)"), "{body}");
+        assert!(!body.contains("HUD_W"), "{body}");
+        assert!(!body.contains("HUD_H"), "{body}");
     }
 
     #[test]
@@ -683,7 +915,7 @@ mod tests {
             std::env::set_var("XDG_ACTIVATION_TOKEN", "tok-boot");
             std::env::set_var("DESKTOP_STARTUP_ID", "startup");
         }
-        let app = HudApp::new(true, None);
+        let app = HudApp::new(true, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS);
         assert_eq!(app.pending_activation_token.as_deref(), Some("tok-boot"));
         assert!(std::env::var("XDG_ACTIVATION_TOKEN").is_err());
         assert!(std::env::var("DESKTOP_STARTUP_ID").is_err());
@@ -699,7 +931,7 @@ mod tests {
             std::env::set_var("XDG_ACTIVATION_TOKEN", "tok-hid");
             std::env::set_var("DESKTOP_STARTUP_ID", "startup");
         }
-        let app = HudApp::new(false, None);
+        let app = HudApp::new(false, None, HUD_W, HUD_H, DEFAULT_WATCH_SECS);
         assert_eq!(app.pending_activation_token, None);
         assert!(!app.visible);
         assert!(std::env::var("XDG_ACTIVATION_TOKEN").is_err());
@@ -813,5 +1045,50 @@ mod tests {
         assert!(!prod.contains("graded("));
         assert!(!prod.contains("fire: true"));
         assert!(!prod.contains("selection_cue"));
+    }
+
+    #[test]
+    fn tick_queues_instead_of_stacking_loads() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        assert_eq!(reload_for(false, false, false), Reload::Idle);
+        assert_eq!(reload_for(false, false, true), Reload::Start);
+        assert_eq!(reload_for(true, false, true), Reload::Queue);
+        assert_eq!(reload_for(true, true, true), Reload::Idle);
+        let mut app = empty_app();
+        app.load_inflight = true;
+        app.watch.work_mtime = u128::MAX;
+        let _ = app.update(Message::Tick);
+        assert!(app.load_inflight);
+        assert!(app.queued_load.is_some());
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.queued_load.as_ref().map(Option::is_none), Some(true));
+    }
+
+    #[test]
+    fn unreadable_stores_keep_a_selectable_row() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut app = empty_app();
+        app.pane = Pane::Claims;
+        app.snap.claims_ok = false;
+        app.selected = 9;
+        app.clamp_selected();
+        assert_eq!(app.selected, 0);
+        app.pane = Pane::Deeds;
+        app.snap.deeds_ok = false;
+        app.snap.issue = "ljos-w8kb".into();
+        app.selected = 9;
+        app.clamp_selected();
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn cue_draft_is_bounded() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut app = empty_app();
+        let _ = app.update(Message::CueChanged("z".repeat(2000)));
+        assert_eq!(app.cue.chars().count(), 512);
     }
 }

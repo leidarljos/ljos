@@ -16,7 +16,7 @@ as `ljos VERB` in the shell.
 | question | store | verbs |
 |---|---|---|
 | what did the human freeze | cards | `cards` (read-only; never extract-on-write) |
-| what is the work, what blocks it, who agrees | tracker (vissue) | `file`, `file_from`, `options`, `note`, `show`, `recall`, `vote`, `consensus`, `deed`, `table`, `notes`, `show_long` |
+| what is the work, what blocks it, who agrees | tracker (vissue) | `file`, `file_from`, `options`, `note`, `show`, `recall`, `schedule`, `vote`, `consensus`, `deed`, `table`, `notes`, `show_long` |
 | what does this seat know, standing | pack (packset) | `search`, `island`, `remember`, `prefer`, `forget`, `due`, `graded` |
 | what did the work produce | deed store (deedar) | `evidence`, `current`, `deed_show`; `deedar create` |
 | which work is claimable right now | claim graph (claimdag) | `claim`, `release`, `complete` |
@@ -69,7 +69,7 @@ already has it. `ljos recall` lists those working notes apart from the
 facts, under an `unverified logbook notes` heading, each labelled by its
 agent-derived origin.
 `finish` takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
-claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`. On a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
+claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
 complete the node; a node a gone conversation of this seat has claimed
 is released under that conversation's name. `ljos_complete` completes
 such a node under that conversation's name and takes no claim. Only
@@ -177,6 +177,7 @@ sitting that gets that far.
    `recall: tracker did not answer in 2s; nothing was written`.
 13. `== timeline`. `ljos timeline ISSUE`. The last twelve dated events across the three
    stores. A sitting also lists up to eight memories that name the issue; `ljos timeline` without a sitting prints them all.
+   A `deedar` call that does not answer in 2 s adds one line after the rows, naming the stall and how many deeds were left out.
 
 A decision is handed to the panel by the sitting. An issue tagged
 `decision`, typed `decision`, or with a body line opening `Options:`
@@ -235,7 +236,7 @@ after upgrading seals each log whole once. An ljos from before chunks
 reads the base alone. `docs/design/atoms.md` has the layout.
 A repository with no `.ljos/sync.toml` is not synced, and the sitting and finish say nothing about it; only `ljos sync` names the missing file.
 That `ljos sync` by hand still pushes the tracker commits waiting in such a checkout, unless `LJOS_TRACKER_GIT` is `commit` or `off`, and then it says they were not pushed.
-The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `off` leaves the tracker alone.
+The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with the per-issue field merge, and pushes; `commit` commits the log and neither fetches nor pushes it; `log` (aliases `async`, `rfc9162`, `sidecar`) skips hot-path git commits, appends every tracker write to `.sidecar/pack` (using `stackhands/rfc9162` `rfc9162-log`, readable by `rfc9162-sidecar`), and periodically seals a C2SP checkpoint and batch-commits unflushed paths via `ljos tracker flush` (or `ljos sync`); `off` leaves the tracker alone.
 Tracker git runs with no terminal prompt, no askpass and ssh in batch mode, so a remote that wants a credential fails at once.
 A `core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH` already set still runs, and it must not prompt either.
 A push that fails stays queued for the next write and the end of the session.
@@ -273,6 +274,43 @@ A repository layer can raise it.
 The check lets a person at their own terminal through.
 `ljos cloud up` installs no git hook and sets no `core.hooksPath`, so on a
 cloud seat git runs only the hooks the repository and the login name.
+
+### Check a blocked tracker pack
+
+`ljos tracker status` reads the pack without taking the write lock.
+The `pack_writer` field in its JSON output describes
+`.sidecar/pack.lock`.
+The separate `.sidecar/ljos-pack.lock` coordinates local writers
+through an advisory lock.
+
+A present PID may still hold the pack.
+An unknown writer means the lock or its owner cannot be verified.
+Leave both kinds of lock in place.
+A PID reported as absent locally can still be active on another host
+or in a different PID namespace.
+The device and inode identify the file that was inspected.
+
+On Linux, the writer records its boot ID, PID namespace, PID,
+device, inode and file change time under the advisory lock.
+The next append or flush can recover a matching lock if the
+recorded process is gone. Each write enters the pending queue
+before the pack opens. Replay checks its receipt before appending,
+so an interruption during acknowledgement cannot duplicate it.
+
+If no matching record exists, a missing local PID is insufficient.
+Stop writers across all hosts sharing the tracker and check for
+open handles to the pack and its lock.
+Confirm the original process has exited in the right namespace.
+Recheck the PID, device, inode, owner and access modes.
+Check that the lock is a regular file with a single link.
+Any change calls for a new inspection.
+Only the operator who verified the stale file and has permission to
+remove it should move that exact lock to trash.
+Leave the pack, the advisory lock and pending files in place.
+
+Run `ljos tracker flush --no-git --no-push` to seal the pending
+writes and `ljos tracker verify` to check the log and checkpoint.
+Resume writers only when verification succeeds.
 
 ## During the work
 
@@ -437,7 +475,9 @@ cloud seat git runs only the hooks the repository and the login name.
   A name that `vissue.toml` does not list can vote. A ballot with no
   session id is still recorded. The drawer row is written with the ballot.
   Another key is refused with `will not re-sign`. A mismatched pin stops
-  before a signature note (`the signature was not written`). The count
+  before a signature note. The note or ballot that already landed stays
+  unsigned: the output names the machine, the seat and the pin row, and
+  the pin file is left unchanged. The count
   reads the drawer row. A later ballot by the
   same name replaces the earlier one. Omit `--used` and the ballot records
   `none`. A close of a decision needs two counted ballots.
@@ -492,7 +532,10 @@ cloud seat git runs only the hooks the repository and the login name.
   nothing else: `ljos note` the open ticket with what is done and left,
   `ljos file` each item left, `ljos note` each lesson, then stop.
 - Progress goes on the open ticket, dated: `ljos note "..."`, a longer
-  report too. `ljos note ISSUE "..."` notes ISSUE. Tags go on when the issue is filed: `ljos file --tags`.
+  report too. `ljos note ISSUE "..."` notes ISSUE. When this machine's
+  signing key differs from the seat pin, the note is still stored and the
+  output says it is unsigned, naming the machine and the pin. The pin is
+  not replaced. Tags go on when the issue is filed: `ljos file --tags`.
 - An issue another seat sits on refuses your sitting. To help, `ljos
   note ISSUE "..."` adds an assist to its logbook, and the note names
   the seat that has it; `ljos send SEAT "..."` reaches that seat now.
@@ -583,8 +626,7 @@ related memories only with `--verbose`, and learns from an outcome only
 when `--outcome` names one. Without
 `--lesson` it says so;
 a sitting that taught nothing worth two sentences is rare. A `checklist`
-heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person,
-or a seat with the owner's grant, runs `ljos finish ID --close`. By hand, a
+heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place. By hand, a
 plain `finish` is two steps:
 
 1. `ljos remember "..."` when the sitting taught a lesson. `finish` files
@@ -607,7 +649,7 @@ Each flag adds a step:
   `ljos complete` alone leaves the ticket open. With `failed` on a ticket that is not a checklist heading, `--close`
   still releases the node and leaves the ticket open.
 
-A person, or a seat with the owner's grant, closes the ticket with `ljos finish ID --close` when the work is accepted.
+Close a regular ticket with `ljos finish ID --close` (or `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place, or with `--status cancelled --close` when no child is open and ballots are not split.
 
 Whatever the outcome, the claim and the finish commit the ticket when the tracker is a git checkout.
 `ljos claim` commits that claim, `sitting` commits after its claim and `finish` at the end of the work.
@@ -793,7 +835,9 @@ When search still has no meaning rank it uses word search over the listing
 a hook last kept on this machine and prints one line on stderr:
 `` Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`. ``
 A writer that has not opened, or is not running, gets the same sentence with
-`starting` or `not running`. A recall and a sitting print it once.
+`starting` or `not running`. A cold encoder, including one packsetd stopped
+while idle, gets `LJOS_SEARCH_WAIT` seconds on top of the 3 s warm cap, and a
+timeout there says `warming up`. A recall and a sitting print it once.
 When no words match on a busy writer, the command exits 1.
 A tracker write does not spend that wait.
 A sitting prints that listing and its recall before the review sweep.
@@ -866,18 +910,11 @@ list does not name is refused on those other writes, and the line names
 `ljos doctor` shows the `seat source` row, a warning, never a failure,
 when the seat is derived.
 
-`ljos seat grant SEAT close=own --quote TEXT --at TIME --via RECORDER`
-records the owner's yes that SEAT may close tickets it filed or has.
+`ljos seat grant SEAT push=own --quote TEXT --at TIME --via RECORDER`
+and `ljos seat grant SEAT push=ID[,ID...] --quote TEXT --at TIME --via SEAT`
+record the owner's quoted yes for standing push grants in `vissue.toml`.
 The row keeps the quote, the time, the seat that wrote it down, and the
-tracker commit of that write. `ljos finish ID --close` from that seat
-closes the ticket and notes the grant. With no grant, a person closes
-the ticket. A grant written into the file by hand is ignored. For
-`close=own`, `--via` is RECORDER, a seat other than SEAT.
-
-`ljos seat grant SEAT close=ID[,ID...] --quote TEXT --at TIME --via SEAT`
-records a quoted yes that SEAT may close those tickets and no others.
-A seat may record that grant for itself, with `--via` equal to SEAT.
-`--ids-file PATH` reads the ids, one per line, and the row stores them.
-The same commit, quote, time and recording seat checks apply, so a row
-written by hand still does not count. `ljos finish ID --close` from that
-seat closes a named ticket and notes the grant the same way.
+tracker commit of that write. A grant written into the file by hand is
+ignored. For `push=own`, `--via` is RECORDER, a seat other than SEAT.
+Legacy `close=` rows in `vissue.toml` remain parseable, while ticket close
+is gated by verified deed and settled consensus rather than an owner grant.

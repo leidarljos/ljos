@@ -5,6 +5,7 @@
 # files stay banned.
 allow = [
     "vissue ",
+    " vissue\n",
     "vissue:",
     "claude",
     "codex",
@@ -16,4 +17,10 @@ allow = [
     # The npm package scopes the process tree recognises a runner by.
     "anthropic",
     "openai",
+]
+
+# Synthetic capitalized issue ids in unit tests (04a8cfd1, 717e52d9).
+context_allow = [
+    "\\bSoftware-62e0\\b",
+    "\\bSeatproj-k7m2\\b",
 ]

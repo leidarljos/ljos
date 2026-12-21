@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from check_export_sync import exports_match_changes
+from check_export_sync import exports_match_changes, rst_words
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ABSENT_COMMIT = "1" * 40
@@ -62,6 +62,15 @@ class ExportSyncTests(unittest.TestCase):
         updated = "the tracker is set up".split()
 
         self.assertTrue(exports_match_changes(base, updated, base, updated))
+
+    def test_a_marker_moved_out_of_its_paragraph_changes_no_words(self) -> None:
+        if shutil.which("pandoc") is None:
+            self.skipTest("pandoc is not on PATH")
+        joined = b"Flags.\n\nask\nwake --clear\n.. END ljos-help-flags\n\nMore.\n"
+        apart = b"Flags.\n\nask\nwake --clear\n\n.. END ljos-help-flags\n\nMore.\n"
+
+        self.assertEqual(rst_words(joined), rst_words(apart))
+        self.assertEqual(rst_words(apart), ["Flags", "ask", "wake", "clear", "More"])
 
     def test_new_rst_matching_its_export_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

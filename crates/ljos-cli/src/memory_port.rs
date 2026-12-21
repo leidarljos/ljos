@@ -620,12 +620,18 @@ pub fn label_for_gate(why: &str) -> &'static str {
 /// Keep `text` whole. A later search finds it even when the pack stored
 /// only a fitted copy, or stored nothing.
 pub fn keep_prose(text: &str, kind: &str, why: &str) {
+    keep_prose_for("", text, kind, why);
+}
+
+/// Keep `text` whole under `seat`.
+/// An empty seat is the seat this process is running as.
+pub fn keep_prose_for(seat: &str, text: &str, kind: &str, why: &str) {
     let text = text.trim();
     if text.is_empty() {
-        keep_empty(kind);
+        keep_empty_at(&Place::for_seat(seat), kind);
         return;
     }
-    let place = Place::current();
+    let place = Place::for_seat(seat);
     let _ = write_kept(&place, text, kind, label_for_gate(why), why, "stored-local");
 }
 
@@ -1181,11 +1187,14 @@ fn listed_atoms() -> Option<Vec<Value>> {
 }
 
 fn export_wait() -> Duration {
-    let secs = std::env::var("LJOS_EXPORT_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(EXPORT_WAIT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(export_counted(std::env::var("LJOS_EXPORT_WAIT").ok().as_deref()).value())
+}
+
+/// `LJOS_EXPORT_WAIT` as seconds. Other text stays at [`EXPORT_WAIT_SECS`].
+/// `0` is kept. A leading `+` is a number.
+#[must_use]
+pub(crate) fn export_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, EXPORT_WAIT_SECS)
 }
 
 /// What the last probe saw when the wait ended.
@@ -5716,6 +5725,12 @@ mod tests {
         }
     }
 
+    /// Slack a slow runner gets over a timed wait.
+    /// Each bound stays under the longer fallback it tells apart.
+    /// It stays under 750 ms: a 1 s wait whose last backoff nap is not cut
+    /// to the time left sleeps 250, 500 and 1000 ms, and must still fail.
+    const RUNNER_SLACK: std::time::Duration = std::time::Duration::from_millis(600);
+
     fn miss_names_milliseconds(msg: &str) -> bool {
         if msg.contains("30 s") || !msg.contains("the pack gave no answer in ") {
             return false;
@@ -5733,7 +5748,7 @@ mod tests {
 
     /// An earlier `CommandDeadline` stops the pack reads and the error line
     /// names that limit. `LJOS_EXPORT_WAIT=1` with no earlier deadline stays
-    /// inside that second plus 150 ms.
+    /// inside that second plus `RUNNER_SLACK`, far short of the 10 s default.
     #[test]
     fn an_outer_deadline_names_the_sooner_limit() {
         let _lock = crate::test_env_lock();
@@ -5769,7 +5784,10 @@ mod tests {
         drop(outer);
         assert!(crate::pack_link::CommandDeadline::remaining().is_none());
         assert!(miss_names_milliseconds(&msg), "{msg}");
-        assert!(took < std::time::Duration::from_secs(1), "{took:?} {msg}");
+        assert!(
+            took < std::time::Duration::from_millis(400) + RUNNER_SLACK,
+            "{took:?} {msg}"
+        );
         assert!(!out.exists(), "{msg}");
         unsafe {
             std::env::set_var("LJOS_EXPORT_WAIT", "1");
@@ -5780,7 +5798,7 @@ mod tests {
         let took = started.elapsed();
         assert!(err.to_string().contains("in 1 s"), "{err}");
         assert!(
-            took < std::time::Duration::from_secs(1) + std::time::Duration::from_millis(150),
+            took < std::time::Duration::from_secs(1) + RUNNER_SLACK,
             "one second wait took {took:?}"
         );
         assert!(!out.exists(), "{err}");
@@ -5878,8 +5896,12 @@ mod tests {
         .unwrap();
         assert!(matches!(got, PackTake::Unchanged(1)), "{got:?}");
 
+        // The probe that answers comes after two refused probes and pauses
+        // of 250 ms and 500 ms. A 1 s wait left 250 ms for both refused
+        // probes, and a loaded macOS runner spent more, so the wait ran out.
+        // The wait is 5 s, and the answer still ends it at the third probe.
         unsafe {
-            std::env::set_var("LJOS_EXPORT_WAIT", "1");
+            std::env::set_var("LJOS_EXPORT_WAIT", "5");
         }
         let mut left = 2;
         let mut probe = move || {

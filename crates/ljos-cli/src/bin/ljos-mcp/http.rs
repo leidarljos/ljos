@@ -538,8 +538,20 @@ pub(crate) async fn serve(
     let token = Arc::new(token);
     let origins = Arc::new(origins);
     let graceful = GracefulShutdown::new();
+    const MAX_HTTP_CONNECTIONS: usize = 64;
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS));
 
     loop {
+        let permit = tokio::select! {
+            biased;
+            _ = term.recv() => break,
+            _ = interrupt.recv() => break,
+            _ = hangup.recv() => break,
+            permit = Arc::clone(&conn_limit).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let accepted = tokio::select! {
             biased;
             _ = term.recv() => None,
@@ -548,13 +560,18 @@ pub(crate) async fn serve(
             accepted = listener.accept() => Some(accepted),
         };
         let Some(accepted) = accepted else {
+            drop(permit);
             break;
         };
         let (stream, _) = match accepted {
             Ok(pair) => pair,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                drop(permit);
+                continue;
+            }
             Err(err) => {
                 ljos_cli::say!("ljos-mcp stopped accepting: {err}");
+                drop(permit);
                 break;
             }
         };
@@ -572,6 +589,7 @@ pub(crate) async fn serve(
         let conn = http1::Builder::new().serve_connection(io, svc);
         let watched = graceful.watch(conn);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = watched.await;
         });
     }

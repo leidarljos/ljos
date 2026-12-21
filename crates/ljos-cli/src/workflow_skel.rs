@@ -304,12 +304,15 @@ pub(crate) fn acquire_run_lock(parent: &str) -> Result<crate::CommitLock> {
 /// `LJOS_WORKFLOW_LOCK_WAIT` is a whole number of seconds. Unset, zero, or
 /// not a number keeps the thirty-second default.
 fn run_lock_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_WORKFLOW_LOCK_WAIT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        run_lock_counted(std::env::var("LJOS_WORKFLOW_LOCK_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_WORKFLOW_LOCK_WAIT` as seconds. Zero and other text stay at 30.
+#[must_use]
+pub(crate) fn run_lock_counted(raw: Option<&str>) -> crate::Counted {
+    crate::positive_u64(raw, 30)
 }
 
 /// File the steps of `name` under `parent`.
@@ -661,16 +664,32 @@ pub fn status_report(parent: &str) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
+/// Whether `err` from [`crate::tracker_show_json`] means the parent ID is not
+/// an issue on the tracker (for example a `:PARENT:` pointing to a design-doc
+/// Org heading rather than an issue ticket), rather than a tracker I/O failure.
+fn is_missing_parent_issue(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<vissue_core::Error>()
+            .is_some_and(|e| matches!(e, vissue_core::Error::IssueNotFound { .. }))
+    }) || err.to_string().contains("not found")
+}
+
 /// True when `issue` is a signoff step of a pinned skeleton run.
 ///
-/// A parent card that cannot be read, a run that cannot be read, and a
-/// pinned skeleton that cannot be read are true, so that check stays in
-/// front of a checklist tick. An id with no parent, and a run with no
-/// step for this id, are false.
+/// A parent card that cannot be read due to a tracker error, a run that cannot
+/// be read, and a pinned skeleton that cannot be read are true, so that check
+/// stays in front of a checklist tick. A `:PARENT:` that simply does not name
+/// any issue on the tracker (such as a design-doc heading) is false unless the
+/// ticket itself was filed as a signoff step. An id with no parent, and a run
+/// with no step for this id, are false.
 pub fn recorded_signoff_step(issue: &str) -> bool {
     let Ok(card) = crate::tracker_show_json(issue) else {
         return false;
     };
+    let filed_as_signoff = notes_of(&card)
+        .iter()
+        .any(|note| note.strip_prefix(KIND_NOTE) == Some(Kind::Signoff.word()));
     let Some(parent) = card["parent"]
         .as_str()
         .map(str::trim)
@@ -680,6 +699,7 @@ pub fn recorded_signoff_step(issue: &str) -> bool {
     };
     let parent_card = match crate::tracker_show_json(parent) {
         Ok(card) => card,
+        Err(err) if is_missing_parent_issue(&err) => return filed_as_signoff,
         Err(_) => return true,
     };
     let state = match run_state(parent, &parent_card) {
@@ -711,7 +731,10 @@ pub fn recorded_signoff_step(issue: &str) -> bool {
 /// the pinned step, never from tags or notes on the ticket. A ticket that is
 /// not a recorded step is left alone, unless it was filed as a signoff step.
 /// A tracker that cannot be read is left alone, so a claim id that is not a
-/// ticket still completes.
+/// ticket still completes. A `:PARENT:` that does not resolve to an issue on
+/// the tracker (e.g. a design-doc Org heading) is treated as having no skeleton
+/// run, so ordinary tickets still finish cleanly while signoff steps remain
+/// blocked.
 ///
 /// # Errors
 ///
@@ -729,11 +752,14 @@ pub fn signoff_block(issue: &str) -> Result<()> {
         .map(str::trim)
         .filter(|parent| !parent.is_empty());
     let run = if let Some(parent) = run_parent {
-        let parent_card = crate::tracker_show_json(parent)?;
-        run_state(parent, &parent_card)?.and_then(|state| {
-            let key = state.steps.into_iter().find(|(_, id)| id == issue)?.0;
-            Some((parent.to_string(), parent_card, key))
-        })
+        match crate::tracker_show_json(parent) {
+            Ok(parent_card) => run_state(parent, &parent_card)?.and_then(|state| {
+                let key = state.steps.into_iter().find(|(_, id)| id == issue)?.0;
+                Some((parent.to_string(), parent_card, key))
+            }),
+            Err(err) if is_missing_parent_issue(&err) => None,
+            Err(err) => return Err(err),
+        }
     } else {
         None
     };

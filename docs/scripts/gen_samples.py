@@ -53,6 +53,13 @@ SAMPLE_FILES = (
     ROOT / "docs/orgmode/reference-help.org",
     ROOT / "docs/source/reference-help.rst",
 )
+# The pty wraps each sample at 80 columns, and the scratch paths are
+# replaced after that, so a path's length moves the breaks.
+# With a scratch home under /tmp, the `file:` line of `ljos file` and
+# the receive check line up to "says" are each exactly 80 columns, as
+# the committed samples have them.
+# A longer TMPDIR breaks both lines earlier.
+SCRATCH_ROOT = "/tmp"
 LONGMEMEVAL_FILES = (
     ROOT / "docs/orgmode/explanation.org",
     ROOT / "docs/source/explanation.rst",
@@ -285,8 +292,8 @@ def rst_src(body: str, lang: str = "text") -> str:
 
 def replace_region(text: str, begin: str, end: str, body: str) -> str:
     start = text.find(begin)
-    stop = text.find(end)
-    if start < 0 or stop < 0 or stop < start:
+    stop = text.find(end, start + len(begin)) if start >= 0 else -1
+    if stop < 0:
         raise SystemExit(f"missing sample markers {begin!r}")
     start += len(begin)
     if text[start:start + 1] == "\n":
@@ -1306,7 +1313,7 @@ def sitting_plan_sample(ljos: Path) -> str:
     page_lines = ready_page.strip().splitlines()
     if len(page_lines) < 5 or page_lines[0] != "ready  shown 20 of 21":
         raise SystemExit(f"gen_samples: ready page count changed:\n{ready_page}")
-    hint = "See more with `--limit` or `--all`. Narrow with `-p` or `--mine`."
+    hint = "See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`."
     if page_lines[-1] != hint:
         raise SystemExit(f"gen_samples: ready page hint changed:\n{ready_page}")
     page_excerpt = "\n".join([*page_lines[:4], "...", page_lines[-1]])
@@ -1602,14 +1609,22 @@ _WALK_PAGES = {
 }
 
 
+def version_regions(doctor: str, help_text: str) -> list[tuple[Path, str, str, str]]:
+    """The doctor and help blocks, from the pages and markers ljos_version.py bumps."""
+    bodies = {"doctor": doctor, "help": help_text}
+    regions = []
+    for key, pages in ljos_version.SAMPLE_PAGES.items():
+        for page in pages:
+            rst = page.endswith(".rst")
+            begin, end = ljos_version.sample_markers(key, rst)
+            body = rst_src(bodies[key]) if rst else org_src(bodies[key])
+            regions.append((ROOT / page, begin, end, body))
+    return regions
+
+
 def rewritten(doctor: str, help_text: str, agents: dict[str, str], tutorials: dict[str, str], walks: dict[str, str]) -> dict[Path, str]:
     out: dict[Path, str] = {}
-    regions = [
-        (ROOT / "docs/orgmode/howto-check.org", "# BEGIN ljos-sample doctor", "# END ljos-sample doctor", org_src(doctor)),
-        (ROOT / "docs/source/howto-check.rst", ".. BEGIN ljos-sample doctor", ".. END ljos-sample doctor", rst_src(doctor)),
-        (ROOT / "docs/orgmode/reference-help.org", "# BEGIN ljos-sample help", "# END ljos-sample help", org_src(help_text)),
-        (ROOT / "docs/source/reference-help.rst", ".. BEGIN ljos-sample help", ".. END ljos-sample help", rst_src(help_text)),
-    ]
+    regions = version_regions(doctor, help_text)
     for key, body in agents.items():
         regions.append(
             (
@@ -1691,6 +1706,8 @@ def main() -> int:
     parser.add_argument("--no-build", action="store_true", help="do not build ljos when it is missing")
     args = parser.parse_args()
     sys.dont_write_bytecode = True
+    if os.path.isdir(SCRATCH_ROOT):
+        tempfile.tempdir = SCRATCH_ROOT
     check_longmemeval()
     ljos = find_ljos(build=not args.no_build)
     if ljos is None:

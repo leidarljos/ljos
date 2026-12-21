@@ -169,7 +169,7 @@ fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
             if !crate::tool_bound::armed() {
                 crate::call_deadline::stop(&line);
             }
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, line));
+            return Err(crate::call_deadline::stall_io_error(line));
         }
         crate::call_deadline::note_waiting("lock", started, &mut noted);
         let left = deadline.saturating_duration_since(std::time::Instant::now());

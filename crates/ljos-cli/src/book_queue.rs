@@ -251,9 +251,13 @@ fn kick() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: setsid is async-signal-safe and touches only the child.
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            crate::close_inherited_files(-1, -1, limit);
             libc::setsid();
             Ok(())
         });

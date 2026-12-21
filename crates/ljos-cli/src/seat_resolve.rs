@@ -26,6 +26,7 @@ pub enum Kind {
 
 thread_local! {
     static FLAG: RefCell<Option<String>> = const { RefCell::new(None) };
+    static RAW_FLAG: RefCell<Option<String>> = const { RefCell::new(None) };
     static KIND: Cell<Kind> = const { Cell::new(Kind::Keep) };
     static NOTICED: Cell<bool> = const { Cell::new(false) };
 }
@@ -35,11 +36,18 @@ pub(crate) fn cli_seat_flag() -> Option<String> {
     FLAG.with(|slot| slot.borrow().clone())
 }
 
+/// The raw `--seat` flag for this command, before usability filtering.
+pub(crate) fn raw_cli_seat_flag() -> Option<String> {
+    RAW_FLAG.with(|slot| slot.borrow().clone())
+}
+
 /// Remember `--seat` and whether this command reads or writes.
 /// The unknown-host line is printed later, from the seat the write
 /// actually uses, so a conversation record is not described as unknown.
 pub fn prepare(flag: Option<String>, kind: Kind) {
+    let raw = flag.clone();
     let flag = flag.and_then(|name| usable(&name));
+    RAW_FLAG.with(|slot| *slot.borrow_mut() = raw);
     FLAG.with(|slot| *slot.borrow_mut() = flag);
     KIND.with(|cell| cell.set(kind));
 }
@@ -48,6 +56,7 @@ pub fn prepare(flag: Option<String>, kind: Kind) {
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     FLAG.with(|slot| *slot.borrow_mut() = None);
+    RAW_FLAG.with(|slot| *slot.borrow_mut() = None);
     KIND.with(|cell| cell.set(Kind::Keep));
     NOTICED.with(|cell| cell.set(false));
 }
@@ -179,6 +188,10 @@ pub fn notice(seat: &str) -> String {
 
 /// Append one write so a later command can see the most recent seat.
 pub fn note_seat_write(seat: &str) {
+    let Ok(seat) = crate::validate_seat_name(seat) else {
+        return;
+    };
+    let seat = seat.as_str();
     if usable(seat).is_none() || reads_every(seat) {
         return;
     }
@@ -352,6 +365,9 @@ fn login_name() -> Option<String> {
 /// A name that can be a seat. A subagent id, a pronoun and an empty
 /// string are not.
 pub(crate) fn usable(name: &str) -> Option<String> {
+    if name.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let name = name.trim();
     if name.is_empty() || crate::omitted_actor_name(name) || crate::is_raw_subagent_name(name) {
         return None;
@@ -359,6 +375,7 @@ pub(crate) fn usable(name: &str) -> Option<String> {
     let mapped = crate::seat_for_env(name);
     if mapped.is_empty()
         || mapped == "runner"
+        || mapped == EVERY_SEAT
         || crate::omitted_actor_name(&mapped)
         || crate::is_raw_subagent_name(&mapped)
     {
@@ -851,5 +868,156 @@ mod tests {
         let found = choose(&inputs, Kind::Write).unwrap();
         assert_eq!(found.0, "saddle");
         assert_eq!(found.1, "--seat");
+    }
+
+    #[test]
+    fn usable_rejects_malformed_and_reserved_seat_names() {
+        let _env_read = crate::test_env_read_lock();
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "--flag",
+            "-lead",
+            "trail-",
+            "a--b",
+            "alice\nbob",
+            "alice\tfoo",
+            "alice\n",
+            "caf\u{00e9}",
+            "..",
+            "---",
+            "/",
+            "\u{1f980}",
+            "runner",
+            "agent",
+            "seat",
+            "you",
+            "every-seat",
+            "sand-subagent-1",
+            "example-host-sand-sub",
+            too_long.as_str(),
+        ] {
+            assert!(
+                usable(bad).is_none(),
+                "usable unexpectedly accepted {bad:?}: {:?}",
+                usable(bad)
+            );
+        }
+        for good in [
+            "cursor",
+            "cursor-nrfrlk4f2u",
+            "claude",
+            "rgoswami",
+            "impl-a",
+            "ttech-rev-a",
+            "rgplot-review-01",
+            "seat-7acf430",
+        ] {
+            assert_eq!(usable(good).as_deref(), Some(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn resolve_call_seat_rejects_malformed_explicit_seat_even_with_ljos_seat_set() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let saved = std::env::var_os("LJOS_SEAT");
+        let saved_vissue_root = std::env::var_os("VISSUE_ROOT");
+        let saved_issue_root = std::env::var_os("ISSUE_ROOT");
+        let saved_vissue_config = std::env::var_os("VISSUE_CONFIG");
+        let saved_home = std::env::var_os("HOME");
+        let iso = tempfile::tempdir().unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("VISSUE_ROOT", iso.path());
+            std::env::set_var("ISSUE_ROOT", iso.path());
+            std::env::set_var("VISSUE_CONFIG", iso.path().join("no-config.toml"));
+            std::env::set_var("HOME", iso.path());
+        });
+        let too_long = "a".repeat(65);
+        let malformed = [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "--flag",
+            "alice\nbob",
+            "alice\tfoo",
+            "alice  bob",
+            " Anneal Paper",
+            "alice\n",
+            "caf\u{00e9}",
+            "..",
+            "---",
+            "/",
+            "\u{1f980}",
+            "runner",
+            "agent",
+            "seat",
+            "you",
+            "every-seat",
+            "sand-subagent-1",
+            "example-host-sand-sub",
+            too_long.as_str(),
+        ];
+
+        for with_env in [false, true] {
+            crate::with_env_mutation(|| unsafe {
+                if with_env {
+                    std::env::set_var("LJOS_SEAT", "saddle");
+                } else {
+                    std::env::remove_var("LJOS_SEAT");
+                }
+            });
+            for bad in malformed {
+                let res = crate::resolve_call_seat(Some(bad));
+                assert!(
+                    res.is_err(),
+                    "resolve_call_seat(Some({bad:?})) with LJOS_SEAT={with_env} unexpectedly succeeded: {res:?}"
+                );
+            }
+            assert!(
+                crate::resolve_call_seat(Some("cursor")).is_ok(),
+                "resolve_call_seat(Some(\"cursor\")) failed with LJOS_SEAT={with_env}"
+            );
+            for good in [
+                "cursor-nrfrlk4f2u",
+                "impl-a",
+                "ttech-rev-a",
+                "rgplot-review-01",
+                "seat-7acf430",
+            ] {
+                let seat = crate::resolve_call_seat(Some(good)).unwrap_or_else(|err| {
+                    panic!("resolve_call_seat(Some({good:?})) failed: {err:#}")
+                });
+                assert_eq!(seat.seat, good);
+            }
+            for (display, expected) in [
+                ("Anneal Paper", "anneal-paper"),
+                ("Disk Saver", "disk-saver"),
+            ] {
+                let seat = crate::resolve_call_seat(Some(display)).unwrap_or_else(|err| {
+                    panic!("resolve_call_seat(Some({display:?})) failed: {err:#}")
+                });
+                assert_eq!(seat.seat, expected);
+            }
+        }
+
+        crate::with_env_mutation(|| unsafe {
+            for (key, prev) in [
+                ("LJOS_SEAT", saved),
+                ("VISSUE_ROOT", saved_vissue_root),
+                ("ISSUE_ROOT", saved_issue_root),
+                ("VISSUE_CONFIG", saved_vissue_config),
+                ("HOME", saved_home),
+            ] {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        });
     }
 }

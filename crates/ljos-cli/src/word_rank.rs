@@ -636,6 +636,16 @@ pub(crate) fn with_old_terms<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Run `f` with the current analyzer, even inside [`with_old_terms`].
+#[cfg(test)]
+pub(crate) fn without_old_terms<T>(f: impl FnOnce() -> T) -> T {
+    let prior = OLD_TERMS.with(std::cell::Cell::get);
+    OLD_TERMS.with(|old| old.set(false));
+    let out = f();
+    OLD_TERMS.with(|old| old.set(prior));
+    out
+}
+
 /// How many times over the generated tests that compare the old analyzer
 /// with this one run: 1 unless `LJOS_TEST_FUZZ_SCALE` asks for more.
 #[cfg(test)]

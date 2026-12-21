@@ -485,7 +485,7 @@ fn prose_segments(text: &str) -> Vec<Seg> {
 
 /// Whitespace a line may break at. A no-break space (U+00A0), a narrow
 /// no-break space (U+202F) and a figure space (U+2007) join their words.
-fn break_space(ch: char) -> bool {
+pub(crate) fn break_space(ch: char) -> bool {
     ch.is_whitespace() && !matches!(ch, '\u{a0}' | '\u{202f}' | '\u{2007}')
 }
 

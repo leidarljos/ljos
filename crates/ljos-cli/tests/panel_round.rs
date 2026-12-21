@@ -95,8 +95,15 @@ elif cmd == "q":
     ident = "proj-k%03d" % len(issues)
     issues[ident] = {{"id": ident, "title": title, "state": "TODO", "project": "proj"}}
     save("issues.json", issues)
+    parent = None
     if "--parent" in args:
         parent = args[args.index("--parent") + 1]
+    else:
+        for item in args:
+            if item.startswith("--parent="):
+                parent = item[len("--parent="):]
+                break
+    if parent:
         kids = load("children.json", {{}})
         kids.setdefault(parent, []).append(ident)
         save("children.json", kids)

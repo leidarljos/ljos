@@ -41,9 +41,12 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
   dest=${1:-${LJOS_SIBLING_DEST:-${XDG_CACHE_HOME:-$HOME/.cache}/ljos/sibling-bin}}
   mkdir -p "$dest" || return $?
   dest=$(CDPATH= cd -- "$dest" && pwd) || return $?
-  if ! "$script_path" "$dest"; then
-    return $?
-  fi
+  # `if ! cmd` makes `$?` the status of the negation, which is 0 when
+  # the installer failed. Keep the installer's status, including under
+  # `set -e`, and leave PATH unchanged until the install succeeds.
+  # Do not store that status in a variable: the sourcing shell would
+  # keep the name.
+  if "$script_path" "$dest"; then :; else return $?; fi
   case ":${PATH}:" in
     *":${dest}:"*) ;;
     *) PATH="${dest}:${PATH}" ;;
@@ -59,28 +62,31 @@ pin=$root/.github/sibling-pin
 
 # The commit the cargo test job built for packset and packsetd.
 # install.sh installs the latest packset release when nobody passes --pin.
-# That release is v0.18.2. 0.17.3 and 0.18.0 published none.
+# The pin is the commit the v0.20.0 tag points at. A tag can move, so the
+# commit is the pin.
 packset_repo=https://github.com/leidarljos/packset.git
-packset_sha=4c6b1d33f89dd04924db3dd2651d4e5233261200
+packset_sha=9d5981610421f2b24b89b62a1e06df4bd0cf8d3a
 # workspace.package.version at that commit.
-packset_version=0.18.2
+packset_version=0.20.0
 # Eight hex digits. packset's build.rs stamps `git rev-parse --short=8 HEAD`
-# into `NAME --version` on a clean tree, which for this commit is 4c6b1d33.
+# into `NAME --version` on a clean tree, which for this commit is 9d598161.
 # PACKSET_COMMIT sets that stamp so a dirty tree does not append `+`.
-packset_stamp=4c6b1d33
+packset_stamp=9d598161
 
-# phronesis keeps no release tags. This is the commit the cargo test job
-# configured with meson and passed as PHRONESIS_DIR. Its VERSION file
-# reads 0.2.9. ljos-policyd does not print that number.
+# phronesis has release tags v0.3.0, v0.3.1 and v0.3.2, none of them is this
+# commit, and a snapshot tag that moves. This script configures the commit
+# with meson, installs it into a prefix, and passes that prefix to the
+# ljos-policyd build as PHRONESIS_DIR. ljos-policyd's own CI builds against
+# it. Its VERSION file reads 0.2.9. ljos-policyd does not print it.
 phronesis_repo=https://github.com/leidarljos/phronesis.git
 phronesis_sha=7d115de79407a54e0be5050f95107cfa08fe6277
 
-# Cargo.toml version at this commit is 0.7.0. The tag of that name can
+# Cargo.toml version at this commit is 0.8.1. The tag of that name can
 # move, so the commit is the pin. Linked to phronesis, `ljos-policyd
-# version` prints `ljos-policyd 0.7.0 (phronesis)`.
+# version` prints `ljos-policyd 0.8.1 (phronesis)`.
 policyd_repo=https://github.com/leidarljos/ljos-policyd.git
-policyd_sha=233639176f497444068e7b92526fe8556528a9a9
-policyd_version=0.7.0
+policyd_sha=ccbeb430831896b8ef36835394a2728f816c125b
+policyd_version=0.8.1
 
 usage() {
   printf '%s\n' "usage: scripts/sibling-tools.sh DEST"

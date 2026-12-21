@@ -212,6 +212,19 @@ fn show(
     }
 }
 
+/// The line for a `--since` that [`since_reads`] refuses.
+pub const SINCE_LINE: &str = concat!(
+    "digest: --since takes a day (YYYY-MM-DD), a time (YYYY-MM-DDTHH:MM in UTC, ",
+    "or RFC 3339) or last, so run `ljos digest --since last`."
+);
+
+/// Whether the digest reads this `--since`: empty, `last`, a day or a time.
+#[must_use]
+pub fn since_reads(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.is_empty() || raw == "last" || since_unix(raw).is_some()
+}
+
 fn parse_since(since: Option<&str>) -> Result<(Window, Option<String>, String)> {
     let Some(raw) = since.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((
@@ -245,7 +258,7 @@ fn parse_since(since: Option<&str>) -> Result<(Window, Option<String>, String)> 
         ));
     }
     let Some(start) = since_unix(raw) else {
-        bail!("digest: since is a day (YYYY-MM-DD), a time, or last");
+        bail!("{SINCE_LINE}");
     };
     Ok((
         Window {
@@ -259,12 +272,80 @@ fn parse_since(since: Option<&str>) -> Result<(Window, Option<String>, String)> 
     ))
 }
 
-fn since_unix(raw: &str) -> Option<i64> {
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(t.timestamp());
+/// A day or a naive time, and how many characters that text is.
+/// Chrono reads a one-digit month, day or hour, so the width is checked
+/// before it parses. A time may end in `Z`. A day may not.
+const SINCE_SHAPES: [(&str, usize); 3] = [
+    ("%Y-%m-%d", 10),
+    ("%Y-%m-%dT%H:%M", 16),
+    ("%Y-%m-%dT%H:%M:%S", 19),
+];
+
+/// Whether the day and clock fields of a `--since` value are digits.
+/// The day is four digits, a hyphen, two digits, a hyphen and two digits.
+/// When a clock follows, its hours and minutes are two digits each.
+/// When seconds follow the minutes, they are two digits and at most 59.
+/// The mark between the day and the clock, and any tail, stay unchecked.
+fn since_shape_ok(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let digit = |byte: u8| byte.is_ascii_digit();
+    if bytes.len() < 10
+        || !bytes[0..4].iter().copied().all(digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().copied().all(digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().copied().all(digit)
+    {
+        return false;
     }
-    if raw.len() == 10 || (raw.len() >= 16 && raw.as_bytes().get(10) == Some(&b'T')) {
-        return stamp_unix(raw);
+    if bytes.len() < 16 || bytes.get(13) != Some(&b':') {
+        return true;
+    }
+    if !bytes[11..13].iter().copied().all(digit) || !bytes[14..16].iter().copied().all(digit) {
+        return false;
+    }
+    if bytes.get(16) != Some(&b':') {
+        return true;
+    }
+    if bytes.len() < 19 || !bytes[17..19].iter().copied().all(digit) {
+        return false;
+    }
+    let seconds = (bytes[17] - b'0') * 10 + (bytes[18] - b'0');
+    seconds <= 59
+}
+
+fn since_unix(raw: &str) -> Option<i64> {
+    if !since_shape_ok(raw) {
+        return None;
+    }
+    if let Ok(zoned) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(zoned.timestamp());
+    }
+    for &(format, width) in &SINCE_SHAPES {
+        let time = format.contains('T');
+        let with_z = time && raw.len() == width + 1 && raw.ends_with('Z');
+        if raw.len() != width && !with_z {
+            continue;
+        }
+        let body = if with_z {
+            let Some(prefix) = raw.get(..width) else {
+                continue;
+            };
+            prefix
+        } else {
+            raw
+        };
+        let naive = if time {
+            chrono::NaiveDateTime::parse_from_str(body, format).ok()
+        } else {
+            chrono::NaiveDate::parse_from_str(body, format)
+                .ok()
+                .and_then(|day| day.and_hms_opt(0, 0, 0))
+        };
+        let Some(naive) = naive else {
+            continue;
+        };
+        return Some(naive.and_utc().timestamp());
     }
     None
 }
@@ -1550,6 +1631,179 @@ pub(crate) fn note_policyd_line(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_reads_a_day_a_time_and_last() {
+        let _env_read = crate::test_env_read_lock();
+        for raw in [
+            "",
+            " ",
+            "last",
+            " last ",
+            "2026-12-13",
+            "2026-12-03",
+            "2026-12-13T09:00",
+            "2026-12-13T09:00:00Z",
+            "2026-12-13T09:00:30",
+            "2026-12-13T09:00:59",
+            "2026-12-13T09:00Z",
+            "2026-12-13T09:00:30Z",
+            "2026-12-13T23:59:59Z",
+            "2026-12-13T09:00:00-06:00",
+            "2026-12-13T09:00:00+02:00",
+        ] {
+            assert!(since_reads(raw), "{raw:?}");
+        }
+        for raw in [
+            "banana",
+            "yesterday",
+            "Last",
+            "2026-13-40",
+            "12/13/2026",
+            "2026-12-13T",
+            "2026-12-13T09:00-06:00",
+            "2026-12-13T09:00+02:00",
+            "2026-12-13Tbanana",
+            "2026-12-13T09:00 later",
+            "2026-12-13T09:00:00.5",
+            "2026-12-13Z",
+            "2026-1-5",
+            "2026-12-13T9:00",
+            "2026-12-13t09:00",
+            "2026-12-13T09:00:00-0600",
+            "2026-12-13T09:00:00+0200",
+            "2026-12- 3",
+            "2026- 1-05",
+            "2026-12-13T 9:00",
+            "2026-12-13T09: 0",
+            "2026-12-13T09:00: 5",
+            "2026-12-13T09:00:60",
+            "2026-12-13T09:00:60Z",
+            "2026-12-13T09:00:60-06:00",
+            "2026-12-13T23:59:60",
+        ] {
+            assert!(!since_reads(raw), "{raw:?}");
+        }
+    }
+
+    fn utc_at(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, min, sec)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn since_unix_accepts_a_naive_time_a_z_and_an_offset() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            since_unix("2026-12-13T09:00:30"),
+            Some(utc_at(2026, 12, 13, 9, 0, 30))
+        );
+        assert_eq!(
+            since_unix("2026-12-13T09:00Z"),
+            Some(utc_at(2026, 12, 13, 9, 0, 0))
+        );
+        assert_eq!(
+            since_unix("2026-12-13T09:00:30Z"),
+            Some(utc_at(2026, 12, 13, 9, 0, 30))
+        );
+        assert_eq!(
+            since_unix("2026-12-13T09:00:00-06:00"),
+            Some(utc_at(2026, 12, 13, 15, 0, 0))
+        );
+        assert_eq!(
+            since_unix("2026-12-13T09:00:00+02:00"),
+            Some(utc_at(2026, 12, 13, 7, 0, 0))
+        );
+        assert_eq!(
+            since_unix("2026-12-13T09:00:59"),
+            Some(utc_at(2026, 12, 13, 9, 0, 59))
+        );
+        assert_eq!(since_unix("2026-12-03"), Some(utc_at(2026, 12, 3, 0, 0, 0)));
+    }
+
+    #[test]
+    fn since_unix_naive_times_share_one_instant() {
+        let _env_read = crate::test_env_read_lock();
+        let day = since_unix("2026-12-13").unwrap();
+        let nine = since_unix("2026-12-13T09:00").unwrap();
+        assert_eq!(day, utc_at(2026, 12, 13, 0, 0, 0));
+        assert_eq!(nine, utc_at(2026, 12, 13, 9, 0, 0));
+        assert_eq!(since_unix("2026-12-13T09:00Z"), Some(nine));
+        assert_eq!(since_unix("2026-12-13T09:00:00Z"), Some(nine));
+        assert_eq!(nine - day, 9 * 60 * 60);
+        assert_eq!(
+            since_unix("2026-12-13T09:00:00-06:00"),
+            since_unix("2026-12-13T15:00:00Z")
+        );
+    }
+
+    #[test]
+    fn since_unix_refuses_an_offset_without_seconds_and_trailing_text() {
+        let _env_read = crate::test_env_read_lock();
+        for raw in [
+            "2026-12-13T09:00-06:00",
+            "2026-12-13T09:00+02:00",
+            "2026-12-13Tbanana",
+            "2026-12-13T09:00 later",
+            "2026-12-13T09:00:00.5",
+            "2026-12-13Z",
+            "2026-1-5",
+            "2026-12-13T9:00",
+            "2026-12-13t09:00",
+            "2026-12-13T09:00:00-0600",
+            "2026-12-13T09:00:00+0200",
+            "2026-12- 3",
+            "2026- 1-05",
+            "2026-12-13T 9:00",
+            "2026-12-13T09: 0",
+            "2026-12-13T09:00: 5",
+            "2026-12-13T09:00:60",
+            "2026-12-13T09:00:60Z",
+            "2026-12-13T09:00:60-06:00",
+            "2026-12-13T23:59:60",
+        ] {
+            assert_eq!(since_unix(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_since_names_the_since_line_for_an_offset_without_seconds() {
+        let _env_read = crate::test_env_read_lock();
+        let err = match parse_since(Some("2026-12-13T09:00-06:00")) {
+            Err(err) => err,
+            Ok(_) => panic!("an offset without seconds was read"),
+        };
+        assert_eq!(err.to_string(), SINCE_LINE);
+        for raw in ["2026-12- 3", "2026-12-13T09:00:60"] {
+            let err = match parse_since(Some(raw)) {
+                Err(err) => err,
+                Ok(_) => panic!("{raw} was read"),
+            };
+            assert_eq!(err.to_string(), SINCE_LINE, "{raw}");
+        }
+        let (window, label, prelude) = parse_since(Some("2026-12-13T09:00:00-06:00")).unwrap();
+        assert_eq!(window.start, since_unix("2026-12-13T15:00:00Z"));
+        assert_eq!(label.as_deref(), Some("2026-12-13T09:00:00-06:00"));
+        assert!(prelude.is_empty(), "{prelude}");
+        assert!(!window.exclusive);
+    }
+
+    #[test]
+    fn stamp_unix_keeps_a_tracker_time_and_an_offset_without_seconds() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            stamp_unix("[2020-06-04 Thu 10:09]"),
+            Some(utc_at(2020, 6, 4, 10, 9, 0))
+        );
+        assert_eq!(
+            stamp_unix("2026-12-13T09:00-06:00"),
+            Some(utc_at(2026, 12, 13, 9, 0, 6))
+        );
+    }
 
     #[test]
     fn a_digest_ticket_line_keeps_the_title() {

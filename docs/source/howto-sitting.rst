@@ -10,7 +10,7 @@ Open the day's work
 ====================
 
 A plan files the parent and its checklist in one tracker commit, claims the parent, and prints each item with its id.
-Set ``LJOS_SEAT`` to the seat that files it. Once ``vissue.toml`` lists seats, that seat has to be on the list. ``ljos seat add`` writes the row.
+Set ``LJOS_SEAT`` to the seat that files it. A seat writes whether or not ``vissue.toml`` lists it. ``ljos seat add`` writes the row. A ``vissue.toml`` that does not read refuses the write.
 
 .. BEGIN ljos-sample sitting-plan
 
@@ -36,7 +36,7 @@ Set ``LJOS_SEAT`` to the seat that files it. Once ``vissue.toml`` lists seats, t
 
    day-ab12  STARTED  [#C]  Ship the codec
    ...
-   See more with `--limit` or `--all`. Narrow with `-p` or `--mine`.
+   See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.
 
 .. END ljos-sample sitting-plan
 

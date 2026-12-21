@@ -103,20 +103,41 @@ pub fn idle_limit() -> Option<Duration> {
     idle_limit_from(std::env::var("LJOS_MCP_IDLE").ok().as_deref())
 }
 
-/// [`idle_limit`] from an already-read value.
+/// How [`idle_limit_from`] read one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleRead {
+    /// `0`, `off`, `false`, `no`, or a zero duration.
+    Off,
+    /// A quiet window.
+    Window(Duration),
+    /// Empty or not a window. Thirty minutes is in effect.
+    Fallback(Duration),
+}
+
+/// The same reading as [`idle_limit_from`], with a fallback named apart
+/// from an explicit off.
 #[must_use]
-pub fn idle_limit_from(raw: Option<&str>) -> Option<Duration> {
+pub(crate) fn idle_limit_read(raw: Option<&str>) -> IdleRead {
     let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
-        return Some(Duration::from_secs(30 * 60));
+        return IdleRead::Fallback(Duration::from_secs(30 * 60));
     };
     let lowered = raw.to_ascii_lowercase();
     if matches!(lowered.as_str(), "0" | "off" | "false" | "no") {
-        return None;
+        return IdleRead::Off;
     }
     match super::reap::parse_idle(raw) {
-        Ok(window) if window.is_zero() => None,
-        Ok(window) => Some(window),
-        Err(_) => Some(Duration::from_secs(30 * 60)),
+        Ok(window) if window.is_zero() => IdleRead::Off,
+        Ok(window) => IdleRead::Window(window),
+        Err(_) => IdleRead::Fallback(Duration::from_secs(30 * 60)),
+    }
+}
+
+/// [`idle_limit`] from an already-read value.
+#[must_use]
+pub fn idle_limit_from(raw: Option<&str>) -> Option<Duration> {
+    match idle_limit_read(raw) {
+        IdleRead::Off => None,
+        IdleRead::Window(window) | IdleRead::Fallback(window) => Some(window),
     }
 }
 
@@ -266,8 +287,8 @@ pub fn note_finished(issue: &str) {
 ///
 /// # Errors
 ///
-/// `task` is empty, the named issue is not in the tracker, or the tracker
-/// cannot take a new issue.
+/// The task is empty, the tracker cannot find or file the issue, or the
+/// caller cannot claim it. A refusal leaves the current sitting alone.
 pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result<String, String> {
     let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
     if task.is_empty() {
@@ -292,15 +313,20 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
     } else {
         (file_task(&task, repo)?, true)
     };
+    // A bare caller and a tagged caller can find the same open issue.
+    // Only its owner can bind it to a conversation and add the task.
+    let claimed = super::claim(&id, &super::holder_name()).map_err(|err| {
+        if let Some(policy) = super::policy_label::as_policy(&err) {
+            format!("label {}: {}", policy.label, policy.detail)
+        } else {
+            format!("ljos_start could not claim {id}: {err:#}")
+        }
+    })?;
     remember_issue(&id);
     let noted = if fresh {
         String::new()
     } else {
         super::attach_to_issue(&id, &task).unwrap_or_else(|err| format!("note: {err:#}\n"))
-    };
-    let claimed = match super::claim(&id, &super::holder_name()) {
-        Ok(text) => text,
-        Err(err) => format!("claim: {err:#}\n"),
     };
     log_line(&format!("start: {id} {task}"));
     Ok(format!("claimed {id}\n{noted}{claimed}"))

@@ -14,19 +14,58 @@ use std::path::PathBuf;
 use vissue_core::views::IssueRec;
 use vissue_core::{IssueHeading, LogEntry};
 
+/// Bands for one query, in tracker order. A repeated id keeps the first
+/// ticket, which is the ticket placement reads.
+struct PageBands {
+    band: Vec<Option<super::Band>>,
+    best: Vec<String>,
+    first: BTreeMap<String, usize>,
+}
+
+fn page_bands(records: &[IssueRec], query: &str) -> PageBands {
+    let rows = super::bands_of(records, query);
+    let mut first = BTreeMap::new();
+    for (index, (id, _, _)) in rows.iter().enumerate() {
+        first.entry(id.clone()).or_insert(index);
+    }
+    let mut band = Vec::with_capacity(rows.len());
+    let mut best = Vec::with_capacity(rows.len());
+    for (_, found, text) in rows {
+        band.push(found);
+        best.push(text);
+    }
+    PageBands { band, best, first }
+}
+
+impl PageBands {
+    fn at(&self, index: usize) -> Option<super::Band> {
+        self.band.get(index).copied().flatten()
+    }
+
+    fn of_id(&self, id: &str) -> Option<super::Band> {
+        self.first.get(id).and_then(|index| self.at(*index))
+    }
+
+    fn best_id(&self, id: &str) -> Option<&str> {
+        let index = *self.first.get(id)?;
+        self.best.get(index).map(String::as_str)
+    }
+}
+
 mod develop {
     use super::super::{
         content_words, edit_within, facts_of, hit_for, in_cwd, in_home, in_working_project,
-        intrinsic, is_ticket_hit, lift, norm, notes_text, project_rank, score_intrinsic,
-        search_blob, sink, solo_local, stamp_ticket, weigh_projects, Band, Facts, Found, Here,
-        Scope, Weighed, COMMON_TITLE,
+        intrinsic, is_ticket_hit, lift, norm, project_rank, score_intrinsic, search_blob, sink,
+        solo_local, stamp_ticket, weigh_projects, Band, Facts, Found, Here, Scope, Weighed,
+        COMMON_TITLE,
     };
     use packset_client::Hit;
     use std::collections::{BTreeMap, BTreeSet};
     use vissue_core::views::IssueRec;
 
     pub(super) fn merge(hits: &mut Vec<Hit>, query: &str, records: &[IssueRec], here: &Here) {
-        let mut found = collect_records(records, query);
+        let bands = super::page_bands(records, query);
+        let mut found = collect_records(records, &bands);
         if !found.is_empty() {
             let have: BTreeSet<String> = hits.iter().filter_map(|hit| hit.id.clone()).collect();
             found.retain(|row| row.hit.id.as_ref().is_none_or(|id| !have.contains(id)));
@@ -50,28 +89,18 @@ mod develop {
                 *hits = merged;
             }
         }
-        place_rows(hits, query, records, here);
+        place_rows(hits, query, records, here, &bands);
     }
 
-    fn collect_records(rows: &[IssueRec], query: &str) -> Vec<Found> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let titles: Vec<&str> = rows
-            .iter()
-            .map(|rec| rec.heading.title.trim())
-            .filter(|title| !title.is_empty())
-            .collect();
+    fn collect_records(rows: &[IssueRec], bands: &super::PageBands) -> Vec<Found> {
         let mut found = Vec::new();
-        for rec in rows {
+        for (index, rec) in rows.iter().enumerate() {
             let title = rec.heading.title.trim();
             let id = rec.heading.id.trim();
             if title.is_empty() || id.is_empty() {
                 continue;
             }
-            let notes = notes_text(&rec.heading);
-            let Some(band) = band(query, title, &notes, &titles) else {
+            let Some(band) = bands.at(index) else {
                 continue;
             };
             found.push(Found {
@@ -132,19 +161,17 @@ mod develop {
         crate::word_rank::term_coverage(query, &search_blob(rec))
     }
 
-    fn any_band(query: &str, rec: &IssueRec, titles: &[&str]) -> bool {
-        let notes = notes_text(&rec.heading);
-        band(query, rec.heading.title.trim(), &notes, titles).is_some()
+    fn any_band(rec: &IssueRec, bands: &super::PageBands) -> bool {
+        bands.of_id(rec.heading.id.as_str()).is_some()
     }
 
-    fn query_match(query: &str, rec: &IssueRec, titles: &[&str]) -> bool {
-        ticket_coverage(query, rec) >= 2 || any_band(query, rec, titles)
+    fn query_match(query: &str, rec: &IssueRec, bands: &super::PageBands) -> bool {
+        ticket_coverage(query, rec) >= 2 || any_band(rec, bands)
     }
 
-    fn lead_title(query: &str, rec: &IssueRec, titles: &[&str]) -> bool {
-        let notes = notes_text(&rec.heading);
+    fn lead_title(rec: &IssueRec, bands: &super::PageBands) -> bool {
         matches!(
-            band(query, rec.heading.title.trim(), &notes, titles),
+            bands.of_id(rec.heading.id.as_str()),
             Some(Band::Exact | Band::Near)
         )
     }
@@ -173,16 +200,17 @@ mod develop {
         records: &[IssueRec],
         mine: &str,
         scope: &Scope,
-        titles: &[&str],
+        bands: &super::PageBands,
     ) {
         let have: BTreeSet<String> = hits
             .iter()
             .filter_map(|hit| hit.id.as_deref().map(str::to_string))
             .collect();
         let mut extra = Vec::new();
-        for rec in records {
+        for (index, rec) in records.iter().enumerate() {
             let id = rec.heading.id.trim();
-            if id.is_empty() || have.contains(id) || !query_match(query, rec, titles) {
+            let matched = ticket_coverage(query, rec) >= 2 || bands.at(index).is_some();
+            if id.is_empty() || have.contains(id) || !matched {
                 continue;
             }
             let facts = facts_of(rec);
@@ -215,18 +243,19 @@ mod develop {
         *rows = keep;
     }
 
-    fn place_rows(hits: &mut Vec<Hit>, query: &str, records: &[IssueRec], here: &Here) {
+    fn place_rows(
+        hits: &mut Vec<Hit>,
+        query: &str,
+        records: &[IssueRec],
+        here: &Here,
+        bands: &super::PageBands,
+    ) {
         if records.is_empty() || query.trim().is_empty() {
             return;
         }
         let mine = here.mine.clone();
         let scope = scope_of(records, here);
-        let titles: Vec<&str> = records
-            .iter()
-            .map(|rec| rec.heading.title.trim())
-            .filter(|title| !title.is_empty())
-            .collect();
-        ensure_matches(hits, query, records, &mine, &scope, &titles);
+        ensure_matches(hits, query, records, &mine, &scope, bands);
         if hits.is_empty() {
             return;
         }
@@ -253,7 +282,15 @@ mod develop {
             .map(|hit| {
                 if is_ticket_hit(hit) {
                     if let Some(rec) = hit.id.as_deref().and_then(|id| index.get(id).copied()) {
-                        return super::super::covered_in(&asked, &search_blob(rec));
+                        let text = if bands.of_id(rec.heading.id.as_str()) == Some(Band::Notes) {
+                            bands
+                                .best_id(rec.heading.id.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            search_blob(rec)
+                        };
+                        return super::super::covered_in(&asked, &text);
                     }
                 }
                 super::super::covered_in(&asked, &hit.text)
@@ -288,10 +325,10 @@ mod develop {
         for hit in hits.drain(..) {
             let rec = hit.id.as_deref().and_then(|id| index.get(id).copied());
             let facts = hit.id.as_deref().and_then(|id| known.get(id));
-            if rec.is_some_and(|rec| lead_title(query, rec, &titles)) {
+            if rec.is_some_and(|rec| lead_title(rec, bands)) {
                 lead.push(hit);
             } else if rec.is_some_and(|rec| {
-                facts.is_some_and(|facts| facts.owns(&mine)) && query_match(query, rec, &titles)
+                facts.is_some_and(|facts| facts.owns(&mine)) && query_match(query, rec, bands)
             }) {
                 owned.push(hit);
             } else if is_ticket_hit(&hit) {
@@ -358,9 +395,18 @@ mod develop {
         for hit in weighed.far {
             tail.push((2, hit));
         }
+        let foreign_notes = |hit: &Hit| -> bool {
+            let Some(id) = hit.id.as_deref() else {
+                return false;
+            };
+            bands.of_id(id) == Some(Band::Notes)
+                && is_ticket_hit(hit)
+                && crate::other_seat(&hit.entities, &mine).is_some()
+        };
         tail.sort_by(|left, right| {
-            weight(&right.1)
-                .total_cmp(&weight(&left.1))
+            u8::from(foreign_notes(&left.1))
+                .cmp(&u8::from(foreign_notes(&right.1)))
+                .then_with(|| weight(&right.1).total_cmp(&weight(&left.1)))
                 .then_with(|| left.0.cmp(&right.0))
                 .then_with(|| recency(&right.1).cmp(&recency(&left.1)))
         });

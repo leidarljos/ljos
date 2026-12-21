@@ -226,8 +226,10 @@ pub fn cloud_identity_path() -> PathBuf {
 const AGE_BECH32: &[u8] = b"QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
 
 /// Whether `text` is an age identity file: comments, blank lines, and one
-/// or more `AGE-SECRET-KEY-1` lines. The payload length is the X25519
-/// identity `age` writes today.
+/// or more identity lines. A line is `AGE-SECRET-KEY-1` (X25519) or
+/// `AGE-SECRET-KEY-PQ-1` (the post-quantum hybrid key that `age-keygen`
+/// writes by default from age 1.4.0), then a payload of the length `age`
+/// writes today. Both payloads are a 32-byte secret.
 #[must_use]
 pub(crate) fn age_identity(text: &str) -> bool {
     if text.len() > 8192 || text.contains('\0') {
@@ -239,7 +241,10 @@ pub(crate) fn age_identity(text: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(rest) = line.strip_prefix("AGE-SECRET-KEY-1") else {
+        let Some(rest) = line
+            .strip_prefix("AGE-SECRET-KEY-PQ-1")
+            .or_else(|| line.strip_prefix("AGE-SECRET-KEY-1"))
+        else {
             return false;
         };
         if !(58..=96).contains(&rest.len()) || !rest.bytes().all(|b| AGE_BECH32.contains(&b)) {
@@ -2346,6 +2351,23 @@ pub(crate) fn atoms_doctor_state() -> Option<String> {
     }
 }
 
+/// Build the status line emitted when passing atom sync does not run.
+fn passing_sync_skipped_line() -> String {
+    let raw = crate::sidecar_log::effective_tracker_git_mode();
+    if crate::sidecar_log::is_log_mode_value(Some(&raw)) {
+        let label = raw.trim();
+        return format!(
+            "sync: skipped (tracker_git={label}); atom log not sealed or pushed; \
+             other machines: not visible until `ljos sync`\n"
+        );
+    }
+    concat!(
+        "sync: off (LJOS_TRACKER_GIT); atom log not sealed or pushed; ",
+        "other machines: not visible until `ljos sync`\n",
+    )
+    .to_string()
+}
+
 /// Seal the atoms of `issue` alone into this machine's log in each
 /// tracker that names a scope, and commit the log as a sync would.
 /// Finish calls this. Every other atom stays as the last export left it,
@@ -2365,7 +2387,7 @@ pub fn seal_ticket_in_passing(issue: &str) -> Result<String> {
             continue;
         };
         if mode == TrackerGit::Off {
-            out.push_str("sync: off (LJOS_TRACKER_GIT); `ljos sync` runs it by hand\n");
+            out.push_str(&passing_sync_skipped_line());
             continue;
         }
         let ticket = match &atoms {
@@ -5473,11 +5495,15 @@ fn note_commit(root: &Path, commit: &str, fetched: bool) -> String {
 /// has the commit: `LJOS_INBOX_SYNC_WAIT` seconds, else 30. `0` fetches
 /// once.
 fn inbox_sync_wait() -> std::time::Duration {
-    let secs = std::env::var("LJOS_INBOX_SYNC_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    std::time::Duration::from_secs(
+        inbox_sync_counted(std::env::var("LJOS_INBOX_SYNC_WAIT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_INBOX_SYNC_WAIT` as seconds. Other text stays at 30. `0` is kept.
+#[must_use]
+pub(crate) fn inbox_sync_counted(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, 30)
 }
 
 /// [`catch_up`] every root until one has `commit` on a remote ref, or
@@ -5809,8 +5835,13 @@ enum TrackerGit {
 }
 
 /// `LJOS_TRACKER_GIT` read as the tracker commit reads it: `off`, `0` or
-/// `false` is off, `commit` commits without pushing, anything else pushes.
+/// `false` is off, `commit` commits without pushing, sidecar log mode
+/// (`log`/`async`/`rfc9162`/`sidecar`) stays off in passing and flushes on
+/// explicit `ljos sync`, anything else pushes.
 fn tracker_git_value(value: Option<&str>) -> TrackerGit {
+    if crate::sidecar_log::is_log_mode_value(value) {
+        return TrackerGit::Off;
+    }
     match value {
         Some("off" | "0" | "false") => TrackerGit::Off,
         Some("commit") => TrackerGit::Commit,
@@ -5827,7 +5858,8 @@ fn tracker_git(asked: bool) -> TrackerGit {
     if asked {
         return TrackerGit::Push;
     }
-    tracker_git_value(std::env::var("LJOS_TRACKER_GIT").ok().as_deref())
+    let mode = crate::sidecar_log::effective_tracker_git_mode();
+    tracker_git_value((!mode.is_empty()).then_some(mode.as_str()))
 }
 
 fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Result<String> {
@@ -5835,10 +5867,13 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
     let mut out = String::new();
     let mode = tracker_git(asked);
     if mode == TrackerGit::Off {
+        if crate::sidecar_log::is_log_mode() {
+            return Ok(String::new());
+        }
         // No merge attributes, no pull, no commit. A repository with no
         // scope stays quiet, as it does with git on.
         return Ok(match scope_of_repo(&root)? {
-            Some(_) => "sync: off (LJOS_TRACKER_GIT); `ljos sync` runs it by hand\n".into(),
+            Some(_) => passing_sync_skipped_line(),
             None => String::new(),
         });
     }
@@ -5847,6 +5882,9 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
     // this machine's atoms.
     if let Err(e) = crate::tracker_push::prepare_tracker(&root, false, true) {
         out.push_str(&format!("sync: merge setup: {e}\n"));
+    }
+    if asked {
+        out.push_str(&crate::sidecar_log::flush_for_sync(&root)?);
     }
     // Commit any deferred tracker writes (`.ljos-commit.pending` / batch) before
     // fetching, merging, exporting, or pushing so `ljos sync` always lands writes
@@ -5859,8 +5897,12 @@ fn sync_one(root: &Path, pull_import: bool, export_log: bool, asked: bool) -> Re
         // A note or a sitting whose push did not reach the remote left its
         // commit here. A sync by hand carries it, scope or none, unless
         // `LJOS_TRACKER_GIT` keeps tracker commits on this machine.
-        let set = std::env::var("LJOS_TRACKER_GIT").ok();
-        if tracker_git_value(set.as_deref()) == TrackerGit::Push {
+        let mode = crate::sidecar_log::effective_tracker_git_mode();
+        let set = (!mode.is_empty()).then_some(mode);
+        if tracker_git_value(set.as_deref()) == TrackerGit::Push
+            || (crate::sidecar_log::is_log_mode_value(set.as_deref())
+                && crate::sidecar_log::push_enabled())
+        {
             out.push_str(&push_pending(&root));
         } else if waiting_to_push(&root) {
             out.push_str(&format!(
@@ -6058,11 +6100,15 @@ fn git_within(
     // config, not whatever the caller exported.
     crate::git_identity::strip_git_identity(&mut cmd)
         .map_err(|why| anyhow::anyhow!("sync: user rules: {why}"))?;
-    // SAFETY: the closure runs in the forked child before exec. setpgid
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: the closure runs in the forked child before exec.
+    // `close_inherited_files` runs first with a bound computed before `fork`
+    // and uses only async-signal-safe calls and no allocation. `setpgid`
     // makes that child a group leader so a timed-out fetch can be killed
     // with the helpers it started. The child has no other threads.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            crate::close_inherited_files(-1, -1, limit);
             libc::setpgid(0, 0);
             Ok(())
         });
@@ -7251,8 +7297,85 @@ mod tests {
         }
         assert_eq!(quiet, "");
         assert!(said.contains("sync: off (LJOS_TRACKER_GIT)"), "{said}");
+        assert!(
+            said.contains("other machines: not visible until `ljos sync`"),
+            "{said}"
+        );
         assert!(!root.join(".gitattributes").exists());
         assert!(!root.join(".ljos/atoms").exists());
+    }
+
+    #[test]
+    fn seal_ticket_in_passing_separates_sidecar_log_mode_from_off() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = crate::test_env_lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "LJOS_TRACKER_GIT",
+            "VISSUE_ROOT",
+            "ISSUE_ROOT",
+            "XDG_CONFIG_HOME",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tracker");
+        let xdg = dir.path().join("xdg");
+        std::fs::create_dir_all(root.join(".ljos")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        let init = crate::git_cmd()
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            root.join(".ljos/sync.toml"),
+            "name = \"surf\"\nrecipients = []\n",
+        )
+        .unwrap();
+
+        std::env::set_var("VISSUE_ROOT", &root);
+        std::env::set_var("ISSUE_ROOT", &root);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+
+        std::env::set_var("LJOS_TRACKER_GIT", "log");
+        let log_said = seal_ticket_in_passing("surf-a1b2").unwrap();
+
+        std::env::set_var("LJOS_TRACKER_GIT", "off");
+        let off_said = seal_ticket_in_passing("surf-a1b2").unwrap();
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        assert!(
+            log_said.contains("sync: skipped (tracker_git=log)"),
+            "{log_said}"
+        );
+        assert!(
+            log_said.contains("other machines: not visible until `ljos sync`"),
+            "{log_said}"
+        );
+        assert!(!log_said.contains("sync: off"), "{log_said}");
+
+        assert!(
+            off_said.contains("sync: off (LJOS_TRACKER_GIT)"),
+            "{off_said}"
+        );
+        assert!(
+            off_said.contains("other machines: not visible until `ljos sync`"),
+            "{off_said}"
+        );
     }
 
     /// Finish's sync used to print an os error when `age` was not installed.
@@ -8685,6 +8808,17 @@ mod tests {
         assert!(!age_identity("# only a comment\n"));
         assert!(!age_identity(&format!("{line}\nnot a key\n")));
         assert!(!age_identity(&format!("{line}\0\n")));
+        let pq = format!("AGE-SECRET-KEY-PQ-1{}", "Q".repeat(58));
+        assert!(age_identity(&format!(
+            "# created: 2026-12-01T14:22:00Z\n# public key: age1pq1example\n{pq}\n"
+        )));
+        assert!(age_identity(&format!("{line}\n{pq}\n")));
+        assert!(!age_identity(&pq.to_lowercase()));
+        assert!(!age_identity("AGE-SECRET-KEY-PQ-1\n"));
+        assert!(!age_identity(&format!(
+            "AGE-SECRET-KEY-PQ-{}\n",
+            "Q".repeat(58)
+        )));
     }
 
     #[test]

@@ -242,15 +242,20 @@ def rewrite(iid, state):
 if cmd == "create":
     proj, title, i = "agent", "agent work", 0
     while i < len(rest):
-        if rest[i] in ("-p", "--parent", "-t", "--tags", "--priority", "--body") and i + 1 < len(rest):
-            if rest[i] == "-p":
+        word = rest[i]
+        flags = ("-p", "--parent", "-t", "--tags", "--priority", "--body", "--scope")
+        if word in flags and i + 1 < len(rest):
+            if word == "-p":
                 proj = rest[i + 1]
             i += 2
             continue
-        if rest[i] == "-q":
+        if word == "-q" or word == "--":
             i += 1
             continue
-        title = rest[i]
+        if word.startswith("--") and "=" in word:
+            i += 1
+            continue
+        title = word
         i += 1
     seq = root / ".seq"
     n = int(seq.read_text()) + 1 if seq.exists() else 1
@@ -1106,8 +1111,8 @@ fn only_post_commit_writes_the_commit_note() {
 }
 
 /// A commit made by hand in the tracker's own checkout is a tracker write.
-/// It is never booked, and a seat vissue.toml does not list, or no seat
-/// at all, is told so and kept in the book log.
+/// It is never booked. A named seat may write it. No seat at all is told
+/// so and kept in the book log.
 #[test]
 fn a_tracker_commit_is_checked_as_a_tracker_write() {
     let hab = Hab::new("repo");
@@ -1152,14 +1157,14 @@ fn a_tracker_commit_is_checked_as_a_tracker_write() {
         run(&["commit", "-q", "-m", name])
     };
 
-    let unlisted = commit("stranger.org", Some("stranger"));
-    assert!(unlisted.contains("tracker commit"), "{unlisted}");
-    assert!(unlisted.contains("no seat named stranger"), "{unlisted}");
+    let stranger = commit("stranger.org", Some("stranger"));
+    assert!(!stranger.contains("tracker commit"), "{stranger}");
+    assert!(!stranger.contains("no seat named stranger"), "{stranger}");
     let unnamed = commit("unnamed.org", None);
     assert!(unnamed.contains("tracker commit"), "{unnamed}");
     assert!(unnamed.contains("no seat is named"), "{unnamed}");
     let log = book_log(&hab);
-    assert!(log.contains("no seat named stranger"), "{log}");
+    assert!(!log.contains("no seat named stranger"), "{log}");
     assert!(log.contains("no seat is named"), "{log}");
 
     let listed = commit("saddle.org", Some("saddle"));
@@ -1544,10 +1549,10 @@ fn a_stale_pre_push_stub_is_named_and_reinstall_stops_the_push() {
     assert!(hooks_row().starts_with("ok\t"), "{}", hooks_row());
 }
 
-/// `write_seat("commit")` checks `vissue.toml` before the post-commit note.
-/// An unlisted seat and an agy conversation write no note. A listed seat does.
+/// `write_seat("commit")` checks that `vissue.toml` reads before the
+/// post-commit note. A named seat and an agy conversation both book.
 #[test]
-fn a_git_hook_notes_only_a_seat_vissue_toml_lists() {
+fn a_git_hook_notes_a_named_seat() {
     let hab = Hab::new("repo");
     install(&hab);
     #[expect(
@@ -1597,11 +1602,11 @@ fn a_git_hook_notes_only_a_seat_vissue_toml_lists() {
         &[("LJOS_SEAT", "stranger")],
         false,
     );
-    assert!(unlisted.contains("not booked"), "{unlisted}");
-    assert!(unlisted.contains("no seat named stranger"), "{unlisted}");
+    assert!(!unlisted.contains("not booked"), "{unlisted}");
+    assert!(!unlisted.contains("no seat named stranger"), "{unlisted}");
     assert!(
-        !book_log(&hab).contains("unlisted seat"),
-        "{}",
+        book_log(&hab).contains("unlisted seat") || unlisted.contains("note:"),
+        "stranger was not booked\nstderr: {unlisted}\nlog: {}",
         book_log(&hab)
     );
 
@@ -1611,10 +1616,10 @@ fn a_git_hook_notes_only_a_seat_vissue_toml_lists() {
         &[("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-0003-deed")],
         true,
     );
-    assert!(agy.contains("not booked"), "{agy}");
+    assert!(!agy.contains("not booked"), "{agy}");
     assert!(
-        !book_log(&hab).contains("agy conversation"),
-        "{}",
+        book_log(&hab).contains("agy conversation") || agy.contains("note:"),
+        "agy conversation was not booked\nstderr: {agy}\nlog: {}",
         book_log(&hab)
     );
 

@@ -97,7 +97,7 @@ fn text(out: &Output) -> String {
 
 fn home() -> (Home, ljos_test_boot::Packsetd) {
     let Some(packsetd) = on_path("packsetd") else {
-        panic!("packsetd is not on PATH; CI builds it from packset develop");
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh");
     };
     let dir = tempfile::tempdir().expect("home");
     for sub in [
@@ -714,4 +714,94 @@ fn two_seats_exchange_mail_and_the_prompt_writes_a_receipt() {
         1,
         "stop delivers the held note and writes the receipt: {pack}"
     );
+}
+
+/// A prompt hook whose pack is not listening keeps the mail line and prints
+/// the down-writer line after it, so the runner sees that mail went
+/// unchecked and how to start or install the pack.
+#[test]
+fn a_prompt_hook_over_a_closed_pack_port_keeps_the_mail_line() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+    cmd.args(["hook", "--prompt"]);
+    seat_env(&mut cmd, home.path(), "/usr/bin:/bin", None);
+    cmd.env("LJOS_SEAT", "bob")
+        .env("PACKSET_URL", "http://127.0.0.1:9")
+        .env("LJOS_HOOKD", "off");
+    let started = Instant::now();
+    let out = run(cmd, Some("check the mail please\n"));
+    let took = started.elapsed();
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        took < Duration::from_secs(20),
+        "the hook waited {took:?}\n{said}"
+    );
+    // The hook's stdout is one JSON answer. The runner reads the note in
+    // additionalContext, and that note is the mail line and then the
+    // down-writer line.
+    let shown = ljos_cli::hook_text(&String::from_utf8_lossy(&out.stdout));
+    let lines: Vec<&str> = shown.lines().collect();
+    let mail = lines
+        .iter()
+        .position(|line| line.contains(ljos_cli::mail::MAIL_UNCHECKED))
+        .unwrap_or_else(|| panic!("no mail line\n{said}"));
+    assert!(
+        lines[mail].contains("run `ljos inbox` to check again"),
+        "{said}"
+    );
+    let down = lines
+        .iter()
+        .position(|line| {
+            !line.contains(ljos_cli::mail::MAIL_UNCHECKED)
+                && (line.contains("packset ensure") || line.contains("install --locked packset"))
+        })
+        .unwrap_or_else(|| panic!("no down-writer line\n{said}"));
+    assert!(
+        mail < down,
+        "the down-writer line comes before the mail line\n{said}"
+    );
+}
+
+/// Inbox, send and reply over a closed pack port print the mail line in
+/// place of the down-writer line. With `packset` on `PATH` a later run can
+/// start the writer, so the status stays the retry status the down line
+/// gives.
+#[test]
+fn a_mail_command_over_a_closed_pack_port_keeps_the_retry_status() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    ljos_cli::install_executable(&bin.join("packset"), "#!/bin/sh\nexit 1\n").unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    for args in [
+        &["inbox"][..],
+        &["send", "ada", "hello", "--new-seat"],
+        &["reply", "m-1", "hi"],
+    ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
+        cmd.args(args);
+        seat_env(&mut cmd, home.path(), &path, None);
+        cmd.env("LJOS_SEAT", "bob")
+            .env("PACKSET_URL", "http://127.0.0.1:9")
+            .env("LJOS_HOOKD", "off");
+        let out = run(cmd, None);
+        let said = text(&out);
+        assert!(
+            said.contains(ljos_cli::mail::MAIL_QUIET),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("packset ensure"), "{args:?}: {said}");
+        assert_eq!(out.status.code(), Some(75), "{args:?}: {said}");
+    }
 }

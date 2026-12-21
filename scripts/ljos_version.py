@@ -9,6 +9,10 @@ marker, so the block at the end of this file checks them.
     cog -I scripts --check @cogfiles.txt     fails on any copy that differs
     python3 scripts/ljos_version.py       rewrites every copy
 
+The script also rewrites the ljos version and the crates.io (cached) version
+in the doctor and help samples of the docs. gen_samples.py writes those
+samples from a built binary, and this step needs none.
+
 Run cog from the checkout root.
 """
 
@@ -33,6 +37,37 @@ JSON_COPIES = [
 ]
 
 _VERSION_VALUE = re.compile(r'("version"\s*:\s*")([^"]*)(")')
+
+# The samples that name the crate version: the doctor row and the help
+# excerpt, each on an org page and an rst page. gen_samples.py writes the same
+# blocks from a built binary, and takes their pages and marker lines from here.
+SAMPLE_PAGES = {
+    "doctor": ("docs/orgmode/howto-check.org", "docs/source/howto-check.rst"),
+    "help": ("docs/orgmode/reference-help.org", "docs/source/reference-help.rst"),
+}
+
+
+def sample_markers(key: str, rst: bool) -> tuple[str, str]:
+    """The line that opens a sample block and the line that closes it."""
+    lead = ".." if rst else "#"
+    return f"{lead} BEGIN ljos-sample {key}", f"{lead} END ljos-sample {key}"
+
+
+# Each tuple is a file, the line that opens the block and the line that
+# closes it.
+SAMPLE_REGIONS = [
+    (page, *sample_markers(key, page.endswith(".rst")))
+    for key, pages in SAMPLE_PAGES.items()
+    for page in pages
+]
+
+# The two forms finish_export.py --check-versions reads: "ljos X.Y.Z" and the
+# number after "crates.io (cached)" in the doctor row. A "v" before the number
+# stays, as the check reads it. The "(cached)" form needs the "crates.io" in
+# front, so a note in the prose that says "(cached)" is left as it is.
+_SAMPLE_VERSION = re.compile(
+    r"((?:\bljos|\bcrates\.io[ \t]+\(cached\))[ \t]+v?)\d+\.\d+\.\d+\b"
+)
 
 
 def version() -> str:
@@ -94,6 +129,27 @@ def write_json() -> None:
             print(f"{name}: {want}")
 
 
+def sample_versions(text: str, begin: str, end: str, want: str) -> str:
+    """Set each version in the block between the begin and end lines to want."""
+    head, found, rest = text.partition(begin)
+    block, closed, tail = rest.partition(end)
+    if not found or not closed:
+        raise SystemExit(f"no sample block between {begin!r} and {end!r}")
+    return head + found + _SAMPLE_VERSION.sub(lambda m: m.group(1) + want, block) + closed + tail
+
+
+def write_samples() -> None:
+    """Set the version in each doc sample block, keeping the rest of the page."""
+    want = version()
+    for name, begin, end in SAMPLE_REGIONS:
+        file = ROOT / name
+        text = file.read_text(encoding="utf-8")
+        written = sample_versions(text, begin, end, want)
+        if written != text:
+            file.write_text(written, encoding="utf-8")
+            print(f"{name}: {want}")
+
+
 def cogfiles() -> list[str]:
     return [line.strip() for line in COGFILES.read_text(encoding="utf-8").splitlines() if line.strip()]
 
@@ -116,6 +172,7 @@ def main() -> int:
 
     sys.dont_write_bytecode = True
     write_json()
+    write_samples()
     return Cog().main(["cog", "-I", str(ROOT / "scripts"), "-r", "--verbosity=1", f"&{COGFILES}"])
 
 

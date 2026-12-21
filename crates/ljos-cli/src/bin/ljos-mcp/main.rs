@@ -340,6 +340,31 @@ fn apply_place(seat: Option<&str>, tracker: Option<&std::path::Path>) {
     }
 }
 
+/// Both transports use this stack. The runtime default is 2 MiB per worker
+/// and per blocking thread, and those stacks stay for the life of the process.
+const WORKER_STACK: usize = 1024 * 1024;
+
+fn runtime_builder(listening: bool) -> tokio::runtime::Builder {
+    let mut builder = if listening {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).max_blocking_threads(8);
+        builder
+    } else {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.max_blocking_threads(4);
+        builder
+    };
+    builder
+        .thread_stack_size(WORKER_STACK)
+        .thread_keep_alive(std::time::Duration::from_secs(2))
+        .enable_all();
+    builder
+}
+
+fn runtime(listening: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    runtime_builder(listening).build()
+}
+
 /// Clients keep one server per thread for days, so an idle one must be
 /// cheap. A tool's work runs on the blocking pool or blocks a worker for
 /// one call, so two workers keep the stdin reader moving; the pool is
@@ -351,6 +376,7 @@ fn apply_place(seat: Option<&str>, tracker: Option<&std::path::Path>) {
 fn main() {
     ljos_cli::output::set_output_kind(ljos_cli::output::Kind::Machine);
     ljos_cli::output::install_panic_hook();
+    let _ = ljos_cli::raise_open_file_limit();
     if let Err(err) = run() {
         ljos_cli::output::say_error(&err);
         std::process::exit(1);
@@ -370,20 +396,7 @@ fn run() -> anyhow::Result<()> {
         Invocation::Listen { seat, tracker, .. } => (seat.as_deref(), tracker.as_deref(), true),
     };
     apply_place(seat, tracker);
-    let runtime = match invocation {
-        Invocation::Stdio { .. } => tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(4)
-            .thread_stack_size(1024 * 1024)
-            .thread_keep_alive(std::time::Duration::from_secs(2))
-            .enable_all()
-            .build()?,
-        Invocation::Listen { .. } => tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(8)
-            .thread_keep_alive(std::time::Duration::from_secs(2))
-            .enable_all()
-            .build()?,
-    };
+    let runtime = runtime(listening)?;
     let ended = match invocation {
         Invocation::Stdio { .. } => runtime.block_on(serve()),
         Invocation::Listen {
@@ -442,4 +455,28 @@ async fn serve() -> anyhow::Result<()> {
     ljos_cli::retire_seat(ljos_cli::runner_pid());
     ended?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both transports configure `WORKER_STACK` on the Tokio builder.
+    /// Probing `pthread_attr_getstack` inside a multi-test process flakes
+    /// on glibc because NPTL's `stack_cache` recycles exited 2 MiB test
+    /// stacks for 1 MiB requests (`size <= cached <= 4 * size`).
+    #[test]
+    fn a_listen_blocking_thread_uses_the_stdio_stack() {
+        let _process = crate::process_lock();
+        let want = format!("thread_stack_size: Some({WORKER_STACK})");
+        let stdio_dbg = format!("{:?}", runtime_builder(false));
+        let listen_dbg = format!("{:?}", runtime_builder(true));
+        assert!(stdio_dbg.contains(&want), "stdio builder: {stdio_dbg}");
+        assert!(listen_dbg.contains(&want), "listen builder: {listen_dbg}");
+        let rt = runtime(true).expect("listen runtime");
+        let ran = rt
+            .block_on(async { tokio::task::spawn_blocking(|| 1usize).await })
+            .expect("blocking task");
+        assert_eq!(ran, 1);
+    }
 }

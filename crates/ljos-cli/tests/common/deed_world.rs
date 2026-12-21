@@ -11,6 +11,9 @@ mod sibling;
 
 pub const ISSUE: &str = "demo-a1b2";
 
+/// A second issue on the board, so a note that lands on the wrong one shows.
+pub const OTHER: &str = "demo-c3d4";
+
 pub struct World {
     root: tempfile::TempDir,
     path: String,
@@ -19,6 +22,26 @@ pub struct World {
 impl World {
     pub fn new() -> Self {
         let vissue = sibling::require("vissue").unwrap_or_else(|line| panic!("{line}"));
+        Self::from_vissue(vissue)
+    }
+
+    /// The `vissue` on `PATH`, without the pin's version check.
+    ///
+    /// The encrypt test uses this so a vissue that takes `--encrypt` can
+    /// run. `deedar` is still the pin.
+    pub fn with_vissue_on_path() -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let vissue = std::env::split_paths(&path).find_map(|dir| {
+            let bin = dir.join("vissue");
+            bin.is_file().then_some(bin)
+        });
+        let Some(vissue) = vissue else {
+            panic!("vissue is not on PATH");
+        };
+        Self::from_vissue(vissue)
+    }
+
+    fn from_vissue(vissue: PathBuf) -> Self {
         let deedar = sibling::require("deedar").unwrap_or_else(|line| panic!("{line}"));
         let root = tempfile::tempdir().unwrap();
         for dir in [
@@ -58,6 +81,26 @@ impl World {
         world.git(&["add", "."]);
         world.git(&["commit", "-q", "-m", "seed"]);
         world
+    }
+
+    /// Append a second heading and commit it, the way [`World::new`] writes
+    /// the first, so the board and the commit count agree.
+    pub fn second_issue(&self) {
+        let path = self.tracker().join("Software/demo/issues.org");
+        let mut org = std::fs::read_to_string(&path).unwrap();
+        if !org.ends_with('\n') {
+            org.push('\n');
+        }
+        org.push_str(&format!(
+            "* TODO [#B] Other\n:PROPERTIES:\n:ID:         {OTHER}\n:END:\n"
+        ));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&path, org).unwrap();
+        self.git(&["add", "Software/demo/issues.org"]);
+        self.git(&["commit", "-q", "-m", "second issue"]);
     }
 
     pub fn dir(&self) -> &Path {
@@ -124,6 +167,27 @@ impl World {
             .unwrap()
     }
 
+    /// A hold record this process's child can read. The seat is `alice`,
+    /// and the pid is this test, which is the parent of `ljos`.
+    pub fn hold(&self, issue: &str) {
+        let run = self.dir().join("run/ljos");
+        std::fs::create_dir_all(&run).unwrap();
+        let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            run.join("hold-sitting"),
+            format!(
+                "alice\nalice\n{}\n{}\n2026-01-01T00:00:00Z\n{issue}\n-\n",
+                std::process::id(),
+                comm.trim()
+            ),
+        )
+        .unwrap();
+    }
+
     pub fn ljos(&self, args: &[&str]) -> Output {
         self.command(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
@@ -183,6 +247,18 @@ pub fn stderr(out: &Output) -> String {
 /// Send `calls` to `ljos-mcp` with every tool listed, and return the
 /// answers by id.
 pub fn mcp(world: &World, calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    mcp_with_path(world, calls, None)
+}
+
+/// [`mcp`] with `front` ahead of the `ljos` directory on `PATH`.
+///
+/// A `vissue` shim placed there reads `VISSUE_RAN_MARKER` and writes
+/// `vissue-ran` in the world directory.
+pub fn mcp_with_path(
+    world: &World,
+    calls: &[serde_json::Value],
+    front: Option<&Path>,
+) -> Vec<serde_json::Value> {
     use std::io::Write as _;
     let mut lines = vec![
         serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -192,16 +268,25 @@ pub fn mcp(world: &World, calls: &[serde_json::Value]) -> Vec<serde_json::Value>
     ];
     lines.extend(calls.iter().cloned());
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_ljos"));
-    let path = format!("{}:{}", bin.parent().unwrap().display(), world.path);
-    let mut child = world
-        .command(env!("CARGO_BIN_EXE_ljos-mcp"))
-        .env("PATH", path)
+    let path = match front {
+        Some(dir) => format!(
+            "{}:{}:{}",
+            dir.display(),
+            bin.parent().unwrap().display(),
+            world.path
+        ),
+        None => format!("{}:{}", bin.parent().unwrap().display(), world.path),
+    };
+    let mut cmd = world.command(env!("CARGO_BIN_EXE_ljos-mcp"));
+    cmd.env("PATH", &path)
         .env("LJOS_MCP_TOOLS", "all")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if front.is_some() {
+        cmd.env("VISSUE_RAN_MARKER", world.dir().join("vissue-ran"));
+    }
+    let mut child = cmd.spawn().unwrap();
     let pid = child.id();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(120));

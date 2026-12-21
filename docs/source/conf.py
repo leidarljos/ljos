@@ -35,6 +35,8 @@ html_favicon = "_static/favicon.svg"
 html_logo = "_static/mark.svg"
 html_title = "ljos"
 html_baseurl = "https://leidarljos.github.io/ljos/"
+sitemap_url_scheme = "{link}"
+html_extra_path = ["robots.txt", "llms.txt", "llms-full.txt"]
 html_copy_source = True
 html_css_files = ["custom.css"]
 

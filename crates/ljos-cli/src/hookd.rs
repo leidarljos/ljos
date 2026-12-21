@@ -217,17 +217,46 @@ fn run_dir() -> PathBuf {
     dir
 }
 
-fn env_num(key: &str) -> Option<u64> {
-    std::env::var(key).ok()?.trim().parse().ok()
+fn parse_count(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|text| text.trim().parse::<u64>().ok())
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// `LJOS_HOOK_SLOTS` as a count. Zero and other text stay at the CPU
+/// count, from 2 to 8.
+#[must_use]
+pub(crate) fn slots_counted(raw: Option<&str>) -> crate::Counted {
+    match parse_count(raw).filter(|n| *n > 0) {
+        Some(n) => crate::Counted::Used(u64::try_from(n).unwrap_or(u64::MAX)),
+        None => crate::Counted::Ignored(u64::try_from(slot_fallback()).unwrap_or(2)),
+    }
+}
+
+fn slot_fallback() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 8)
+}
+
+/// `LJOS_HOOK_QUEUE` as a count. Other text stays at [`QUEUE_CAP`].
+/// `0` is kept.
+#[must_use]
+pub(crate) fn queue_counted(raw: Option<&str>) -> crate::Counted {
+    match parse_count(raw) {
+        Some(n) => crate::Counted::Used(u64::try_from(n).unwrap_or(u64::MAX)),
+        None => crate::Counted::Ignored(u64::try_from(QUEUE_CAP).unwrap_or(64)),
+    }
 }
 
 fn admit_budget() -> Duration {
-    if let Some(ms) = env_num("LJOS_HOOK_ADMIT_MS") {
-        return Duration::from_millis(ms);
-    }
-    // The queue and the work share the hook's wall budget. A slot that
-    // never comes is judged in this process once that budget is spent.
-    Duration::from_millis(ADMIT_MS.min(crate::HOOK_WALL_BUDGET_MS))
+    Duration::from_millis(admit_from(std::env::var("LJOS_HOOK_ADMIT_MS").ok().as_deref()).value())
+}
+
+/// `LJOS_HOOK_ADMIT_MS` as milliseconds. Other text stays at
+/// [`ADMIT_MS`] cut by [`crate::HOOK_WALL_BUDGET_MS`]. `0` is kept.
+#[must_use]
+pub(crate) fn admit_from(raw: Option<&str>) -> crate::Counted {
+    crate::counted_u64(raw, ADMIT_MS.min(crate::HOOK_WALL_BUDGET_MS))
 }
 
 enum Ask {
@@ -496,9 +525,13 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
             cmd.env(key, val);
         }
     }
-    // SAFETY: setsid is async-signal-safe and touches only the child.
+    let limit = crate::open_file_scan_limit(0);
+    // SAFETY: `close_inherited_files` runs first after `fork` with a bound
+    // computed before `fork`, using only async-signal-safe calls and no
+    // allocation. `setsid` is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            crate::close_inherited_files(-1, -1, limit);
             libc::setsid();
             Ok(())
         });
@@ -632,20 +665,29 @@ fn flight(dir: &Path, deadline: Instant) -> Result<(Held, u64), String> {
 /// How many hook calls may run at once: `LJOS_HOOK_SLOTS`, else the CPU
 /// count between 2 and 8.
 fn slots() -> usize {
-    env_num("LJOS_HOOK_SLOTS")
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(2, std::num::NonZeroUsize::get)
-                .clamp(2, 8)
-        })
+    usize::try_from(slots_counted(std::env::var("LJOS_HOOK_SLOTS").ok().as_deref()).value())
+        .unwrap_or_else(|_| slot_fallback())
 }
 
 fn queue_cap() -> usize {
-    env_num("LJOS_HOOK_QUEUE")
-        .and_then(|n| usize::try_from(n).ok())
+    usize::try_from(queue_counted(std::env::var("LJOS_HOOK_QUEUE").ok().as_deref()).value())
         .unwrap_or(QUEUE_CAP)
+}
+
+/// Whether another accepted connection may wait for a worker.
+///
+/// `pending` is the queue length before this connection. At `cap` the
+/// caller answers `full` and drops the socket. The gate's own waiter cap
+/// is behind this queue; without the check a burst holds a stream for
+/// every connection the process can accept.
+fn admit_pending(pending: usize, cap: usize) -> bool {
+    cap > 0 && pending < cap
+}
+
+/// Tell the caller the queue is full, in the text reply both wires parse.
+fn reject_full(mut stream: &UnixStream, waiting: usize) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = writeln!(stream, "full {waiting}");
 }
 
 /// Per-waiter wakeup slot for O(1) targeted FIFO handoff (no thundering herd).
@@ -1015,6 +1057,11 @@ pub fn serve() -> i32 {
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !admit_pending(st.pending.len(), gate.cap) {
+                drop(st);
+                reject_full(&stream, gate.cap);
+                continue;
+            }
             st.pending.push_back(stream);
             if st.idle > 0 {
                 cv.notify_one();
@@ -1186,6 +1233,34 @@ pub fn timings_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_accept_queue_stops_at_its_cap() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(admit_pending(0, 2));
+        assert!(admit_pending(1, 2));
+        assert!(!admit_pending(2, 2));
+        assert!(!admit_pending(8, 1));
+        assert!(!admit_pending(0, 0));
+    }
+
+    #[test]
+    fn a_full_hook_queue_answers_full_and_closes() {
+        let _env_read = crate::test_env_read_lock();
+        let (client, server) = UnixStream::pair().unwrap();
+        // Set the timeout while both ends are connected. A closed peer
+        // can make setsockopt return EINVAL on macOS.
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        reject_full(&server, 64);
+        drop(server);
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "full 64\n");
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+    }
 
     #[test]
     fn only_a_plain_hook_is_admitted() {

@@ -235,6 +235,12 @@ fn slow_lib(dir: &Path) -> std::path::PathBuf {
     so
 }
 
+/// How long a `Seat` run waits before it kills the child and panics.
+/// A row that checks the time asserts its own bound, 8 s at most, and
+/// that assert prints the child's output. This limit only stops a child
+/// that hangs, so it stays well above every bound.
+const CHILD_HANG_LIMIT: Duration = Duration::from_secs(20);
+
 struct Seat {
     dir: tempfile::TempDir,
     home: std::path::PathBuf,
@@ -369,7 +375,7 @@ impl Seat {
                 let _ = pipe.write_all(bytes);
             }
         }
-        let limit = Duration::from_secs(6);
+        let limit = CHILD_HANG_LIMIT;
         let status = loop {
             if started.elapsed() > limit {
                 let _ = child.kill();

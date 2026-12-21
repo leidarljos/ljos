@@ -265,7 +265,8 @@ pub fn hand(name: &str, runner: &str, task: &str) -> Result<String> {
     let argv_for = |resume: bool| {
         runner_argv(runner, resume).with_context(|| {
             format!(
-                "persona {name}: runner {runner:?} is not a [[harness]] in {}",
+                "persona {name}: {} is not a [[harness]] in {}",
+                crate::public_text::runner_phrase(runner),
                 crate::harnesses_path().display()
             )
         })

@@ -3,6 +3,8 @@
 //! and memory tools.
 
 ljos_test_boot::harness!();
+#[path = "common/doc_text.rs"]
+mod doc_text;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -158,6 +160,31 @@ fn the_default_list_is_the_core_set_and_all_is_opt_in() {
     assert!(every.iter().any(|n| n == "ljos_bump_plan"), "{every:?}");
 }
 
+/// Whether `readme` has the line `- mcp-name: <name>`.
+/// A checkout with CRLF line endings ends each line in `\r`, so the `\r` is
+/// stripped before the line is compared.
+fn readme_names_server(readme: &str, name: &str) -> bool {
+    let text = readme
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.contains(&format!("- mcp-name: {name}\n"))
+}
+
+/// A README with CRLF line endings names the server the same as one with LF
+/// endings, and a README with another name still does not.
+#[test]
+fn a_readme_with_crlf_line_endings_names_the_server() {
+    let name = "io.github.leidarljos/ljos";
+    let lf = format!("# ljos\n\n- mcp-name: {name}\n\nText.\n");
+    let crlf = lf.replace('\n', "\r\n");
+    assert!(readme_names_server(&lf, name), "{lf:?}");
+    assert!(readme_names_server(&crlf, name), "{crlf:?}");
+    let other = crlf.replace(name, "io.github.example/other");
+    assert!(!readme_names_server(&other, name), "{other:?}");
+}
+
 /// The registry entry names the crate, starts it as `ljos mcp`, and its name
 /// is the one the README carries as the registry checks it on crates.io.
 #[test]
@@ -173,8 +200,10 @@ fn server_json_and_the_readme_name_the_same_server() {
     let entry: serde_json::Value = serde_json::from_str(&entry).unwrap();
     let name = entry["name"].as_str().unwrap();
     assert_eq!(name, "io.github.leidarljos/ljos");
-    let line = format!("- mcp-name: {name}\n");
-    assert!(readme.contains(&line), "README lacks {line:?}");
+    assert!(
+        readme_names_server(&readme, name),
+        "README lacks the line \"- mcp-name: {name}\""
+    );
     let package = &entry["packages"][0];
     assert_eq!(package["registryType"], "cargo");
     assert_eq!(package["identifier"], env!("CARGO_PKG_NAME"));
@@ -206,6 +235,9 @@ fn measured_tool_counts_are_the_documented_counts() {
         let text = std::fs::read_to_string(root.join(path))
             .unwrap()
             .replace(',', "");
-        assert!(text.contains(&clause), "{path} lacks {clause:?}");
+        assert!(
+            doc_text::has_sentence(&text, &clause),
+            "{path} lacks {clause:?}"
+        );
     }
 }

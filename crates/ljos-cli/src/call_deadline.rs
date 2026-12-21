@@ -5,9 +5,12 @@
 //! is whole seconds. Unset is 60. A few seconds in, one line names the
 //! part still running. When the time is up the child and its process group
 //! are killed, one line names the part and what was not written, and the
-//! process exits non-zero. After [`mark_finish`], [`stop`] prints
+//! process exits non-zero. A guarded `vissue vote ID --json` read in
+//! `ljos finish` returns the stall, and this deadline does not exit the
+//! process. After [`mark_finish`], [`stop`] prints
 //! [`crate::FINISH_TIMEOUT_NEXT_CLI`] on the following line. A stall that
-//! `finish` returns prints that same line on its own line after the stall line.
+//! `finish` returns prints that same line on its own line after the stall line,
+//! unless the returned error says `Nothing was written`.
 //!
 //! A hook, a sitting, and a tool call keep the shorter budget they already
 //! armed. Pack sockets keep theirs too.
@@ -62,7 +65,8 @@ pub fn finish_left() -> Option<Duration> {
 ///
 /// The CLI `ljos finish` sets the flag. MCP `ljos_finish` leaves it unset.
 /// A stall that `finish` returns then prints
-/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line.
+/// [`crate::FINISH_TIMEOUT_NEXT_CLI`] on its own line after the stall line,
+/// unless the returned error says `Nothing was written`.
 #[must_use]
 pub fn finishing() -> bool {
     FINISH.load(Ordering::Acquire)
@@ -77,12 +81,15 @@ pub const NOTICE: Duration = Duration::from_secs(3);
 /// How long one external call may run.
 #[must_use]
 pub fn timeout() -> Duration {
-    let secs = std::env::var("LJOS_CALL_TIMEOUT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(
+        call_timeout_counted(std::env::var("LJOS_CALL_TIMEOUT").ok().as_deref()).value(),
+    )
+}
+
+/// `LJOS_CALL_TIMEOUT` as seconds. Zero and other text stay at [`DEFAULT_SECS`].
+#[must_use]
+pub(crate) fn call_timeout_counted(raw: Option<&str>) -> crate::Counted {
+    crate::positive_u64(raw, DEFAULT_SECS)
 }
 
 /// The program name, without a directory.
@@ -191,6 +198,89 @@ pub fn stall_line(program: &str, args: &[impl AsRef<str>], limit: Duration) -> S
     )
 }
 
+/// A deadline or call-cap stop, carried as the error's type.
+///
+/// `Display` is the stall line. A missing binary, and a refusal whose
+/// text quotes `did not answer in `, are not this error.
+#[derive(Debug)]
+pub struct CallStall {
+    line: String,
+}
+
+impl CallStall {
+    /// Wrap a stall line as a typed stall error.
+    #[must_use]
+    pub fn new(line: String) -> Self {
+        Self { line }
+    }
+}
+
+impl std::fmt::Display for CallStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
+    }
+}
+
+impl std::error::Error for CallStall {}
+
+/// Payload of a timed-out [`std::io::Error`] whose source is [`CallStall`].
+///
+/// [`std::io::Error::source`] returns the custom error's source, not the
+/// custom error. This payload's source is the stall, so
+/// [`anyhow::Error::chain`] sees [`CallStall`].
+#[derive(Debug)]
+struct IoStall {
+    stall: CallStall,
+}
+
+impl std::fmt::Display for IoStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.stall, f)
+    }
+}
+
+impl std::error::Error for IoStall {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.stall)
+    }
+}
+
+/// Build an [`anyhow::Error`] carrying [`CallStall`].
+#[must_use]
+pub fn stall_error(line: String) -> anyhow::Error {
+    anyhow::Error::new(CallStall::new(line))
+}
+
+/// Build an [`std::io::Error`] of kind `TimedOut` carrying [`CallStall`].
+///
+/// [`std::io::Error::source`] is the stall, so [`is_stall`] sees it.
+#[must_use]
+pub fn stall_io_error(line: String) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        IoStall {
+            stall: CallStall::new(line),
+        },
+    )
+}
+
+/// Whether `err` carries a [`CallStall`] anywhere in its cause chain.
+#[must_use]
+pub fn is_stall(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<CallStall>())
+}
+
+/// Whether `ljos finish` should print [`crate::FINISH_TIMEOUT_NEXT_CLI`]
+/// after returning `err`.
+#[must_use]
+pub fn finish_timeout_next(err: &anyhow::Error) -> bool {
+    finish_timeout_next_when(finishing(), err)
+}
+
+fn finish_timeout_next_when(is_finishing: bool, err: &anyhow::Error) -> bool {
+    is_finishing && is_stall(err) && !format!("{err:#}").contains("Nothing was written")
+}
+
 /// Whether `text` is a call that ran out of time.
 ///
 /// The old phrase `did not answer in time` and `did not answer in 60s`
@@ -282,5 +372,36 @@ mod tests {
             Duration::from_millis(400)
         )));
         assert!(stalled("sh did not answer in time"));
+    }
+
+    #[test]
+    fn is_stall_matches_typed_stall_errors_through_the_chain() {
+        let _env_read = crate::test_env_read_lock();
+        let line = stall_line("claimdag", &["get", "demo"], Duration::from_secs(3));
+        let direct = stall_error(line.clone());
+        assert!(is_stall(&direct));
+        assert!(is_stall(&direct.context("while finishing demo")));
+        let io_err: anyhow::Error = stall_io_error(line).into();
+        assert!(is_stall(&io_err));
+        assert!(is_stall(&io_err.context("outer context")));
+
+        let refusal = anyhow::anyhow!("refused: ticket says tracker did not answer in 60s");
+        assert!(stalled(&format!("{refusal:#}")));
+        assert!(!is_stall(&refusal));
+    }
+
+    #[test]
+    fn finish_timeout_next_requires_a_typed_stall() {
+        let _env_read = crate::test_env_read_lock();
+        let line = stall_line("claimdag", &["get", "demo"], Duration::from_secs(3));
+        let stall = stall_error(line.clone());
+        assert!(finish_timeout_next_when(true, &stall));
+        assert!(!finish_timeout_next_when(false, &stall));
+
+        let nothing_written = stall_error(line).context("Nothing was written");
+        assert!(!finish_timeout_next_when(true, &nothing_written));
+
+        let refusal = anyhow::anyhow!("refused: ticket says tracker did not answer in 60s");
+        assert!(!finish_timeout_next_when(true, &refusal));
     }
 }

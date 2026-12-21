@@ -1,11 +1,8 @@
 //! `ljos_guard_check` answers with its verdict whatever the seat.
 //!
-//! the command harness on a laptop passed `seat: the command harness` to a tracker that listed no seat
-//! by that name. The server refused the call before the guard ran, with
-//! "no seat named the command harness on this tracker" and a list of thread ids, so the
-//! agent could run nothing. The guard acts under no seat, so an unknown or
-//! missing seat must not stop it. A tool that acts under the seat still
-//! refuses a name the call made up, in one short line with named seats.
+//! The guard acts under no seat, so an unknown or missing seat must not
+//! stop it. A claim names the seat it was given, including one the roster
+//! does not list.
 
 ljos_test_boot::harness!();
 
@@ -162,10 +159,7 @@ fn the_guard_answers_for_a_seat_the_tracker_does_not_know() {
     assert!(!said.contains("pass seat"), "{said}");
     assert!(said.contains("/srv/data"), "{held}");
     let claim = answer(12);
-    assert_eq!(claim["result"]["isError"], true, "{claim}");
     let said = text(&claim);
-    assert!(said.contains("no seat named nobody"), "{said}");
-    assert!(said.contains("inky"), "{said}");
-    assert!(!said.contains(THREAD_ID), "{said}");
-    assert!(!said.contains("01a0dab3"), "{said}");
+    assert!(!said.contains("no seat named"), "{said}");
+    assert!(!said.contains("seat-unlisted"), "{said}");
 }

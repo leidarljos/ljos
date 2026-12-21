@@ -5,16 +5,18 @@ description: Put a choice with more than one defensible answer to a vote and rea
 
 # Decide by vote
 
-A decision lives on a ticket. Each voter casts one ballot, and
-`ljos consensus` reads the result, weighting voters by how often they were
-right before.
+A decision lives on a ticket.
+Each voter casts one ballot, and `ljos consensus` reads the result,
+weighting voters by how often they were right before.
 
 1. File the decision:
    `ljos file "Choose X or Y for Z" --top -p PROJECT -t decision --options X,Y`.
    `--options` writes the body line that starts `Options:`.
-2. Open a sitting on it (`ljos sitting ISSUE`). A decision ticket binds the
-   panel recipe and writes one brief per persona.
-3. Cast ballots. Your own:
+2. Open a sitting on it (`ljos sitting ISSUE`).
+   A decision ticket binds the panel recipe and writes one brief per
+   persona.
+3. Cast ballots.
+   Your own:
 
    ```
    ljos vote ISSUE --for OPTION --confidence 0.7 --used none

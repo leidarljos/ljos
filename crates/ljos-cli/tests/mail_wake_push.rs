@@ -58,7 +58,9 @@ fn packsetd_bin() -> PathBuf {
             let fallback = PathBuf::from("/tmp/packset-bin/packsetd");
             fallback.is_file().then_some(fallback)
         })
-        .unwrap_or_else(|| panic!("packsetd is not on PATH; CI builds it from packset develop"))
+        .unwrap_or_else(|| {
+            panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh")
+        })
 }
 
 /// Spawn packsetd under `pack_home` and return once `/health` answers.

@@ -424,3 +424,560 @@ fn rows_with_no_parent_go_under_the_held_issue_as_ljos_file_does() {
         said(&filed)
     );
 }
+
+/// A row the tracker refuses is named by its line, as the parser's own row
+/// errors name it: the CSV header is row 1, and a blank JSON Lines line is
+/// counted.
+#[test]
+fn a_refused_row_is_named_by_its_line() {
+    let world = World::new();
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            "title,parent\nRow 2,\nRow 3,demo-0000\n".to_string(),
+        ),
+        (
+            "rows.jsonl",
+            "{\"title\": \"Row 1\"}\n\n{\"title\": \"Row 3\", \"parent\": \"demo-0000\"}\n"
+                .to_string(),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file, "-p", "demo"]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains("row 3: --parent demo-0000"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert!(
+            stderr(&filed)
+                .contains("nothing was filed: the 1 tickets written before it were taken back"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}
+
+/// A row whose parent names a project the tracker does not have is refused
+/// as an unknown parent while filing, and named by its line too.
+#[test]
+fn a_row_in_no_project_is_named_by_its_line() {
+    let world = World::new();
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            format!("title,parent\nUnder demo,{ISSUE}\nLost,ghost-zzzz\n"),
+        ),
+        (
+            "rows.jsonl",
+            format!(
+                "{{\"title\": \"Under demo\", \"parent\": \"{ISSUE}\"}}\n\n{{\"title\": \"Lost\", \"parent\": \"ghost-zzzz\"}}\n"
+            ),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains(
+                "row 3: --parent ghost-zzzz does not refer to any known id",
+            ),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}
+
+/// A row whose parent is in a project that `vissue.toml` projects from another
+/// tracker is refused before anything is filed, and named by its line.
+#[test]
+fn a_row_in_a_projected_project_is_named_by_its_line() {
+    let world = World::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        world.tracker().join("vissue.toml"),
+        "prefix = \"Software\"\n\n[[projection.board]]\nproject = \"mirror\"\nsource = \"/nonexistent/tracker\"\nmirror = \"share/mirror.org\"\n",
+    )
+    .unwrap();
+    world.git(&["add", "vissue.toml"]);
+    world.git(&["commit", "-q", "-m", "mirror"]);
+    let before = world.commits();
+    let files = tracked(&world);
+    for (name, rows) in [
+        (
+            "rows.csv",
+            format!("title,parent\nUnder demo,{ISSUE}\nMirrored,mirror-zzzz\n"),
+        ),
+        (
+            "rows.jsonl",
+            format!(
+                "{{\"title\": \"Under demo\", \"parent\": \"{ISSUE}\"}}\n\n{{\"title\": \"Mirrored\", \"parent\": \"mirror-zzzz\"}}\n"
+            ),
+        ),
+    ] {
+        let file = world.write(name, rows);
+        let filed = world.ljos(&["file", "--from", &file]);
+        assert_eq!(filed.status.code(), Some(1), "{name}: {}", said(&filed));
+        assert!(
+            stderr(&filed).contains("row 3: mirror is projected from another tracker"),
+            "{name}: {}",
+            said(&filed)
+        );
+        assert_eq!(tracked(&world), files, "{name}");
+    }
+    assert_eq!(world.commits(), before);
+}
+
+/// A title after `--` that reads like `--from` is a title when no `--from`
+/// comes before it.
+#[test]
+fn a_title_after_the_separator_that_reads_like_from_is_filed() {
+    let world = World::new();
+    let before = world.commits();
+    let headed = headings(&world);
+    let filed = world.ljos(&["file", "-p", "demo", "--", "--from"]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert_eq!(world.commits(), before + 1, "{}", said(&filed));
+    assert_eq!(headings(&world), headed + 1, "{}", said(&filed));
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(org.contains("] --from\n"), "{org}");
+}
+
+/// A decision prompt that starts with a dash is filed with that title.
+#[test]
+fn a_decision_prompt_that_starts_with_a_dash_is_filed_with_that_title() {
+    let world = World::new();
+    let prompt = world.write("prompt.txt", "--force the deploy now?\n");
+    let log = world.dir().join("panel.log");
+    let log = log.display().to_string();
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args([
+            "open-panel",
+            "--prompt-file",
+            prompt.as_str(),
+            "--log",
+            log.as_str(),
+        ])
+        .env("LJOS_PROJECT", "demo")
+        .output()
+        .unwrap();
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(
+        org.contains("--force the deploy now?"),
+        "{}\n{org}",
+        said(&filed)
+    );
+}
+
+/// A body joined to its flag can start with a dash.
+#[test]
+fn a_body_joined_to_its_flag_can_start_with_a_dash() {
+    let world = World::new();
+    let before = world.commits();
+    let filed = world.ljos(&["file", "-p", "demo", "--body=--hello", "--", "Dash body"]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert_eq!(world.commits(), before + 1, "{}", said(&filed));
+    let org = std::fs::read_to_string(world.tracker().join("Software/demo/issues.org")).unwrap();
+    assert!(org.contains("] Dash body\n"), "{org}\n{}", said(&filed));
+    assert!(
+        org.lines().any(|line| line == "--hello"),
+        "{org}\n{}",
+        said(&filed)
+    );
+}
+
+/// Rows that name no project, filed from `LJOS_PROJECT`, say so once.
+#[test]
+fn rows_from_ljos_project_name_that_source_once() {
+    let world = World::new();
+    let dir = world.tracker().join("Software/seatproj");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        dir.join("issues.org"),
+        "* TODO [#B] Seat plan\n:PROPERTIES:\n:ID:         seatproj-c3d4\n:END:\n",
+    )
+    .unwrap();
+    world.git(&["add", "."]);
+    world.git(&["commit", "-q", "-m", "seatproj"]);
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n{\"title\": \"Two\"}\n");
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file])
+        .env("LJOS_PROJECT", "seatproj")
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(filed.status.success(), "{}", said(&filed));
+    let err = stderr(&filed);
+    assert_eq!(
+        err.matches("project seatproj: LJOS_PROJECT").count(),
+        1,
+        "{err}"
+    );
+    let out = stdout(&filed);
+    let ids: Vec<&str> = out.lines().collect();
+    assert_eq!(ids.len(), 2, "{}", said(&filed));
+    assert!(ids.iter().all(|id| id.starts_with("seatproj-")), "{ids:?}");
+    assert!(!out.contains("project "), "{}", said(&filed));
+}
+
+/// A prefix-qualified `LJOS_PROJECT` files in the project name, and says so once.
+#[test]
+fn rows_from_a_prefixed_ljos_project_name_the_filed_project_once() {
+    let world = World::new();
+    let dir = world.tracker().join("Software/seatproj");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        dir.join("issues.org"),
+        "* TODO [#B] Seat plan\n:PROPERTIES:\n:ID:         seatproj-c3d4\n:END:\n",
+    )
+    .unwrap();
+    world.git(&["add", "."]);
+    world.git(&["commit", "-q", "-m", "seatproj"]);
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n{\"title\": \"Two\"}\n");
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file])
+        .env("LJOS_PROJECT", "Software/seatproj")
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(filed.status.success(), "{}", said(&filed));
+    let err = stderr(&filed);
+    assert_eq!(
+        err.matches("project seatproj: LJOS_PROJECT").count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("project Software/"), "{err}");
+    assert!(err.contains("filed 2 tickets in seatproj"), "{err}");
+    let out = stdout(&filed);
+    let ids: Vec<&str> = out.lines().collect();
+    assert_eq!(ids.len(), 2, "{}", said(&filed));
+    assert!(ids.iter().all(|id| id.starts_with("seatproj-")), "{ids:?}");
+}
+
+/// `LJOS_PROJECT=foo/bar` is refused, with no source line and no ticket.
+#[test]
+fn rows_from_a_refused_ljos_project_print_no_source_line() {
+    let world = World::new();
+    let before = tracked(&world);
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n");
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file])
+        .env("LJOS_PROJECT", "foo/bar")
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    let err = stderr(&filed);
+    assert_eq!(filed.status.code(), Some(1), "{}", said(&filed));
+    assert_eq!(stdout(&filed), "", "{}", said(&filed));
+    assert!(
+        !err.lines().any(|line| line.starts_with("project ")),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|line| line == "file --from: row 1: project: pass -p bar, not -p foo/bar"),
+        "{err}"
+    );
+    assert_eq!(tracked(&world), before);
+}
+
+/// Plant `name` under `Software/` and commit it, the way the seat tests do.
+fn plant_project(world: &World, name: &str) {
+    let dir = world.tracker().join("Software").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        dir.join("issues.org"),
+        format!("* TODO [#B] Seat plan\n:PROPERTIES:\n:ID:         {name}-c3d4\n:END:\n"),
+    )
+    .unwrap();
+    world.git(&["add", "."]);
+    world.git(&["commit", "-q", "-m", "plant"]);
+}
+
+/// File two untitled rows from `env_project` in a checkout that names none.
+fn file_two(world: &World, env_project: &str) -> std::process::Output {
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n{\"title\": \"Two\"}\n");
+    world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file])
+        .env("LJOS_PROJECT", env_project)
+        .current_dir(&scratch)
+        .output()
+        .unwrap()
+}
+
+/// A planted `Seatproj` is the spelling the source line and the ids use.
+fn assert_filed_in_seatproj(world: &World, filed: &std::process::Output) {
+    assert!(filed.status.success(), "{}", said(filed));
+    let err = stderr(filed);
+    assert_eq!(
+        err.matches("project Seatproj: LJOS_PROJECT").count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("project seatproj:"), "{err}");
+    assert!(err.contains("filed 2 tickets in Seatproj"), "{err}");
+    let out = stdout(filed);
+    let ids: Vec<&str> = out.lines().collect();
+    assert_eq!(ids.len(), 2, "{}", said(filed));
+    assert!(ids.iter().all(|id| id.starts_with("Seatproj-")), "{ids:?}");
+    let org =
+        std::fs::read_to_string(world.tracker().join("Software/Seatproj/issues.org")).unwrap();
+    assert!(ids.iter().all(|id| org.contains(id)), "{org}");
+    assert!(!world.tracker().join("Software/seatproj").exists());
+}
+
+/// `LJOS_PROJECT=seatproj` with a planted `Seatproj` names `Seatproj`.
+#[test]
+fn rows_from_a_case_different_ljos_project_name_the_filed_spelling() {
+    let world = World::new();
+    plant_project(&world, "Seatproj");
+    let filed = file_two(&world, "seatproj");
+    assert_filed_in_seatproj(&world, &filed);
+}
+
+/// The same fold when the value still carries the `Software/` prefix.
+#[test]
+fn rows_from_a_prefixed_case_different_ljos_project_name_the_filed_spelling() {
+    let world = World::new();
+    plant_project(&world, "Seatproj");
+    let filed = file_two(&world, "Software/seatproj");
+    assert_filed_in_seatproj(&world, &filed);
+}
+
+/// Three spaces is no project. Nothing is filed.
+#[test]
+fn rows_from_a_whitespace_ljos_project_name_no_project() {
+    let world = World::new();
+    let before = tracked(&world);
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n");
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file])
+        .env("LJOS_PROJECT", "   ")
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    let err = stderr(&filed);
+    assert_eq!(filed.status.code(), Some(1), "{}", said(&filed));
+    assert_eq!(stdout(&filed), "", "{}", said(&filed));
+    assert!(
+        !err.lines().any(|line| line.starts_with("project ")),
+        "{err}"
+    );
+    assert!(
+        err.lines().any(|line| {
+            line == "file --from: row 1: no project, so pass `-p NAME` or give the row a parent"
+        }),
+        "{err}"
+    );
+    assert_eq!(tracked(&world), before);
+}
+
+/// A git checkout under the world that names no project.
+fn bare_checkout(world: &World) -> std::path::PathBuf {
+    let scratch = world.dir().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let init = world
+        .command("git")
+        .current_dir(&scratch)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", said(&init));
+    scratch
+}
+
+/// Lines that name where an unnamed project came from.
+fn source_lines(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|line| line.starts_with("project ") && !line.starts_with("project:"))
+        .collect()
+}
+
+/// `--top` with no `-p` and no `LJOS_PROJECT` takes the in-repo
+/// `default_project` that `vissue identity` names, and says so once.
+#[test]
+fn rows_at_the_top_name_the_identity_default_once() {
+    let world = World::new();
+    let repo = world.dir().join("repo");
+    let tracker = repo.join(".ljos/tickets");
+    std::fs::create_dir_all(tracker.join("projects/demo")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        "prefix = \"projects\"\ndefault_project = \"demo\"\n",
+    )
+    .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        tracker.join("projects/demo/issues.org"),
+        format!("* TODO [#B] Scoreboard\n:PROPERTIES:\n:ID:         {ISSUE}\n:END:\n"),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "seed"][..],
+    ] {
+        let git = world
+            .command("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{}", said(&git));
+    }
+    let scratch = bare_checkout(&world);
+    let file = world.write("rows.jsonl", "{\"title\": \"One\"}\n{\"title\": \"Two\"}\n");
+    let filed = world
+        .command(env!("CARGO_BIN_EXE_ljos"))
+        .args(["file", "--from", &file, "--top"])
+        .env("VISSUE_ROOT", &tracker)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(filed.status.success(), "{}", said(&filed));
+    let err = stderr(&filed);
+    assert_eq!(
+        source_lines(&err),
+        vec!["project demo: default_project from vissue identity"],
+        "{err}"
+    );
+    let out = stdout(&filed);
+    let ids: Vec<&str> = out.lines().collect();
+    assert_eq!(ids.len(), 2, "{}", said(&filed));
+    assert!(ids.iter().all(|id| id.starts_with("demo-")), "{ids:?}");
+    let org = std::fs::read_to_string(tracker.join("projects/demo/issues.org")).unwrap();
+    assert!(ids.iter().all(|id| org.contains(id)), "{org}");
+}
+
+/// With `LJOS_PROJECT` set, a typed `-p`, a parent or a checkout project
+/// names the project, and no `LJOS_PROJECT` line is printed.
+#[test]
+fn rows_a_project_parent_or_checkout_names_print_no_ljos_project_line() {
+    let world = World::new();
+    plant_project(&world, "seatproj");
+    let scratch = bare_checkout(&world);
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        world
+            .command(env!("CARGO_BIN_EXE_ljos"))
+            .args(args)
+            .env("LJOS_PROJECT", "seatproj")
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    };
+
+    let plain = world.write("plain.jsonl", "{\"title\": \"Typed\"}\n");
+    let filed = run(&scratch, &["file", "--from", &plain, "-p", "demo"]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert!(stdout(&filed).starts_with("demo-"), "{}", said(&filed));
+    assert!(source_lines(&stderr(&filed)).is_empty(), "{}", said(&filed));
+
+    let child = world.write(
+        "child.jsonl",
+        format!("{{\"title\": \"Child\", \"parent\": \"{ISSUE}\"}}\n"),
+    );
+    let filed = run(&scratch, &["file", "--from", &child]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert!(stdout(&filed).starts_with("demo-"), "{}", said(&filed));
+    assert!(source_lines(&stderr(&filed)).is_empty(), "{}", said(&filed));
+
+    let mark = scratch.join(".ljos");
+    std::fs::create_dir_all(&mark).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(mark.join("project"), "demo\n").unwrap();
+    let filed = run(&scratch, &["file", "--from", &plain]);
+    assert!(filed.status.success(), "{}", said(&filed));
+    assert!(stdout(&filed).starts_with("demo-"), "{}", said(&filed));
+    let err = stderr(&filed);
+    let lines = source_lines(&err);
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with("project demo: "), "{lines:?}");
+    assert!(lines[0].contains(".ljos/project"), "{lines:?}");
+    assert!(!err.contains("LJOS_PROJECT"), "{err}");
+}

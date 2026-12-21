@@ -2,8 +2,9 @@
 //! one claim. The sitting reads the ticket back, leaves no pending file,
 //! and `ljos finish` does not write a second `Claimed by` line.
 //!
-//! A claim that never writes ends with `tracker did not answer in 4s`
-//! and leaves the ticket unclaimed.
+//! A claim that never writes ends with
+//! `tracker did not answer after 1 retry`
+//! under `LJOS_TRACKER_VERB_WAIT=4`, and leaves the ticket unclaimed.
 
 ljos_test_boot::harness!();
 
@@ -388,13 +389,19 @@ fn a_pending_claim_behind_a_slow_commit_is_written_on_note() {
 #[test]
 fn a_claim_that_never_lands_reports_the_tracker_stall() {
     let board = Board::new("exec sleep 60");
-    let (sitting, took) = board.ljos(&["sitting", &board.issue]);
+    let (sitting, took) = board.ljos_env(
+        &["sitting", &board.issue],
+        &[("LJOS_TRACKER_VERB_WAIT", "4")],
+    );
     let said = text_of(&sitting);
     assert!(
         took < Duration::from_secs(45),
         "a claim that never writes waited {took:?}\n{said}"
     );
-    assert!(said.contains("tracker did not answer in 4s"), "{said}");
+    assert!(
+        said.contains("tracker did not answer after 1 retry"),
+        "{said}"
+    );
     let org = board.org();
     assert!(
         !org.contains("CLAIMED_BY"),
@@ -409,6 +416,8 @@ fn a_claim_that_never_lands_reports_the_tracker_stall() {
 /// `STARTED` under `saddle@other` is another conversation. A `vissue claim`
 /// that sleeps and writes nothing is not this sitting's claim, and the
 /// sitting does not print `STARTED under`.
+/// The claim gets one retry, so the bound covers two 15 s waits and the
+/// playbook note.
 #[test]
 fn a_foreign_tag_is_not_read_back_as_this_claim() {
     let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\nexec sleep 60");
@@ -417,7 +426,7 @@ fn a_foreign_tag_is_not_read_back_as_this_claim() {
         board.ljos_env(&["sitting", &board.issue], &[("LJOS_HOLD", "saddle@mine")]);
     let said = text_of(&sitting);
     assert!(
-        took < Duration::from_secs(45),
+        took < Duration::from_secs(55),
         "foreign tag waited {took:?}\n{said}"
     );
     assert!(
@@ -472,9 +481,9 @@ fn a_sitting_reaches_its_local_claim_when_update_passes_the_wall() {
     );
 }
 
-/// The S2 sitting with a `vissue note` that sleeps. The playbook note runs
-/// under the sitting wall and stops there. The sitting says the playbook
-/// was not bound instead of printing it as bound.
+/// The S2 sitting with a `vissue note` that sleeps. The playbook note is
+/// asked under the sitting wall, and the wall stops it. The sitting says
+/// the playbook was not bound instead of printing it as bound.
 #[test]
 fn a_sitting_whose_playbook_note_stalls_does_not_report_it_bound() {
     let board = Board::new("exit 0");
@@ -492,9 +501,12 @@ fn a_sitting_whose_playbook_note_stalls_does_not_report_it_bound() {
         said.contains("claim-pending:"),
         "the sitting wall was not kept\n{said}"
     );
-    assert!(board.log_lines("note") >= 1, "no playbook note\n{said}");
     assert!(
         said.contains("playbook: ") && said.contains("tracker did not answer"),
+        "a stalled playbook note was reported as bound\n{said}"
+    );
+    assert!(
+        said.contains("the note was not written"),
         "a stalled playbook note was reported as bound\n{said}"
     );
 }
@@ -610,4 +622,650 @@ fn finish_skips_the_graph_claim_when_the_pending_reason_is_the_graph_miss() {
     assert_eq!(board.claims(), 0, "finish ran vissue claim\n{said}");
     assert_eq!(claimed_by_lines(&board.org()), 1, "{}\n{said}", board.org());
     assert!(!pending.exists(), "pending file kept\n{said}");
+}
+
+/// `2020-01-01 00:00:00 UTC`, before the stamp `started_under` writes.
+const PENDING_OLDER_THAN_CLAIM: u64 = 1_577_836_800;
+/// `2026-12-16 00:00:00 UTC`, after the stamp `started_under` writes.
+const PENDING_NEWER_THAN_CLAIM: u64 = 1_797_379_200;
+
+/// Set `path`'s mtime to `secs` after the Unix epoch.
+fn set_pending_mtime(path: &Path, secs: u64) {
+    let file = std::fs::File::open(path).unwrap();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    file.set_times(std::fs::FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
+/// Write a claim-pending file for the board's ticket holding `body`.
+/// The mtime is [`PENDING_OLDER_THAN_CLAIM`], so a drop that compares the
+/// file with `started_under`'s claim stamp sees an older file.
+fn seed_pending(board: &Board, body: &str) -> PathBuf {
+    let pending = board.pending();
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&pending, body).unwrap();
+    set_pending_mtime(&pending, PENDING_OLDER_THAN_CLAIM);
+    pending
+}
+
+/// A finish whose release removes the pending file prints no
+/// `claim-pending:` line, though the retry at the top of the finish missed.
+///
+/// The file names `carol` and the tracker shows `saddle`, so the retry is
+/// refused and writes the file again. The release that follows removes it.
+#[test]
+fn a_finish_whose_release_drops_the_pending_claim_prints_no_pending_line() {
+    let board = Board::new("printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0");
+    started_under(&board, "saddle");
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert!(
+        !said.contains("claim-pending"),
+        "the answer names the claim the release removed\n{said}"
+    );
+}
+
+/// Seed a cited deed and settled 2-voter consensus on the board's ticket so
+/// `ljos finish --close` passes the evidence gate and reaches the claim graph.
+fn seed_close_evidence(board: &Board, claim_arm: &str) {
+    let org = board.org();
+    let end = org.find(":END:").expect("properties");
+    let updated = format!("{}:DEEDS:      deed-close1\n{}", &org[..end], &org[end..]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a fixture issue file that is not a git hook"
+    )]
+    std::fs::write(board.issue_path(), updated).unwrap();
+    board.set_vissue(&format!(
+        "#!/bin/sh\ncase \"$1\" in\n  identity)\n    printf '%s\\n' 'vissue test' 'root={root}' 'prefix=Software' ;;\n  claim)\n    {claim_arm}\n    ;;\n  vote)\n    printf '%s' '[{{\"agent\":\"saddle\",\"choice\":\"ship\"}},{{\"agent\":\"clerk\",\"choice\":\"ship\"}}]' ;;\n  *) exit 0 ;;\nesac\n",
+        root = board.root.display(),
+    ));
+}
+
+/// A close the claim graph answers removes the pending file, so the
+/// retry's `claim-pending:` line is left out of the answer and later notes
+/// on the closed ticket do not claim it again.
+///
+/// The file names `carol` and the tracker shows `saddle`, so the retry is
+/// refused and writes the file again before the close. The claim graph has
+/// no node for the ticket, so the close drops the tracker's claim and runs
+/// no `claimdag complete`.
+#[test]
+fn a_close_the_claim_graph_answers_drops_the_pending_claim() {
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
+    started_under(&board, "saddle");
+    seed_close_evidence(&board, claim_arm);
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!pending.exists(), "the close left the pending file\n{said}");
+    assert!(
+        !said.contains("claim-pending:"),
+        "the answer names a claim the close removed\n{said}"
+    );
+}
+
+/// A close the claim graph completes removes the pending file and prints no
+/// `claim-pending:` line.
+///
+/// The claim graph gives a generation and takes the complete, so the close
+/// runs `claimdag complete` once.
+#[test]
+fn a_close_the_claim_graph_completes_drops_the_pending_claim() {
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
+    started_under(&board, "saddle");
+    seed_close_evidence(&board, claim_arm);
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=1' ;;\n  complete) printf '%s\\n' complete >> \"$CLAIM_LOG\"; echo 'gen=2 status done' ;;\n  list) echo '[]' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert_eq!(
+        board.log_lines("complete"),
+        1,
+        "the close did not complete the node\n{said}"
+    );
+    assert!(!pending.exists(), "the close left the pending file\n{said}");
+    assert!(
+        !said.contains("claim-pending:"),
+        "the answer names a claim the close removed\n{said}"
+    );
+}
+
+/// A close the claim graph refuses leaves the ticket open, so the pending
+/// file stays for the next call to retry.
+///
+/// The claim graph gives a generation and then refuses the complete. That
+/// is an answer and not a stall, so the finish fails off the quiet-graph
+/// path.
+#[test]
+fn a_close_the_claim_graph_refuses_keeps_the_pending_claim() {
+    let claim_arm = "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0";
+    let board = Board::new(claim_arm);
+    started_under(&board, "saddle");
+    seed_close_evidence(&board, claim_arm);
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=1' ;;\n  complete) echo 'claimdag: stale generation' >&2; exit 1 ;;\n  list) echo '[]' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "carol\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue, "--close"]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(!finish.status.success(), "{said}\n{}", board.org());
+    assert!(
+        said.contains("was not completed"),
+        "the close failed before the claim graph\n{said}"
+    );
+    let kept = std::fs::read_to_string(&pending).unwrap_or_default();
+    assert!(
+        kept.starts_with("carol\n"),
+        "the refused close removed the pending file\n{said}"
+    );
+}
+
+/// A finish whose retry lands the pending claim prints that claim, though
+/// the file is gone by the time the finish answers.
+#[test]
+fn a_finish_prints_the_pending_claim_its_retry_landed() {
+    let board = Board::new(&stamp_after(0.1));
+    script(
+        board.dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\n  list) echo '[]' ;;\n  claim) printf '%s\\n' 'gen=1' 'the graph took the claim' ;;\n  *) echo 'gen=1' ;;\nesac\n",
+    );
+    let pending = seed_pending(&board, "saddle\ntracker did not answer in 4s\n");
+    let (finish, took) = board.ljos(&["finish", &board.issue]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert_eq!(board.claims(), 1, "the retry did not claim\n{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert!(
+        said.contains("the graph took the claim"),
+        "the answer dropped the claim the retry landed\n{said}"
+    );
+    assert!(!said.contains("claim-pending"), "{said}");
+}
+
+/// The claim arm the finish tests use logs one claim line and succeeds.
+fn fast_claim_arm() -> &'static str {
+    "printf '%s\\n' claim >> \"$CLAIM_LOG\"\n    exit 0"
+}
+
+/// A claimdag that records every call and succeeds.
+fn record_graph(board: &Board) -> PathBuf {
+    let graph = board.dir.path().join("graph-calls");
+    script(
+        board.dir.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            graph.display()
+        ),
+    );
+    graph
+}
+
+/// `ljos note` under `LJOS_HOLD` names this conversation.
+fn note_as(board: &Board, holder: &str) -> (Output, Duration) {
+    board.ljos_env(
+        &["note", &board.issue, "probe note"],
+        &[("LJOS_HOLD", holder)],
+    )
+}
+
+/// An older tag of this seat is dropped once this conversation holds the ticket.
+/// No claim runs under the old tag.
+#[test]
+fn a_note_drops_a_pending_claim_an_older_tag_of_the_seat_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@oldtag\nthe claim graph did not answer\n");
+    let graph = record_graph(&board);
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    let graph_calls = std::fs::read_to_string(&graph).unwrap_or_default();
+    let claimed_old = said.contains("STARTED under saddle@oldtag")
+        || board.claims() != 0
+        || graph_calls
+            .lines()
+            .any(|line| line.starts_with("claim ") || line.starts_with("release "));
+    assert!(
+        !claimed_old,
+        "a claim under the old tag\n{said}\ngraph:\n{graph_calls}"
+    );
+    assert!(note.status.success(), "{said}\n{}", board.org());
+    assert!(!said.contains("claim-pending:"), "{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    let org = board.org();
+    assert!(
+        org.contains(":CLAIMED_BY: saddle@newtag"),
+        "holder:\n{org}\n{said}"
+    );
+    assert!(
+        !org.contains("saddle@oldtag"),
+        "the old tag was written:\n{org}\n{said}"
+    );
+}
+
+/// This conversation's pending claim is retried when an older tag holds the ticket.
+#[test]
+fn a_note_retries_a_pending_claim_of_this_conversation() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@oldtag");
+    let pending = seed_pending(&board, "saddle@newtag\nthe tracker timed out\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(
+        note.status.success() && board.claims() == 1,
+        "the live pending claim was dropped\n{said}"
+    );
+    assert!(!pending.exists(), "pending file kept\n{said}");
+}
+
+/// A pending claim that names another seat stays, with or without a tag.
+#[test]
+fn a_note_keeps_a_pending_claim_that_names_another_seat() {
+    for other in ["carol", "carol@othertag"] {
+        let board = Board::new(fast_claim_arm());
+        started_under(&board, "saddle@newtag");
+        let pending = seed_pending(&board, &format!("{other}\nthe tracker timed out\n"));
+        let (note, took) = note_as(&board, "saddle@newtag");
+        let said = text_of(&note);
+        assert!(
+            took < Duration::from_secs(20),
+            "note waited {took:?}\n{said}"
+        );
+        assert!(
+            note.status.success() && said.contains("claim-pending:"),
+            "{other}'s pending claim was dropped\n{said}"
+        );
+        let kept = std::fs::read_to_string(&pending).unwrap_or_default();
+        assert!(
+            kept.starts_with(&format!("{other}\n")),
+            "{other}'s pending claim was dropped\n{kept}\n{said}"
+        );
+        assert_eq!(board.claims(), 0, "note ran vissue claim\n{said}");
+        let org = board.org();
+        assert!(
+            org.contains(":CLAIMED_BY: saddle@newtag"),
+            "holder:\n{org}\n{said}"
+        );
+    }
+}
+
+/// The pending file names the tag the tracker shows, so the note drops it.
+#[test]
+fn a_note_drops_a_pending_claim_the_tracker_already_shows() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@newtag\nthe claim graph did not answer\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(note.status.success(), "{said}\n{}", board.org());
+    assert!(!said.contains("claim-pending:"), "{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    assert_eq!(board.claims(), 0, "note ran vissue claim\n{said}");
+    assert_eq!(claimed_by_lines(&board.org()), 1, "{}\n{said}", board.org());
+}
+
+/// A finish drops the pending claim an older tag of this seat left, as a
+/// note does. No claim runs under the old tag before the release.
+#[test]
+fn a_finish_drops_a_pending_claim_an_older_tag_of_the_seat_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@oldtag\nthe claim graph did not answer\n");
+    let graph = record_graph(&board);
+    let (finish, took) =
+        board.ljos_env(&["finish", &board.issue], &[("LJOS_HOLD", "saddle@newtag")]);
+    let said = text_of(&finish);
+    assert!(
+        took < Duration::from_secs(20),
+        "finish waited {took:?}\n{said}"
+    );
+    let graph_calls = std::fs::read_to_string(&graph).unwrap_or_default();
+    let claimed_old = said.contains("STARTED under saddle@oldtag")
+        || board.claims() != 0
+        || graph_calls.lines().any(|line| line.starts_with("claim "));
+    assert!(
+        !claimed_old,
+        "a claim under the old tag\n{said}\ngraph:\n{graph_calls}"
+    );
+    assert!(finish.status.success(), "{said}\n{}", board.org());
+    assert!(!said.contains("claim-pending:"), "{said}");
+    assert!(!pending.exists(), "pending file kept\n{said}");
+    let org = board.org();
+    assert!(
+        !org.contains("saddle@oldtag"),
+        "the old tag was written:\n{org}\n{said}"
+    );
+}
+
+/// A pending file with no holder on its first line is left as it is, and
+/// nothing is claimed.
+#[test]
+fn a_note_leaves_a_pending_file_that_names_no_holder() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let body = "\nthe tracker timed out\n";
+    let pending = seed_pending(&board, body);
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(note.status.success(), "{said}\n{}", board.org());
+    assert_eq!(board.claims(), 0, "note ran vissue claim\n{said}");
+    let kept = std::fs::read_to_string(&pending).unwrap_or_default();
+    assert_eq!(kept, body, "the pending file changed\n{said}");
+}
+
+/// An older tag's pending claim is retried when this conversation's name
+/// is left on a ticket that is no longer `STARTED`.
+#[test]
+fn a_note_retries_an_older_tag_on_a_ticket_that_is_not_started() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let org = board.org().replacen("* STARTED ", "* TODO ", 1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(board.issue_path(), org).unwrap();
+    let pending = seed_pending(&board, "saddle@oldtag\nthe tracker timed out\n");
+    let (note, took) = note_as(&board, "saddle@newtag");
+    let said = text_of(&note);
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{said}"
+    );
+    assert!(
+        note.status.success() && board.claims() == 1,
+        "the pending claim was dropped\n{said}\n{}",
+        board.org()
+    );
+    assert!(!pending.exists(), "pending file kept\n{said}");
+}
+
+/// An older tag's pending claim is retried when the ticket names no holder,
+/// whether it is still `TODO` or `STARTED` with an empty `CLAIMED_BY`.
+#[test]
+fn a_note_retries_an_older_tag_on_a_ticket_nobody_holds() {
+    for started in [false, true] {
+        let board = Board::new(fast_claim_arm());
+        if started {
+            started_under(&board, "");
+        }
+        let pending = seed_pending(&board, "saddle@oldtag\nthe tracker timed out\n");
+        let (note, took) = note_as(&board, "saddle@newtag");
+        let said = text_of(&note);
+        assert!(
+            took < Duration::from_secs(20),
+            "note waited {took:?}\n{said}"
+        );
+        assert!(
+            note.status.success() && board.claims() == 1,
+            "started {started}: the pending claim was dropped\n{said}\n{}",
+            board.org()
+        );
+        assert!(
+            !pending.exists(),
+            "started {started}: pending file kept\n{said}"
+        );
+    }
+}
+
+/// The old holder notes while a newer tag's pending file is on disk.
+/// The claim stamp is older than the file, so the note retries that claim.
+fn retry_newer_tag(board: &Board, pending: &Path, said: &str, took: Duration, ok: bool) {
+    assert!(took < Duration::from_secs(20), "waited {took:?}\n{said}");
+    assert!(
+        ok && board.claims() == 1 && said.contains("STARTED under saddle@mine"),
+        "the newer pending claim was dropped\n{said}\n{}",
+        board.org()
+    );
+    assert!(!pending.exists(), "the retry left the pending file\n{said}");
+}
+
+/// A newer tag's pending file is retried when the old holder notes.
+/// The card stays `STARTED` under `saddle@other` and the file is newer
+/// than that claim, so the note claims `saddle@mine` instead of deleting
+/// the file.
+#[test]
+fn a_note_retries_a_newer_tag_the_old_holder_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@other");
+    let pending = seed_pending(&board, "saddle@mine\nthe claim graph did not answer\n");
+    set_pending_mtime(&pending, PENDING_NEWER_THAN_CLAIM);
+    let (note, took) = note_as(&board, "saddle@other");
+    retry_newer_tag(
+        &board,
+        &pending,
+        &text_of(&note),
+        took,
+        note.status.success(),
+    );
+}
+
+/// A finish by the old holder retries a newer tag's pending file, as a
+/// note does.
+#[test]
+fn a_finish_retries_a_newer_tag_the_old_holder_left() {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@other");
+    let pending = seed_pending(&board, "saddle@mine\nthe claim graph did not answer\n");
+    set_pending_mtime(&pending, PENDING_NEWER_THAN_CLAIM);
+    let (finish, took) =
+        board.ljos_env(&["finish", &board.issue], &[("LJOS_HOLD", "saddle@other")]);
+    retry_newer_tag(
+        &board,
+        &pending,
+        &text_of(&finish),
+        took,
+        finish.status.success(),
+    );
+}
+
+/// `2026-12-06 18:00:00 UTC`, the claim stamp `started_under` writes when
+/// the note runs under `TZ=UTC`.
+const CLAIM_STAMP_UTC: u64 = 1_796_580_000;
+
+/// Rewrite the board's ticket with `edit`.
+fn edit_org(board: &Board, edit: impl FnOnce(String) -> String) {
+    let org = edit(board.org());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(board.issue_path(), org).unwrap();
+}
+
+/// Give the ticket a `CLAIMED_AT` of `at`.
+fn set_claimed_at(board: &Board, at: &str) {
+    edit_org(board, |org| {
+        let end = org.find(":END:").expect("properties");
+        format!("{}:CLAIMED_AT: {at}\n{}", &org[..end], &org[end..])
+    });
+}
+
+/// Drop every `Claimed by` logbook line from the ticket.
+fn drop_claim_lines(board: &Board) {
+    edit_org(board, |org| {
+        org.lines()
+            .filter(|line| !line.trim_start().starts_with("- Claimed by "))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    });
+}
+
+/// `saddle@newtag` holds the ticket, `saddle@oldtag` left the pending file,
+/// and `note_by` notes. `ready` shapes the ticket and the file first.
+fn note_on_older_tag(note_by: &str, ready: impl FnOnce(&Board, &Path)) -> (Board, PathBuf, Output) {
+    let board = Board::new(fast_claim_arm());
+    started_under(&board, "saddle@newtag");
+    let pending = seed_pending(&board, "saddle@oldtag\nthe tracker timed out\n");
+    ready(&board, &pending);
+    let (note, took) = board.ljos_env(
+        &["note", &board.issue, "probe note"],
+        &[("LJOS_HOLD", note_by), ("TZ", "UTC")],
+    );
+    assert!(
+        took < Duration::from_secs(20),
+        "note waited {took:?}\n{}",
+        text_of(&note)
+    );
+    (board, pending, note)
+}
+
+/// The note claimed under the old tag once and the file is gone.
+fn assert_retried(board: &Board, pending: &Path, note: &Output, case: &str) {
+    let said = text_of(note);
+    assert!(
+        note.status.success() && board.claims() == 1,
+        "{case}: the pending claim was dropped\n{said}\n{}",
+        board.org()
+    );
+    assert!(!pending.exists(), "{case}: pending file kept\n{said}");
+}
+
+/// The note dropped the file and claimed nothing.
+fn assert_dropped(board: &Board, pending: &Path, note: &Output, case: &str) {
+    let said = text_of(note);
+    assert!(note.status.success(), "{case}: {said}\n{}", board.org());
+    assert_eq!(
+        board.claims(),
+        0,
+        "{case}: a claim under the old tag\n{said}"
+    );
+    assert!(!said.contains("claim-pending:"), "{case}: {said}");
+    assert!(!pending.exists(), "{case}: pending file kept\n{said}");
+}
+
+/// A card with `claimed_at` is read by it, so a `claimed_at` newer than
+/// the file drops it with no `Claimed by` line on the card.
+#[test]
+fn a_note_drops_an_older_tag_by_claimed_at() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        drop_claim_lines(board);
+        set_claimed_at(board, "[2026-12-06 Sun 18:00]");
+    });
+    assert_dropped(&board, &pending, &note, "claimed_at alone");
+}
+
+/// A `claimed_at` older than the file wins over a newer `Claimed by` line,
+/// so the older tag is retried.
+#[test]
+fn a_note_takes_claimed_at_over_a_newer_claim_line() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        set_claimed_at(board, "[2019-06-01 Sat 12:00]");
+    });
+    assert_retried(&board, &pending, &note, "claimed_at older than the file");
+}
+
+/// A `claimed_at` that does not parse is no claim time, even with a newer
+/// `Claimed by` line, so the older tag is retried.
+#[test]
+fn a_note_retries_an_older_tag_when_claimed_at_does_not_parse() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        set_claimed_at(board, "[2026-12-06 Sun 18:00:30]");
+    });
+    assert_retried(&board, &pending, &note, "claimed_at with seconds");
+}
+
+/// A card with no claim time retries the older tag.
+#[test]
+fn a_note_retries_an_older_tag_when_the_card_has_no_claim_time() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |board, _| {
+        drop_claim_lines(board);
+    });
+    assert_retried(&board, &pending, &note, "no claim time");
+}
+
+/// A file time before the epoch cannot be read, so the older tag is
+/// retried.
+#[test]
+fn a_note_retries_an_older_tag_when_the_file_time_cannot_be_read() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+        let file = std::fs::File::open(pending).unwrap();
+        let when = std::time::UNIX_EPOCH - Duration::from_secs(86_400);
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    });
+    assert_retried(&board, &pending, &note, "file time before the epoch");
+}
+
+/// The claim time is read to the minute. A file written one second before
+/// that minute is dropped; a file written at it or later in that minute
+/// is retried.
+#[test]
+fn a_note_drops_an_older_tag_only_from_an_earlier_minute() {
+    let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+        set_pending_mtime(pending, CLAIM_STAMP_UTC - 1);
+    });
+    assert_dropped(&board, &pending, &note, "one second before the claim");
+    for (case, secs) in [
+        ("at the claim minute", CLAIM_STAMP_UTC),
+        ("late in the claim minute", CLAIM_STAMP_UTC + 59),
+    ] {
+        let (board, pending, note) = note_on_older_tag("saddle@newtag", |_, pending| {
+            set_pending_mtime(pending, secs);
+        });
+        assert_retried(&board, &pending, &note, case);
+    }
+}
+
+/// A third tag of the seat does not hold the ticket, so its note retries
+/// the older tag's file rather than dropping it.
+#[test]
+fn a_note_by_another_tag_retries_an_older_tag() {
+    let (board, pending, note) = note_on_older_tag("saddle@third", |_, _| {});
+    assert_retried(&board, &pending, &note, "a note by saddle@third");
 }

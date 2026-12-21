@@ -186,9 +186,13 @@ fn committed_layout(dir: &Path) -> bool {
     let Some(prefix) = prefix_at(dir) else {
         return false;
     };
-    dir.join(prefix).is_dir()
-        && (work_tree(dir).is_none()
-            || git_in(dir, &["cat-file", "-e", "HEAD:./vissue.toml"]).is_some())
+    if !dir.join(prefix).is_dir() {
+        return false;
+    }
+    if work_tree(dir).is_none() {
+        return true;
+    }
+    git_in(dir, &["cat-file", "-e", "HEAD:./vissue.toml"]).is_some()
 }
 
 fn serves_named_remote(dir: &Path) -> bool {
@@ -334,8 +338,11 @@ pub fn configured() -> Option<PathBuf> {
     (!named.is_empty()).then(|| crate::expand(named))
 }
 
-/// Whether `ISSUE_ROOT` or `VISSUE_ROOT` already names a tracker, which
-/// every child inherits and which outranks everything below it.
+/// Whether `ISSUE_ROOT` or `VISSUE_ROOT` already names a root, which every
+/// child inherits and which outranks the configured tracker here. A review
+/// packet can be that root and still not hold the id. [`crate::issue_spot::route_env`]
+/// points that id's `vissue` child at the configured tracker once the id
+/// is found there.
 #[must_use]
 pub fn named_in_env() -> bool {
     ["ISSUE_ROOT", "VISSUE_ROOT"]
@@ -350,7 +357,10 @@ pub fn named_in_env() -> bool {
 /// child inherits that one, nor when the working directory is a tracker
 /// that carries a `vissue.toml`: standing in a tracker means that tracker,
 /// and this keeps vissue's own rule. Nothing is set either when the seat
-/// configured no root, where there is nothing to name.
+/// configured no root, where there is nothing to name. An id the inherited
+/// root does not hold is retargeted later by [`crate::issue_spot::route_env`],
+/// which sets `VISSUE_NO_ROUTE` only after the configured layout is found
+/// and does not clear `LJOS_SEAT`, `VISSUE_AGENT`, or the harness session.
 pub fn bind_root(cmd: &mut std::process::Command) {
     if in_repo_requested() {
         if let Ok(here) = crate::process_cwd() {
@@ -460,7 +470,7 @@ pub fn pin_root() {
 /// none of those. A board file with no issue id is not a tracker issue.
 #[must_use]
 pub fn product_checkout(dir: &Path) -> Option<PathBuf> {
-    if is_in_repo_tracker(dir) || inside_in_repo_tracker(dir) {
+    if sidecar_mark(dir) || is_in_repo_tracker(dir) || inside_in_repo_tracker(dir) {
         return None;
     }
     let top = work_tree(dir)?;
@@ -482,7 +492,13 @@ pub fn product_checkout(dir: &Path) -> Option<PathBuf> {
 /// before that layout is committed. Issue files already in the checkout
 /// are the tracker a commit is writing.
 fn intrinsic_tracker(dir: &Path) -> bool {
-    is_tracker(dir) || seat_root_is(dir) || holds_tracker_issues(dir)
+    sidecar_mark(dir) || is_tracker(dir) || seat_root_is(dir) || holds_tracker_issues(dir)
+}
+
+/// A tracker that already logs through the RFC 9162 sidecar. Later writes
+/// skip `git cat-file` and `git check-ignore` on the hot path.
+fn sidecar_mark(dir: &Path) -> bool {
+    dir.join(".sidecar/pack").is_file() || dir.join(".sidecar/ljos-state.json").is_file()
 }
 
 /// Whether `dir` is the directory `ljos onboard` makes for this seat.

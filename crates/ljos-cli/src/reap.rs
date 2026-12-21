@@ -23,13 +23,13 @@ pub fn parse_idle(s: &str) -> Result<Duration> {
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = n
         .parse()
-        .map_err(|_| anyhow::anyhow!("reap: --idle {s:?} wants a number and s, m, h or d"))?;
+        .map_err(|_| anyhow::anyhow!("{}", crate::public_text::idle_line(s)))?;
     let secs = match unit {
         "s" => n,
         "m" | "" => n * 60,
         "h" => n * 3600,
         "d" => n * 86400,
-        _ => bail!("reap: --idle {s:?} wants a number and s, m, h or d"),
+        _ => bail!("{}", crate::public_text::idle_line(s)),
     };
     Ok(Duration::from_secs(secs))
 }
@@ -164,7 +164,7 @@ pub fn reap(idle: Duration, apply: bool) -> Result<String> {
         });
         match mail {
             Ok(s) => out.push_str(&s),
-            Err(e) => out.push_str(&format!("reap: {}: mail to {seat} failed: {e}\n", h.id)),
+            Err(e) => out.push_str(&mail_failed(&h.id, &seat, &e)),
         }
     }
     out.push_str(&enforce_quorum_deadlines(apply));
@@ -180,6 +180,19 @@ pub fn reap(idle: Duration, apply: bool) -> Result<String> {
         }
     ));
     Ok(out)
+}
+
+/// The reap line for a mail that failed after its claim was released.
+/// The release is written, and a second reap finds nothing idle and sends
+/// nothing, so a pack that did not answer names the send to run.
+fn mail_failed(id: &str, seat: &str, err: &anyhow::Error) -> String {
+    if err.to_string() == crate::mail::MAIL_QUIET {
+        format!(
+            "reap: {id}: released, but the pack did not answer, so the mail to {seat} was not sent; run `ljos send {seat} --new-seat --issue {id} TEXT`\n"
+        )
+    } else {
+        format!("reap: {id}: mail to {seat} failed: {err}\n")
+    }
 }
 
 /// The note `ljos file --quorum N --deadline T` leaves on a decision.
@@ -334,6 +347,23 @@ mod tests {
         assert_eq!(
             due,
             vec![("d-1".to_string(), 3, "2000-01-01T00:00:00Z".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_mail_the_pack_did_not_take_names_the_send_not_the_reap() {
+        let _env_read = crate::test_env_read_lock();
+        let quiet = anyhow::anyhow!("500: the store is down").context(crate::mail::MAIL_QUIET);
+        let line = mail_failed("ab-1", "ada", &quiet);
+        assert_eq!(
+            line,
+            "reap: ab-1: released, but the pack did not answer, so the mail to ada was not sent; run `ljos send ada --new-seat --issue ab-1 TEXT`\n"
+        );
+        assert!(!line.contains("run the command again"), "{line}");
+        let posted = anyhow::anyhow!("timed out").context("send: POST /v1/atoms failed");
+        assert_eq!(
+            mail_failed("ab-1", "ada", &posted),
+            "reap: ab-1: mail to ada failed: send: POST /v1/atoms failed\n"
         );
     }
 

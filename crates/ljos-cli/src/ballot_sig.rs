@@ -3,10 +3,14 @@
 //! `$XDG_DATA_HOME/ljos/seats/SEAT/ballot.key` (or `LJOS_SEAT_KEY`), so
 //! seats sharing one HOME still sign apart. The signature rides on the
 //! issue as a `ballot-sig:` note. The tracker pins each seat's public key
-//! the first time it signs (`.ljos-seat-keys` at the tracker root,
-//! committed). Another key is refused with `will not re-sign`. A mismatched
-//! pin stops before a signature note (`the signature was not written`).
-//! The drawer row stays. The count reads the drawer agent.
+//! the first time it signs (`.ljos-seat-keys` on the tracker that holds the
+//! issue, committed). A packet `VISSUE_ROOT` that does not hold the issue
+//! is not that tracker. Another key is refused with `will not re-sign`.
+//! A key that differs from the pin, including a pin stored on another row
+//! for the same seat, does not sign and does not change the pin file. The
+//! refusal names the machine, the seat and the pin row (`the signature was
+//! not written`). A tracker write that already landed stays unsigned. The
+//! drawer row stays. The count reads the drawer agent.
 //! Each voter name counts once, and that name's newest row is the one
 //! that counts.
 //!
@@ -348,8 +352,8 @@ pub fn observe_pin(pins: &mut BTreeMap<String, String>, voter: &str, key: &str) 
     }
 }
 
-fn key_prefix(key: &str) -> &str {
-    &key[..12.min(key.len())]
+fn key_prefix(key: &str) -> String {
+    key.chars().take(12).collect()
 }
 
 pub(crate) fn key_from_file(path: &std::path::Path) -> Result<SigningKey> {
@@ -533,7 +537,7 @@ pub fn load_or_create(path: &std::path::Path) -> Result<SigningKey> {
 /// [`crate::slot::require_tracker_history`] could not make the history
 /// readable. A missing parent is not "the ballot was not there yet".
 pub fn recorded_before_signing(issue: &str, voter: &str, choice: &str) -> Result<bool, String> {
-    let Some(root) = env_root() else {
+    let Some(root) = pin_root_for(issue) else {
         return Ok(false);
     };
     recorded_before_signing_in(&root, issue, voter, choice)
@@ -587,15 +591,16 @@ pub fn recorded_before_signing_in(
 }
 
 pub(crate) fn env_root() -> Option<PathBuf> {
-    std::env::var_os("VISSUE_ROOT")
+    std::env::var_os("ISSUE_ROOT")
         .filter(|r| !r.is_empty())
+        .or_else(|| std::env::var_os("VISSUE_ROOT").filter(|r| !r.is_empty()))
         .map(PathBuf::from)
 }
 
-/// What `git ARGS` prints in the tracker at `VISSUE_ROOT`, trimmed, when
-/// it succeeds. Replacements and grafts are off ([`git_history`]).
-pub(crate) fn tracker_git(args: &[&str]) -> Option<String> {
-    git_in(&env_root()?, args)
+/// What `git ARGS` prints in `root`, trimmed, when it succeeds.
+/// Replacements and grafts are off ([`git_history`]).
+pub(crate) fn tracker_git_in(root: &Path, args: &[&str]) -> Option<String> {
+    git_in(root, args)
 }
 
 /// Whether `VISSUE_ROOT` names a git checkout. `None` when no tracker root is
@@ -611,6 +616,12 @@ pub fn tracker_is_git_checkout() -> Option<bool> {
         return Some(false);
     }
     Some(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Whether `root` is a git work tree. False when git did not say so.
+#[must_use]
+pub(crate) fn tracker_is_git_checkout_in(root: &Path) -> bool {
+    tracker_git_in(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
 }
 
 /// `git` in `root` with replacements and grafts off. Pin order is the
@@ -774,9 +785,76 @@ pub fn verifies(issue: &str, note: &SigNote) -> bool {
     signature_ok(&note.key, &note.sig, &covered(issue, note))
 }
 
-/// The tracker root the pins live at.
+/// Root whose `.ljos-seat-keys` belongs to `issue`.
+///
+/// [`crate::issue_spot::find`] names the tracker that holds `issue`, so a
+/// packet `VISSUE_ROOT` is not where the pin is read or written. When the
+/// id is not found, [`vissue_core::Layout::resolve`] is used only when that
+/// layout has a tracker. A guessed working directory that is not a tracker
+/// is refused, and [`env_root`] is the fallback.
+pub(crate) fn pin_root_for(issue: &str) -> Option<PathBuf> {
+    if let Some(spot) = crate::issue_spot::find(issue) {
+        return Some(spot.layout.root().to_path_buf());
+    }
+    vissue_core::Layout::resolve(None, None)
+        .ok()
+        .filter(|layout| layout.require_tracker().is_ok())
+        .map(|layout| layout.root().to_path_buf())
+        .or_else(env_root)
+}
+
+/// `.ljos-seat-keys` for [`pin_root_for`].
+fn pin_path_for(issue: &str) -> Option<PathBuf> {
+    Some(pin_root_for(issue)?.join(PIN_FILE))
+}
+
+/// `.ljos-seat-keys` at [`env_root`].
+///
+/// Doctor reads this file. Nothing is created and the pin is not written.
+/// Signing an issue uses [`pin_path_for`], so a packet `VISSUE_ROOT` that
+/// does not hold the issue is not where that pin is read or written.
 fn pin_path() -> Option<PathBuf> {
     Some(env_root()?.join(PIN_FILE))
+}
+
+/// The issue is in the tracker [`pin_root_for`] would pin. A missing id
+/// must fail before [`signing_key`] writes `.ljos-seat-keys`.
+///
+/// [`crate::issue_spot::find`] already searches the process layout and the
+/// configured tracker. A miss falls through to [`vissue_core::ops::ballots`],
+/// which is `IssueNotFound` when the resolved layout does not hold the id.
+/// When that also misses and the `vissue` on `PATH` is a script, a record
+/// [`crate::issue_record`] reads from that script counts. The tracker's own
+/// executable is not asked, and a script that does not print the issue
+/// still fails here, before a key is pinned.
+fn require_recorded_issue(issue: &str) -> Result<()> {
+    if crate::issue_spot::find(issue).is_some() {
+        return Ok(());
+    }
+    let layout = layout_for_issue(issue).with_context(|| {
+        format!("issue {issue} is not in the tracker; the signature was not written")
+    })?;
+    if let Err(err) = vissue_core::ops::ballots(&layout, issue) {
+        // A real `vissue` is not asked: the short-circuit skips `issue_record`.
+        if !crate::issue_spot::tracker_is_executable() && crate::issue_record(issue).is_ok() {
+            return Ok(());
+        }
+        return Err(err).with_context(|| {
+            format!("issue {issue} is not in the tracker; the signature was not written")
+        });
+    }
+    Ok(())
+}
+
+/// Layout that holds `issue`.
+///
+/// [`crate::issue_spot::find`] wins over the process root. When the id is
+/// not found, [`vissue_core::Layout::resolve`] is the fallback.
+fn layout_for_issue(issue: &str) -> Result<vissue_core::Layout> {
+    if let Some(spot) = crate::issue_spot::find(issue) {
+        return Ok(spot.layout);
+    }
+    vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)
 }
 
 /// `voter keyhex` lines.
@@ -816,11 +894,30 @@ fn parse_pins_strict(text: &str) -> Result<BTreeMap<String, String>> {
 
 /// The pinned keys for record checking, and where they came from.
 ///
+/// This is the process root (`VISSUE_ROOT`). A check that names an issue
+/// uses [`pins_for_check_of`], so a packet root does not stand in for the
+/// tracker that holds the issue.
+///
 /// When there is no pin file, checking starts with no pins and the source is
 /// `none: first-seen in this check`. A link to a missing file is a pin file
 /// that cannot be read, not an absent one.
 pub fn pins_for_check() -> Result<(BTreeMap<String, String>, String)> {
     match env_root() {
+        Some(root) => pins_for_check_in(&root),
+        None => Ok((BTreeMap::new(), NO_PIN_FILE.into())),
+    }
+}
+
+/// [`pins_for_check`] for the tracker that holds `issue`.
+///
+/// [`crate::issue_spot::find`] names that tracker. When the id is not found,
+/// a resolved layout is used only when it has a tracker, and then [`env_root`].
+///
+/// # Errors
+///
+/// The pin file exists and cannot be read, or a line is not `voter key`.
+pub fn pins_for_check_of(issue: &str) -> Result<(BTreeMap<String, String>, String)> {
+    match pin_root_for(issue) {
         Some(root) => pins_for_check_in(&root),
         None => Ok((BTreeMap::new(), NO_PIN_FILE.into())),
     }
@@ -848,9 +945,15 @@ pub fn pins_for_check_in(root: &Path) -> Result<(BTreeMap<String, String>, Strin
 /// The pinned keys, empty when there is no pin file.
 #[must_use]
 pub fn pins() -> BTreeMap<String, String> {
-    pin_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_pins(&t))
+    env_root().map(|root| pins_in(&root)).unwrap_or_default()
+}
+
+/// The pinned keys at `root`, empty when that file is absent.
+#[must_use]
+pub(crate) fn pins_in(root: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(root.join(PIN_FILE))
+        .ok()
+        .map(|text| parse_pins(&text))
         .unwrap_or_default()
 }
 
@@ -906,6 +1009,52 @@ tokio::task_local! {
 
 std::thread_local! {
     static HOOK_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static BOUND_CALL_SESSION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static BOUND_CALL_AGENT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the MCP session and subagent bound on a blocking worker thread.
+pub(crate) struct BoundCallSession {
+    prev_session: Option<String>,
+    prev_agent: Option<String>,
+}
+
+impl Drop for BoundCallSession {
+    fn drop(&mut self) {
+        let prev_session = self.prev_session.take();
+        let prev_agent = self.prev_agent.take();
+        BOUND_CALL_SESSION.with(|slot| *slot.borrow_mut() = prev_session);
+        BOUND_CALL_AGENT.with(|slot| *slot.borrow_mut() = prev_agent);
+    }
+}
+
+/// Snapshot the task- or thread-bound MCP session and subagent for a
+/// `spawn_blocking` worker.
+pub(crate) fn call_session_snapshot() -> (Option<String>, Option<String>) {
+    let session = CALL_SESSION
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| BOUND_CALL_SESSION.with(|slot| slot.borrow().clone()));
+    let agent = CALL_AGENT
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| BOUND_CALL_AGENT.with(|slot| slot.borrow().clone()));
+    (session, agent)
+}
+
+#[must_use]
+pub(crate) fn bind_call_session(
+    session: Option<String>,
+    agent: Option<String>,
+) -> BoundCallSession {
+    let prev_session = BOUND_CALL_SESSION.with(|slot| slot.replace(session));
+    let prev_agent = BOUND_CALL_AGENT.with(|slot| slot.replace(agent));
+    BoundCallSession {
+        prev_session,
+        prev_agent,
+    }
 }
 
 /// The session id the MCP call named, when this task is inside one.
@@ -914,6 +1063,7 @@ pub fn call_session() -> Option<String> {
     CALL_SESSION
         .try_with(|s| s.clone())
         .ok()
+        .or_else(|| BOUND_CALL_SESSION.with(|slot| slot.borrow().clone()))
         .filter(|s| !s.is_empty())
 }
 
@@ -949,6 +1099,9 @@ pub fn hook_agent(agent: Option<String>) {
 /// parent cannot cast as its subagent.
 fn subagent(parent: &str) -> Option<String> {
     if let Ok(agent) = CALL_AGENT.try_with(Clone::clone) {
+        return (!agent.is_empty()).then_some(agent);
+    }
+    if let Some(agent) = BOUND_CALL_AGENT.with(|slot| slot.borrow().clone()) {
         return (!agent.is_empty()).then_some(agent);
     }
     PROCESS_AGENT
@@ -1309,36 +1462,391 @@ pub fn identity() -> SessionIdentity {
     claimed
 }
 
-/// The key `voter` signs with, pinned on first use.
-fn signing_key(voter: &str) -> Result<(SigningKey, String)> {
-    let path = seat_key_path(voter)
-        .ok_or_else(|| anyhow::anyhow!("no place for a seat key: HOME and XDG_DATA_HOME are unset; the signature was not written"))?;
+/// What an operator does when this machine cannot sign under the pin.
+/// The pin file is never rewritten to make the local key fit.
+pub const PIN_REMEDIATION: &str = "Put the pinned signing key on this machine, or write from the machine that holds it. The pin file .ljos-seat-keys was left unchanged. Do not replace the pin.";
+
+/// This machine's signing key does not match the seat pin.
+///
+/// Fingerprints are short prefixes. The secret seed and the full public
+/// key are not stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningMismatch {
+    pub seat: String,
+    pub machine: String,
+    /// Pin-file rows that bind this seat. Empty when the file could not be read.
+    pub pins: Vec<String>,
+    /// Display fingerprints of [`Self::pins`], in the same order.
+    pub pinned_fingerprints: Vec<String>,
+    pub local_fingerprint: String,
+    /// Why the pin file could not be compared, when it could not.
+    pub detail: Option<String>,
+}
+
+impl std::fmt::Display for SigningMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.prose())
+    }
+}
+
+impl std::error::Error for SigningMismatch {}
+
+impl SigningMismatch {
+    /// The sentence operators read on a successful unsigned write.
+    #[must_use]
+    pub fn prose(&self) -> String {
+        if self.pins.is_empty() {
+            let why = self
+                .detail
+                .as_deref()
+                .unwrap_or("The pin file .ljos-seat-keys could not be read.");
+            return format!(
+                "unsigned: seat {seat} on machine {machine} did not sign. {why} This machine's signing key fingerprint is {local}. The tracker write stands unsigned. {rem}",
+                seat = self.seat,
+                machine = self.machine,
+                local = self.local_fingerprint,
+                rem = PIN_REMEDIATION,
+            );
+        }
+        if self.pins.len() == 1 {
+            let pinned = self
+                .pinned_fingerprints
+                .first()
+                .map(String::as_str)
+                .unwrap_or("?");
+            return format!(
+                "unsigned: seat {seat} on machine {machine} did not sign. This machine's signing key (fingerprint {local}) differs from the pinned key (fingerprint {pinned}) on pin `{pin}`. The tracker write stands unsigned. {rem}",
+                seat = self.seat,
+                machine = self.machine,
+                local = self.local_fingerprint,
+                pin = self.pins[0],
+                rem = PIN_REMEDIATION,
+            );
+        }
+        let listed = self
+            .pins
+            .iter()
+            .zip(self.pinned_fingerprints.iter())
+            .map(|(pin, fp)| format!("`{pin}` (fingerprint {fp})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "unsigned: seat {seat} on machine {machine} did not sign. This machine's signing key (fingerprint {local}) differs from the pinned keys on {listed}. The tracker write stands unsigned. {rem}",
+            seat = self.seat,
+            machine = self.machine,
+            local = self.local_fingerprint,
+            rem = PIN_REMEDIATION,
+        )
+    }
+
+    /// `command` plus [`Self::prose`], for a CLI or MCP success text.
+    #[must_use]
+    pub fn command_line(&self, command: &str) -> String {
+        format!("{command}: {}\n", self.prose())
+    }
+
+    /// Structured fields for `--json`. No secret and no full public key.
+    #[must_use]
+    pub fn json_value(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "unsigned": true,
+            "seat": self.seat,
+            "machine": self.machine,
+            "pins": self.pins,
+            "pinned_fingerprints": self.pinned_fingerprints,
+            "local_fingerprint": self.local_fingerprint,
+            "remediation": PIN_REMEDIATION,
+        });
+        if let Some(detail) = &self.detail {
+            value["detail"] = serde_json::Value::String(detail.clone());
+        }
+        value
+    }
+}
+
+/// The lines a note command adds when signing the seat's own ballot fails,
+/// and the mismatch when that failure is a pin mismatch.
+pub struct NoteSignReport {
+    pub text: String,
+    pub mismatch: Option<SigningMismatch>,
+}
+
+/// Turn a signature error into the note command's success text.
+#[must_use]
+pub fn sign_failure_line(err: &anyhow::Error) -> NoteSignReport {
+    if let Some(pin) = err.downcast_ref::<PinMismatch>() {
+        return NoteSignReport {
+            text: format!("{}{}", pin.signing.command_line("ljos note"), pin.report),
+            mismatch: Some(pin.signing.clone()),
+        };
+    }
+    if let Some(found) = err.downcast_ref::<SigningMismatch>() {
+        return NoteSignReport {
+            text: found.command_line("ljos note"),
+            mismatch: Some(found.clone()),
+        };
+    }
+    NoteSignReport {
+        text: format!("ljos note: {err:#}\n"),
+        mismatch: None,
+    }
+}
+
+/// Sign this process's ballot on `issue`, or describe why it stayed unsigned.
+#[must_use]
+pub fn note_sign_report(issue: &str) -> NoteSignReport {
+    match sign_own_ballot(issue) {
+        Ok(text) => NoteSignReport {
+            text,
+            mismatch: None,
+        },
+        Err(err) => sign_failure_line(&err),
+    }
+}
+
+/// Add the signing object to a write's JSON. `rendered` is returned as it
+/// is when it is not a JSON object.
+#[must_use]
+pub fn attach_signing_json(rendered: &str, mismatch: &SigningMismatch) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(rendered) else {
+        return rendered.to_string();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return rendered.to_string();
+    };
+    obj.insert("unsigned".into(), serde_json::Value::Bool(true));
+    obj.insert("signing".into(), mismatch.json_value());
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| rendered.trim_end().to_string())
+    )
+}
+
+/// A doctor row when `seat`'s local signing key misses the pin.
+/// Nothing is created and the pin file is not written.
+#[must_use]
+pub fn seat_signing_habitat_for(seat: &str) -> Option<crate::Habitat> {
+    let path = seat_key_path(seat)?;
+    if !path.is_file() {
+        return None;
+    }
+    let key = key_from_file(&path).ok()?;
+    let mine = hex::encode(key.verifying_key().to_bytes());
+    let pin = pin_path()?;
+    if !pin.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&pin).ok()?;
+    let mismatch = match parse_pins_strict(&text) {
+        Ok(pins) => mismatch_against(&pins, seat, &mine)?,
+        Err(err) => SigningMismatch::unreadable(seat, &mine, &format!("{err:#}")),
+    };
+    Some(crate::Habitat {
+        name: "seat signing key",
+        state: mismatch.prose(),
+        ok: false,
+    })
+}
+
+impl SigningMismatch {
+    fn unreadable(voter: &str, public_hex: &str, detail: &str) -> Self {
+        Self {
+            seat: seat_of_pin_row(voter).unwrap_or_else(|| voter.trim().to_string()),
+            machine: crate::sync::host(),
+            pins: Vec::new(),
+            pinned_fingerprints: Vec::new(),
+            local_fingerprint: show_fingerprint(public_hex),
+            detail: Some(detail.to_string()),
+        }
+    }
+}
+
+/// A seat key that is not the key pinned for that seat on this issue's tracker.
+///
+/// The note confirmation uses `report` (`note stored unsigned`). Callers that
+/// print the error see [`SigningMismatch::prose`], which names the machine,
+/// the seat and the pin row, plus the legacy sentence (`the signature was
+/// not written`) when a pinned key was read. A missing issue, or a ballot
+/// read that failed, is not this error.
+#[derive(Debug)]
+struct PinMismatch {
+    detail: String,
+    report: String,
+    signing: SigningMismatch,
+}
+
+impl std::fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.detail.is_empty() {
+            f.write_str(&self.signing.prose())
+        } else {
+            write!(f, "{} {}", self.signing.prose(), self.detail)
+        }
+    }
+}
+
+impl std::error::Error for PinMismatch {}
+
+fn unsigned_pin_report(voter: &str, pinned: &str, mine: &str) -> String {
+    format!(
+        "note stored unsigned: seat {voter} is pinned to key {}…, and this machine's key is {}…; .ljos-seat-keys was left unchanged\n",
+        key_prefix(pinned),
+        key_prefix(mine),
+    )
+}
+
+/// [`PinMismatch`] for a pin [`reconcile_signing_pin_file`] refused.
+///
+/// The report keeps the stored-unsigned line. The displayed error is the
+/// mismatch prose. The pin file is only read here.
+fn stored_pin_mismatch(
+    voter: &str,
+    mine: &str,
+    pin_file: &Path,
+    mismatch: SigningMismatch,
+) -> PinMismatch {
+    let voter = voter.trim();
+    let pinned_raw = std::fs::read_to_string(pin_file)
+        .ok()
+        .and_then(|text| parse_pins_strict(&text).ok())
+        .and_then(|pins| {
+            bound_rows(&pins, voter)
+                .into_iter()
+                .find(|(_, key)| key_fingerprint(key) != key_fingerprint(mine))
+                .map(|(_, key)| key.to_string())
+        })
+        .unwrap_or_default();
+    let report = if pinned_raw.is_empty() {
+        format!(
+            "note stored unsigned: seat {voter} did not sign; .ljos-seat-keys was left unchanged\n"
+        )
+    } else {
+        unsigned_pin_report(voter, &pinned_raw, mine)
+    };
+    let detail = if pinned_raw.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "seat {voter} is pinned to key {}…, and this key is {}…; the signature was not written",
+            key_prefix(&pinned_raw),
+            key_prefix(mine),
+        )
+    };
+    PinMismatch {
+        detail,
+        report,
+        signing: mismatch,
+    }
+}
+
+/// The key `voter` signs with on the tracker that holds `issue`.
+///
+/// A seat with no pin yet is appended as one new line on that tracker.
+/// An existing pin, including a row that names the same seat under another
+/// identity, is never rewritten. A different key returns [`PinMismatch`],
+/// whose prose is the [`SigningMismatch`]. A packet `VISSUE_ROOT` that does
+/// not hold `issue` is not the pin file.
+fn signing_key(issue: &str, voter: &str) -> Result<(SigningKey, String)> {
+    let path = seat_key_path(voter).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no place for a seat key: HOME and XDG_DATA_HOME are unset; the signature was not written"
+        )
+    })?;
     let key = load_or_create(&path)?;
     let mine = hex::encode(key.verifying_key().to_bytes());
-    let pinned = match pin_path() {
-        Some(p) if !pins().contains_key(voter.trim()) => pin_first(&p, voter.trim(), &mine)?,
-        _ => pins(),
+    if voter.trim().is_empty() {
+        bail!("unsigned: no seat name; the signature was not written. {PIN_REMEDIATION}");
+    }
+    let refused = match pin_path_for(issue) {
+        Some(pin_file) => reconcile_signing_pin_file(&pin_file, voter, &mine)?
+            .map(|mismatch| stored_pin_mismatch(voter, &mine, &pin_file, mismatch)),
+        None => None,
     };
-    let mine_fp = key_fingerprint(&mine);
-    if let Some(k) = pinned
-        .get(voter.trim())
-        .filter(|k| key_fingerprint(k) != mine_fp)
-    {
-        bail!(
-            "seat {voter} is pinned to key {}…, and this key is {}…; the signature was not written",
-            &k[..12.min(k.len())],
-            &mine[..12]
-        );
+    if let Some(refused) = refused {
+        return Err(refused.into());
     }
     Ok((key, mine))
 }
 
-/// Pin `mine` for `voter` unless another pin for it landed first, and
-/// return the pins. Seats pin on their first ballot, often at once: the
-/// read and the write hold the tracker's commit lock, so no seat's pin is
-/// lost, and the file is replaced whole, so a `git add` never hashes half
-/// of it. The seat's tracker commit carries the pin.
-fn pin_first(path: &Path, voter: &str, mine: &str) -> Result<BTreeMap<String, String>> {
+/// Compare `public_hex` with the pins for `voter` in [`pin_path`].
+///
+/// An issue is signed with [`reconcile_signing_pin_file`] on [`pin_path_for`],
+/// so a packet `VISSUE_ROOT` is not that tracker. `Ok(None)` means the key
+/// may sign. The pin file is unchanged when a row already binds the seat.
+/// A new seat is one appended line. `Ok(Some)` is a mismatch and the file
+/// is unchanged.
+#[cfg(test)]
+pub(crate) fn reconcile_signing_pin(
+    voter: &str,
+    public_hex: &str,
+) -> Result<Option<SigningMismatch>> {
+    if voter.trim().is_empty() {
+        bail!("unsigned: no seat name; the signature was not written. {PIN_REMEDIATION}");
+    }
+    let Some(path) = pin_path() else {
+        return Ok(None);
+    };
+    reconcile_signing_pin_file(&path, voter, public_hex)
+}
+
+/// [`reconcile_signing_pin`] against one pin file.
+///
+/// Signing passes the file [`pin_path_for`] names, so a packet root is not
+/// the tracker that holds the issue. A check with no issue uses [`pin_path`].
+/// `Ok(None)` means the key may sign. The file is unchanged when a row
+/// already binds the seat. A new seat is one appended line. `Ok(Some)` is a
+/// mismatch and the file is unchanged.
+pub(crate) fn reconcile_signing_pin_file(
+    path: &Path,
+    voter: &str,
+    public_hex: &str,
+) -> Result<Option<SigningMismatch>> {
+    let voter = voter.trim();
+    if voter.is_empty() {
+        bail!("unsigned: no seat name; the signature was not written. {PIN_REMEDIATION}");
+    }
+    if !path.exists() {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Ok(Some(SigningMismatch::unreadable(
+                voter,
+                public_hex,
+                "The pin file .ljos-seat-keys is a link to a missing file.",
+            )));
+        }
+        return append_pin_line(path, voter, public_hex);
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            return Ok(Some(SigningMismatch::unreadable(
+                voter,
+                public_hex,
+                &format!("The pin file .ljos-seat-keys could not be read ({err})."),
+            )));
+        }
+    };
+    let pins = match parse_pins_strict(&text) {
+        Ok(pins) => pins,
+        Err(err) => {
+            return Ok(Some(SigningMismatch::unreadable(
+                voter,
+                public_hex,
+                &format!("{err:#}"),
+            )));
+        }
+    };
+    if let Some(mismatch) = mismatch_against(&pins, voter, public_hex) {
+        return Ok(Some(mismatch));
+    }
+    if !bound_rows(&pins, voter).is_empty() {
+        return Ok(None);
+    }
+    append_pin_line(path, voter, public_hex)
+}
+
+/// Append `voter`'s pin without rewriting the bytes already in the file.
+/// A pin that lands first, or that does not match, is left as it was.
+fn append_pin_line(path: &Path, voter: &str, public_hex: &str) -> Result<Option<SigningMismatch>> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let Some(_held) =
         crate::tracker_commit_lock_by(dir, std::time::Instant::now() + crate::tracker_lock_wait())
@@ -1349,15 +1857,119 @@ fn pin_first(path: &Path, voter: &str, mine: &str) -> Result<BTreeMap<String, St
             crate::tracker_lock_wait().as_secs()
         );
     };
-    let mut pinned = std::fs::read_to_string(path)
-        .map(|t| parse_pins(&t))
-        .unwrap_or_default();
-    if !pinned.contains_key(voter) {
-        pinned.insert(voter.to_string(), mine.to_string());
-        let text: String = pinned.iter().map(|(v, k)| format!("{v} {k}\n")).collect();
-        crate::tracker_tmp::replace_file(path, &text)?;
+    let existing = if path.is_file() {
+        match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                return Ok(Some(SigningMismatch::unreadable(
+                    voter,
+                    public_hex,
+                    &format!("The pin file .ljos-seat-keys could not be read ({err})."),
+                )));
+            }
+        }
+    } else if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(Some(SigningMismatch::unreadable(
+            voter,
+            public_hex,
+            "The pin file .ljos-seat-keys is a link to a missing file.",
+        )));
+    } else {
+        String::new()
+    };
+    if !existing.is_empty() {
+        let pins = match parse_pins_strict(&existing) {
+            Ok(pins) => pins,
+            Err(err) => {
+                return Ok(Some(SigningMismatch::unreadable(
+                    voter,
+                    public_hex,
+                    &format!("{err:#}"),
+                )));
+            }
+        };
+        if let Some(mismatch) = mismatch_against(&pins, voter, public_hex) {
+            return Ok(Some(mismatch));
+        }
+        if !bound_rows(&pins, voter).is_empty() {
+            return Ok(None);
+        }
     }
-    Ok(pinned)
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&format!("{voter} {public_hex}\n"));
+    crate::tracker_tmp::replace_file(path, &next)
+        .with_context(|| format!("pin file {}", path.display()))?;
+    Ok(None)
+}
+
+fn show_fingerprint(key_hex: &str) -> String {
+    let fp = key_fingerprint(key_hex);
+    let n = 12.min(fp.len());
+    format!("{}...", &fp[..n])
+}
+
+/// The seat a pin row binds, folded the way a holder name folds.
+/// `lab/ada` and `ada` are the same seat. A row with no letter or digit
+/// binds nothing.
+fn seat_of_pin_row(row: &str) -> Option<String> {
+    let seat_part = split_pin_voter(row).map_or(row, |(_, seat)| seat);
+    let bare = seat_part
+        .split_once('@')
+        .map_or(seat_part, |(seat, _)| seat);
+    if !bare.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let seat = crate::seat_slug(bare);
+    if seat.starts_with("run-") || seat.starts_with("judge-") {
+        return Some(seat);
+    }
+    Some(crate::seat_slug(&crate::holder_parts(&seat).0))
+}
+
+fn split_pin_voter(voter: &str) -> Option<(&str, &str)> {
+    let mut parts = voter.split('/');
+    let identity = parts.next()?;
+    let seat = parts.next()?;
+    (parts.next().is_none() && !identity.is_empty() && !seat.is_empty()).then_some((identity, seat))
+}
+
+fn bound_rows<'a>(pins: &'a BTreeMap<String, String>, voter: &str) -> Vec<(&'a str, &'a str)> {
+    let Some(seat) = seat_of_pin_row(voter) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<_> = pins
+        .iter()
+        .filter(|(row, _)| seat_of_pin_row(row).as_deref() == Some(seat.as_str()))
+        .map(|(row, key)| (row.as_str(), key.as_str()))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    rows
+}
+
+fn mismatch_against(
+    pins: &BTreeMap<String, String>,
+    voter: &str,
+    public_hex: &str,
+) -> Option<SigningMismatch> {
+    let rows = bound_rows(pins, voter);
+    if rows.is_empty() {
+        return None;
+    }
+    let local = key_fingerprint(public_hex);
+    if rows.iter().all(|(_, key)| key_fingerprint(key) == local) {
+        return None;
+    }
+    Some(SigningMismatch {
+        seat: seat_of_pin_row(voter).unwrap_or_else(|| voter.trim().to_string()),
+        machine: crate::sync::host(),
+        pins: rows.iter().map(|(row, _)| (*row).to_string()).collect(),
+        pinned_fingerprints: rows.iter().map(|(_, key)| show_fingerprint(key)).collect(),
+        local_fingerprint: show_fingerprint(public_hex),
+        detail: None,
+    })
 }
 
 /// The session a subagent's binding sits under. `SESSION:AGENT` yields
@@ -1480,6 +2092,7 @@ pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
         }
     }
     let _clear = ClearCast;
+    require_recorded_issue(issue)?;
     // A protected name is signed by the caster embedded in the agent.
     // The named seat's key is never loaded.
     let (signer, persona) = match parse_caster_persona_voter(voter) {
@@ -1499,7 +2112,7 @@ pub fn sign_ballot(issue: &str, voter: &str, choice: &str) -> Result<String> {
             }
         }
     }
-    let (key, mine) = signing_key(&signer)?;
+    let (key, mine) = signing_key(issue, &signer)?;
     let bind = current_bind();
     let id = identity();
     let note = if let Some(bind) = &bind {
@@ -1590,7 +2203,7 @@ fn same_voter(signed: &str, voter: &str) -> bool {
 }
 
 fn newest_sig(issue: &str, voter: &str) -> Option<(SigNote, bool)> {
-    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let layout = layout_for_issue(issue).ok()?;
     let heading = match crate::issue_spot::in_layout(&layout, issue) {
         Some(spot) => spot.rec().heading.clone(),
         None => vissue_core::store::find_by_id(&layout, issue).ok()??.0,
@@ -1626,9 +2239,41 @@ fn newest_sig(issue: &str, voter: &str) -> Option<(SigNote, bool)> {
 }
 
 pub(crate) fn write_sig_note(issue: &str, note: &str) -> Result<()> {
-    let layout = vissue_core::Layout::resolve(None, None)?;
+    let layout = layout_for_issue(issue)?;
     vissue_core::ops::note(&layout, issue, note)?;
     Ok(())
+}
+
+/// What a stored note adds when signing its seat's ballot.
+///
+/// Success is the signature line. A pin mismatch names the seat, the pinned
+/// key prefix, and this machine's key prefix from [`seat_key_path`], and
+/// says the note was stored unsigned. `.ljos-seat-keys` is not rewritten.
+/// `deedar/host.key` is not read.
+///
+/// The returned line is the whole report. The caller prints it once.
+/// This function does not write it to stderr as well.
+///
+/// `"note stored unsigned"` is only the line when the seat key does not match
+/// its pin. A missing issue, or a ballot read that failed, is `ljos note:`
+/// plus that error.
+#[must_use]
+pub fn note_sign_suffix(issue: &str) -> String {
+    match sign_own_ballot(issue) {
+        Ok(line) => line,
+        Err(err) => unsigned_note_line(&err),
+    }
+}
+
+/// The line a signing failure adds to the note confirmation.
+///
+/// A pin mismatch contributes its stored-unsigned report. Any other error is
+/// named as itself, even when this seat's pin would also disagree.
+fn unsigned_note_line(err: &anyhow::Error) -> String {
+    if let Some(mismatch) = err.downcast_ref::<PinMismatch>() {
+        return mismatch.report.clone();
+    }
+    format!("ljos note: {err:#}\n")
 }
 
 /// Sign the ballot this process's seat cast on `issue`, when it has one.
@@ -1640,7 +2285,7 @@ pub fn sign_own_ballot(issue: &str) -> Result<String> {
     let Some(voter) = own_voter() else {
         return Ok(String::new());
     };
-    let layout = vissue_core::Layout::resolve(None, None)?;
+    let layout = layout_for_issue(issue)?;
     // The id's own project first; the whole tracker only when it is not there.
     let ballots = match crate::issue_spot::ballots_in(&layout, issue) {
         Some(ballots) => ballots,
@@ -1794,14 +2439,16 @@ pub fn candidate_verifies(note: &CandidateNote) -> bool {
 ///
 /// # Errors
 ///
-/// No seat key, or a key that does not match the pin.
+/// No seat key, a key that does not match the pin, or an issue the tracker
+/// does not hold. A missing issue writes no `.ljos-seat-keys`.
 pub fn sign_candidate(
     issue: &str,
     seat: &str,
     id: &SessionIdentity,
     saw: &[String],
 ) -> Result<String> {
-    let (key, _) = signing_key(seat)?;
+    require_recorded_issue(issue)?;
+    let (key, _) = signing_key(issue, seat)?;
     let harness = field(&id.harness);
     let nonce = field(&id.nonce);
     let saw_tok = saw_token(saw);
@@ -2258,6 +2905,318 @@ mod tests {
         assert!(seat_problems("d-1", &[("alice", "ship")], &[note], &pins).is_empty());
     }
 
+    /// A note is stored, then signing refuses a pinned key. The confirmation
+    /// names both key prefixes and says the note is unsigned. The pin file
+    /// and the machine key are left as they were.
+    #[test]
+    fn a_pinned_key_mismatch_on_a_note_reports_unsigned_and_keeps_the_pin() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let project = tracker.join("Software/probe");
+        std::fs::create_dir_all(&project).unwrap();
+        let home = dir.path().join("home");
+        let host = home.join(".config/deedar/host.key");
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let mine = key(1);
+        let pinned_key = key(2);
+        let decoy = key(9);
+        let mine_hex = hex::encode(mine.verifying_key().to_bytes());
+        let pin_hex = hex::encode(pinned_key.verifying_key().to_bytes());
+        let decoy_hex = hex::encode(decoy.verifying_key().to_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                project.join("issues.org"),
+                "#+TODO: TODO STARTED | DONE CANCELLED\n\n\
+* TODO [#C] Probe\n\
+:PROPERTIES:\n\
+:ID:         probe-nyi1\n\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n",
+            )
+            .unwrap();
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {pin_hex}\n")).unwrap();
+            std::fs::write(&seat_key, [1u8; 32]).unwrap();
+            std::fs::write(&host, [9u8; 32]).unwrap();
+        }
+        let pins_before = std::fs::read(tracker.join(PIN_FILE)).unwrap();
+        let host_before = std::fs::read(&host).unwrap();
+        let tracker_s = tracker.display().to_string();
+        let home_s = home.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let cfg = dir.path().join("config.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let cfg_s = cfg.display().to_string();
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Restore {
+            fn set(pairs: &[(&'static str, &str)]) -> Self {
+                let saved = pairs
+                    .iter()
+                    .map(|(key, value)| {
+                        let prev = std::env::var_os(key);
+                        unsafe { std::env::set_var(key, value) };
+                        (*key, prev)
+                    })
+                    .collect();
+                Self(saved)
+            }
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, prev) in &self.0 {
+                    unsafe {
+                        match prev {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _env = crate::with_env_mutation(|| {
+            Restore::set(&[
+                ("VISSUE_ROOT", tracker_s.as_str()),
+                ("ISSUE_ROOT", tracker_s.as_str()),
+                ("VISSUE_PREFIX", "Software"),
+                ("VISSUE_NO_ROUTE", "1"),
+                ("VISSUE_CONFIG", cfg_s.as_str()),
+                ("LJOS_SEAT", "ada"),
+                ("VISSUE_AGENT", "ada"),
+                ("LJOS_SEAT_KEY", key_s.as_str()),
+                ("HOME", home_s.as_str()),
+                ("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap()),
+            ])
+        });
+        let layout = vissue_core::Layout::new(&tracker, "Software");
+        let noted = crate::note_keeping_claim_stamps(&layout, "probe-nyi1", "pinned key mismatch")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(noted.contains("probe-nyi1: noted"), "{noted}");
+        let board = std::fs::read_to_string(project.join("issues.org")).unwrap();
+        assert!(board.contains("pinned key mismatch"), "{board}");
+        let mut said = String::from("probe-nyi1: noted\n");
+        said.push_str(&note_sign_suffix("probe-nyi1"));
+        assert!(said.contains("note stored unsigned"), "{said}");
+        assert!(said.contains("seat ada"), "{said}");
+        assert!(said.contains(&pin_hex[..12]), "{said}");
+        assert!(said.contains(&mine_hex[..12]), "{said}");
+        assert!(
+            said.contains(".ljos-seat-keys was left unchanged"),
+            "{said}"
+        );
+        assert!(!said.contains(&decoy_hex), "{said}");
+        assert_ne!(&pin_hex[..12], &mine_hex[..12]);
+        assert_eq!(std::fs::read(tracker.join(PIN_FILE)).unwrap(), pins_before);
+        assert_eq!(std::fs::read(&host).unwrap(), host_before);
+    }
+
+    /// A review packet is `VISSUE_ROOT` and does not hold the issue. A pin
+    /// that does not match this seat is enforced on the configured tracker:
+    /// `sign_ballot`, `sign_own_ballot`, and `note_sign_suffix` refuse, and
+    /// the packet gains no `.ljos-seat-keys`. After that pin is removed, the
+    /// same three calls sign on the configured tracker and still leave the
+    /// packet untouched.
+    #[test]
+    fn a_packet_root_pins_the_seat_on_the_configured_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        let packet = dir.path().join("packet");
+        let tasks = tracker.join("Software/tasks");
+        let reviews = packet.join("Packet/reviews");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::create_dir_all(&reviews).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let mine = key(4);
+        let public = hex::encode(mine.verifying_key().to_bytes());
+        let packet_board = "\
+#+TODO: TODO | DONE\n\n\
+* TODO [#C] Packet\n\
+:PROPERTIES:\n\
+:ID:         reviews-aaaa\n\
+:END:\n";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                tasks.join("issues.org"),
+                "#+TODO: TODO STARTED | DONE CANCELLED\n\n\
+* TODO [#C] Held elsewhere\n\
+:PROPERTIES:\n\
+:ID:         tasks-pin1\n\
+:END:\n\
+:VOTES:\n\
+[2026-12-18 Fri 09:00] ada: ship used=none confidence=0.9\n\
+:END:\n\
+Body.\n",
+            )
+            .unwrap();
+            std::fs::write(packet.join("vissue.toml"), "prefix = \"Packet\"\n").unwrap();
+            std::fs::write(reviews.join("issues.org"), packet_board).unwrap();
+            std::fs::write(&seat_key, [4u8; 32]).unwrap();
+            let wrong = key(9);
+            let wrong_hex = hex::encode(wrong.verifying_key().to_bytes());
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {wrong_hex}\n")).unwrap();
+        }
+        let packet_before = std::fs::read(reviews.join("issues.org")).unwrap();
+        let cfg = dir.path().join("config.toml");
+        let tracker_s = tracker.display().to_string();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let packet_s = packet.display().to_string();
+        let cfg_s = cfg.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let home_s = home.display().to_string();
+        let set = |key: &str, value: &str| {
+            crate::with_env_mutation(|| unsafe { std::env::set_var(key, value) });
+        };
+        set("VISSUE_ROOT", &packet_s);
+        set("ISSUE_ROOT", &packet_s);
+        set("VISSUE_CONFIG", &cfg_s);
+        set("VISSUE_PREFIX", "Packet");
+        set("VISSUE_NO_ROUTE", "");
+        set("LJOS_IN_REPO", "");
+        set("VISSUE_IN_REPO", "");
+        set("LJOS_SEAT", "ada");
+        set("VISSUE_AGENT", "ada");
+        set("LJOS_SEAT_KEY", &key_s);
+        set("HOME", &home_s);
+        set("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap());
+        set("XDG_DATA_HOME", home.join(".local/share").to_str().unwrap());
+        let wrong_hex = hex::encode(key(9).verifying_key().to_bytes());
+        let pin_file = tracker.join(PIN_FILE);
+        let pinned = std::fs::read(&pin_file).unwrap();
+        let (checked, source) = pins_for_check_of("tasks-pin1").unwrap();
+        assert_eq!(
+            checked.get("ada").map(String::as_str),
+            Some(wrong_hex.as_str())
+        );
+        assert!(source.starts_with(&tracker_s), "{source}");
+        assert!(!source.starts_with(&packet_s), "{source}");
+        assert!(!packet.join(PIN_FILE).exists());
+        let denied = sign_ballot("tasks-pin1", "ada", "ship").unwrap_err();
+        assert!(denied.downcast_ref::<PinMismatch>().is_some(), "{denied:#}");
+        let denied = sign_own_ballot("tasks-pin1").unwrap_err();
+        assert!(denied.downcast_ref::<PinMismatch>().is_some(), "{denied:#}");
+        let said = note_sign_suffix("tasks-pin1");
+        assert!(said.contains("note stored unsigned"), "{said}");
+        assert!(said.contains(&wrong_hex[..12]), "{said}");
+        assert!(said.contains(&public[..12]), "{said}");
+        assert!(!said.contains("ljos note:"), "{said}");
+        assert_eq!(std::fs::read(&pin_file).unwrap(), pinned);
+        assert!(!std::fs::read_to_string(tasks.join("issues.org"))
+            .unwrap()
+            .contains("ballot-sig:"));
+        assert!(!packet.join(PIN_FILE).exists());
+        assert_eq!(
+            std::fs::read(reviews.join("issues.org")).unwrap(),
+            packet_before
+        );
+        std::fs::remove_file(&pin_file).unwrap();
+        let signed = sign_ballot("tasks-pin1", "ada", "ship").unwrap();
+        assert!(signed.contains("ballot signed by ada"), "{signed}");
+        let own = sign_own_ballot("tasks-pin1").unwrap();
+        assert!(own.contains("ballot already signed by ada"), "{own}");
+        let again = note_sign_suffix("tasks-pin1");
+        assert!(again.contains("ballot already signed by ada"), "{again}");
+        assert_eq!(
+            std::fs::read_to_string(&pin_file).unwrap(),
+            format!("ada {public}\n")
+        );
+        assert!(!packet.join(PIN_FILE).exists());
+        assert_eq!(
+            std::fs::read(reviews.join("issues.org")).unwrap(),
+            packet_before
+        );
+    }
+
+    /// A missing issue is not reported as an unsigned pin, even when this
+    /// seat's key disagrees with the pin on the tracker the lookup reached.
+    #[test]
+    fn a_missing_issue_is_not_an_unsigned_pin() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        std::fs::create_dir_all(tracker.join("Software/tasks")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let seat_key = dir.path().join("ada-ballot.key");
+        let pinned_key = key(2);
+        let pin_hex = hex::encode(pinned_key.verifying_key().to_bytes());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                tracker.join("Software/tasks/issues.org"),
+                "#+TODO: TODO | DONE\n\n\
+* TODO [#C] Other\n\
+:PROPERTIES:\n\
+:ID:         tasks-keep\n\
+:END:\n",
+            )
+            .unwrap();
+            std::fs::write(tracker.join(PIN_FILE), format!("ada {pin_hex}\n")).unwrap();
+            std::fs::write(&seat_key, [1u8; 32]).unwrap();
+        }
+        let pins_before = std::fs::read(tracker.join(PIN_FILE)).unwrap();
+        let tracker_s = tracker.display().to_string();
+        let cfg = dir.path().join("config.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&cfg, format!("root = \"{tracker_s}\"\n")).unwrap();
+        let cfg_s = cfg.display().to_string();
+        let key_s = seat_key.display().to_string();
+        let home_s = home.display().to_string();
+        let set = |key: &str, value: &str| {
+            crate::with_env_mutation(|| unsafe { std::env::set_var(key, value) });
+        };
+        set("VISSUE_ROOT", &tracker_s);
+        set("ISSUE_ROOT", &tracker_s);
+        set("VISSUE_CONFIG", &cfg_s);
+        set("VISSUE_PREFIX", "Software");
+        set("VISSUE_NO_ROUTE", "1");
+        set("LJOS_IN_REPO", "");
+        set("VISSUE_IN_REPO", "");
+        set("LJOS_SEAT", "ada");
+        set("VISSUE_AGENT", "ada");
+        set("LJOS_SEAT_KEY", &key_s);
+        set("HOME", &home_s);
+        let err = sign_own_ballot("tasks-miss1").unwrap_err();
+        assert!(err.downcast_ref::<PinMismatch>().is_none(), "{err:#}");
+        let said = note_sign_suffix("tasks-miss1");
+        assert!(said.starts_with("ljos note:"), "{said}");
+        assert!(!said.contains("note stored unsigned"), "{said}");
+        assert_eq!(std::fs::read(tracker.join(PIN_FILE)).unwrap(), pins_before);
+    }
+
     /// One server answers a parent and its subagents: each call is the
     /// session plus the agent it names, and a call that names none is the
     /// parent's.
@@ -2274,5 +3233,371 @@ mod tests {
         assert_eq!(call(Some("thread-a")).await, "sess-mcp-0001:thread-a");
         assert_eq!(call(Some("thread-b")).await, "sess-mcp-0001:thread-b");
         assert_eq!(call(None).await, "sess-mcp-0001");
+    }
+
+    #[test]
+    fn key_prefix_handles_non_ascii_without_panicking() {
+        let _env_read = crate::test_env_read_lock();
+        // Byte offset 12 falls mid-codepoint in "a\u{1f980}" repeated.
+        let mid_char = "a\u{1f980}".repeat(10);
+        assert_eq!(key_prefix(&mid_char).chars().count(), 12);
+        let crabs = "\u{1f980}".repeat(20);
+        assert_eq!(key_prefix(&crabs).chars().count(), 12);
+        assert_eq!(key_prefix("caf\u{00e9}-key-12345"), "caf\u{00e9}-key-123");
+        assert_eq!(key_prefix("short"), "short");
+    }
+
+    #[test]
+    fn env_root_prefers_issue_root_over_vissue_root() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let saved_issue = std::env::var_os("ISSUE_ROOT");
+        let saved_vissue = std::env::var_os("VISSUE_ROOT");
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("ISSUE_ROOT", "/tmp/issue-root-first");
+            std::env::set_var("VISSUE_ROOT", "/tmp/vissue-root-second");
+        });
+        assert_eq!(env_root(), Some(PathBuf::from("/tmp/issue-root-first")));
+        crate::with_env_mutation(|| unsafe {
+            std::env::remove_var("ISSUE_ROOT");
+        });
+        assert_eq!(env_root(), Some(PathBuf::from("/tmp/vissue-root-second")));
+        crate::with_env_mutation(|| unsafe {
+            match saved_issue {
+                Some(v) => std::env::set_var("ISSUE_ROOT", v),
+                None => std::env::remove_var("ISSUE_ROOT"),
+            }
+            match saved_vissue {
+                Some(v) => std::env::set_var("VISSUE_ROOT", v),
+                None => std::env::remove_var("VISSUE_ROOT"),
+            }
+        });
+    }
+
+    /// One heading on `tracker` so [`sign_ballot`] reaches the pin check.
+    /// The id is `project-suffix`. The pin file stays at the tracker root.
+    fn record_tracked_issue(tracker: &Path, id: &str) -> PathBuf {
+        let project = id.rsplit_once('-').expect("project-suffix id").0;
+        let dir = tracker.join("Software").join(project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = tracker.join("ljos-config.toml");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        {
+            std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+            std::fs::write(
+                dir.join("issues.org"),
+                format!(
+                    "#+TODO: TODO | DONE\n\n\
+* TODO [#C] Probe\n\
+:PROPERTIES:\n\
+:ID:         {id}\n\
+:END:\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(&cfg, format!("root = \"{}\"\n", tracker.display())).unwrap();
+        }
+        cfg
+    }
+
+    /// A seat pin that lives on another row (`lab/ada`) is that seat's key.
+    /// A progress note on this machine must stay unsigned, and the pin file
+    /// must keep every byte, when the local signing key is a different one.
+    #[test]
+    fn nyi1_a_machine_seat_pin_mismatch_stays_unsigned_and_keeps_the_pin() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let pinned = key(3);
+        let pinned_hex = hex::encode(pinned.verifying_key().to_bytes());
+        let local_hex = hex::encode(key(9).verifying_key().to_bytes());
+        let seed_hex = hex::encode([9u8; 32]);
+        let pin_body = format!("bob {pinned_hex}\nlab/ada {pinned_hex}\n");
+        let cfg = record_tracked_issue(root.path(), "nyi1-1");
+        crate::with_env_mutation(|| {
+            // SAFETY: this test has the process environment lock.
+            unsafe {
+                std::env::set_var("VISSUE_ROOT", root.path());
+                std::env::set_var("ISSUE_ROOT", root.path());
+                std::env::set_var("VISSUE_PREFIX", "Software");
+                std::env::set_var("VISSUE_NO_ROUTE", "1");
+                std::env::set_var("VISSUE_CONFIG", &cfg);
+                std::env::set_var("HOME", data.path());
+                std::env::set_var("LJOS_IN_REPO", "");
+                std::env::set_var("VISSUE_IN_REPO", "");
+                std::env::set_var("XDG_DATA_HOME", data.path());
+                std::env::set_var("LJOS_TEST_HOSTNAME", "bench-host");
+                std::env::remove_var("LJOS_SYNC_HOST");
+                std::env::remove_var("LJOS_SEAT");
+                std::env::remove_var("VISSUE_AGENT");
+                std::env::remove_var("LJOS_SEAT_KEY");
+            }
+        });
+        let pin_path = root.path().join(PIN_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pin_path, &pin_body).unwrap();
+        let key_path = seat_key_file("ada").unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&key_path, [9u8; 32]).unwrap();
+        let before = std::fs::read(&pin_path).unwrap();
+        let err = sign_ballot("nyi1-1", "ada", "ship").expect_err("a mismatched pin does not sign");
+        let after = std::fs::read(&pin_path).unwrap();
+        assert_eq!(
+            before,
+            after,
+            "pin bytes changed:\n{}",
+            String::from_utf8_lossy(&after)
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unsigned"), "{msg}");
+        assert!(msg.contains("bench-host"), "{msg}");
+        assert!(msg.contains("seat ada"), "{msg}");
+        assert!(msg.contains("lab/ada"), "{msg}");
+        assert!(msg.contains(".ljos-seat-keys"), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert!(msg.contains("Do not replace the pin"), "{msg}");
+        assert!(!msg.contains(&seed_hex), "secret seed leaked: {msg}");
+        assert!(!msg.contains(&local_hex), "local public key leaked: {msg}");
+        assert!(
+            !msg.contains(&pinned_hex),
+            "pinned public key leaked: {msg}"
+        );
+    }
+
+    /// An exact seat row that does not match this machine is reported as
+    /// unsigned. The other seat's pin stays on its own line.
+    #[test]
+    fn nyi1_an_exact_pin_mismatch_names_the_machine_and_leaves_every_row() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let pinned_hex = hex::encode(key(4).verifying_key().to_bytes());
+        let other_hex = hex::encode(key(5).verifying_key().to_bytes());
+        let local_hex = hex::encode(key(6).verifying_key().to_bytes());
+        let seed_hex = hex::encode([6u8; 32]);
+        let pin_body = format!("ada {pinned_hex}\nbob {other_hex}\n");
+        let cfg = record_tracked_issue(root.path(), "nyi1-2");
+        crate::with_env_mutation(|| {
+            // SAFETY: this test has the process environment lock.
+            unsafe {
+                std::env::set_var("VISSUE_ROOT", root.path());
+                std::env::set_var("ISSUE_ROOT", root.path());
+                std::env::set_var("VISSUE_PREFIX", "Software");
+                std::env::set_var("VISSUE_NO_ROUTE", "1");
+                std::env::set_var("VISSUE_CONFIG", &cfg);
+                std::env::set_var("HOME", data.path());
+                std::env::set_var("LJOS_IN_REPO", "");
+                std::env::set_var("VISSUE_IN_REPO", "");
+                std::env::set_var("XDG_DATA_HOME", data.path());
+                std::env::set_var("LJOS_TEST_HOSTNAME", "bench-host");
+                std::env::remove_var("LJOS_SYNC_HOST");
+                std::env::remove_var("LJOS_SEAT");
+                std::env::remove_var("VISSUE_AGENT");
+                std::env::remove_var("LJOS_SEAT_KEY");
+            }
+        });
+        let pin_path = root.path().join(PIN_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pin_path, &pin_body).unwrap();
+        let key_path = seat_key_file("ada").unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&key_path, [6u8; 32]).unwrap();
+        let before = std::fs::read(&pin_path).unwrap();
+        let err = sign_ballot("nyi1-2", "ada", "ship").expect_err("a mismatched pin does not sign");
+        assert_eq!(std::fs::read(&pin_path).unwrap(), before);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unsigned"), "{msg}");
+        assert!(msg.contains("bench-host"), "{msg}");
+        assert!(msg.contains("seat ada"), "{msg}");
+        assert!(msg.contains("pin `ada`"), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert!(!msg.contains(&seed_hex), "secret seed leaked: {msg}");
+        assert!(!msg.contains(&local_hex), "local public key leaked: {msg}");
+        assert!(
+            !msg.contains(&pinned_hex),
+            "pinned public key leaked: {msg}"
+        );
+        assert!(!msg.contains(&other_hex), "other seat key leaked: {msg}");
+        let report = sign_failure_line(&err);
+        assert!(
+            report.text.starts_with("ljos note: unsigned:"),
+            "{}",
+            report.text
+        );
+        assert!(report.text.contains("bench-host"), "{}", report.text);
+        assert!(report.text.contains("seat ada"), "{}", report.text);
+        let mismatch = report.mismatch.expect("structured mismatch");
+        let full = format!("nyi1-2: noted\n{}", report.text);
+        let rendered = crate::format_rendered_json(&full, &full, Some("nyi1-2"));
+        let json = attach_signing_json(&rendered, &mismatch);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["unsigned"], true, "{json}");
+        assert_eq!(value["signing"]["unsigned"], true, "{json}");
+        assert_eq!(value["signing"]["seat"], "ada", "{json}");
+        assert_eq!(value["signing"]["machine"], "bench-host", "{json}");
+        assert_eq!(value["signing"]["pins"][0], "ada", "{json}");
+        assert!(
+            value["signing"]["remediation"]
+                .as_str()
+                .unwrap()
+                .contains("Do not replace the pin"),
+            "{json}"
+        );
+        assert!(
+            value["text"].as_str().unwrap().contains("unsigned"),
+            "{json}"
+        );
+        assert!(!json.contains(&seed_hex), "secret seed in json: {json}");
+        assert!(
+            !json.contains(&local_hex),
+            "local public key in json: {json}"
+        );
+        assert!(
+            !json.contains(&pinned_hex),
+            "pinned public key in json: {json}"
+        );
+        let row = seat_signing_habitat_for("ada").expect("doctor row");
+        assert!(!row.ok);
+        assert_eq!(crate::doctor_word(&row), "warn");
+        assert!(crate::doctor_shows_in_short(&row));
+        let shown = crate::format_doctor(std::slice::from_ref(&row));
+        assert!(shown.contains("seat signing key"), "{shown}");
+        assert!(shown.contains("bench-host"), "{shown}");
+        assert!(shown.contains("seat ada"), "{shown}");
+        assert!(!shown.contains(&seed_hex), "{shown}");
+        assert!(!shown.contains(&local_hex), "{shown}");
+        assert!(!shown.contains(&pinned_hex), "{shown}");
+    }
+
+    /// A pin that already names this seat, under another row, is not copied
+    /// and is not replaced when this machine holds the same key.
+    #[test]
+    fn nyi1_a_matching_seat_pin_on_another_row_is_not_rewritten() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let local_hex = hex::encode(key(7).verifying_key().to_bytes());
+        let pin_body = format!("bob {local_hex}\nlab/ada {local_hex}\n");
+        crate::with_env_mutation(|| {
+            // SAFETY: this test has the process environment lock.
+            unsafe {
+                std::env::set_var("VISSUE_ROOT", root.path());
+                std::env::set_var("ISSUE_ROOT", root.path());
+                std::env::set_var("XDG_DATA_HOME", data.path());
+                std::env::remove_var("LJOS_SYNC_HOST");
+                std::env::remove_var("LJOS_SEAT");
+                std::env::remove_var("VISSUE_AGENT");
+                std::env::remove_var("LJOS_SEAT_KEY");
+            }
+        });
+        let key_path = seat_key_file("ada").unwrap();
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&key_path, [7u8; 32]).unwrap();
+        let pin_path = root.path().join(PIN_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pin_path, &pin_body).unwrap();
+        let before = std::fs::read(&pin_path).unwrap();
+        let held = reconcile_signing_pin("ada", &local_hex).expect("matching pin");
+        assert!(held.is_none(), "a matching pin is not a mismatch: {held:?}");
+        assert_eq!(std::fs::read(&pin_path).unwrap(), before);
+        assert!(seat_signing_habitat_for("ada").is_none());
+    }
+
+    /// A seat with no pin yet is one new line. The rows already in the file
+    /// stay byte for byte, including a line this parser does not reorder.
+    #[test]
+    fn nyi1_an_unpinned_seat_appends_and_keeps_the_other_rows() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let bob_hex = hex::encode(key(2).verifying_key().to_bytes());
+        let local_hex = hex::encode(key(8).verifying_key().to_bytes());
+        let pin_body = format!("bob {bob_hex}\n");
+        crate::with_env_mutation(|| {
+            // SAFETY: this test has the process environment lock.
+            unsafe {
+                std::env::set_var("VISSUE_ROOT", root.path());
+                std::env::set_var("ISSUE_ROOT", root.path());
+            }
+        });
+        let pin_path = root.path().join(PIN_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pin_path, &pin_body).unwrap();
+        let held = reconcile_signing_pin("ada", &local_hex).expect("first pin");
+        assert!(held.is_none(), "{held:?}");
+        let after = std::fs::read_to_string(&pin_path).unwrap();
+        assert!(after.starts_with(&pin_body), "{after}");
+        assert!(after.contains(&format!("ada {local_hex}\n")), "{after}");
+        assert_eq!(after.matches("bob ").count(), 1, "{after}");
+    }
+
+    /// A pin line this checker will not parse is left untouched. The local
+    /// key is not written over it.
+    #[test]
+    fn nyi1_a_pin_line_with_an_extra_field_is_not_rewritten() {
+        let _env_read = crate::test_env_read_lock();
+        let _lock = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let bob_hex = hex::encode(key(1).verifying_key().to_bytes());
+        let local_hex = hex::encode(key(2).verifying_key().to_bytes());
+        let pin_body = format!("bob {bob_hex} extra\n");
+        crate::with_env_mutation(|| {
+            // SAFETY: this test has the process environment lock.
+            unsafe {
+                std::env::set_var("VISSUE_ROOT", root.path());
+                std::env::set_var("ISSUE_ROOT", root.path());
+                std::env::set_var("LJOS_TEST_HOSTNAME", "bench-host");
+                std::env::remove_var("LJOS_SYNC_HOST");
+            }
+        });
+        let pin_path = root.path().join(PIN_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&pin_path, &pin_body).unwrap();
+        let before = std::fs::read(&pin_path).unwrap();
+        let held = reconcile_signing_pin("ada", &local_hex)
+            .expect("unreadable pin is a mismatch, not an io error");
+        let mismatch = held.expect("refused");
+        assert_eq!(std::fs::read(&pin_path).unwrap(), before);
+        let msg = mismatch.prose();
+        assert!(msg.contains("unsigned"), "{msg}");
+        assert!(msg.contains("bench-host"), "{msg}");
+        assert!(msg.contains("seat ada"), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert!(msg.contains("Do not replace the pin"), "{msg}");
+        assert!(!msg.contains(&local_hex), "{msg}");
+        assert!(!msg.contains(&bob_hex), "{msg}");
     }
 }

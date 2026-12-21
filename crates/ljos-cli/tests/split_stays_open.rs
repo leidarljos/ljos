@@ -170,7 +170,14 @@ elif cmd == "children":
 elif cmd == "q":
     title = args[-1]
     ident = "proj-k%03d" % len(issues)
-    parent = args[args.index("--parent") + 1] if "--parent" in args else ""
+    parent = ""
+    if "--parent" in args:
+        parent = args[args.index("--parent") + 1]
+    else:
+        for item in args:
+            if item.startswith("--parent="):
+                parent = item[len("--parent="):]
+                break
     issues[ident] = {{"id": ident, "title": title, "state": "TODO", "parent": parent}}
     save("issues.json", issues)
     render()

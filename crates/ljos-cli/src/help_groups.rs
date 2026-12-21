@@ -62,6 +62,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "withdraw",
             "audit",
             "flow",
+            "schedule",
+            "tracker",
             "merge-atoms",
             "merge-org",
             "bump-plan",
@@ -183,10 +185,17 @@ pub fn render(cmd: &Command, all: bool) -> String {
             last = heading;
         }
         let name = sub.get_name();
-        let about = sub
+        let mut about = sub
             .get_about()
             .map(|text| text.to_string().replace('\n', " "))
             .unwrap_or_default();
+        let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+        if let Some(label) = alias_label(&aliases) {
+            if !about.is_empty() {
+                about.push(' ');
+            }
+            about.push_str(&label);
+        }
         let pad = longest + GAP - name.len();
         out.push_str(INDENT);
         out.push_str(name);
@@ -206,6 +215,18 @@ pub fn render(cmd: &Command, all: bool) -> String {
         }
     }
     out
+}
+
+/// The other names a command answers to, written as clap's own help writes
+/// them: `[alias: name]` for one and `[aliases: a, b]` for more. `None` when
+/// it has none.
+fn alias_label(aliases: &[&str]) -> Option<String> {
+    let word = match aliases.len() {
+        0 => return None,
+        1 => "alias",
+        _ => "aliases",
+    };
+    Some(format!("[{word}: {}]", aliases.join(", ")))
 }
 
 /// Every subcommand of `cmd` is in one group, and every group name is a
@@ -253,4 +274,21 @@ pub fn groups_match(cmd: &Command) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alias_label;
+
+    /// One alias is singular and several are plural, as clap writes them.
+    #[test]
+    fn an_alias_label_is_singular_for_one_and_plural_for_more() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(alias_label(&[]), None);
+        assert_eq!(alias_label(&["status"]).as_deref(), Some("[alias: status]"));
+        assert_eq!(
+            alias_label(&["ls", "l"]).as_deref(),
+            Some("[aliases: ls, l]")
+        );
+    }
 }

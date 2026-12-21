@@ -1,9 +1,9 @@
 .. [[[cog import ljos_version as v; v.lines("", ":description: This page describes ljos {version}.", ":cover: https://leidarljos.github.io/ljos/_static/og.png", "", "This page describes ljos {version}.", "")]]]
 
-:description: This page describes ljos 1.2.0.
+:description: This page describes ljos 1.4.0.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
-This page describes ljos 1.2.0.
+This page describes ljos 1.4.0.
 
 .. [[[end]]]
 
@@ -30,11 +30,11 @@ claim graph (claimdag) who is working on what right now, as a lease per sitting 
 consensus              the weighting that settles a vote                        computed from the tracker and the pack         nothing stored                ``ljos consensus``                                   ``ljos consensus ID``
 ====================== ======================================================== ============================================== ============================= ==================================================== ===========================
 
-``ljos search`` reads the pack and the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. The row names the ticket id and the title, so ``ljos recall ID`` opens it. A search that found nothing prints no match-mode line. The line is ``Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion``.
+``ljos search`` reads the pack and the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term in one body, one logbook entry, or one drawer, or in the title plus that unit. Words scattered across separate notes are not a notes match. A notes-band ticket from another seat ranks behind this seat's rows and behind a memory or a title match. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. The row names the ticket id and the title, so ``ljos recall ID`` opens it. A search that found nothing prints no match-mode line. The line is ``Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion``.
 
 The claim graph shows itself least, by design. It answers one question while work runs: is
 anyone already on this ticket, here, now? ``ljos sitting`` takes the ticket's node before the command
-returns. A second sitting on the same ticket learns who has the ticket. ``ljos finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``. With ``--close`` on a ticket that is not a checklist heading and a status of ``done`` or ``cancelled``, that close completes
+returns. A second sitting on the same ticket learns who has the ticket. ``ljos finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or MCP ``ljos_finish`` with ``close: true``) once a verified deed and settled consensus are in place. With ``--close`` on a ticket that is not a checklist heading and a status of ``done`` or ``cancelled``, that close completes
 the node and closes the ticket. With ``failed`` on a ticket that is not a checklist heading, ``--close`` still hands the node back. A reboot clears the store, and a lease never outlives its holder.
 
 A deed accession is the one identifier the writable stores share. The tracker cites it on a
@@ -44,8 +44,8 @@ The contracts
 =============
 
 - Citing a deed names it. The bytes stay in deedar.
-- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A person, or a seat with the owner's grant, closes the ticket with ``ljos finish ID --close`` when the work is accepted.
-- A plain finish ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
+- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) once a verified deed and settled consensus are in place.
+- A plain finish ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until closed with verified deed and settled consensus via ``ljos finish ID --close`` or ``ljos_finish`` with ``close: true``.
 - Cards are read-only. The seat writes to the pack, and a person writes the cards.
 - A tool that fails is a store refusing or down, and it says which. It is never an empty answer.
 - ljos calls no model, unless the person turns on Jev.
@@ -209,14 +209,14 @@ from a seat it does not list is refused.
   The default ``quorum`` is 2.
   A user or seat layer can set another number.
   A repository layer can raise it.
-- A grant with ``close=own`` lets one named seat close the tickets it filed or has claimed.
-- A ``checklist`` heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs ``ljos finish ID --close``.
+- A grant with ``push=own`` lets one named seat push protected branches on tickets it filed or has claimed; legacy ``close=`` rows remain parseable.
+- A ``checklist`` heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) once a verified deed and settled consensus are in place.
 
-A grant is made with ``ljos seat grant SEAT close=own --quote "..." --at ISO --via RECORDER``. The
+A push grant is made with ``ljos seat grant SEAT push=own --quote "..." --at ISO --via RECORDER``. The
 row lives in ``vissue.toml``. It holds the quote, the time, the recorder and the tracker commit. A
 grant edited in by hand is ignored, because only the command writes the commit that backs the row.
-A seat cannot grant itself ``close=own``. A seat may record a named-ticket grant for itself. Every close that uses the grant cites the record, so that close can be
-traced to the words that allowed it. A person at a terminal closes with no grant note.
+A seat cannot grant itself ``push=own``. A seat may record a named-ticket push grant for itself. Every push that uses the grant cites the record, so that push can be
+traced to the words that allowed it.
 
 A shell-only agent has no MCP client and no hook. ``ljos onboard`` for such a runner writes the skill
 and an env file. Source the file, and ``LJOS_SEAT`` is the name.
@@ -327,7 +327,7 @@ The default floor then needs 0.80 for another seat when no distinctive word is s
 ``drop_weak_cross_seat`` is that 0.66 line on a search of now.
 A cross-seat row under the line does not fill a short list. At the default floor, another seat's row fills it when it covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. A later row that shares only ``test`` and ``error``, only ``pr`` and ``ci``, or only ``0.13.8`` does not fill the list. Filing that row on the project does not put it back. A spelled ``uv`` counts toward that half. An alias the query does not spell does not count toward that half. That alias still names the subject, so the row stays at cosine 0.80 or more. When those
 were the only rows, the command prints ``Nothing relevant was found.`` No match-mode line is printed on that empty page.
-``ljos search`` also reads the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. When the tracker orders the page, every other row is ordered by coverage, the sum of page-local ``word_rank::idf`` of the query terms the row covers. On equal coverage, this seat's rows come first, then a newer filing, claim, or note from this seat, then a nearer project, then the earlier order. A ticket this seat filed, claimed, or noted, whose title, body or notes cover two query terms, is added to the page. A ticket with no seat tag is not this seat's, unless the tracker roster names only this seat. The row names the ticket id and the title, so ``ljos recall ID`` opens it.
+``ljos search`` also reads the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term in one body, one logbook entry, or one drawer, or in the title plus that unit. Words scattered across separate notes are not a notes match. A notes-band ticket from another seat ranks behind this seat's rows and behind a memory or a title match. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. When the tracker orders the page, every other row is ordered by coverage, the sum of page-local ``word_rank::idf`` of the query terms the row covers. On equal coverage, this seat's rows come first, then a newer filing, claim, or note from this seat, then a nearer project, then the earlier order. A ticket this seat filed, claimed, or noted, whose title, body or notes cover two query terms, is added to the page. A ticket with no seat tag is not this seat's, unless the tracker roster names only this seat. The row names the ticket id and the title, so ``ljos recall ID`` opens it.
 A search the pack answered with nothing prints no match-mode line. The line is ``Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion``. When the
 pack is busy, search ranks by words. Cosine is not required then, and a
 hit that names the subject still answers.

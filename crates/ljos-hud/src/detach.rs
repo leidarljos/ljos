@@ -16,6 +16,14 @@ pub fn child_args(cli: &HudCli) -> Vec<String> {
         args.push("--socket".into());
         args.push(socket.display().to_string());
     }
+    if let Some(size) = &cli.size {
+        args.push("--size".into());
+        args.push(size.clone());
+    }
+    if let Some(watch) = &cli.watch_secs {
+        args.push("--watch-secs".into());
+        args.push(watch.clone());
+    }
     if cli.hide && !cli.show && !cli.toggle {
         args.push("--hide".into());
     }
@@ -95,14 +103,7 @@ mod tests {
     use super::*;
 
     fn base() -> HudCli {
-        HudCli {
-            socket: None,
-            foreground: false,
-            toggle: false,
-            show: false,
-            hide: false,
-            install_desktop: false,
-        }
+        HudCli::default()
     }
 
     #[test]
@@ -118,6 +119,22 @@ mod tests {
             !args.iter().any(|a| a.contains("XDG") || a.contains("tok")),
             "token is forwarded in env, not argv"
         );
+    }
+
+    #[test]
+    fn child_keeps_size_and_watch() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut cli = base();
+        cli.size = Some("900x600".to_string());
+        cli.watch_secs = Some("4".to_string());
+        let args = child_args(&cli);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--size" && pair[1] == "900x600"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--watch-secs" && pair[1] == "4"));
     }
 
     #[test]

@@ -1025,8 +1025,10 @@ impl Stage {
     /// on forever. It exits with 0 or the errno of the call that failed.
     fn fill(&self, fill: Fill) -> Result<(), Error> {
         let stage = self.dir().as_raw_fd();
-        // SAFETY: the child runs `write_staged` and `_exit` only, both of
-        // which make async-signal-safe calls on memory fork copied.
+        let limit = crate::open_file_scan_limit(0);
+        // SAFETY: the child closes inherited regular files, then runs
+        // `write_staged` and `_exit`. Those calls are async-signal-safe
+        // and use only memory fork copied.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(named(
@@ -1036,6 +1038,22 @@ impl Stage {
             ));
         }
         if pid == 0 {
+            let copy = match &fill {
+                Fill::Copy(from) => from.as_raw_fd(),
+                Fill::Bytes(_) => -1,
+            };
+            // The write below can block. Drop every other regular file first
+            // so an inherited regular-file `flock(2)` is not held for that
+            // wait. `stage` is a directory. The copied source is the only
+            // regular file this child still needs.
+            // SAFETY: the close is this child's first syscall, before any
+            // other syscall and before `write_staged`, the first call that
+            // can block.
+            unsafe {
+                crate::close_inherited_files(copy, -1, limit);
+                #[cfg(test)]
+                crate::report_inherited_regular_files_for_test(limit);
+            }
             let code = write_staged(stage, &fill);
             // SAFETY: _exit ends the child without running this process's
             // destructors or atexit handlers.
@@ -1444,6 +1462,38 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
+
+    /// The forked writer closes inherited regular files before it writes.
+    /// The report is one byte per regular file still open after that close.
+    #[test]
+    fn the_staged_writer_closes_inherited_regular_files() {
+        use std::os::unix::io::AsRawFd as _;
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stub");
+        let stage = Stage::new(&path).unwrap();
+        let leak_path = dir.path().join("leaked.lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "opens a path that is not a git hook"
+        )]
+        let leak = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&leak_path)
+            .unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::flock(leak.as_raw_fd(), libc::LOCK_EX) },
+            0,
+            "the extra lock"
+        );
+        let report = crate::inherited_report();
+        stage.fill(Fill::Bytes(b"ok")).unwrap();
+        let count = crate::inherited_regular_count(&report);
+        drop(leak);
+        assert_eq!(count, 0, "the writer left {count} regular files open");
+    }
 
     #[test]
     fn a_published_stub_has_its_bytes_and_runs() {

@@ -1085,12 +1085,7 @@ fn refuse_push_messages(refs: &str) -> Result<()> {
         if is_zero_name(local_sha) {
             continue;
         }
-        let listed = if is_zero_name(remote_sha) {
-            listed_commits(&[local_sha, "--not", "--remotes"])?
-        } else {
-            let range = format!("{remote_sha}..{local_sha}");
-            listed_commits(&[&range])?
-        };
+        let listed = push_commits(local_sha, remote_sha)?;
         for sha in listed {
             let body = commit_body(&sha)?;
             if message_refused(&body) {
@@ -1110,6 +1105,25 @@ fn is_object_name(text: &str) -> bool {
 
 fn is_zero_name(text: &str) -> bool {
     is_object_name(text) && text.bytes().all(|b| b == b'0')
+}
+
+fn commit_exists(sha: &str) -> bool {
+    let spec = format!("{sha}^{{commit}}");
+    git_command(&["cat-file", "-e", &spec], &[])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn push_commits(local_sha: &str, remote_sha: &str) -> Result<Vec<String>> {
+    if is_zero_name(remote_sha) || !commit_exists(remote_sha) {
+        listed_commits(&[local_sha, "--not", "--remotes"])
+    } else {
+        let range = format!("{remote_sha}..{local_sha}");
+        listed_commits(&[&range])
+    }
 }
 
 fn listed_commits(args: &[&str]) -> Result<Vec<String>> {
@@ -1213,14 +1227,56 @@ fn cursor_assign(rest: &str) -> bool {
     after.starts_with('=') || after.starts_with(':')
 }
 
+/// The hook file git runs for `name`. `core.hooksPath`, when it is set,
+/// hides `$GIT_DIR/hooks`, including a managed install. `--type=path`
+/// expands a leading `~` to the home directory; without it that value is
+/// a relative path and the hook file is missed. `rev-parse --git-path`
+/// does not follow that setting, so a stale repository hook must not be
+/// read as the one that is running. Only an unset key (exit 1 with empty
+/// output) falls back to `$GIT_DIR/hooks`; an explicit empty value or a
+/// tilde expansion failure returns `None`.
+fn hook_git_runs(name: &str) -> Option<PathBuf> {
+    let result = crate::bounded_output(&mut git_command(
+        &["config", "--type=path", "--get", "core.hooksPath"],
+        &[],
+    ))
+    .ok()?;
+    match (result.status.code(), result.stdout.as_slice()) {
+        (Some(1), b"") => {}
+        (Some(0), stdout) => {
+            let configured = std::str::from_utf8(stdout).ok()?.trim();
+            if configured.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(configured);
+            let dir = if path.is_absolute() {
+                path
+            } else {
+                let base = git_line(&["rev-parse", "--show-toplevel"])
+                    .or_else(|| git_line(&["rev-parse", "--absolute-git-dir"]))?;
+                PathBuf::from(base).join(path)
+            };
+            return Some(dir.join(name));
+        }
+        _ => return None,
+    }
+    let raw = git_line(&["rev-parse", "--git-path", &format!("hooks/{name}")])?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(crate::process_cwd().ok()?.join(path))
+    }
+}
+
 /// Why git goes on after the gate refuses, when the hook file it is
 /// running carries an ljos block older than this build's. Such a block
 /// can end in `|| true`, and this process cannot change the exit status
 /// the hook returns. A hook that calls `ljos git-hook` with no block is
-/// the user's own and is not judged.
+/// the user's own and is not judged. A current managed hook is not this
+/// case, even when `$GIT_DIR/hooks` still holds an older block.
 fn dropped_refusal(name: &str) -> Option<String> {
-    let raw = git_line(&["rev-parse", "--git-path", &format!("hooks/{name}")])?;
-    let path = crate::process_cwd().ok()?.join(raw);
+    let path = hook_git_runs(name)?;
     let text = fs::read_to_string(&path).ok()?;
     if !text.contains(BLOCK_BEGIN) || carries_block(&text, name) {
         return None;
@@ -1246,7 +1302,20 @@ fn gate(name: &str, refs: &str) -> Result<()> {
         Ok(()) => return Ok(()),
         Err(refused) => refused,
     };
-    if name == "pre-push" && (expected.is_some() || requires_push_consensus()?) {
+    let blocking = name == "pre-push" && (expected.is_some() || requires_push_consensus()?);
+    deliver_refusal(name, refused, blocking)
+}
+
+/// Hand `refused` back to the hook.
+///
+/// A release checkout and `ljos.requirePushConsensus` return the error, so
+/// a current pre-push block (`|| exit 1`) stops the push. An ordinary
+/// checkout prints the refusal and the push runs. The drop note is printed
+/// only then, and only when the hook git actually runs predates this gate.
+/// A blocking refusal stays an error even if that script ignores the exit;
+/// [`dropped`] adds the note to the error instead of turning it into success.
+fn deliver_refusal(name: &str, refused: anyhow::Error, blocking: bool) -> Result<()> {
+    if blocking {
         return Err(refused);
     }
     say!("ljos: sitting-gate: {refused:#}");
@@ -1364,6 +1433,121 @@ fn release_ticket_in(cwd: Option<&Path>, scope: &str) -> Result<Option<String>> 
     ))
 }
 
+/// The ticket this pre-push sits on.
+///
+/// A conversation id that names nobody, and a Cursor shell whose id was
+/// stripped, hold nothing. A tagged conversation, including a subagent,
+/// reads [`crate::live_held_issues`]: that list adopts a bare-seat hold
+/// only for this conversation and, for a subagent, the parent's ancestry.
+/// It does not take a bare-seat hold another conversation left. With no
+/// Cursor conversation id, [`crate::own_held_issues`] is this holder's
+/// records and no process-ancestry match. A tagged holder does not also
+/// take the bare seat. Each candidate is checked newest first.
+/// A `DONE`, `CANCELLED`, or reassigned card is skipped. The hold id is
+/// kept only when the tracker could not be read or timed out. Otherwise
+/// the in-process book is the name, and a concurrent hold is not.
+fn sitting_for_push() -> String {
+    if crate::call_conversation_unusable() || crate::cursor_agent_without_id() {
+        return String::new();
+    }
+    if let Some(issue) = open_among(&push_hold_candidates()) {
+        return issue;
+    }
+    let named = crate::bookkeep::open_issue().unwrap_or_default();
+    note_named_slow(&named);
+    named
+}
+
+/// Holds this pre-push may sit on, newest first.
+///
+/// A Cursor conversation, including a subagent, uses
+/// [`crate::live_held_issues`]. Every other caller uses
+/// [`crate::own_held_issues`]: that holder's records alone, so a bare-seat
+/// hold cannot outrank a tagged Codex, OpenCode, Claude, Antigravity, or
+/// `LJOS_SESSION_ID` sitting. When the holder is the bare seat, those
+/// records are included.
+fn push_hold_candidates() -> Vec<(String, crate::Hold)> {
+    if crate::call_conversation_unusable() || crate::cursor_agent_without_id() {
+        return Vec::new();
+    }
+    if crate::cursor_conversation().is_some() {
+        crate::live_held_issues()
+    } else {
+        crate::own_held_issues()
+    }
+}
+
+/// The first open sitting in `candidates`, or the newest hold whose
+/// tracker could not be read.
+///
+/// A closed or reassigned card is not a sitting. A tracker miss keeps
+/// that hold only when no later candidate is open, so a newer `DONE`
+/// card does not hide an older open one. [`crate::sitting_gate::live_sitting_for`]
+/// is not called with one id: that path's release-ticket checks do not
+/// apply to an ordinary push, and an id outside this list never reaches
+/// the tracker.
+fn open_among(candidates: &[(String, crate::Hold)]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if crate::push_tracker_slow() {
+        let id = candidates[0].0.clone();
+        note_named_slow(&id);
+        return Some(id);
+    }
+    let mut unread: Option<String> = None;
+    for (issue, hold) in candidates {
+        let card = match crate::held_issue_record(issue) {
+            Ok(card) => card,
+            Err(_) => {
+                if unread.is_none() {
+                    unread = Some(issue.clone());
+                }
+                if crate::push_tracker_slow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if hold_card_is_open(&card, hold) {
+            note_named_slow(issue);
+            return Some(issue.clone());
+        }
+    }
+    let id = unread?;
+    note_named_slow(&id);
+    Some(id)
+}
+
+/// Whether `card` is an open sitting still claimed by `hold`.
+///
+/// The same states and claimant check as
+/// [`crate::sitting_gate::live_sitting`], without the release-ticket
+/// checks that apply only when a checkout names one ticket.
+fn hold_card_is_open(card: &serde_json::Value, hold: &crate::Hold) -> bool {
+    let state = card["state"].as_str().unwrap_or("").trim();
+    if state.is_empty() || matches!(state, "DONE" | "CANCELLED") {
+        return false;
+    }
+    let by = card["claimed_by"].as_str().unwrap_or("").trim();
+    let bare_hold_against_tagged_card =
+        crate::holder_parts(&hold.assignee).1.is_none() && crate::holder_parts(by).1.is_some();
+    crate::same_seat_here(by, &hold.assignee)
+        && crate::same_conversation_tag(by, &hold.assignee)
+        && !bare_hold_against_tagged_card
+}
+
+fn note_named_slow(named: &str) {
+    if !crate::push_slow() {
+        return;
+    }
+    if named.is_empty() {
+        say!("{}", crate::push_slow_line());
+    } else {
+        say!("{}; sitting {named}", crate::push_slow_line());
+    }
+}
+
 fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
     let repo = git_line(&["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
@@ -1379,11 +1563,10 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
         return Ok(());
     }
     // In a hook the process tree names the hook's own shell. The seat a
-    // booking would take is the one the sitting was taken under. With a
-    // conversation id in the environment only that conversation's holder
-    // counts, or for a subagent its parent's records and process when
-    // that process carries a conversation id. With no id it falls back
-    // to the process match.
+    // booking would take is the one the sitting was taken under. The
+    // ticket is this conversation's open hold. A subagent with no hold
+    // of its own still reads its parent's. A bare-seat hold, a stripped
+    // Cursor shell, and a hold matched only by process ancestry do not.
     let seat = crate::git_hook_seat();
     let _actor = seat.as_deref().map(crate::HookActor::enter);
     let _push = crate::PushCheck::enter();
@@ -1426,27 +1609,16 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
             crate::bookkeep::log_line(&grant_note);
             return Ok(());
         }
-        crate::sitting_gate::live_sitting_for(Some(id))
+        crate::sitting_gate::live_sitting_for_holds(Some(id), push_hold_candidates())
             .map_err(|why| {
                 anyhow!(
                     "sitting-gate: release ticket {id}: {why}. If the owner approved this push in chat, run `ljos seat grant {seat_slug} push={id} --quote TEXT --at TIME --via {seat_slug}`."
                 )
             })?
     } else {
-        match crate::sitting_gate::live_sitting() {
-            Ok(issue) => issue,
-            Err(_) => {
-                let named = crate::sitting_gate::open_or_name_sitting().unwrap_or_default();
-                if crate::push_slow() {
-                    if named.is_empty() {
-                        say!("{}", crate::push_slow_line());
-                    } else {
-                        say!("{}; sitting {named}", crate::push_slow_line());
-                    }
-                }
-                named
-            }
-        }
+        // This conversation's open sitting. A newer hold another
+        // conversation took does not name this push.
+        sitting_for_push()
     };
     let Some(dest) = dest else {
         return Ok(());
@@ -1894,6 +2066,24 @@ pub(crate) fn hook_child_env(cmd: &mut Command) {
     }
 }
 
+/// [`hook_child_env`] for an environment list a follow-up `execve` builds
+/// itself. The list is `KEY` / `VALUE` pairs, not `KEY=VALUE` strings.
+pub(crate) fn apply_hook_child_pairs(pairs: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>) {
+    if !HOOK_CHILDREN.with(Cell::get) {
+        return;
+    }
+    let key = std::ffi::OsString::from("LJOS_GIT_HOOK");
+    if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &key) {
+        slot.1 = std::ffi::OsString::from("1");
+    } else {
+        pairs.push((key, std::ffi::OsString::from("1")));
+    }
+    for name in HOOK_GIT_ENV {
+        let name = std::ffi::OsString::from(*name);
+        pairs.retain(|(key, _)| key != &name);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_hook_children_for_test<T>(run: impl FnOnce() -> T) -> T {
     let _guard = HookChildren::enter();
@@ -1925,9 +2115,26 @@ fn git_line(args: &[&str]) -> Option<String> {
 }
 
 fn global_hooks_path(git_env: &[(&str, &str)]) -> Option<String> {
-    let out = git_command(&["config", "--global", "--get", "core.hooksPath"], git_env)
-        .output()
-        .ok()?;
+    // No global file, or a plain file with no hooksPath and no include:
+    // git would print nothing. Skip the process.
+    if !global_config_needs_git(git_env) {
+        return None;
+    }
+    // `--includes` follows an include in the global file. `--global` alone
+    // does not, so a hooks path that lives in the included file was reported
+    // as unset. `--type=path` expands a leading `~`, matching `hook_git_runs`.
+    let mut cmd = git_command(
+        &[
+            "config",
+            "--global",
+            "--includes",
+            "--type=path",
+            "--get",
+            "core.hooksPath",
+        ],
+        git_env,
+    );
+    let out = crate::bounded_output(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1940,25 +2147,91 @@ fn global_hooks_path(git_env: &[(&str, &str)]) -> Option<String> {
     }
 }
 
+/// Whether `git config --global` might name `core.hooksPath`.
+/// A missing file cannot. A symlink, a directory, or a file that mentions
+/// `hooksPath` or `include` can, and the caller asks git.
+fn global_config_needs_git(git_env: &[(&str, &str)]) -> bool {
+    let Some(path) = global_config_path(git_env) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(&path) {
+        Err(_) => false,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 => {
+            true
+        }
+        Ok(_) => std::fs::read_to_string(&path).is_ok_and(|text| config_mentions_hooks(&text)),
+    }
+}
+
+fn config_mentions_hooks(text: &str) -> bool {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("hookspath") || lower.contains("include") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The one global file git reads for this environment.
+/// `GIT_CONFIG_GLOBAL` replaces `~/.gitconfig`. When `~/.gitconfig` exists,
+/// the XDG file is not read.
+fn global_config_path(git_env: &[(&str, &str)]) -> Option<PathBuf> {
+    if let Some(path) = git_env_value(git_env, "GIT_CONFIG_GLOBAL") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(home) = git_env_value(git_env, "HOME") {
+        let dot = PathBuf::from(&home).join(".gitconfig");
+        if dot.is_file() {
+            return Some(dot);
+        }
+    }
+    let xdg = git_env_value(git_env, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| git_env_value(git_env, "HOME").map(|home| PathBuf::from(home).join(".config")));
+    let path = xdg?.join("git").join("config");
+    path.is_file().then_some(path)
+}
+
+fn git_env_value(git_env: &[(&str, &str)], key: &str) -> Option<String> {
+    let listed = git_env
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| *value);
+    let raw = match listed {
+        Some(value) => value.to_string(),
+        None => std::env::var(key).unwrap_or_default(),
+    };
+    let raw = raw.trim();
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
+fn git_output(mut cmd: Command) -> Result<std::process::Output> {
+    crate::bounded_output(&mut cmd).context("git-hooks: git config")
+}
+
 fn set_global_hooks_path(path: &Path, git_env: &[(&str, &str)]) -> Result<()> {
     let value = path.display().to_string();
-    let status = git_command(&["config", "--global", "core.hooksPath", &value], git_env)
-        .status()
-        .context("git-hooks: git config")?;
-    if !status.success() {
+    let out = git_output(git_command(
+        &["config", "--global", "core.hooksPath", &value],
+        git_env,
+    ))?;
+    if !out.status.success() {
         bail!("git-hooks: could not set core.hooksPath");
     }
     Ok(())
 }
 
 fn unset_global_hooks_path(git_env: &[(&str, &str)]) -> Result<()> {
-    let status = git_command(
+    let out = git_output(git_command(
         &["config", "--global", "--unset", "core.hooksPath"],
         git_env,
-    )
-    .status()
-    .context("git-hooks: git config")?;
-    if !status.success() {
+    ))?;
+    if !out.status.success() {
         bail!("git-hooks: could not unset core.hooksPath");
     }
     Ok(())
@@ -2527,6 +2800,862 @@ mod tests {
         assert!(upgraded.ends_with("exit 17\n"));
     }
 
+    const STALE_PRE_PUSH: &str = "# ljos:begin git-hook\n\
+        if command -v ljos >/dev/null 2>&1; then\n\
+        \tljos git-hook pre-push \"$@\" >&2 || true\n\
+        else\n\
+        \t'/usr/local/bin/ljos' git-hook pre-push \"$@\" >&2 || true\n\
+        fi\n\
+        # ljos:end git-hook\n";
+
+    struct Cwd(std::path::PathBuf);
+
+    impl Drop for Cwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    fn git_ok(repo: &std::path::Path, args: &[&str]) {
+        let out = crate::program("git")
+            .unwrap()
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// `core.hooksPath` is the hook git runs. A stale `$GIT_DIR/hooks`
+    /// file does not make a current managed pre-push drop the refusal, and
+    /// a blocking refusal stays an error either way.
+    #[test]
+    fn a_managed_hook_propagates_a_refusal_a_stale_repo_hook_does_not_drop() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        let managed = repo.join("managed-hooks");
+        std::fs::create_dir_all(&managed).unwrap();
+        let current = super::hook_block("pre-push");
+        crate::install_executable(&managed.join("pre-push"), current).unwrap();
+        let repo_hook = repo.join(".git/hooks/pre-push");
+        crate::install_executable(&repo_hook, STALE_PRE_PUSH).unwrap();
+        git_ok(
+            &repo,
+            &["config", "--local", "core.hooksPath", "managed-hooks"],
+        );
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&repo).unwrap();
+
+        assert!(
+            super::dropped_refusal("pre-push").is_none(),
+            "a current managed hook was judged by the stale repository file"
+        );
+        let refused = anyhow!("sitting-gate: protected push has no settled consensus");
+        let blocked = super::deliver_refusal("pre-push", anyhow!("{refused:#}"), true);
+        let err = blocked.expect_err("a blocking refusal must stop the push");
+        assert!(!format!("{err:#}").contains("drops its refusal"), "{err:#}");
+        let wrapped = super::dropped("pre-push", anyhow!("{refused:#}"));
+        assert!(
+            !format!("{wrapped:#}").contains("drops its refusal"),
+            "{wrapped:#}"
+        );
+
+        crate::install_executable(&managed.join("pre-push"), STALE_PRE_PUSH).unwrap();
+        let why = super::dropped_refusal("pre-push").expect("the managed hook drops the exit");
+        assert!(why.contains("drops its refusal"), "{why}");
+        assert!(why.contains("managed-hooks/pre-push"), "{why}");
+        let advisory = super::deliver_refusal("pre-push", anyhow!("{refused:#}"), false);
+        assert!(
+            advisory.is_ok(),
+            "an ordinary checkout still labels the refusal"
+        );
+        let blocked = super::deliver_refusal("pre-push", anyhow!("{refused:#}"), true);
+        assert!(
+            blocked.is_err(),
+            "a stale script does not turn a blocking refusal into success"
+        );
+        let wrapped = format!("{:#}", super::dropped("pre-push", anyhow!("{refused:#}")));
+        assert!(wrapped.contains("drops its refusal"), "{wrapped}");
+        assert!(wrapped.contains("settled consensus"), "{wrapped}");
+    }
+
+    fn git_text(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = crate::program("git")
+            .unwrap()
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A tilde `core.hooksPath` is the hook git runs, from a subdirectory
+    /// of a linked worktree. A relative value is joined to the work tree,
+    /// not the cwd. With the setting unset, the shared git dir's hook is
+    /// the one that runs.
+    #[test]
+    fn a_tilde_hooks_path_is_the_hook_from_a_worktree_subdirectory() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let hooks = home.join("managed-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", &home);
+        });
+        crate::install_executable(&hooks.join("pre-push"), super::hook_block("pre-push")).unwrap();
+
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git_text(&main, &["init", "-q", "-b", "main"]);
+        crate::write_file(main.join("README"), b"hi\n").unwrap();
+        git_text(&main, &["add", "README"]);
+        git_text(&main, &["commit", "-q", "-m", "init"]);
+        let linked = dir.path().join("linked");
+        git_text(
+            &main,
+            &["worktree", "add", "-q", linked.to_str().unwrap(), "HEAD"],
+        );
+        let sub = linked.join("sub").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let common = std::path::PathBuf::from(git_text(
+            &linked,
+            &["rev-parse", "--git-path", "hooks/pre-push"],
+        ));
+        assert!(common.is_absolute(), "{}", common.display());
+        crate::install_executable(&common, STALE_PRE_PUSH).unwrap();
+        git_text(
+            &linked,
+            &["config", "--local", "core.hooksPath", "~/managed-hooks"],
+        );
+
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&sub).unwrap();
+        let ran = super::hook_git_runs("pre-push").unwrap();
+        assert!(ran.is_absolute(), "{}", ran.display());
+        assert!(
+            !ran.components()
+                .any(|part| part.as_os_str().to_string_lossy().starts_with('~')),
+            "{}",
+            ran.display()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&ran).unwrap(),
+            std::fs::canonicalize(hooks.join("pre-push")).unwrap()
+        );
+        assert!(
+            super::dropped_refusal("pre-push").is_none(),
+            "a current tilde hook was missed and the stale common hook was read"
+        );
+
+        crate::install_executable(&hooks.join("pre-push"), STALE_PRE_PUSH).unwrap();
+        let why = super::dropped_refusal("pre-push").expect("the expanded hook drops the exit");
+        assert!(why.contains("drops its refusal"), "{why}");
+        assert!(why.contains(&ran.display().to_string()), "{why}");
+        let blocked = super::deliver_refusal(
+            "pre-push",
+            anyhow!("sitting-gate: protected push has no settled consensus"),
+            true,
+        );
+        assert!(
+            blocked.is_err(),
+            "a stale tilde hook does not turn a blocking refusal into success"
+        );
+
+        git_text(&sub, &["config", "--local", "--unset", "core.hooksPath"]);
+        let shared = super::hook_git_runs("pre-push").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&shared).unwrap(),
+            std::fs::canonicalize(&common).unwrap()
+        );
+        let why = super::dropped_refusal("pre-push").expect("the common hook drops the exit");
+        assert!(why.contains("drops its refusal"), "{why}");
+
+        let top_hooks = linked.join("repo-hooks");
+        std::fs::create_dir_all(&top_hooks).unwrap();
+        crate::install_executable(&top_hooks.join("pre-push"), super::hook_block("pre-push"))
+            .unwrap();
+        let wrong = sub.join("repo-hooks");
+        std::fs::create_dir_all(&wrong).unwrap();
+        crate::install_executable(&wrong.join("pre-push"), STALE_PRE_PUSH).unwrap();
+        git_text(&sub, &["config", "--local", "core.hooksPath", "repo-hooks"]);
+        let relative = super::hook_git_runs("pre-push").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&relative).unwrap(),
+            std::fs::canonicalize(top_hooks.join("pre-push")).unwrap()
+        );
+        assert!(
+            super::dropped_refusal("pre-push").is_none(),
+            "a relative core.hooksPath was joined to the cwd"
+        );
+    }
+
+    struct RestoreCall(Option<crate::CallConversation>);
+
+    impl Drop for RestoreCall {
+        fn drop(&mut self) {
+            if let Some(bound) = self.0.take() {
+                crate::rebind_call_conversation(bound);
+            }
+        }
+    }
+
+    fn seat_for_holds(conversation: Option<&str>) -> crate::PathGuard {
+        let tracker = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap()
+            .join("empty-tracker");
+        std::fs::create_dir_all(&tracker).unwrap();
+        let bin = tracker.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&bin.join("vissue"), "#!/bin/sh\nexit 1\n").unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_SEAT", "inky");
+            std::env::set_var("VISSUE_ROOT", &tracker);
+            std::env::set_var("ISSUE_ROOT", &tracker);
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            match conversation {
+                Some(id) => {
+                    std::env::set_var("CURSOR_AGENT", "1");
+                    std::env::set_var("CURSOR_CONVERSATION_ID", id);
+                }
+                None => {
+                    std::env::remove_var("CURSOR_AGENT");
+                    std::env::remove_var("CURSOR_CONVERSATION_ID");
+                }
+            }
+        });
+        crate::seat_resolve::reset_for_test();
+        crate::prepend_path(&bin)
+    }
+
+    fn write_rival(assignee: &str, issue: &str, conversation: &str) {
+        let holder = crate::holder_name();
+        crate::write_hold(&holder, &holder, "nimtasks-q8t7");
+        let ours = crate::runtime_dir().join(format!("hold-{holder}"));
+        let text = fs::read_to_string(&ours).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        assert!(lines.len() >= 9, "{text}");
+        lines[0] = assignee.to_string();
+        lines[4] = "2099-01-01T00:00:00Z".to_string();
+        lines[5] = issue.to_string();
+        lines[8] = conversation.to_string();
+        crate::write_file(
+            crate::runtime_dir().join("hold-rival"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+    }
+
+    fn stamp_hold(file: &str, assignee: &str, issue: &str, conversation: &str, since: &str) {
+        let holder = crate::holder_name();
+        crate::write_hold(&holder, &holder, issue);
+        let ours = crate::runtime_dir().join(format!("hold-{holder}"));
+        let text = fs::read_to_string(&ours).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        assert!(lines.len() >= 9, "{text}");
+        lines[0] = assignee.to_string();
+        lines[4] = since.to_string();
+        lines[5] = issue.to_string();
+        lines[8] = conversation.to_string();
+        std::fs::remove_file(&ours).unwrap();
+        crate::write_file(
+            crate::runtime_dir().join(file),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+    }
+
+    fn retarget_hold(file: &str, pid: u32, comm: &str) {
+        let path = crate::runtime_dir().join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines[2] = pid.to_string();
+        lines[3] = comm.to_string();
+        crate::write_file(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn install_vissue_cards(rows: &[(&str, &str, &str)]) {
+        let root = std::path::PathBuf::from(std::env::var_os("VISSUE_ROOT").unwrap());
+        let mut body = String::from("#!/bin/sh\ncase \"$2\" in\n");
+        for (id, state, by) in rows {
+            body.push_str("  ");
+            body.push_str(id);
+            body.push_str(")\n    printf '%s\\n' '");
+            body.push_str(&format!(
+                "{{\"id\":\"{id}\",\"state\":\"{state}\",\"claimed_by\":\"{by}\"}}"
+            ));
+            body.push_str("'\n    ;;\n");
+        }
+        body.push_str("  *) exit 1 ;;\nesac\n");
+        crate::install_executable(&root.join("bin").join("vissue"), body).unwrap();
+    }
+
+    /// Drop a booked issue when the test ends, including on a panic.
+    struct Book(String);
+
+    impl Book {
+        fn remember(id: &str) -> Self {
+            crate::bookkeep::remember_issue(id);
+            Self(id.to_string())
+        }
+    }
+
+    impl Drop for Book {
+        fn drop(&mut self) {
+            crate::bookkeep::note_finished(&self.0);
+        }
+    }
+
+    struct RestoreAncestry;
+
+    impl Drop for RestoreAncestry {
+        fn drop(&mut self) {
+            crate::act_for_ancestry(None);
+        }
+    }
+
+    /// The nearest live ancestor that is not a session process.
+    fn live_ancestor() -> Option<(u32, String)> {
+        let mut pid = std::process::id();
+        for _ in 0..16 {
+            let (parent, _) = crate::parent_and_comm(pid)?;
+            if parent <= 1 {
+                return None;
+            }
+            let (_, comm) = crate::parent_and_comm(parent)?;
+            if !crate::is_session(&comm) && crate::proc_tree::environ(parent).is_some() {
+                return Some((parent, comm));
+            }
+            pid = parent;
+        }
+        None
+    }
+
+    /// Two live holds. The newer one belongs to another project. Without a
+    /// conversation id the process match would name that project; the
+    /// pre-push check stays on this seat's hold.
+    #[test]
+    fn a_concurrent_holder_does_not_name_the_pre_push_ticket() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let _path = seat_for_holds(None);
+        write_rival("rival-holder", "other-proj-1", "conv-rival-m2id");
+        assert_eq!(
+            crate::live_held_issue()
+                .as_ref()
+                .map(|(issue, _)| issue.as_str()),
+            Some("other-proj-1"),
+            "the setup must reproduce the ancestry hijack"
+        );
+        assert_eq!(
+            crate::seat_held_issue().as_deref(),
+            Some("nimtasks-q8t7"),
+            "the local guard names this seat's hold"
+        );
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "nimtasks-q8t7");
+    }
+
+    /// The calling conversation's hold wins over a newer hold of the same
+    /// seat that another conversation took.
+    #[test]
+    fn the_pre_push_ticket_follows_the_calling_conversation() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let id = "conv-ours-m2id-aaaa";
+        let _path = seat_for_holds(Some(id));
+        let holder = crate::holder_name();
+        write_rival(&holder, "other-proj-1", "conv-rival-m2id-bbbb");
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("nimtasks-q8t7"));
+        assert_eq!(
+            crate::live_held_issue()
+                .as_ref()
+                .map(|(issue, _)| issue.as_str()),
+            Some("nimtasks-q8t7")
+        );
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "nimtasks-q8t7");
+    }
+
+    /// A newer bare-seat hold does not name a tagged conversation's push,
+    /// whether or not this conversation holds a ticket of its own.
+    #[test]
+    fn a_bare_seat_hold_does_not_name_a_tagged_conversations_push() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let id = "conv-ours-m2id-bare";
+        let _path = seat_for_holds(Some(id));
+        let holder = crate::holder_name();
+        let seat = crate::seat_name();
+        assert_ne!(
+            holder, seat,
+            "a tagged conversation holds as SEAT@TAG, not the bare seat"
+        );
+        stamp_hold(
+            "hold-ours",
+            &holder,
+            "nimtasks-q8t7",
+            id,
+            "2099-01-01T00:00:00Z",
+        );
+        stamp_hold(
+            "hold-bare",
+            &seat,
+            "other-proj-bare",
+            "",
+            "2099-06-01T00:00:00Z",
+        );
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("other-proj-bare"));
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "nimtasks-q8t7");
+        std::fs::remove_file(crate::runtime_dir().join("hold-ours")).unwrap();
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("other-proj-bare"));
+        if let Some(stale) = crate::bookkeep::open_issue() {
+            crate::bookkeep::note_finished(&stale);
+        }
+        assert_eq!(super::sitting_for_push(), "");
+        let _book = Book::remember("nimtasks-booked");
+        assert_eq!(super::sitting_for_push(), "nimtasks-booked");
+    }
+
+    /// A Codex thread holds as `SEAT@TAG` with no Cursor conversation id.
+    /// The seat-wide list still sees a newer bare-seat hold. The pre-push
+    /// check stays on this thread's hold, and on the book when it holds none.
+    #[test]
+    fn a_codex_thread_does_not_take_a_bare_seat_hold() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let _path = seat_for_holds(None);
+        let thread = "0199a1b2-codex-m2id";
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("CODEX_THREAD_ID", thread);
+            std::env::remove_var("CURSOR_AGENT");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        });
+        crate::seat_resolve::reset_for_test();
+        assert!(crate::cursor_conversation().is_none());
+        let holder = crate::holder_name();
+        let seat = crate::seat_name();
+        assert_ne!(
+            holder, seat,
+            "a Codex thread holds as SEAT@TAG, not the bare seat"
+        );
+        stamp_hold(
+            "hold-ours",
+            &holder,
+            "nimtasks-q8t7",
+            "",
+            "2099-01-01T00:00:00Z",
+        );
+        stamp_hold(
+            "hold-bare",
+            &seat,
+            "other-proj-bare",
+            "",
+            "2099-06-01T00:00:00Z",
+        );
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("other-proj-bare"));
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "nimtasks-q8t7");
+        std::fs::remove_file(crate::runtime_dir().join("hold-ours")).unwrap();
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("other-proj-bare"));
+        if let Some(stale) = crate::bookkeep::open_issue() {
+            crate::bookkeep::note_finished(&stale);
+        }
+        assert_eq!(super::sitting_for_push(), "");
+        let _book = Book::remember("nimtasks-booked");
+        assert_eq!(super::sitting_for_push(), "nimtasks-booked");
+    }
+
+    /// `CURSOR_AGENT` with no conversation id is not a seat hold, and the
+    /// in-process book does not fill that gap.
+    #[test]
+    fn an_unattributed_cursor_agent_holds_no_pre_push_ticket() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let _path = seat_for_holds(None);
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("CURSOR_AGENT", "1");
+            std::env::remove_var("CURSOR_CONVERSATION_ID");
+        });
+        crate::seat_resolve::reset_for_test();
+        assert!(crate::cursor_agent_without_id());
+        let holder = crate::holder_name();
+        crate::write_hold(&holder, &holder, "nimtasks-q8t7");
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("nimtasks-q8t7"));
+        let _book = Book::remember("nimtasks-booked");
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "");
+    }
+
+    /// An unusable call id is not repaired by a live seat hold or by the book.
+    #[test]
+    fn an_unusable_conversation_holds_no_pre_push_ticket() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unusable);
+        let _path = seat_for_holds(Some("conv-unusable-m2id"));
+        let holder = crate::holder_name();
+        crate::write_hold(&holder, &holder, "nimtasks-q8t7");
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("nimtasks-q8t7"));
+        let _book = Book::remember("nimtasks-booked");
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "");
+        crate::rebind_call_conversation(crate::CallConversation::UnusableOther);
+        assert_eq!(super::sitting_for_push(), "");
+    }
+
+    /// A subagent keeps the sitting on its parent's process. A newer
+    /// bare-seat hold of this process is not that sitting.
+    #[test]
+    fn a_subagent_inherits_its_parent_sitting_not_a_bare_seat_hold() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let id = "sand-subagent-m2id0001";
+        let _path = seat_for_holds(Some(id));
+        assert!(crate::subagent_id(id));
+        let holder = crate::holder_name();
+        let seat = crate::seat_name();
+        assert_ne!(holder, seat, "a subagent holds as SEAT@TAG");
+        let _ancestry = RestoreAncestry;
+        let parent = live_ancestor();
+        #[cfg(target_os = "linux")]
+        assert!(parent.is_some(), "a linux process has a live ancestor");
+        if let Some((pid, comm)) = parent.as_ref() {
+            crate::act_for_ancestry(Some(vec![(*pid, "cursor-agent".to_string())]));
+            stamp_hold(
+                "hold-parent",
+                "inky@parent",
+                "nimtasks-parent",
+                "conv-parent-m2id-aaaa",
+                "2099-01-01T00:00:00Z",
+            );
+            retarget_hold("hold-parent", *pid, comm);
+        }
+        stamp_hold(
+            "hold-bare",
+            &seat,
+            "other-proj-bare",
+            "",
+            "2099-06-01T00:00:00Z",
+        );
+        let (_, self_comm) = crate::parent_and_comm(std::process::id()).expect("this process");
+        retarget_hold("hold-bare", std::process::id(), &self_comm);
+        assert_eq!(crate::seat_held_issue().as_deref(), Some("other-proj-bare"));
+        let _push = crate::PushCheck::enter();
+        let ticket = super::sitting_for_push();
+        assert_ne!(ticket, "other-proj-bare");
+        if parent.is_some() {
+            assert_eq!(ticket, "nimtasks-parent");
+        }
+    }
+
+    /// A newer `DONE` or reassigned hold does not hide an older open sitting.
+    #[test]
+    fn a_newer_closed_hold_does_not_shadow_an_open_sitting() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let id = "conv-ours-m2id-open";
+        let _path = seat_for_holds(Some(id));
+        let holder = crate::holder_name();
+        install_vissue_cards(&[
+            ("nimtasks-m2id-moved", "STARTED", "rival"),
+            ("nimtasks-m2id-done", "DONE", &holder),
+            ("nimtasks-m2id-open", "STARTED", &holder),
+        ]);
+        stamp_hold(
+            "hold-open",
+            &holder,
+            "nimtasks-m2id-open",
+            id,
+            "2099-01-01T00:00:00Z",
+        );
+        stamp_hold(
+            "hold-done",
+            &holder,
+            "nimtasks-m2id-done",
+            id,
+            "2099-02-01T00:00:00Z",
+        );
+        stamp_hold(
+            "hold-moved",
+            &holder,
+            "nimtasks-m2id-moved",
+            id,
+            "2099-03-01T00:00:00Z",
+        );
+        assert_eq!(
+            crate::seat_held_issue().as_deref(),
+            Some("nimtasks-m2id-moved")
+        );
+        assert_eq!(
+            crate::live_held_issues()
+                .first()
+                .map(|(issue, _)| issue.as_str()),
+            Some("nimtasks-m2id-moved")
+        );
+        let _push = crate::PushCheck::enter();
+        assert_eq!(super::sitting_for_push(), "nimtasks-m2id-open");
+    }
+
+    /// A release-bound pre-push (`expected = Some(id)`) uses the same
+    /// conversation-bound hold candidates as an ordinary push. A non-Cursor
+    /// caller sharing a process ancestor with another conversation's live
+    /// hold is refused, and a bare hold does not match a tagged tracker claim.
+    #[test]
+    fn a_release_ticket_push_refuses_an_ancestry_only_hold_for_non_cursor_callers() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git_text(&repo, &["init", "-q", "-b", "develop"]);
+        crate::write_file(repo.join("README"), b"hi\n").unwrap();
+        git_text(&repo, &["add", "README"]);
+        git_text(&repo, &["commit", "-q", "-m", "init"]);
+        let sha = git_text(&repo, &["rev-parse", "HEAD"]);
+        let refs = format!("refs/heads/develop {sha} refs/heads/develop {sha}\n");
+        let _path = seat_for_holds(None);
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::remove_var("CODEX_THREAD_ID");
+        });
+        crate::seat_resolve::reset_for_test();
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&repo).unwrap();
+
+        let issue = "proj-rel-m2id";
+        install_vissue_cards(&[(issue, "STARTED", "inky@rival")]);
+        stamp_hold(
+            "hold-rival",
+            "inky@rival",
+            issue,
+            "conv-rival-m2id",
+            "2099-01-01T00:00:00Z",
+        );
+        let _ancestry = RestoreAncestry;
+        let (_, self_comm) = crate::parent_and_comm(std::process::id()).expect("this process");
+        crate::act_for_ancestry(Some(vec![(std::process::id(), self_comm.clone())]));
+        retarget_hold("hold-rival", std::process::id(), &self_comm);
+        assert_eq!(
+            crate::live_held_issue()
+                .as_ref()
+                .map(|(held, _)| held.as_str()),
+            Some(issue),
+            "the setup must reproduce the ancestry hijack"
+        );
+        let err = super::gate_runner("pre-push", &refs, Some(issue))
+            .expect_err("ancestry-only hold must not clear a release-ticket push");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("release ticket proj-rel-m2id"), "{msg}");
+        assert!(msg.contains("holds no live sitting"), "{msg}");
+
+        // A bare hold on this seat still must not clear a release ticket
+        // whose tracker card names a tagged conversation.
+        stamp_hold("hold-bare", "inky", issue, "", "2099-02-01T00:00:00Z");
+        retarget_hold("hold-bare", std::process::id(), &self_comm);
+        let err = super::gate_runner("pre-push", &refs, Some(issue))
+            .expect_err("bare hold must not clear a tagged tracker claim on a release ticket");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("claimed by inky@rival"), "{msg}");
+
+        // A tagged non-Cursor caller (Codex) sharing the ancestor also stays
+        // refused against both the rival hold and the bare hold.
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("CODEX_THREAD_ID", "0199a1b2-codex-rel");
+        });
+        crate::seat_resolve::reset_for_test();
+        let err = super::gate_runner("pre-push", &refs, Some(issue))
+            .expect_err("codex caller must not clear a release-ticket push via ancestry");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("release ticket proj-rel-m2id"), "{msg}");
+        assert!(msg.contains("holds no live sitting"), "{msg}");
+    }
+
+    /// A non-ljos hook at `core.hooksPath` (no `BLOCK_BEGIN`) is the hook git
+    /// runs; a stale `$GIT_DIR/hooks/pre-push` is ignored.
+    #[test]
+    fn a_non_ljos_hook_at_core_hooks_path_is_not_judged_by_a_stale_repo_hook() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        let managed = repo.join("managed-hooks");
+        std::fs::create_dir_all(&managed).unwrap();
+        crate::install_executable(&managed.join("pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
+        crate::install_executable(&repo.join(".git/hooks/pre-push"), STALE_PRE_PUSH).unwrap();
+        git_ok(
+            &repo,
+            &["config", "--local", "core.hooksPath", "managed-hooks"],
+        );
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&repo).unwrap();
+
+        let ran = super::hook_git_runs("pre-push").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&ran).unwrap(),
+            std::fs::canonicalize(managed.join("pre-push")).unwrap()
+        );
+        assert!(
+            super::dropped_refusal("pre-push").is_none(),
+            "a non-ljos hook at core.hooksPath must not be judged by a stale repo hook"
+        );
+    }
+
+    /// A bare repository resolves a relative `core.hooksPath` against its
+    /// git directory rather than failing on `--show-toplevel`.
+    #[test]
+    fn a_bare_repo_resolves_a_relative_core_hooks_path() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_ok(&bare, &["init", "--bare", "-q"]);
+        let hooks = bare.join("bare-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::install_executable(&hooks.join("pre-push"), super::hook_block("pre-push")).unwrap();
+        crate::install_executable(&bare.join("hooks/pre-push"), STALE_PRE_PUSH).unwrap();
+        git_ok(
+            &bare,
+            &["config", "--local", "core.hooksPath", "bare-hooks"],
+        );
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&bare).unwrap();
+
+        let ran = super::hook_git_runs("pre-push").unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&ran).unwrap(),
+            std::fs::canonicalize(hooks.join("pre-push")).unwrap()
+        );
+        assert!(
+            super::dropped_refusal("pre-push").is_none(),
+            "a current hook in a bare repo's relative core.hooksPath was missed"
+        );
+
+        crate::install_executable(&hooks.join("pre-push"), STALE_PRE_PUSH).unwrap();
+        let why = super::dropped_refusal("pre-push").expect("stale bare-repo hook drops the exit");
+        assert!(why.contains("bare-hooks/pre-push"), "{why}");
+    }
+
+    /// An explicit empty `core.hooksPath = ""` or an unexpandable tilde path
+    /// returns `None` instead of falling back to `$GIT_DIR/hooks`.
+    #[test]
+    fn empty_and_unexpandable_core_hooks_path_do_not_fall_back_to_git_dir_hooks() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        crate::install_executable(&repo.join(".git/hooks/pre-push"), STALE_PRE_PUSH).unwrap();
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&repo).unwrap();
+
+        git_ok(&repo, &["config", "--local", "core.hooksPath", ""]);
+        assert_eq!(super::hook_git_runs("pre-push"), None);
+        assert_eq!(super::dropped_refusal("pre-push"), None);
+
+        git_ok(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "core.hooksPath",
+                "~no_such_ljos_user_99999/hooks",
+            ],
+        );
+        assert_eq!(super::hook_git_runs("pre-push"), None);
+        assert_eq!(super::dropped_refusal("pre-push"), None);
+    }
+
+    /// `global_hooks_path` expands a leading `~` via `--type=path`, matching
+    /// `hook_git_runs`.
+    #[test]
+    fn global_hooks_path_expands_tilde() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = dir.path().join("gitconfig");
+        crate::write_file(&cfg, "[core]\n\thooksPath = ~/managed-hooks\n").unwrap();
+        let home_s = home.to_str().unwrap();
+        let cfg_s = cfg.to_str().unwrap();
+        let got = super::global_hooks_path(&[("HOME", home_s), ("GIT_CONFIG_GLOBAL", cfg_s)])
+            .expect("global_hooks_path should expand ~/managed-hooks");
+        assert_eq!(got, home.join("managed-hooks").display().to_string());
+    }
+
+    /// A 400ms adopt-lock timeout (`push_slow()` without `push_tracker_slow()`)
+    /// does not skip `hold_card_is_open` and return a newer `DONE` ticket.
+    #[test]
+    fn open_among_does_not_skip_closed_cards_when_only_adopt_lock_was_slow() {
+        let _env = crate::test_env_lock();
+        let _bound = RestoreCall(Some(crate::call_conversation()));
+        crate::rebind_call_conversation(crate::CallConversation::Unbound);
+        let id = "conv-ours-m2id-lock-slow";
+        let _path = seat_for_holds(Some(id));
+        let holder = crate::holder_name();
+        install_vissue_cards(&[
+            ("nimtasks-m2id-done", "DONE", &holder),
+            ("nimtasks-m2id-open", "STARTED", &holder),
+        ]);
+        stamp_hold(
+            "hold-open",
+            &holder,
+            "nimtasks-m2id-open",
+            id,
+            "2099-01-01T00:00:00Z",
+        );
+        stamp_hold(
+            "hold-done",
+            &holder,
+            "nimtasks-m2id-done",
+            id,
+            "2099-02-01T00:00:00Z",
+        );
+        let candidates = super::push_hold_candidates();
+        assert_eq!(
+            candidates.first().map(|(issue, _)| issue.as_str()),
+            Some("nimtasks-m2id-done")
+        );
+        let _push = crate::PushCheck::enter();
+        crate::note_push_slow_for_test();
+        assert!(crate::push_slow());
+        assert!(!crate::push_tracker_slow());
+        assert_eq!(
+            super::open_among(&candidates).as_deref(),
+            Some("nimtasks-m2id-open")
+        );
+    }
+
     #[test]
     fn a_hook_that_does_not_book_succeeds() {
         let _env_read = crate::test_env_read_lock();
@@ -2616,5 +3745,114 @@ mod tests {
         assert!(!super::line_refused("Tests: ran cargo test"));
         assert!(!super::line_refused("Ask the author by mail."));
         assert!(!super::line_refused("Signed-off-by"));
+    }
+
+    #[test]
+    fn refuse_push_messages_handles_unfetched_remote_sha() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::program("git")
+                .unwrap()
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        crate::write_file(repo.join("a.txt"), b"hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "feat: clean commit"]);
+        let clean_sha = git(&["rev-parse", "HEAD"]);
+
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+        let missing_remote = "1111111111111111111111111111111111111111";
+        let clean_refs = format!("refs/heads/main {clean_sha} refs/heads/main {missing_remote}\n");
+        let clean_res = super::refuse_push_messages(&clean_refs);
+        let fallback_commits = super::push_commits(&clean_sha, missing_remote);
+
+        crate::write_file(repo.join("b.txt"), b"second\n").unwrap();
+        git(&["add", "b.txt"]);
+        git(&["commit", "-m", "feat: second commit"]);
+        let second_sha = git(&["rev-parse", "HEAD"]);
+        let present_commits = super::push_commits(&second_sha, &clean_sha);
+        let fallback_two = super::push_commits(&second_sha, missing_remote);
+        let bad_local = super::push_commits(missing_remote, missing_remote);
+        std::env::set_current_dir(cwd).unwrap();
+
+        assert!(
+            clean_res.is_ok(),
+            "unfetched remote sha should fall back cleanly: {clean_res:?}"
+        );
+        assert_eq!(fallback_commits.unwrap(), vec![clean_sha.clone()]);
+        assert_eq!(present_commits.unwrap(), vec![second_sha.clone()]);
+        assert_eq!(fallback_two.unwrap(), vec![second_sha, clean_sha]);
+        assert!(bad_local.is_err(), "missing local sha must still error");
+    }
+
+    #[test]
+    fn an_empty_global_config_does_not_run_git() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let mark = dir.path().join("ran");
+        crate::install_executable(
+            &bin.join("git"),
+            format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg"));
+            std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
+            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        });
+        let row = doctor_row();
+        assert!(row.state.starts_with(HOOKS_UNSET), "{}", row.state);
+        assert!(!mark.exists(), "git ran for an empty global config");
+    }
+
+    #[test]
+    fn an_included_hooks_path_is_the_one_git_uses() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let inc = dir.path().join("inc");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture gitconfig")]
+        std::fs::write(&inc, format!("[core]\n\thooksPath = {}\n", hooks.display())).unwrap();
+        let global = dir.path().join("gitconfig");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture gitconfig")]
+        std::fs::write(&global, format!("[include]\n\tpath = {}\n", inc.display())).unwrap();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg"));
+            std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
+        });
+        let row = doctor_row();
+        assert!(
+            row.state.contains(&hooks.display().to_string()),
+            "{}",
+            row.state
+        );
+        assert!(!row.state.starts_with(HOOKS_UNSET), "{}", row.state);
     }
 }

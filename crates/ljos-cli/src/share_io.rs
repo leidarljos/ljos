@@ -319,8 +319,18 @@ fn words(err: &IoError) -> String {
 
 fn wait_bound() -> Duration {
     match std::env::var("LJOS_SHARE_WAIT") {
-        Ok(raw) => parse_wait(raw.trim()).unwrap_or(DEFAULT_WAIT),
+        Ok(raw) => share_wait_read(&raw).1,
         Err(_) => DEFAULT_WAIT,
+    }
+}
+
+/// `LJOS_SHARE_WAIT` through [`parse_wait`]. A missing or rejected text
+/// stays at [`DEFAULT_WAIT`].
+#[must_use]
+pub(crate) fn share_wait_read(raw: &str) -> (crate::Counted, Duration) {
+    match parse_wait(raw.trim()) {
+        Some(span) => (crate::Counted::Used(0), span),
+        None => (crate::Counted::Ignored(0), DEFAULT_WAIT),
     }
 }
 
@@ -417,10 +427,12 @@ fn io<T: Send + 'static>(
         .name("ljos-share".to_string())
         .spawn(move || {
             let result = if fault_is_slow(fault) {
-                // The caller stops at `bound`. This thread must not write
-                // the file after that, or a reported failure would still land.
-                std::thread::sleep(bound + Duration::from_millis(250));
-                Err(IoError::new(std::io::ErrorKind::TimedOut, "slow"))
+                // The caller stops at `bound` and names its own wait.
+                // This thread never answers and never writes the file, so a
+                // stall before `recv_timeout` cannot swap that line for another.
+                loop {
+                    std::thread::park();
+                }
             } else {
                 work()
             };

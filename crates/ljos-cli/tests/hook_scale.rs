@@ -144,7 +144,7 @@ fn text(out: &Output) -> String {
 /// home the hook finds through `XDG_DATA_HOME`.
 fn seat() -> Seat {
     let Some(packsetd) = on_path("packsetd") else {
-        panic!("packsetd is not on PATH; CI builds it from packset develop");
+        panic!("packsetd is not on PATH; CI builds it with scripts/sibling-tools.sh");
     };
     let dir = tempfile::tempdir().expect("home");
     for sub in [

@@ -75,10 +75,51 @@ pub struct Queued {
     /// before this field. The drain posts this body when it is an object.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub body: Value,
+    /// Earliest unix second when a deterministic-mismatch wait should be
+    /// tried again. Absent on lines written before this field and on rows
+    /// that have not hit a deterministic mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<u64>,
+    /// Number of deterministic-mismatch waits recorded for this row.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wait_count: u32,
 }
 
 fn is_false(flag: &bool) -> bool {
     !*flag
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// Cooldown in seconds before re-posting a queued row whose previous send
+/// returned a different atom than the queued row. The wait doubles after
+/// each mismatch and stops at one hour, so a real mismatch does not retry
+/// on every git ref update.
+const DETERMINISTIC_WAIT_COOLDOWN_SECS: u64 = 300;
+
+/// Upper bound in seconds for deterministic-mismatch exponential backoff.
+const DETERMINISTIC_WAIT_MAX_COOLDOWN_SECS: u64 = 3600;
+
+fn deterministic_cooldown_secs(wait_count: u32) -> u64 {
+    DETERMINISTIC_WAIT_COOLDOWN_SECS
+        .saturating_mul(1u64 << wait_count.min(4))
+        .min(DETERMINISTIC_WAIT_MAX_COOLDOWN_SECS)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether `reason` is a deterministic mismatch where the pack already
+/// holds a different atom for the same key and immediate retries repeat
+/// the same answer.
+#[must_use]
+pub(crate) fn is_deterministic_mismatch(reason: &str) -> bool {
+    reason.contains("not this queued lesson")
 }
 
 impl Queued {
@@ -119,10 +160,15 @@ pub struct Drained {
     pub refused: Vec<(String, String)>,
     /// Notes still waiting.
     pub left: usize,
-    /// Why the first waiting note did not go, when one did not.
+    /// Why a waiting note did not go, preferring a transient or down-writer
+    /// reason over a deterministic-mismatch cooldown.
     pub waiting_on: Option<String>,
     /// Queue bytes that were not a note, moved out before a rewrite.
     pub set_aside: Vec<SetAside>,
+    /// Every remaining row was already cooling after a deterministic
+    /// mismatch, and this drain did not send. Callers stay quiet so a git
+    /// ref update does not print the queue on every hook.
+    pub parked: bool,
 }
 
 /// Bytes of the queue a rewrite moved to a file beside it rather than
@@ -414,8 +460,22 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
         return Ok(done);
     }
     drop(held);
+    let now = now_unix_secs();
     let mut finished = Vec::with_capacity(notes.len());
+    let mut backoff_updates: Vec<(&Queued, u32, u64)> = Vec::new();
+    let mut skipped_cooldown = false;
+    let mut deterministic_waiting_on: Option<String> = None;
+    let mut transient_waiting_on: Option<String> = None;
     for note in &notes {
+        if note.next_retry_at.is_some_and(|until| until > now) {
+            skipped_cooldown = true;
+            if deterministic_waiting_on.is_none() {
+                deterministic_waiting_on = Some(
+                    "waiting for cooldown after atom mismatch (not this queued lesson)".into(),
+                );
+            }
+            continue;
+        }
         match send(note) {
             Sent::Kept(id) => {
                 done.kept.push((note.issue.clone(), id));
@@ -426,17 +486,37 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
                 finished.push(note);
             }
             Sent::Wait(why) => {
-                if done.waiting_on.is_none() {
-                    done.waiting_on = Some(why);
+                if is_deterministic_mismatch(&why) {
+                    let cooldown = deterministic_cooldown_secs(note.wait_count);
+                    let count = note.wait_count.saturating_add(1);
+                    let until = now.saturating_add(cooldown);
+                    backoff_updates.push((note, count, until));
+                    if deterministic_waiting_on.is_none() {
+                        deterministic_waiting_on = Some(why);
+                    }
+                } else if transient_waiting_on.is_none() {
+                    transient_waiting_on = Some(why);
                 }
             }
         }
+    }
+    done.waiting_on = transient_waiting_on.or(deterministic_waiting_on);
+    if skipped_cooldown && finished.is_empty() && backoff_updates.is_empty() && unread.is_empty() {
+        done.left = notes.len();
+        done.parked = true;
+        return Ok(done);
     }
     let _held = lock(dir);
     let (mut rest, unread) = read_split(dir);
     for note in finished {
         if let Some(at) = rest.iter().position(|row| row.same(note)) {
             rest.remove(at);
+        }
+    }
+    for (note, count, until) in backoff_updates {
+        if let Some(row) = rest.iter_mut().find(|row| row.same(note)) {
+            row.wait_count = count;
+            row.next_retry_at = Some(until);
         }
     }
     done.left = rest.len();
@@ -473,7 +553,7 @@ pub fn drained_lines(done: &Drained) -> String {
             aside.path.display()
         ));
     }
-    if done.left > 0 {
+    if done.left > 0 && !done.parked {
         out.push_str(&format!(
             "memory: {} note(s) still queued (the lesson is safe and will be sent automatically; {})\n",
             done.left,
@@ -505,6 +585,8 @@ mod tests {
             valid_from: String::new(),
             valid_to: String::new(),
             body: Value::Null,
+            next_retry_at: None,
+            wait_count: 0,
         }
     }
 
@@ -923,5 +1005,163 @@ mod tests {
         .unwrap();
         assert_eq!(done.kept, [("p-1".to_string(), "id".to_string())]);
         assert!(pending_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn deterministic_mismatch_cools_down_without_re_sending() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = dir("mismatch-cooldown");
+        push_in(&dir, note("p-1", "different row")).unwrap();
+        let mut calls = 0usize;
+        let first = drain_in(&dir, |_| {
+            calls += 1;
+            Sent::Wait(
+                "memory: the pack returned a1, and that atom is not this queued lesson, so the row stays queued."
+                    .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first.left, 1);
+        let rows = pending_in(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].wait_count, 1);
+        assert!(rows[0].next_retry_at.is_some());
+
+        let second = drain_in(&dir, |_| {
+            calls += 1;
+            Sent::Kept("should-not-run".into())
+        })
+        .unwrap();
+        assert_eq!(calls, 1, "second drain inside cooldown must skip send");
+        assert_eq!(second.left, 1);
+        assert!(second.parked, "{second:?}");
+        assert!(second
+            .waiting_on
+            .as_deref()
+            .is_some_and(|w| w.contains("not this queued lesson")));
+        assert!(
+            drained_lines(&first).contains("not this queued lesson"),
+            "the first mismatch must be reported once"
+        );
+        assert_eq!(
+            drained_lines(&second),
+            "",
+            "a parked cooldown must not print on the next drain"
+        );
+    }
+
+    #[test]
+    fn deterministic_cooldown_scales_and_caps() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(deterministic_cooldown_secs(0), 300);
+        assert_eq!(deterministic_cooldown_secs(1), 600);
+        assert_eq!(deterministic_cooldown_secs(2), 1200);
+        assert_eq!(deterministic_cooldown_secs(3), 2400);
+        assert_eq!(deterministic_cooldown_secs(4), 3600);
+        assert_eq!(deterministic_cooldown_secs(5), 3600);
+        assert_eq!(deterministic_cooldown_secs(u32::MAX), 3600);
+    }
+
+    #[test]
+    fn stuck_mismatch_row_backs_off_while_healthy_row_drains() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = dir("stuck-and-healthy");
+        push_in(&dir, note("p-stuck", "mismatched row")).unwrap();
+        push_in(&dir, note("p-ok", "healthy row")).unwrap();
+        let mismatch = "memory: the pack returned a1, and that atom is not this queued lesson, so the row stays queued.";
+
+        let mut seen = Vec::new();
+        let before = now_unix_secs();
+        let first = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            match row.issue.as_str() {
+                "p-stuck" => Sent::Wait(mismatch.into()),
+                "p-ok" => Sent::Kept("id-ok".into()),
+                other => panic!("unexpected row {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, ["p-stuck", "p-ok"]);
+        assert_eq!(first.kept, [("p-ok".to_string(), "id-ok".to_string())]);
+        assert_eq!(first.left, 1);
+        let rows = pending_in(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].issue, "p-stuck");
+        assert_eq!(rows[0].wait_count, 1);
+        let retry1 = rows[0].next_retry_at.expect("first cooldown set");
+        assert!(retry1 >= before + 300, "retry1={retry1} before={before}");
+
+        // A later healthy row still drains while the cooled-down row is skipped.
+        push_in(&dir, note("p-ok-2", "second healthy row")).unwrap();
+        seen.clear();
+        let second = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            Sent::Kept("id-ok-2".into())
+        })
+        .unwrap();
+        assert_eq!(seen, ["p-ok-2"]);
+        assert_eq!(second.kept, [("p-ok-2".to_string(), "id-ok-2".to_string())]);
+        assert_eq!(second.left, 1);
+
+        // Once cooldown expires, a second mismatch doubles the backoff to 600s.
+        let mut expired = pending_in(&dir);
+        expired[0].next_retry_at = Some(1);
+        replace_in(&dir, expired).unwrap();
+        let before_second = now_unix_secs();
+        let third = drain_in(&dir, |_| Sent::Wait(mismatch.into())).unwrap();
+        assert_eq!(third.left, 1);
+        let after = pending_in(&dir);
+        assert_eq!(after[0].wait_count, 2);
+        let retry2 = after[0].next_retry_at.expect("second cooldown set");
+        assert!(
+            retry2 >= before_second + 600,
+            "retry2={retry2} before_second={before_second}"
+        );
+    }
+
+    #[test]
+    fn cooled_mismatch_row_does_not_mask_later_transient_wait() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = dir("cooled-then-transient");
+        let now = now_unix_secs();
+        let mut cooled = note("p-stuck", "already cooled down");
+        cooled.wait_count = 1;
+        cooled.next_retry_at = Some(now.saturating_add(600));
+        push_in(&dir, cooled).unwrap();
+        push_in(&dir, note("p-down", "transient wait")).unwrap();
+
+        let mut seen = Vec::new();
+        let done = drain_in(&dir, |row| {
+            seen.push(row.issue.clone());
+            Sent::Wait("connection refused".into())
+        })
+        .unwrap();
+        assert_eq!(seen, ["p-down"]);
+        assert_eq!(done.left, 2);
+        assert_eq!(done.waiting_on.as_deref(), Some("connection refused"));
+        assert!(!is_deterministic_mismatch(
+            done.waiting_on.as_deref().unwrap()
+        ));
+
+        // Same when Row 1 records a fresh mismatch and Row 2 hits a transient wait:
+        // Row 1 still persists its backoff, and waiting_on surfaces Row 2's wait.
+        let dir2 = dir.join("fresh");
+        std::fs::create_dir_all(&dir2).unwrap();
+        push_in(&dir2, note("p-mismatch", "fresh mismatch")).unwrap();
+        push_in(&dir2, note("p-transient", "writer busy")).unwrap();
+        let mismatch = "memory: the pack returned a1, and that atom is not this queued lesson, so the row stays queued.";
+        let done2 = drain_in(&dir2, |row| match row.issue.as_str() {
+            "p-mismatch" => Sent::Wait(mismatch.into()),
+            "p-transient" => Sent::Wait("connection refused".into()),
+            other => panic!("unexpected row {other}"),
+        })
+        .unwrap();
+        assert_eq!(done2.left, 2);
+        assert_eq!(done2.waiting_on.as_deref(), Some("connection refused"));
+        let left = pending_in(&dir2);
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].wait_count, 1);
+        assert!(left[0].next_retry_at.is_some());
     }
 }

@@ -22,8 +22,10 @@ Variable                                                    Read by
 ``LJOS_CARDS_DIR``                                          the server's cards directory
 ``LJOS_MCP_TOOLS``                                          the tools ``ljos-mcp`` lists; unset, the core set (see :doc:`MCP tools <reference-mcp>`); ``all`` lists every tool; else names split on commas or spaces
 ``LJOS_HUD_BIN``                                            path to ``ljos-hud``; else sibling of ``ljos``, then PATH
+``LJOS_HUD_SIZE``                                           window size for ``ljos-hud``, as width x height; a blank value counts as unset; else 1100x720; each side from 320 to 8192
 ``LJOS_HUD_SOCKET``                                         summon socket; else ``$XDG_RUNTIME_DIR/ljos/hud.sock``
-``LJOS_TRACKER_GIT``                                        ``commit`` commits the ticket's ``issues.org``, and the sitting's and finish's sealed sync log, without pushing; ``off`` skips the commit and push, and the sync in passing; unset, commit and push. A landed commit or push is not printed. A refusal is one sentence. ``--verbose`` prints the lines. ``ljos sync`` by hand always pushes
+``LJOS_HUD_WATCH_SECS``                                     seconds between HUD watch polls; a blank value counts as unset; else 2; a whole number from 1 to 3600
+``LJOS_TRACKER_GIT``                                        ``log`` (aliases ``async``, ``rfc9162``, ``sidecar``) skips hot-path git commits and appends each write to an authenticated RFC 9162 sidecar pack (``.sidecar/pack``, compatible with ``rfc9162-sidecar``), periodically sealing a C2SP checkpoint and batch-committing unflushed paths via ``ljos tracker flush`` (the status line says what is saved locally, whether a background commit or push was scheduled, and why a push was skipped, without asking the remote; passing atom sync prints ``sync: skipped (tracker_git=...)`` and leaves the atom log to ``ljos sync``); ``commit`` commits the ticket's ``issues.org``, and the sitting's and finish's sealed sync log, without pushing; ``off`` skips the commit and push, and the sync in passing; unset, commit and push. A landed commit or push is not printed. A refusal is one sentence. ``--verbose`` prints the lines. ``ljos sync`` by hand always pushes
 ``LJOS_TRACKER_PUSH_WAIT``                                  seconds the tracker push after a claim or finish waits; 5 when unset
 ``LJOS_TRACKER_BATCH_SECS``                                 seconds between tracker commits for notes. A plain note within that time of the checkout's last tracker commit stays on disk and on the pending list. The first note after it, any other tracker write, a push, the exit of the process that held it or the end of the session commits the held notes in one commit that names them. A claim, a ballot or a finish never waits. 60 when unset, ``0`` commits every write
 ``LJOS_TRACKER_SPLIT_BYTES``                                an ``issues.org`` at least this many bytes is split into one file per issue under ``issues/`` on its next tracker write, as ``vissue migrate-ledger`` does, in one commit with every issue file. That split also migrates every unsplit sibling board under the same prefix, in the same commit. A split whose commit does not land is rolled back; when another write lands in ``issues/`` first, the failed split is kept and waits for a later commit. Later writes append to that issue's file and commit it alone; ``issues.org`` stays as it was at the split. 1048576 when unset, ``0`` never splits
@@ -32,8 +34,8 @@ Variable                                                    Read by
 ``LJOS_CLAIM_NOW``                                          the instant claim ages are counted to, in RFC 3339 such as ``2026-11-16T12:00:00+00:00`` in any offset, for tests that print a claim age; unset or unparsable, the clock
 ``LJOS_EXPORT_WAIT``                                        seconds ``ljos memory export`` keeps reading a pack that misses its status probe when ``--out`` has no earlier export; 10 when unset, not a whole number of seconds, or above 18446744073709551615; whitespace around the number and one leading ``+`` are ignored, so ``+7`` gives 7 s; ``0`` is one pass, a 200 ms status probe, and a listing on the pack's own budget. When that wait ends and ``--out`` has no earlier export, the command exits 1 and ``--out`` stays as it was. When ``--out`` already has an export, a missed probe or a failed listing keeps that file's rows and the command exits 0. The line names the pack state, the wait and the pack-only lessons in the last export of this machine and seat. ``--tracker-only`` writes the tracker rows alone. ``ljos mesh push`` reads the pack on that same wait. When that wait ends, the push exits 1 and ``<lane>.jsonl`` stays as it was. An ``LJOS_EXPORT_WAIT`` too large for the clock is a wait with no end of its own, and an earlier command deadline still applies
 ``LJOS_SEARCH_BUSY_WAIT``                                   seconds ``ljos search``, ``ljos recall``, and ``ljos remember`` keep asking a pack that reports busy; 2 when unset, ``0`` does not wait. The pause grows. A ``Retry-After`` in whole seconds, or a JSON ``retry_ms`` number, is one pause when it is longer than the growing pause and still fits in the time left in that bound. On remember, a private lesson is written to the note queue before that wait
-``LJOS_SEARCH_WAIT``                                        seconds ``ljos search`` waits for an encoder that is still loading; 3 when unset, ``0`` does not wait. Rows shown while it loads are word matches, and the line reports the load time when known or says the encoder has not answered yet. When nothing is shown, the line names how long to wait before running the search again
-``LJOS_SEARCH_WARMUP_WAIT``                                 seconds ``ljos search`` waits when the encoder is loading and the reported remaining time fits; 5 when unset, ``0`` does not wait. The wait stays inside ``LJOS_CALL_TIMEOUT``. A longer or unknown load keeps ``LJOS_SEARCH_WAIT``
+``LJOS_SEARCH_WAIT``                                        seconds ``ljos search`` waits for an encoder that is still loading, or that packsetd stopped while idle; 3 when unset, ``0`` does not wait. A cold search gets that wait plus the 3 s warm cap, 6 s at the defaults. Rows shown while it loads are word matches, and the line reports the load time when known or says the encoder has not answered yet. Once status says the encoder answered, the line says so and asks for the search again. When nothing is shown, the line names how long to wait before running the search again, or says the encoder is ready now. When the wait runs out, the stderr line says ``Memory is warming up`` and not ``Memory is busy``
+``LJOS_SEARCH_WARMUP_WAIT``                                 seconds ``ljos search`` waits when the encoder is loading and the reported remaining time fits; 5 when unset, ``0`` does not wait. The wait stays inside ``LJOS_CALL_TIMEOUT``. A longer or unknown load gets ``LJOS_SEARCH_WAIT`` plus the 3 s warm cap
 ``LJOS_INBOX_SYNC_WAIT``                                    seconds ``ljos inbox --sync COMMIT`` keeps fetching until the remote has the commit; 30 when unset, ``0`` fetches once
 ``LJOS_USER_RULES_SYNC``                                    ``off`` stops user rules from being pulled or pushed through any tracker, and ``ljos prefer --user --sync`` refuses; unset, they sync through a tracker whose ``.ljos/sync.toml`` names a scope
 ``LJOS_USER_RULES_TRACKER``                                 the tracker checkout user rules sync through; unset, ``repos`` in ``~/.config/ljos/sync.toml``, then ``ISSUE_ROOT`` or ``VISSUE_ROOT``, then the seat's vissue config, then the working directory when it is a tracker
@@ -50,11 +52,13 @@ Variable                                                    Read by
 
 ``~/.config/ljos/env`` is loaded for the keys above that the shell leaves unset.
 
+The ``ljos-mcp`` server loads that file for ``LJOS_MCP_ROW_CAP`` when the process environment lacks the variable, and ``[mcp] row_cap`` in ``ljos.toml`` is the other way to set the cap.
+
 Config reference
 ----------------
 
 
-ljos reads ``ljos.toml`` from the user config (~/.config/ljos/ljos.toml), then the seat file (~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the project file (ljos.toml), then ``LJOS_CONFIG``, then .ljos/gates.toml. A later file overrides the keys it sets. ``graphify`` is read the other way: ``LJOS_GRAPHIFY``, then ``LJOS_CONFIG``, then the project file, then the seat file, then the user file, and the first value wins. ``[mail]`` is only the user's ljos.toml or mail.toml. ``[cloud] branches`` is only the seat file. A mistake is a warning. A hook and the MCP server print it and keep going. ``ljos doctor`` names the file or the environment variable that set each value.
+ljos reads ``ljos.toml`` from the user config (~/.config/ljos/ljos.toml), then the seat file (~/.config/ljos/seats/$LJOS_SEAT/ljos.toml), then the project file (ljos.toml), then ``LJOS_CONFIG``, then .ljos/gates.toml. A later file overrides the keys it sets. ``[mcp] row_cap``, ``idle_drop`` and ``orphan_idle`` are read from the user vissue config (~/.config/vissue/config.toml), then the user ljos.toml, then ./vissue.toml, then ./ljos.toml, then ``VISSUE_CONFIG``, then ``LJOS_CONFIG``. A later file that sets one of those keys overrides an earlier one. Boolean ``true`` does not set ``idle_drop`` or ``orphan_idle``, so an earlier window stays. The seat file, mail.toml, a git-root ljos.toml that is not the working directory, and .ljos/gates.toml are not read for those three keys. ``graphify`` is read the other way: ``LJOS_GRAPHIFY``, then ``LJOS_CONFIG``, then the project file, then the seat file, then the user file, and the first value wins. ``[mail]`` is only the user's ljos.toml or mail.toml. ``[cloud] branches`` is only the seat file. A mistake is a warning. A hook and the MCP server print it and keep going. ``ljos doctor`` names the file or the environment variable that set each value.
 
 
 ljos.toml keys
@@ -88,9 +92,11 @@ ljos.toml keys
 - ``protected_branches`` ([gates] or the top of the file) default main, master, develop
 - ``quorum`` ([gates] or the top of the file) default 2
 - ``rewrite`` ([gates] or the top of the file) default true
+- ``row_cap`` ([mcp]) default 4000, at most 100000; nothing else bounds the characters of a search row
 - ``runner`` ([panel]) default unset
 - ``skip`` ([git_hooks]) default /tmp, /var/tmp, /dev/shm
 - ``template`` ([panel]) default unset
+- ``tracker_git`` (the top of the file) default push
 
 
 LJOS variables
@@ -102,9 +108,11 @@ LJOS variables
 - ``LJOS_ATOM_NOW_MS`` default unset
 - ``LJOS_BIN`` default unset
 - ``LJOS_BIN_DIR`` default unset
+- ``LJOS_CALL_TIMEOUT`` default 60 seconds
 - ``LJOS_CAPTURE`` default on
 - ``LJOS_CARDS_DIR`` default unset
 - ``LJOS_CITE`` default unset
+- ``LJOS_CLAIM_GRAPH_WAIT`` default 3 seconds
 - ``LJOS_CLAIM_NOW`` default unset, the clock
 - ``LJOS_CLOUD_AGE_SECRET`` default unset
 - ``LJOS_CONFIG`` default unset
@@ -133,8 +141,10 @@ LJOS variables
 - ``LJOS_HOOK_TRACE`` default unset; an empty value is ignored, and when ``ljos hook`` runs without ``-h``, ``--help``, ``--git-hook``, ``--text``, ``--drain``, ``--apply-book``, ``--finish-session``, ``--brief-once``, ``--judge-worker`` or ``--git-commit`` (including that flag with ``=``), the process appends stdin, stdout and stderr to the named file when that file is private to this user; a symlink is not written
 - ``LJOS_HUD_BIN`` default unset; sibling of ljos, then PATH
 - ``LJOS_HUD_LOG`` default unset; beside the summon socket
+- ``LJOS_HUD_SIZE`` default 1100x720; a blank value counts as unset; each side from 320 to 8192
 - ``LJOS_HUD_SOCKET`` default $XDG_RUNTIME_DIR/ljos/hud.sock
 - ``LJOS_HUD_TRAY`` default on
+- ``LJOS_HUD_WATCH_SECS`` default 2; a blank value counts as unset; a whole number from 1 to 3600
 - ``LJOS_INBOX_SYNC_WAIT`` default 30 seconds
 - ``LJOS_INSTALL_SH`` default unset
 - ``LJOS_INSTALL_URL`` default the published install script
@@ -151,6 +161,7 @@ LJOS variables
 - ``LJOS_MCP_IDLE`` default 30 minutes
 - ``LJOS_MCP_IDLE_DROP`` default 120s
 - ``LJOS_MCP_ORPHAN_IDLE`` default 6h
+- ``LJOS_MCP_ROW_CAP`` default 4000, at most 100000; nothing else bounds the characters of a search row
 - ``LJOS_MCP_TIMEOUT`` default 30 seconds
 - ``LJOS_MCP_TIMEOUT_MS`` default unset; LJOS_MCP_TIMEOUT applies
 - ``LJOS_MCP_TOOLS`` default the core set
@@ -162,7 +173,7 @@ LJOS variables
 - ``LJOS_MESH_LOGIN_SERVER`` default https://hs.grund.rgoswami.me
 - ``LJOS_MESH_SHIELDS_UP`` default unset; trimmed and lowercased 1, true, yes or on are true, any other non-empty value is false, and an unset or blank value reads ``shields_up`` in mesh.toml and is false when that file does not load
 - ``LJOS_MESH_SOCKET`` default unset; an empty value is ignored, then tailscaled.sock under the mesh state directory when that file is present, else leidarljos-mesh/tailscaled.sock under ``XDG_RUNTIME_DIR``, or the per-user runtime directory on Linux when that is unset or empty and the directory exists, when that file is present, else the mesh state socket
-- ``LJOS_MESH_SOCKS_PORT`` default unset; a trimmed port above 0, else ports.socks in mesh.toml when that port is above 0, else 1055
+- ``LJOS_MESH_SOCKS_PORT`` default unset; a trimmed port above 0, else a positive ports.socks in mesh.toml, else 1055
 - ``LJOS_MESH_TUN`` default /dev/net/tun
 - ``LJOS_MESH_WAIT`` default 30 seconds
 - ``LJOS_OFF`` default unset
@@ -182,11 +193,13 @@ LJOS variables
 - ``LJOS_PANE_TOOL`` default the first tool that answers
 - ``LJOS_POLICYD_WIRE`` default unset; capnp for native binary
 - ``LJOS_POLICY_RECALL_WAIT`` default 3 seconds
+- ``LJOS_PROBE_WAIT`` default unset; 0.4 seconds for a --version probe, 2 seconds for the others
 - ``LJOS_PROCESS_NONCE`` default unset
 - ``LJOS_PROC_TREE_PROBE`` default unset
 - ``LJOS_PROGRAMS`` default unset
 - ``LJOS_PROJECT`` default unset
 - ``LJOS_REGISTRY_CHECK`` default unset; --check-crates skips CI, cloud automation and temporary cache directories unless set to on, and off blocks all registry lookups
+- ``LJOS_REMEMBER_SPLIT`` default split; split cuts a long lesson into pieces on a later call, and refuse prints the pack refusal and queues nothing when the lesson would be split into pieces
 - ``LJOS_RELEASE_DIR`` default unset
 - ``LJOS_SEARCH_BUSY_WAIT`` default 2 seconds
 - ``LJOS_SEARCH_WAIT`` default 3 seconds
@@ -209,16 +222,24 @@ LJOS variables
 - ``LJOS_TEST_HOSTNAME`` default unset
 - ``LJOS_TEST_REQUIRE_TOOLS`` default unset
 - ``LJOS_TEST_SESSION`` default unset
+- ``LJOS_TEST_SHARD_SLOW`` default ljos:release_runner
+- ``LJOS_TEST_WRITER_DIRECTORY`` default unset
 - ``LJOS_TRACKER_BATCH_SECS`` default 60 seconds
 - ``LJOS_TRACKER_DIR`` default unset
 - ``LJOS_TRACKER_GC_BYTES`` default 33554432 bytes
 - ``LJOS_TRACKER_GIT`` default push
+- ``LJOS_TRACKER_GIT_INTERVAL_SECS`` default 300 seconds
+- ``LJOS_TRACKER_GIT_MAX_WRITES`` default 25 writes
+- ``LJOS_TRACKER_GIT_NO_SPAWN`` default unset
+- ``LJOS_TRACKER_GIT_PUSH`` default 1
 - ``LJOS_TRACKER_LOCK_WAIT`` default 20 seconds
+- ``LJOS_TRACKER_LOG_KEY`` default unset
 - ``LJOS_TRACKER_PUSH_WAIT`` default 5 seconds
 - ``LJOS_TRACKER_REMOTE`` default unset
 - ``LJOS_TRACKER_SEARCH`` default unset
 - ``LJOS_TRACKER_SPLIT_BYTES`` default 1048576 bytes
 - ``LJOS_TRACKER_TOKEN`` default unset
+- ``LJOS_TRACKER_VERB_WAIT`` default 15 seconds
 - ``LJOS_TRACK_WORK`` default off
 - ``LJOS_UNATTENDED`` default unset
 - ``LJOS_USER_RULES_SYNC`` default on

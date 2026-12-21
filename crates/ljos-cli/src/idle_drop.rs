@@ -6,7 +6,7 @@
 //! size for days. After [`drop_after`] without a call the server drops
 //! the listing it caches and asks the allocator to return free pages.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -16,10 +16,168 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 const DEFAULT: Duration = Duration::from_secs(120);
 const ORPHAN_DEFAULT: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// The quiet window when `LJOS_MCP_IDLE_DROP` and `[mcp] idle_drop` name nothing.
+#[must_use]
+pub(crate) fn idle_default() -> Duration {
+    DEFAULT
+}
+
+/// The quiet window when `LJOS_MCP_ORPHAN_IDLE` and `[mcp] orphan_idle` name nothing.
+#[must_use]
+pub(crate) fn orphan_default() -> Duration {
+    ORPHAN_DEFAULT
+}
+
+/// How a duration text or integer was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// The value named this window. `None` is off.
+    Set(Option<Duration>),
+    /// The text was not a window. This default is in effect.
+    Fallback(Duration),
+}
+
+/// An integer `[mcp]` duration. Zero and a negative number are off.
+#[must_use]
+pub(crate) fn read_int(secs: i64) -> Read {
+    Read::Set(u64::try_from(secs).ok().and_then(window))
+}
+
+/// A duration string. A bare number is seconds. `orphan_zero` treats `0`
+/// as off before the number parse, which is how `orphan_idle` is written.
+#[must_use]
+pub(crate) fn read_text(raw: &str, default: Duration, orphan_zero: bool) -> Read {
+    let raw = raw.trim();
+    let off = if orphan_zero {
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "never"
+        )
+    } else {
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "off" | "false" | "no" | "never"
+        )
+    };
+    if off {
+        return Read::Set(None);
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Read::Set(window(secs));
+    }
+    match crate::reap::parse_idle(raw) {
+        Ok(found) if found.is_zero() => Read::Set(None),
+        Ok(found) => Read::Set(Some(found)),
+        Err(_) => Read::Fallback(default),
+    }
+}
+
+fn as_window(read: Read) -> Option<Duration> {
+    match read {
+        Read::Set(window) => window,
+        Read::Fallback(window) => Some(window),
+    }
+}
+
+/// How one file named an idle key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleShape {
+    Int,
+    Text,
+    Bool,
+}
+
+/// A value the idle readers keep.
+pub(crate) struct IdleHit {
+    pub path: PathBuf,
+    pub raw: String,
+    pub shape: IdleShape,
+    pub read: Read,
+}
+
+/// One idle key in a file the readers open.
+pub(crate) enum IdleNote {
+    /// The reader keeps this value, including a bad string that falls back.
+    Hit(IdleHit),
+    /// The key is present and is not an integer, a string or a boolean.
+    Bad { path: PathBuf, value: toml::Value },
+}
+
+/// `[mcp] idle_drop` in each file [`crate::converge::config_paths`] names.
+/// Boolean `true` is left out, so an earlier window stays.
+/// Nothing is cached.
+#[must_use]
+pub(crate) fn idle_drop_notes() -> Vec<IdleNote> {
+    notes_for("idle_drop", false)
+}
+
+/// `[mcp] orphan_idle` in each file [`crate::converge::config_paths`] names.
+/// Boolean `true` is left out, so an earlier window stays.
+/// Nothing is cached.
+#[must_use]
+pub(crate) fn orphan_idle_notes() -> Vec<IdleNote> {
+    notes_for("orphan_idle", true)
+}
+
+fn notes_for(key: &str, orphan: bool) -> Vec<IdleNote> {
+    let mut out = Vec::new();
+    for path in crate::converge::config_paths(None) {
+        if let Some(note) = note_in(&path, key, orphan) {
+            out.push(note);
+        }
+    }
+    out
+}
+
+/// The key in one file.
+/// `None` means the file is missing, does not parse, has no key, or sets
+/// boolean `true`.
+fn note_in(path: &Path, key: &str, orphan: bool) -> Option<IdleNote> {
+    let text = crate::read_plain_file(path).ok()?;
+    let value = toml::from_str::<toml::Value>(&text).ok()?;
+    let item = value.get("mcp")?.get(key)?.clone();
+    let default = if orphan { ORPHAN_DEFAULT } else { DEFAULT };
+    let path = path.to_path_buf();
+    Some(match item {
+        toml::Value::Integer(secs) => IdleNote::Hit(IdleHit {
+            path,
+            raw: secs.to_string(),
+            shape: IdleShape::Int,
+            read: read_int(secs),
+        }),
+        toml::Value::String(raw) => {
+            let read = read_text(&raw, default, orphan);
+            IdleNote::Hit(IdleHit {
+                path,
+                raw,
+                shape: IdleShape::Text,
+                read,
+            })
+        }
+        toml::Value::Boolean(false) => IdleNote::Hit(IdleHit {
+            path,
+            raw: "false".to_string(),
+            shape: IdleShape::Bool,
+            read: Read::Set(None),
+        }),
+        toml::Value::Boolean(true) => return None,
+        other => IdleNote::Bad { path, value: other },
+    })
+}
+
+fn window_of(note: IdleNote) -> Option<Option<Duration>> {
+    match note {
+        IdleNote::Hit(hit) => Some(as_window(hit.read)),
+        IdleNote::Bad { .. } => None,
+    }
+}
+
 /// How long the server sits without a call before it gives memory back.
-/// `LJOS_MCP_IDLE_DROP`, else `[mcp] idle_drop` in the `ljos.toml`
-/// layers, else 120 s. A bare number is seconds; `90s`, `5m` and `1h`
-/// carry their unit. `0` and `off` keep everything until exit.
+/// `LJOS_MCP_IDLE_DROP`, else `[mcp] idle_drop` from
+/// [`crate::converge::config_paths`], else 120 s.
+/// A bare number is seconds; `90s`, `5m` and `1h` carry their unit.
+/// `0` and `off` keep everything until exit.
+/// Boolean `true` does not set the key, so an earlier window stays.
 #[must_use]
 pub fn drop_after() -> Option<Duration> {
     if let Ok(raw) = std::env::var("LJOS_MCP_IDLE_DROP") {
@@ -28,8 +186,8 @@ pub fn drop_after() -> Option<Duration> {
         }
     }
     let mut window = Some(DEFAULT);
-    for path in crate::converge::config_paths(None) {
-        if let Some(set) = configured(&path) {
+    for note in idle_drop_notes() {
+        if let Some(set) = window_of(note) {
             window = set;
         }
     }
@@ -37,15 +195,9 @@ pub fn drop_after() -> Option<Duration> {
 }
 
 /// The `[mcp] idle_drop` of one file, or `None` when the file sets none.
+#[cfg(test)]
 fn configured(path: &Path) -> Option<Option<Duration>> {
-    let text = crate::read_plain_file(path).ok()?;
-    let value = toml::from_str::<toml::Value>(&text).ok()?;
-    match value.get("mcp")?.get("idle_drop")? {
-        toml::Value::Integer(secs) => Some(u64::try_from(*secs).ok().and_then(window)),
-        toml::Value::String(raw) => Some(parse(raw)),
-        toml::Value::Boolean(false) => Some(None),
-        _ => None,
-    }
+    window_of(note_in(path, "idle_drop", false)?)
 }
 
 fn window(secs: u64) -> Option<Duration> {
@@ -53,28 +205,15 @@ fn window(secs: u64) -> Option<Duration> {
 }
 
 fn parse(raw: &str) -> Option<Duration> {
-    let raw = raw.trim();
-    if matches!(
-        raw.to_ascii_lowercase().as_str(),
-        "off" | "false" | "no" | "never"
-    ) {
-        return None;
-    }
-    if let Ok(secs) = raw.parse::<u64>() {
-        return window(secs);
-    }
-    match crate::reap::parse_idle(raw) {
-        Ok(found) if found.is_zero() => None,
-        Ok(found) => Some(found),
-        Err(_) => Some(DEFAULT),
-    }
+    as_window(read_text(raw, DEFAULT, false))
 }
 
 /// How long an `ljos-mcp` with no client request may live when no editor
 /// or agent is still above it. `LJOS_MCP_ORPHAN_IDLE`, else `[mcp]
-/// orphan_idle` in the `ljos.toml` layers, else six hours. A bare number
-/// is seconds. `0` and `off` leave the server until the client or stdin
-/// ends it.
+/// orphan_idle` from [`crate::converge::config_paths`], else six hours.
+/// A bare number is seconds. `0` and `off` leave the server until the
+/// client or stdin ends it.
+/// Boolean `true` does not set the key, so an earlier window stays.
 #[must_use]
 pub fn orphan_after() -> Option<Duration> {
     if let Ok(raw) = std::env::var("LJOS_MCP_ORPHAN_IDLE") {
@@ -83,43 +222,23 @@ pub fn orphan_after() -> Option<Duration> {
         }
     }
     let mut window = Some(ORPHAN_DEFAULT);
-    for path in crate::converge::config_paths(None) {
-        if let Some(set) = configured_orphan(&path) {
+    for note in orphan_idle_notes() {
+        if let Some(set) = window_of(note) {
             window = set;
         }
     }
     window
 }
 
+#[cfg(test)]
 fn configured_orphan(path: &Path) -> Option<Option<Duration>> {
-    let text = crate::read_plain_file(path).ok()?;
-    let value = toml::from_str::<toml::Value>(&text).ok()?;
-    match value.get("mcp")?.get("orphan_idle")? {
-        toml::Value::Integer(secs) => Some(u64::try_from(*secs).ok().and_then(window)),
-        toml::Value::String(raw) => Some(parse_orphan(raw)),
-        toml::Value::Boolean(false) => Some(None),
-        _ => None,
-    }
+    window_of(note_in(path, "orphan_idle", true)?)
 }
 
 /// `raw` as a quiet window. A bare number is seconds, unlike
 /// [`crate::reap::parse_idle`], which reads a bare number as minutes.
 fn parse_orphan(raw: &str) -> Option<Duration> {
-    let raw = raw.trim();
-    if matches!(
-        raw.to_ascii_lowercase().as_str(),
-        "0" | "off" | "false" | "no" | "never"
-    ) {
-        return None;
-    }
-    if let Ok(secs) = raw.parse::<u64>() {
-        return window(secs);
-    }
-    match crate::reap::parse_idle(raw) {
-        Ok(found) if found.is_zero() => None,
-        Ok(found) => Some(found),
-        Err(_) => Some(ORPHAN_DEFAULT),
-    }
+    as_window(read_text(raw, ORPHAN_DEFAULT, true))
 }
 
 /// Drop what the process caches and return free pages to the system.

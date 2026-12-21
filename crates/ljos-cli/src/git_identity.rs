@@ -256,6 +256,184 @@ fn config_count(raw: &[u8]) -> Option<u64> {
         .or(Some(u64::MAX))
 }
 
+/// Whether the git config files a tracker commit would read already name
+/// an author and a committer, with no include that could change that.
+///
+/// A yes skips `git var`. An include, a worktree `.git` file, a symlink,
+/// or a missing name or email is a no, and the caller asks git.
+#[must_use]
+pub(crate) fn files_name_identity(dir: &std::path::Path) -> bool {
+    let mut files = Vec::new();
+    if let Some(path) = global_config_file() {
+        files.push(path);
+    }
+    match std::fs::symlink_metadata(dir.join(".git")) {
+        Ok(meta) if meta.is_dir() => files.push(dir.join(".git").join("config")),
+        Ok(_) => return false,
+        Err(_) => {}
+    }
+    let mut id = Id::default();
+    for path in files {
+        match read_config(&path) {
+            ConfigRead::Missing => {}
+            ConfigRead::Ask => return false,
+            ConfigRead::Text(text) => {
+                if !id.apply(&text) {
+                    return false;
+                }
+            }
+        }
+    }
+    id.complete()
+}
+
+/// The global file `git config --global` reads.
+/// `GIT_CONFIG_GLOBAL` replaces `~/.gitconfig`. When that file exists,
+/// `$XDG_CONFIG_HOME/git/config` is not read.
+fn global_config_file() -> Option<std::path::PathBuf> {
+    if let Some(path) = nonempty_env("GIT_CONFIG_GLOBAL") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    if let Some(home) = nonempty_env("HOME") {
+        let dot = std::path::PathBuf::from(&home).join(".gitconfig");
+        if dot.is_file() {
+            return Some(dot);
+        }
+    }
+    let xdg = nonempty_env("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            nonempty_env("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    let path = xdg?.join("git").join("config");
+    path.is_file().then_some(path)
+}
+
+fn nonempty_env(key: &str) -> Option<String> {
+    let value = std::env::var(key).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+enum ConfigRead {
+    Missing,
+    /// A symlink, a huge file, or a read error. The caller asks git.
+    Ask,
+    Text(String),
+}
+
+fn read_config(path: &std::path::Path) -> ConfigRead {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ConfigRead::Missing,
+        Err(_) => return ConfigRead::Ask,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
+        return ConfigRead::Ask;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => ConfigRead::Text(text),
+        Err(_) => ConfigRead::Ask,
+    }
+}
+
+#[derive(Default)]
+struct Id {
+    user_name: Option<String>,
+    user_email: Option<String>,
+    author_name: Option<String>,
+    author_email: Option<String>,
+    committer_name: Option<String>,
+    committer_email: Option<String>,
+}
+
+impl Id {
+    /// `false` when an include could add or clear an identity.
+    fn apply(&mut self, text: &str) -> bool {
+        let mut section = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[') {
+                let Some((name, _)) = header.split_once(']') else {
+                    return false;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                if name.starts_with("include") {
+                    return false;
+                }
+                section = name.split_whitespace().next().unwrap_or("").to_string();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            if key.starts_with("include") {
+                return false;
+            }
+            let value = config_value(value);
+            let slot = match (section.as_str(), key.as_str()) {
+                ("user", "name") => &mut self.user_name,
+                ("user", "email") => &mut self.user_email,
+                ("author", "name") => &mut self.author_name,
+                ("author", "email") => &mut self.author_email,
+                ("committer", "name") => &mut self.committer_name,
+                ("committer", "email") => &mut self.committer_email,
+                _ => continue,
+            };
+            *slot = Some(value);
+        }
+        true
+    }
+
+    fn complete(&self) -> bool {
+        pick(&self.author_name, &self.user_name).is_some()
+            && pick(&self.author_email, &self.user_email).is_some()
+            && pick(&self.committer_name, &self.user_name).is_some()
+            && pick(&self.committer_email, &self.user_email).is_some()
+    }
+}
+
+/// A specific name or email, or the `user.*` value when the specific one
+/// is absent or empty. An empty `author.email` falls back the way git does.
+fn pick<'a>(specific: &'a Option<String>, fallback: &'a Option<String>) -> Option<&'a str> {
+    let chosen = specific
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            fallback
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    chosen
+}
+
+fn config_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    {
+        return inner.to_string();
+    }
+    if let Some(inner) = raw
+        .strip_prefix('\'')
+        .and_then(|text| text.strip_suffix('\''))
+    {
+        return inner.to_string();
+    }
+    raw.split_once('#')
+        .or_else(|| raw.split_once(';'))
+        .map(|(value, _)| value.trim())
+        .unwrap_or(raw)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

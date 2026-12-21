@@ -19,14 +19,14 @@ They still run.
 .. code:: text
 
    $ ljos --version
-   ljos 1.2.0
+   ljos 1.4.0
    $ ljos --help
    Memory, a work tracker and a command guard for coding runners
 
    Usage: ljos <COMMAND>
 
    Start:
-     doctor       Check that ljos is ready, and print the rows that need action
+     doctor       Check that ljos is ready, and print the rows that need action [alias: status]
 
    Options:
      -h, --help     Print help
@@ -39,6 +39,14 @@ They still run.
    Exit 1 when a required program, the memory store or its token does not answer, the tool server a runner starts or the cloud signing key does not, the note queue is damaged, or the tracker directory is not writable. A tracker that has not been created yet does not fail this command.
 
    Offline by default (`--offline`): no network calls to crates.io are made, and fresh 24-hour day-cache entries under `$XDG_CACHE_HOME/ljos` are read locally. Pass `--check-crates` (alias `--do-cargo-check`) only interactively when you want to check published versions on `https://index.crates.io/`; do not pass it indiscriminately in scripts, loops, CI, or ephemeral hosts.
+
+   `ljos status` runs this same check.
+
+   For `LJOS_REGISTRY_CHECK`, `LJOS_PROBE_WAIT`, `LJOS_USER_RULES_SYNC_MS`, `LJOS_CLAIM_NOW`, and the single-default numeric settings this command checks, a value the reader does not keep ends with `; ignored, ... is in effect`.
+
+   A value of those settings stopped at a ceiling ends with `; clamped to ...`.
+
+   When an environment variable overrides `mcp.row_cap`, `mcp.idle_drop`, or `mcp.orphan_idle`, that file row ends with `; overridden by` that variable and the value in effect.
 
    Usage: ljos doctor [OPTIONS]
 

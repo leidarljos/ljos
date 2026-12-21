@@ -1,5 +1,7 @@
 //! Cockpit face: due and claims around a trust-graph canvas, island and deed rails.
 
+use std::cell::Cell;
+
 use iced::mouse;
 use iced::widget::canvas::{self, stroke, Geometry, Path, Stroke};
 use iced::widget::{column, container, row, scrollable, text};
@@ -131,23 +133,32 @@ pub fn view<'a>(
             )
         }),
     );
-    let claims = column_pane(
-        "claims",
-        pane == Pane::Claims,
-        selected,
-        snap.claims.iter().map(|r| {
-            format!(
-                "{}  {}  gen={}  {}  occ={}  {}  {}",
-                r.status,
-                r.id,
-                r.cas_gen,
-                r.assignee,
-                r.occupancy,
-                format_lease(&r.status, r.updated_unix, now_unix),
-                r.summary
-            )
-        }),
-    );
+    let claims = if snap.claims_ok {
+        column_pane(
+            "claims",
+            pane == Pane::Claims,
+            selected,
+            snap.claims.iter().map(|r| {
+                format!(
+                    "{}  {}  gen={}  {}  occ={}  {}  {}",
+                    r.status,
+                    r.id,
+                    r.cas_gen,
+                    r.assignee,
+                    r.occupancy,
+                    format_lease(&r.status, r.updated_unix, now_unix),
+                    r.summary
+                )
+            }),
+        )
+    } else {
+        column_pane(
+            "claims",
+            pane == Pane::Claims,
+            selected,
+            std::iter::once(String::from("unreadable")),
+        )
+    };
 
     column![
         container(header).padding(8).width(Length::Fill),
@@ -185,8 +196,14 @@ fn clock_bar<'a>(
         snap.review_summary.clone()
     };
     let mut chips = row![
-        text(summary).size(theme::SIZE_META).color(theme::TEXT),
-        text(now).size(theme::SIZE_META).color(theme::SUBTEXT),
+        text(summary)
+            .size(theme::SIZE_META)
+            .color(theme::TEXT)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        text(now)
+            .size(theme::SIZE_META)
+            .color(theme::SUBTEXT)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(8);
     if pane == Pane::Due {
@@ -275,11 +292,10 @@ fn graph_pane<'a>(
             let readout = snap.graph.readout(selected);
             column![
                 canvas_el,
-                text(readout).size(theme::SIZE_META).color(if focused {
-                    theme::TEXT
-                } else {
-                    theme::SUBTEXT
-                })
+                text(readout)
+                    .size(theme::SIZE_META)
+                    .color(if focused { theme::TEXT } else { theme::SUBTEXT })
+                    .wrapping(text::Wrapping::WordOrGlyph)
             ]
             .spacing(4)
             .height(Length::Fill)
@@ -348,7 +364,8 @@ fn island_rail<'a>(
                     row.activation, row.kind, row.id, row.text
                 ))
                 .size(theme::SIZE_BODY)
-                .color(color),
+                .color(color)
+                .wrapping(text::Wrapping::WordOrGlyph),
             );
         }
         let island_n = snap.island.len();
@@ -366,13 +383,15 @@ fn island_rail<'a>(
                     hit.score, hit.kind, hit.id, hit.text
                 ))
                 .size(theme::SIZE_BODY)
-                .color(color),
+                .color(color)
+                .wrapping(text::Wrapping::WordOrGlyph),
             );
         }
     }
     container(scrollable(col).height(Length::Fill))
         .padding(8)
         .width(Length::FillPortion(1))
+        .height(Length::Fill)
         .style(if focused {
             container::bordered_box
         } else {
@@ -381,17 +400,23 @@ fn island_rail<'a>(
         .into()
 }
 
-fn deed_rail(snap: &Snapshot, focused: bool, selected: usize) -> Element<'_, Message> {
-    let issue = if snap.issue.is_empty() {
+fn deed_lines(snap: &Snapshot) -> Vec<String> {
+    let mut lines = vec![if snap.issue.is_empty() {
         "(no issue)".to_string()
     } else {
         format!("issue  {}", snap.issue)
-    };
-    let mut lines: Vec<String> = vec![issue];
+    }];
+    if !snap.deeds_ok {
+        lines.push("unreadable".to_string());
+    }
     for e in &snap.events {
         lines.push(event_line(e));
     }
-    rail_pane("deeds", focused, selected, lines)
+    lines
+}
+
+fn deed_rail(snap: &Snapshot, focused: bool, selected: usize) -> Element<'_, Message> {
+    rail_pane("deeds", focused, selected, deed_lines(snap))
 }
 
 fn rail_pane(
@@ -409,26 +434,80 @@ struct TrustCanvas<'a> {
     focused: bool,
 }
 
+struct GraphCanvasState {
+    cache: canvas::Cache,
+    key: Cell<u64>,
+}
+
+impl Default for GraphCanvasState {
+    fn default() -> Self {
+        Self {
+            cache: canvas::Cache::default(),
+            key: Cell::new(0),
+        }
+    }
+}
+
 impl canvas::Program<Message> for TrustCanvas<'_> {
-    type State = ();
+    type State = GraphCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &iced::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for op in self
-            .layout
-            .paint_ops(self.selected, self.focused, bounds.width, bounds.height)
-        {
-            paint(&mut frame, &op);
+        let key = graph_draw_key(self.layout, self.selected, self.focused);
+        if state.key.get() != key {
+            state.cache.clear();
+            state.key.set(key);
         }
-        vec![frame.into_geometry()]
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            for op in
+                self.layout
+                    .paint_ops(self.selected, self.focused, bounds.width, bounds.height)
+            {
+                paint(frame, &op);
+            }
+        });
+        vec![geom]
     }
+}
+
+/// Fingerprint of what the canvas paints. Bounds are the cache's own key.
+fn graph_draw_key(layout: &GraphLayout, selected: usize, focused: bool) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut mix = |n: u64| {
+        h ^= n;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(selected as u64);
+    mix(u64::from(focused));
+    mix(layout.nodes.len() as u64);
+    for n in &layout.nodes {
+        mix(u64::from(n.x.to_bits()));
+        mix(u64::from(n.y.to_bits()));
+        mix(n.anchor.map(f64::to_bits).unwrap_or(0));
+        for b in n.name.bytes() {
+            mix(u64::from(b));
+        }
+        mix(0xff);
+    }
+    mix(layout.edges.len() as u64);
+    for e in &layout.edges {
+        mix(e.from as u64);
+        mix(e.to as u64);
+        mix(e.weight.to_bits());
+        for w in &e.about {
+            for b in w.bytes() {
+                mix(u64::from(b));
+            }
+            mix(0xff);
+        }
+    }
+    h
 }
 
 fn paint(frame: &mut canvas::Frame, op: &PaintOp) {
@@ -439,6 +518,15 @@ fn paint(frame: &mut canvas::Frame, op: &PaintOp) {
             width,
             dashed,
         } => {
+            if !from.0.is_finite()
+                || !from.1.is_finite()
+                || !to.0.is_finite()
+                || !to.1.is_finite()
+                || !width.is_finite()
+                || *width <= 0.0
+            {
+                return;
+            }
             let line = Path::line(pt(*from), pt(*to));
             let dash = if *dashed {
                 stroke::LineDash {
@@ -464,6 +552,9 @@ fn paint(frame: &mut canvas::Frame, op: &PaintOp) {
             );
         }
         PaintOp::Node { at, r, hollow } => {
+            if !at.0.is_finite() || !at.1.is_finite() || !r.is_finite() || *r <= 0.0 {
+                return;
+            }
             let circle = Path::circle(pt(*at), *r);
             if *hollow {
                 frame.stroke(
@@ -475,6 +566,15 @@ fn paint(frame: &mut canvas::Frame, op: &PaintOp) {
             }
         }
         PaintOp::Ring { at, r, width } => {
+            if !at.0.is_finite()
+                || !at.1.is_finite()
+                || !r.is_finite()
+                || *r <= 0.0
+                || !width.is_finite()
+                || *width <= 0.0
+            {
+                return;
+            }
             let circle = Path::circle(pt(*at), *r);
             frame.stroke(
                 &circle,
@@ -484,6 +584,15 @@ fn paint(frame: &mut canvas::Frame, op: &PaintOp) {
             );
         }
         PaintOp::Focus { at, r, width } => {
+            if !at.0.is_finite()
+                || !at.1.is_finite()
+                || !r.is_finite()
+                || *r <= 0.0
+                || !width.is_finite()
+                || *width <= 0.0
+            {
+                return;
+            }
             let circle = Path::circle(pt(*at), *r);
             frame.stroke(
                 &circle,
@@ -536,7 +645,8 @@ where
         col = col.push(
             text(format!("{prefix}{}", line.as_ref()))
                 .size(theme::SIZE_BODY)
-                .color(color),
+                .color(color)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     if empty {
@@ -546,6 +656,7 @@ where
     container(body)
         .padding(8)
         .width(Length::FillPortion(1))
+        .height(Length::Fill)
         .style(if active {
             container::bordered_box
         } else {
@@ -664,5 +775,45 @@ mod tests {
         let selected = layout.walk_next(0);
         assert_eq!(selected, 1);
         assert!(layout.readout(selected).contains("library-api-hud"));
+    }
+
+    #[test]
+    fn unreadable_deeds_are_not_a_quiet_empty_rail() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let down = Snapshot {
+            issue: "ljos-w8kb".into(),
+            deeds_ok: false,
+            ..Snapshot::default()
+        };
+        let lines = deed_lines(&down);
+        assert_eq!(lines[0], "issue  ljos-w8kb");
+        assert!(lines.iter().any(|l| l == "unreadable"));
+        let honest = Snapshot {
+            issue: "ljos-w8kb".into(),
+            ..Snapshot::default()
+        };
+        let lines = deed_lines(&honest);
+        assert_eq!(lines, vec!["issue  ljos-w8kb".to_string()]);
+    }
+
+    #[test]
+    fn canvas_key_changes_with_the_walk() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let layout = GraphLayout::from_pack(
+            &[Persona {
+                runner: None,
+                name: "a".into(),
+                anchor: 0.2,
+                view: "v".into(),
+                entities: vec![],
+            }],
+            &[],
+        );
+        let a = graph_draw_key(&layout, 0, true);
+        let b = graph_draw_key(&layout, 1, true);
+        let c = graph_draw_key(&layout, 0, false);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, graph_draw_key(&layout, 0, true));
     }
 }

@@ -159,6 +159,19 @@ fn as_tool_error(e: McpError) -> Result<CallToolResponse, McpError> {
     }
 }
 
+/// Refuse a message or a reply with no text before the pack is asked.
+/// The refusal is an error result that names the field, so the model
+/// writes the text and calls again. A policy label would read as success.
+fn empty_mail_text(tool: &str, what: &str, text: &str) -> Result<(), McpError> {
+    if text.trim().is_empty() {
+        return Err(McpError::internal_error(
+            format!("{tool}: the text is empty, so pass the {what} as text"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// What every bot hears at initialize. Short on purpose: the runner injects
 /// this into the model's context, and the tools do the bookkeeping.
 pub const SERVER_INSTRUCTIONS: &str = "\
@@ -525,21 +538,22 @@ fn line_stays_claimed(line: &str) -> bool {
     line.starts_with("tracker:") && line.contains("stays claimed")
 }
 
-/// A recorded signoff with missing checks, or a decision `--close` with no panel.
+/// A recorded signoff with missing checks, or a close refused before any write.
 ///
 /// A refusal is a line that starts `signoff:` and contains `is missing`,
-/// a line that starts `label panel-incomplete`, or a line that starts
-/// `finish:` and contains `is a decision and holds` together with
-/// `Nothing was written`. The `next:` line leaves the release and the
-/// signoff off.
+/// a policy label line for a close check, or a line that starts `finish:`
+/// together with `Nothing was written` or `Nothing was closed`.
+/// The `next:` line leaves the release and the signoff off.
 fn finish_refused(body: &str) -> bool {
     without_single_quotes(body).lines().any(|line| {
         let line = line.trim();
         (line.starts_with("signoff:") && line.contains("is missing"))
             || line.starts_with("label panel-incomplete")
-            || (line.starts_with("finish:")
-                && line.contains("is a decision and holds")
-                && line.contains("Nothing was written"))
+            || line.starts_with("label close-unverified")
+            || line.starts_with("label children-open")
+            || line.starts_with("label workflow-warning")
+            || (line.starts_with("finish:") && line.contains("Nothing was written"))
+            || (line.starts_with("finish:") && line.contains("Nothing was closed"))
     })
 }
 
@@ -608,6 +622,7 @@ const SEAT_FREE_TOOLS: &[&str] = &[
     "ljos_recall",
     "ljos_show",
     "ljos_ready",
+    "ljos_schedule",
     "ljos_search",
     "ljos_conflicts",
     "ljos_evidence",
@@ -689,7 +704,7 @@ fn mcp_seat_kind(name: &str) -> ljos_cli::seat_resolve::Kind {
     let verb = name.trim_start_matches("ljos_");
     if matches!(
         verb,
-        "search" | "recall" | "doctor" | "status" | "statusline"
+        "search" | "recall" | "doctor" | "status" | "statusline" | "schedule"
     ) {
         ljos_cli::seat_resolve::Kind::Read
     } else {
@@ -707,11 +722,10 @@ fn seat_argument(
     match args.get("seat") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(text)) => {
-            let text = text.trim();
             if text.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(text.to_string()))
+                Ok(Some(text.clone()))
             }
         }
         Some(_) => Err("pass seat as the name `ljos seat` prints".into()),
@@ -808,14 +822,18 @@ fn finish_close_line(issue: &str, text: &str) -> String {
     {
         return String::new();
     }
-    let why = if lines.iter().any(|line| line_is_unclaimed(line)) {
-        "it is not claimed"
-    } else if lines.iter().any(|line| line_stays_claimed(line)) {
-        "it stays claimed"
-    } else {
-        "ljos_finish does not close a ticket"
-    };
-    format!("ticket {issue} was not closed: {why}\n")
+    if lines.iter().any(|line| line_is_unclaimed(line)) {
+        return format!("ticket {issue} was not closed: it is not claimed\n");
+    }
+    if lines.iter().any(|line| line_stays_claimed(line)) {
+        return format!("ticket {issue} was not closed: it stays claimed\n");
+    }
+    if finish_refused(text) {
+        return format!("ticket {issue} was not closed: close requirements were not met\n");
+    }
+    format!(
+        "ticket {issue} was not closed: pass close=true or run `ljos finish {issue} --close` once a verified deed and settled consensus are in place\n"
+    )
 }
 
 /// Every listed tool accepts `seat`. The handlers ignore the field; the
@@ -950,6 +968,35 @@ fn publish_tool(tool: &mut Tool) {
         finish_schema(&mut schema);
         tool.output_schema = Some(std::sync::Arc::new(schema));
     }
+}
+
+/// The router `#[tool_router]` builds, once per process.
+///
+/// Each call used to build it again and `list_all` cloned every tool's
+/// schema. A session that lists tools, then calls one, paid that copy on
+/// the async worker before the tool ran.
+fn tool_router_shared() -> &'static rmcp::handler::server::router::tool::ToolRouter<LjosServer> {
+    static ROUTER: std::sync::OnceLock<
+        rmcp::handler::server::router::tool::ToolRouter<LjosServer>,
+    > = std::sync::OnceLock::new();
+    ROUTER.get_or_init(LjosServer::tool_router)
+}
+
+/// Tools in list order, with the schema a strict client will load.
+fn published_catalog() -> &'static [Tool] {
+    static CATALOG: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut tools = tool_router_shared().list_all();
+        for tool in &mut tools {
+            publish_tool(tool);
+        }
+        listing_order(&mut tools);
+        tools
+    })
+}
+
+fn tool_known(name: &str) -> bool {
+    published_catalog().iter().any(|tool| tool.name == name)
 }
 
 const ISSUE_ID_ALIAS: &str = "id";
@@ -1208,7 +1255,8 @@ pub struct FileFromArgs {
     pub project: Option<String>,
     /// The parent for a row that names none.
     pub parent: Option<String>,
-    /// The type for a row that names none.
+    /// Type for a row that names none: bug, feature, task, chore, plan,
+    /// decision, or one in use. Case ignored. Row type checked the same way.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags for a row that names none.
@@ -1252,7 +1300,8 @@ pub struct FileArgs {
     pub project: Option<String>,
     // Not `kind` in the schema: OpenHands builds a class per tool and a
     // field of that name collides with its own. `kind` is still read.
-    /// The type: `bug`, `task`, `feature` or `decision`.
+    /// The type: `bug`, `feature`, `task`, `chore`, `plan`, `decision`, or one a
+    /// ticket on the tracker already carries. Case is ignored.
     #[serde(rename = "issue_kind", alias = "kind")]
     pub kind: Option<String>,
     /// Comma-separated tags, such as `flaky,ci`.
@@ -1265,9 +1314,11 @@ pub struct FileArgs {
     #[serde(default)]
     pub options: Vec<String>,
     /// Encrypt this ticket into append-only `.srec` chunks instead of plaintext org.
+    /// Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub encrypt: bool,
     /// Recipient scope for an encrypted ticket (configured in `vissue.toml`).
+    /// A scope needs `encrypt` set. Needs vissue 0.26.0 or later.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -1346,6 +1397,41 @@ pub struct ReadyArgs {
     /// Return every ticket. Absent or false, use `limit` or the first 20.
     #[serde(default)]
     pub all: Option<bool>,
+    /// Return only tickets nobody holds. Absent or false, include claimed tickets.
+    #[serde(default)]
+    pub unclaimed: Option<bool>,
+}
+
+/// Wave scheduling or touched-file scope audit over open tracker tickets.
+#[derive(Deserialize, JsonSchema)]
+pub struct ScheduleArgs {
+    /// Limit the schedule to tickets in one project, such as `kiln`.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Maximum concurrent worker shards per wave. Absent, 4.
+    #[serde(default)]
+    pub workers: Option<usize>,
+    /// Cluster siblings and parents sharing `:PARENT:` into one shard. Absent, true.
+    #[serde(default)]
+    pub group_subtrees: Option<bool>,
+    /// Policy for unscoped open tickets: `warn`, `serialize`, or `project-lock`. Absent, `warn`.
+    #[serde(default)]
+    pub unscoped: Option<String>,
+    /// Fence open tickets against active tracker claims and claim-graph holds. Absent, true.
+    #[serde(default)]
+    pub fence_active: Option<bool>,
+    /// Infer file scopes from title and body path tokens existing under `repo_root` when `:FILES:` is empty.
+    #[serde(default)]
+    pub infer_paths: Option<bool>,
+    /// Repository directory used for `infer_paths` and `audit`. Absent, the server's start directory.
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    /// Audit git-touched paths under `repo_root` against this tracker id's declared `:FILES:` scopes, such as `proj-1a2b`.
+    #[serde(default)]
+    pub audit: Option<String>,
+    /// Print one JSON document instead of aligned plain text.
+    #[serde(default)]
+    pub json: Option<bool>,
 }
 
 /// What every seat did since a time.
@@ -1612,6 +1698,9 @@ pub struct StartArgs {
     /// Two or more options, written on the filed or claimed issue as `Options: A, B`.
     #[serde(default)]
     pub options: Vec<String>,
+    /// File `items` without `:ORDERED: t` so independent checklist items can run in parallel.
+    #[serde(default)]
+    pub parallel: bool,
 }
 
 /// A shell command to judge before it runs.
@@ -1743,6 +1832,9 @@ pub struct SittingArgs {
     /// Checklist items. With `issue`, children of that ticket. With `plan`, children of the new parent.
     #[serde(default)]
     pub items: Vec<String>,
+    /// File `items` without `:ORDERED: t` so independent checklist items can run in parallel.
+    #[serde(default)]
+    pub parallel: bool,
     /// Your name; a named worker occupies one slot per issue. Absent, this
     /// conversation's holder from the session the runner stamped, under the
     /// seat `LJOS_SEAT` names when it is set, or pass `seat`. The client's
@@ -1779,11 +1871,12 @@ pub struct PlaybookRow {
     pub body: String,
 }
 
-/// A sitting to close. A `close` field is refused. A `checklist` heading
-/// with no recorded signoff step is ticked done. A recorded signoff step
-/// stays TODO until its checks pass. A ticket that is not a checklist
-/// heading stays open until a person, or a seat with the owner's grant,
-/// runs `ljos finish ID --close`.
+/// A sitting to finish, and optionally close when evidence and consensus stand.
+/// A `checklist` heading with no recorded signoff step is ticked done. A
+/// recorded signoff step stays TODO until its checks pass. Pass `close: true`
+/// to close a non-checklist ticket once a verified deed and settled consensus
+/// are in place (or with status `cancelled` when no child is open and ballots
+/// are not split).
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishSittingArgs {
@@ -1809,6 +1902,9 @@ pub struct FinishSittingArgs {
     /// The name that holds it. Absent: the runner's seat name.
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Close the ticket as DONE (or CANCELLED with status `cancelled`) once close checks pass: no open children, verified deed for regular done tickets, and settled consensus. Defaults to false.
+    #[serde(default)]
+    pub close: bool,
 }
 
 /// A project whose history calibrates the voters.
@@ -2149,15 +2245,13 @@ fn empty_store_concrete(query: &str) -> String {
     )
 }
 
-/// How much of one row a tool result keeps. The rest is `ljos search`.
-const ROW_CAP: usize = 4_000;
-
 fn capped_row(text: &str, cut: &mut bool) -> String {
-    if text.chars().count() <= ROW_CAP {
+    let cap = ljos_cli::row_cap::row_cap();
+    if text.chars().count() <= cap {
         return text.to_string();
     }
     *cut = true;
-    let mut out: String = text.chars().take(ROW_CAP).collect();
+    let mut out: String = text.chars().take(cap).collect();
     out.push_str("...");
     out
 }
@@ -2204,6 +2298,14 @@ fn argument_reason(rest: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The type an MCP filing passes on: the spelling `file_type::settle` gives,
+/// or the tool's refusal, which names its `issue_kind` field.
+fn file_kind(tool: &str, kind: Option<&str>) -> Result<Option<String>, McpError> {
+    kind.map(ljos_cli::file_type::settle)
+        .transpose()
+        .map_err(|refusal| refused(anyhow::anyhow!(refusal.tool_line(tool))))
 }
 
 /// A refusal. `call_tool` hands it to the model as a tool result with
@@ -2289,6 +2391,55 @@ fn habitat_as(bin: &str, args: &[&str], identity: Option<&str>) -> Result<Json<S
     ljos_cli::run_captured_as(bin, args, identity)
         .map(said)
         .map_err(refused)
+}
+
+/// The `ljos file` argv for one `ljos_file` call.
+///
+/// A value the caller wrote is joined to its flag, and the title follows
+/// `--`, so a word that starts with a dash reaches `ljos file` as written,
+/// as `ljos file` hands it on to vissue. The type was settled before this
+/// call, and `ljos file` checks the project name, so those two stay apart.
+fn file_argv(args: FileArgs, kind: Option<String>) -> Vec<String> {
+    let checked = kind.is_some();
+    let mut argv: Vec<String> = vec!["file".into()];
+    if args.top {
+        argv.push("--top".into());
+    }
+    if args.encrypt {
+        argv.push("--encrypt".into());
+    }
+    if let Some(v) = args.parent {
+        argv.push(format!("--parent={v}"));
+    }
+    if let Some(v) = args.project {
+        argv.push("-p".into());
+        argv.push(v);
+    }
+    if let Some(v) = kind {
+        argv.push("-t".into());
+        argv.push(v);
+    }
+    for (flag, value) in [
+        ("--tags", args.tags),
+        ("--priority", args.priority),
+        ("--body", args.body),
+        ("--scope", args.scope),
+    ] {
+        if let Some(v) = value {
+            argv.push(format!("{flag}={v}"));
+        }
+    }
+    // The type was settled by the caller; the child does not read the
+    // tracker for it again.
+    if checked {
+        argv.push("--type-checked".into());
+    }
+    if !args.options.is_empty() {
+        argv.push(format!("--options={}", args.options.join(",")));
+    }
+    argv.push("--".into());
+    argv.push(args.title);
+    argv
 }
 
 /// A message to one seat, or to a group.
@@ -2633,161 +2784,196 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<Json<SearchPage>, McpError> {
-        let min_score = match args.min_score {
-            None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
-            Some(score) if score.is_finite() && score >= 0.0 => score,
-            Some(_) => {
-                return Err(refused(anyhow::anyhow!(
-                    "search: min_score takes a number from 0 up."
-                )));
-            }
-        };
-        let project = match args
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            Some(name) => Some(ljos_cli::require_known_project(name).map_err(refused)?),
-            None => None,
-        };
-        let fetch = if project.is_some() {
-            ljos_cli::valid_fetch(10)
-        } else {
-            10
-        };
-        // The same line `ljos search` appends, under the seat this call
-        // already resolved.
-        ljos_cli::log_recall("search", &args.query);
-        // The busy wait already ran inside the search. A pack that stays
-        // busy falls back to words, and the reading is one line that names
-        // this query. A pack that is still starting keeps its own line.
-        let again = search_command(&args.query);
-        let mut busy_fallback = false;
-        let (mut hits, fault) = if args
-            .as_of
-            .as_deref()
-            .is_some_and(|at| !at.trim().is_empty())
-        {
-            match packset_search_as_of(&args.query, fetch, args.as_of.as_deref(), false) {
-                Ok(hits) => (hits, None),
-                Err(err) if ljos_cli::is_memory_starting(&err) => return Err(refused(err)),
-                Err(err) if ljos_cli::is_reported_busy(&err) || search_can_wait(&err) => {
-                    busy_fallback = true;
-                    (Vec::new(), None)
+        let server = self.clone();
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<SearchPage>, McpError> {
+            // A worker thread serves many calls. A failed encode an earlier
+            // call noted must not answer this call's shed status read.
+            ljos_cli::clear_encoder_latest();
+            let min_score = match args.min_score {
+                None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
+                Some(score) if score.is_finite() && score >= 0.0 => score,
+                Some(_) => {
+                    return Err(refused(anyhow::anyhow!(
+                        "search: min_score takes a number from 0 up."
+                    )));
                 }
-                Err(err) => return Err(refused(err)),
+            };
+            let project = match args
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => Some(ljos_cli::require_known_project(name).map_err(refused)?),
+                None => None,
+            };
+            let fetch = if project.is_some() {
+                ljos_cli::valid_fetch(10)
+            } else {
+                10
+            };
+            // The same line `ljos search` appends, under the seat this call
+            // already resolved.
+            ljos_cli::log_recall("search", &args.query);
+            // The busy wait already ran inside the search. A pack that stays
+            // busy falls back to words, and the reading is one line that names
+            // this query. A pack that is still starting keeps its own line.
+            let again = search_command(&args.query);
+            let mut busy_fallback = false;
+            let (mut hits, fault) = if args
+                .as_of
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty())
+            {
+                match packset_search_as_of(&args.query, fetch, args.as_of.as_deref(), false) {
+                    Ok(hits) => (hits, None),
+                    Err(err) if ljos_cli::is_memory_starting(&err) => return Err(refused(err)),
+                    Err(err) if ljos_cli::is_reported_busy(&err) || search_can_wait(&err) => {
+                        busy_fallback = true;
+                        (Vec::new(), None)
+                    }
+                    Err(err) => return Err(refused(err)),
+                }
+            } else {
+                match search_ranked(&args.query, fetch) {
+                    Ok(hits) => (hits, None),
+                    Err(err) => {
+                        // A writer that is not running keeps its own refusal: it
+                        // names the command that starts it.
+                        let state = ljos_cli::degraded::of_error(&err)
+                            .filter(|state| *state != ljos_cli::degraded::State::Down)
+                            .or_else(|| {
+                                search_can_wait(&err).then_some(ljos_cli::degraded::State::Busy)
+                            });
+                        match state {
+                            Some(state) => (
+                                ljos_cli::search_by_words(&args.query, fetch),
+                                Some(state.line().to_string()),
+                            ),
+                            None => return Err(refused(err)),
+                        }
+                    }
+                }
+            };
+            let lexical = !ljos_cli::carries_cosine(&hits);
+            let dated = args
+                .as_of
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty());
+            // The pack's fused order stands. A dated read uses the same
+            // relevance filters as `ljos search --as-of`, while the
+            // encoder is loading, after it has answered, and when the
+            // last encode failed.
+            let unrelated = if dated {
+                ljos_cli::filter_pack_order_hits(&mut hits, &args.query, false, None)
+            } else {
+                refine_default_hits(&mut hits, &args.query, false);
+                if lexical {
+                    false
+                } else {
+                    ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
+                }
+            };
+            let mut reordered = false;
+            if project.is_some() && !dated {
+                reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
             }
-        } else {
-            match search_ranked(&args.query, fetch) {
-                Ok(hits) => (hits, None),
-                Err(err) => {
-                    // A writer that is not running keeps its own refusal: it
-                    // names the command that starts it.
-                    let state = ljos_cli::degraded::of_error(&err)
-                        .filter(|state| *state != ljos_cli::degraded::State::Down)
-                        .or_else(|| {
-                            search_can_wait(&err).then_some(ljos_cli::degraded::State::Busy)
-                        });
-                    match state {
-                        Some(state) => (
-                            ljos_cli::search_by_words(&args.query, fetch),
-                            Some(state.line().to_string()),
-                        ),
-                        None => return Err(refused(err)),
+            ljos_cli::conceal_search_noise(&mut hits, false);
+            if let Some(name) = project.as_deref() {
+                ljos_cli::keep_project(&mut hits, name);
+            }
+            let emptied =
+                ljos_cli::word_rank::apply_relevance_floor(&mut hits, &args.query, min_score);
+            if project.is_some() {
+                hits.truncate(10);
+            }
+            note_lookups(&hits);
+            let id_space = ljos_cli::search_id_space(&hits);
+            let id_refs: Vec<&str> = id_space.iter().map(String::as_str).collect();
+            let now = args.as_of.clone().unwrap_or_else(now_utc);
+            let mine = seat_name();
+            let waiting = fault.is_some() || busy_fallback;
+            let mut reading = if busy_fallback {
+                busy_reading()
+            } else if let Some(line) = fault {
+                line
+            } else if emptied {
+                ljos_cli::word_rank::no_relevant_line(&args.query)
+            } else if hits.is_empty() && unrelated {
+                ljos_cli::NOTHING_RELEVANT.trim().to_string()
+            } else if hits.is_empty() && ljos_cli::nothing_stored() {
+                empty_store_concrete(&args.query)
+            } else if hits.is_empty() {
+                ljos_cli::scan::nothing_matched_line(&args.query)
+            } else {
+                mcp_search_reading(
+                    hits.len(),
+                    mcp_seat_ahead(project.is_some(), dated, reordered),
+                )
+                .to_string()
+            };
+            // A timed-out search already names warming or busy. Prepending
+            // the fast-search loading line would disagree with `ljos search`.
+            if !waiting {
+                // A dated read uses `ranking_now_for_pack_order` (without
+                // running `order_hits`). A loading child stays semantic, so
+                // the page is not called word matches. An undated loading
+                // page names `ljos search`; a failed page names
+                // `packset stop && packset ensure`.
+                let seen = if dated {
+                    Some(ljos_cli::ranking_now_for_pack_order())
+                } else {
+                    ljos_cli::ranking_now()
+                };
+                if let Some(ranking) = seen {
+                    let line = ljos_cli::search_rank_for_person(
+                        &ljos_cli::search_rank_line_with_rerun(&ranking, &hits, &again),
+                    );
+                    let note = server.search_rank_note(&line);
+                    // A missing encoder is named once. A failed encode or a
+                    // loading child uses the same sentence `ljos search`
+                    // prints, on a page of rows and on an empty page.
+                    let names_failure = note.starts_with("The encoder failed");
+                    let names_loading = note.starts_with("These are word matches; the encoder")
+                        || note.starts_with("The encoder is loading")
+                        || note.starts_with("The encoder is ready now");
+                    if (note.contains("encoder not installed") || names_failure || names_loading)
+                        && !reading.contains(note.as_str())
+                    {
+                        reading = format!("{note}\n{reading}");
                     }
                 }
             }
-        };
-        let lexical = !ljos_cli::carries_cosine(&hits);
-        // The pack's fused order stands, with or without a cosine. A
-        // dated read is the pack as it stood and is not filtered again.
-        if args.as_of.as_deref().is_none_or(|at| at.trim().is_empty()) {
-            refine_default_hits(&mut hits, &args.query, false);
-        }
-        let unrelated = if lexical {
-            false
-        } else {
-            ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
-        };
-        let dated = args
-            .as_of
-            .as_deref()
-            .is_some_and(|at| !at.trim().is_empty());
-        let mut reordered = false;
-        if project.is_some() && !dated {
-            reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
-        }
-        ljos_cli::conceal_search_noise(&mut hits, false);
-        if let Some(name) = project.as_deref() {
-            ljos_cli::keep_project(&mut hits, name);
-        }
-        let emptied = ljos_cli::word_rank::apply_relevance_floor(&mut hits, &args.query, min_score);
-        if project.is_some() {
-            hits.truncate(10);
-        }
-        note_lookups(&hits);
-        let id_space = ljos_cli::search_id_space(&hits);
-        let id_refs: Vec<&str> = id_space.iter().map(String::as_str).collect();
-        let now = args.as_of.clone().unwrap_or_else(now_utc);
-        let mine = seat_name();
-        let waiting = fault.is_some() || busy_fallback;
-        let mut reading = if busy_fallback {
-            busy_reading()
-        } else if let Some(line) = fault {
-            line
-        } else if emptied {
-            ljos_cli::word_rank::no_relevant_line(&args.query)
-        } else if hits.is_empty() && unrelated {
-            ljos_cli::NOTHING_RELEVANT.trim().to_string()
-        } else if hits.is_empty() && ljos_cli::nothing_stored() {
-            empty_store_concrete(&args.query)
-        } else if hits.is_empty() {
-            ljos_cli::scan::nothing_matched_line(&args.query)
-        } else {
-            mcp_search_reading(
-                hits.len(),
-                mcp_seat_ahead(project.is_some(), dated, reordered),
-            )
-            .to_string()
-        };
-        if !busy_fallback {
-            if let Some(ranking) = ljos_cli::ranking_now() {
-                let line =
-                    ljos_cli::search_rank_for_person(&ljos_cli::search_rank_line(&ranking, &hits));
-                let note = self.search_rank_note(&line);
-                if note.contains("encoder not installed") && !reading.contains(note.as_str()) {
-                    reading = format!("{note}\n{reading}");
+            if !waiting {
+                if let Some(note) = ljos_cli::search_token_note() {
+                    reading.push('\n');
+                    reading.push_str(note);
                 }
             }
-        }
-        if !waiting {
-            if let Some(note) = ljos_cli::search_token_note() {
-                reading.push('\n');
-                reading.push_str(note);
+            let mut cut = false;
+            let rows: Vec<HitRow> = hits
+                .into_iter()
+                .map(|h| HitRow {
+                    label: kind_label(&h),
+                    id: ljos_cli::search_hit_id(&h.kind, h.id.as_deref(), &id_refs),
+                    kind: h.kind,
+                    text: capped_row(&h.text, &mut cut),
+                    score: ljos_cli::word_rank::printed_score(h.score),
+                    age: age_of(h.ts.as_deref(), &now),
+                    from: other_seat(&h.entities, &mine),
+                    ts: h.ts,
+                })
+                .collect();
+            if cut && !waiting {
+                if !reading.is_empty() {
+                    reading.push(' ');
+                }
+                reading.push_str(&format!("A row was cut, so run `{again}`."));
             }
-        }
-        let mut cut = false;
-        let rows: Vec<HitRow> = hits
-            .into_iter()
-            .map(|h| HitRow {
-                label: kind_label(&h),
-                id: ljos_cli::search_hit_id(&h.kind, h.id.as_deref(), &id_refs),
-                kind: h.kind,
-                text: capped_row(&h.text, &mut cut),
-                score: ljos_cli::word_rank::printed_score(h.score),
-                age: age_of(h.ts.as_deref(), &now),
-                from: other_seat(&h.entities, &mine),
-                ts: h.ts,
-            })
-            .collect();
-        if cut && !waiting {
-            if !reading.is_empty() {
-                reading.push(' ');
-            }
-            reading.push_str(&format!("A row was cut, so run `{again}`."));
-        }
-        Ok(Json(SearchPage { reading, rows }))
+            Ok(Json(SearchPage { reading, rows }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("search: {e}"), None))?
     }
 
     #[tool(
@@ -2993,6 +3179,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file", args.kind.as_deref())?;
         let bare = !args.top
             && args.parent.is_none()
             && args.project.is_none()
@@ -3010,32 +3197,10 @@ impl LjosServer {
                 return Ok(Json(Said { text, aside: None }));
             }
         }
-        let mut argv: Vec<String> = vec!["file".into(), args.title];
-        if args.top {
-            argv.push("--top".into());
-        }
-        if args.encrypt {
-            argv.push("--encrypt".into());
-        }
-        for (flag, value) in [
-            ("--parent", args.parent),
-            ("-p", args.project),
-            ("-t", args.kind),
-            ("--tags", args.tags),
-            ("--priority", args.priority),
-            ("--body", args.body),
-            ("--scope", args.scope),
-        ] {
-            if let Some(v) = value {
-                argv.push(flag.into());
-                argv.push(v);
-            }
-        }
         if !args.options.is_empty() {
             ljos_cli::options_line(&args.options).map_err(refused)?;
-            argv.push("--options".into());
-            argv.push(args.options.join(","));
         }
+        let argv = file_argv(args, kind);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         habitat("ljos", &refs).map_err(|e| {
             if e.message.contains("no project: name one with -p") {
@@ -3062,6 +3227,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FileFromArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let kind = file_kind("ljos_file_from", args.kind.as_deref())?;
         let mut scratch = None;
         let from = match (args.path, args.rows.is_empty()) {
             (Some(_), false) => {
@@ -3087,18 +3253,26 @@ impl LjosServer {
                 from
             }
         };
+        let checked = kind.is_some();
         let mut argv: Vec<String> = vec!["file".into(), "--from".into(), from];
-        for (flag, value) in [
-            ("-p", args.project),
-            ("--parent", args.parent),
-            ("-t", args.kind),
-            ("--tags", args.tags),
-            ("--priority", args.priority),
-        ] {
+        if let Some(v) = args.project {
+            argv.push("-p".into());
+            argv.push(v);
+        }
+        if let Some(v) = args.parent {
+            argv.push(format!("--parent={v}"));
+        }
+        if let Some(v) = kind {
+            argv.push("-t".into());
+            argv.push(v);
+        }
+        for (flag, value) in [("--tags", args.tags), ("--priority", args.priority)] {
             if let Some(v) = value {
-                argv.push(flag.into());
-                argv.push(v);
+                argv.push(format!("{flag}={v}"));
             }
+        }
+        if checked {
+            argv.push("--type-checked".into());
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let said = habitat("ljos", &refs);
@@ -3156,15 +3330,18 @@ impl LjosServer {
             .await
             .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?
             .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            let mut argv: Vec<String> = vec!["note".into(), issue, "--file".into(), file.into()];
+            let mut argv: Vec<String> = vec!["note".into(), issue, format!("--file={file}")];
             for (flag, value) in [("--title", &args.title), ("--kind", &args.kind)] {
                 if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-                    argv.push(flag.into());
-                    argv.push(v.into());
+                    argv.push(format!("{flag}={v}"));
                 }
             }
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            return habitat("ljos", &refs);
+            return ljos_cli::tool_bound::blocking(move || {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                habitat("ljos", &refs)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?;
         }
         let raw_issue = args.issue.clone();
         let note = args.text.clone();
@@ -3191,19 +3368,24 @@ impl LjosServer {
         match issue {
             // Past a tracker note's caps the text goes on stdin, which has
             // no per-argument limit, and is kept whole as a long note.
-            Some(issue) => match ljos_cli::note_overflow(&note) {
-                Some(why) => {
-                    let out = ljos_cli::run_fed("ljos", &["note", &issue, "--file", "-"], &note)
-                        .map_err(refused)?;
-                    let Json(mut kept) = said(out);
-                    kept.text = format!(
-                        "note: {why}, so it is kept as a long note beside the ticket\n{}",
-                        kept.text
-                    );
-                    Ok(Json(kept))
-                }
-                None => habitat("ljos", &["note", &issue, &note]),
-            },
+            Some(issue) => {
+                ljos_cli::tool_bound::blocking(move || match ljos_cli::note_overflow(&note) {
+                    Some(why) => {
+                        let out =
+                            ljos_cli::run_fed("ljos", &["note", &issue, "--file", "-"], &note)
+                                .map_err(refused)?;
+                        let Json(mut kept) = said(out);
+                        kept.text = format!(
+                            "note: {why}, so it is kept as a long note beside the ticket\n{}",
+                            kept.text
+                        );
+                        Ok(Json(kept))
+                    }
+                    None => habitat("ljos", &["note", &issue, "--", &note]),
+                })
+                .await
+                .map_err(|e| McpError::internal_error(format!("note: {e}"), None))?
+            }
             None => Ok(Json(Said {
                 text: format!("label unattached-note: {}\n", ljos_cli::NOTE_WITHOUT_TICKET),
                 aside: None,
@@ -3262,20 +3444,25 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<IssueArgs>,
     ) -> Result<Json<Said>, McpError> {
-        ljos_cli::log_recall("recall", &args.issue);
-        // The same answer as `ljos recall`: the tracker's working set, then
-        // the memories on the issue, then code context when a graphify
-        // graph is present. `LJOS_GRAPHIFY=off` leaves that section out.
-        let mut said = ljos_cli::tracker_recall(&args.issue, TOOL_WIDTH)
-            .map(said)
-            .map_err(refused)?;
-        said.0
-            .text
-            .push_str(&ljos_cli::recall_for_command(&args.issue, TOOL_WIDTH).map_err(refused)?);
-        said.0
-            .text
-            .push_str(&ljos_cli::graphify::recall_section(&args.issue, TOOL_WIDTH));
-        Ok(said)
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            ljos_cli::clear_encoder_latest();
+            ljos_cli::log_recall("recall", &args.issue);
+            // The same answer as `ljos recall`: the tracker's working set, then
+            // the memories on the issue, then code context when a graphify
+            // graph is present. `LJOS_GRAPHIFY=off` leaves that section out.
+            let mut said = ljos_cli::tracker_recall(&args.issue, TOOL_WIDTH)
+                .map(said)
+                .map_err(refused)?;
+            said.0
+                .text
+                .push_str(&ljos_cli::recall_for_command(&args.issue, TOOL_WIDTH).map_err(refused)?);
+            said.0
+                .text
+                .push_str(&ljos_cli::graphify::recall_section(&args.issue, TOOL_WIDTH));
+            Ok(said)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("recall: {e}"), None))?
     }
 
     #[tool(
@@ -3290,13 +3477,22 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ShowArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let text = ljos_cli::show_issue(&args.issue, args.all.unwrap_or(false), TOOL_WIDTH)
-            .map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let text = ljos_cli::show_issue(&args.issue, args.all.unwrap_or(false), TOOL_WIDTH)
+                .map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("show: {e}"), None))?
     }
 
     #[tool(
-        description = "Call this to choose tracker work. It returns the first 20 tickets unless limit is set or all is true. This seat's claims come first, then unclaimed tickets by priority and newest activity, then other seats' claims, with long-stale claims last. The id breaks a tie. A truncated page ends with the flags that show more or narrow the list.",
+        description = "Call this to choose tracker work. It returns the first 20 \
+tickets unless limit is set or all is true. This seat's claims come first, \
+then unclaimed tickets by priority and newest activity, then other seats' \
+claims, with long-stale claims last. The id breaks a tie. A truncated page \
+ends with the flags that show more or narrow the list. Pass unclaimed true \
+to return only tickets nobody holds.",
         annotations(
             title = "List ready tickets",
             read_only_hint = true,
@@ -3307,16 +3503,98 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ReadyArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let all = args.all.unwrap_or(false);
-        if all && args.limit.is_some() {
-            return Err(refused(anyhow::anyhow!(
-                "ready: pass limit or all, not both"
-            )));
-        }
-        let text =
-            ljos_cli::ready_view(args.project.as_deref(), false, args.limit, all, TOOL_WIDTH)
-                .map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let all = args.all.unwrap_or(false);
+            if all && args.limit.is_some() {
+                return Err(refused(anyhow::anyhow!(
+                    "ready: pass limit or all, not both"
+                )));
+            }
+            let text = ljos_cli::ready_view(
+                args.project.as_deref(),
+                false,
+                args.limit,
+                all,
+                args.unclaimed.unwrap_or(false),
+                TOOL_WIDTH,
+            )
+            .map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("ready: {e}"), None))?
+    }
+
+    #[tool(
+        description = "Call this to plan conflict-free parallel execution waves over open tracker tickets, or pass audit to verify git-touched paths under repo_root against one ticket's declared FILES scopes. Combines BLOCKED_BY and ORDERED dependencies, FILES and TARGET scopes, optional infer_paths disk-path matching, and active tracker and claim-graph holds into worker shards. Pass json true for one JSON document. Read-only.",
+        annotations(
+            title = "Schedule work waves",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn ljos_schedule(
+        &self,
+        Parameters(args): Parameters<ScheduleArgs>,
+    ) -> Result<Json<Said>, McpError> {
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let as_json = args.json.unwrap_or(false);
+            let resolved_root = args
+                .repo_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| ljos_cli::from_start(Path::new(s)));
+            if let Some(issue) = args
+                .audit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let root = resolved_root.unwrap_or_else(|| ljos_cli::from_start(Path::new(".")));
+                let report = ljos_cli::schedule::audit_scope(issue, &root).map_err(refused)?;
+                let text = if as_json {
+                    serde_json::to_string_pretty(&report).map_err(|e| refused(e.into()))?
+                } else {
+                    ljos_cli::schedule::render_audit(&report)
+                };
+                return Ok(Json(Said { text, aside: None }));
+            }
+            let unscoped = match args
+                .unscoped
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => ljos_cli::schedule::parse_unscoped_policy(raw).map_err(refused)?,
+                None => wavesched::UnscopedPolicy::Warn,
+            };
+            let infer_paths = args.infer_paths.unwrap_or(false);
+            let req = ljos_cli::schedule::ScheduleRequest {
+                project: args
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                workers: args.workers.unwrap_or(4),
+                group_subtrees: args.group_subtrees.unwrap_or(true),
+                unscoped,
+                fence_active: args.fence_active.unwrap_or(true),
+                infer_paths,
+                repo_root: resolved_root
+                    .or_else(|| infer_paths.then(|| ljos_cli::from_start(Path::new(".")))),
+            };
+            let report = ljos_cli::schedule::plan(&req).map_err(refused)?;
+            let text = if as_json {
+                serde_json::to_string_pretty(&report).map_err(|e| refused(e.into()))?
+            } else {
+                ljos_cli::schedule::render(&report)
+            };
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("schedule: {e}"), None))?
     }
 
     #[tool(
@@ -3331,9 +3609,13 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<IssueArgs>,
     ) -> Result<Json<Said>, McpError> {
-        ljos_cli::panel_gate::note_tracker_read(&args.issue);
-        let text = timeline(&args.issue, 60, TOOL_WIDTH).map_err(refused)?;
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            ljos_cli::panel_gate::note_tracker_read(&args.issue);
+            let text = timeline(&args.issue, 60, TOOL_WIDTH).map_err(refused)?;
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("timeline: {e}"), None))?
     }
 
     #[tool(
@@ -3497,51 +3779,61 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<StartArgs>,
     ) -> Result<Json<Said>, McpError> {
-        if !args.options.is_empty() {
-            ljos_cli::options_line(&args.options).map_err(refused)?;
-        }
-        if !args.items.is_empty() {
-            let opened = match args.issue.as_deref() {
-                Some(issue) => ljos_cli::plan::add_items(issue, &args.items),
-                None => ljos_cli::plan::open_plan(None, &args.task, &args.items, false),
-            }
-            .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            ljos_cli::bookkeep::remember_issue(&opened.parent);
-            let assignee = call_assignee("start", None)?;
-            let claimed =
-                claim(&opened.parent, &assignee).unwrap_or_else(|err| format!("claim: {err:#}\n"));
-            let mut text = format!("{}{claimed}", opened.text);
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
             if !args.options.is_empty() {
-                let extra = ljos_cli::append_issue_options(&opened.parent, &args.options)
-                    .map_err(|e| refused(anyhow::anyhow!("options on {}: {e:#}", opened.parent)))?;
-                text.push_str(&extra);
+                ljos_cli::options_line(&args.options).map_err(refused)?;
             }
-            return Ok(Json(Said {
+            if !args.items.is_empty() {
+                let assignee = call_assignee("start", None)?;
+                let opened = ljos_cli::plan::start_plan(
+                    args.issue.as_deref(),
+                    &args.task,
+                    &args.items,
+                    args.parallel,
+                    &assignee,
+                )
+                .map_err(refused)?;
+                ljos_cli::bookkeep::remember_issue(&opened.parent);
+                let mut text = opened.text;
+                if !args.options.is_empty() {
+                    let extra = ljos_cli::append_issue_options(&opened.parent, &args.options)
+                        .map_err(|e| {
+                            refused(anyhow::anyhow!("options on {}: {e:#}", opened.parent))
+                        })?;
+                    text.push_str(&extra);
+                }
+                return Ok(Json(Said {
+                    text: with_brief_rules(&args.task, &args.items, text),
+                    aside: None,
+                }));
+            }
+            let mut text = ljos_cli::bookkeep::start_work(
+                args.issue.as_deref(),
+                args.repo.as_deref(),
+                &args.task,
+            )
+            .map_err(|e| refused(anyhow::anyhow!(e)))?;
+            if !args.options.is_empty() {
+                if let Some(id) = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("claimed "))
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    let id = id.to_string();
+                    let extra = ljos_cli::append_issue_options(&id, &args.options)
+                        .map_err(|e| refused(anyhow::anyhow!("options on {id}: {e:#}")))?;
+                    text.push_str(&extra);
+                }
+            }
+            Ok(Json(Said {
                 text: with_brief_rules(&args.task, &args.items, text),
                 aside: None,
-            }));
-        }
-        let mut text =
-            ljos_cli::bookkeep::start_work(args.issue.as_deref(), args.repo.as_deref(), &args.task)
-                .map_err(|e| refused(anyhow::anyhow!(e)))?;
-        if !args.options.is_empty() {
-            if let Some(id) = text
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("claimed "))
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
-                let id = id.to_string();
-                let extra = ljos_cli::append_issue_options(&id, &args.options)
-                    .map_err(|e| refused(anyhow::anyhow!("options on {id}: {e:#}")))?;
-                text.push_str(&extra);
-            }
-        }
-        Ok(Json(Said {
-            text: with_brief_rules(&args.task, &args.items, text),
-            aside: None,
-        }))
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("start: {e}"), None))?
     }
 
     #[tool(
@@ -3556,13 +3848,17 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<GuardArgs>,
     ) -> Result<Json<GuardSaid>, McpError> {
-        let text = ljos_cli::guard_report_in(&args.command, args.cwd.as_deref().map(Path::new))
-            .map_err(refused)?;
-        Ok(Json(GuardSaid {
-            text,
-            verdict: "allow".into(),
-            aside: None,
-        }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<GuardSaid>, McpError> {
+            let text = ljos_cli::guard_report_in(&args.command, args.cwd.as_deref().map(Path::new))
+                .map_err(refused)?;
+            Ok(Json(GuardSaid {
+                text,
+                verdict: "allow".into(),
+                aside: None,
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("guard_check: {e}"), None))?
     }
 
     #[tool(
@@ -3579,20 +3875,24 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ClaimNodeArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let assignee = call_assignee("claim", args.assignee.as_deref())?;
-        let node = ljos_cli::on_disk(&args.node);
-        if let Some(line) = ljos_cli::ticket_node_refusal(&node) {
-            return Err(refused(anyhow::anyhow!(line)));
-        }
-        ljos_cli::require_ticket_to_claim(&node).map_err(refused)?;
-        let text = if args.takeover {
-            ljos_cli::takeover::claim_takeover(&node, &assignee)
-        } else {
-            claim(&node, &assignee)
-        }
-        .map_err(refused)?;
-        ljos_cli::bookkeep::remember_issue(&node);
-        Ok(Json(Said { text, aside: None }))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let assignee = call_assignee("claim", args.assignee.as_deref())?;
+            let node = ljos_cli::on_disk(&args.node);
+            if let Some(line) = ljos_cli::ticket_node_refusal(&node) {
+                return Err(refused(anyhow::anyhow!(line)));
+            }
+            ljos_cli::require_ticket_to_claim(&node).map_err(refused)?;
+            let text = if args.takeover {
+                ljos_cli::takeover::claim_takeover(&node, &assignee)
+            } else {
+                claim(&node, &assignee)
+            }
+            .map_err(refused)?;
+            ljos_cli::bookkeep::remember_issue(&node);
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("claim: {e}"), None))?
     }
 
     #[tool(
@@ -3609,43 +3909,56 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SittingArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let (issue, preface) = if args.items.is_empty() {
-            let issue = args.issue.clone().ok_or_else(|| {
-                refused(anyhow::anyhow!(
-                    "ljos_sitting: pass the issue, or plan and items"
-                ))
-            })?;
-            (issue, String::new())
-        } else {
-            let opened = match (args.plan.as_deref(), args.issue.as_deref()) {
-                (_, Some(issue)) => ljos_cli::plan::add_items(issue, &args.items),
-                (Some(title), None) => ljos_cli::plan::open_plan(None, title, &args.items, false),
-                (None, None) => {
-                    return Err(refused(anyhow::anyhow!(
-                        "ljos_sitting: pass plan and items, or an issue"
-                    )))
+        let cards_dir = self.cards_dir.clone();
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let (issue, preface) = if args.items.is_empty() {
+                let issue = args.issue.clone().ok_or_else(|| {
+                    refused(anyhow::anyhow!(
+                        "ljos_sitting: pass the issue, or plan and items"
+                    ))
+                })?;
+                (issue, String::new())
+            } else {
+                let opened = match (args.plan.as_deref(), args.issue.as_deref()) {
+                    (_, Some(issue)) => {
+                        ljos_cli::plan::add_items_with_mode(issue, &args.items, args.parallel)
+                    }
+                    (Some(title), None) => ljos_cli::plan::open_plan_with_mode(
+                        None,
+                        title,
+                        &args.items,
+                        false,
+                        args.parallel,
+                    ),
+                    (None, None) => {
+                        return Err(refused(anyhow::anyhow!(
+                            "ljos_sitting: pass plan and items, or an issue"
+                        )))
+                    }
                 }
-            }
-            .map_err(|e| refused(anyhow::anyhow!(e)))?;
-            (opened.parent, opened.text)
-        };
-        let sat = sitting_gated(
-            &issue,
-            &call_assignee("sitting", args.assignee.as_deref())?,
-            &self.cards_dir,
-            args.anyway,
-            args.playbook.as_deref(),
-        )
-        .map_err(refused)?;
-        ljos_cli::bookkeep::remember_issue(&issue);
-        Ok(Json(Said {
-            text: format!("{preface}{sat}"),
-            aside: ljos_cli::tool_bound::degraded_line(),
-        }))
+                .map_err(|e| refused(anyhow::anyhow!(e)))?;
+                (opened.parent, opened.text)
+            };
+            let sat = sitting_gated(
+                &issue,
+                &call_assignee("sitting", args.assignee.as_deref())?,
+                &cards_dir,
+                args.anyway,
+                args.playbook.as_deref(),
+            )
+            .map_err(refused)?;
+            ljos_cli::bookkeep::remember_issue(&issue);
+            Ok(Json(Said {
+                text: format!("{preface}{sat}"),
+                aside: ljos_cli::tool_bound::degraded_line(),
+            }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("sitting: {e}"), None))?
     }
 
     #[tool(
-        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`.",
+        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place.",
         annotations(
             title = "Close a sitting",
             read_only_hint = false,
@@ -3658,40 +3971,47 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<FinishSittingArgs>,
     ) -> Result<Json<Said>, McpError> {
-        let issue =
-            ljos_cli::bookkeep::canonical_issue(args.issue.as_deref(), None).ok_or_else(|| {
-                refused(anyhow::anyhow!(
-                    "ljos_finish: pass the issue, or call ljos_start first"
-                ))
-            })?;
-        let assignee = call_assignee("finish", args.assignee.as_deref())?;
-        let mut text = match finish(
-            &issue,
-            args.status.as_deref().unwrap_or("done"),
-            args.lesson.as_deref(),
-            args.outcome.as_deref(),
-            args.new_option,
-            LEARN_BETA,
-            &assignee,
-            args.gen,
-            false,
-            false,
-            TOOL_WIDTH,
-        ) {
-            Ok(text) => text,
-            Err(err) => {
-                let mut text = format!("{err:#}");
-                if !text.ends_with('\n') {
-                    text.push('\n');
+        // MCP `ljos_finish` keeps its per-call `tool_bound` deadline and
+        // deliberately leaves the CLI-only process-global `call_deadline::mark_finish`
+        // unset (see `call_deadline.rs` and `tool_bound.rs`).
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Said>, McpError> {
+            let issue = ljos_cli::bookkeep::canonical_issue(args.issue.as_deref(), None)
+                .ok_or_else(|| {
+                    refused(anyhow::anyhow!(
+                        "ljos_finish: pass the issue, or call ljos_start first"
+                    ))
+                })?;
+            let assignee = call_assignee("finish", args.assignee.as_deref())?;
+            let mut text = match finish(
+                &issue,
+                args.status.as_deref().unwrap_or("done"),
+                args.lesson.as_deref(),
+                args.outcome.as_deref(),
+                args.new_option,
+                LEARN_BETA,
+                &assignee,
+                args.gen,
+                args.close,
+                false,
+                TOOL_WIDTH,
+            ) {
+                Ok(text) => text,
+                Err(err) => {
+                    let mut text = format!("{err:#}");
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&finish_close_line(&issue, &text));
+                    let text = text.trim_end().to_string();
+                    return Err(refused(anyhow::anyhow!(text)));
                 }
-                text.push_str(&finish_close_line(&issue, &text));
-                let text = text.trim_end().to_string();
-                return Err(refused(anyhow::anyhow!(text)));
-            }
-        };
-        text.push_str(&finish_close_line(&issue, &text));
-        ljos_cli::bookkeep::note_finished(&issue);
-        Ok(Json(Said { text, aside: None }))
+            };
+            text.push_str(&finish_close_line(&issue, &text));
+            ljos_cli::bookkeep::note_finished(&issue);
+            Ok(Json(Said { text, aside: None }))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("finish: {e}"), None))?
     }
 
     #[tool(
@@ -4132,17 +4452,21 @@ impl LjosServer {
         annotations(title = "Doctor", read_only_hint = true, open_world_hint = false)
     )]
     async fn ljos_doctor(&self) -> Result<Json<Rows<HabitatRow>>, McpError> {
-        Ok(as_rows(
-            doctor()
-                .into_iter()
-                .map(|h| HabitatRow {
-                    name: h.name.to_string(),
-                    optional: doctor_word(&h) == "info",
-                    state: mcp_doctor_state(h.name, h.state),
-                    ok: h.ok,
-                })
-                .collect(),
-        ))
+        ljos_cli::tool_bound::blocking(move || -> Result<Json<Rows<HabitatRow>>, McpError> {
+            Ok(as_rows(
+                doctor()
+                    .into_iter()
+                    .map(|h| HabitatRow {
+                        name: h.name.to_string(),
+                        optional: doctor_word(&h) == "info",
+                        state: mcp_doctor_state(h.name, h.state),
+                        ok: h.ok,
+                    })
+                    .collect(),
+            ))
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("doctor: {e}"), None))?
     }
 
     #[tool(
@@ -4407,7 +4731,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes.",
+        description = "Call this to write to another seat, or to every other member of a group. Pass to or group, the text, interrupt when the next prompt should see it first, and issue when the message is about that vissue issue. A reply later keeps the issue. A seat this pack has never heard from is refused with the seats it knows; pass new_seat to write to one that has not started yet. The id in the answer is what ljos_reply takes. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Send",
             read_only_hint = false,
@@ -4420,6 +4744,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<SendMailArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_send", "message", &args.text)?;
         mail_said(ljos_cli::mail::send(&ljos_cli::mail::Send {
             seat: args.to.as_deref(),
             group: args.group.as_deref(),
@@ -4431,7 +4756,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer is an error, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
+        description = "Call this to see what other seats have sent this seat. The list is unread mail, and each message shown is marked read. Pass all to include mail already read. ljos reply still answers a message after it is read. A pack that does not answer before the command writes is an error that says nothing was written and to call again, not an empty list. A pack that runs out of time is `pack busy, try again`. Receipts on messages this seat sent are listed once, the first time they are shown.",
         annotations(
             title = "Inbox",
             read_only_hint = false,
@@ -4465,7 +4790,7 @@ impl LjosServer {
     }
 
     #[tool(
-        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue.",
+        description = "Call this to answer a message. The reply goes to its sender, keeps the vissue issue the message was about, and carries that message id so the thread stays on the issue. A pack that does not answer before the command writes is an error that says nothing was written and to call again.",
         annotations(
             title = "Reply",
             read_only_hint = false,
@@ -4478,6 +4803,7 @@ impl LjosServer {
         &self,
         Parameters(args): Parameters<ReplyArgs>,
     ) -> Result<Json<Said>, McpError> {
+        empty_mail_text("ljos_reply", "reply", &args.text)?;
         mail_said(ljos_cli::mail::reply(
             &args.id,
             &args.text,
@@ -4646,8 +4972,8 @@ impl LjosServer {
              Prefer `ljos_sitting` for the whole opening and `ljos_finish` for\n\
              the end of the sitting. Completing a session node leaves the\n\
              ticket open, and `ljos_finish` ticks a `checklist` heading with no recorded signoff step done\n\
-             and leaves any other ticket open until a person, or a seat with\n\
-             the owner's grant, runs `ljos finish ID --close`.\n\
+             and leaves any other ticket open until closed with `close: true` or\n\
+             `ljos finish ID --close` once a verified deed and settled consensus are in place.\n\
              \n\
              By hand, in order:\n\
              \n\
@@ -4662,6 +4988,9 @@ impl LjosServer {
                 copies the full body before recall; a panel is refused until one is bound.\n\
              6. `ljos_recall` on the node. What it stands on and what it cited.\n\
              7. `ljos_timeline` the last twelve dated events across the stores.\n\
+                A `deedar` call that does not answer in 2 s adds one line after\n\
+                the rows, naming the stall and how many deeds were left out\n\
+                (not counted in `shown N of M`).\n\
                 The sitting then prints `== reclaim`, before `== claim`: claims\n\
                 quiet longer than the lease go back to ready when their\n\
                 conversation is gone.\n\
@@ -4909,6 +5238,10 @@ struct QueuedCall {
     /// JSON-RPC id the stdio order tests print. HTTP keys on `key`.
     #[cfg_attr(not(test), allow(dead_code))]
     id: RequestId,
+    /// Seat or session lane for this call. Calls on distinct named lanes do
+    /// not serialize against each other; `None` is the shared fallback lane
+    /// for unnamed calls.
+    lane: Option<String>,
     kind: Order,
     /// Permits that still keep this place. It leaves when the last one drops.
     holders: u32,
@@ -4993,7 +5326,46 @@ fn call_queue() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Que
     CALL_QUEUE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn ensure_queued(key: OrderKey, id: RequestId, order: Order) {
+fn order_lane_from_parts(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    if let Some(seat) = arguments
+        .and_then(|args| args.get("seat"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|seat| !seat.is_empty())
+    {
+        return Some(format!("seat:{}", ljos_cli::seat_slug(seat)));
+    }
+    if let Some(meta) = meta {
+        if let Some(session) = session_in_meta(meta).or_else(|| thread_in_meta(meta)) {
+            let trimmed = session.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("sess:{trimmed}"));
+            }
+        }
+    }
+    None
+}
+
+fn order_lane_from_value(value: &serde_json::Value) -> Option<String> {
+    let params = value.get("params")?.as_object()?;
+    let arguments = params
+        .get("arguments")
+        .and_then(serde_json::Value::as_object);
+    let meta = params.get("_meta").and_then(serde_json::Value::as_object);
+    order_lane_from_parts(arguments, meta)
+}
+
+fn lanes_conflict(earlier: Option<&str>, current: Option<&str>) -> bool {
+    match (earlier, current) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn ensure_queued(key: OrderKey, id: RequestId, order: Order, lane: Option<String>) {
     let mut queue = call_queue();
     if queue.iter().any(|call| call.key == key) {
         return;
@@ -5001,6 +5373,7 @@ fn ensure_queued(key: OrderKey, id: RequestId, order: Order) {
     queue.push_back(QueuedCall {
         key,
         id,
+        lane,
         kind: order,
         holders: 0,
     });
@@ -5052,9 +5425,16 @@ fn call_may_run(key: &OrderKey, order: Order) -> bool {
     let Some(pos) = queue.iter().position(|call| &call.key == key) else {
         return false;
     };
+    let lane = queue[pos].lane.as_deref();
     match order {
-        Order::Write => pos == 0,
-        Order::Read => queue.iter().take(pos).all(|call| call.kind == Order::Read),
+        Order::Write => queue
+            .iter()
+            .take(pos)
+            .all(|call| !lanes_conflict(call.lane.as_deref(), lane)),
+        Order::Read => queue
+            .iter()
+            .take(pos)
+            .all(|call| call.kind == Order::Read || !lanes_conflict(call.lane.as_deref(), lane)),
         Order::Free => true,
     }
 }
@@ -5065,12 +5445,18 @@ fn slot_is_queued(slot: u64) -> bool {
 }
 
 /// [`Order::Free`] returns at once. A write or a read waits until
-/// [`call_may_run`] lets it run: a write runs when it reaches the front of
-/// the queue, and a read runs once every call ahead of it is a read. A free
-/// tool does not queue. Dropping the permit releases this holder, and the
-/// row leaves the queue when its last holder drops.
+/// [`call_may_run`] lets it run: a write runs once no earlier conflicting
+/// lane call is ahead of it, and a read runs once every conflicting earlier
+/// call is a read. Distinct named seats/sessions do not block each other.
+/// A free tool does not queue. Dropping the permit releases this holder,
+/// and the row leaves the queue when its last holder drops.
 /// `note_id` records stdio answer order.
-async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) -> OrderPermit {
+async fn acquire_keyed(
+    order: Order,
+    key: OrderKey,
+    note_id: Option<RequestId>,
+    lane: Option<String>,
+) -> OrderPermit {
     if order == Order::Free {
         return OrderPermit { key: None };
     }
@@ -5078,7 +5464,7 @@ async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) 
         OrderKey::Rpc(id) => id.clone(),
         OrderKey::Slot(_) => RequestId::Number(0),
     });
-    ensure_queued(key.clone(), queued_id, order);
+    ensure_queued(key.clone(), queued_id, order, lane);
     if let Some(id) = note_id.as_ref() {
         // The answer has to leave in this same order. The handler lock drops
         // before rmcp writes the bytes, and a fast refusal would otherwise
@@ -5098,12 +5484,12 @@ async fn acquire_keyed(order: Order, key: OrderKey, note_id: Option<RequestId>) 
 }
 
 /// The call waits until [`call_may_run`] lets it run, as [`acquire_keyed`]
-/// does: a write runs when it reaches the front of the queue, and a read
-/// runs once every call ahead of it is a read. The stdio order tests call
-/// this directly.
+/// does: a write runs when it reaches the front of its lane, and a read
+/// runs once every conflicting call ahead of it is a read. The stdio order
+/// tests call this directly.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
-    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone())).await
+    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone()), None).await
 }
 
 /// The integer a JSON number stands for. `1.0` is an integer written as a
@@ -5155,6 +5541,7 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
         return None;
     }
     let id = json_rpc_id(value.get("id")?)?;
+    let lane = order_lane_from_value(&value);
     let slot = NEXT_ORDER.fetch_add(1, Ordering::Relaxed);
     let params = value.get_mut("params")?.as_object_mut()?;
     let meta = params
@@ -5167,7 +5554,7 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
         .insert(ORDER_META.to_string(), serde_json::Value::from(slot));
     let rewritten = serde_json::to_vec(&value).ok()?;
     let key = OrderKey::Slot(slot);
-    ensure_queued(key.clone(), id, order);
+    ensure_queued(key.clone(), id, order, lane);
     Some((rewritten, hold(key)))
 }
 
@@ -5204,7 +5591,8 @@ fn register_inbound_line(line: &[u8]) {
     crate::lifetime::call_read(&id);
     let order = call_order(&call.params.name);
     if order != Order::Free {
-        ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order);
+        let lane = order_lane_from_value(&value);
+        ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order, lane);
         note_ordered_response(&id);
     }
 }
@@ -5323,10 +5711,18 @@ fn finished_call_id(line: &[u8]) -> Option<RequestId> {
 }
 
 fn id_of(value: &serde_json::Value) -> Option<RequestId> {
-    match value.get("id")? {
-        serde_json::Value::Number(number) => number.as_i64().map(RequestId::Number),
-        serde_json::Value::String(text) => Some(RequestId::String(text.clone().into())),
-        _ => None,
+    // `1.0` is the same id `json_rpc_id` queued. `as_i64` misses it, and
+    // the answer then never leaves `held`, so every later ordered response
+    // stays buffered for the life of the session.
+    json_rpc_id(value.get("id")?)
+}
+
+/// Drop a buffer a large line left behind once the bytes are gone.
+/// A session lives for days; the capacity of one big answer would too.
+fn reclaim(buf: &mut Vec<u8>) {
+    const KEEP: usize = 8 * 1024;
+    if buf.capacity() > KEEP && buf.len() <= KEEP / 4 {
+        buf.shrink_to(KEEP);
     }
 }
 
@@ -5360,6 +5756,7 @@ impl OutState {
             }
             self.outgoing.extend_from_slice(&line);
         }
+        reclaim(&mut self.pending);
     }
 
     /// Write every held answer whose earlier ordered calls are already out.
@@ -5383,6 +5780,7 @@ fn drive_out<W: tokio::io::AsyncWrite>(
 ) -> std::task::Poll<std::io::Result<()>> {
     loop {
         if state.outgoing.is_empty() {
+            reclaim(&mut state.outgoing);
             return std::task::Poll::Ready(Ok(()));
         }
         match inner.as_mut().poll_write(cx, &state.outgoing) {
@@ -5499,10 +5897,20 @@ pub struct InboundOrder<R> {
     settle: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     /// Bytes read and not yet a full line.
     raw: Vec<u8>,
+    /// A line already over [`LINE_CAP`]. Further bytes are dropped until
+    /// the newline, so one client cannot pin the session's memory.
+    discarding: bool,
+    /// Reused read buffer. A fresh `Vec` on every poll kept the allocator
+    /// on the stdin path of every call.
+    scratch: Vec<u8>,
     /// Lines to hand to rmcp, after a bad line has been replaced.
     deliver: std::collections::VecDeque<u8>,
     plain_n: u64,
 }
+
+/// One stdio line, matching the HTTP body cap. Past this the line is
+/// refused and the rest of it is discarded.
+const LINE_CAP: usize = 4 * 1024 * 1024;
 
 impl<R> InboundOrder<R> {
     pub fn new(inner: R) -> Self {
@@ -5512,6 +5920,8 @@ impl<R> InboundOrder<R> {
             ended: false,
             settle: None,
             raw: Vec::new(),
+            discarding: false,
+            scratch: Vec::new(),
             deliver: std::collections::VecDeque::new(),
             plain_n: 0,
         }
@@ -5539,11 +5949,41 @@ impl<R> InboundOrder<R> {
     }
 
     fn take_ready_lines(&mut self) {
-        while let Some(i) = self.raw.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.raw.drain(..=i).collect();
-            line.pop();
-            self.take_line(line);
+        loop {
+            if self.discarding {
+                match self.raw.iter().position(|byte| *byte == b'\n') {
+                    Some(i) => {
+                        self.raw.drain(..=i);
+                        self.discarding = false;
+                    }
+                    None => {
+                        self.raw.clear();
+                        break;
+                    }
+                }
+                continue;
+            }
+            match self.raw.iter().position(|byte| *byte == b'\n') {
+                Some(i) if i > LINE_CAP => {
+                    self.raw.drain(..=i);
+                    self.take_line(b"payload too large".to_vec());
+                }
+                Some(i) => {
+                    let mut line: Vec<u8> = self.raw.drain(..=i).collect();
+                    line.pop();
+                    self.take_line(line);
+                }
+                None => {
+                    if self.raw.len() > LINE_CAP {
+                        self.raw.clear();
+                        self.discarding = true;
+                        self.take_line(b"payload too large".to_vec());
+                    }
+                    break;
+                }
+            }
         }
+        reclaim(&mut self.raw);
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
@@ -5584,29 +6024,36 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InboundOrder<R> {
             if this.ended {
                 break;
             }
-            let mut tmp = vec![0u8; buf.remaining().max(1)];
-            let mut read = tokio::io::ReadBuf::new(&mut tmp);
+            let want = buf.remaining().max(1);
+            if this.scratch.len() < want {
+                this.scratch.resize(want, 0);
+            }
             // A client that has already exited must not discard a read that
             // has completed. Tokio's stdin thread can hold those bytes after
             // the fd itself looks empty. A read that is still blocked, with
             // the write end held open by a launcher, will not finish; that
             // one is the end of input.
-            match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read) {
-                std::task::Poll::Ready(Ok(())) => {
-                    let got = read.filled();
-                    if got.is_empty() {
-                        this.ended = true;
-                        if !this.raw.is_empty() {
-                            let rest = std::mem::take(&mut this.raw);
-                            this.take_line(rest);
-                        }
-                    } else {
-                        this.raw.extend_from_slice(got);
-                        this.take_ready_lines();
+            let read_step = {
+                let mut read = tokio::io::ReadBuf::new(&mut this.scratch[..want]);
+                match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read) {
+                    std::task::Poll::Ready(Ok(())) => Ok(Some(read.filled().len())),
+                    std::task::Poll::Ready(Err(err)) => Err(err),
+                    std::task::Poll::Pending => Ok(None),
+                }
+            };
+            match read_step {
+                Ok(Some(0)) => {
+                    this.ended = true;
+                    if !this.raw.is_empty() {
+                        let rest = std::mem::take(&mut this.raw);
+                        this.take_line(rest);
                     }
                 }
-                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
-                std::task::Poll::Pending => {
+                Ok(Some(n)) => {
+                    this.raw.extend_from_slice(&this.scratch[..n]);
+                    this.take_ready_lines();
+                }
+                Ok(None) => {
                     if !crate::lifetime::closing() {
                         return std::task::Poll::Pending;
                     }
@@ -5616,6 +6063,7 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InboundOrder<R> {
                         this.take_line(rest);
                     }
                 }
+                Err(err) => return std::task::Poll::Ready(Err(err)),
             }
         }
         if crate::lifetime::settled() {
@@ -5751,18 +6199,42 @@ impl ServerHandler for LjosService {
             Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
             _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),
         };
+        let lane = order_lane_from_parts(request.arguments.as_ref(), Some(&context.meta.0));
         let order = call_order(&tool);
         let mut cancel_guard =
             OrderedCancelGuard::new((order != Order::Free).then(|| note_id.clone()).flatten());
+        // `ljos_finish` runs on `spawn_blocking` so it cannot block the Tokio
+        // runtime, while its quiet-graph and ballot-read handlers intentionally
+        // clear a `tool_bound` timeout right at `budget` and perform a short
+        // local wrap-up (unstamping the heading, recording the local-claim line,
+        // or detaching a hanging push). Keep the queue-wait strictly within
+        // `budget`, let every child inside `finish()` enforce the exact
+        // `tool_bound` deadline, and give the outer handler timeout a brief
+        // wrap-up window so that local wrap-up returns instead of being
+        // preempted at `budget + 0ms`.
+        const FINISH_WRAPUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
         let outcome = ljos_cli::tool_bound::scope(&name, async move {
             let budget =
                 ljos_cli::tool_bound::remaining().unwrap_or_else(ljos_cli::tool_bound::budget);
-            let run = async move {
-                let _in_flight = crate::lifetime::call_in_flight(&id);
-                let _order = acquire_keyed(order, key, note_id).await;
-                ServerHandler::call_tool(inner, request, context).await
+            let _in_flight = crate::lifetime::call_in_flight(&id);
+            let Ok(_order) =
+                tokio::time::timeout(budget, acquire_keyed(order, key, note_id, lane)).await
+            else {
+                return Ok(bound_call_error(
+                    &tool,
+                    ljos_cli::tool_bound::timeout_line(),
+                ));
             };
-            match tokio::time::timeout(budget, run).await {
+            let run_budget = ljos_cli::tool_bound::remaining().unwrap_or(std::time::Duration::ZERO);
+            let run_limit = if tool == "ljos_finish" {
+                run_budget.saturating_add(FINISH_WRAPUP_GRACE)
+            } else {
+                run_budget
+            };
+            match tokio::time::timeout(run_limit, ServerHandler::call_tool(inner, request, context))
+                .await
+            {
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(err)) => match ljos_cli::tool_bound::failure() {
                     Some(line) => Ok(bound_call_error(&tool, line)),
@@ -5876,14 +6348,14 @@ impl ServerHandler for LjosServer {
         let set = env_tool_set();
         if std::env::var_os(FORWARDED).is_none()
             && !listed(set.as_deref(), &request.name)
-            && Self::tool_router().get(&request.name).is_some()
+            && tool_known(&request.name)
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(unlisted_line(
                 &request.name,
             ))])
             .into());
         }
-        if Self::tool_router().get(&request.name).is_none() {
+        if !tool_known(&request.name) {
             let missing = request.name.to_string();
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "{missing} is not a tool, so call tools/list for the names this server serves, or run `ljos help`."
@@ -5892,11 +6364,10 @@ impl ServerHandler for LjosServer {
         }
         let mut request = request;
         let name = request.name.to_string();
-        let input_schema = Self::tool_router()
-            .list_all()
-            .into_iter()
+        let input_schema = published_catalog()
+            .iter()
             .find(|tool| tool.name == request.name)
-            .map(|tool| published_input_schema(&tool.name, tool.input_schema.as_ref()));
+            .map(|tool| tool.input_schema.as_ref().clone());
         if let Some(tool_schema) = &input_schema {
             if let Some(arguments) = request.arguments.as_mut() {
                 apply_issue_id_alias(tool_schema, arguments);
@@ -6068,7 +6539,7 @@ impl ServerHandler for LjosServer {
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // `call` borrows the router. A temporary router is dropped at the
         // end of the statement that builds the future, before the call runs.
-        let router = Self::tool_router();
+        let router = tool_router_shared();
         let call = router.call(tcc);
         let seated_call = async move {
             match seat {
@@ -6091,9 +6562,9 @@ impl ServerHandler for LjosServer {
             // here. A success keeps its answer, including a quiet-graph finish
             // whose local-claim line is already written. A ballot read that runs
             // out of time on this server stays that success and appends the
-            // `ljos learn` line. This server passes `close` false, so the
-            // ticket stays open. The quiet-graph arm and that ballot arm
-            // clear the stored failure before the rest of that finish.
+            // `ljos learn` line. When `close` is false, the ticket stays open.
+            // The quiet-graph arm and that ballot arm clear the stored failure
+            // before the rest of that finish.
             let finish_error = name == "ljos_finish"
                 && matches!(
                     &response,
@@ -6122,15 +6593,11 @@ impl ServerHandler for LjosServer {
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         let set = env_tool_set();
-        let mut tools: Vec<Tool> = Self::tool_router()
-            .list_all()
-            .into_iter()
-            .filter(|t| listed(set.as_deref(), &t.name))
+        let tools: Vec<Tool> = published_catalog()
+            .iter()
+            .filter(|tool| listed(set.as_deref(), &tool.name))
+            .cloned()
             .collect();
-        for tool in &mut tools {
-            publish_tool(tool);
-        }
-        listing_order(&mut tools);
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
             tools,
@@ -6143,12 +6610,10 @@ impl ServerHandler for LjosServer {
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
         let set = env_tool_set();
-        let mut tool = Self::tool_router()
-            .get(name)
-            .filter(|_| listed(set.as_deref(), name))
-            .cloned()?;
-        publish_tool(&mut tool);
-        Some(tool)
+        published_catalog()
+            .iter()
+            .find(|tool| tool.name == name && listed(set.as_deref(), name))
+            .cloned()
     }
 
     /// A method this server does not serve. One line names `ljos mcp --help`.
@@ -6264,6 +6729,54 @@ mod tests {
     use rmcp::handler::server::ServerHandler;
 
     #[test]
+    fn the_row_cap_is_read_on_each_call() {
+        let _process = crate::process_lock();
+        let lesson = "k".repeat(500);
+        // SAFETY: this test holds the process environment lock.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "200") };
+        let mut cut = false;
+        let row = capped_row(&lesson, &mut cut);
+        assert!(cut);
+        assert_eq!(row.chars().count(), 203);
+        assert!(row.ends_with("..."));
+        cut = false;
+        // SAFETY: this test holds the process environment lock.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "100000") };
+        let row = capped_row(&lesson, &mut cut);
+        assert!(!cut);
+        assert_eq!(row, lesson);
+    }
+
+    #[test]
+    fn a_row_past_one_hundred_thousand_characters_is_cut_there() {
+        let _process = crate::process_lock();
+        let lesson = "k".repeat(100_001);
+        // SAFETY: the process environment lock is taken for this test.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "999999") };
+        let mut cut = false;
+        let row = capped_row(&lesson, &mut cut);
+        assert!(cut);
+        assert_eq!(row, format!("{}...", "k".repeat(100_000)));
+    }
+
+    #[test]
+    fn a_cut_row_keeps_characters_not_bytes() {
+        let _process = crate::process_lock();
+        // SAFETY: the process environment lock is taken for this test.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "2") };
+        let mut cut = false;
+        let row = capped_row("éééé", &mut cut);
+        assert!(cut);
+        assert_eq!(row, "éé...");
+        // SAFETY: the process environment lock is taken for this test.
+        unsafe { std::env::set_var("LJOS_MCP_ROW_CAP", "3") };
+        cut = false;
+        let row = capped_row("aébX", &mut cut);
+        assert!(cut);
+        assert_eq!(row, "aéb...");
+    }
+
+    #[test]
     fn a_scratch_file_is_private_unique_and_never_left_behind() {
         let _process = crate::process_lock();
         use std::os::unix::fs::PermissionsExt as _;
@@ -6319,18 +6832,24 @@ mod tests {
         );
     }
 
-    /// `close: true` is not a field of this tool. Passing it is an error.
+    /// `close` is accepted on `FinishSittingArgs` and defaults to `false`; unknown fields stay rejected.
     #[test]
-    fn finish_rejects_a_close_field() {
+    fn finish_accepts_close_field_and_defaults_to_false() {
         let _process = crate::process_lock();
+        let closed: FinishSittingArgs =
+            serde_json::from_str(r#"{"issue":"probe-1","close":true}"#).expect("close: true");
+        assert!(closed.close);
+        let default_open: FinishSittingArgs =
+            serde_json::from_str(r#"{"issue":"probe-1"}"#).expect("default close");
+        assert!(!default_open.close);
         let text = match serde_json::from_str::<FinishSittingArgs>(
-            r#"{"issue":"probe-1","close":true}"#,
+            r#"{"issue":"probe-1","bogus":true}"#,
         ) {
             Err(err) => err.to_string(),
-            Ok(_) => panic!("close must not be ignored"),
+            Ok(_) => panic!("unknown field must not be ignored"),
         };
         assert!(
-            text.to_ascii_lowercase().contains("unknown") && text.contains("close"),
+            text.to_ascii_lowercase().contains("unknown") && text.contains("bogus"),
             "{text}"
         );
     }
@@ -6342,12 +6861,19 @@ mod tests {
         let line = finish_close_line("probe-a1b2", open);
         assert_eq!(
             line,
-            "ticket probe-a1b2 was not closed: ljos_finish does not close a ticket\n"
+            "ticket probe-a1b2 was not closed: pass close=true or run `ljos finish probe-a1b2 --close` once a verified deed and settled consensus are in place\n"
         );
         assert!(
             finish_close_line("probe-a1b2", "closed the ticket probe-a1b2 as DONE\n").is_empty()
         );
         assert!(finish_close_line("probe-a1b2", "ticked probe-a1b2\n").is_empty());
+        assert_eq!(
+            finish_close_line(
+                "probe-a1b2",
+                "finish: probe-a1b2 has no cited deed. Nothing was written.\n"
+            ),
+            "ticket probe-a1b2 was not closed: close requirements were not met\n"
+        );
         assert_eq!(
             finish_next_from("ticked probe-a1b2\nnext: day-ef56  pick a default\n"),
             "next: the checklist heading is done; the claim on its parent stays"
@@ -6387,6 +6913,35 @@ mod tests {
         let claimed = "tracker: probe-a1b2 stays claimed by ada\n";
         assert!(finish_close_line("probe-a1b2", claimed).contains("stays claimed"));
         assert!(missing_seat_line("ljos_note").contains("seat"));
+    }
+
+    /// A decision close whose ballots were not read is a refused close.
+    /// The same sentence inside a quoted lesson is not.
+    #[test]
+    fn an_unread_ballot_refusal_is_a_refused_close() {
+        let _process = crate::process_lock();
+        let detail = "finish: the ballots on proj-own were not read. Nothing was closed\n";
+        assert!(finish_refused(detail));
+        assert_eq!(
+            finish_close_line("proj-own", detail),
+            "ticket proj-own was not closed: close requirements were not met\n"
+        );
+        let lesson = "finish: the ballots on proj-own were not read. Nothing was closed";
+        let quoted = format!(
+            "the lesson was not kept: pack refused. \
+             Reword the lesson and keep it with: ljos remember {}\n",
+            ljos_cli::tools::sh_quote(lesson)
+        );
+        assert!(!finish_refused(&quoted), "{quoted}");
+        let close = finish_close_line("proj-own", &quoted);
+        assert!(
+            close.contains("close=true") && close.contains("ljos finish proj-own --close"),
+            "{close}"
+        );
+        assert!(
+            !close.contains("close requirements were not met"),
+            "{close}"
+        );
     }
 
     /// A later `ticked ` line is a quoted lesson. Only the first line, exactly
@@ -6429,7 +6984,7 @@ ticked day-ord2\n";
 day-ord1 is not claimed and stays TODO, so run `ljos sitting day-ord1`.
 the quote doesn't release the claim
 closed the ticket day-ord1 as DONE
-ticket day-ord1 was not closed: ljos_finish does not close a ticket
+ticket day-ord1 was not closed: pass close=true or run `ljos finish day-ord1 --close` once a verified deed and settled consensus are in place
 tracker git: committed chore; push failed: quoted
 push refused
 still running
@@ -6450,7 +7005,7 @@ tracker git: committed chore(issues): probe; push failed: no upstream\n"
         let close = finish_close_line("day-ord1", &failed);
         assert!(close.contains("was not closed"), "{close}");
         assert!(
-            close.contains("ljos_finish does not close a ticket"),
+            close.contains("close=true") && close.contains("ljos finish day-ord1 --close"),
             "{close}"
         );
 
@@ -7213,6 +7768,55 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(as_tool_error(bad).is_err());
     }
 
+    /// An empty message or reply is an error result that names the field.
+    /// It is refused before the pack is asked, so no policy label is kept.
+    #[tokio::test]
+    async fn an_empty_message_is_an_error_result() {
+        let _process = crate::process_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = LjosServer::at(dir.path().to_path_buf());
+        for text in ["", " 	 "] {
+            let sent = server
+                .ljos_send(Parameters(SendMailArgs {
+                    to: Some("bob".to_string()),
+                    text: text.to_string(),
+                    group: None,
+                    interrupt: None,
+                    issue: None,
+                    new_seat: None,
+                }))
+                .await;
+            let replied = server
+                .ljos_reply(Parameters(ReplyArgs {
+                    id: "msg-1".to_string(),
+                    text: text.to_string(),
+                    interrupt: None,
+                }))
+                .await;
+            for (said, line) in [
+                (
+                    sent,
+                    "ljos_send: the text is empty, so pass the message as text",
+                ),
+                (
+                    replied,
+                    "ljos_reply: the text is empty, so pass the reply as text",
+                ),
+            ] {
+                let Err(err) = said else {
+                    panic!("{line:?} was not refused for {text:?}");
+                };
+                assert_eq!(err.message, line);
+                let CallToolResponse::Complete(result) =
+                    as_tool_error(err).expect("an empty text is a result")
+                else {
+                    panic!("an empty text completes the call");
+                };
+                assert_eq!(result.is_error, Some(true), "{line}");
+            }
+        }
+    }
+
     /// The ordered writers are writers and the ordered reads are read-only,
     /// so a read never queues behind a read and nothing else queues.
     #[test]
@@ -7280,6 +7884,131 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         let ids = response_ids_of(&got);
         assert_eq!(ids, vec![9, 10], "{got}");
         clear_call_queue();
+    }
+
+    /// `id: 1.0` is the integer 1. Missing it used to write that answer
+    /// immediately and leave every later ordered answer in `held`.
+    #[test]
+    fn an_integral_float_id_keeps_response_order() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+        note_ordered_response(&RequestId::Number(1));
+        note_ordered_response(&RequestId::Number(2));
+        let later = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":false}}\n";
+        let first = "{\"jsonrpc\":\"2.0\",\"id\":1.0,\"result\":{\"isError\":false}}\n";
+        let mut out = OutboundOrder::new(MemWrite(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            out.write_all(later.as_bytes()).await.unwrap();
+            assert!(
+                out.inner.0.is_empty(),
+                "the later answer must wait for id 1"
+            );
+            out.write_all(first.as_bytes()).await.unwrap();
+            out.flush().await.unwrap();
+        });
+        let got = String::from_utf8(out.inner.0.clone()).unwrap();
+        let first_at = got.find("\"id\":1.0").expect("id 1.0");
+        let later_at = got.find("\"id\":2").expect("id 2");
+        assert!(first_at < later_at, "{got}");
+        assert!(out.state.held.is_empty(), "held answers were not released");
+        clear_call_queue();
+    }
+
+    /// A large line is written and then the session buffer shrinks.
+    #[test]
+    fn a_large_stdio_line_does_not_keep_its_buffer() {
+        let _process = crate::process_lock();
+        let mut big = vec![b'x'; 32 * 1024];
+        big.push(b'\n');
+        let mut out = OutboundOrder::new(MemWrite(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            out.write_all(&big).await.unwrap();
+            out.write_all(b"y\n").await.unwrap();
+            out.flush().await.unwrap();
+        });
+        assert!(
+            out.state.outgoing.capacity() < 16 * 1024,
+            "outgoing kept {}",
+            out.state.outgoing.capacity()
+        );
+        assert!(
+            out.state.pending.capacity() < 16 * 1024,
+            "pending kept {}",
+            out.state.pending.capacity()
+        );
+        assert!(out.inner.0.len() > 32 * 1024);
+    }
+
+    /// A line past the cap is refused and does not stay in the read buffer.
+    #[test]
+    fn a_line_past_the_cap_is_dropped() {
+        let _process = crate::process_lock();
+        let mut raw = vec![b'z'; LINE_CAP + 64];
+        raw.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+        let mut inbound = InboundOrder::new(std::io::Cursor::new(raw));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let got = rt.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut acc = Vec::new();
+            loop {
+                let n = inbound.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(acc).unwrap()
+        });
+        assert!(
+            got.contains("ljos-plain-"),
+            "the oversized line should be one plain request, got {got}"
+        );
+        assert!(
+            got.contains("tools/list"),
+            "the next line should still be delivered, got {got}"
+        );
+        assert!(
+            inbound.raw.capacity() < 16 * 1024,
+            "raw kept {}",
+            inbound.raw.capacity()
+        );
+        assert!(!got.contains('z'));
+    }
+
+    #[test]
+    fn the_tool_catalog_is_built_once_for_every_session() {
+        let _process = crate::process_lock();
+        let first = published_catalog().as_ptr();
+        let second = published_catalog().as_ptr();
+        assert_eq!(first, second);
+        assert!(published_catalog().len() > 10);
+        let core: Vec<&str> = published_catalog()
+            .iter()
+            .filter(|tool| CORE_TOOLS.contains(&tool.name.as_ref()))
+            .map(|tool| tool.name.as_ref())
+            .collect();
+        assert_eq!(core, CORE_TOOLS);
+        let tail = &published_catalog()[published_catalog().len() - PERSONA_TOOLS.len()..];
+        let tail: Vec<&str> = tail.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(tail, PERSONA_TOOLS);
+        assert!(std::ptr::eq(tool_router_shared(), tool_router_shared()));
     }
 
     /// An ordered HTTP `tools/call` whose `_meta` is null takes the place
@@ -7438,6 +8167,52 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         clear_call_queue();
     }
 
+    #[test]
+    fn distinct_seats_do_not_block_each_other_on_call_queue() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+
+        let ada_write = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"ada","text":"one"}}}"#;
+        let bob_read = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"seat":"bob"}}}"#;
+        let bob_write = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"bob","text":"two"}}}"#;
+        let ada_read = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"seat":"ada"}}}"#;
+
+        let p_ada_write = prepare_ordered_body(ada_write).expect("ada write");
+        let p_bob_read = prepare_ordered_body(bob_read).expect("bob read");
+        let p_bob_write = prepare_ordered_body(bob_write).expect("bob write");
+        let p_ada_read = prepare_ordered_body(ada_read).expect("ada read");
+
+        let key_of = |p: &(Vec<u8>, OrderPermit)| p.1.key.clone().expect("slot key");
+        assert!(call_may_run(&key_of(&p_ada_write), Order::Write));
+        assert!(
+            call_may_run(&key_of(&p_bob_read), Order::Read),
+            "bob read must not wait on ada write"
+        );
+        assert!(
+            !call_may_run(&key_of(&p_bob_write), Order::Write),
+            "bob write waits behind bob read"
+        );
+        assert!(
+            !call_may_run(&key_of(&p_ada_read), Order::Read),
+            "ada read waits behind ada write"
+        );
+
+        drop(p_bob_read);
+        assert!(
+            call_may_run(&key_of(&p_bob_write), Order::Write),
+            "bob write runs once bob read clears, even while ada write is active"
+        );
+
+        drop(p_ada_write);
+        assert!(call_may_run(&key_of(&p_ada_read), Order::Read));
+        drop(p_bob_write);
+        drop(p_ada_read);
+        clear_call_queue();
+    }
+
     /// The client writes a search and closes stdin at once. rmcp has the
     /// line but its handler has not run yet; the end of input still waits
     /// for the answer.
@@ -7553,7 +8328,7 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         let tools = LjosServer::tool_router().list_all();
         assert_eq!(
             tools.len(),
-            59,
+            60,
             "{:?}",
             tools.iter().map(|t| &t.name).collect::<Vec<_>>()
         );
@@ -8461,5 +9236,281 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         );
         crate::lifetime::forget_calls();
         clear_call_queue();
+    }
+
+    /// Both filing tools settle `issue_kind` and then pass `--type-checked`,
+    /// so the child does not read the tracker for that type again.
+    #[tokio::test]
+    async fn filing_tools_pass_type_checked_after_the_type_is_settled() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.log");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        ljos_cli::install_executable(
+            &bin.join("ljos"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // SAFETY: the process lock is held, and RestoreEnv puts PATH back.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let filed = server
+            .ljos_file(Parameters(FileArgs {
+                title: "Glaze the pots".to_string(),
+                parent: None,
+                top: true,
+                project: Some("demo".to_string()),
+                kind: Some("Bug".to_string()),
+                tags: None,
+                priority: None,
+                body: None,
+                options: Vec::new(),
+                encrypt: false,
+                scope: None,
+            }))
+            .await;
+        if let Err(err) = filed {
+            panic!("ljos_file: {err}");
+        }
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "title".to_string(),
+            serde_json::Value::String("Sweep the floor".to_string()),
+        );
+        let many = server
+            .ljos_file_from(Parameters(FileFromArgs {
+                rows: vec![row],
+                path: None,
+                project: Some("demo".to_string()),
+                parent: None,
+                kind: Some("Task".to_string()),
+                tags: None,
+                priority: None,
+            }))
+            .await;
+        if let Err(err) = many {
+            panic!("ljos_file_from: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        flag_follows_settled(lines[0], "bug");
+        flag_follows_settled(lines[1], "task");
+    }
+
+    fn flag_follows_settled(line: &str, spelling: &str) {
+        let typed = format!(" -t {spelling}");
+        let at = line.find(&typed);
+        let flag = line.find(" --type-checked");
+        assert!(
+            at.is_some() && flag.is_some() && at < flag,
+            "settled type {spelling:?} is not followed by --type-checked: {line}"
+        );
+    }
+
+    fn file_args(title: &str) -> FileArgs {
+        FileArgs {
+            title: title.to_string(),
+            parent: None,
+            top: false,
+            project: None,
+            kind: None,
+            tags: None,
+            priority: None,
+            body: None,
+            options: Vec::new(),
+            encrypt: false,
+            scope: None,
+        }
+    }
+
+    /// Put a `ljos` on PATH that logs one argument per line and ends each
+    /// call with `call-end`. Returns the log.
+    fn argv_logger(dir: &std::path::Path) -> std::path::PathBuf {
+        let log = dir.join("argv.log");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        ljos_cli::install_executable(
+            &bin.join("ljos"),
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{log}'\n\
+                 echo call-end >> '{log}'\nexit 0\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // SAFETY: the caller holds the process lock and a RestoreEnv for PATH.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+        log
+    }
+
+    /// A value is joined to its flag, so one that starts with a dash is
+    /// not read as a flag of `ljos file`.
+    #[test]
+    fn file_argv_joins_each_value_to_its_flag() {
+        let _process = crate::process_lock();
+        let argv = file_argv(
+            FileArgs {
+                parent: Some("--up".to_string()),
+                project: Some("demo".to_string()),
+                tags: Some("-odd,ok".to_string()),
+                priority: Some("B".to_string()),
+                body: Some("--hello world".to_string()),
+                scope: Some("--wide".to_string()),
+                options: vec!["A".to_string(), "--B".to_string()],
+                ..file_args("t")
+            },
+            Some("bug".to_string()),
+        );
+        assert_eq!(
+            argv,
+            [
+                "file",
+                "--parent=--up",
+                "-p",
+                "demo",
+                "-t",
+                "bug",
+                "--tags=-odd,ok",
+                "--priority=B",
+                "--body=--hello world",
+                "--scope=--wide",
+                "--type-checked",
+                "--options=A,--B",
+                "--",
+                "t"
+            ]
+        );
+    }
+
+    /// The title is the last word, after `--`.
+    #[test]
+    fn file_argv_puts_the_title_after_the_separator() {
+        let _process = crate::process_lock();
+        let argv = file_argv(file_args("--force the deploy"), None);
+        assert_eq!(argv, ["file", "--", "--force the deploy"]);
+        let argv = file_argv(
+            FileArgs {
+                top: true,
+                ..file_args("-x")
+            },
+            None,
+        );
+        assert_eq!(argv, ["file", "--top", "--", "-x"]);
+    }
+
+    /// `ljos_note` runs `ljos note` with the text after `--` and joins
+    /// the long note's file, title and kind to their flags.
+    #[tokio::test]
+    async fn note_tool_hands_dash_words_to_ljos_as_written() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = argv_logger(dir.path());
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let note =
+            |text: &str, file: Option<&str>, title: Option<&str>, kind: Option<&str>| NoteArgs {
+                issue: "demo-a1b2".to_string(),
+                text: text.to_string(),
+                file: file.map(str::to_string),
+                title: title.map(str::to_string),
+                kind: kind.map(str::to_string),
+            };
+        let short = server
+            .ljos_note(Parameters(note(
+                "--tried a longer timeout",
+                None,
+                None,
+                None,
+            )))
+            .await;
+        if let Err(err) = short {
+            panic!("ljos_note: {err}");
+        }
+        let long = server
+            .ljos_note(Parameters(note(
+                "",
+                Some("LAND.md"),
+                Some("--second try"),
+                Some("land"),
+            )))
+            .await;
+        if let Err(err) = long {
+            panic!("ljos_note --file: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "note",
+                "demo-a1b2",
+                "--",
+                "--tried a longer timeout",
+                "call-end",
+                "note",
+                "demo-a1b2",
+                "--file=LAND.md",
+                "--title=--second try",
+                "--kind=land",
+                "call-end"
+            ]
+        );
+    }
+
+    /// `ljos_file_from` joins the parent, the tags and the priority to
+    /// their flags.
+    #[tokio::test]
+    async fn file_from_tool_joins_parent_tags_and_priority() {
+        let _process = crate::process_lock();
+        let _saved = RestoreEnv::new(&["PATH"]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = argv_logger(dir.path());
+        let server = LjosServer::at(dir.path().to_path_buf());
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "title".to_string(),
+            serde_json::Value::String("Sweep the floor".to_string()),
+        );
+        let many = server
+            .ljos_file_from(Parameters(FileFromArgs {
+                rows: vec![row],
+                path: None,
+                project: Some("demo".to_string()),
+                parent: Some("--up".to_string()),
+                kind: None,
+                tags: Some("-odd,ok".to_string()),
+                priority: Some("B".to_string()),
+            }))
+            .await;
+        if let Err(err) = many {
+            panic!("ljos_file_from: {err}");
+        }
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines[..2], ["file", "--from"], "{written}");
+        assert_eq!(
+            lines[3..],
+            [
+                "-p",
+                "demo",
+                "--parent=--up",
+                "--tags=-odd,ok",
+                "--priority=B",
+                "call-end"
+            ],
+            "{written}"
+        );
     }
 }

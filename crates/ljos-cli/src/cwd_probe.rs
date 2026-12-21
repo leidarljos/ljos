@@ -720,12 +720,14 @@ fn command_is_git_hook(args: &[String]) -> bool {
 /// checkout, and `--in-repo` / `LJOS_IN_REPO=1` / `VISSUE_IN_REPO=1`
 /// explicitly walk upward from the working directory to find `.ljos/tickets`
 /// or `.vissue` even when an external `VISSUE_ROOT` is set.
+/// `ljos evidence record` runs its command in the checkout it started in.
 #[must_use]
 fn command_needs_cwd(args: &[String]) -> bool {
     if crate::tracker_place::in_repo_requested() {
         return true;
     }
     let mut cmd = None;
+    let mut verb = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -745,10 +747,12 @@ fn command_needs_cwd(args: &[String]) -> bool {
         }
         if cmd.is_none() {
             cmd = Some(arg);
+        } else if verb.is_none() {
+            verb = Some(arg);
         }
         index += 1;
     }
-    cmd == Some("init")
+    cmd == Some("init") || (cmd == Some("evidence") && verb == Some("record"))
 }
 
 /// Whether `args`, after the program name, already name a project.
@@ -1190,6 +1194,10 @@ mod tests {
         assert!(!command_needs_cwd(&args(&["show", "demo-1"])));
         assert!(!command_needs_cwd(&args(&["file", "-p", "demo", "init"])));
         assert!(!command_needs_cwd(&args(&["show", "--", "--in-repo"])));
+        assert!(command_needs_cwd(&args(&[
+            "evidence", "record", "--", "cargo", "test"
+        ])));
+        assert!(!command_needs_cwd(&args(&["evidence", "ACCESSION"])));
     }
 
     #[test]

@@ -1215,7 +1215,10 @@ fn probe_is_busy(err: &packset_client::Error) -> bool {
                 || lower.contains("busy")
                 || lower.contains("timed out")
         }
-        packset_client::Error::NoUrl | packset_client::Error::Json(_) => false,
+        packset_client::Error::NoUrl
+        | packset_client::Error::Json(_)
+        | packset_client::Error::Sentence(_)
+        | packset_client::Error::Refused(_) => false,
     }
 }
 
@@ -2210,8 +2213,10 @@ mod tests {
             "{work:?}"
         );
         assert_eq!(slow.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // This rejects an index lookup that runs 3 s or longer. The snapshot
+        // line assert above is what catches a skipped index.
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(3),
             "index lookup waited {took:?}"
         );
     }

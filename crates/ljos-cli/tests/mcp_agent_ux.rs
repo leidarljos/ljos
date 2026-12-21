@@ -662,7 +662,7 @@ fn a_labelled_result_does_not_say_to_carry_on() {
     )]
     std::fs::write(
         tracker.path().join("vissue.toml"),
-        "prefix = \"proj\"\nseats = [\"alice\"]\n",
+        "prefix = \"proj\"\nseats = [\"alice\"\n",
     )
     .unwrap();
     let root = tracker.path().to_str().unwrap().to_string();
@@ -725,12 +725,63 @@ fn filing_with_no_project_says_which_argument_to_pass() {
 }
 
 #[test]
+fn filing_with_a_type_it_does_not_know_names_the_types() {
+    let tracker = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.path().join("vissue.toml"), "seats = [\"ada\"]\n").unwrap();
+    let root = tracker.path().to_str().unwrap().to_string();
+    let mut session = Session::open(&[("VISSUE_ROOT", &root), ("VISSUE_NO_ROUTE", "1")]);
+    let said = blocks(&session.call(
+        "ljos_file",
+        serde_json::json!({"title": "a task", "issue_kind": "feat", "seat": "ada"}),
+    ));
+    assert_eq!(
+        said[0],
+        "ljos_file: \"feat\" is not a type, and the closest is feature, so pass issue_kind \"feature\". The types are bug, feature, task, chore, plan and decision.",
+        "{said:?}"
+    );
+}
+
+#[test]
+fn filing_many_with_a_type_it_does_not_know_names_issue_kind() {
+    let tracker = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.path().join("vissue.toml"), "seats = [\"ada\"]\n").unwrap();
+    let root = tracker.path().to_str().unwrap().to_string();
+    // ljos_file_from is outside the core set; this server lists core and file_from.
+    let mut session = Session::open(&[
+        ("VISSUE_ROOT", &root),
+        ("VISSUE_NO_ROUTE", "1"),
+        ("LJOS_MCP_TOOLS", "core,file_from"),
+    ]);
+    let said = blocks(&session.call(
+        "ljos_file_from",
+        serde_json::json!({"rows": [{"title": "a task"}], "issue_kind": "nonsense", "seat": "ada"}),
+    ));
+    assert_eq!(
+        said[0],
+        "ljos_file_from: \"nonsense\" is not a type, so pass issue_kind \"task\". The types are bug, feature, task, chore, plan and decision.",
+        "{said:?}"
+    );
+    assert!(!said[0].contains("ljos file -t"), "{said:?}");
+}
+
+#[test]
 fn the_file_schema_names_the_type_values_and_no_other_client() {
     let mut session = Session::open(&[]);
     let tools = listed_tools(&mut session);
     let props = &tools["ljos_file"]["inputSchema"]["properties"];
     let kind = props["issue_kind"]["description"].as_str().unwrap();
-    assert_eq!(kind, "The type: `bug`, `task`, `feature` or `decision`.");
+    assert_eq!(
+        kind,
+        "The type: `bug`, `feature`, `task`, `chore`, `plan`, `decision`, or one a ticket on the tracker already carries. Case is ignored."
+    );
     assert_eq!(props["priority"]["description"], "`A`, `B` or `C`.");
     let all = serde_json::to_string(&tools).unwrap();
     assert!(!all.contains("OpenHands"), "a schema names another client");
@@ -835,7 +886,7 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
     );
     assert!(
         finish.contains(
-            "A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until a person, or a seat with the owner's grant, runs `ljos finish ID --close`."
+            "A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place."
         ),
         "{finish}"
     );
@@ -1086,5 +1137,46 @@ esac
             .as_str()
             .is_some_and(|s| s.contains("Owner approved pushing probe-1 in chat")),
         "{decision}"
+    );
+}
+
+/// Process-state reader for a prompt that only reads the server text.
+fn process_lock() -> ljos_test_boot::EnvReadGuard {
+    ljos_test_boot::env_read_lock()
+}
+
+/// Step 7 of `start_a_sitting` names the deedar stall after the timeline rows.
+#[test]
+fn the_sitting_prompt_names_the_deedar_stall_under_timeline() {
+    let _process = process_lock();
+    let mut session = Session::open(&[("LJOS_MCP_TOOLS", "all")]);
+    let prompt = session.request(
+        "prompts/get",
+        serde_json::json!({"name": "start_a_sitting", "arguments": {}}),
+    );
+    let text = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    let timeline = text.find("7. `ljos_timeline`").expect("timeline step");
+    let next = text[timeline..]
+        .find("8. `ljos_claim`")
+        .map(|at| timeline + at)
+        .expect("claim step");
+    let step = &text[timeline..next];
+    assert!(
+        step.contains("A `deedar` call that does not answer in 2 s"),
+        "stall wait missing:\n{step}"
+    );
+    assert!(
+        step.contains("adds one line after"),
+        "stall line missing:\n{step}"
+    );
+    assert!(
+        step.contains("naming the stall and how many deeds were left out"),
+        "left-out count missing:\n{step}"
+    );
+    assert!(
+        step.contains("not counted in `shown N of M`"),
+        "shown count missing:\n{step}"
     );
 }

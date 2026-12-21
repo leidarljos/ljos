@@ -60,7 +60,7 @@ clap.workspace = true
 # the tracker is small; the unstable dynamic feature is left off.
 clap_complete = { version = "4.6.11", default-features = false }
 packset-client.workspace = true
-packset-core = "0.18.1"
+packset-core = "0.20.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
@@ -68,6 +68,10 @@ subtle = "2"
 toml.workspace = true
 which.workspace = true
 vissue-core.workspace = true
+wavesched.workspace = true
+rfc9162.workspace = true
+rfc9162-tiles.workspace = true
+rfc9162-log.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 tokio.workspace = true

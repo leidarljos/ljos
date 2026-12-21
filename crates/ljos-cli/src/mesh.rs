@@ -38,8 +38,9 @@ struct Ports {
     store_ro: u16,
     docs_ro: u16,
     drop: u16,
-    /// Local SOCKS5 port in userspace mode when `--socks-port` and
-    /// `LJOS_MESH_SOCKS_PORT` are unset.
+    /// Local SOCKS5 port in userspace mode when neither `--socks-port` nor
+    /// `LJOS_MESH_SOCKS_PORT` gives a port above 0.
+    /// `0` falls through to `1055`.
     socks: u16,
 }
 
@@ -54,9 +55,12 @@ impl Ports {
 const DEFAULT_LOGIN_SERVER: &str = "https://hs.grund.rgoswami.me";
 
 /// The bound on one `up` or `down`, in seconds: the `timeout -k 5 30` the
-/// documented caller wraps a sitting in. `LJOS_MESH_WAIT` sets another.
-/// Each external call in the join uses this same bound.
+/// documented caller wraps a sitting in. `LJOS_MESH_WAIT` sets another,
+/// and it cannot be longer than a day. Each external call in the join
+/// uses this same bound.
 const WAIT_SECS: u64 = 30;
+/// The longest `LJOS_MESH_WAIT`. A larger value used to overflow `Instant`.
+const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// How long a stopped tailscaled has to exit before it is killed: the
 /// `-k 5` of that bound.
 const GRACE: Duration = Duration::from_secs(5);
@@ -174,12 +178,33 @@ impl Fail {
 }
 
 fn call_timeout() -> Duration {
-    let secs = std::env::var("LJOS_MESH_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(WAIT_SECS);
-    Duration::from_secs(secs)
+    Duration::from_secs(mesh_wait_counted(std::env::var("LJOS_MESH_WAIT").ok().as_deref()).value())
+}
+
+/// `LJOS_MESH_WAIT` as seconds, clamped at [`MAX_WAIT_SECS`]. Zero and other
+/// text stay at [`WAIT_SECS`].
+#[must_use]
+pub(crate) fn mesh_wait_counted(raw: Option<&str>) -> crate::Counted {
+    match crate::positive_u64(raw, WAIT_SECS) {
+        crate::Counted::Used(secs) if secs > MAX_WAIT_SECS => {
+            crate::Counted::Clamped(MAX_WAIT_SECS)
+        }
+        other => other,
+    }
+}
+
+/// `now + after`, or the longest wait when the sum would overflow.
+fn deadline_in(after: Duration) -> Instant {
+    Instant::now()
+        .checked_add(after)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_WAIT_SECS))
+}
+
+/// A real socket. A symlink, a regular file, or a missing path is not one,
+/// so a planted name is not treated as tailscaled's socket.
+fn live_socket(socket: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn timed_out(err: &anyhow::Error) -> bool {
@@ -559,7 +584,7 @@ fn daemon_for(
         Ok(child) => child,
         Err(e) => return Err(Fail::step("tailscaled", e)),
     };
-    if let Err(e) = wait_for_socket(socket, Some(&mut child), Instant::now() + call_timeout()) {
+    if let Err(e) = wait_for_socket(socket, Some(&mut child), deadline_in(call_timeout())) {
         reap(Some(child), dir);
         return Err(Fail::step("tailscaled", e));
     }
@@ -607,16 +632,43 @@ fn system_hostname() -> Result<String> {
 }
 
 fn socks_port_of(args: &UpArgs) -> u16 {
-    args.socks_port
-        .filter(|p| *p > 0)
-        .or_else(|| {
-            std::env::var("LJOS_MESH_SOCKS_PORT")
-                .ok()
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .filter(|p| *p > 0)
-        })
-        .or_else(|| load().ok().map(|c| c.ports.socks).filter(|p| *p > 0))
-        .unwrap_or(SOCKS_PORT)
+    if let Some(port) = args.socks_port.filter(|p| *p > 0) {
+        return port;
+    }
+    let raw = std::env::var("LJOS_MESH_SOCKS_PORT").ok();
+    u16::try_from(socks_resolve(raw.as_deref()).value()).unwrap_or(SOCKS_PORT)
+}
+
+/// `LJOS_MESH_SOCKS_PORT`, else a `ports.socks` above zero, else [`SOCKS_PORT`].
+/// Zero and other text are not a port. The file is read only when `raw`
+/// is not a port, which is when [`socks_port_of`] reads it.
+#[must_use]
+pub(crate) fn socks_counted(raw: &str) -> crate::Counted {
+    socks_resolve(Some(raw))
+}
+
+fn socks_resolve(raw: Option<&str>) -> crate::Counted {
+    if raw
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .is_some_and(|port| port > 0)
+    {
+        return socks_from(raw, None);
+    }
+    let file = load().ok().map(|config| config.ports.socks);
+    socks_from(raw, file)
+}
+
+fn socks_from(raw: Option<&str>, file_port: Option<u16>) -> crate::Counted {
+    if let Some(port) = raw
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        return crate::Counted::Used(u64::from(port));
+    }
+    if let Some(port) = file_port.filter(|port| *port > 0) {
+        return crate::Counted::Ignored(u64::from(port));
+    }
+    crate::Counted::Ignored(u64::from(SOCKS_PORT))
 }
 
 fn shields_up_of(args: &UpArgs) -> bool {
@@ -783,17 +835,49 @@ fn fetch(dir: &Path) -> Result<(), Fail> {
 
 fn download(dest: &Path) -> Result<()> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if std::fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("{} is a symlink", dest.display());
+    }
+    let timeout = call_timeout();
+    let deadline = deadline_in(timeout);
+    // One read is not allowed to sit for the whole bound: a trickle of one
+    // byte per read would otherwise run past it. Five seconds is long
+    // enough for a slow link and short enough to notice the deadline.
+    let slice = Duration::from_secs(5).min(timeout);
     let url = format!("https://pkgs.tailscale.com/stable/{}", tarball_name());
-    let agent = ureq::AgentBuilder::new().timeout(call_timeout()).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(slice)
+        .timeout_write(slice)
+        .build();
     let resp = agent.get(&url).call().with_context(|| url.to_string())?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
+        reason = "writes a file that is not a git hook; O_NOFOLLOW refuses a symlink"
     )]
-    let mut file =
-        std::fs::File::create(dest).with_context(|| format!("write {}", dest.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dest)
+        .with_context(|| format!("write {}", dest.display()))?;
     let mut reader = resp.into_reader().take(TARBALL_MAX_BYTES);
-    std::io::copy(&mut reader, &mut file).with_context(|| format!("read {url}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            bail!("did not finish within {} s", timeout.as_secs());
+        }
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read {url}"))?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut file, &buf[..n])
+            .with_context(|| format!("write {}", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -896,7 +980,7 @@ fn run(cmd: Command) -> Result<Output> {
 
 /// `tailscale status --json`, or none when no daemon answers on `socket`.
 fn status_json(tailscale: &Path, socket: &Path) -> Result<Option<Value>> {
-    if !socket.exists() {
+    if !live_socket(socket) {
         return Ok(None);
     }
     let mut cmd = tailscale_cmd(tailscale, socket);
@@ -960,7 +1044,7 @@ fn record(dir: &Path, pid: u32, at: Option<String>) -> Result<()> {
 }
 
 fn wait_for_socket(socket: &Path, mut child: Option<&mut Child>, deadline: Instant) -> Result<()> {
-    while !socket.exists() {
+    while !live_socket(socket) {
         if let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             bail!("exited {status} before it opened its socket");
         }
@@ -1004,8 +1088,26 @@ fn login(
 
 fn reap(child: Option<Child>, dir: &Path) {
     if let Some(mut child) = child {
-        kill_group(child.id(), libc::SIGKILL);
-        let _ = child.wait();
+        let pid = child.id();
+        if !kill_group(pid, libc::SIGKILL) {
+            let _ = child.kill();
+        }
+        let until = Instant::now() + GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= until => {
+                    // SIGKILL did not finish it. A waiter reaps it when it
+                    // does, and this call returns.
+                    let _ = child.kill();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    break;
+                }
+                Ok(None) => std::thread::sleep(POLL),
+            }
+        }
     }
     let _ = std::fs::remove_file(dir.join(PID));
     let _ = std::fs::remove_file(dir.join(SOCKET));
@@ -1086,13 +1188,13 @@ fn down_inner() -> MeshOut {
     let dir = state_dir();
     let socket = dir.join(SOCKET);
     let joined = dir.join(JOINED);
-    if !socket.exists() && !dir.join(PID).exists() && !joined.exists() {
+    if !live_socket(&socket) && !dir.join(PID).exists() && !joined.exists() {
         return MeshOut::ok("mesh down: not on the mesh");
     }
     let hostname = std::fs::read_to_string(&joined).unwrap_or_default();
     let hostname = hostname.trim().to_string();
     let mut errors = Vec::new();
-    if socket.exists() {
+    if live_socket(&socket) {
         match logout_bin(&dir) {
             Some(tailscale) => {
                 let mut cmd = tailscale_cmd(&tailscale, &socket);
@@ -1157,17 +1259,15 @@ fn runtime_dir() -> Option<PathBuf> {
     None
 }
 
-/// `ljos mesh status`: the nodes `tailscale status --json` reports, each
-/// with the tags, addresses and id the daemon gave it, and whether the
-/// command could not read them. A node the JSON marks ephemeral says so.
-/// Nothing here names a particular host. `true` is a missing `tailscale`
-/// or a status call that did not finish. Not being on the mesh is an
-/// answer, so that line is `false`.
-/// The socket [`status_text`] reads: `LJOS_MESH_SOCKET` when set, then the
-/// daemon `ljos mesh up` started, then a managed `leidarljos-mesh` user
-/// service under `XDG_RUNTIME_DIR` (or `/run/user/<uid>` on Linux when
-/// `XDG_RUNTIME_DIR` is unset). `down` never reads this: it only stops
-/// what `up` started in [`state_dir`].
+/// The socket [`status_text`] reads, in order:
+/// `LJOS_MESH_SOCKET` when set and non-empty.
+/// Then the socket of the daemon `ljos mesh up` started when that file
+/// exists.
+/// Then `leidarljos-mesh/tailscaled.sock` under `XDG_RUNTIME_DIR`, or on
+/// Linux under `/run/user/<uid>` when `XDG_RUNTIME_DIR` is unset or empty
+/// and that directory exists, when that socket file exists.
+/// Otherwise the `ljos mesh up` socket path.
+/// `down` never reads this: it only stops what `up` started in [`state_dir`].
 fn status_socket() -> PathBuf {
     if let Some(sock) = std::env::var_os("LJOS_MESH_SOCKET")
         .filter(|s| !s.is_empty())
@@ -1176,18 +1276,24 @@ fn status_socket() -> PathBuf {
         return sock;
     }
     let own = state_dir().join(SOCKET);
-    if own.exists() {
+    if live_socket(&own) {
         return own;
     }
     if let Some(run) = runtime_dir() {
         let managed = run.join("leidarljos-mesh").join(SOCKET);
-        if managed.exists() {
+        if live_socket(&managed) {
             return managed;
         }
     }
     own
 }
 
+/// `ljos mesh status`: the nodes `tailscale status --json` reports, each
+/// with the tags, addresses and id the daemon gave it, and whether the
+/// command could not read them. A node the JSON marks ephemeral says so.
+/// Nothing here names a particular host. `true` is a missing `tailscale`
+/// or a status call that did not finish. Not being on the mesh is an
+/// answer, so that line is `false`.
 #[must_use]
 pub fn status_text() -> (String, bool) {
     let key_env = load().map(|c| c.key_env).unwrap_or_default();
@@ -1208,7 +1314,7 @@ pub fn status_text() -> (String, bool) {
 /// `tailscale status --json` for [`status_text`]. `key_env` is removed from
 /// the child, the same way a join does not hand the key to tailscale.
 fn status_for_text(tailscale: &Path, socket: &Path, key_env: &str) -> Result<Option<Value>> {
-    if !socket.exists() {
+    if !live_socket(socket) {
         return Ok(None);
     }
     let mut cmd = tailscale_cmd(tailscale, socket);
@@ -1420,5 +1526,57 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn an_absurd_mesh_wait_stays_inside_a_day() {
+        let _env = crate::test_env_lock();
+        crate::with_env_mutation(|| unsafe {
+            std::env::set_var("LJOS_MESH_WAIT", u64::MAX.to_string());
+        });
+        let timeout = call_timeout();
+        assert_eq!(timeout, Duration::from_secs(MAX_WAIT_SECS));
+        assert!(deadline_in(timeout) > Instant::now());
+    }
+
+    #[test]
+    fn a_symlink_is_not_a_ready_socket() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture file")]
+        std::fs::write(&target, "x").unwrap();
+        let sock = dir.path().join(SOCKET);
+        #[expect(clippy::disallowed_methods, reason = "creates test fixture symlink")]
+        std::os::unix::fs::symlink(&target, &sock).unwrap();
+        let err = wait_for_socket(&sock, None, Instant::now() + Duration::from_millis(80))
+            .expect_err("a symlink is not the socket");
+        assert!(err.to_string().contains("opened no socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    #[test]
+    fn reap_stops_the_child_and_returns() {
+        let _env_read = crate::test_env_read_lock();
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = Instant::now();
+        reap(Some(child), dir.path());
+        assert!(started.elapsed() < Duration::from_secs(2), "reap waited");
+        let live = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        assert!(!live, "sleep {pid} is still running");
     }
 }

@@ -85,6 +85,12 @@ fn generated(line: &str) -> bool {
 }
 
 fn classify(path: &Path, template: &str) -> Kind {
+    // A symlink is not the env file. Reading it would follow the link and
+    // could treat another file's bytes as a hand edit, then leave the link
+    // in place. Replace the link.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Kind::Missing;
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Kind::Missing,
@@ -164,17 +170,19 @@ fn change_suffix(before: &str, after: &str, template: &str) -> String {
 }
 
 fn write_new(path: &Path, text: &str, template: &str) -> std::io::Result<()> {
+    write_private(path, text)?;
+    write_private(&mark_path(path), template)
+}
+
+/// Replace `path` with `text`, mode 0600.
+/// A crash keeps the previous file. A symlink is replaced, not followed.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     ensure_parent(path)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(path, text)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    return std::fs::write(mark_path(path), template);
+    crate::publish(
+        path,
+        crate::Content::Bytes(text.as_bytes()),
+        crate::Mode::Exactly(0o600),
+    )
 }
 
 /// Write the env file, or leave a hand edit and a file ljos did not write.
@@ -185,14 +193,8 @@ pub(crate) fn install(path: &Path, name: &str, dry: bool) -> crate::Step {
     let verb = if dry { "would leave" } else { "left" };
     match classify(path, &template) {
         Kind::Current => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "writes a file that is not a git hook"
-            )]
             if !dry && read_mark(path).as_deref() != Some(template.as_str()) {
-                if let Err(err) =
-                    ensure_parent(path).and_then(|()| std::fs::write(mark_path(path), &template))
-                {
+                if let Err(err) = write_private(&mark_path(path), &template) {
                     return step(format!("{}: {err}", path.display()), false);
                 }
             }
@@ -403,5 +405,26 @@ mod tests {
             .contains("is current"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(read_mark(&path).as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
+    fn install_replaces_a_symlink_and_keeps_its_target() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example_host.env");
+        let victim = dir.path().join("victim");
+        #[expect(clippy::disallowed_methods, reason = "writes test fixture file")]
+        std::fs::write(&victim, "keep\n").unwrap();
+        #[expect(clippy::disallowed_methods, reason = "creates test fixture symlink")]
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert!(install(&path, "example_host", false)
+            .detail
+            .contains("wrote"));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            crate::seat_env_text("example_host")
+        );
     }
 }
