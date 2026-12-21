@@ -943,6 +943,85 @@ fn a_dated_ljos_search_filters_like_a_warm_search_while_the_encoder_loads() {
     }
 }
 
+/// `status` for the encoder, and `page` for a search dated 2026-01-01.
+/// A search of now gets no hits.
+fn dated_pack(status: &'static str, page: &'static str) -> String {
+    serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            let dated = path.contains("as_of=2026-01-01");
+            let body = if dated { page } else { r#"{"hits":[]}"# };
+            (200, body.to_string())
+        } else if path.starts_with("/v1/status") {
+            (200, status.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
+/// A dated `ljos_search` drops the row that does not bear on the query
+/// and keeps the other three in the order the pack sent them, while the
+/// encoder loads, after it has answered, and after a failed encode. That
+/// order is not a score sort, an id sort either way, or the reverse.
+#[test]
+fn a_dated_ljos_search_keeps_three_kept_rows_in_pack_order() {
+    let page = concat!(
+        r#"{"hits":[{"id":"k2","kind":"lesson","text":"kiln door plan","#,
+        r#""score":0.55,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]},"#,
+        r#"{"id":"w1","kind":"lesson","text":"a tuesday weather report","#,
+        r#""score":0.7,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]},"#,
+        r#"{"id":"k3","kind":"lesson","text":"the kiln cools by dawn","#,
+        r#""score":0.6,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]},"#,
+        r#"{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.9,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let want = [
+        "kiln door plan",
+        "the kiln cools by dawn",
+        "the kiln fires at dusk",
+    ];
+    let loading = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true,"remaining_ms":4000}}"#,
+    );
+    let answered = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":true}}"#,
+    );
+    let failed = concat!(
+        r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+        r#""available":true,"answering":false,"#,
+        r#""error":"the runtime is missing"}}"#,
+    );
+    for (name, url) in [
+        ("cold", dated_pack(loading, page)),
+        ("warm", dated_pack(answered, page)),
+        ("failed", dated_pack(failed, page)),
+    ] {
+        let mut session = Session::open(&[
+            ("PACKSET_URL", &url),
+            ("LJOS_SEARCH_WAIT", "0"),
+            ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+            ("LJOS_SEARCH_BUSY_WAIT", "0"),
+        ]);
+        let search = call(
+            &mut session,
+            2,
+            "ljos_search",
+            serde_json::json!({"query": "kiln", "as_of": "2026-01-01"}),
+        );
+        assert_ne!(search["result"]["isError"], true, "{name}: {search}");
+        let body = &search["result"]["structuredContent"];
+        let mut texts = Vec::new();
+        for row in body["rows"].as_array().into_iter().flatten() {
+            texts.push(row["text"].as_str().unwrap_or(""));
+        }
+        assert_eq!(texts, want, "{name}: {body}");
+    }
+}
+
 #[test]
 fn a_busy_pack_with_a_word_match_is_one_result_line() {
     let url = busy_lesson();
