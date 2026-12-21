@@ -426,6 +426,12 @@ fn a_cold_pack_order_search_drops_the_rows_a_warm_search_drops() {
                 want_weather,
                 "{args:?}: {failed_out}"
             );
+            assert!(
+                failed_err.contains(
+                    "The encoder failed (the runtime is missing), so these rows match words"
+                ),
+                "{args:?}: {failed_err}"
+            );
         }
     }
 }
