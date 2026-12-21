@@ -19,7 +19,11 @@ pub const MENU_QUIT: &str = "Quit the HUD";
 pub fn enabled() -> bool {
     match std::env::var("LJOS_HUD_TRAY") {
         Ok(v) => v.trim() != "0",
-        Err(_) => true,
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            crate::log::error("LJOS_HUD_TRAY: value is not text");
+            true
+        }
     }
 }
 
@@ -117,10 +121,15 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
 
     #[test]
     fn the_menu_toggles_then_quits() {
         let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
         assert_eq!(menu_labels(), [MENU_TOGGLE, MENU_QUIT]);
         assert!(MENU_QUIT.contains("HUD"), "Quit names what it leaves");
     }
@@ -128,6 +137,7 @@ mod tests {
     #[test]
     fn status_notifier_id_is_overlay_app_id() {
         let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
         let src = include_str!("tray.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
         assert!(prod.contains("OVERLAY_APP_ID"));
@@ -136,5 +146,23 @@ mod tests {
             "tray id is the overlay app_id, not the binary name"
         );
         assert_eq!(crate::place::OVERLAY_APP_ID, "me.rgoswami.ljos-hud");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_tray_env_logs_the_variable_and_stays_enabled() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let _guard = crate::env_lock();
+        let raw = OsString::from_vec(vec![0xff]);
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var(crate::log::LOG_ENV);
+            std::env::remove_var(crate::summon::SOCKET_ENV);
+            std::env::set_var("LJOS_HUD_TRAY", &raw);
+        }
+        assert!(enabled());
+        let logged = std::fs::read_to_string(crate::log::path()).unwrap();
+        assert!(logged.contains("LJOS_HUD_TRAY"), "{logged}");
     }
 }

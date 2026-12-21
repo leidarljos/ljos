@@ -171,22 +171,45 @@ pub fn hud_numbers(
     })
 }
 
+/// One `LJOS_HUD_SIZE` or `LJOS_HUD_WATCH_SECS` value.
+///
+/// `raw` is that variable's `OsStr`, or `None` when it is unset.
+/// A blank or whitespace-only value is left out, the same as unset.
+/// Any other text is kept as it was set, including surrounding spaces.
+/// A value that is not text returns one error line naming the variable,
+/// unless `flag` is set.
+/// A set flag suppresses that error.
+fn hud_text(
+    name: &str,
+    raw: Option<&std::ffi::OsStr>,
+    flag: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.to_str() {
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => Ok(Some(value.to_string())),
+        None if flag.is_none() => Err(format!("{name}: value is not text")),
+        None => Ok(None),
+    }
+}
+
 /// `LJOS_HUD_SIZE` and `LJOS_HUD_WATCH_SECS` from the environment.
 ///
-/// A blank or whitespace-only value is left out, the same as unset.
-/// Any other value is kept as it was set, including surrounding spaces.
-/// A value that is not Unicode text is left out, with no error line.
-fn hud_env() -> BTreeMap<String, String> {
+/// See [`hud_text`]. A set size or watch flag wins over that variable.
+fn hud_env(
+    size_flag: Option<&str>,
+    watch_flag: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
-    for name in [SIZE_ENV, WATCH_ENV] {
-        if let Some(value) = std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-        {
+    for (name, flag) in [(SIZE_ENV, size_flag), (WATCH_ENV, watch_flag)] {
+        let raw = std::env::var_os(name);
+        if let Some(value) = hud_text(name, raw.as_deref(), flag)? {
             env.insert(name.to_string(), value);
         }
     }
-    env
+    Ok(env)
 }
 
 /// Parse args and run: summon bounce, detach, or the iced loop.
@@ -200,7 +223,9 @@ pub fn run_cli() -> anyhow::Result<i32> {
 /// A bad window size or watch period prints one line and returns 2 before
 /// a window or a socket is made.
 pub fn run_with(cli: HudCli) -> anyhow::Result<i32> {
-    let numbers = match hud_numbers(cli.size.as_deref(), cli.watch_secs.as_deref(), &hud_env()) {
+    let numbers = match hud_env(cli.size.as_deref(), cli.watch_secs.as_deref())
+        .and_then(|env| hud_numbers(cli.size.as_deref(), cli.watch_secs.as_deref(), &env))
+    {
         Ok(numbers) => numbers,
         Err(line) => {
             ljos_cli::say!("{line}");
@@ -259,6 +284,10 @@ pub(crate) fn run_owner(cli: HudCli, numbers: HudNumbers) -> anyhow::Result<i32>
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
 
     fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -475,11 +504,12 @@ mod tests {
             std::env::set_var(SIZE_ENV, " \t");
             std::env::set_var(WATCH_ENV, "");
         }
-        let numbers = hud_numbers(None, None, &hud_env()).unwrap();
+        let numbers = hud_numbers(None, None, &hud_env(None, None).unwrap()).unwrap();
         assert_eq!(numbers.width, HUD_W);
         assert_eq!(numbers.height, HUD_H);
         assert_eq!(numbers.watch_secs, DEFAULT_WATCH_SECS);
-        let flagged = hud_numbers(Some("900x600"), Some("4"), &hud_env()).unwrap();
+        let flagged =
+            hud_numbers(Some("900x600"), Some("4"), &hud_env(None, None).unwrap()).unwrap();
         assert_eq!(flagged.width, 900.0);
         assert_eq!(flagged.watch_secs, 4);
         let blank_size = hud_numbers(Some(""), None, &BTreeMap::new()).unwrap_err();
@@ -490,7 +520,7 @@ mod tests {
         unsafe {
             std::env::set_var(SIZE_ENV, "nope");
         }
-        let bad = hud_numbers(None, None, &hud_env()).unwrap_err();
+        let bad = hud_numbers(None, None, &hud_env(None, None).unwrap()).unwrap_err();
         assert!(bad.starts_with("LJOS_HUD_SIZE: "), "{bad}");
     }
 
@@ -570,6 +600,81 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, 0);
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var(summon::SOCKET_ENV);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_env_names_the_variable_and_exits_2() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let _guard = crate::env_lock();
+        clear_hud_overrides();
+        let raw = OsString::from_vec(vec![0xff]);
+        for name in [SIZE_ENV, WATCH_ENV] {
+            clear_hud_overrides();
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::env::set_var(name, &raw);
+            }
+            let err = hud_env(None, None).unwrap_err();
+            assert!(err.starts_with(&format!("{name}: ")), "{err}");
+            assert!(err.contains("is not text"), "{err}");
+            let code = run_with(HudCli {
+                foreground: true,
+                ..HudCli::default()
+            })
+            .unwrap();
+            assert_eq!(code, 2);
+        }
+        clear_hud_overrides();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flag_beats_a_non_unicode_variable() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let raw = OsString::from_vec(vec![0xff]);
+        let err = hud_text(SIZE_ENV, Some(raw.as_os_str()), None).unwrap_err();
+        assert!(err.starts_with("LJOS_HUD_SIZE: "), "{err}");
+        assert!(err.contains("is not text"), "{err}");
+        assert!(hud_text(SIZE_ENV, Some(raw.as_os_str()), Some("900x600"))
+            .unwrap()
+            .is_none());
+        let numbers = hud_numbers(Some("900x600"), None, &BTreeMap::new()).unwrap();
+        assert_eq!(numbers.width, 900.0);
+        assert_eq!(numbers.height, 600.0);
+        let watch = OsString::from_vec(vec![0xfe]);
+        let err = hud_text(WATCH_ENV, Some(watch.as_os_str()), None).unwrap_err();
+        assert!(err.starts_with("LJOS_HUD_WATCH_SECS: "), "{err}");
+        assert!(hud_text(WATCH_ENV, Some(watch.as_os_str()), Some("4"))
+            .unwrap()
+            .is_none());
+
+        let _guard = crate::env_lock();
+        clear_hud_overrides();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("none.sock");
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var(SIZE_ENV, &raw);
+            std::env::set_var(WATCH_ENV, &watch);
+            std::env::set_var(summon::SOCKET_ENV, &path);
+        }
+        let code = run_with(HudCli {
+            foreground: true,
+            hide: true,
+            size: Some("900x600".to_string()),
+            watch_secs: Some("4".to_string()),
+            ..HudCli::default()
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+        clear_hud_overrides();
         #[allow(unused_unsafe)]
         unsafe {
             std::env::remove_var(summon::SOCKET_ENV);

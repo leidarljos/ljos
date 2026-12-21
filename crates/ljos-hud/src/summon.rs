@@ -136,17 +136,25 @@ pub fn sanitize_token(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+fn read_env_token() -> Option<String> {
+    match std::env::var("XDG_ACTIVATION_TOKEN") {
+        Ok(raw) => Some(raw),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            crate::log::error("XDG_ACTIVATION_TOKEN: value is not text");
+            None
+        }
+    }
+}
+
 /// Read `XDG_ACTIVATION_TOKEN` without unsetting it.
 pub fn peek_env_token() -> Option<String> {
-    std::env::var("XDG_ACTIVATION_TOKEN")
-        .ok()
-        .as_deref()
-        .and_then(sanitize_token)
+    read_env_token().as_deref().and_then(sanitize_token)
 }
 
 /// Read `XDG_ACTIVATION_TOKEN` and unset it and `DESKTOP_STARTUP_ID`.
 pub fn take_env_token() -> Option<String> {
-    let raw = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let raw = read_env_token();
     #[allow(unused_unsafe)]
     unsafe {
         std::env::remove_var("XDG_ACTIVATION_TOKEN");
@@ -164,19 +172,27 @@ pub fn command_word(action: SummonAction) -> &'static str {
     }
 }
 
+fn env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    match raw.to_str() {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(t))
+            }
+        }
+        None => Some(PathBuf::from(raw)),
+    }
+}
+
 /// Default path: `$XDG_RUNTIME_DIR/ljos/hud.sock`, or the env override.
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(raw) = std::env::var(SOCKET_ENV) {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
-        }
+    if let Some(path) = std::env::var_os(SOCKET_ENV).and_then(env_path) {
+        return path;
     }
-    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        let t = runtime.trim();
-        if !t.is_empty() {
-            return Path::new(t).join("ljos").join("hud.sock");
-        }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").and_then(env_path) {
+        return runtime.join("ljos").join("hud.sock");
     }
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".ljos/run/hud.sock"))
@@ -468,6 +484,10 @@ fn read_action(stream: std::os::unix::net::UnixStream) -> Option<SummonRequest> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
 
     #[test]
     fn parse_command_words() {
@@ -714,5 +734,58 @@ mod tests {
                 token: Some("tok-legacy".into()),
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_socket_and_runtime_dir_paths_are_kept() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut sock_bytes = b"/run/ljos-".to_vec();
+        sock_bytes.push(0xff);
+        sock_bytes.extend_from_slice(b".sock");
+        let sock = OsString::from_vec(sock_bytes);
+        assert_eq!(env_path(sock.clone()), Some(PathBuf::from(&sock)));
+
+        let _guard = crate::env_lock();
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var(SOCKET_ENV, &sock);
+        }
+        assert_eq!(default_socket_path(), PathBuf::from(&sock));
+
+        let mut runtime_bytes = b"/run/user-".to_vec();
+        runtime_bytes.push(0xff);
+        let runtime = OsString::from_vec(runtime_bytes);
+        assert_eq!(env_path(runtime.clone()), Some(PathBuf::from(&runtime)));
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var(SOCKET_ENV);
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        assert_eq!(
+            default_socket_path(),
+            PathBuf::from(&runtime).join("ljos").join("hud.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_activation_token_logs_the_variable() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let _guard = crate::env_lock();
+        let raw = OsString::from_vec(vec![0xff]);
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var(crate::log::LOG_ENV);
+            std::env::remove_var(SOCKET_ENV);
+            std::env::set_var("XDG_ACTIVATION_TOKEN", &raw);
+        }
+        assert_eq!(peek_env_token(), None);
+        assert_eq!(take_env_token(), None);
+        assert!(std::env::var_os("XDG_ACTIVATION_TOKEN").is_none());
+        let logged = std::fs::read_to_string(crate::log::path()).unwrap();
+        assert!(logged.contains("XDG_ACTIVATION_TOKEN"), "{logged}");
     }
 }

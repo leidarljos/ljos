@@ -79,12 +79,21 @@ pub fn place_overlay() -> bool {
 }
 
 fn sway_sock() -> Option<PathBuf> {
-    let raw = std::env::var("SWAYSOCK").ok()?;
-    let t = raw.trim();
-    if t.is_empty() {
-        return None;
+    std::env::var_os("SWAYSOCK").and_then(sock_path)
+}
+
+fn sock_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    match raw.to_str() {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(t))
+            }
+        }
+        None => Some(PathBuf::from(raw)),
     }
-    Some(PathBuf::from(t))
 }
 
 fn escape_quotes(name: &str) -> String {
@@ -185,6 +194,10 @@ use ipc::{ipc_get_outputs, ipc_run};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
 
     #[test]
     fn place_command_names_overlay_app_id() {
@@ -338,5 +351,25 @@ mod tests {
         ));
         assert!(!ipc::command_reply_ok_for_test(b"not-json"));
         assert!(!ipc::command_reply_ok_for_test(b"[]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_swaysock_is_kept() {
+        let _process_read = ljos_test_boot::env_read_lock();
+        let _process = ljos_test_boot::env_lock();
+        let mut bytes = b"/run/sway-".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b".sock");
+        let raw = OsString::from_vec(bytes);
+        assert_eq!(sock_path(raw.clone()), Some(PathBuf::from(&raw)));
+
+        let _lock = crate::env_lock();
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("SWAYSOCK", &raw);
+        }
+        assert_eq!(sway_sock(), Some(PathBuf::from(&raw)));
+        assert!(sway_available());
     }
 }
