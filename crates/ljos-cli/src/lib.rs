@@ -20298,8 +20298,9 @@ pub fn refine_default_hits(hits: &mut Vec<Hit>, query: &str, attempts: bool) {
 /// `ljos_search` use these while the encoder is loading and after it
 /// has answered. A failed encoder's word ranking uses them too, so
 /// that page does not keep a row a warm search drops. A row that does
-/// not bear on `query` is dropped. The pack order of the rows that
-/// remain stands. Returns whether a cross-seat row was dropped.
+/// not bear on `query` is dropped. This seat's rows come before
+/// another seat's, and inside each group the pack order stands.
+/// Returns whether a cross-seat row was dropped.
 pub fn filter_pack_order_hits(
     hits: &mut Vec<Hit>,
     query: &str,
