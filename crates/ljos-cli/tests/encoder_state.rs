@@ -344,12 +344,27 @@ fn a_loading_search_with_rows_says_they_are_word_matches() {
     }
 }
 
-/// `--as-of` and `--rerank` keep the pack order while the encoder loads.
-/// A row that shares no word with the query stays, behind the row that does.
+/// A cold `--as-of` or `--rerank` drops the same rows a warm search drops.
+/// A store about a kiln returns nothing for "a tuesday weather report".
+/// A loading encoder, with or without a reported time left, and a failed
+/// encoder all drop those rows. The loading page is not called a word match.
 #[test]
-fn a_dated_or_reranked_search_keeps_a_row_that_shares_no_query_word() {
-    let embedder = r#"{"available":true,"answering":null,"enabled":true,"remaining_ms":120000}"#;
-    let pack = concat!(
+fn a_cold_pack_order_search_drops_the_rows_a_warm_search_drops() {
+    let loading_left =
+        r#"{"available":true,"answering":null,"enabled":true,"remaining_ms":120000}"#;
+    let loading_bare = r#"{"available":true,"answering":null,"enabled":true}"#;
+    let failed = concat!(
+        r#"{"available":true,"answering":false,"enabled":true,"#,
+        r#""error":"the runtime is missing"}"#,
+    );
+    let warm = r#"{"available":true,"answering":true,"enabled":true}"#;
+    let kiln = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","#,
+        r#""entities":["horizon:standing","seat:travel"],"ballots":2,"of":2}],"#,
+        r#""rank":"fused"}"#,
+    );
+    let mixed = concat!(
         r#"{"hits":["#,
         r#"{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","score":0.8,"#,
         r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
@@ -358,21 +373,60 @@ fn a_dated_or_reranked_search_keeps_a_row_that_shares_no_query_word() {
         r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
         r#""ballots":2,"of":2}],"rank":"fused"}"#,
     );
-    let seat = serve_hits(embedder, pack);
-    let dated = ["search", "--as-of", "2026-01-01", "kiln"];
-    let reranked = ["search", "--rerank", "kiln"];
-    for args in [&dated[..], &reranked[..]] {
-        let (code, stdout, stderr, _) = run(&seat, args);
-        let said = format!("{stdout}{stderr}");
-        assert!(code == 0, "{args:?}: {said}");
-        let first = stdout.find("the kiln fires at dusk");
-        let second = stdout.find("a tuesday weather report");
-        assert!(first.is_some() && second.is_some(), "{args:?}: {said}");
-        assert!(first < second, "{args:?}: {said}");
-        assert!(
-            !stderr.contains("These are word matches"),
-            "{args:?}: {stderr}"
-        );
+    let weather = "a tuesday weather report";
+    let cases = [
+        (kiln, weather, false, false),
+        (mixed, weather, false, true),
+        (mixed, "kiln", true, false),
+    ];
+    for (pack, query, want_kiln, want_weather) in cases {
+        for tail in [
+            vec!["--as-of", "2026-01-01", query],
+            vec!["--rerank", query],
+        ] {
+            let mut args = vec!["search"];
+            args.extend(tail);
+            let warm_seat = serve_hits(warm, pack);
+            let (warm_code, warm_out, warm_err, _) = run(&warm_seat, &args);
+            assert!(warm_code == 0, "{args:?}: {warm_out}{warm_err}");
+            assert_eq!(
+                warm_out.contains("the kiln fires at dusk"),
+                want_kiln,
+                "{args:?}: {warm_out}"
+            );
+            // The empty page quotes the query, so the weather sentence is
+            // not enough. The stored id is only on the row.
+            assert_eq!(
+                warm_out.contains("id k2"),
+                want_weather,
+                "{args:?}: {warm_out}"
+            );
+            for cold in [loading_left, loading_bare] {
+                let cold_seat = serve_hits(cold, pack);
+                let (cold_code, cold_out, cold_err, _) = run(&cold_seat, &args);
+                assert!(cold_code == 0, "{args:?}: {cold_out}{cold_err}");
+                assert_eq!(cold_out, warm_out, "{args:?} on {cold}");
+                assert_eq!(cold_err, warm_err, "{args:?} on {cold}");
+                assert!(
+                    !cold_err.contains("These are word matches")
+                        && !cold_err.contains("The encoder is loading"),
+                    "{args:?}: {cold_err}"
+                );
+            }
+            let failed_seat = serve_hits(failed, pack);
+            let (failed_code, failed_out, failed_err, _) = run(&failed_seat, &args);
+            assert!(failed_code == 0, "{args:?}: {failed_out}{failed_err}");
+            assert_eq!(
+                failed_out.contains("the kiln fires at dusk"),
+                want_kiln,
+                "{args:?}: {failed_out}"
+            );
+            assert_eq!(
+                failed_out.contains("id k2"),
+                want_weather,
+                "{args:?}: {failed_out}"
+            );
+        }
     }
 }
 

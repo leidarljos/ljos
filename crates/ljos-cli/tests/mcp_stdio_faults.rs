@@ -520,6 +520,45 @@ fn cold_then_failed_pack(page: &'static str) -> String {
     })
 }
 
+/// `answering: false` with the writer's reason, and a fast search.
+fn fast_failed_pack(page: &'static str) -> String {
+    serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            let body = concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                r#""available":true,"answering":false,"#,
+                r#""error":"the runtime is missing"}}"#,
+            );
+            (200, body.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
+/// `answering: true` with no time left, and a fast search.
+fn fast_answered_pack(page: &'static str) -> String {
+    serve_lines(move |path| {
+        if path.starts_with("/v1/search") {
+            (200, page.to_string())
+        } else if path.starts_with("/v1/status") {
+            let body = concat!(
+                r#"{"embedder":{"enabled":true,"binary":"/x/packset-embed","#,
+                r#""available":true,"answering":true}}"#,
+            );
+            (200, body.to_string())
+        } else if path.starts_with("/v1/atoms") {
+            (200, r#"{"atoms":[]}"#.to_string())
+        } else {
+            (200, r#"{"ready":true}"#.to_string())
+        }
+    })
+}
+
 /// `answering: true` beside a positive `remaining_ms`, and a fast search.
 fn fast_loading_pack(page: &'static str) -> String {
     serve_lines(move |path| {
@@ -835,45 +874,73 @@ fn a_second_ljos_search_does_not_name_the_first_calls_failed_encode() {
     );
 }
 
-/// A dated `ljos_search` keeps the pack rows while the encoder loads, as
-/// `ljos search --as-of` does, and does not call them word matches.
+/// A dated `ljos_search` drops the same rows while the encoder loads, and
+/// after a failed encode, as it does once the encoder has answered. A
+/// loading page does not call the rows word matches. A kiln store is empty
+/// for "a tuesday weather report".
 #[test]
-fn a_dated_ljos_search_keeps_its_rows_while_the_encoder_loads() {
-    let words = concat!(
+fn a_dated_ljos_search_filters_like_a_warm_search_while_the_encoder_loads() {
+    let kiln_only = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
+    );
+    let mixed = concat!(
         r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
         r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]},"#,
         r#"{"id":"k2","kind":"lesson","text":"a tuesday weather report","#,
         r#""score":0.7,"ts":"2026-01-01T00:00:00.000Z","entities":["seat:ada"]}]}"#,
     );
-    let url = fast_loading_pack(words);
-    let mut session = Session::open(&[
-        ("PACKSET_URL", &url),
-        ("LJOS_SEARCH_WAIT", "0"),
-        ("LJOS_SEARCH_WARMUP_WAIT", "0"),
-        ("LJOS_SEARCH_BUSY_WAIT", "0"),
-    ]);
-    let search = call(
-        &mut session,
-        2,
-        "ljos_search",
-        serde_json::json!({"query": "kiln", "seat": "ada", "as_of": "2026-01-01"}),
-    );
-    assert_ne!(search["result"]["isError"], true, "{search}");
-    let page = &search["result"]["structuredContent"];
-    let reading = page["reading"].as_str().unwrap_or("");
-    assert!(
-        !reading.contains("word matches") && !reading.contains("encoder is loading"),
-        "{reading}"
-    );
-    let mut texts = Vec::new();
-    for row in page["rows"].as_array().into_iter().flatten() {
-        texts.push(row["text"].as_str().unwrap_or(""));
+    let cases = [
+        (kiln_only, "a tuesday weather report", vec![]),
+        (
+            mixed,
+            "a tuesday weather report",
+            vec!["a tuesday weather report"],
+        ),
+        (mixed, "kiln", vec!["the kiln fires at dusk"]),
+    ];
+    for (page, query, want) in cases {
+        for (name, url) in [
+            ("cold", fast_loading_pack(page)),
+            ("warm", fast_answered_pack(page)),
+            ("failed", fast_failed_pack(page)),
+        ] {
+            let mut session = Session::open(&[
+                ("PACKSET_URL", &url),
+                ("LJOS_SEARCH_WAIT", "0"),
+                ("LJOS_SEARCH_WARMUP_WAIT", "0"),
+                ("LJOS_SEARCH_BUSY_WAIT", "0"),
+            ]);
+            let search = call(
+                &mut session,
+                2,
+                "ljos_search",
+                serde_json::json!({"query": query, "seat": "ada", "as_of": "2026-01-01"}),
+            );
+            assert_ne!(
+                search["result"]["isError"], true,
+                "{name} {query}: {search}"
+            );
+            let body = &search["result"]["structuredContent"];
+            let reading = body["reading"].as_str().unwrap_or("");
+            if name == "failed" {
+                assert!(
+                    reading.contains("The encoder failed"),
+                    "{name} {query}: {reading}"
+                );
+            } else {
+                assert!(
+                    !reading.contains("word matches") && !reading.contains("encoder is loading"),
+                    "{name} {query}: {reading}"
+                );
+            }
+            let mut texts = Vec::new();
+            for row in body["rows"].as_array().into_iter().flatten() {
+                texts.push(row["text"].as_str().unwrap_or(""));
+            }
+            assert_eq!(texts, want, "{name} {query}: {body}");
+        }
     }
-    assert_eq!(
-        texts,
-        vec!["the kiln fires at dusk", "a tuesday weather report"],
-        "{page}"
-    );
 }
 
 #[test]

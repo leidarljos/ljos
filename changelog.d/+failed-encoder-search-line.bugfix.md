@@ -18,10 +18,8 @@ A fast search on that status reports loading on `ljos search`,
 A search that runs out of time then says memory is warming up.
 A reported time left of zero is not a load, and a warm child that
 times out still says memory is busy.
-`ljos search --as-of` and `--rerank` keep the pack order while the
-encoder loads, including a row that shares no query word.
-A dated `ljos_search` does the same, and its reading does not call
-those rows word matches.
+A dated `ljos_search` page does not call its rows word matches while
+the encoder loads.
 An empty `ljos_search` page while the encoder loads names the
 `ljos search` command to rerun, not the MCP server's own command.
 A new `ljos_search` or `ljos_recall` call starts with no failed encode

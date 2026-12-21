@@ -2856,20 +2856,24 @@ impl LjosServer {
                 }
             };
             let lexical = !ljos_cli::carries_cosine(&hits);
-            // The pack's fused order stands, with or without a cosine. A
-            // dated read is the pack as it stood and is not filtered again.
-            if args.as_of.as_deref().is_none_or(|at| at.trim().is_empty()) {
-                refine_default_hits(&mut hits, &args.query, false);
-            }
-            let unrelated = if lexical {
-                false
-            } else {
-                ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
-            };
             let dated = args
                 .as_of
                 .as_deref()
                 .is_some_and(|at| !at.trim().is_empty());
+            // The pack's fused order stands. A dated read uses the same
+            // relevance filters as `ljos search --as-of`, while the
+            // encoder is loading, after it has answered, and when the
+            // last encode failed.
+            let unrelated = if dated {
+                ljos_cli::filter_pack_order_hits(&mut hits, &args.query, false, None)
+            } else {
+                refine_default_hits(&mut hits, &args.query, false);
+                if lexical {
+                    false
+                } else {
+                    ljos_cli::drop_weak_cross_seat(&mut hits, &args.query, false)
+                }
+            };
             let mut reordered = false;
             if project.is_some() && !dated {
                 reordered = ljos_cli::ticket_search::merge(&mut hits, &args.query).reordered();
@@ -2911,14 +2915,13 @@ impl LjosServer {
             // A timed-out search already names warming or busy. Prepending
             // the fast-search loading line would disagree with `ljos search`.
             if !waiting {
-                // A dated read keeps the pack's rows, as `ljos search --as-of`
-                // does. A loading child is not a word ranking there, so the
-                // page is not called word matches.
+                // A dated read uses `ranking_now_for_pack_order` (without
+                // running `order_hits`). A loading child stays semantic, so
+                // the page is not called word matches. An undated loading
+                // page names `ljos search`; a failed page names
+                // `packset stop && packset ensure`.
                 let seen = if dated {
-                    match ljos_cli::ranking_now_for_pack_order() {
-                        ljos_cli::PackOrderRank::KeepRows { .. } => None,
-                        ljos_cli::PackOrderRank::Rank(ranking) => Some(ranking),
-                    }
+                    Some(ljos_cli::ranking_now_for_pack_order())
                 } else {
                     ljos_cli::ranking_now()
                 };

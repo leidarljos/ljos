@@ -17272,34 +17272,17 @@ pub fn ranking_now() -> Option<Ranking> {
 /// Ranking for `ljos search --as-of` and `--rerank`.
 ///
 /// Those commands print the pack as it stood, or the cross-encoder's
-/// order. A child that is still loading is no reason to re-score that
-/// page or to drop a row that shares no query word, so the ranking is
-/// semantic and the rows stay. A failed or missing encoder is still a
-/// word ranking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackOrderRank {
-    /// Leave the pack rows in place and print `ranking`.
-    KeepRows {
-        /// Semantic ranking. The page is not a word ranking.
-        ranking: Ranking,
-    },
-    /// Rank the rows with the word path or the fused path.
-    Rank(Ranking),
-}
-
-/// [`ranking_now`] for a search that keeps the pack's own order.
+/// order, and they filter that page the same way while the encoder is
+/// loading as they do once it has answered. The ranking stays semantic
+/// during a load, so the page is not called a word match. A failed or
+/// missing encoder is still a word ranking, and those searches still
+/// apply [`filter_pack_order_hits`] after the word ranking.
 #[must_use]
-pub fn ranking_now_for_pack_order() -> PackOrderRank {
-    let seen = ranking_now();
-    let loading = seen
-        .as_ref()
-        .is_some_and(|ranking| ranking.reason == ENCODER_LOADING_REASON);
-    if loading {
-        PackOrderRank::KeepRows {
-            ranking: semantic_ranking(),
-        }
-    } else {
-        PackOrderRank::Rank(seen.unwrap_or_else(semantic_ranking))
+pub fn ranking_now_for_pack_order() -> Ranking {
+    match ranking_now() {
+        Some(ranking) if ranking.reason == ENCODER_LOADING_REASON => semantic_ranking(),
+        Some(ranking) => ranking,
+        None => semantic_ranking(),
     }
 }
 
@@ -20307,6 +20290,25 @@ pub fn refine_default_hits(hits: &mut Vec<Hit>, query: &str, attempts: bool) {
     let topics = search_topics(query);
     hits.retain(|hit| !search_skip_kind(hit, attempts) && hit_bears_on(hit, &topics, query));
     prefer_calling_seat(hits);
+}
+
+/// Relevance filters for a pack-order search.
+///
+/// `ljos search --as-of`, `ljos search --rerank`, and a dated
+/// `ljos_search` use these while the encoder is loading and after it
+/// has answered. A failed encoder's word ranking uses them too, so
+/// that page does not keep a row a warm search drops. A row that does
+/// not bear on `query` is dropped. The pack order of the rows that
+/// remain stands. Returns whether a cross-seat row was dropped.
+pub fn filter_pack_order_hits(
+    hits: &mut Vec<Hit>,
+    query: &str,
+    attempts: bool,
+    issue: Option<&str>,
+) -> bool {
+    refine_default_hits(hits, query, attempts);
+    drop_word_floor(hits, query, false);
+    drop_weak_cross_seat_for(hits, query, false, issue)
 }
 
 /// Whether `err` is a pack that refused the connection. The line search
@@ -80907,12 +80909,12 @@ mod tests {
         }
     }
 
-    /// `--as-of` and `--rerank` take a semantic ranking while the encoder
-    /// loads, and they keep the pack rows. Recall still sees the loading
-    /// word ranking. A failed encode stays a word ranking. A warm child
-    /// stays semantic and is ranked the usual way.
+    /// `--as-of` and `--rerank` stay semantic while the encoder loads, so
+    /// the page is filtered like a warm search and is not called a word
+    /// match. Recall still sees the loading word ranking. A failed encode
+    /// stays a word ranking. A warm child stays semantic.
     #[test]
-    fn a_pack_order_search_keeps_rows_while_the_encoder_loads() {
+    fn a_pack_order_search_stays_semantic_while_the_encoder_loads() {
         let _env_read = crate::test_env_read_lock();
         let _env = env_guard();
         clear_forced_ranking();
@@ -80929,37 +80931,68 @@ mod tests {
             let now = ranking_now().expect("status answers");
             assert_eq!(now.mode, "lexical", "{status}");
             assert_eq!(now.reason, ENCODER_LOADING_REASON, "{status}");
-            match ranking_now_for_pack_order() {
-                PackOrderRank::KeepRows { ranking } => {
-                    assert_eq!(ranking.mode, "semantic", "{status}");
-                    assert_eq!(ranking.reason, "", "{status}");
-                }
-                PackOrderRank::Rank(ranking) => {
-                    panic!("a loading child was ranked {ranking:?} for {status}");
-                }
-            }
+            let ranking = ranking_now_for_pack_order();
+            assert_eq!(ranking.mode, "semantic", "{status}");
+            assert_eq!(ranking.reason, "", "{status}");
         }
         let url = slow_search_stub(FAILED_REASON_STATUS, 0);
         cold_pack_env(home.path(), &url);
         clear_forced_ranking();
         clear_encoder_latest();
-        match ranking_now_for_pack_order() {
-            PackOrderRank::Rank(ranking) => {
-                assert_eq!(ranking.mode, "lexical");
-                assert_eq!(ranking.reason, ENCODER_FAILED_REASON);
-            }
-            PackOrderRank::KeepRows { .. } => {
-                panic!("a failed encode left the pack rows unranked");
-            }
-        }
+        let ranking = ranking_now_for_pack_order();
+        assert_eq!(ranking.mode, "lexical");
+        assert_eq!(ranking.reason, ENCODER_FAILED_REASON);
         let url = slow_search_stub(WARM_STATUS, 0);
         cold_pack_env(home.path(), &url);
         clear_forced_ranking();
         clear_encoder_latest();
-        match ranking_now_for_pack_order() {
-            PackOrderRank::Rank(ranking) => assert_eq!(ranking.mode, "semantic"),
-            PackOrderRank::KeepRows { .. } => panic!("a warm child left the pack rows unranked"),
+        assert_eq!(ranking_now_for_pack_order().mode, "semantic");
+    }
+
+    /// The pack-order filter drops a lesson that shares no topic word.
+    /// A kiln query keeps the kiln lesson, a weather query keeps the
+    /// weather lesson, and a kiln-only store is empty for the weather
+    /// query. Another seat's lesson that shares only one topic word of a
+    /// longer query is dropped.
+    #[test]
+    fn a_pack_order_filter_drops_a_row_that_shares_no_topic_word() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let lesson = |id: &str, text: &str, seat: &str| packset_client::Hit {
+            id: Some(id.into()),
+            text: text.into(),
+            score: 80.0,
+            kind: "lesson".into(),
+            ts: None,
+            entities: vec![format!("seat:{seat}")],
+            ballots: Some(2),
+            of: Some(2),
+            rerank_score: None,
+            labels: Vec::new(),
+        };
+        let kiln = "the kiln fires at dusk";
+        let weather = "a tuesday weather report";
+        for (query, kept) in [("kiln", kiln), (weather, weather)] {
+            let mut hits = vec![
+                lesson("k1", kiln, "travel"),
+                lesson("k2", weather, "travel"),
+            ];
+            assert!(
+                !filter_pack_order_hits(&mut hits, query, false, None),
+                "{query}"
+            );
+            let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+            assert_eq!(texts, vec![kept], "{query}");
         }
+        let mut kiln_only = vec![lesson("k1", kiln, "travel")];
+        filter_pack_order_hits(&mut kiln_only, weather, false, None);
+        assert!(kiln_only.is_empty());
+        std::env::set_var("LJOS_SEAT", "travel");
+        let mut foreign = vec![lesson("k1", kiln, "ada")];
+        let dropped =
+            filter_pack_order_hits(&mut foreign, "kiln temperature schedule", false, None);
+        assert!(dropped, "{foreign:?}");
+        assert!(foreign.is_empty(), "{foreign:?}");
     }
 
     /// `ranking_now` reports a fast search against a loading child as

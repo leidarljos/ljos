@@ -1384,7 +1384,9 @@ enum Cmd {
     /// filed on the current ticket's project or a project the query names.
     /// `drop_weak_cross_seat` still applies. On a meaning ranking, a dated
     /// `--as-of` search carries no cosine, so that line does not keep such
-    /// a row. A word ranking skips `drop_weak_cross_seat`. When that floor
+    /// a row. A plain word ranking skips `drop_weak_cross_seat`. After a
+    /// failed or missing encoder, `--as-of` and `--rerank` rank by words
+    /// and still apply it. When that floor
     /// removes every row, the line is `No relevant matches for "QUERY".`
     /// and it names `--min-score 0`.
     /// A busy memory store is asked again for `LJOS_SEARCH_BUSY_WAIT` seconds (2 when unset, `0` does not wait).
@@ -1478,7 +1480,9 @@ enum Cmd {
         /// filed on the current ticket's project or a project the query names.
         /// `drop_weak_cross_seat` still applies. On a meaning ranking, a
         /// dated `--as-of` search carries no cosine, so that line does not
-        /// keep such a row. A word ranking skips `drop_weak_cross_seat`.
+        /// keep such a row. A plain word ranking skips
+        /// `drop_weak_cross_seat`. After a failed or missing encoder,
+        /// `--as-of` and `--rerank` rank by words and still apply it.
         #[arg(
             long,
             value_name = "SCORE",
@@ -9360,9 +9364,8 @@ fn run_command() -> Result<()> {
             // A search of now asks for relevance, so a plain-language task
             // surfaces the lesson that names its concept. A dated search
             // stays the pack as it stood, and `--rerank` keeps the
-            // cross-encoder. While the encoder is loading, those two leave
-            // the rows in that order, including a row that shares no query
-            // word.
+            // cross-encoder. Both drop a row that does not bear on the
+            // query while the encoder is loading and after it has answered.
             let fetched = if dated {
                 packset_search_as_of(&asked, fetch, as_of.as_deref(), rerank)
                     .map(|hits| (hits, None))
@@ -9371,16 +9374,13 @@ fn run_command() -> Result<()> {
             } else {
                 packset_search_as_of(&asked, fetch, None, true).map(|hits| (hits, None))
             };
-            let mut keep_pack_rows = false;
+            let mut pack_order_rows = false;
             let (mut hits, mut ranking) = match fetched {
                 Ok((hits, Some(ranking))) => (hits, ranking),
-                Ok((hits, None)) => match ljos_cli::ranking_now_for_pack_order() {
-                    ljos_cli::PackOrderRank::KeepRows { ranking } => {
-                        keep_pack_rows = true;
-                        (hits, ranking)
-                    }
-                    ljos_cli::PackOrderRank::Rank(ranking) => (hits, ranking),
-                },
+                Ok((hits, None)) => {
+                    pack_order_rows = true;
+                    (hits, ljos_cli::ranking_now_for_pack_order())
+                }
                 // A 401 names `packset` in the command that replaces the
                 // writer. That word is also how a down pack is recognised,
                 // and this refusal is not a down pack: the writer answered.
@@ -9474,27 +9474,31 @@ fn run_command() -> Result<()> {
                 );
             }
             // A word ranking re-scores the rows it was given. The fused
-            // path keeps the pack's order. The tracker page reorders by
-            // coverage after that pack order. A loading encoder on
-            // `--as-of` or `--rerank` does neither: the pack rows stay,
-            // including one that shares no query word.
-            let (mut close_miss, unrelated) = if keep_pack_rows {
-                (None, false)
-            } else if ranking.mode == "lexical" {
+            // path keeps the pack's order and drops a row that does not
+            // bear on the query. `--as-of` and `--rerank` do that while
+            // the encoder is loading and after it has answered. A failed
+            // or missing encoder on those two ranks by words first, then
+            // drops the same rows.
+            let (mut close_miss, unrelated) = if ranking.mode == "lexical" {
                 let missed = match ljos_cli::word_rank::order_hits(&mut hits, &asked, attempts) {
                     ljos_cli::word_rank::WordList::NoClose { suggest } => Some(suggest),
                     ljos_cli::word_rank::WordList::Kept | ljos_cli::word_rank::WordList::None => {
                         None
                     }
                 };
-                (missed, false)
+                let unrelated = pack_order_rows
+                    && ljos_cli::filter_pack_order_hits(
+                        &mut hits,
+                        &asked,
+                        attempts,
+                        sitting.as_deref(),
+                    );
+                (missed, unrelated)
             } else {
-                ljos_cli::refine_default_hits(&mut hits, &asked, attempts);
-                ljos_cli::drop_word_floor(&mut hits, &asked, false);
-                let unrelated = ljos_cli::drop_weak_cross_seat_for(
+                let unrelated = ljos_cli::filter_pack_order_hits(
                     &mut hits,
                     &asked,
-                    false,
+                    attempts,
                     sitting.as_deref(),
                 );
                 (None, unrelated)
