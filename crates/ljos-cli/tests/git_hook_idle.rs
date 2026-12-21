@@ -1,12 +1,12 @@
 //! `ljos git-hook NAME` for a hook ljos does nothing with exits at once,
 //! silent, and a hook it acts on does not send or report the note queue.
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn ljos(home: &std::path::Path, args: &[&str]) -> (std::process::Output, Duration) {
     let started = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+    let out = ljos_cli::program(env!("CARGO_BIN_EXE_ljos"))
+        .expect("ljos is not a writing program")
         .args(args)
         .current_dir(home)
         .env_clear()
