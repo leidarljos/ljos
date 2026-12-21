@@ -2863,9 +2863,11 @@ impl LjosServer {
             // The pack's fused order stands. A dated read uses the same
             // relevance filters as `ljos search --as-of`, while the
             // encoder is loading, after it has answered, and when the
-            // last encode failed.
+            // last encode failed. The current sitting keeps a foreign
+            // row filed on that ticket's project.
             let unrelated = if dated {
-                ljos_cli::filter_pack_order_hits(&mut hits, &args.query, false, None)
+                let sitting = ljos_cli::recorded_sitting();
+                ljos_cli::filter_pack_order_hits(&mut hits, &args.query, false, sitting.as_deref())
             } else {
                 refine_default_hits(&mut hits, &args.query, false);
                 if lexical {

@@ -1022,6 +1022,73 @@ fn a_dated_ljos_search_keeps_three_kept_rows_in_pack_order() {
     }
 }
 
+/// A dated `ljos_search` keeps another seat's row filed on the project of
+/// the sitting this seat holds, as `ljos search --as-of` does. With no
+/// hold, the same row is a weak cross-seat row and is dropped. The
+/// relevance floor is off, so only the cross-seat filter decides.
+#[test]
+fn a_dated_ljos_search_keeps_a_foreign_row_on_the_sittings_project() {
+    let page = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","#,
+        r#""entities":["seat:bob","issue:demo-ab12"]}]}"#,
+    );
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    for held in [true, false] {
+        let run = tempfile::tempdir().unwrap();
+        if held {
+            let dir = run.path().join("ljos");
+            std::fs::create_dir_all(&dir).unwrap();
+            ljos_cli::write_file(
+                dir.join("hold-ada"),
+                format!(
+                    "ada\nada\n{}\n{}\n2026-01-01T00:00:00Z\ndemo-cd34\n-\n",
+                    std::process::id(),
+                    comm.trim()
+                ),
+            )
+            .unwrap();
+        }
+        let runtime = run.path().to_string_lossy().into_owned();
+        for (name, url) in [
+            ("cold", fast_loading_pack(page)),
+            ("warm", fast_answered_pack(page)),
+            ("failed", fast_failed_pack(page)),
+        ] {
+            let mut session = Session::open(&[
+                ("PACKSET_URL", &url),
+                ("XDG_RUNTIME_DIR", &runtime),
+                ("LJOS_SEARCH_BUSY_WAIT", "0"),
+            ]);
+            let search = call(
+                &mut session,
+                2,
+                "ljos_search",
+                serde_json::json!({
+                    "query": "kiln temperature schedule",
+                    "seat": "ada",
+                    "as_of": "2026-01-01",
+                    "min_score": 0,
+                }),
+            );
+            assert_ne!(search["result"]["isError"], true, "{name} {held}: {search}");
+            let body = &search["result"]["structuredContent"];
+            let texts: Vec<&str> = body["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["text"].as_str().unwrap_or(""))
+                .collect();
+            let want: Vec<&str> = if held {
+                vec!["the kiln fires at dusk"]
+            } else {
+                vec![]
+            };
+            assert_eq!(texts, want, "{name} held={held}: {body}");
+        }
+    }
+}
+
 #[test]
 fn a_busy_pack_with_a_word_match_is_one_result_line() {
     let url = busy_lesson();
