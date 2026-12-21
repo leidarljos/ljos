@@ -71656,7 +71656,7 @@ pub fn run_as(bin: &str, args: &[impl AsRef<str>], identity: Option<&str>) -> Re
                 if shared {
                     call_deadline::stop(&line);
                 }
-                bail!(line);
+                return Err(call_deadline::stall_error(line));
             }
             Ok(None) => {
                 call_deadline::note_waiting(&waited, started, &mut noted);
@@ -72367,7 +72367,7 @@ fn output_within(
                 if shared {
                     call_deadline::stop(&line);
                 }
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, line));
+                return Err(call_deadline::stall_io_error(line));
             }
             Ok(None) => {
                 call_deadline::note_waiting(&waited, started, &mut noted);
@@ -72824,25 +72824,8 @@ pub(crate) struct ChildStall {
     pub clock: FiredClock,
 }
 
-/// A deadline or call-cap stop, carried as the error's type.
-///
-/// `Display` is the stall line. A missing `vissue`, and a `vissue` failure
-/// whose text says `timed out`, are not this error.
-#[derive(Debug)]
-struct CallStall {
-    line: String,
-}
-
-impl std::fmt::Display for CallStall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.line)
-    }
-}
-
-impl std::error::Error for CallStall {}
-
 fn stall_error(line: String) -> anyhow::Error {
-    anyhow::Error::new(CallStall { line })
+    call_deadline::stall_error(line)
 }
 
 /// What [`capture_child`] ended as.
@@ -74512,29 +74495,33 @@ pub(crate) fn bounded_output(
         // clock before the child started. `tool_bound_is_spent` reads the
         // bound after the wait. An abort window names the tracker-push
         // wall instead, so a spent tool bound does not eat the allowance.
-        let msg = if abort_left.is_some() {
+        let (msg, is_stall) = if abort_left.is_some() {
             if tool_bound::armed() && !tracker_push_wall_spent_tool_open() {
                 let line = format!("{program} timed out");
                 tool_bound::mark_failed(line.clone());
-                line
+                (line, false)
             } else if wall_left().is_some() || tracker_push_wall_spent_tool_open() {
-                "hook budget spent".to_string()
+                ("hook budget spent".to_string(), false)
             } else {
-                call_deadline::stall_line(&program, &argv, cap)
+                (call_deadline::stall_line(&program, &argv, cap), true)
             }
         } else {
             let tool_spent = tool_spent_at_start || tool_bound_is_spent();
             if tool_spent {
                 let line = format!("{program} timed out");
                 tool_bound::mark_failed(line.clone());
-                line
+                (line, false)
             } else if clock == FiredClock::Spent {
-                "hook budget spent".to_string()
+                ("hook budget spent".to_string(), false)
             } else {
-                call_deadline::stall_line(&program, &argv, cap)
+                (call_deadline::stall_line(&program, &argv, cap), true)
             }
         };
-        std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
+        if is_stall {
+            call_deadline::stall_io_error(msg)
+        } else {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
+        }
     };
     if abort_left.is_none() && wall_left().is_some_and(|left| left.is_zero()) {
         return Err(timed_out());

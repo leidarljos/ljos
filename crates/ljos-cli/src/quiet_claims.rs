@@ -543,16 +543,14 @@ pub fn release_quiet(
     let listed = match crate::run_captured("claimdag", &["list", "--json"]) {
         Ok(said) => said.stdout,
         Err(err) => {
-            let text = format!("{err:#}");
-            if crate::call_deadline::stalled(&text) {
-                bail!(
-                    "{}",
+            if crate::call_deadline::is_stall(&err) {
+                return Err(crate::call_deadline::stall_error(
                     crate::call_deadline::stall_line(
                         "claimdag",
                         &["list", "--json"],
                         crate::call_deadline::timeout(),
-                    )
-                );
+                    ),
+                ));
             }
             bail!("{GRAPH_UNLISTED}");
         }
