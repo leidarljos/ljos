@@ -482,6 +482,35 @@ fn a_loading_search_with_no_rows_says_to_rerun() {
     }
 }
 
+/// An empty page with no encoder names the install command, and does not
+/// say the rows were matched by words.
+#[test]
+fn a_search_with_no_rows_and_no_encoder_names_the_install_command() {
+    let empty = r#"{"hits":[],"rank":"fused"}"#;
+    let cases = [
+        (
+            "not installed",
+            r#"{"available":false,"answering":null,"enabled":true}"#,
+        ),
+        (
+            "not installed with stale availability",
+            r#"{"binary":null,"available":true,"answering":null,"enabled":true}"#,
+        ),
+    ];
+    for (name, embedder) in cases {
+        let seat = serve_hits(embedder, empty);
+        let (code, stdout, stderr, _) = run(&seat, &["search", "kiln"]);
+        assert!(code == 0, "{name}: {stdout}{stderr}");
+        assert!(stdout.contains("Nothing matched"), "{name}: {stdout}");
+        assert_search_line(
+            &stderr,
+            "The encoder is not installed, so run `cargo install --locked packset-embed`.",
+            name,
+        );
+        assert!(!stderr.contains("matched by words"), "{name}: {stderr}");
+    }
+}
+
 fn exe(dir: &std::path::Path, name: &str) {
     ljos_cli::install_executable(&dir.join(name), "#!/bin/sh\nexit 1\n").unwrap();
 }

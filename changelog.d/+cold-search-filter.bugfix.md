@@ -12,8 +12,7 @@ dropping another seat's row, stdout prints
 `packset stop && packset ensure`.
 When it empties that page of this seat's rows, stdout prints the
 ordinary `Nothing matched` page.
-An empty missing-encoder page prints no rank line, and an empty-store
-page names `ljos remember "LESSON"`.
+An empty-store page names `ljos remember "LESSON"`.
 A dated `ljos_search` applies those filters without word ranking
 first.
 Both loading pages stay a semantic ranking, so they are not called

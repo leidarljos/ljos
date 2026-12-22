@@ -205,7 +205,7 @@ fn a_writer_for_another_home_names_the_port_command() {
 }
 
 #[test]
-fn a_search_with_no_shared_word_prints_only_the_no_hits_line() {
+fn a_search_with_no_shared_word_prints_the_no_hits_line_and_the_install_step() {
     let seat = seat(&serve_words());
     let (code, stdout, stderr) = run(&seat, &["search", "which fusion"]);
     let said = format!("{stdout}{stderr}");
@@ -220,9 +220,12 @@ fn a_search_with_no_shared_word_prints_only_the_no_hits_line() {
         "an empty page prints no match-mode line:\n{said}"
     );
     assert!(
-        !stderr.contains("encoder not installed") && !stderr.contains("cargo binstall"),
-        "the encoder install line is not the next command when nothing matched:\n{said}"
+        stderr.contains(
+            "The encoder is not installed, so read https://leidarljos.github.io/ljos/getting-started.html#install or run `ljos doctor`."
+        ),
+        "an empty page with no encoder names the install step:\n{said}"
     );
+    assert!(!stderr.contains("cargo binstall"), "{said}");
 
     let (code, stdout, stderr) = run(&seat, &["search", "lexical default"]);
     let said = format!("{stdout}{stderr}");

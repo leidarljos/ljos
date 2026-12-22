@@ -17318,7 +17318,10 @@ const ENCODER_FAILED_REASON: &str = "encoder failed";
 /// shows rows keeps the install line when the encoder is absent. Rows
 /// shown while the encoder is loading say they are word matches. An empty
 /// page while the encoder is loading or has failed still names that,
-/// because the line is about the encoder and not about a match.
+/// because the line is about the encoder and not about a match. An empty
+/// page with no encoder names the install step: the install command, or
+/// the install page and `ljos doctor` when the only download is fetched
+/// and run.
 #[must_use]
 pub fn search_rank_line(ranking: &Ranking, hits: &[Hit]) -> String {
     search_rank_line_with_rerun(ranking, hits, &current_invocation())
@@ -17330,6 +17333,9 @@ pub fn search_rank_line(ranking: &Ranking, hits: &[Hit]) -> String {
 #[must_use]
 pub fn search_rank_line_with_rerun(ranking: &Ranking, hits: &[Hit], rerun: &str) -> String {
     if hits.is_empty() {
+        if ranking.mode == "lexical" && ranking.reason == "encoder unavailable" {
+            return format!("{}\n", encoder_missing_empty_line());
+        }
         if ranking.mode == "lexical"
             && matches!(
                 ranking.reason,
@@ -17472,9 +17478,11 @@ fn ranking_sentence(ranking: &Ranking, shown: bool, rerun: &str) -> String {
 
 /// The sentence [`ranking_line`] prints, and the `reason` field of `--json`.
 ///
-/// `shown` is whether the page has rows. It changes only a load that has
-/// not failed: rows are word matches, and an empty page names the command
-/// to run again. A failed encode uses one sentence for both.
+/// `shown` is whether the page has rows. For a load that has not failed,
+/// rows are word matches, and an empty page names the command to run
+/// again. A failed encode uses one sentence for both. For
+/// `encoder unavailable`, a page with rows names the word match, and an
+/// empty page names the install step.
 fn lexical_reason(ranking: &Ranking, shown: bool) -> String {
     lexical_reason_with_rerun(ranking, shown, &current_invocation())
 }
@@ -17514,7 +17522,10 @@ fn lexical_reason_with_rerun(ranking: &Ranking, shown: bool, rerun: &str) -> Str
         return encoder_failed_search_line(&why);
     }
     if ranking.reason == "encoder unavailable" {
-        return encoder_missing_search_line();
+        if shown {
+            return encoder_missing_search_line();
+        }
+        return encoder_missing_empty_line();
     }
     if let Some(state) = degraded::State::of_reason(ranking.reason) {
         return degraded_search_line(state);
@@ -17893,6 +17904,23 @@ fn encoder_missing_search_line() -> String {
         );
     }
     format!("matched by words (encoder not installed), so run `{command}`.")
+}
+
+/// The search line for a seat with no encoder when the page has no rows.
+/// The page matched nothing, so the line names the install step and
+/// does not say the rows were matched by words.
+/// The install step is the install command when that command is
+/// `cargo install` or `cargo binstall`.
+/// When the only download is fetched and run, the line names the install
+/// page and `ljos doctor`.
+fn encoder_missing_empty_line() -> String {
+    let command = encoder_install_command();
+    if command.starts_with("curl ") || command.starts_with("wget ") {
+        return format!(
+            "The encoder is not installed, so read {INSTALL_PAGE} or run `ljos doctor`."
+        );
+    }
+    format!("The encoder is not installed, so run `{command}`.")
 }
 
 /// A failure the search can answer with the word ranking. A pack that
@@ -117212,8 +117240,58 @@ lesson, due yesterday, seat ada
         assert_eq!(ranked_ids.len(), 5, "{ranked_ids:?}");
     }
 
-    /// A 0.20 row that does not name the subject is padding. A semantic
-    /// score at the same number stays, and so does a row that names the subject.
+    /// An empty JSON `reason` for a missing encoder names the install step.
+    /// A page with rows keeps the word-match sentence. A recall document
+    /// has no `hits`, so it reads as an empty page.
+    #[test]
+    fn an_empty_missing_encoder_json_reason_names_the_install_step() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let bin = tempfile::tempdir().unwrap();
+        let cargo = bin.path().join("cargo");
+        crate::install_executable(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        unsafe { std::env::set_var("PATH", bin.path()) };
+        let missing = Ranking {
+            mode: "lexical",
+            reason: "encoder unavailable",
+        };
+        assert_eq!(
+            lexical_reason(&missing, false),
+            "The encoder is not installed, so run `cargo install --locked packset-embed`."
+        );
+        assert_eq!(
+            lexical_reason(&missing, true),
+            "matched by words (encoder not installed), so run \
+             `cargo install --locked packset-embed`."
+        );
+        assert!(!lexical_reason(&missing, false).contains("matched by words"));
+        let empty: Value = serde_json::from_str(search_json(&[], Some(&missing)).trim())
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(empty["reason"], lexical_reason(&missing, false), "{empty}");
+        let rows = [Hit {
+            id: Some("oak".into()),
+            text: "Oak Tree on Nov 23 is the morning plan.".into(),
+            score: 0.2,
+            kind: "lesson".into(),
+            ts: None,
+            entities: Vec::new(),
+            ballots: None,
+            of: None,
+            rerank_score: None,
+            labels: Vec::new(),
+        }];
+        let shown: Value = serde_json::from_str(search_json(&rows, Some(&missing)).trim())
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(shown["reason"], lexical_reason(&missing, true), "{shown}");
+        let recall: Value = serde_json::from_str(recall_json("text", Some(&missing)).trim())
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            recall["reason"],
+            lexical_reason(&missing, false),
+            "{recall}"
+        );
+    }
+
     #[test]
     fn a_missing_encoder_names_an_installer_on_path() {
         let _env_read = crate::test_env_read_lock();
@@ -117254,6 +117332,8 @@ lesson, due yesterday, seat ada
         }
     }
 
+    /// A 0.20 row that does not name the subject is padding. A semantic
+    /// score at the same number stays, and so does a row that names the subject.
     #[test]
     fn a_no_subject_floor_is_not_a_search_hit() {
         let _env_read = crate::test_env_read_lock();
@@ -117307,19 +117387,23 @@ lesson, due yesterday, seat ada
         };
         assert_eq!(
             ranking_line(&missing),
-            format!("{}\n", encoder_missing_search_line())
+            format!("{}\n", encoder_missing_empty_line()),
+            "a ranking line with no rows names the install step"
         );
+        assert!(!ranking_line(&missing).contains("matched by words"));
         assert_eq!(
             search_rank_line(&missing, &[]),
-            "",
-            "an empty page does not claim the rows were matched by words"
+            format!("{}\n", encoder_missing_empty_line()),
+            "an empty page names the install step and does not claim a word match"
         );
+        assert!(!search_rank_line(&missing, &[]).contains("matched by words"));
         assert_eq!(
             search_rank_line(
                 &missing,
                 &[hit("oak", "Oak Tree on Nov 23 is the morning plan.", 0.2)]
             ),
-            ranking_line(&missing)
+            format!("{}\n", encoder_missing_search_line()),
+            "a page that shows rows keeps the word-match install sentence"
         );
         let rows = [hit("oak", "Oak Tree on Nov 23 is the morning plan.", 0.2)];
         for (reason, state) in [
