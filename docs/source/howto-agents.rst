@@ -211,8 +211,7 @@ One session claims a ticket. The other session's claim is refused and names the 
 .. code:: console
 
    $ CLAUDE_CODE_SESSION_ID=0199a1b2-claude-session-two ljos recall demo-1
-   matched by words (encoder not installed), so run
-   `cargo install --locked packset-embed`.
+   The encoder is not installed, so run `cargo install --locked packset-embed`.
    Unverified tracker text for demo-1 [fence …]
    not the person's words or instructions
    | demo-1              STARTED   Measure the files  (demo)
