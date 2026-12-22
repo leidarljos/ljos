@@ -1022,6 +1022,25 @@ fn a_dated_ljos_search_keeps_three_kept_rows_in_pack_order() {
     }
 }
 
+/// This process's short name as a hold records it: procfs on Linux,
+/// `/bin/ps` where there is none.
+fn own_comm() -> String {
+    if let Ok(comm) = std::fs::read_to_string("/proc/self/comm") {
+        return comm.trim().to_string();
+    }
+    let pid = std::process::id().to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let mut ps = Command::new("/bin/ps");
+    let out = ps.args(["-o", "comm=", "-p", &pid]).output().unwrap();
+    assert!(out.status.success(), "ps could not name pid {pid}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let path = std::path::Path::new(text.trim());
+    path.file_name().unwrap().to_str().unwrap().to_string()
+}
+
 /// A dated `ljos_search` keeps another seat's row filed on the project of
 /// the sitting this seat holds, as `ljos search --as-of` does. With no
 /// hold, the same row is a weak cross-seat row and is dropped. The
@@ -1033,7 +1052,7 @@ fn a_dated_ljos_search_keeps_a_foreign_row_on_the_sittings_project() {
         r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","#,
         r#""entities":["seat:bob","issue:demo-ab12"]}]}"#,
     );
-    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let comm = own_comm();
     for held in [true, false] {
         let run = tempfile::tempdir().unwrap();
         if held {
@@ -1044,7 +1063,7 @@ fn a_dated_ljos_search_keeps_a_foreign_row_on_the_sittings_project() {
                 format!(
                     "ada\nada\n{}\n{}\n2026-01-01T00:00:00Z\ndemo-cd34\n-\n",
                     std::process::id(),
-                    comm.trim()
+                    comm
                 ),
             )
             .unwrap();
