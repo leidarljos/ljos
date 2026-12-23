@@ -221,18 +221,47 @@ pub fn note_seat_write(seat: &str) {
         write_stamp(),
         crate::sync::host()
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(line.as_bytes())
-        });
+    crate::row_file::append(&path, line.as_bytes(), 0o666);
+    crate::row_file::cut(&path, WRITES_CAP as u64, |text| {
+        Some(newest_writes(text, WRITES_CAP / 2))
+    });
+}
+
+/// A write log longer than this is cut to its [`newest_writes`]. Every
+/// command that no earlier rule names a seat for reads the whole log.
+const WRITES_CAP: usize = 1024 * 1024;
+
+/// The newest row of each seat, host and conversation in the write log
+/// `text`, the only one of them [`recent_line`] can pick. When they do not
+/// fit in `room` bytes, the oldest go.
+fn newest_writes(text: &str, room: usize) -> String {
+    let mut newest = std::collections::HashMap::new();
+    for row in text.lines() {
+        let Some((ts, writer)) = row.split_once('\t') else {
+            continue;
+        };
+        let found = (stamp_key(ts), row);
+        let kept = newest.entry(writer).or_insert_with(|| found.clone());
+        if found.0 > kept.0 {
+            *kept = found;
+        }
+    }
+    let mut rows: Vec<(String, &str)> = newest.into_values().collect();
+    rows.sort_unstable();
+    let mut left = room;
+    let fits = rows
+        .iter()
+        .rev()
+        .take_while(|(_, row)| {
+            let next = left.checked_sub(row.len() + 1);
+            left = next.unwrap_or(0);
+            next.is_some()
+        })
+        .count();
+    rows[rows.len() - fits..]
+        .iter()
+        .map(|(_, row)| format!("{row}\n"))
+        .collect()
 }
 
 /// Inputs the six rules read. Tests build this directly.
@@ -749,6 +778,93 @@ mod tests {
             Some("bob")
         );
         assert!(recent_line(log, "box", &["session-three-0003".into()]).is_none());
+    }
+
+    /// Random logs, with stamps that tie: every caller gets the same seat
+    /// from the cut log as from the whole one.
+    #[test]
+    fn a_cut_write_log_names_the_same_seats() {
+        let _env_read = crate::test_env_read_lock();
+        let mut state = 1_u64;
+        let mut roll = |sides: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % sides
+        };
+        let seats = ["alice", "bob", "carol", "cursor-kp9o1rltq2"];
+        let hosts = ["box", "other"];
+        let stamps = ["01Z", "01.000Z", "01.250Z", "02Z", "02.000Z", "03.100Z"];
+        let written = [
+            "",
+            "\tsession-one-0001",
+            "\tsession-two-0002",
+            "\tsession-one-0001\tsession-two-0002",
+        ];
+        let one = "session-one-0001".to_string();
+        let two = "session-two-0002".to_string();
+        let callers = [
+            vec![],
+            vec![one.clone()],
+            vec![two.clone()],
+            vec![one, two],
+            vec!["session-three-0003".into()],
+        ];
+        let mut named = 0;
+        for _ in 0..500 {
+            let log: String = (0..1 + roll(30))
+                .map(|_| {
+                    format!(
+                        "2026-11-11T00:00:{}\t{}\t{}{}\n",
+                        stamps[roll(stamps.len())],
+                        seats[roll(seats.len())],
+                        hosts[roll(hosts.len())],
+                        written[roll(written.len())],
+                    )
+                })
+                .collect();
+            let cut = newest_writes(&log, usize::MAX);
+            for host in hosts {
+                for ids in &callers {
+                    let whole = recent_line(&log, host, ids);
+                    named += usize::from(whole.is_some());
+                    assert_eq!(recent_line(&cut, host, ids), whole, "{host} {ids:?}\n{log}");
+                }
+            }
+        }
+        assert!(named > 500, "{named} of 5000 questions had an answer");
+    }
+
+    #[test]
+    fn a_write_log_past_its_room_loses_the_oldest_conversations() {
+        let _env_read = crate::test_env_read_lock();
+        let row = |second: u32, id: u32| {
+            format!("2026-11-11T00:00:0{second}Z\talice\tbox\tsession-{id:04}\n")
+        };
+        let log = [row(1, 1), row(3, 3), row(2, 2), row(4, 1)].concat();
+        let room = row(1, 1).len() * 2;
+        assert_eq!(newest_writes(&log, room), [row(3, 3), row(4, 1)].concat());
+        assert_eq!(newest_writes(&log, room - 1), row(4, 1));
+        assert_eq!(newest_writes(&log, 0), "");
+    }
+
+    #[test]
+    fn a_seat_write_cuts_a_long_log() {
+        let _env_read = crate::test_env_read_lock();
+        let _guard = crate::test_env_lock();
+        let state = tempfile::tempdir().unwrap();
+        // SAFETY: `test_env_lock` puts the variable back when it drops.
+        unsafe { std::env::set_var("XDG_STATE_HOME", state.path()) };
+        let path = writes_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = "2026-11-11T00:00:00Z\talice\tbox\tsession-one-0001\n";
+        crate::write_file(&path, old.repeat(WRITES_CAP / old.len())).unwrap();
+        note_seat_write("bob");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<&str> = log.lines().collect();
+        assert_eq!(rows.len(), 2, "the log was not cut");
+        assert_eq!(rows[0], old.trim_end());
+        assert!(rows[1].contains("\tbob\t"), "{}", rows[1]);
     }
 
     #[test]

@@ -1851,29 +1851,64 @@ fn mark_broken() {
     }
 }
 
-/// Append `line` to `name` in `dir`. `false` when the directory or the
-/// file cannot be written.
-fn append_record(dir: &Path, name: &str, line: &str) -> bool {
+/// A tool-call record longer than this is cut to its [`first_calls`].
+const CALLS_CAP: u64 = 64 * 1024;
+
+/// What a row of the record says besides its watermark (the session, and
+/// the text from the runner to the cgroup), and the watermark.
+fn call_key(row: &str) -> Option<((&str, &str), u64)> {
+    let mut fields = row.splitn(4, '\t').skip(1);
+    let (sid, at, rest) = (fields.next()?, fields.next()?, fields.next()?);
+    Some(((sid, rest), at.parse().ok()?))
+}
+
+/// The first row of each session, runner, shell and cgroup in `text`.
+///
+/// [`confirm_runner_at`] uses a watermark only to refuse what is not older
+/// than it, so of rows that are otherwise equal the one with the earliest
+/// watermark refuses all that the others would. `None` for a corrupt
+/// record: it stays as it is, and its readers keep refusing.
+fn first_calls(text: &str) -> Option<String> {
+    use std::collections::hash_map::{Entry, HashMap};
+
+    parse_marks(text).ok()?;
+    let mut seen = HashMap::new();
+    let mut rows: Vec<(u64, &str)> = Vec::new();
+    for row in text.lines() {
+        let (key, at) = call_key(row)?;
+        match seen.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(rows.len());
+                rows.push((at, row));
+            }
+            Entry::Occupied(slot) => {
+                let first = &mut rows[*slot.get()];
+                if at < first.0 {
+                    *first = (at, row);
+                }
+            }
+        }
+    }
+    Some(rows.iter().map(|(_, row)| format!("{row}\n")).collect())
+}
+
+/// Keep `line` in the record in `dir`. A row that already refuses all this
+/// one would is enough. `false` when the directory or the file cannot be
+/// written.
+fn record_call(dir: &Path, line: &str) -> bool {
     if !mkdir_private(dir) {
         return false;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    let mut file = match options.open(dir.join(name)) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    use std::io::Write as _;
-    file.write_all(line.as_bytes()).is_ok()
+    let path = dir.join("tool-calls");
+    crate::row_file::cut(&path, CALLS_CAP, first_calls);
+    let known = std::fs::read_to_string(&path).unwrap_or_default();
+    let covered = call_key(line.trim_end()).is_some_and(|(call, at)| {
+        known
+            .lines()
+            .filter_map(call_key)
+            .any(|(have, first)| have == call && first <= at)
+    });
+    covered || crate::row_file::append(&path, line.as_bytes(), 0o600)
 }
 
 fn tool_marks() -> Result<Vec<ToolMark>, String> {
@@ -2000,7 +2035,7 @@ pub fn note_tool_call(runner: &Proc) -> Result<(), String> {
     // is what a reader with a different one opens.
     let wrote = record_dirs()
         .iter()
-        .filter(|dir| append_record(dir, "tool-calls", &line))
+        .filter(|dir| record_call(dir, &line))
         .count();
     if wrote == 0 {
         mark_broken();
@@ -3605,6 +3640,131 @@ mod tests {
         std::fs::write(crate::runtime_dir().join("tool-calls"), "nope\n").unwrap();
         let why = confirm_runner(&old).unwrap_err();
         assert!(why.contains("corrupt"), "{why}");
+    }
+
+    /// Random records, runners and ancestors: the cut record refuses the
+    /// runners the whole one refuses, and no others.
+    #[test]
+    fn a_cut_tool_call_record_decides_as_the_whole_one() {
+        let _env_read = crate::test_env_read_lock();
+        let mut state = 1_u64;
+        let mut roll = |sides: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from(state >> 33).unwrap() % sides
+        };
+        let cgroups = [
+            "0::/\n",
+            "0::/user.slice\n",
+            "0::/user.slice/a.scope\n",
+            "0::/user.slice/b.scope\n",
+        ];
+        let (mut refused, mut shorter) = (0, 0);
+        for _ in 0..5_000 {
+            let text: String = (0..1 + roll(12))
+                .map(|_| {
+                    format!(
+                        "1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                        1 + roll(4),
+                        roll(20),
+                        10 + roll(3),
+                        roll(2),
+                        roll(8) / 7 * 20,
+                        roll(2),
+                        hex::encode(cgroups[roll(4) as usize])
+                    )
+                })
+                .collect();
+            let mut proc = |comm: &str| Proc {
+                pid: 10 + roll(20),
+                start: u64::from(roll(20)),
+                comm: comm.into(),
+            };
+            let runner = proc("node");
+            let mut chain = vec![runner.clone(), proc("bash"), proc("foot")];
+            chain.truncate(1 + roll(3) as usize);
+            if roll(4) > 0 {
+                chain.push(Proc {
+                    pid: 1,
+                    start: 0,
+                    comm: "systemd".into(),
+                });
+            }
+            let here = Here {
+                sid: 1 + roll(6),
+                cgroup: cgroups[roll(4) as usize].into(),
+            };
+            let cut = first_calls(&text).unwrap();
+            shorter += usize::from(cut.len() < text.len());
+            let decide = |text: &str| {
+                confirm_runner_at(&runner, &here, &parse_marks(text).unwrap(), &chain).is_err()
+            };
+            let whole = decide(&text);
+            refused += usize::from(whole);
+            assert_eq!(decide(&cut), whole, "{runner:?} {chain:?}\n{text}");
+        }
+        assert!((500..4_500).contains(&refused), "{refused} of 5000 refused");
+        assert!(shorter > 500, "{shorter} of 5000 records were cut");
+    }
+
+    /// A call that differs from a recorded one only by a later start adds
+    /// nothing. One with an earlier start, or of another runner, does.
+    #[test]
+    fn a_repeated_tool_call_adds_no_row() {
+        let _env_read = crate::test_env_read_lock();
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: `test_env_lock` puts HOME back when it drops.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let opener = |start| Proc {
+            pid: 1,
+            start,
+            comm: "node".into(),
+        };
+        let rows = |dir: &Path| {
+            std::fs::read_to_string(dir.join("tool-calls"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        for (start, count) in [(1, 1), (1, 1), (2, 2), (1, 2)] {
+            note_tool_call(&opener(start)).unwrap();
+            for dir in record_dirs() {
+                assert_eq!(rows(&dir), count, "{}", dir.display());
+            }
+        }
+
+        let dir = home.path().join("other");
+        let row = |at: u64| format!("1\t5\t{at}\t7\t3\t0\t0\t{}\n", hex::encode("0::/\n"));
+        for (at, count) in [(20, 1), (30, 1), (10, 2), (15, 2)] {
+            assert!(record_call(&dir, &row(at)));
+            assert_eq!(rows(&dir), count, "after the call at {at}");
+        }
+    }
+
+    /// A long record is cut by the next call. A corrupt one is not, so its
+    /// readers keep refusing.
+    #[test]
+    fn a_long_tool_call_record_is_cut_unless_it_is_corrupt() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-calls");
+        let row =
+            |sid: u32, at: u64| format!("1\t{sid}\t{at}\t7\t3\t0\t0\t{}\n", hex::encode("0::/\n"));
+        let long: String = (0..4_000).map(|at| row(5, 100 + at)).collect();
+        assert!(long.len() as u64 > CALLS_CAP);
+        crate::write_file(&path, &long).unwrap();
+        assert!(record_call(dir.path(), &row(6, 9)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, row(5, 100) + &row(6, 9));
+
+        let corrupt = format!("{long}nope\n");
+        crate::write_file(&path, &corrupt).unwrap();
+        assert!(record_call(dir.path(), &row(6, 9)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, corrupt + &row(6, 9));
+        assert!(parse_marks(&text).is_err());
     }
 
     /// The hook writes the tool-call record under the `XDG_RUNTIME_DIR` it

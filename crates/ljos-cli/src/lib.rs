@@ -234,6 +234,7 @@ pub mod reap;
 pub mod recall_floor;
 pub mod record;
 pub mod rewrite;
+mod row_file;
 pub mod runner_env;
 pub mod runner_hooks;
 pub mod runner_skills;
