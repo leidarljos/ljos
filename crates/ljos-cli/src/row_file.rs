@@ -30,7 +30,7 @@ pub(crate) fn append(path: &Path, rows: &[u8], mode: u32) -> bool {
         let opened = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .mode(mode)
+            .mode(mode & 0o666)
             .open(path);
         let Ok(mut file) = opened else {
             return false;
