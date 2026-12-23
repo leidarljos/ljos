@@ -737,7 +737,7 @@ fn short_limit_counts_real_events_and_keeps_the_stall() {
     assert_eq!(json["matched"].as_u64(), Some(real as u64), "{json}");
 }
 
-/// The first evidence call spends 1500 ms in setup, answers, and keeps its pipe open.
+/// The first evidence call spends 1850 ms in setup, answers, and keeps its pipe open.
 /// The join then runs past the 2 s wait, so the loop stops before the next deed.
 #[test]
 fn evidence_loop_stops_before_the_next_call() {
@@ -762,7 +762,7 @@ fn evidence_loop_stops_before_the_next_call() {
     );
     issue(root.path(), "sample-stop", "deed-a deed-b");
     let (_bound, _listing) = arm(root.path(), &guard);
-    let _delay = super::delay_setup_for_test(Duration::from_millis(1500));
+    let _delay = super::delay_setup_for_test(Duration::from_millis(1850));
     let started = Instant::now();
     let page = timeline_page(root.path(), "sample-stop", 20);
     let elapsed = started.elapsed();
