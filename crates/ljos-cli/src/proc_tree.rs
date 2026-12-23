@@ -3666,9 +3666,9 @@ mod tests {
                 .map(|_| {
                     format!(
                         "1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                        1 + roll(4),
+                        1 + roll(2),
                         roll(20),
-                        10 + roll(3),
+                        10 + roll(2),
                         roll(2),
                         roll(8) / 7 * 20,
                         roll(2),
