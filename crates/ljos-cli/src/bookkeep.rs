@@ -862,6 +862,7 @@ mod temp_path_tests {
     // Only the reserved default maps to the bare caller.
     #[test]
     fn the_default_sitting_and_a_plain_start_share_one_holder() {
+        let _read = crate::test_env_read_lock();
         let seat = "scope-default";
         let bare = crate::holder_for_session(seat, &crate::seat_conversation_key(seat));
         let tagged = crate::holder_for_session(seat, "explicit-session");
