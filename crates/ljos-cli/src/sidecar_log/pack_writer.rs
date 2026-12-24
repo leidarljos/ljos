@@ -75,6 +75,11 @@ fn trusted(meta: &fs::Metadata, uid: u32) -> bool {
         && (2..=11).contains(&meta.len())
 }
 
+pub(super) fn canonical_pid(payload: &str) -> Option<i32> {
+    let pid = payload.strip_suffix('\n')?.parse::<i32>().ok()?;
+    (pid > 0 && payload == format!("{pid}\n")).then_some(pid)
+}
+
 fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> {
     #[expect(
         clippy::disallowed_methods,
@@ -91,10 +96,7 @@ fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> 
     }
     let mut payload = String::new();
     file.take(12).read_to_string(&mut payload).ok()?;
-    let pid = payload.strip_suffix('\n')?.parse::<i32>().ok()?;
-    if pid <= 0 || payload != format!("{pid}\n") {
-        return None;
-    }
+    let pid = canonical_pid(&payload)?;
     // SAFETY: signal zero tests existence without delivering a signal.
     if unsafe { libc::kill(pid, 0) } == 0 {
         return Some(PackWriter::Present { pid });

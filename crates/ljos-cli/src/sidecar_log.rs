@@ -40,6 +40,7 @@ use rfc9162_log::sidecar::sidecar_keys;
 use rfc9162_log::store::{tiles_keys, Index, MANIFEST_MAGIC};
 use rfc9162_log::{Change, Op, Sidecar};
 use rfc9162_tiles::checkpoint::{self, Checkpoint, Note, Signer, Verifier};
+use rfc9162_tiles::layout::{PUBLISH_LOCK, TREE_STATE_LOCK};
 use rfc9162_tiles::log::{Reader, TreeState};
 use rfc9162_tiles::{PackStore, TileStore};
 use serde::{Deserialize, Serialize};
@@ -1174,13 +1175,7 @@ fn open_sidecar_recovering_stale_lock(
     match Sidecar::open(store) {
         Ok(sidecar) => Ok(sidecar),
         Err(rfc9162_log::Error::Tiles(msg)) if is_tiles_lock_error(&msg) => {
-            let mut cleared = false;
-            for lock_key in [".state/treeState.lock", ".state/publish.lock"] {
-                if clear_dead_pid_lock(store, lock_key) {
-                    cleared = true;
-                }
-            }
-            if cleared {
+            if clear_dead_pid_lock(store, TREE_STATE_LOCK) {
                 Sidecar::open(store)
             } else {
                 Err(rfc9162_log::Error::Tiles(msg))
@@ -1201,12 +1196,9 @@ fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    let Ok(pid) = text.trim().parse::<i32>() else {
+    let Some(pid) = pack_writer::canonical_pid(text) else {
         return false;
     };
-    if pid <= 0 {
-        return false;
-    }
     #[cfg(unix)]
     {
         // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
@@ -1217,6 +1209,18 @@ fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
         let err = std::io::Error::last_os_error();
         // `EPERM` means the pid is alive. Only `ESRCH` is a dead pid.
         if err.raw_os_error() == Some(libc::ESRCH) {
+            // A publisher holds the tree lock too. If the owners disagree,
+            // preserve both records. Removing the nested lock first lets
+            // recovery resume safely after another interruption.
+            match store.get(PUBLISH_LOCK) {
+                Ok(None) => {}
+                Ok(Some(publisher)) if publisher == bytes => {
+                    if store.delete(PUBLISH_LOCK).is_err() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
             return store.delete(lock_key).is_ok();
         }
     }

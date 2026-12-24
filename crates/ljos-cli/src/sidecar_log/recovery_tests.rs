@@ -336,6 +336,40 @@ fn only_the_dead_local_writers_own_lock_can_be_recovered() {
     assert!(verify(&root, None).unwrap().ok);
 }
 
+#[test]
+fn inner_locks_need_one_unambiguous_dead_writer() {
+    let _env = crate::test_env_read_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let store = PackStore::open(dir.path().join("pack")).unwrap();
+    let dead = format!("{}\n", i32::MAX);
+    let other = format!("{}\n", i32::MAX - 1);
+    let live = format!("{}\n", std::process::id());
+    for tree in [
+        format!("+{dead}"),
+        format!("0{dead}"),
+        format!(" {dead}"),
+        dead.trim_end().to_owned(),
+        live,
+        other,
+    ] {
+        store.put(TREE_STATE_LOCK, tree.as_bytes()).unwrap();
+        store.put(PUBLISH_LOCK, dead.as_bytes()).unwrap();
+        assert!(open_sidecar_recovering_stale_lock(&store).is_err());
+        let held = store.get(TREE_STATE_LOCK).unwrap().unwrap();
+        assert_eq!(held, tree.as_bytes());
+        assert_eq!(store.get(PUBLISH_LOCK).unwrap().unwrap(), dead.as_bytes());
+    }
+    store.put(TREE_STATE_LOCK, dead.as_bytes()).unwrap();
+    let sidecar = open_sidecar_recovering_stale_lock(&store).unwrap();
+    assert!(store.get(PUBLISH_LOCK).unwrap().is_none());
+    assert_eq!(
+        store.get(TREE_STATE_LOCK).unwrap().unwrap(),
+        format!("{}\n", std::process::id()).as_bytes()
+    );
+    drop(sidecar);
+    assert!(store.get(TREE_STATE_LOCK).unwrap().is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn killed_scan_replays_concurrent_callers_once() {
