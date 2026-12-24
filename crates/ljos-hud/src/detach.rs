@@ -82,7 +82,7 @@ pub fn start_detached(cli: &HudCli) -> anyhow::Result<i32> {
         cmd.process_group(0);
     }
     let _child = cmd.spawn()?;
-    let _ = summon::take_env_token_with_log(false);
+    let _ = summon::take_env_token();
     wait_until_accepts(&summon::default_socket_path(), Duration::from_secs(8));
     Ok(0)
 }
