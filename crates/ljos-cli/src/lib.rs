@@ -2367,8 +2367,9 @@ pub fn mcp_forward_with_requests(
             .stderr(Stdio::inherit())
             .spawn()
     };
-    let mut child =
-        spawn_while_busy(spawn).with_context(|| format!("{}: spawn", program.display()))?;
+    let mut forwarded = background::Forwarded::start(|| spawn_while_busy(spawn))
+        .with_context(|| format!("{}: spawn", program.display()))?;
+    let child = forwarded.child_mut();
     let init = init.unwrap_or_else(|| {
         serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "runner", "version": "0"}})
@@ -2430,9 +2431,6 @@ pub fn mcp_forward_with_requests(
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                drop(child.stdin.take());
-                let _ = child.kill();
-                let _ = child.wait();
                 let msg = format!("{name} timed out");
                 tool_bound::mark_failed(msg.clone());
                 bail!(msg);
@@ -2440,22 +2438,19 @@ pub fn mcp_forward_with_requests(
             let line = match rx.recv_timeout(left) {
                 Ok(line) => line?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    drop(child.stdin.take());
-                    let _ = child.kill();
-                    let _ = child.wait();
                     let msg = format!("{name} timed out");
                     tool_bound::mark_failed(msg.clone());
                     bail!(msg);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            if take(&line, &mut child, &mut request)? {
+            if take(&line, child, &mut request)? {
                 break;
             }
         }
     } else {
         for line in std::io::BufReader::new(stdout).lines() {
-            if take(&line?, &mut child, &mut request)? {
+            if take(&line?, child, &mut request)? {
                 break;
             }
         }

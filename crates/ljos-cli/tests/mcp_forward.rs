@@ -10,6 +10,44 @@ fn write_program(path: &Path, body: &str) {
 }
 
 #[test]
+fn a_broken_reply_leaves_no_child_for_the_forwarder() {
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("server");
+    write_program(
+        &program,
+        r#"#!/bin/sh
+read -r initialize
+read -r initialized
+read -r call
+echo $ > "$0.pid"
+printf '\377\n'
+"#,
+    );
+    let params = serde_json::json!({"name": "check", "arguments": {}});
+    let error = ljos_cli::mcp_forward(&program, "TEST_FORWARDED", None, params).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let pid: libc::pid_t = std::fs::read_to_string(program.with_extension("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // SAFETY: the pid is positive and signal 0 only probes for existence.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(std::time::Instant::now() < until, "unreaped forwarder");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[test]
 fn a_child_request_can_share_the_tool_response_id() {
     let directory = tempfile::tempdir().unwrap();
     let program = directory.path().join("server");
