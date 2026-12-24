@@ -6541,6 +6541,29 @@ impl ServerHandler for LjosServer {
             if let Some(arguments) = request.arguments.as_mut() {
                 supply_issue(arguments, None);
                 arguments.remove("seat");
+                // A peer's explicit id can be a perfectly valid ticket.
+                // Resolve the holder before a checklist or release mutates it.
+                let tool: &str = &request.name;
+                let target = match tool {
+                    "ljos_claim"
+                        if arguments.get("takeover").and_then(|v| v.as_bool()) == Some(true) =>
+                    {
+                        None
+                    }
+                    "ljos_claim" | "ljos_release" | "ljos_complete" => arguments.get("node"),
+                    "ljos_note" | "ljos_sitting" | "ljos_finish" | "ljos_options" => {
+                        arguments.get("issue")
+                    }
+                    "ljos_deed" | "ljos_table" if writes_tracker(tool, Some(arguments)) => {
+                        arguments.get("issue")
+                    }
+                    _ => None,
+                };
+                if let Some(id) = target.and_then(|v| v.as_str()) {
+                    ljos_cli::bookkeep::check_shared_write(id)
+                        .await
+                        .map_err(refused)?;
+                }
             }
             let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
             tool_router_shared().call(tcc).await
