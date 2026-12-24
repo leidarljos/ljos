@@ -132,7 +132,7 @@ A word that is not a command names the verb it was reaching for as a line that r
    Stores: tracker, deed store. ``ljos notes ID`` lists the ticket's long notes, oldest first: the title, then the kind, size, line count, seat and creation time, then the page's path. With no id it lists the issue this conversation is working on. ``--json`` prints the same rows with ``path``, ``title``, ``kind``, ``seat``, ``created``, ``bytes``, ``lines`` and ``source_sha256``. ``ljos notes import DIR --ticket ID`` notes every ``.md``, ``.txt`` and ``.log`` file directly in DIR as ``ljos note ID --file`` would, in one tracker commit. A ``LAND``, ``REPORT`` or ``GATE`` file name gives that kind, and a ``.log`` file the kind ``log``. Each file gets one line: ``noted``, ``already noted`` with the page that holds those bytes, ``skipped`` for a file of another type, or ``refused`` with the reason; the last line counts each. Running it again notes nothing new. ``--dry-run`` prints the same lines with ``would note`` and writes nothing. A refused file exits 1 after the others are noted. Example: ``ljos notes import handoff/kit --ticket proj-1a2b --dry-run``.
 ``withdraw ID [--note TEXT] [--as NAME]``
    Stores: tracker. Take back this seat's own ballot, or with ``--note`` a note it wrote; nothing is deleted, and the withdrawal is a dated note beside it; ``--as`` names the persona a ballot was cast under.
-``audit ID [--json]``
+``audit (ID|--sample PROJECT [--round N]) [--json]``
    Stores: tracker, deed store, consensus. Verify cited files, transitive provenance lineage, ballots, consensus, and sealed chunks for one ticket. Exits 1 when a cited file fails integrity or lineage verification, sealed verification fails, or consensus fails. ``--json`` prints the audit report as JSON. Use ``ljos audit --sample PROJECT --round N`` to inspect one completed ``double_check`` ticket. Start at round 1 and advance at release checkpoints. The command visits sorted ids in turn and wraps when it reaches the end. Save the selected id because the set can change. Recheck that ticket with ``ljos audit ID``. An empty set prints ``null`` in JSON. An unreadable list or a changed ticket fails the sample. The audit claims nothing and casts no vote.
 ``init [--dir DIR] [--project NAME] [--recipient AGE_PUBKEY]... [--scope NAME] [--register] [--no-keygen] [--force] [--json]``
    Stores: tracker. Initialize a project-local ticket store inside the current git repository (default ``.ljos/tickets/vissue.toml``), configure a default project, enroll or generate an age keypair, and write ``.gitattributes`` rules for append-only ``.srec`` chunks. Example: ``ljos init --project demo``.
@@ -395,7 +395,7 @@ A test fails when this list and the binary differ.
 accept --at --quote --via
 agents --dry-run --harness
 ask
-audit --json
+audit --json --round --sample
 block --off --on
 brief
 bump-plan --dry-run --generation --parent --project
