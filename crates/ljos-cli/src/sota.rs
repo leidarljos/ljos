@@ -126,9 +126,10 @@ pub fn assemble_audit_report(
     if deeds.is_empty() && ballots == 0 && !consensus_failed {
         notes.push("No cited stored files or ballots recorded on this ticket.".to_string());
     }
-    if ballots > 0 && signed_ballots < ballots {
+    let unverified = signed_ballots < ballots;
+    if unverified {
         notes.push(format!(
-            "{} of {} ballot(s) carry no cryptographic signature.",
+            "{} of {} ballot(s) lack a verified signature under a unique tracker pin.",
             ballots - signed_ballots,
             ballots
         ));
@@ -142,7 +143,7 @@ pub fn assemble_audit_report(
 
     let verdict = if any_deed_failed || consensus_failed {
         "fail"
-    } else if (deeds.is_empty() && ballots == 0) || any_lineage_skipped {
+    } else if (deeds.is_empty() && ballots == 0) || any_lineage_skipped || unverified {
         "warn"
     } else {
         "pass"
@@ -308,17 +309,16 @@ fn audit_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<String> {
 fn completed_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<Option<String>> {
     use crate::CloseClass;
 
-    let counted = crate::panel_gate::counted_ballots(issue, rows);
     let solo = crate::card_has_tag(card, crate::DOUBLE_CHECK_TAG)
         && !crate::is_decision(card)
         && crate::card_quorum(card).is_none_or(|n| n < 2);
     // A completed ticket need not record the closer. The identity of
     // the reader plays no part in the audit.
-    let expected = match crate::classify_close_ballots(card, "", &counted, &BTreeSet::new()) {
+    let expected = match crate::classify_close_ballots(card, "", rows, &BTreeSet::new()) {
         CloseClass::UnderCount { .. } | CloseClass::OnlyCloser { .. } if solo => return Ok(None),
         class => crate::close_from_class(issue, class)?.choice,
     };
-    let winner = audit_choice(issue, card, &counted)?;
+    let winner = audit_choice(issue, card, rows)?;
     if !expected.eq_ignore_ascii_case(&winner) {
         bail!("the reported choice differs from the counted ballots");
     }
@@ -489,25 +489,29 @@ fn audit_card(issue: &str, card: &Value) -> AuditReport {
     let ballot_read = raw_ballot_rows(issue);
     let unreadable = ballot_read.is_err();
     let ballots_vec = match ballot_read {
-        Ok(rows) => rows,
+        Ok(rows) => crate::panel_gate::counted_ballots(issue, &rows),
         Err(err) => {
             notes.push(format!("ballots unreadable: {err:#}"));
             Vec::new()
         }
     };
     let ballots = ballots_vec.len();
-    let signed_ballots = ballots_vec
-        .iter()
-        .filter(|row| {
-            row.get("signature")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-                || row
-                    .get("sig")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
-        .count();
+    let signed_ballots = if ballots == 0 {
+        0
+    } else {
+        match crate::ballot_sig::pins_for_check_of(issue) {
+            Ok((pins, _)) => crate::panel_gate::verified_signatures(
+                issue,
+                &ballots_vec,
+                &crate::ballot_sig::notes_of(card),
+                &pins,
+            ),
+            Err(err) => {
+                notes.push(format!("Could not read the ticket's signing pins: {err:#}"));
+                0
+            }
+        }
+    };
 
     let (consensus_winner, consensus_ok) = if unreadable {
         (None, Some(false))
@@ -592,7 +596,7 @@ pub fn format_audit(report: &AuditReport) -> String {
     }
     let _ = writeln!(
         out,
-        "Ballots: {} total, {} signed",
+        "Ballots: {} named, {} with verified signatures",
         report.ballots, report.signed_ballots
     );
     if let Some(ok) = report.consensus_ok {
