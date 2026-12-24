@@ -66936,7 +66936,7 @@ fn persist_one_tracker_file(
                 waiter.watch(child);
                 return say(format!(
                     "tracker git: committed {message}; push failed: {e}\n"
-                ))
+                ));
             }
         }
     }
