@@ -338,6 +338,89 @@ fn only_the_dead_local_writers_own_lock_can_be_recovered() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn killed_scan_replays_concurrent_callers_once() {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let _env = crate::test_env_lock();
+    let child_var = "LJOS_TEST_HELD_PACK";
+    if let Some(dir) = std::env::var_os(child_var) {
+        let root = PathBuf::from(dir);
+        let guard = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
+            .unwrap()
+            .unwrap();
+        pack_writer::open_with(&root, &guard, |path| {
+            let store = PackStore::open(path)?;
+            // The PID file exists, but the store has not returned to the
+            // writer. The parent closes the pipe if it stops before kill.
+            crate::write_file(root.join("scanning"), b"ready")?;
+            std::io::stdin().read_exact(&mut [0; 1])?;
+            Ok(store)
+        })
+        .unwrap();
+        panic!("the child returned before the parent killed it");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    let mut child = program(std::env::current_exe().unwrap())
+        .unwrap()
+        .arg("killed_scan_replays_concurrent_callers_once")
+        .env(child_var, &root)
+        .env("TMPDIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("scanning").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "child did not open pack");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lock = root.join(".sidecar/pack.lock");
+    let inode = std::fs::metadata(&lock).unwrap().ino();
+    let expected = PackWriter::Present {
+        pid: child.id() as i32,
+    };
+    assert_eq!(pack_writer::inspect(&root), Some(expected));
+
+    const COUNT: usize = 8;
+    let start = std::sync::Barrier::new(COUNT);
+    std::thread::scope(|threads| {
+        for i in 0..COUNT {
+            let id = format!("demo-{i:04x}");
+            let file = root.join(REL.replace("demo-f00d", &id));
+            crate::write_file(&file, BOARD.replace("demo-f00d", &id)).unwrap();
+            let ready = &start;
+            threads.spawn(move || {
+                ready.wait();
+                let line = record_writes(&file, &[(id, format!("write-{i}"))], &[], &[]);
+                assert!(line.contains("pack lock busy"), "{line}");
+            });
+        }
+    });
+    assert_eq!(pending_files(&root).unwrap().len(), COUNT);
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), inode);
+    assert_eq!(pack_writer::inspect(&root), Some(expected));
+
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    flush_for_sync(&root).unwrap();
+    assert!(!pending_waiting(&root));
+    assert!(!lock.exists());
+    assert!(flush_for_sync(&root).unwrap().is_empty());
+    let entries = read_log(&root, None, 0).unwrap();
+    assert_eq!(entries.len(), COUNT);
+    let verbs: BTreeSet<_> = entries.iter().map(|e| e.meta["verbs"].clone()).collect();
+    assert_eq!(verbs, (0..COUNT).map(|i| format!("write-{i}")).collect());
+    assert!(verify(&root, None).unwrap().ok);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn interrupted_child_writer_replays_the_receipt_once_on_append() {
     let _env = crate::test_env_lock();
     let child_root = "LJOS_TEST_WRITER_DIRECTORY";
