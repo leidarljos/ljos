@@ -24,7 +24,7 @@ A write with no name set uses the login name, or a short stable name when that l
 The recent-write fallback applies only to a session id recorded with that write; it does not give the seat to a later session with another id.
 Adding a seat while the list is empty also lists the seat that ran ``ljos seat add``.
 
-A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Any seat closes a non-checklist ticket with ``ljos finish ID --close`` (or MCP ``ljos_finish`` with ``close: true``) once a verified deed and settled consensus are in place (or with ``--status cancelled --close`` when no child is open and ballots are not split).
+A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Close a non-checklist ticket with ``ljos finish ID --close`` (or MCP ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. To cancel, use ``--status cancelled --close`` when no child is open and ballots are not split.
 Standing grants in ``vissue.toml`` govern protected pushes (legacy ``close=`` rows remain parseable). Here a person says in their own words that carol may push
 on tickets she filed or has claimed, and alice writes it down. ``--via`` has to be the seat
 this command runs as:

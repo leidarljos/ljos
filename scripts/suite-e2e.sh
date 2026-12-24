@@ -215,7 +215,7 @@ run as bob ljos search "demo deploys runner pool" --valid-at any; chk "--valid-a
 run as alice ljos remember "Bad window." --valid-from 2026-05-01 --valid-to 2026-04-01; chk "a window that ends before it starts is refused" bash -c '! printf "%s" "$0" | grep -q "^ok\|remembered"' "$LAST"
 
 # 8. finish. A parent stays open while a child is open, so the review
-# child closes first. Without a verified deed and settled consensus,
+# child closes first. A missing deed or a blocking vote means
 # `finish --close` refuses with `Nothing was written.` and leaves the claim intact.
 FINISH_REFUSED=0
 expect_finish() {
