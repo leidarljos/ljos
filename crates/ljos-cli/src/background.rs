@@ -128,6 +128,7 @@ mod tests {
 
     #[test]
     fn reaps_short_children_while_a_helper_lives_and_preserves_other_statuses() {
+        let _env_read = crate::test_env_read_lock();
         let mut long = crate::program("cat")
             .unwrap()
             .stdin(Stdio::piped())
@@ -154,6 +155,7 @@ mod tests {
 
     #[test]
     fn failed_spawn_returns_the_error() {
+        let _env_read = crate::test_env_read_lock();
         let mut cmd = crate::program("/dev/null/missing").unwrap();
         assert!(spawn(&mut cmd).is_err());
     }
