@@ -544,6 +544,29 @@ pub fn counted_ballots(issue: &str, rows: &[Value]) -> Vec<Value> {
     named_ballots(rows)
 }
 
+/// Check the current tally against the ticket's own logbook and pins.
+/// A withdrawal cuts off older signatures. It leaves the named votes
+/// in the tally, so an objection is still visible.
+pub(crate) fn verified_signatures(
+    issue: &str,
+    rows: &[Value],
+    notes: &[String],
+    pins: &BTreeMap<String, String>,
+) -> usize {
+    let votes = crate::seat_ballots(rows, &Default::default());
+    let cast: Vec<_> = votes.iter().map(|&(voter, _)| voter).collect();
+    let cuts = withdrawal_cuts(notes, issue);
+    votes
+        .into_iter()
+        .filter(|&(voter, choice)| {
+            let end = withdrawn_at(&cuts, issue, voter).unwrap_or(notes.len());
+            let seat = [(voter, choice)];
+            ballot_sig::seat_problems(issue, &seat, &notes[..end], pins).is_empty()
+                && crate::record::shared_key(voter, pins, &cast).is_none()
+        })
+        .count()
+}
+
 /// The tally a reader sees: one line per voter name, the newest ballot.
 ///
 /// # Errors
