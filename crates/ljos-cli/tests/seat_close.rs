@@ -801,6 +801,74 @@ fn settled_consensus_untags_double_check() {
 }
 
 #[test]
+fn sample_audits_one_eligible_ticket_without_writing() {
+    let w = World::new();
+    let path = w.tracker.join("Software/proj/issues.org");
+    let org = w.org().replace(
+        "* STARTED [#C] already tagged",
+        "* DONE [#C] already tagged",
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sets the tagged fixture ticket to its completed state"
+    )]
+    std::fs::write(path, &org).unwrap();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        &format!(
+            r#"#!/bin/sh
+echo "vissue $*" >> '{}'
+case "$*" in
+    'list --project proj --state DONE --tag double_check --json')
+        echo '[{{"id":"proj-dchk","state":"DONE","project":"proj"}}]' ;;
+    'vote proj-dchk --json') echo '[]' ;;
+    *) exit 1 ;;
+esac
+"#,
+            w.log.display()
+        ),
+    );
+    let args = ["audit", "--sample", "proj", "--round", "2", "--json"];
+    let run = w.ljos("papers", &args, false);
+    assert!(run.status.success(), "{}", text(&run));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["issue"], "proj-dchk");
+    assert_eq!(report["deeds"][0]["accession"], "deed-dchk");
+    assert!(report["notes"]
+        .to_string()
+        .contains("Sample round 2 from 1"));
+    assert_eq!(w.org(), org);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("vissue update"), "{calls}");
+    assert!(!calls.contains("vissue note"), "{calls}");
+    assert!(!calls.contains("claimdag complete"), "{calls}");
+    assert!(!calls.contains("vissue consensus"), "{calls}");
+}
+
+#[test]
+fn sample_rejects_a_stale_ticket_and_invalid_rounds() {
+    let w = World::new();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        r#"#!/bin/sh
+echo '[{"id":"proj-own","state":"DONE","project":"proj"}]'
+"#,
+    );
+    for args in [
+        vec!["audit", "--sample", "proj", "--round", "1"],
+        vec!["audit", "--sample", "proj", "--round", "0"],
+        vec!["audit", "--sample", "proj"],
+        vec!["audit", "proj-own", "--sample", "proj", "--round", "1"],
+        vec!["audit", "proj-own", "--round", "1"],
+    ] {
+        let run = w.ljos("papers", &args, false);
+        assert!(!run.status.success(), "{args:?}: {}", text(&run));
+    }
+}
+
+#[test]
 fn malformed_ballots_cannot_become_a_solo_close() {
     for invalid in [
         "",

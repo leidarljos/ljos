@@ -560,6 +560,10 @@ Close a regular ticket with `ljos finish ID --close` or `ljos_finish` with
 Seek independent agreement on consequential changes.
 If ballots are absent or too few, one holder may close regular work.
 The ticket gets `double_check` so a reviewer can sample it.
+At a release checkpoint run `ljos audit --sample PROJECT --round 1`.
+Increase the round at each checkpoint.
+Read the selected deed and reproduce a claim independently.
+The audit takes no claim and casts no vote.
 A quorum set to two or more still applies.
 Split, blocking or unreadable ballots stop the close.
 Decisions need consensus. Workflow and signoff checks still apply.
