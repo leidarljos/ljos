@@ -182,7 +182,11 @@ impl Owner {
             advisory.dev(),
             advisory.ino()
         );
-        Some(Self { pid, source, loading })
+        Some(Self {
+            pid,
+            source,
+            loading,
+        })
     }
 
     fn begin(root: &Path, mut guard: &fs::File) -> std::io::Result<Option<Self>> {
@@ -202,7 +206,11 @@ impl Owner {
         }
         Some(format!(
             "ljos-pack-v1 {} {} {} {} {}\n",
-            self.source, lock.dev(), lock.ino(), lock.ctime(), lock.ctime_nsec()
+            self.source,
+            lock.dev(),
+            lock.ino(),
+            lock.ctime(),
+            lock.ctime_nsec()
         ))
     }
 
@@ -241,7 +249,10 @@ impl Owner {
         }
         // A complete record must match the PID file exactly, including
         // after an upgrade from a writer that stored just the second line.
-        record.strip_prefix(self.loading.as_bytes()).unwrap_or(record) == confirmed.as_bytes()
+        record
+            .strip_prefix(self.loading.as_bytes())
+            .unwrap_or(record)
+            == confirmed.as_bytes()
     }
 }
 
@@ -255,9 +266,8 @@ fn recoverable(root: &Path, guard: &fs::File, writer: PackWriter) -> bool {
     };
     owner.matches(root, guard)
         && inspect(root) == Some(writer)
-        && Owner::local(root, guard, pid).is_some_and(|current| {
-            current.loading == owner.loading && current.matches(root, guard)
-        })
+        && Owner::local(root, guard, pid)
+            .is_some_and(|current| current.loading == owner.loading && current.matches(root, guard))
 }
 
 #[cfg(not(target_os = "linux"))]
