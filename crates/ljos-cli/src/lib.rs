@@ -16398,7 +16398,10 @@ fn sitting_ancestry() -> Vec<(u32, String)> {
     // with its own tagged holder can use only that holder's records.
     if let Some(call) = call_seat_now() {
         let (session, agent) = ballot_sig::call_session_snapshot();
-        let delegated = agent.is_some() || session.or_else(call_conversation_now).is_some_and(|id| subagent_id(&id));
+        let delegated = agent.is_some()
+            || session
+                .or_else(call_conversation_now)
+                .is_some_and(|id| subagent_id(&id));
         if !delegated && holder_parts(&call.holder).1.is_some() {
             return Vec::new();
         }
@@ -99265,13 +99268,8 @@ Body.\n",
             let _thread = id.map(|value| BoundCallConversation::enter(value.into()));
             let chain = sitting_ancestry();
             assert!(chain.is_empty());
-            let held = held_from_records_in(
-                &conversation_holders(),
-                dir.path(),
-                &chain,
-                "reader",
-                "-",
-            );
+            let held =
+                held_from_records_in(&conversation_holders(), dir.path(), &chain, "reader", "-");
             assert_eq!(held.as_deref(), Some("example-self"));
         }
     }
