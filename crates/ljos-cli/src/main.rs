@@ -3485,9 +3485,17 @@ enum Cmd {
     /// Exits 1 when a cited file fails integrity or lineage verification, sealed chunk verification fails, or consensus fails.
     ///
     /// Example: `ljos audit proj-1a2b`
+    /// At a release checkpoint run `ljos audit --sample proj --round 1`.
     Audit {
         /// The ticket id to audit.
-        id: String,
+        #[arg(required_unless_present = "sample", conflicts_with_all = ["sample", "round"])]
+        id: Option<String>,
+        /// Check one completed double_check ticket without claiming it or casting a vote.
+        #[arg(long, value_name = "PROJECT", requires = "round")]
+        sample: Option<String>,
+        /// One-based review round. Visit sorted ticket ids in turn. An empty JSON sample is null.
+        #[arg(long, value_name = "N", requires = "sample")]
+        round: Option<std::num::NonZeroUsize>,
         /// Print the audit report as JSON.
         #[arg(long)]
         json: bool,
@@ -12033,9 +12041,30 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell!("{} weighs {} at {:.3}", row.from, row.to, row.weight);
             }
         }
-        Cmd::Audit { id, json } => {
-            stop_ticket(&id);
-            let report = ljos_cli::sota::audit_issue(&id)?;
+        Cmd::Audit {
+            id,
+            sample,
+            round,
+            json,
+        } => {
+            let report = match (id, sample, round) {
+                (Some(id), None, None) => {
+                    stop_ticket(&id);
+                    ljos_cli::sota::audit_issue(&id)?
+                }
+                (None, Some(project), Some(round)) => {
+                    let Some(report) = ljos_cli::sota::audit_sample(&project, round)? else {
+                        if json {
+                            ljos_cli::emit!("null");
+                        } else {
+                            ljos_cli::emit!("No completed double_check tickets in {project}.");
+                        }
+                        return Ok(());
+                    };
+                    report
+                }
+                _ => bail!("pass an issue id or --sample PROJECT --round N"),
+            };
             if json {
                 ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
             } else {
