@@ -57963,6 +57963,15 @@ pub fn finish(
                 tool_bound::clear_failure();
                 None
             }
+            // The tracker saved this handback. An invalid response to the
+            // separate learning read cannot undo it or stand in for votes.
+            Err(err) if graph_quiet && !closing && err.is::<serde_json::Error>() => {
+                out.push_str(&format!(
+                    "finish: the ballots were not read from a valid list, \
+                     `ljos learn {issue} --outcome {option}` retries\n"
+                ));
+                None
+            }
             other => Some(other.with_context(|| {
                 format!("finish: the sitting on {issue} ended; reading its ballots failed, `ljos learn {issue} --outcome {option}` retries")
             })?),

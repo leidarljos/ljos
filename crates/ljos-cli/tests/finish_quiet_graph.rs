@@ -308,6 +308,12 @@ fn a_quiet_graph_finish_with_outcome_keeps_the_local_claim() {
         ),
         "{text}"
     );
+    assert!(text.contains("the ballots were not read"), "{text}");
+    assert!(
+        text.contains("`ljos learn demo-uqy6 --outcome shipped`"),
+        "{text}"
+    );
+    assert!(!text.contains("fewer than two ballots"), "{text}");
     assert!(
         !text.contains("the finish did not answer in time"),
         "{text}"
