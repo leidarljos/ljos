@@ -1,2 +1,2 @@
-A server forwarding a call to an updated binary collects the child even
-when a pipe fails or a reply contains invalid text.
+A server collects the child that forwards a call even when a pipe
+breaks or the reply contains invalid text.
