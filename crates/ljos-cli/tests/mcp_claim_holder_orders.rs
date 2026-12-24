@@ -149,6 +149,8 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("VISSUE_ROOT", &self.tracker)
             .env("VISSUE_NO_ROUTE", "1")
+            // Exercise completion and table writes as well as the core tools.
+            .env("LJOS_MCP_TOOLS", "all")
             .env("LJOS_TRACKER_GIT", "off")
             .env("LJOS_HOOKD", "off")
             .env("PACKSET_URL", "off")
