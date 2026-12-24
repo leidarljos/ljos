@@ -129,75 +129,135 @@ pub(super) fn open(
     root: &Path,
     guard: &super::FileLock,
 ) -> anyhow::Result<rfc9162_tiles::PackStore> {
+    open_with(root, guard, |path| rfc9162_tiles::PackStore::open(path))
+}
+
+// The tile store creates its PID file before scanning the pack. A hook can
+// be killed during that scan, while the caller has no store to inspect.
+pub(super) fn open_with(
+    root: &Path,
+    guard: &super::FileLock,
+    load: impl FnOnce(&Path) -> std::io::Result<rfc9162_tiles::PackStore>,
+) -> anyhow::Result<rfc9162_tiles::PackStore> {
     check(root, guard)?;
-    let store = rfc9162_tiles::PackStore::open(root.join(super::TRACKER_PACK_FILE))?;
     #[cfg(target_os = "linux")]
-    record_owner(root, &guard.0)?;
-    Ok(store)
+    let owner = Owner::begin(root, &guard.0)?;
+    let result = load(&root.join(super::TRACKER_PACK_FILE));
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = owner {
+        owner.finish(root, &guard.0, result.is_ok())?;
+    }
+    Ok(result?)
 }
 
 #[cfg(target_os = "linux")]
-fn owner_record(root: &Path, guard: &fs::File, pid: i32) -> Option<String> {
-    let advisory = guard.metadata().ok()?;
-    let at_path = fs::symlink_metadata(root.join(super::TRACKER_PACK_LOCK)).ok()?;
-    let lock = fs::symlink_metadata(root.join(".sidecar/pack.lock")).ok()?;
-    if !at_path.is_file()
-        || advisory.nlink() != 1
-        || advisory.mode() & 0o022 != 0
-        || advisory.uid() != lock.uid()
-        || (at_path.dev(), at_path.ino()) != (advisory.dev(), advisory.ino())
-        || !trusted(&lock, advisory.uid())
-    {
-        return None;
-    }
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let boot = boot.trim();
-    if boot.is_empty() {
-        return None;
-    }
-    let namespace = fs::metadata("/proc/self/ns/pid").ok()?.ino();
-    Some(format!(
-        "ljos-pack-v1 {boot} {namespace} {pid} {} {} {} {}\n",
-        lock.dev(),
-        lock.ino(),
-        lock.ctime(),
-        lock.ctime_nsec()
-    ))
+struct Owner {
+    pid: i32,
+    source: String,
+    loading: String,
 }
 
-// The advisory file survives process exit. The stamp names the exact
-// library lock it protects, including the change time in case of inode reuse.
 #[cfg(target_os = "linux")]
-fn record_owner(root: &Path, guard: &fs::File) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let pid = std::process::id() as i32;
-    if inspect(root) != Some(PackWriter::Present { pid }) {
-        return Ok(());
+impl Owner {
+    fn local(root: &Path, guard: &fs::File, pid: i32) -> Option<Self> {
+        let advisory = guard.metadata().ok()?;
+        let at_path = fs::symlink_metadata(root.join(super::TRACKER_PACK_LOCK)).ok()?;
+        if !at_path.is_file()
+            || advisory.nlink() != 1
+            || advisory.mode() & 0o022 != 0
+            || advisory.uid() != crate::euid()
+            || (at_path.dev(), at_path.ino()) != (advisory.dev(), advisory.ino())
+        {
+            return None;
+        }
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot = boot.trim();
+        if boot.is_empty() {
+            return None;
+        }
+        let namespace = fs::metadata("/proc/self/ns/pid").ok()?.ino();
+        let source = format!("{boot} {namespace} {pid}");
+        let loading = format!(
+            "ljos-load-v1 {source} {} {}\n",
+            advisory.dev(),
+            advisory.ino()
+        );
+        Some(Self { pid, source, loading })
     }
-    if let Some(record) = owner_record(root, guard, pid) {
-        let mut file = guard;
-        file.set_len(0)?;
-        file.write_all(record.as_bytes())?;
+
+    fn begin(root: &Path, mut guard: &fs::File) -> std::io::Result<Option<Self>> {
+        use std::io::Write as _;
+        let Some(owner) = Self::local(root, guard, std::process::id() as i32) else {
+            return Ok(None);
+        };
+        guard.set_len(0)?;
+        guard.write_all(owner.loading.as_bytes())?;
+        Ok(Some(owner))
     }
-    Ok(())
+
+    fn confirmed(&self, root: &Path) -> Option<String> {
+        let lock = fs::symlink_metadata(root.join(".sidecar/pack.lock")).ok()?;
+        if !trusted(&lock, crate::euid()) {
+            return None;
+        }
+        Some(format!(
+            "ljos-pack-v1 {} {} {} {} {}\n",
+            self.source, lock.dev(), lock.ino(), lock.ctime(), lock.ctime_nsec()
+        ))
+    }
+
+    fn finish(&self, root: &Path, mut guard: &fs::File, opened: bool) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if opened && inspect(root) == Some(PackWriter::Present { pid: self.pid }) {
+            if let Some(record) = self.confirmed(root) {
+                // Append to the intent. Truncating here would leave a window
+                // where the PID file exists without an ownership record.
+                return guard.write_all(record.as_bytes());
+            }
+        }
+        // An unrelated writer may have won the race to create the PID file.
+        guard.set_len(0)
+    }
+
+    fn matches(&self, root: &Path, guard: &fs::File) -> bool {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 512];
+        let Ok(n) = guard.read_at(&mut bytes, 0) else {
+            return false;
+        };
+        let record = &bytes[..n];
+        let Some(confirmed) = self.confirmed(root) else {
+            return false;
+        };
+        if record == self.loading.as_bytes() {
+            // A file that predates this attempt belongs to another writer.
+            let (Ok(start), Ok(lock)) = (
+                guard.metadata(),
+                fs::symlink_metadata(root.join(".sidecar/pack.lock")),
+            ) else {
+                return false;
+            };
+            return (start.mtime(), start.mtime_nsec()) <= (lock.ctime(), lock.ctime_nsec());
+        }
+        // A complete record must match the PID file exactly, including
+        // after an upgrade from a writer that stored just the second line.
+        record.strip_prefix(self.loading.as_bytes()).unwrap_or(record) == confirmed.as_bytes()
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn recoverable(root: &Path, guard: &fs::File, writer: PackWriter) -> bool {
-    use std::os::unix::fs::FileExt;
     let PackWriter::AbsentLocally { pid, .. } = writer else {
         return false;
     };
-    let Some(expected) = owner_record(root, guard, pid) else {
+    let Some(owner) = Owner::local(root, guard, pid) else {
         return false;
     };
-    let mut bytes = [0; 256];
-    let Ok(n) = guard.read_at(&mut bytes, 0) else {
-        return false;
-    };
-    &bytes[..n] == expected.as_bytes()
+    owner.matches(root, guard)
         && inspect(root) == Some(writer)
-        && owner_record(root, guard, pid).as_ref() == Some(&expected)
+        && Owner::local(root, guard, pid).is_some_and(|current| {
+            current.loading == owner.loading && current.matches(root, guard)
+        })
 }
 
 #[cfg(not(target_os = "linux"))]

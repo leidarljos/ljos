@@ -196,12 +196,15 @@ A PID reported as absent locally can still be active on another host
 or in a different PID namespace.
 The device and inode identify the file that was inspected.
 
-On Linux, the writer records its boot ID, PID namespace, PID,
-device, inode and file change time under the advisory lock.
-The next append or flush can recover a matching lock if the
-recorded process is gone. Each write enters the pending queue
-before the pack opens. Replay checks its receipt before appending,
-so an interruption during acknowledgement cannot duplicate it.
+On Linux, the writer records its boot ID, PID namespace, PID and
+advisory file identity before the pack scan starts.
+Once the scan succeeds it adds the PID file's device, inode and
+change time.
+The next append or flush can recover a matching lock after the
+recorded process exits, even if the scan was interrupted.
+The writer queues each change before opening the pack.
+Replay checks each receipt before appending, so a crash during
+acknowledgement cannot duplicate the change.
 
 If no matching record exists, a missing local PID is insufficient.
 Stop writers across all hosts sharing the tracker and check for
