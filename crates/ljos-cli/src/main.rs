@@ -3715,7 +3715,9 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
     }
     match err.kind() {
         ErrorKind::InvalidSubcommand => {
-            let typed = context_one(err, ContextKind::InvalidSubcommand)?;
+            let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
+                return blank_word_sentence(err, &args);
+            };
             // clap calls a dash word on `mesh -- -x` a subcommand.
             if typed.starts_with('-') && after_separator(&typed, &args) {
                 Some(separator_word_sentence(&typed, &args))
@@ -3742,12 +3744,12 @@ fn usage_sentence(err: &clap::Error) -> Option<String> {
         // `ljos file --from rows.jsonl -- --from`.
         ErrorKind::ArgumentConflict => {
             let Some(typed) = context_one(err, ContextKind::InvalidSubcommand) else {
-                return conflict_word_sentence(&args);
+                return blank_word_sentence(err, &args).or_else(|| conflict_word_sentence(&args));
             };
             if typed.starts_with('-') && after_separator(&typed, &args) {
                 Some(separator_word_sentence(&typed, &args))
             } else {
-                None
+                conflict_extra_word_sentence(&typed, &args)
             }
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
@@ -4666,18 +4668,22 @@ fn claims_forward_words(args: &[String]) -> Vec<String> {
 
 fn command_sentence(typed: &str, args: &[String]) -> String {
     // An earlier copy of the word can be the verb, as in
-    // `ljos file title file`, so the path ends at the last copy.
+    // `ljos file title file` or `ljos mesh " mesh"`, so the path ends at
+    // the last copy. `context_one` trims `typed`, so the match trims too.
     let end = args
         .iter()
-        .rposition(|arg| arg == typed)
+        .rposition(|arg| arg.trim() == typed)
         .unwrap_or(args.len());
-    let path = command_words_rest(&args[..end]);
+    let path = command_words_before_positional_subcommand(&args[..end]);
     let here = words_at(&path);
     if here.at == ["recall"] && here.commands.is_empty() {
         return recall_words_sentence(args);
     }
     if let Some(line) = ticket_id_sentence(typed, &here.at, here.form.as_ref()) {
         return line;
+    }
+    if !here.at.is_empty() && slots_full(args, end, &here) {
+        return extra_word_sentence(typed, args, &here);
     }
     if let Some(line) = listing_sentence(typed).filter(|_| here.at.is_empty()) {
         return line;
@@ -4820,7 +4826,9 @@ fn body_line(args: &[String], typed: &str, here: &UsageWords) -> Option<String> 
                 }
                 words.push(arg.clone());
             } else if taken == here.at.len() + here.slots + 1 {
-                if arg != typed {
+                // `context_one` trims the failing word. An empty word of
+                // spaces is the raw argument, so trim both sides.
+                if arg.trim() != typed.trim() {
                     return None;
                 }
                 body_at = Some(separator.unwrap_or(words.len()));
@@ -4958,22 +4966,77 @@ fn separator_help_sentence(typed: &str, name: &str, here: &UsageWords) -> String
     )
 }
 
+fn slots_full(args: &[String], end: usize, here: &UsageWords) -> bool {
+    here.slots > 0 && positionals_before(args, end, here) >= here.slots
+}
+
+fn positionals_before(args: &[String], end: usize, here: &UsageWords) -> usize {
+    let mut path_seen = 0;
+    let mut positionals = 0;
+    let mut value_next = false;
+    let mut literal = false;
+    for arg in &args[..end] {
+        if value_next {
+            value_next = false;
+            continue;
+        }
+        if !literal && arg == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && arg == "--seat" {
+            value_next = true;
+            continue;
+        }
+        if !literal && (arg.starts_with("--seat=") || (arg.len() > 1 && arg.starts_with('-'))) {
+            if let Some((_, takes_next)) = flag_word(arg, here) {
+                value_next = takes_next;
+            }
+            continue;
+        }
+        if path_seen < here.at.len() && *arg == here.at[path_seen] {
+            path_seen += 1;
+        } else {
+            positionals += 1;
+        }
+    }
+    positionals
+}
+
+fn conflict_extra_word_sentence(typed: &str, args: &[String]) -> Option<String> {
+    let end = args
+        .iter()
+        .rposition(|arg| arg.trim() == typed)
+        .unwrap_or(args.len());
+    let here = words_at(&command_words_before_positional_subcommand(&args[..end]));
+    if here.at.is_empty() || !slots_full(args, end, &here) {
+        return None;
+    }
+    Some(
+        ticket_id_sentence(typed, &here.at, here.form.as_ref())
+            .unwrap_or_else(|| extra_word_sentence(typed, args, &here)),
+    )
+}
+
 /// The line for an empty word past the last one a verb takes, as in
-/// `ljos file title ""`.
+/// `ljos file title ""` or `ljos notes proj-1 ""`.
 /// [`context_one`] drops a word that is empty or only spaces.
 /// Without this line, clap's own error would print.
-/// A verb with commands under it keeps clap's error.
+/// A verb with commands under it keeps clap's error unless its positional
+/// slots are already full.
 fn blank_word_sentence(err: &clap::Error, args: &[String]) -> Option<String> {
-    let clap::error::ContextValue::String(typed) = err.get(clap::error::ContextKind::InvalidArg)?
-    else {
+    let value = err
+        .get(clap::error::ContextKind::InvalidArg)
+        .or_else(|| err.get(clap::error::ContextKind::InvalidSubcommand))?;
+    let clap::error::ContextValue::String(typed) = value else {
         return None;
     };
     if !typed.trim().is_empty() {
         return None;
     }
     let end = args.iter().rposition(|arg| arg == typed)?;
-    let here = words_at(&command_words_rest(&args[..end]));
-    (!here.at.is_empty() && here.commands.is_empty())
+    let here = words_at(&command_words_before_positional_subcommand(&args[..end]));
+    (!here.at.is_empty() && (here.commands.is_empty() || slots_full(args, end, &here)))
         .then(|| extra_word_sentence(typed, args, &here))
 }
 
@@ -6180,6 +6243,80 @@ fn command_words(args: &[String], stop: &str) -> Vec<String> {
 
 fn command_words_rest(args: &[String]) -> Vec<String> {
     command_words_until(args, None)
+}
+
+/// A word clap reads as a positional ends the path, even when it is spelled
+/// like a subcommand.
+///
+/// `notes` and `workflow` take a positional issue and define subcommands.
+/// After `--`, and after a flag of a command whose arguments conflict with
+/// its subcommands (`notes --json`), clap reads a word such as `import`
+/// or `define` as the issue. The command path then stops at the parent,
+/// so an extra word after that issue is measured against the parent's
+/// slots.
+///
+/// The tree is built on the 8 MiB thread [`words_at`] uses. A test
+/// thread's stack is 2 MiB, which is short of that tree.
+fn command_words_before_positional_subcommand(args: &[String]) -> Vec<String> {
+    let args = args.to_vec();
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || command_words_before_positional_subcommand_inner(&args))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+fn command_words_before_positional_subcommand_inner(args: &[String]) -> Vec<String> {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut words = Vec::new();
+    let mut skip_seat = false;
+    let mut separator = false;
+    let mut flag_blocks = false;
+    for arg in args {
+        if skip_seat {
+            skip_seat = false;
+            continue;
+        }
+        if arg == "--" {
+            separator = true;
+            continue;
+        }
+        if !separator && arg == "--seat" {
+            skip_seat = true;
+            continue;
+        }
+        if !separator && (arg.starts_with("--seat=") || arg.starts_with('-')) {
+            if cmd.is_args_conflicts_with_subcommands_set() && flag_on_command(arg, &cmd) {
+                flag_blocks = true;
+            }
+            continue;
+        }
+        let Some(sub) = cmd.find_subcommand(arg).cloned() else {
+            break;
+        };
+        if cmd.get_positionals().next().is_some() && (separator || flag_blocks) {
+            break;
+        }
+        words.push(arg.clone());
+        cmd = sub;
+        separator = false;
+        flag_blocks = false;
+    }
+    words
+}
+
+fn flag_on_command(arg: &str, cmd: &clap::Command) -> bool {
+    let spelling = if arg.starts_with("--") {
+        flag_name(arg)
+    } else if arg.len() >= 2 {
+        &arg[..2]
+    } else {
+        return false;
+    };
+    flag_spellings(cmd).iter().any(|flag| flag == spelling)
 }
 
 fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {

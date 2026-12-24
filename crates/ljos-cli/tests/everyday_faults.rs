@@ -270,12 +270,153 @@ fn a_word_that_names_no_command_keeps_its_line() {
             &["mesh", "xyzzy"][..],
             "ljos: that is not a command, so run `ljos mesh --help`.",
         ),
+        (
+            &["mesh", " mesh"][..],
+            "ljos: that is not a command, so run `ljos mesh --help`.",
+        ),
+        (
+            &["mesh", "mesh "][..],
+            "ljos: that is not a command, so run `ljos mesh --help`.",
+        ),
+        (
+            &["mesh", " MESH "][..],
+            "ljos: that is not a command, so run `ljos mesh --help`.",
+        ),
     ];
     for (args, want) in cases {
         let out = home.run(args, &[]);
         let said = text(&out);
         assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
         assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+    }
+}
+
+#[test]
+fn an_extra_word_after_notes_or_workflow_issue_names_the_verb() {
+    let home = Home::new();
+    let cases = [
+        (
+            &["notes", "demo-kiln", "hello"][..],
+            "ljos: notes got the extra word hello, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "demo", "demo"][..],
+            "ljos: notes got the extra word demo, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "demo-kiln", "imp"][..],
+            "ljos: notes got the extra word imp, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "demo-kiln", "tok_live_secret"][..],
+            "ljos: notes got an extra word, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "demo-kiln", ""][..],
+            "ljos: notes got an empty word, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "demo-kiln", "demo-tile"][..],
+            "ljos: notes expected the ticket whose long notes to list, \
+             so run `ljos notes proj-1a2b`.",
+        ),
+        (
+            &["workflow", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "demo", "demo"][..],
+            "ljos: workflow got the extra word demo, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "demo-kiln", "def"][..],
+            "ljos: workflow got the extra word def, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--start", "feature", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "demo-kiln", "tok_live_secret"][..],
+            "ljos: workflow got an extra word, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "demo-kiln", ""][..],
+            "ljos: workflow got an empty word, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "demo-kiln", "demo-tile"][..],
+            "ljos: workflow expected the tracker id of the parent issue, \
+             so run `ljos workflow proj-1a2b`.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert!(!said.contains("tok_live_secret"), "{args:?}\n{said}");
+    }
+    // `--json` is a flag of `notes`, so clap reads `import` as the issue.
+    // The missing issue keeps its own line. It is not an extra-word hint.
+    let out = home.run(&["notes", "--json", "import"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "note: could not find import: issue import not found",
+        "{said}"
+    );
+    assert!(out.stdout.is_empty(), "{said}");
+    assert!(!said.contains("got the extra word"), "{said}");
+}
+
+/// An issue word spelled like a subcommand is the issue when clap reads it
+/// that way: after `--`, and after a flag that conflicts with the
+/// subcommands of `notes`. An extra word after it names the parent verb.
+#[test]
+fn an_extra_word_after_an_issue_spelled_like_a_subcommand_names_the_verb() {
+    let home = Home::new();
+    let cases = [
+        (
+            &["notes", "--json", "import", "hello"][..],
+            "ljos: notes got the extra word hello, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "--json", "import", "demo-tile"][..],
+            "ljos: notes expected the ticket whose long notes to list, \
+             so run `ljos notes proj-1a2b`.",
+        ),
+        (
+            &["notes", "--json", "import", ""][..],
+            "ljos: notes got an empty word, so run `ljos notes --help`.",
+        ),
+        (
+            &["notes", "--", "import", "demo-tile"][..],
+            "ljos: notes expected the ticket whose long notes to list, \
+             so run `ljos notes proj-1a2b`.",
+        ),
+        (
+            &["notes", "--", "import", ""][..],
+            "ljos: notes got an empty word, so run `ljos notes --help`.",
+        ),
+        (
+            &["workflow", "--", "define", ""][..],
+            "ljos: workflow got an empty word, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--", "render", "demo-tile"][..],
+            "ljos: workflow expected the tracker id of the parent issue, \
+             so run `ljos workflow proj-1a2b`.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
     }
 }
 
@@ -1204,12 +1345,15 @@ fn a_real_flag_a_joined_copy_and_an_exact_command_after_the_separator() {
         assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
         assert!(out.stdout.is_empty(), "{said}");
     }
-    // clap keeps its own error for an empty word under a verb with commands.
     let out = home.run(&["notes", "proj-1", ""], &[]);
     let said = text(&out);
     assert_eq!(out.status.code(), Some(2), "{said}");
-    assert!(said.contains("cannot be used with"), "{said}");
-    assert!(!said.contains("ljos: notes"), "{said}");
+    assert_eq!(
+        one_line(&out.stderr),
+        "ljos: notes got an empty word, so run `ljos notes --help`.",
+        "{said}"
+    );
+    assert!(out.stdout.is_empty(), "{said}");
 }
 
 /// A title after `--` that reads like `--from` conflicts with the `--from`
