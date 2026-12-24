@@ -11,3 +11,8 @@ help and its example command, as in `ljos notes demo-kiln demo-tile`.
 An issue word spelled like a subcommand, such as `import` after
 `notes --json` or `define` after `workflow --`, is read as the issue.
 An extra word after it names `notes` or `workflow`.
+A separate value of `--start`, `--file`, or `--var` that is spelled
+like a subcommand, such as `define`, `render`, or `revise`, stays that
+flag's value.
+An extra word, an empty word, or a second ticket id after it names
+`workflow`.

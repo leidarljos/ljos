@@ -6273,12 +6273,19 @@ fn command_words_before_positional_subcommand_inner(args: &[String]) -> Vec<Stri
     cmd.build();
     let mut words = Vec::new();
     let mut skip_seat = false;
+    let mut skip_value = false;
     let mut separator = false;
     let mut flag_blocks = false;
     for arg in args {
         if skip_seat {
             skip_seat = false;
             continue;
+        }
+        if skip_value {
+            skip_value = false;
+            if !separator && !arg.starts_with('-') {
+                continue;
+            }
         }
         if arg == "--" {
             separator = true;
@@ -6291,6 +6298,9 @@ fn command_words_before_positional_subcommand_inner(args: &[String]) -> Vec<Stri
         if !separator && (arg.starts_with("--seat=") || arg.starts_with('-')) {
             if cmd.is_args_conflicts_with_subcommands_set() && flag_on_command(arg, &cmd) {
                 flag_blocks = true;
+            }
+            if value_flag_takes_separate_word(arg, &cmd) {
+                skip_value = true;
             }
             continue;
         }
@@ -6306,6 +6316,25 @@ fn command_words_before_positional_subcommand_inner(args: &[String]) -> Vec<Stri
         flag_blocks = false;
     }
     words
+}
+
+/// A joined `=value` already carries the value, so the next word is not it.
+fn value_flag_takes_separate_word(arg: &str, cmd: &clap::Command) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    let spelling = if arg.starts_with("--") {
+        flag_name(arg)
+    } else if arg.len() == 2 && arg.starts_with('-') {
+        arg
+    } else {
+        // A short flag with an attached value, as in `-sNAME`, has no
+        // separate value word.
+        return false;
+    };
+    value_flag_spellings(cmd)
+        .iter()
+        .any(|flag| flag == spelling)
 }
 
 fn flag_on_command(arg: &str, cmd: &clap::Command) -> bool {

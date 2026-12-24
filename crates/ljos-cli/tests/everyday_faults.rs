@@ -410,6 +410,31 @@ fn an_extra_word_after_an_issue_spelled_like_a_subcommand_names_the_verb() {
             "ljos: workflow expected the tracker id of the parent issue, \
              so run `ljos workflow proj-1a2b`.",
         ),
+        (
+            &["workflow", "--start", "render", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--start", "define", "demo-kiln", "demo-tile"][..],
+            "ljos: workflow expected the tracker id of the parent issue, \
+             so run `ljos workflow proj-1a2b`.",
+        ),
+        (
+            &["workflow", "--start", "render", "demo-kiln", ""][..],
+            "ljos: workflow got an empty word, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--file", "render", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--var", "define", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--start=render", "demo-kiln", "hello"][..],
+            "ljos: workflow got the extra word hello, so run `ljos workflow --help`.",
+        ),
     ];
     for (args, want) in cases {
         let out = home.run(args, &[]);
