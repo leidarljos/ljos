@@ -800,6 +800,104 @@ fn settled_consensus_untags_double_check() {
         .contains("-t double_check"));
 }
 
+#[test]
+fn malformed_ballots_cannot_become_a_solo_close() {
+    for invalid in [
+        "",
+        "[",
+        "null",
+        "{}",
+        "[null]",
+        r#"[{"agent":"clerk"}]"#,
+        r#"[{"agent":" ","choice":"block"}]"#,
+        r#"[{"agent":"clerk","choice":" "},{"agent":"papers","choice":"ship"}]"#,
+    ] {
+        let w = World::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a malformed tracker response to the fixture"
+        )]
+        std::fs::write(w.votes_dir.join("proj-own.json"), invalid).unwrap();
+        let refused = runner_finish(&w, "papers", "proj-own");
+        let said = text(&refused);
+        assert!(said.contains("Nothing was written."), "{invalid:?}: {said}");
+        assert!(said.contains("ballots"), "{said}");
+        assert_eq!(log_updates(&w, "proj-own"), 0);
+        assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+        assert!(!std::fs::read_to_string(&w.log)
+            .unwrap()
+            .contains("claimdag complete"));
+    }
+}
+
+#[test]
+fn an_unreadable_vote_stops_cancellation() {
+    let w = World::new();
+    w.set_vote_error("proj-own");
+    let result = w.ljos(
+        "papers",
+        &["finish", "proj-own", "--status", "cancelled", "--close"],
+        true,
+    );
+    let said = text(&result);
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+}
+
+fn audit_json(w: &World, issue: &str, success: bool) -> serde_json::Value {
+    let result = w.ljos("papers", &["audit", issue, "--json"], false);
+    assert_eq!(result.status.success(), success, "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", text(&result)));
+    assert_eq!(report["ok"], success, "{report}");
+    report
+}
+
+#[test]
+fn audit_distinguishes_a_read_error_from_no_ballots() {
+    let w = World::new();
+    let empty = audit_json(&w, "proj-own", true);
+    assert!(empty["consensus_ok"].is_null(), "{empty}");
+    w.set_vote_error("proj-own");
+    let broken = audit_json(&w, "proj-own", false);
+    assert_eq!(broken["consensus_ok"], false, "{broken}");
+    assert!(broken["notes"].to_string().contains("ballots unreadable"));
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+}
+
+#[test]
+fn audit_requires_agreement_and_reports_the_choice() {
+    for (reply, pass) in [
+        (r#"{"settling":"split","consensus":null}"#, false),
+        (
+            r#"{"settling":"agreed","choices":["a","b"],"consensus":[0.5,0.5]}"#,
+            false,
+        ),
+        (
+            r#"{"settling":"agreed","choices":["ship"],"consensus":[1.0]}"#,
+            true,
+        ),
+        ("{}", false),
+    ] {
+        let w = World::new();
+        script(
+            &w.root.join("bin"),
+            "vissue",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n vote) echo '[{{\"agent\":\"clerk\",\"choice\":\"ship\"}},{{\"agent\":\"papers\",\"choice\":\"ship\"}}]' ;;\n consensus) echo '{reply}' ;;\n *) exit 1 ;;\nesac\n"
+            ),
+        );
+        let report = audit_json(&w, "proj-own", pass);
+        assert_eq!(report["consensus_ok"], pass, "{report}");
+        if pass {
+            assert_eq!(report["consensus_winner"], "ship");
+        } else {
+            assert!(report["consensus_winner"].is_null());
+        }
+    }
+}
+
 /// A `vissue vote` that errors still fails closed. A missing ballot list is
 /// not the same as an unreadable one.
 #[test]
