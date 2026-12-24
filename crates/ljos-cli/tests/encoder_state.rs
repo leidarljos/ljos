@@ -436,6 +436,68 @@ fn a_cold_pack_order_search_drops_the_rows_a_warm_search_drops() {
     }
 }
 
+/// Stderr is not compared: a missing encoder names the install step, and a
+/// warm page does not.
+#[test]
+fn a_cold_pack_order_search_matches_warm_rows_without_an_encoder() {
+    let missing = r#"{"available":false,"answering":null,"enabled":true}"#;
+    let answering_left =
+        r#"{"available":true,"answering":true,"enabled":true,"remaining_ms":120000}"#;
+    let warm = r#"{"available":true,"answering":true,"enabled":true}"#;
+    let kiln = concat!(
+        r#"{"hits":[{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","#,
+        r#""score":0.8,"ts":"2026-01-01T00:00:00.000Z","#,
+        r#""entities":["horizon:standing","seat:travel"],"ballots":2,"of":2}],"#,
+        r#""rank":"fused"}"#,
+    );
+    let mixed = concat!(
+        r#"{"hits":["#,
+        r#"{"id":"k1","kind":"lesson","text":"the kiln fires at dusk","score":0.8,"#,
+        r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
+        r#""ballots":2,"of":2},"#,
+        r#"{"id":"k2","kind":"lesson","text":"a tuesday weather report","score":0.7,"#,
+        r#""ts":"2026-01-01T00:00:00.000Z","entities":["horizon:standing","seat:travel"],"#,
+        r#""ballots":2,"of":2}],"rank":"fused"}"#,
+    );
+    let weather = "a tuesday weather report";
+    let cases = [
+        (kiln, weather, false, false),
+        (mixed, weather, false, true),
+        (mixed, "kiln", true, false),
+    ];
+    for (pack, query, want_kiln, want_weather) in cases {
+        for tail in [
+            vec!["--as-of", "2026-01-01", query],
+            vec!["--rerank", query],
+        ] {
+            let mut args = vec!["search"];
+            args.extend(tail);
+            let warm_seat = serve_hits(warm, pack);
+            let (warm_code, warm_out, warm_err, _) = run(&warm_seat, &args);
+            assert!(warm_code == 0, "{args:?}: {warm_out}{warm_err}");
+            for (state, embedder) in [
+                ("missing", missing),
+                ("answering with time left", answering_left),
+            ] {
+                let seat = serve_hits(embedder, pack);
+                let (code, out, err, _) = run(&seat, &args);
+                assert!(code == 0, "{args:?} {state}: {out}{err}");
+                assert_eq!(
+                    out.contains("the kiln fires at dusk"),
+                    want_kiln,
+                    "{args:?} {state}: {out}"
+                );
+                assert_eq!(
+                    out.contains("id k2"),
+                    want_weather,
+                    "{args:?} {state}: {out}"
+                );
+                assert_eq!(out, warm_out, "{args:?} {state}");
+            }
+        }
+    }
+}
+
 /// An empty page while the encoder is loading still names the command to
 /// run again, with the remaining time when the writer sends one.
 #[test]
