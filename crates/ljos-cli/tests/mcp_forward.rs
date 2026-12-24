@@ -19,7 +19,7 @@ fn a_broken_reply_leaves_no_child_for_the_forwarder() {
 read -r initialize
 read -r initialized
 read -r call
-echo $ > "$0.pid"
+printf '%s\n' "$$" > "$0.pid"
 printf '\377\n'
 "#,
     );
