@@ -202,19 +202,37 @@ fn peer_issue(raw: &str) -> Option<String> {
     })
 }
 
-/// Protect a ticket open in a different conversation of the same seat.
-/// Only conflicting entries need a tracker read. A stale entry no longer
-/// blocks a write after the tracker records a handoff.
+fn check_shared_target(raw: &str) -> anyhow::Result<()> {
+    let assignee = super::holder_name();
+    if let Some(issue) = peer_issue(raw) {
+        return check_start_target(&issue, &assignee);
+    }
+    // A different server may own the sitting. Check the ticket's project
+    // directly, without treating a graph node or prose as a tracker id.
+    let id = raw.trim();
+    let Some(spot) = super::issue_spot::find(id) else {
+        return Ok(());
+    };
+    let card = spot
+        .card()
+        .ok_or_else(|| anyhow::anyhow!("claim: cannot read the holder of {id}"))?;
+    let held = super::unscoped_holder(card["claimed_by"].as_str().unwrap_or_default(), id);
+    // Other seats can contribute to the ticket under their own names.
+    if !held.is_empty() && super::holder_parts(held).0 == super::holder_parts(&assignee).0 {
+        check_recorded_holder(id, &assignee, &card)?;
+    }
+    Ok(())
+}
+
+/// Protect a ticket open in another conversation of the same seat.
+/// Re-read the holder after a handoff or a new connection.
 ///
 /// # Errors
 ///
 /// The tracker cannot confirm the caller or still names another holder.
 pub async fn check_shared_write(raw: &str) -> anyhow::Result<()> {
-    if let Some(issue) = peer_issue(raw) {
-        super::tool_bound::blocking(move || check_start_target(&issue, &super::holder_name()))
-            .await??;
-    }
-    Ok(())
+    let raw = raw.to_string();
+    super::tool_bound::blocking(move || check_shared_target(&raw)).await?
 }
 
 fn issue_scope_key(session: Option<&str>) -> IssueKey {
@@ -298,7 +316,10 @@ pub fn note_finished(issue: &str) {
 /// A write cannot take a different caller's issue by spelling only the
 /// shared seat. Re-read the tracker so release still permits a handoff.
 pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<()> {
-    let card = super::tracker_show_json(issue)?;
+    check_recorded_holder(issue, assignee, &super::tracker_show_json(issue)?)
+}
+
+fn check_recorded_holder(issue: &str, assignee: &str, card: &Value) -> anyhow::Result<()> {
     if matches!(card["state"].as_str(), Some("DONE" | "CANCELLED")) {
         return Ok(());
     }
@@ -477,10 +498,7 @@ pub fn note_issue(raw: Option<&str>) -> Result<String, String> {
     }
     match super::held_issue_read() {
         Ok(Some(id)) => {
-            if let Some(peer) = peer_issue(&id) {
-                check_start_target(&peer, &super::holder_name())
-                    .map_err(|err| claim_error(&err, &peer))?;
-            }
+            check_shared_target(&id).map_err(|err| claim_error(&err, &id))?;
             Ok(id)
         }
         Ok(None) => Err("ljos_note: pass an issue id".into()),
