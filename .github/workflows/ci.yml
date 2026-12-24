@@ -145,6 +145,8 @@ jobs:
           toolchain: 1.89.0
           components: clippy, rustfmt
       - name: Format
+        env:
+          RUSTFMT: ${{ github.workspace }}/scripts/ci-rustfmt.sh
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
