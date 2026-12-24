@@ -175,6 +175,48 @@ pub fn blank_issue(id: &str) -> bool {
     )
 }
 
+// The default sitting and a plain start are the same caller. Only
+// the reserved seat key has this spelling. Real session tags stay distinct.
+fn caller_holder(raw: &str) -> &str {
+    let Some((seat, _)) = raw.split_once('@') else {
+        return raw;
+    };
+    if raw == super::holder_for_session(seat, &super::seat_conversation_key(seat)) {
+        seat
+    } else {
+        raw
+    }
+}
+
+fn peer_issue(raw: &str) -> Option<String> {
+    let (seat, scope) = issue_scope_key(None);
+    let raw = raw.trim();
+    let slots = OPEN_ISSUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slots.iter().find_map(|((other, key), slot)| {
+        (other == &seat
+            && key != &scope
+            && (slot.id == raw || (raw.len() == 32 && super::work_id(&slot.id) == raw)))
+            .then(|| slot.id.clone())
+    })
+}
+
+/// Protect a ticket open in a different conversation of the same seat.
+/// Only conflicting entries need a tracker read. A stale entry no longer
+/// blocks a write after the tracker records a handoff.
+///
+/// # Errors
+///
+/// The tracker cannot confirm the caller or still names another holder.
+pub async fn check_shared_write(raw: &str) -> anyhow::Result<()> {
+    if let Some(issue) = peer_issue(raw) {
+        super::tool_bound::blocking(move || check_start_target(&issue, &super::holder_name()))
+            .await??;
+    }
+    Ok(())
+}
+
 fn issue_scope_key(session: Option<&str>) -> IssueKey {
     let seat = super::canonical_seat_name(&super::seat_name());
     let id = session
@@ -185,7 +227,7 @@ fn issue_scope_key(session: Option<&str>) -> IssueKey {
         .or_else(super::conversation_id);
     let scope = match id {
         Some(id) => format!("session:{id}"),
-        None => format!("holder:{}", super::holder_name()),
+        None => format!("holder:{}", caller_holder(&super::holder_name())),
     };
     (seat, scope)
 }
@@ -231,7 +273,9 @@ pub fn remember_issue(id: &str) {
     let key = issue_scope_key(None);
     let slot = OpenIssue {
         id: id.to_string(),
-        tagged: super::holder_parts(&super::holder_name()).1.is_some(),
+        tagged: super::holder_parts(caller_holder(&super::holder_name()))
+            .1
+            .is_some(),
     };
     OPEN_ISSUES
         .lock()
@@ -251,7 +295,7 @@ pub fn note_finished(issue: &str) {
     }
 }
 
-/// A start cannot take a different caller's issue by spelling only the
+/// A write cannot take a different caller's issue by spelling only the
 /// shared seat. Re-read the tracker so release still permits a handoff.
 pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<()> {
     let card = super::tracker_show_json(issue)?;
@@ -260,7 +304,9 @@ pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<
     }
     let held = card["claimed_by"].as_str().unwrap_or_default().trim();
     let clean = super::unscoped_holder(held, issue);
-    if !held.is_empty() && clean != super::unscoped_holder(assignee, issue) {
+    if !held.is_empty()
+        && caller_holder(clean) != caller_holder(super::unscoped_holder(assignee, issue))
+    {
         let seat = super::holder_parts(clean).0;
         return Err(super::policy_label::labelled(
             "claim-conflict",
@@ -276,7 +322,7 @@ pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<
 /// lost its tag must resolve the existing claim before filing a new one.
 pub(crate) fn check_start_owner(assignee: &str) -> anyhow::Result<()> {
     let (seat, _) = issue_scope_key(None);
-    let tagged = super::holder_parts(assignee).1.is_some();
+    let tagged = super::holder_parts(caller_holder(assignee)).1.is_some();
     let candidates: Vec<String> = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -430,7 +476,13 @@ pub fn note_issue(raw: Option<&str>) -> Result<String, String> {
         return Ok(id);
     }
     match super::held_issue_read() {
-        Ok(Some(id)) => Ok(id),
+        Ok(Some(id)) => {
+            if let Some(peer) = peer_issue(&id) {
+                check_start_target(&peer, &super::holder_name())
+                    .map_err(|err| claim_error(&err, &peer))?;
+            }
+            Ok(id)
+        }
         Ok(None) => Err("ljos_note: pass an issue id".into()),
         Err(err) => Err(err.to_string()),
     }
@@ -787,6 +839,17 @@ mod temp_path_tests {
         let reason = guard_off_reason().unwrap();
         assert!(!reason.contains('\n'), "{reason:?}");
         assert!(reason.contains("\\nrun-this"), "{reason}");
+    }
+
+    // Only the reserved default maps to the bare caller.
+    #[test]
+    fn the_default_sitting_and_a_plain_start_share_one_holder() {
+        let seat = "scope-default";
+        let bare = crate::holder_for_session(seat, &crate::seat_conversation_key(seat));
+        let tagged = crate::holder_for_session(seat, "explicit-session");
+        assert_eq!(caller_holder(&bare), seat);
+        assert_eq!(caller_holder(seat), seat);
+        assert_eq!(caller_holder(&tagged), tagged);
     }
 
     #[test]

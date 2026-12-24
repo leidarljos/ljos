@@ -374,6 +374,50 @@ fn run_order(case: &str, first_meta: bool) {
     assert_eq!(env.issue_org(&first_issue), original);
     assert_owner(case, &env, &first_issue, &original, expected_first_holder);
 
+    // An explicit id still belongs to its holder. In particular a sitting
+    // must check the holder before adding the first checklist child.
+    for (id, tool, args) in [
+        (
+            9,
+            "ljos_note",
+            serde_json::json!({"issue":first_issue,"text":"another note"}),
+        ),
+        (
+            10,
+            "ljos_options",
+            serde_json::json!({"issue":first_issue,"options":["a","b"]}),
+        ),
+        (
+            11,
+            "ljos_sitting",
+            serde_json::json!({"issue":first_issue,"items":["new item"]}),
+        ),
+        (12, "ljos_claim", serde_json::json!({"node":first_issue})),
+        (13, "ljos_complete", serde_json::json!({"node":first_issue})),
+        (
+            14,
+            "ljos_finish",
+            serde_json::json!({"issue":first_issue,"lesson":"wrong owner"}),
+        ),
+        (15, "ljos_release", serde_json::json!({"node":first_issue})),
+    ] {
+        let mut peer = second.clone();
+        peer["id"] = serde_json::json!(id);
+        peer["params"]["name"] = serde_json::json!(tool);
+        peer["params"]["arguments"] = args;
+        peer["params"]["arguments"]["seat"] = serde_json::json!(seat);
+        let response = call(&peer);
+        let prefix = format!("label claim-conflict: claim: {first_issue} is held by another ({expected_first_holder},");
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(&prefix)),
+            "{tool}: {response}"
+        );
+        assert_eq!(env.issue_org(&first_issue), original, "{tool}");
+        assert_owner(case, &env, &first_issue, &original, expected_first_holder);
+    }
+
     // Only the owner releases the ticket. The second caller then takes
     // the same ticket, with one tracker entry and one matching graph actor.
     let mut release = first.clone();
