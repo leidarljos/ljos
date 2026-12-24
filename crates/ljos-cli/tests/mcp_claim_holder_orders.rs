@@ -359,6 +359,12 @@ fn run_order(case: &str, first_meta: bool) {
     assert_refused(&call(&implicit_plan), &first_issue, expected_first_holder);
     assert_eq!(env.issue_org(&first_issue), original);
 
+    let mut named = second.clone();
+    named["id"] = serde_json::json!(8);
+    named["params"]["arguments"]["issue"] = serde_json::json!(first_issue);
+    assert_refused(&call(&named), &first_issue, expected_first_holder);
+    assert_eq!(env.issue_org(&first_issue), original);
+
     let mut checklist = second.clone();
     checklist["id"] = serde_json::json!(4);
     checklist["params"]["arguments"]["issue"] = serde_json::json!(first_issue);

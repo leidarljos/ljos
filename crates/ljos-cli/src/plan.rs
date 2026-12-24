@@ -130,6 +130,7 @@ pub fn start_plan(
     assignee: &str,
 ) -> Result<Opened> {
     if let Some(id) = parent {
+        crate::bookkeep::check_start_target(id, assignee)?;
         return add_to_parent(id, items, parallel, Some(assignee));
     }
     crate::bookkeep::check_start_owner(assignee)?;
