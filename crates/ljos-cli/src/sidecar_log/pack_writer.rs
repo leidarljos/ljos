@@ -287,6 +287,62 @@ mod tests {
         (root, dir.join("pack.lock"))
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_open_does_not_claim_the_winning_writers_file() {
+        use crate::sidecar_log::{FileLock, TRACKER_PACK_LOCK};
+
+        let _env = crate::test_env_read_lock();
+        let (root, lock) = fixture();
+        let advisory = root.path().join(TRACKER_PACK_LOCK);
+        let guard = FileLock::acquire(&advisory, false).unwrap().unwrap();
+        let other = format!("{}\n", i32::MAX);
+        let result = open_with(root.path(), &guard, |path| {
+            assert!(!fs::read(&advisory)?.is_empty());
+            crate::write_file(&lock, &other)?;
+            rfc9162_tiles::PackStore::open(path)
+        });
+        assert!(result.is_err());
+        assert!(fs::read(&advisory).unwrap().is_empty());
+        assert!(check(root.path(), &guard).is_err());
+        assert_eq!(fs::read_to_string(lock).unwrap(), other);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unfinished_scan_needs_the_exact_local_guard() {
+        use crate::sidecar_log::{FileLock, TRACKER_PACK_LOCK};
+
+        let _env = crate::test_env_read_lock();
+        let (root, lock) = fixture();
+        let advisory = root.path().join(TRACKER_PACK_LOCK);
+        let guard = FileLock::acquire(&advisory, false).unwrap().unwrap();
+        let owner = Owner::local(root.path(), &guard.0, i32::MAX).unwrap();
+        let pid_file = format!("{}\n", owner.pid);
+        for marker in [
+            format!("{}ljos-pack-v1 ", owner.loading),
+            owner
+                .loading
+                .replace(&owner.source, &format!("other-boot 1 {}", owner.pid)),
+            owner.loading.replace("ljos-load-v1", "ljos-load-v2"),
+        ] {
+            crate::write_file(&advisory, marker).unwrap();
+            crate::write_file(&lock, &pid_file).unwrap();
+            assert!(check(root.path(), &guard).is_err());
+            assert_eq!(fs::read_to_string(&lock).unwrap(), pid_file);
+        }
+
+        crate::write_file(&advisory, &owner.loading).unwrap();
+        crate::write_file(&lock, &pid_file).unwrap();
+        let writer = inspect(root.path()).unwrap();
+        assert!(recoverable(root.path(), &guard.0, writer));
+        crate::tracker_tmp::replace_file(&advisory, &owner.loading).unwrap();
+        assert!(!recoverable(root.path(), &guard.0, writer));
+        let replacement = FileLock::acquire(&advisory, true).unwrap().unwrap();
+        assert!(check(root.path(), &replacement).is_err());
+        assert_eq!(fs::read_to_string(lock).unwrap(), pid_file);
+    }
+
     #[test]
     fn reports_identity_without_altering_the_writer() {
         let _env = crate::test_env_read_lock();
