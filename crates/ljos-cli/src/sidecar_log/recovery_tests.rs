@@ -388,10 +388,11 @@ fn writer_child(test: &str, root: &Path) -> std::process::Command {
 #[cfg(target_os = "linux")]
 #[test]
 fn killed_scan_replays_concurrent_callers_once() {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::process::ExitStatusExt;
-    use std::time::{Duration, Instant};
+    use std::{
+        io::Read,
+        os::unix::{fs::MetadataExt, process::ExitStatusExt},
+        time::{Duration, Instant},
+    };
 
     let _env = crate::test_env_lock();
     if let Some(dir) = std::env::var_os(WRITER_DIRECTORY) {
