@@ -26,7 +26,7 @@ impl Waiter {
         Ok(Self(tx))
     }
 
-    pub(super) fn watch(self, mut child: Child) {
+    pub(super) fn watch(&self, mut child: Child) {
         drop(child.stdin.take());
         if let Err(mut err) = self.0.send(child) {
             // Keep ownership if the worker exits unexpectedly.
@@ -39,6 +39,43 @@ pub(super) fn spawn(command: &mut Command) -> io::Result<()> {
     let waiter = Waiter::ready()?;
     waiter.watch(command.spawn()?);
     Ok(())
+}
+
+/// A failed exchange can return through any read or write. Keep the child
+/// until the normal wait completes or the failed exchange hands it off.
+pub(super) struct Forwarded {
+    waiter: Waiter,
+    child: Option<Child>,
+}
+
+impl Forwarded {
+    pub(super) fn start(spawn: impl FnOnce() -> io::Result<Child>) -> io::Result<Self> {
+        let waiter = Waiter::ready()?;
+        Ok(Self {
+            waiter,
+            child: Some(spawn()?),
+        })
+    }
+
+    pub(super) fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("only Drop takes the child")
+    }
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    drop(child.stdin.take());
+                    let _ = child.kill();
+                }
+                Err(_) => {}
+            }
+            self.waiter.watch(child);
+        }
+    }
 }
 
 fn reap(rx: mpsc::Receiver<Child>) {
