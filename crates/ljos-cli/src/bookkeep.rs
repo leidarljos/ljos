@@ -16,7 +16,13 @@ static DURABLE_WRITES: AtomicUsize = AtomicUsize::new(0);
 /// in this process, keyed by conversation/holder scope so a shared MCP server
 /// never leaks one conversation's sitting into another.
 type IssueKey = (String, String);
-static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<IssueKey, String>> =
+
+struct OpenIssue {
+    id: String,
+    tagged: bool,
+}
+
+static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<IssueKey, OpenIssue>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Held for the body of a write that replaces a file.
@@ -206,7 +212,7 @@ pub fn session_issue(session: Option<&str>) -> Option<String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
-        .cloned()
+        .map(|slot| slot.id.clone())
 }
 
 /// The issue [`start_work`] filed and claimed for the current conversation,
@@ -223,10 +229,14 @@ pub fn remember_issue(id: &str) {
         return;
     }
     let key = issue_scope_key(None);
+    let slot = OpenIssue {
+        id: id.to_string(),
+        tagged: super::holder_parts(&super::holder_name()).1.is_some(),
+    };
     OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, id.to_string());
+        .insert(key, slot);
 }
 
 /// Drop the issue [`start_work`] opened for the current conversation, once that
@@ -236,28 +246,46 @@ pub fn note_finished(issue: &str) {
     let mut slots = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.get(&key).is_some_and(|id| id == issue) {
+    if slots.get(&key).is_some_and(|slot| slot.id == issue) {
         slots.remove(&key);
     }
 }
 
-/// A call that gained or lost its session tag cannot start over on the
-/// same seat while the other caller owns a ticket. Consult the tracker
-/// without treating the other caller's ticket as this call's default.
+/// A start cannot take a different caller's issue by spelling only the
+/// shared seat. Re-read the tracker so release still permits a handoff.
+pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<()> {
+    let card = super::tracker_show_json(issue)?;
+    if matches!(card["state"].as_str(), Some("DONE" | "CANCELLED")) {
+        return Ok(());
+    }
+    let held = card["claimed_by"].as_str().unwrap_or_default().trim();
+    let clean = super::unscoped_holder(held, issue);
+    if !held.is_empty() && clean != super::unscoped_holder(assignee, issue) {
+        let seat = super::holder_parts(clean).0;
+        return Err(super::policy_label::labelled(
+            "claim-conflict",
+            format!(
+                "claim: {issue} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {seat} TEXT`."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Two tagged sessions may work independently. A call that gained or
+/// lost its tag must resolve the existing claim before filing a new one.
 pub(crate) fn check_start_owner(assignee: &str) -> anyhow::Result<()> {
-    let (seat, scope) = issue_scope_key(None);
-    let bare = format!("holder:{seat}");
+    let (seat, _) = issue_scope_key(None);
+    let tagged = super::holder_parts(assignee).1.is_some();
     let candidates: Vec<String> = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .filter(|((other_seat, other_scope), _)| {
-            *other_seat == seat && (scope == bare) != (*other_scope == bare)
-        })
-        .map(|(_, issue)| issue.clone())
+        .filter(|((other_seat, _), slot)| *other_seat == seat && slot.tagged != tagged)
+        .map(|(_, slot)| slot.id.clone())
         .collect();
     for issue in candidates {
-        super::check_tracker_claim_conflict(&issue, assignee)?;
+        check_start_target(&issue, assignee)?;
     }
     Ok(())
 }
@@ -288,23 +316,23 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
         .filter(|id| !blank_issue(id))
         .map(str::to_string);
     let current = open_issue();
+    let assignee = super::holder_name();
+    if let Some(id) = explicit.as_ref().or(current.as_ref()) {
+        check_start_target(id, &assignee).map_err(|err| claim_error(&err, id))?;
+    }
     let (id, fresh) = if let Some(explicit_id) = explicit {
         if current.as_deref() == Some(explicit_id.as_str()) {
             (explicit_id, false)
         } else {
-            if super::tracker_show_json(&explicit_id).is_err() {
-                return Err(format!("issue {explicit_id} not found"));
-            }
             (explicit_id, true)
         }
     } else if let Some(id) = current {
         (id, false)
     } else {
-        check_start_owner(&super::holder_name()).map_err(|err| claim_error(&err, "a new ticket"))?;
+        check_start_owner(&assignee).map_err(|err| claim_error(&err, "a new ticket"))?;
         (file_task(&task, repo)?, true)
     };
-    let claimed =
-        super::claim(&id, &super::holder_name()).map_err(|err| claim_error(&err, &id))?;
+    let claimed = super::claim(&id, &assignee).map_err(|err| claim_error(&err, &id))?;
     remember_issue(&id);
     let noted = if fresh {
         String::new()
