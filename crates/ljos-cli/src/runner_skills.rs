@@ -45,14 +45,8 @@ fn recorded(path: &Path) -> Option<String> {
 }
 
 fn record(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = sidecar(path).parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    return std::fs::write(sidecar(path), format!("{}\n", skill_hash(bytes)));
+    let stamp = format!("{}\n", skill_hash(bytes));
+    crate::bookkeep::replace_whole(&sidecar(path), stamp.as_bytes())
 }
 
 fn looks_like_ljos_skill(bytes: &[u8]) -> bool {
@@ -63,8 +57,20 @@ fn looks_like_ljos_skill(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn classify(path: &Path, want: &str) -> SkillKind {
-    let Ok(bytes) = std::fs::read(path) else {
-        return SkillKind::Missing;
+    // Only a missing path is safe to create. Leave links, non-files and
+    // unreadable entries to whoever manages them.
+    let stamp = sidecar(path);
+    for entry in [path, stamp.as_path()] {
+        match entry.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return SkillKind::HandEdited,
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SkillKind::Missing,
+        Err(_) => return SkillKind::HandEdited,
     };
     if bytes == want.as_bytes() {
         return SkillKind::Current;
@@ -73,20 +79,16 @@ pub(crate) fn classify(path: &Path, want: &str) -> SkillKind {
     match recorded(path) {
         Some(saved) if saved == have => SkillKind::StaleOwned,
         Some(_) => SkillKind::HandEdited,
-        None if looks_like_ljos_skill(&bytes) => SkillKind::StaleOwned,
+        None if matches!(stamp.try_exists(), Ok(false)) && looks_like_ljos_skill(&bytes) => {
+            SkillKind::StaleOwned
+        }
         None => SkillKind::HandEdited,
     }
 }
 
 fn write_skill_file(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(path, text)?;
+    // Readers may start while a different process refreshes its copy.
+    crate::bookkeep::replace_whole(path, text.as_bytes())?;
     record(path, text.as_bytes())
 }
 
@@ -225,15 +227,8 @@ fn write_stamp() {
     let Some(path) = stamp_path() else {
         return;
     };
-    let stamp = refresh_identity();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    let _ = std::fs::write(path, format!("{stamp}\n"));
+    let stamp = format!("{}\n", refresh_identity());
+    let _ = crate::bookkeep::replace_whole(&path, stamp.as_bytes());
 }
 
 /// Refresh on the first run whose shipped skill bytes differ from the
@@ -302,6 +297,73 @@ mod tests {
         )]
         std::fs::write(&path, want).unwrap();
         assert_eq!(classify(&path, want), SkillKind::Current);
+    }
+
+    #[test]
+    fn unreadable_content_and_invalid_stamps_do_not_grant_ownership() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        assert_eq!(classify(dir.path(), "new"), SkillKind::HandEdited);
+        write_skill_file(&path, old_skill()).unwrap();
+        crate::bookkeep::replace_whole(&sidecar(&path), b"partial").unwrap();
+        assert_eq!(classify(&path, "new"), SkillKind::HandEdited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_skills_and_stamps_remain_under_external_management() {
+        use std::os::unix::fs::symlink;
+
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("external");
+        crate::bookkeep::replace_whole(&target, old_skill().as_bytes()).unwrap();
+        let link = dir.path().join("SKILL.md");
+        symlink(&target, &link).unwrap();
+        assert!(install_skill(&link, false).ok);
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), old_skill());
+
+        let missing = dir.path().join("other/SKILL.md");
+        std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
+        symlink(&target, sidecar(&missing)).unwrap();
+        assert!(install_skill(&missing, false).ok);
+        assert!(!missing.exists());
+        assert!(sidecar(&missing).is_symlink());
+    }
+
+    #[test]
+    fn open_readers_keep_the_whole_skill_and_hash_during_refresh() {
+        use std::io::Read;
+
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        let old = old_skill();
+        write_skill_file(&path, old).unwrap();
+        let mut prior = std::fs::File::open(&path).unwrap();
+        let mut stamp = std::fs::File::open(sidecar(&path)).unwrap();
+
+        let step = install_skill(&path, false);
+        assert!(step.ok && step.detail.contains("wrote"), "{step:?}");
+        let mut contents = String::new();
+        prior.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, old);
+        contents.clear();
+        stamp.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents.trim(), skill_hash(old.as_bytes()));
+        let current = crate::skill_text();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        assert_eq!(recorded(&path), Some(skill_hash(current.as_bytes())));
+
+        crate::bookkeep::replace_whole(&path, b"").unwrap();
+        let step = install_skill(&path, false);
+        assert!(
+            step.ok && step.detail.contains("edited by hand"),
+            "{step:?}"
+        );
+        assert!(std::fs::read(&path).unwrap().is_empty());
     }
 
     #[test]
