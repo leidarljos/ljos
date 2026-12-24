@@ -923,6 +923,61 @@ fn audit_json(w: &World, issue: &str, success: bool) -> serde_json::Value {
 }
 
 #[test]
+fn a_settled_distribution_cannot_clear_an_objection_on_closed_work() {
+    for (votes, choice, pass, winner) in [
+        (vec![("papers", "ship")], "ship", true, None),
+        (vec![("papers", "hold")], "hold", false, None),
+        (
+            vec![("papers", "ship"), ("clerk", "hold")],
+            "ship",
+            false,
+            None,
+        ),
+        (
+            vec![("papers", "ship"), ("clerk", "ship")],
+            "ship",
+            true,
+            Some("ship"),
+        ),
+    ] {
+        let w = World::new();
+        let org = w.org().replace(
+            "* STARTED [#C] already tagged",
+            "* DONE [#C] already tagged",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sets the tagged fixture ticket to its completed state"
+        )]
+        std::fs::write(w.tracker.join("Software/proj/issues.org"), &org).unwrap();
+        w.set_votes("proj-dchk", &votes);
+        script(
+            &w.root.join("bin"),
+            "vissue",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+    vote) cat '{}/proj-dchk.json' ;;
+    consensus) echo '{{"settling":"agreed","choices":["{choice}"],"consensus":[1.0]}}' ;;
+    *) exit 1 ;;
+esac
+"#,
+                w.votes_dir.display()
+            ),
+        );
+        let report = audit_json(&w, "proj-dchk", pass);
+        assert_eq!(report["consensus_winner"].as_str(), winner, "{report}");
+        if pass && winner.is_none() {
+            assert!(report["consensus_ok"].is_null(), "{report}");
+            assert!(report["notes"].to_string().contains("solo"), "{report}");
+        } else {
+            assert_eq!(report["consensus_ok"], pass, "{report}");
+        }
+        assert_eq!(w.org(), org);
+    }
+}
+
+#[test]
 fn audit_distinguishes_a_read_error_from_no_ballots() {
     let w = World::new();
     let empty = audit_json(&w, "proj-own", true);

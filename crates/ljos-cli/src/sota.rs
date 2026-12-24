@@ -302,6 +302,29 @@ fn audit_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<String> {
         .context("no single leading choice")
 }
 
+/// A settled distribution need not satisfy the ticket's close rules.
+/// Reuse the distinct-voter and objection checks for completed work.
+/// A tagged solo close can have evidence without having a winning vote.
+fn completed_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<Option<String>> {
+    use crate::CloseClass;
+
+    let counted = crate::panel_gate::counted_ballots(issue, rows);
+    let solo = crate::card_has_tag(card, crate::DOUBLE_CHECK_TAG)
+        && !crate::is_decision(card)
+        && crate::card_quorum(card).is_none_or(|n| n < 2);
+    // A completed ticket need not record the closer. The identity of
+    // the reader plays no part in the audit.
+    let expected = match crate::classify_close_ballots(card, "", &counted, &BTreeSet::new()) {
+        CloseClass::UnderCount { .. } | CloseClass::OnlyCloser { .. } if solo => return Ok(None),
+        class => crate::close_from_class(issue, class)?.choice,
+    };
+    let winner = audit_choice(issue, card, &counted)?;
+    if !expected.eq_ignore_ascii_case(&winner) {
+        bail!("the reported choice differs from the counted ballots");
+    }
+    Ok(Some(winner))
+}
+
 fn select_sample(
     raw: &str,
     project: &str,
@@ -489,8 +512,17 @@ fn audit_card(issue: &str, card: &Value) -> AuditReport {
     let (consensus_winner, consensus_ok) = if unreadable {
         (None, Some(false))
     } else if ballots > 0 {
-        match audit_choice(issue, card, &ballots_vec) {
-            Ok(choice) => (Some(choice), Some(true)),
+        let result = if state == "DONE" {
+            completed_choice(issue, card, &ballots_vec)
+        } else {
+            audit_choice(issue, card, &ballots_vec).map(Some)
+        };
+        match result {
+            Ok(Some(choice)) => (Some(choice), Some(true)),
+            Ok(None) => {
+                notes.push("The solo close has fewer votes than a quorum.".into());
+                (None, None)
+            }
             Err(err) => {
                 notes.push(format!("consensus check failed: {err:#}"));
                 (None, Some(false))
