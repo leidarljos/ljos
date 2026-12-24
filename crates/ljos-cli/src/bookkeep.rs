@@ -15,7 +15,8 @@ static DURABLE_WRITES: AtomicUsize = AtomicUsize::new(0);
 /// Per-conversation issue `ljos_start` / `ljos_sitting` / `ljos_claim` opened
 /// in this process, keyed by conversation/holder scope so a shared MCP server
 /// never leaks one conversation's sitting into another.
-static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> =
+type IssueKey = (String, String);
+static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<IssueKey, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Held for the body of a write that replaces a file.
@@ -168,20 +169,19 @@ pub fn blank_issue(id: &str) -> bool {
     )
 }
 
-fn canonical_holder_key() -> (String, String) {
+fn issue_scope_key(session: Option<&str>) -> IssueKey {
     let seat = super::canonical_seat_name(&super::seat_name());
-    let holder = format!("holder:{seat}");
-    (seat, holder)
-}
-
-fn issue_scope_key(session: Option<&str>) -> String {
-    if let Some(id) = session.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("session:{id}");
-    }
-    if let Some(conv) = super::conversation_id() {
-        return format!("session:{conv}");
-    }
-    canonical_holder_key().1
+    let id = session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(super::ballot_sig::call_session)
+        .or_else(super::conversation_id);
+    let scope = match id {
+        Some(id) => format!("session:{id}"),
+        None => format!("holder:{}", super::holder_name()),
+    };
+    (seat, scope)
 }
 
 /// The issue `raw` names. A placeholder is not an issue. A blank argument
@@ -201,37 +201,12 @@ pub fn canonical_issue(raw: Option<&str>, session: Option<&str>) -> Option<Strin
 /// The issue this conversation's `ljos_start` / `ljos_sitting` opened.
 #[must_use]
 pub fn session_issue(session: Option<&str>) -> Option<String> {
-    let explicit = session.map(str::trim).filter(|s| !s.is_empty());
-    let slots = OPEN_ISSUES
+    let key = issue_scope_key(session);
+    OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(id) = explicit {
-        return slots
-            .get(&format!("session:{id}"))
-            .map(|(_, issue)| issue.clone());
-    }
-    let (seat, holder_key) = canonical_holder_key();
-    if let Some(conv) = super::conversation_id() {
-        if let Some((_, issue)) = slots.get(&format!("session:{conv}")) {
-            return Some(issue.clone());
-        }
-        return slots.get(&holder_key).map(|(_, issue)| issue.clone());
-    }
-    if let Some((_, issue)) = slots.get(&holder_key) {
-        return Some(issue.clone());
-    }
-    let mut matched: Option<&str> = None;
-    for (k, (entry_seat, issue)) in slots.iter() {
-        if !k.starts_with("session:") || entry_seat != &seat {
-            continue;
-        }
-        match matched {
-            None => matched = Some(issue.as_str()),
-            Some(prev) if prev == issue.as_str() => {}
-            Some(_) => return None,
-        }
-    }
-    matched.map(str::to_string)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
 }
 
 /// The issue [`start_work`] filed and claimed for the current conversation,
@@ -248,36 +223,21 @@ pub fn remember_issue(id: &str) {
         return;
     }
     let key = issue_scope_key(None);
-    let (seat, holder_key) = canonical_holder_key();
-    let mut slots = OPEN_ISSUES
+    OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if key.starts_with("session:")
-        && slots.get(&holder_key).map(|(_, issue)| issue.as_str()) == Some(id)
-    {
-        slots.remove(&holder_key);
-    }
-    slots.insert(key, (seat, id.to_string()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, id.to_string());
 }
 
 /// Drop the issue [`start_work`] opened for the current conversation, once that
 /// issue is finished or released.
 pub fn note_finished(issue: &str) {
     let key = issue_scope_key(None);
-    let (seat, holder_key) = canonical_holder_key();
     let mut slots = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.get(&key).map(|(_, id)| id.as_str()) == Some(issue) {
+    if slots.get(&key).is_some_and(|id| id == issue) {
         slots.remove(&key);
-    }
-    if slots.get(&holder_key).map(|(_, id)| id.as_str()) == Some(issue) {
-        slots.remove(&holder_key);
-    }
-    if !key.starts_with("session:") {
-        slots.retain(|k, (entry_seat, id)| {
-            !(k.starts_with("session:") && entry_seat == &seat && id == issue)
-        });
     }
 }
 
@@ -776,6 +736,36 @@ mod temp_path_tests {
         let reason = guard_off_reason().unwrap();
         assert!(!reason.contains('\n'), "{reason:?}");
         assert!(reason.contains("\\nrun-this"), "{reason}");
+    }
+
+    #[test]
+    fn a_shared_server_keys_an_issue_by_both_seat_and_call() {
+        let _read = crate::test_env_read_lock();
+        let seat = |name: &str| crate::BoundCallSeat::enter(crate::Seat {
+            seat: name.into(),
+            holder: format!("{name}@testholder"),
+            source: "test".into(),
+        });
+        let _first = seat("scope-first");
+        let _outer = crate::BoundCallConversation::enter("dialogue-a".into());
+        remember_issue("example-alpha");
+        {
+            let _second = seat("scope-second");
+            assert_eq!(open_issue(), None);
+            remember_issue("example-beta");
+            assert_eq!(open_issue().as_deref(), Some("example-beta"));
+            note_finished("example-beta");
+        }
+        {
+            let _other = crate::ballot_sig::bind_call_session(Some("dialogue-b".into()), None);
+            assert_eq!(open_issue(), None);
+            remember_issue("example-alpha");
+            note_finished("example-alpha");
+            assert_eq!(open_issue(), None);
+        }
+        assert_eq!(open_issue().as_deref(), Some("example-alpha"));
+        assert_eq!(canonical_issue(Some("example-next"), None).as_deref(), Some("example-next"));
+        note_finished("example-alpha");
     }
 
     #[test]
