@@ -63,7 +63,7 @@ already has it. `ljos recall` lists those working notes apart from the
 facts, under an `unverified logbook notes` heading, each labelled by its
 agent-derived origin.
 `finish` takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
-claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
+claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
 complete the node; a node a gone conversation of this seat has claimed
 is released under that conversation's name. `ljos_complete` completes
 such a node under that conversation's name and takes no claim. Only
@@ -532,7 +532,7 @@ related memories only with `--verbose`, and learns from an outcome only
 when `--outcome` names one. Without
 `--lesson` it says so;
 a sitting that taught nothing worth two sentences is rare. A `checklist`
-heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place. By hand, a
+heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. By hand, a
 plain `finish` is two steps:
 
 1. `ljos remember "..."` when the sitting taught a lesson. `finish` files
@@ -555,7 +555,16 @@ Each flag adds a step:
   `ljos complete` alone leaves the ticket open. With `failed` on a ticket that is not a checklist heading, `--close`
   still releases the node and leaves the ticket open.
 
-Close a regular ticket with `ljos finish ID --close` (or `ljos_finish` with `close: true`) once a verified deed and settled consensus are in place, or with `--status cancelled --close` when no child is open and ballots are not split.
+Close a regular ticket with `ljos finish ID --close` or `ljos_finish` with
+`close: true` after its children are closed and its deed verifies.
+Seek independent agreement on consequential changes.
+If ballots are absent or too few, one holder may close regular work.
+The ticket gets `double_check` so a reviewer can sample it.
+A quorum set to two or more still applies.
+Split, blocking or unreadable ballots stop the close.
+Decisions need consensus. Workflow and signoff checks still apply.
+Use `--status cancelled --close` when no child is open and ballots
+are not split.
 
 Whatever the outcome, the claim and the finish commit the ticket when the tracker is a git checkout.
 `ljos claim` commits that claim, `sitting` commits after its claim and `finish` at the end of the work.
@@ -823,4 +832,4 @@ The row keeps the quote, the time, the seat that wrote it down, and the
 tracker commit of that write. A grant written into the file by hand is
 ignored. For `push=own`, `--via` is RECORDER, a seat other than SEAT.
 Legacy `close=` rows in `vissue.toml` remain parseable, while ticket close
-is gated by verified deed and settled consensus rather than an owner grant.
+uses the evidence and voting checks for its type.
