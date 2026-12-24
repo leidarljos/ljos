@@ -114,6 +114,7 @@ pub use output::{emit_text, say_text, tell_text};
 
 pub mod admit;
 pub mod ask_pack;
+mod background;
 pub mod ballot_sig;
 pub mod book_queue;
 pub mod bookkeep;
@@ -19155,10 +19156,10 @@ fn encoder_is_cold() -> bool {
 /// kill the load.
 fn start_encoder_warm() {
     if take_warm_turn(&runtime_dir().join("encoder-warming")) {
-        // The unit-test binary is this process. Spawning it re-enters the harness.
+        // Keep the unit-test process from starting the installed helper.
         #[cfg(not(test))]
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = warm_command(&exe).spawn();
+        if let Some(exe) = book_queue::ljos_exe() {
+            let _ = background::spawn(&mut warm_command(&exe));
         }
     }
 }
@@ -66822,9 +66823,12 @@ fn persist_one_tracker_file(
     // The first attempt is this push. A non-fast-forward comes back here
     // and [`tracker_push::publish_explicit`] unions the org headings, then
     // retries to the same checked destination.
-    let mut child = match spawn_background_push(dir, &destination.remote, &destination.branch, out)
-    {
-        Ok(Some(child)) => child,
+    let started_push = background::Waiter::ready().and_then(|waiter| {
+        spawn_background_push(dir, &destination.remote, &destination.branch, out)
+            .map(|child| child.map(|child| (waiter, child)))
+    });
+    let (waiter, mut child) = match started_push {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             let _ = std::fs::remove_file(&log);
             let _ = std::fs::remove_file(push_child_record(&log));
@@ -66927,9 +66931,11 @@ fn persist_one_tracker_file(
                     std::thread::sleep(std::time::Duration::from_millis(200).min(left));
                     continue;
                 }
+                waiter.watch(child);
                 return say(background(started.elapsed()));
             }
             Err(e) => {
+                waiter.watch(child);
                 return say(format!(
                     "tracker git: committed {message}; push failed: {e}\n"
                 ))

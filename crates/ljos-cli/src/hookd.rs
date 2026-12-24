@@ -500,7 +500,7 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
     if !try_flock(&lock) {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::book_queue::ljos_exe()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -536,7 +536,7 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
             Ok(())
         });
     }
-    let _ = cmd.spawn();
+    crate::background::spawn(&mut cmd).ok()?;
     Some(lock)
 }
 
