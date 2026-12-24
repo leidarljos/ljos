@@ -1117,6 +1117,7 @@ mod tests {
 
     #[test]
     fn samples_visit_each_closed_id_once_for_a_stable_list() {
+        let _guard = crate::test_env_read_lock();
         let rows = r#"[{"project":"p","state":"DONE","id":"p-c"},
                        {"project":"p","state":"DONE","id":"p-a"},
                        {"project":"p","state":"DONE","id":"p-b"}]"#;
@@ -1130,6 +1131,7 @@ mod tests {
 
     #[test]
     fn only_a_valid_empty_listing_means_no_sample() {
+        let _guard = crate::test_env_read_lock();
         let round = std::num::NonZeroUsize::MIN;
         assert_eq!(select_sample("[]", "p", round).unwrap(), None);
         for invalid in [
