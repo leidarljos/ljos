@@ -16398,6 +16398,15 @@ pub fn recorded_sitting() -> Option<String> {
 /// PID nor its seat record can identify the caller's ticket. Delegated
 /// calls still need the chain to find their parent's sitting.
 fn sitting_ancestry() -> Vec<(u32, String)> {
+    // The process tree belongs to the shared server. An ordinary call
+    // with its own tagged holder can use only that holder's records.
+    if let Some(call) = call_seat_now() {
+        let (session, agent) = ballot_sig::call_session_snapshot();
+        let delegated = agent.is_some() || session.or_else(call_conversation_now).is_some_and(|id| subagent_id(&id));
+        if !delegated && holder_parts(&call.holder).1.is_some() {
+            return Vec::new();
+        }
+    }
     if cursor_conversation().is_none()
         && runner_session_id().is_some_and(|id| {
             !subagent_id(&id) && holder_name() == holder_for_session(&seat_name(), &id)
@@ -99216,6 +99225,38 @@ Body.\n",
             held_from_records_in(&[], dir.path(), &chain, "bob", graph).as_deref(),
             Some("acme-bob1")
         );
+    }
+
+    #[test]
+    fn a_tagged_call_ignores_a_newer_sitting_on_the_shared_process() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (pid, comm) = this_comm();
+        for (tag, tick) in [("self", 1), ("peer", 2)] {
+            let body = format!(
+                "reader@{tag}\nreader\n{pid}\n{comm}\n2026-11-16T00:00:0{tick}Z\nexample-{tag}\n-\n\n\n"
+            );
+            plant_state(&dir.path().join(format!("hold-{tag}")), body.as_bytes());
+        }
+        let _seat = BoundCallSeat::enter(Seat {
+            seat: "reader".into(),
+            holder: "reader@self".into(),
+            source: "test".into(),
+        });
+        for id in [None, Some("reader-thread-0001")] {
+            let _thread = id.map(|value| BoundCallConversation::enter(value.into()));
+            let chain = sitting_ancestry();
+            assert!(chain.is_empty());
+            let held = held_from_records_in(
+                &conversation_holders(),
+                dir.path(),
+                &chain,
+                "reader",
+                "-",
+            );
+            assert_eq!(held.as_deref(), Some("example-self"));
+        }
     }
 
     /// Two conversations of one seat share the runner pid. The hold the

@@ -6534,15 +6534,16 @@ impl ServerHandler for LjosServer {
                 }
             }
         }
-        if let Some(arguments) = request.arguments.as_mut() {
-            supply_issue(arguments, session.as_deref());
-            arguments.remove("seat");
-        }
-        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        // `call` borrows the router. A temporary router is dropped at the
-        // end of the statement that builds the future, before the call runs.
-        let router = tool_router_shared();
-        let call = router.call(tcc);
+        // Resolve a blank issue only after the seat, thread and session
+        // of this request are bound. The server can host several callers.
+        let call = async move {
+            if let Some(arguments) = request.arguments.as_mut() {
+                supply_issue(arguments, None);
+                arguments.remove("seat");
+            }
+            let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+            tool_router_shared().call(tcc).await
+        };
         let seated_call = async move {
             match seat {
                 Some(seat) => ljos_cli::with_call_seat(seat, call).await,
