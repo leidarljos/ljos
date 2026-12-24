@@ -241,6 +241,35 @@ pub fn note_finished(issue: &str) {
     }
 }
 
+/// A call that gained or lost its session tag cannot start over on the
+/// same seat while the other caller owns a ticket. Consult the tracker
+/// without treating the other caller's ticket as this call's default.
+pub(crate) fn check_start_owner(assignee: &str) -> anyhow::Result<()> {
+    let (seat, scope) = issue_scope_key(None);
+    let bare = format!("holder:{seat}");
+    let candidates: Vec<String> = OPEN_ISSUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|((other_seat, other_scope), _)| {
+            *other_seat == seat && (scope == bare) != (*other_scope == bare)
+        })
+        .map(|(_, issue)| issue.clone())
+        .collect();
+    for issue in candidates {
+        super::check_tracker_claim_conflict(&issue, assignee)?;
+    }
+    Ok(())
+}
+
+fn claim_error(err: &anyhow::Error, id: &str) -> String {
+    if let Some(policy) = super::policy_label::as_policy(err) {
+        format!("label {}: {}", policy.label, policy.detail)
+    } else {
+        format!("ljos_start could not claim {id}: {err:#}")
+    }
+}
+
 /// File one issue for `task` when this conversation has none, claim it, and
 /// remember it. Passing an explicit `issue` switches this conversation to that
 /// issue instead of silently reusing an older sitting.
@@ -271,17 +300,11 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
     } else if let Some(id) = current {
         (id, false)
     } else {
+        check_start_owner(&super::holder_name()).map_err(|err| claim_error(&err, "a new ticket"))?;
         (file_task(&task, repo)?, true)
     };
-    // A bare caller and a tagged caller can find the same open issue.
-    // Only its owner can bind it to a conversation and add the task.
-    let claimed = super::claim(&id, &super::holder_name()).map_err(|err| {
-        if let Some(policy) = super::policy_label::as_policy(&err) {
-            format!("label {}: {}", policy.label, policy.detail)
-        } else {
-            format!("ljos_start could not claim {id}: {err:#}")
-        }
-    })?;
+    let claimed =
+        super::claim(&id, &super::holder_name()).map_err(|err| claim_error(&err, &id))?;
     remember_issue(&id);
     let noted = if fresh {
         String::new()
