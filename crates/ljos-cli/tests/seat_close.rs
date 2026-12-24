@@ -978,6 +978,73 @@ esac
 }
 
 #[test]
+fn audit_checks_the_latest_signature_on_the_ticket_against_its_pin() {
+    use ljos_cli::ballot_sig;
+
+    let w = World::new();
+    let issue = "proj-dchk";
+    let org = w.org().replace(
+        "* STARTED [#C] already tagged",
+        "* DONE [#C] already tagged",
+    );
+    let write = |path: &str, text: &str| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a private tracker fixture"
+        )]
+        std::fs::write(w.tracker.join(path), text).unwrap();
+    };
+    write("Software/proj/issues.org", &org);
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        r#"#!/bin/sh
+test "$1" = vote || exit 1
+echo '[{"agent":"clerk","choice":"hold"},{"agent":"clerk","choice":"ship","sig":"yes","signature":"yes"}]'
+"#,
+    );
+    let layout = vissue_core::Layout::new(w.tracker.clone(), "Software");
+    let note = |text: &str| vissue_core::ops::note(&layout, issue, text).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    let public = hex::encode(key.verifying_key().to_bytes());
+    let pin = format!("clerk {public}\n");
+    let sign = |id: &str, choice: &str| {
+        ballot_sig::sign_bound(&key, id, "clerk", choice, "reader", "-")
+    };
+    let check = |n: usize| {
+        let before = w.org();
+        let report = audit_json(&w, issue, true);
+        assert_eq!(report["ballots"], 1, "{report}");
+        assert_eq!(report["signed_ballots"], n, "{report}");
+        assert!(report["consensus_ok"].is_null(), "{report}");
+        assert_eq!(w.org(), before);
+        report
+    };
+
+    let pins = ".ljos-seat-keys";
+    assert_eq!(check(0)["verdict"], "warn");
+    note(&sign(issue, "ship"));
+    check(0);
+    write(pins, &pin);
+    check(1);
+    write(pins, &format!("{pin}reviewer {public}\n"));
+    check(0);
+    write(pins, &format!("{pin}{pin}"));
+    assert!(check(0)["notes"].to_string().contains("signing pins"));
+    write(pins, &pin);
+    note(&sign("proj-own", "ship"));
+    check(0);
+    note(&sign(issue, "hold"));
+    check(0);
+    note(&sign(issue, "ship"));
+    check(1);
+    note(&ballot_sig::withdrawn_line("clerk", "reader", "-"));
+    check(0);
+    note(&sign(issue, "ship"));
+    check(1);
+}
+
+#[test]
 fn audit_distinguishes_a_read_error_from_no_ballots() {
     let w = World::new();
     let empty = audit_json(&w, "proj-own", true);
