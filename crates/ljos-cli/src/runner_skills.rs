@@ -313,21 +313,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn linked_skills_and_stamps_remain_under_external_management() {
-        use std::os::unix::fs::symlink;
+        fn skill_link(target: &Path, link: &Path) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture links a skill or its checksum, outside any hook directory"
+            )]
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
 
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("external");
         crate::bookkeep::replace_whole(&target, old_skill().as_bytes()).unwrap();
         let link = dir.path().join("SKILL.md");
-        symlink(&target, &link).unwrap();
+        skill_link(&target, &link);
         assert!(install_skill(&link, false).ok);
         assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), old_skill());
 
         let missing = dir.path().join("other/SKILL.md");
         std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
-        symlink(&target, sidecar(&missing)).unwrap();
+        skill_link(&target, &sidecar(&missing));
         assert!(install_skill(&missing, false).ok);
         assert!(!missing.exists());
         assert!(sidecar(&missing).is_symlink());
