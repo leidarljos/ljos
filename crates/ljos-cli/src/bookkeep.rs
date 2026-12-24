@@ -792,11 +792,13 @@ mod temp_path_tests {
     #[test]
     fn a_shared_server_keys_an_issue_by_both_seat_and_call() {
         let _read = crate::test_env_read_lock();
-        let seat = |name: &str| crate::BoundCallSeat::enter(crate::Seat {
-            seat: name.into(),
-            holder: format!("{name}@testholder"),
-            source: "test".into(),
-        });
+        let seat = |name: &str| {
+            crate::BoundCallSeat::enter(crate::Seat {
+                seat: name.into(),
+                holder: format!("{name}@testholder"),
+                source: "test".into(),
+            })
+        };
         let _first = seat("scope-first");
         let _outer = crate::BoundCallConversation::enter("dialogue-a".into());
         remember_issue("example-alpha");
@@ -815,7 +817,10 @@ mod temp_path_tests {
             assert_eq!(open_issue(), None);
         }
         assert_eq!(open_issue().as_deref(), Some("example-alpha"));
-        assert_eq!(canonical_issue(Some("example-next"), None).as_deref(), Some("example-next"));
+        assert_eq!(
+            canonical_issue(Some("example-next"), None).as_deref(),
+            Some("example-next")
+        );
         note_finished("example-alpha");
     }
 
