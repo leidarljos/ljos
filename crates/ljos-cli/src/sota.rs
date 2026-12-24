@@ -123,7 +123,7 @@ pub fn assemble_audit_report(
     let consensus_failed = consensus_ok == Some(false);
     let any_lineage_skipped = deeds.iter().any(|row| row.lineage_ok.is_none());
 
-    if deeds.is_empty() && ballots == 0 {
+    if deeds.is_empty() && ballots == 0 && !consensus_failed {
         notes.push("No cited stored files or ballots recorded on this ticket.".to_string());
     }
     if ballots > 0 && signed_ballots < ballots {
@@ -257,6 +257,51 @@ fn verify_sealed_audit(
     summary
 }
 
+/// Ask the tracker for a settled distribution and report its unique leader.
+/// The gate checks the vote. A successful command alone does not describe it.
+fn audit_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<String> {
+    let mut args = vec!["consensus", issue, "--gate", "--json"];
+    let quorum = crate::card_quorum(card).map(|n| n.to_string());
+    if let Some(n) = quorum.as_deref() {
+        args.extend(["--quorum", n]);
+    }
+    let said = run_captured("vissue", &args)?;
+    let value: Value = serde_json::from_str(&said.stdout).context("consensus output not JSON")?;
+    let choices = value["choices"].as_array().context("missing choices")?;
+    let weights = value["consensus"].as_array().context("no consensus")?;
+    if value["settling"] != "agreed" || choices.is_empty() || choices.len() != weights.len() {
+        bail!("no settled distribution");
+    }
+    let mut seen = BTreeSet::new();
+    let mut high = 0.0;
+    let mut total = 0.0;
+    let mut winner = None;
+    for (choice, weight) in choices.iter().zip(weights) {
+        let name = choice.as_str().context("invalid choice")?;
+        if name.trim().is_empty() || !seen.insert(name) || !rows.iter().any(|v| v["choice"] == name)
+        {
+            bail!("missing, repeated or unknown choice");
+        }
+        let score = weight.as_f64().context("invalid score")?;
+        if !(0.0..=1.0).contains(&score) {
+            bail!("invalid score");
+        }
+        total += score;
+        if score > high {
+            high = score;
+            winner = Some(name);
+        } else if (score - high).abs() <= f64::EPSILON {
+            winner = None;
+        }
+    }
+    if (total - 1.0).abs() > 1e-6 {
+        bail!("invalid distribution");
+    }
+    winner
+        .map(str::to_string)
+        .context("no single leading choice")
+}
+
 /// Audit one issue across tracker metadata, `deedar` evidence & transitive
 /// lineage, ballot signatures, and `vissue consensus`.
 ///
@@ -288,12 +333,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
     };
     let title = card["title"].as_str().unwrap_or("").to_string();
     let state = card["state"].as_str().unwrap_or("UNKNOWN").to_string();
-    let accessions: Vec<String> = card["deeds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
+    let accessions = crate::card_deed_ids(&card);
 
     let mut deed_rows = Vec::with_capacity(accessions.len());
     for acc in accessions {
@@ -342,7 +382,9 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
     }
 
     let mut notes = Vec::new();
-    let ballots_vec = match raw_ballot_rows(issue) {
+    let ballot_read = raw_ballot_rows(issue);
+    let unreadable = ballot_read.is_err();
+    let ballots_vec = match ballot_read {
         Ok(rows) => rows,
         Err(err) => {
             notes.push(format!("ballots unreadable: {err:#}"));
@@ -363,27 +405,21 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
         })
         .count();
 
-    let (consensus_winner, consensus_ok) = if ballots > 0 {
-        match run_captured("vissue", &["consensus", issue, "--json"]) {
-            Ok(said) => match serde_json::from_str::<Value>(&said.stdout) {
-                Ok(v) => {
-                    let winner = v["winner"]
-                        .as_str()
-                        .or_else(|| v["choice"].as_str())
-                        .or_else(|| v["decision"].as_str())
-                        .map(str::to_string);
-                    (winner, Some(true))
-                }
-                Err(err) => {
-                    notes.push(format!("consensus output not JSON: {err}"));
-                    (None, Some(false))
-                }
-            },
+    let (consensus_winner, consensus_ok) = if unreadable {
+        (None, Some(false))
+    } else if ballots > 0 {
+        match audit_choice(issue, &card, &ballots_vec) {
+            Ok(choice) => (Some(choice), Some(true)),
             Err(err) => {
                 notes.push(format!("consensus check failed: {err:#}"));
                 (None, Some(false))
             }
         }
+    } else if state == "DONE"
+        && (crate::is_decision(&card) || crate::card_quorum(&card).is_some_and(|n| n >= 2))
+    {
+        notes.push("No ballots for a closed ticket that requires consensus.".into());
+        (None, Some(false))
     } else {
         (None, None)
     };
