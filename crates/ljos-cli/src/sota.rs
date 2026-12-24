@@ -302,6 +302,83 @@ fn audit_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<String> {
         .context("no single leading choice")
 }
 
+fn select_sample(
+    raw: &str,
+    project: &str,
+    round: std::num::NonZeroUsize,
+) -> Result<Option<(String, usize)>> {
+    #[derive(Deserialize)]
+    struct Candidate {
+        id: String,
+        project: String,
+        state: String,
+    }
+
+    let rows: Vec<Candidate> = serde_json::from_str(raw).context("audit: invalid sample list")?;
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        if row.project != project || row.state != "DONE" {
+            bail!("audit: sample contains a ticket outside the requested project or state");
+        }
+        if row.id.is_empty()
+            || row.id.starts_with('-')
+            || row.id.chars().any(char::is_whitespace)
+            || row.id.chars().any(char::is_control)
+            || crate::project_name(&row.id).as_deref() != Ok(row.id.as_str())
+            || !ids.insert(row.id)
+        {
+            bail!("audit: invalid or duplicate sample id");
+        }
+    }
+    let count = ids.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    let offset = (round.get() - 1) % count;
+    Ok(ids.into_iter().nth(offset).map(|id| (id, count)))
+}
+
+/// Audit one completed, tagged ticket without claiming it or writing a ballot.
+/// Rounds start at one. An unchanged set visits each id once before wrapping.
+///
+/// # Errors
+///
+/// An unknown project, an unreadable listing or a changed ticket stops the sample.
+pub fn audit_sample(project: &str, round: std::num::NonZeroUsize) -> Result<Option<AuditReport>> {
+    let project = crate::require_known_project(project)?;
+    let raw = crate::tracker_listing(&[
+        "list",
+        "--project",
+        &project,
+        "--state",
+        "DONE",
+        "--tag",
+        crate::DOUBLE_CHECK_TAG,
+        "--json",
+    ])?;
+    let Some((issue, count)) = select_sample(&raw, &project, round)? else {
+        return Ok(None);
+    };
+    let card = tracker_show_json(&issue)?;
+    if card["id"] != issue
+        || card["project"] != project
+        || card["state"] != "DONE"
+        || !crate::card_has_tag(&card, crate::DOUBLE_CHECK_TAG)
+    {
+        bail!("audit: the selected ticket changed or no longer qualifies. Read the list again.");
+    }
+    let mut report = audit_card(&issue, &card);
+    report.notes.push(format!(
+        "Sample round {round} from {count} double_check ticket(s) in {project}. Review the evidence independently."
+    ));
+    if report.deeds.is_empty() {
+        report.notes.push("A solo close needs a cited deed.".into());
+        report.verdict = "fail".into();
+        report.ok = false;
+    }
+    Ok(Some(report))
+}
+
 /// Audit one issue across tracker metadata, `deedar` evidence & transitive
 /// lineage, ballot signatures, and `vissue consensus`.
 ///
@@ -331,9 +408,13 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
             return Err(err).with_context(|| format!("audit: cannot read {issue}"));
         }
     };
+    Ok(audit_card(issue, &card))
+}
+
+fn audit_card(issue: &str, card: &Value) -> AuditReport {
     let title = card["title"].as_str().unwrap_or("").to_string();
     let state = card["state"].as_str().unwrap_or("UNKNOWN").to_string();
-    let accessions = crate::card_deed_ids(&card);
+    let accessions = crate::card_deed_ids(card);
 
     let mut deed_rows = Vec::with_capacity(accessions.len());
     for acc in accessions {
@@ -408,7 +489,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
     let (consensus_winner, consensus_ok) = if unreadable {
         (None, Some(false))
     } else if ballots > 0 {
-        match audit_choice(issue, &card, &ballots_vec) {
+        match audit_choice(issue, card, &ballots_vec) {
             Ok(choice) => (Some(choice), Some(true)),
             Err(err) => {
                 notes.push(format!("consensus check failed: {err:#}"));
@@ -416,7 +497,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
             }
         }
     } else if state == "DONE"
-        && (crate::is_decision(&card) || crate::card_quorum(&card).is_some_and(|n| n >= 2))
+        && (crate::is_decision(card) || crate::card_quorum(card).is_some_and(|n| n >= 2))
     {
         notes.push("No ballots for a closed ticket that requires consensus.".into());
         (None, Some(false))
@@ -441,7 +522,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
         attach_sealed_audit(&mut report, summary);
     }
 
-    Ok(report)
+    report
 }
 
 /// Render an [`AuditReport`] as concise human-readable text.
@@ -1033,6 +1114,37 @@ pub fn trim_hook_context_to_budget(text: &str, budget_tokens: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_visit_each_closed_id_once_for_a_stable_list() {
+        let rows = r#"[{"project":"p","state":"DONE","id":"p-c"},
+                       {"project":"p","state":"DONE","id":"p-a"},
+                       {"project":"p","state":"DONE","id":"p-b"}]"#;
+        for (round, id) in [(1, "p-a"), (2, "p-b"), (3, "p-c"), (4, "p-a")] {
+            assert_eq!(
+                select_sample(rows, "p", std::num::NonZeroUsize::new(round).unwrap()).unwrap(),
+                Some((id.to_string(), 3))
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_valid_empty_listing_means_no_sample() {
+        let round = std::num::NonZeroUsize::MIN;
+        assert_eq!(select_sample("[]", "p", round).unwrap(), None);
+        for invalid in [
+            "",
+            "null",
+            "{}",
+            r#"[{"project":"other","state":"DONE","id":"p-1"}]"#,
+            r#"[{"project":"p","state":"TODO","id":"p-1"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"--help"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"../other"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"p-1"},{"project":"p","state":"DONE","id":"p-1"}]"#,
+        ] {
+            assert!(select_sample(invalid, "p", round).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn submodular_budget_prefers_diverse_coverage_over_duplicates() {
