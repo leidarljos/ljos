@@ -445,6 +445,206 @@ fn an_extra_word_after_an_issue_spelled_like_a_subcommand_names_the_verb() {
     }
 }
 
+/// A process flag between a value flag and its value is not the value.
+/// `--seat`, `--seat=NAME`, and `--in-repo` are removed before clap parses,
+/// so `define`, `render`, or `revise` after them is still that flag's value.
+#[test]
+fn a_process_flag_between_a_value_flag_and_its_value_names_the_parent() {
+    let home = Home::new();
+    let parent = "ljos: workflow got the extra word hello, so run `ljos workflow --help`.";
+    let cases = [
+        &[
+            "workflow",
+            "--start",
+            "--seat",
+            "alice",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--start",
+            "--seat=alice",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--start",
+            "--in-repo",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--start",
+            "--in-repo",
+            "render",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--file",
+            "--seat",
+            "alice",
+            "render",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--var",
+            "--seat",
+            "alice",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--var",
+            "--in-repo",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+        &[
+            "workflow",
+            "--seat",
+            "alice",
+            "--start",
+            "define",
+            "demo-kiln",
+            "hello",
+        ][..],
+    ];
+    for args in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), parent, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+    }
+}
+
+#[test]
+fn a_flag_value_spelled_like_a_subcommand_is_not_the_hint_path() {
+    let home = Home::new();
+    let cases = [
+        (
+            &["workflow", "--start", "render", "--zzqq"][..],
+            "ljos: workflow has no flag --zzqq, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--zzqq"][..],
+            "ljos: workflow has no flag --zzqq, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--start", "feature", "--zzqq"][..],
+            "ljos: workflow has no flag --zzqq, so run `ljos workflow --help`.",
+        ),
+        (
+            &["workflow", "--start", "render", "define"][..],
+            "workflow define needs <FILE>. `ljos workflow define --help` lists what to pass.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+    }
+}
+
+/// A dash word after a process flag is still read as the value of the
+/// value flag before that process flag, unless that flag refuses dash words.
+#[test]
+fn a_dash_word_after_a_process_flag_names_the_value_flag() {
+    let home = Home::new();
+    let body_json =
+        "ljos: file read --json as a flag, so write `--body=--json` to give --body that value.";
+    let cases = [
+        (
+            &[
+                "file", "-p", "demo", "--body", "--seat", "alice", "--json", "title",
+            ][..],
+            body_json,
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--body",
+                "--seat=alice",
+                "--json",
+                "title",
+            ][..],
+            body_json,
+        ),
+        (
+            &[
+                "file",
+                "-p",
+                "demo",
+                "--body",
+                "--in-repo",
+                "--json",
+                "title",
+            ][..],
+            body_json,
+        ),
+        (
+            &[
+                "workflow",
+                "--start",
+                "--seat",
+                "alice",
+                "--json",
+                "demo-kiln",
+            ][..],
+            "ljos: workflow read --json as a flag, \
+             so write `--start=--json` to give --start that value.",
+        ),
+        (
+            &[
+                "file", "-p", "demo", "--body", "--seat", "alice", "--hello", "title",
+            ][..],
+            "ljos: file read --hello as a flag, \
+             so write `--body=--hello` to give --body that value.",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+    }
+    let out = home.run(
+        &[
+            "file",
+            "-p",
+            "demo",
+            "--priority",
+            "--seat",
+            "alice",
+            "--json",
+            "title",
+        ],
+        &[],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(!said.contains("--priority=--json"), "{said}");
+    assert!(said.contains("a value is required"), "{said}");
+}
+
 #[test]
 fn a_mistyped_flag_names_the_closest_and_exits_2() {
     let home = Home::new();

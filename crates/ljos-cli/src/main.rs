@@ -4973,9 +4973,22 @@ fn slots_full(args: &[String], end: usize, here: &UsageWords) -> bool {
 fn positionals_before(args: &[String], end: usize, here: &UsageWords) -> usize {
     let mut path_seen = 0;
     let mut positionals = 0;
+    let mut skip_seat = false;
     let mut value_next = false;
     let mut literal = false;
+    let own_seat = here.flags.iter().any(|flag| flag == "--seat");
     for arg in &args[..end] {
+        if skip_seat {
+            skip_seat = false;
+            continue;
+        }
+        if !literal && !own_seat && arg == "--seat" {
+            skip_seat = true;
+            continue;
+        }
+        if !literal && ((!own_seat && arg.starts_with("--seat=")) || arg == "--in-repo") {
+            continue;
+        }
         if value_next {
             value_next = false;
             continue;
@@ -4984,11 +4997,7 @@ fn positionals_before(args: &[String], end: usize, here: &UsageWords) -> usize {
             literal = true;
             continue;
         }
-        if !literal && arg == "--seat" {
-            value_next = true;
-            continue;
-        }
-        if !literal && (arg.starts_with("--seat=") || (arg.len() > 1 && arg.starts_with('-'))) {
+        if !literal && arg.len() > 1 && arg.starts_with('-') {
             if let Some((_, takes_next)) = flag_word(arg, here) {
                 value_next = takes_next;
             }
@@ -5195,10 +5204,29 @@ fn value_flag_before(at: usize, args: &[String], here: &UsageWords) -> Option<(S
     if !typed.starts_with("--") {
         return None;
     }
-    let flag = args[..at].last()?;
     if args[..at].iter().any(|arg| arg == "--") {
         return None;
     }
+    let own_seat = here.flags.iter().any(|flag| flag == "--seat");
+    let mut flag = None;
+    let mut index = 0;
+    while index < at {
+        let arg = args[index].as_str();
+        if !own_seat && arg == "--seat" {
+            index += 1;
+            if index < at && !args[index].starts_with('-') {
+                index += 1;
+            }
+            continue;
+        }
+        if (!own_seat && arg.starts_with("--seat=")) || arg == "--in-repo" {
+            index += 1;
+            continue;
+        }
+        flag = Some(arg);
+        index += 1;
+    }
+    let flag = flag?;
     let (shown, takes_next) = flag_word(flag, here)?;
     if !takes_next {
         return None;
@@ -5251,12 +5279,34 @@ fn dash_value_line_at(at: usize, args: &[String], here: &UsageWords) -> Option<S
 fn dash_after_value_flag(err: &clap::Error, args: &[String]) -> Option<String> {
     let named = context_one(err, clap::error::ContextKind::InvalidArg)?;
     let named = named.split_whitespace().next()?;
-    let at = args
+    let named_at = args
         .windows(2)
-        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?
-        + 1;
-    let typed = &args[at];
-    let here = words_at(&command_words(args, typed));
+        .position(|pair| pair[0] == named && pair[1].starts_with("--") && pair[1] != "--")?;
+    let here = words_at(&command_words_rest(&args[..named_at]));
+    let own_seat = here.flags.iter().any(|flag| flag == "--seat");
+    let mut at = named_at + 1;
+    // Process flags are gone before clap parses, so a `--seat` or
+    // `--in-repo` between the value flag and the next word is not the
+    // word clap read as a dash value.
+    while at < args.len() {
+        let arg = args[at].as_str();
+        if !own_seat && arg == "--seat" {
+            at += 1;
+            if at < args.len() && !args[at].starts_with('-') {
+                at += 1;
+            }
+            continue;
+        }
+        if (!own_seat && arg.starts_with("--seat=")) || arg == "--in-repo" {
+            at += 1;
+            continue;
+        }
+        break;
+    }
+    let typed = args.get(at)?;
+    if !typed.starts_with("--") || typed == "--" {
+        return None;
+    }
     let takes_value = flag_word(typed, &here).is_some_and(|(_, takes_next)| takes_next);
     if typed.contains('=') || takes_value {
         return None;
@@ -6234,9 +6284,9 @@ fn edits(left: &str, right: &str) -> usize {
     prev[b.len()]
 }
 
-/// Command words before `stop`. `--seat` and the name after it are this
-/// process, not a command. Any other flag is skipped, and its separate
-/// value is left for [`words_at`] to ignore when it is not a command.
+/// `--seat` and the name after it belong to
+/// this process. The walk passes over every other flag and over the
+/// separate value of a flag that takes one.
 fn command_words(args: &[String], stop: &str) -> Vec<String> {
     command_words_until(args, Some(stop))
 }
@@ -6282,9 +6332,16 @@ fn command_words_before_positional_subcommand_inner(args: &[String]) -> Vec<Stri
             continue;
         }
         if skip_value {
-            skip_value = false;
-            if !separator && !arg.starts_with('-') {
-                continue;
+            // `--seat`, `--seat=NAME`, and `--in-repo` are removed before
+            // clap parses. The hint walks the raw line, so they sit between
+            // a value flag and its value. Leave the pending value open.
+            let process =
+                !separator && (arg == "--seat" || arg.starts_with("--seat=") || arg == "--in-repo");
+            if !process {
+                skip_value = false;
+                if !separator && !arg.starts_with('-') {
+                    continue;
+                }
             }
         }
         if arg == "--" {
@@ -6349,8 +6406,24 @@ fn flag_on_command(arg: &str, cmd: &clap::Command) -> bool {
 }
 
 fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
+    let args = args.to_vec();
+    let stop = stop.map(str::to_string);
+    std::thread::Builder::new()
+        .name("ljos-usage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || command_words_until_inner(&args, stop.as_deref()))
+        .expect("usage hint thread")
+        .join()
+        .expect("usage hint")
+}
+
+fn command_words_until_inner(args: &[String], stop: Option<&str>) -> Vec<String> {
+    let mut cmd = Cli::command();
+    cmd.build();
     let mut words = Vec::new();
     let mut skip_seat = false;
+    let mut skip_value = false;
+    let mut separator = false;
     for arg in args {
         if skip_seat {
             skip_seat = false;
@@ -6359,12 +6432,34 @@ fn command_words_until(args: &[String], stop: Option<&str>) -> Vec<String> {
         if stop.is_some_and(|stop| arg == stop) {
             break;
         }
+        if skip_value {
+            let process =
+                !separator && (arg == "--seat" || arg.starts_with("--seat=") || arg == "--in-repo");
+            if !process {
+                skip_value = false;
+                if !arg.starts_with('-') {
+                    continue;
+                }
+            }
+        }
+        if arg == "--" {
+            separator = true;
+            continue;
+        }
         if arg == "--seat" {
             skip_seat = true;
             continue;
         }
         if arg.starts_with("--seat=") || arg.starts_with('-') {
+            if !separator && value_flag_takes_separate_word(arg, &cmd) {
+                skip_value = true;
+            }
             continue;
+        }
+        if !separator {
+            if let Some(sub) = cmd.find_subcommand(arg).cloned() {
+                cmd = sub;
+            }
         }
         words.push(arg.clone());
     }
