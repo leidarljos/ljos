@@ -6544,6 +6544,7 @@ impl ServerHandler for LjosServer {
                 // A peer's explicit id can be a perfectly valid ticket.
                 // Resolve the holder before a checklist or release mutates it.
                 let tool: &str = &request.name;
+                let issue = arguments.get("issue").or_else(|| arguments.get("id"));
                 let target = match tool {
                     "ljos_claim"
                         if arguments.get("takeover").and_then(|v| v.as_bool()) == Some(true) =>
@@ -6551,12 +6552,8 @@ impl ServerHandler for LjosServer {
                         None
                     }
                     "ljos_claim" | "ljos_release" | "ljos_complete" => arguments.get("node"),
-                    "ljos_note" | "ljos_sitting" | "ljos_finish" | "ljos_options" => {
-                        arguments.get("issue")
-                    }
-                    "ljos_deed" | "ljos_table" if writes_tracker(tool, Some(arguments)) => {
-                        arguments.get("issue")
-                    }
+                    "ljos_note" | "ljos_sitting" | "ljos_finish" | "ljos_options" => issue,
+                    "ljos_deed" | "ljos_table" if writes_tracker(tool, Some(arguments)) => issue,
                     _ => None,
                 };
                 if let Some(id) = target.and_then(|v| v.as_str()) {

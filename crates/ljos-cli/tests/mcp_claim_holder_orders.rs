@@ -287,12 +287,13 @@ fn assert_refused(answer: &serde_json::Value, issue: &str, owner: &str) {
     );
 }
 
-fn run_order(case: &str, first_meta: bool) {
-    let env = setup(case);
-    let seat = "saddle";
-    let session = "harness-session-xyz1";
-    let session_holder = format!("{seat}@{}", ljos_cli::session_tag(session));
-    assert_seat_tag_shape(&session_holder);
+fn connect(
+    env: &Env,
+) -> (
+    std::process::Child,
+    std::process::ChildStdin,
+    Receiver<String>,
+) {
     let mut child = env.spawn_mcp();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = spawn_stdout_reader(child.stdout.take().unwrap());
@@ -318,6 +319,33 @@ fn run_order(case: &str, first_meta: bool) {
         serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
     )
     .unwrap();
+    (child, stdin, stdout)
+}
+
+fn check_exit(mut child: std::process::Child) {
+    let wait_deadline = Instant::now() + READ_TIMEOUT;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out after {READ_TIMEOUT:?} waiting for ljos-mcp exit"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+fn run_order(case: &str, first_meta: bool) {
+    let env = setup(case);
+    let seat = "saddle";
+    let session = "harness-session-xyz1";
+    let session_holder = format!("{seat}@{}", ljos_cli::session_tag(session));
+    assert_seat_tag_shape(&session_holder);
+    let (child, mut stdin, stdout) = connect(&env);
 
     let plain = serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -376,6 +404,7 @@ fn run_order(case: &str, first_meta: bool) {
 
     // An explicit id still belongs to its holder. In particular a sitting
     // must check the holder before adding the first checklist child.
+    let (other, mut sink, reply) = connect(&env);
     for (id, tool, args) in [
         (
             9,
@@ -400,23 +429,61 @@ fn run_order(case: &str, first_meta: bool) {
             serde_json::json!({"issue":first_issue,"lesson":"wrong owner"}),
         ),
         (15, "ljos_release", serde_json::json!({"node":first_issue})),
+        (
+            16,
+            "ljos_note",
+            serde_json::json!({"id":first_issue,"text":"alias note"}),
+        ),
+        (
+            17,
+            "ljos_options",
+            serde_json::json!({"id":first_issue,"options":["a","b"]}),
+        ),
+        (
+            18,
+            "ljos_deed",
+            serde_json::json!({"id":first_issue,"add":"deed-file-fixture"}),
+        ),
+        (
+            19,
+            "ljos_table",
+            serde_json::json!({"id":first_issue,"name":"data","csv":"k,v\nx,1"}),
+        ),
+        (
+            20,
+            "ljos_finish",
+            serde_json::json!({"id":first_issue,"lesson":"wrong holder"}),
+        ),
+        (
+            21,
+            "ljos_sitting",
+            serde_json::json!({"id":first_issue,"items":["another"]}),
+        ),
     ] {
         let mut peer = second.clone();
         peer["id"] = serde_json::json!(id);
         peer["params"]["name"] = serde_json::json!(tool);
         peer["params"]["arguments"] = args;
         peer["params"]["arguments"]["seat"] = serde_json::json!(seat);
-        let response = call(&peer);
-        let prefix = format!("label claim-conflict: claim: {first_issue} is held by another ({expected_first_holder},");
-        assert!(
-            response["result"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|s| s.starts_with(&prefix)),
-            "{tool}: {response}"
-        );
-        assert_eq!(env.issue_org(&first_issue), original, "{tool}");
-        assert_owner(case, &env, &first_issue, &original, expected_first_holder);
+        // A server with no in-memory sitting must enforce the same rule.
+        let check_refusal = |response: serde_json::Value| {
+            let prefix = format!("label claim-conflict: claim: {first_issue} is held by another ({expected_first_holder},");
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(&prefix)),
+                "{tool}: {response}"
+            );
+            assert_eq!(env.issue_org(&first_issue), original, "{tool}");
+            assert_owner(case, &env, &first_issue, &original, expected_first_holder);
+        };
+        check_refusal(call(&peer));
+        writeln!(sink, "{peer}").unwrap();
+        check_refusal(read_response(&reply, peer["id"].as_u64().unwrap()));
     }
+    drop(sink);
+    drop(reply);
+    check_exit(other);
 
     // Only the owner releases the ticket. The second caller then takes
     // the same ticket, with one tracker entry and one matching graph actor.
@@ -438,20 +505,7 @@ fn run_order(case: &str, first_meta: bool) {
     let second_text = result_text(&call(&second));
     drop(stdin);
     drop(stdout);
-    let wait_deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        assert!(
-            Instant::now() < wait_deadline,
-            "timed out after {READ_TIMEOUT:?} waiting for ljos-mcp exit"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    check_exit(child);
 
     let second_issue = claimed_id(&second_text).unwrap_or_default();
     assert_eq!(
