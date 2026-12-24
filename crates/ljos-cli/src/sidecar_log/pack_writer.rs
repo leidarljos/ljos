@@ -67,12 +67,28 @@ pub(super) fn inspect(root: &Path) -> Option<PackWriter> {
     Some(read_owner(&path, &lock, uid).unwrap_or(PackWriter::Unknown))
 }
 
+// Outer writers use a PID line or a PID, sequence and nanosecond token.
+// Inner checkpoint locks use the PID line alone.
+const MAX_TOKEN_BYTES: u64 = 10 + 1 + 20 + 1 + 39 + 1;
+
+fn pack_pid(payload: &str) -> Option<i32> {
+    if let Some(pid) = canonical_pid(payload) {
+        return Some(pid);
+    }
+    let mut fields = payload.strip_suffix('\n')?.split(' ');
+    let pid = fields.next()?.parse::<i32>().ok()?;
+    let sequence = fields.next()?.parse::<u64>().ok()?;
+    let nanos = fields.next()?.parse::<u128>().ok()?;
+    (pid > 0 && sequence > 0 && nanos > 0 && payload == format!("{pid} {sequence} {nanos}\n"))
+        .then_some(pid)
+}
+
 fn trusted(meta: &fs::Metadata, uid: u32) -> bool {
     meta.is_file()
         && meta.uid() == uid
         && meta.nlink() == 1
         && meta.mode() & 0o022 == 0
-        && (2..=11).contains(&meta.len())
+        && (2..=MAX_TOKEN_BYTES).contains(&meta.len())
 }
 
 pub(super) fn canonical_pid(payload: &str) -> Option<i32> {
@@ -95,8 +111,10 @@ fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> 
         return None;
     }
     let mut payload = String::new();
-    file.take(12).read_to_string(&mut payload).ok()?;
-    let pid = canonical_pid(&payload)?;
+    file.take(MAX_TOKEN_BYTES + 1)
+        .read_to_string(&mut payload)
+        .ok()?;
+    let pid = pack_pid(&payload)?;
     // SAFETY: signal zero tests existence without delivering a signal.
     if unsafe { libc::kill(pid, 0) } == 0 {
         return Some(PackWriter::Present { pid });
@@ -235,6 +253,9 @@ impl Owner {
         let Ok(n) = guard.read_at(&mut bytes, 0) else {
             return false;
         };
+        if !guard.metadata().is_ok_and(|meta| meta.len() == n as u64) {
+            return false;
+        }
         let record = &bytes[..n];
         let Some(confirmed) = self.confirmed(root) else {
             return false;
@@ -391,6 +412,35 @@ mod tests {
         }
         crate::write_file(&lock, [0xff, b'\n']).unwrap();
         assert_eq!(inspect(root.path()), Some(PackWriter::Unknown));
+    }
+
+    #[test]
+    fn a_pack_token_has_three_canonical_fields() {
+        let _env = crate::test_env_read_lock();
+        let (root, lock) = fixture();
+        let pid = std::process::id() as i32;
+        let token = format!("{pid} 1 1770000123456789123\n");
+        crate::write_file(&lock, &token).unwrap();
+        assert_eq!(inspect(root.path()), Some(PackWriter::Present { pid }));
+        assert_eq!(canonical_pid(&token), None);
+        for payload in [
+            "1 2 3",
+            "1 0 3\n",
+            "1 2 0\n",
+            "1  2 3\n",
+            "1 +2 3\n",
+            "1 2 03\n",
+            "1 2 3 extra\n",
+            "1 18446744073709551616 3\n",
+            "1 2 340282366920938463463374607431768211456\n",
+        ] {
+            crate::write_file(&lock, payload).unwrap();
+            assert_eq!(
+                inspect(root.path()),
+                Some(PackWriter::Unknown),
+                "{payload:?}"
+            );
+        }
     }
 
     #[test]
