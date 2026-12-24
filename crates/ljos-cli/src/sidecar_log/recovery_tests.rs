@@ -371,6 +371,21 @@ fn inner_locks_need_one_unambiguous_dead_writer() {
 }
 
 #[cfg(target_os = "linux")]
+const WRITER_DIRECTORY: &str = "LJOS_TEST_WRITER_DIRECTORY";
+
+#[cfg(target_os = "linux")]
+fn writer_child(test: &str, root: &Path) -> std::process::Command {
+    let mut child = program(std::env::current_exe().unwrap()).unwrap();
+    // The child exits without destructors. Keep its temporary files
+    // under the directory the parent owns and can remove.
+    child
+        .arg(test)
+        .env(WRITER_DIRECTORY, root)
+        .env("TMPDIR", root);
+    child
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn killed_scan_replays_concurrent_callers_once() {
     use std::io::Read;
@@ -379,8 +394,7 @@ fn killed_scan_replays_concurrent_callers_once() {
     use std::time::{Duration, Instant};
 
     let _env = crate::test_env_lock();
-    let child_var = "LJOS_TEST_HELD_PACK";
-    if let Some(dir) = std::env::var_os(child_var) {
+    if let Some(dir) = std::env::var_os(WRITER_DIRECTORY) {
         let root = PathBuf::from(dir);
         let guard = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
             .unwrap()
@@ -399,11 +413,7 @@ fn killed_scan_replays_concurrent_callers_once() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = fixture(dir.path());
-    let mut child = program(std::env::current_exe().unwrap())
-        .unwrap()
-        .arg("killed_scan_replays_concurrent_callers_once")
-        .env(child_var, &root)
-        .env("TMPDIR", dir.path())
+    let mut child = writer_child("killed_scan_replays_concurrent_callers_once", &root)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -457,8 +467,7 @@ fn killed_scan_replays_concurrent_callers_once() {
 #[test]
 fn interrupted_child_writer_replays_the_receipt_once_on_append() {
     let _env = crate::test_env_lock();
-    let child_root = "LJOS_TEST_WRITER_DIRECTORY";
-    if let Some(path) = std::env::var_os(child_root) {
+    if let Some(path) = std::env::var_os(WRITER_DIRECTORY) {
         let root = PathBuf::from(path);
         let guard = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), false)
             .unwrap()
@@ -472,13 +481,13 @@ fn interrupted_child_writer_replays_the_receipt_once_on_append() {
     let dir = tempfile::tempdir().unwrap();
     let root = fixture(dir.path());
     spill(&root);
-    let output = program(std::env::current_exe().unwrap())
-        .unwrap()
-        .arg("interrupted_child_writer_replays_the_receipt_once_on_append")
-        .env(child_root, &root)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = writer_child(
+        "interrupted_child_writer_replays_the_receipt_once_on_append",
+        &root,
+    )
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
     assert_eq!(output.status.code(), Some(87), "{output:?}");
     assert!(matches!(
         pack_writer::inspect(&root),
