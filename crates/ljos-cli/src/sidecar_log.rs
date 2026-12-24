@@ -1030,8 +1030,7 @@ fn spawn_background_flush(root: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _child = cmd.spawn()?;
-    Ok(())
+    crate::background::spawn(&mut cmd)
 }
 
 /// Load or create an Ed25519 signing key for C2SP checkpoints.

@@ -262,12 +262,12 @@ fn kick() {
             Ok(())
         });
     }
-    let _ = cmd.spawn();
+    let _ = crate::background::spawn(&mut cmd);
 }
 
 /// The `ljos` binary: this one, else the one installed beside it, as for
 /// `ljos-mcp`, else the one on PATH.
-fn ljos_exe() -> Option<PathBuf> {
+pub(crate) fn ljos_exe() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
     if me.file_name().is_some_and(|name| name == "ljos") {
         return Some(me);
