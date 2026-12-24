@@ -6,4 +6,3 @@ A `--size` or `--watch-secs` flag still wins over that variable.
 non-UTF-8 paths stay intact.
 `LJOS_HUD_TRAY` and `XDG_ACTIVATION_TOKEN` write a log line naming the
 variable when the value is not text.
-A non-UTF-8 `LJOS_HUD_LOG` is still treated as unset.

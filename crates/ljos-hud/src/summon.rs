@@ -172,7 +172,9 @@ pub fn command_word(action: SummonAction) -> &'static str {
     }
 }
 
-fn env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+/// Blank text is unset. Text is trimmed. Bytes that are not text are kept
+/// as they are.
+pub(crate) fn env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
     match raw.to_str() {
         Some(s) => {
             let t = s.trim();

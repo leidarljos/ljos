@@ -79,21 +79,7 @@ pub fn place_overlay() -> bool {
 }
 
 fn sway_sock() -> Option<PathBuf> {
-    std::env::var_os("SWAYSOCK").and_then(sock_path)
-}
-
-fn sock_path(raw: std::ffi::OsString) -> Option<PathBuf> {
-    match raw.to_str() {
-        Some(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(t))
-            }
-        }
-        None => Some(PathBuf::from(raw)),
-    }
+    std::env::var_os("SWAYSOCK").and_then(crate::summon::env_path)
 }
 
 fn escape_quotes(name: &str) -> String {
@@ -362,7 +348,10 @@ mod tests {
         bytes.push(0xff);
         bytes.extend_from_slice(b".sock");
         let raw = OsString::from_vec(bytes);
-        assert_eq!(sock_path(raw.clone()), Some(PathBuf::from(&raw)));
+        assert_eq!(
+            crate::summon::env_path(raw.clone()),
+            Some(PathBuf::from(&raw))
+        );
 
         let _lock = crate::env_lock();
         #[allow(unused_unsafe)]
