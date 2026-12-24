@@ -269,8 +269,9 @@ pub fn plan_summon_cli(
 /// Send one summon command to a running HUD.
 ///
 /// Hide always unsets the env token and does not activate. Show and toggle
-/// peek the token for the wire and unset only after a successful send, so a
-/// miss can still boot an owner that guest-activates.
+/// peek the token for the wire. A text value is unset only after a successful
+/// send, so a miss can still boot an owner that guest-activates. A peek removes
+/// a value that is not text.
 pub fn send_command(action: SummonAction) -> Result<(), SummonError> {
     match action {
         SummonAction::Hide => {
