@@ -136,25 +136,40 @@ pub fn sanitize_token(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn read_env_token() -> Option<String> {
+fn read_env_token(log_non_text: bool) -> Option<String> {
     match std::env::var("XDG_ACTIVATION_TOKEN") {
         Ok(raw) => Some(raw),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
-            crate::log::error("XDG_ACTIVATION_TOKEN: value is not text");
+            if log_non_text {
+                crate::log::error("XDG_ACTIVATION_TOKEN: value is not text");
+            }
             None
         }
     }
 }
 
 /// Read `XDG_ACTIVATION_TOKEN` without unsetting it.
+///
+/// A value that is not text writes one log line naming the variable.
 pub fn peek_env_token() -> Option<String> {
-    read_env_token().as_deref().and_then(sanitize_token)
+    read_env_token(true).as_deref().and_then(sanitize_token)
 }
 
 /// Read `XDG_ACTIVATION_TOKEN` and unset it and `DESKTOP_STARTUP_ID`.
+///
+/// A value that is not text writes one log line naming the variable.
 pub fn take_env_token() -> Option<String> {
-    let raw = read_env_token();
+    take_env_token_with_log(true)
+}
+
+/// Unset the activation variables. Log a non-text value only when
+/// `log_non_text` is true.
+///
+/// Callers that already peeked pass false, so a `--show`, `--toggle`, or
+/// detach does not write the non-text line a second time.
+pub(crate) fn take_env_token_with_log(log_non_text: bool) -> Option<String> {
+    let raw = read_env_token(log_non_text);
     #[allow(unused_unsafe)]
     unsafe {
         std::env::remove_var("XDG_ACTIVATION_TOKEN");
@@ -266,7 +281,8 @@ pub fn send_command(action: SummonAction) -> Result<(), SummonError> {
             let token = peek_env_token();
             let result = send_request(SummonRequest { action, token });
             if result.is_ok() {
-                let _ = take_env_token();
+                // peek_env_token already logged a non-text value.
+                let _ = take_env_token_with_log(false);
             }
             result
         }
@@ -784,10 +800,34 @@ mod tests {
             std::env::remove_var(SOCKET_ENV);
             std::env::set_var("XDG_ACTIVATION_TOKEN", &raw);
         }
+        let log_path = crate::log::path();
+        let before = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let before_count = before
+            .lines()
+            .filter(|line| line.contains("XDG_ACTIVATION_TOKEN: value is not text"))
+            .count();
         assert_eq!(peek_env_token(), None);
-        assert_eq!(take_env_token(), None);
+        // The show and detach paths peek, then take without logging again.
+        assert_eq!(take_env_token_with_log(false), None);
         assert!(std::env::var_os("XDG_ACTIVATION_TOKEN").is_none());
-        let logged = std::fs::read_to_string(crate::log::path()).unwrap();
-        assert!(logged.contains("XDG_ACTIVATION_TOKEN"), "{logged}");
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let lines = logged
+            .lines()
+            .filter(|line| line.contains("XDG_ACTIVATION_TOKEN: value is not text"))
+            .count();
+        assert_eq!(lines, before_count + 1, "{logged}");
+
+        // Hide and the in-process HUD take without a peek, and still log once.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("XDG_ACTIVATION_TOKEN", &raw);
+        }
+        assert_eq!(take_env_token(), None);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let lines = logged
+            .lines()
+            .filter(|line| line.contains("XDG_ACTIVATION_TOKEN: value is not text"))
+            .count();
+        assert_eq!(lines, before_count + 2, "{logged}");
     }
 }
