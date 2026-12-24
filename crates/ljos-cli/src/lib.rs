@@ -57539,11 +57539,9 @@ fn close_from_ballots(
     )
 }
 
-/// Refuse closing a cancelled ticket if existing ballots are split.
+/// Refuse cancellation if ballots are split or cannot be checked.
 fn verify_cancel_ballots(issue: &str) -> Result<()> {
-    let Ok((ballots, personas)) = cite_ballots(issue) else {
-        return Ok(());
-    };
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| ballots_unreadable(issue, &why))?;
     let votes = seat_ballots(&ballots, &personas);
     let Some(&(_, first)) = votes.first() else {
         return Ok(());
@@ -70963,11 +70961,20 @@ pub fn settle_in_words(
 ///
 /// # Errors
 ///
-/// The tracker did not list them.
+/// The tracker could not supply a list of named votes.
 pub fn raw_ballot_rows(issue: &str) -> Result<Vec<Value>> {
     let said = tracker_listing(&["vote", issue, "--json"])
         .with_context(|| format!("vote: the tracker did not list ballots on {issue}"))?;
-    Ok(serde_json::from_str(said.trim()).unwrap_or_default())
+    let rows: Vec<Value> = serde_json::from_str(said.trim())
+        .with_context(|| format!("vote: invalid ballot list on {issue}"))?;
+    for (i, row) in rows.iter().enumerate() {
+        for field in ["agent", "choice"] {
+            if row[field].as_str().is_none_or(|s| s.trim().is_empty()) {
+                bail!("vote: missing {field} on ballot {} of {issue}", i + 1);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// [`raw_ballot_rows`] as the JSON text `vissue vote ID --json` prints.
