@@ -2585,7 +2585,7 @@ impl LjosServer {
     /// Keep the word-search mode on every reading and name its install once.
     fn search_rank_note(&self, line: &str) -> String {
         let note = line.trim();
-        if note.contains("encoder not installed")
+        if (note.contains("encoder not installed") || note.contains("encoder is not installed"))
             && self.encoder_install_named.swap(true, Ordering::Relaxed)
         {
             return note
@@ -2939,7 +2939,9 @@ impl LjosServer {
                     let names_loading = note.starts_with("These are word matches; the encoder")
                         || note.starts_with("The encoder is loading")
                         || note.starts_with("The encoder is ready now");
-                    if (note.contains("encoder not installed") || names_failure || names_loading)
+                    let names_missing = note.contains("encoder not installed")
+                        || note.contains("encoder is not installed");
+                    if (names_missing || names_failure || names_loading)
                         && !reading.contains(note.as_str())
                     {
                         reading = format!("{note}\n{reading}");
@@ -6803,6 +6805,23 @@ mod tests {
         assert!(failed.is_err());
         let left: Vec<_> = std::fs::read_dir(base.path()).unwrap().flatten().collect();
         assert!(left.is_empty(), "a failed write left {left:?}");
+    }
+
+    #[test]
+    fn an_empty_missing_encoder_line_is_kept_on_an_mcp_reading() {
+        let _process = crate::process_lock();
+        let server = LjosServer::at(PathBuf::from("."));
+        let line = "The encoder is not installed, so run `cargo install --locked packset-embed`.\n";
+        assert_eq!(
+            server.search_rank_note(line),
+            line.trim(),
+            "the first empty reading must name the install step"
+        );
+        assert_eq!(
+            server.search_rank_note(line),
+            "The encoder is not installed.",
+            "a later reading must say the encoder is missing without the command"
+        );
     }
 
     #[test]
