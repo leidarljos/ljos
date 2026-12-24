@@ -30540,7 +30540,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` once a verified deed and settled consensus are in place.
+5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
 ";
 
 const ARENA_BODY: &str = "\
@@ -30560,7 +30560,7 @@ Land a chosen design on the real surface.
 2. Prove on the real surface: the host the users run, the crate they install. A cheaper substitute is not the result.
 3. Keep A's fence: no 47 skills, no poteto-mode, no Benny, musl iced-free, `ljos vote --as` and DeGroot stay.
 4. One step per subagent. Open a sibling first when a second implementer is in flight.
-5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place. Do not count a tally as consensus.
+5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. Do not count a tally as consensus.
 ";
 
 const COMPANY_PANEL_BODY: &str = "\
@@ -37331,8 +37331,8 @@ fn raw_tracker_write(line: &str) -> Option<Rule> {
 /// the claim on its parent stays. On a ticket this sitting claimed, other
 /// than a checklist heading, that finish ends the sitting. A recorded
 /// signoff step stays TODO until its checks pass. A ticket that is not a
-/// checklist heading closes via `ljos finish ID --close` once a verified
-/// deed and settled consensus are in place. The finish is a different
+/// checklist heading closes via `ljos finish ID --close` after its checks
+/// pass. Regular work needs a verified deed. The finish is a different
 /// command from the tracker write. A
 /// cancel or a state of CANCELLED maps to `--status cancelled --close`,
 /// since a cancelled finish with no `--close` only releases the claim.
@@ -123164,7 +123164,7 @@ lesson, due yesterday, seat ada
         assert!(
             finish.contains("ljos finish")
                 && finish.contains(
-                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place"
+                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close"
                 )
         );
         let launcher = read("bin/ljos-plugin");

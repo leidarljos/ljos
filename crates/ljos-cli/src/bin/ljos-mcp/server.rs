@@ -832,7 +832,7 @@ fn finish_close_line(issue: &str, text: &str) -> String {
         return format!("ticket {issue} was not closed: close requirements were not met\n");
     }
     format!(
-        "ticket {issue} was not closed: pass close=true or run `ljos finish {issue} --close` once a verified deed and settled consensus are in place\n"
+        "ticket {issue} was not closed: pass close=true or run `ljos finish {issue} --close` after the close checks pass. Regular work needs a verified deed. A solo close is tagged `double_check`. Decisions and explicit quorums of two or more require consensus\n"
     )
 }
 
@@ -1871,12 +1871,13 @@ pub struct PlaybookRow {
     pub body: String,
 }
 
-/// A sitting to finish, and optionally close when evidence and consensus stand.
-/// A `checklist` heading with no recorded signoff step is ticked done. A
-/// recorded signoff step stays TODO until its checks pass. Pass `close: true`
-/// to close a non-checklist ticket once a verified deed and settled consensus
-/// are in place (or with status `cancelled` when no child is open and ballots
-/// are not split).
+/// Finish a sitting. A checklist heading without a recorded signoff
+/// step is ticked done. A recorded signoff step stays TODO until its
+/// checks pass. Pass `close: true` for a ticket. Regular work needs a
+/// verified deed. A single holder can close with `double_check` when
+/// consensus falls short unless quorum is set to two or more. Split,
+/// blocking or unreadable ballots stop the close. Decisions require
+/// consensus. Cancellation needs no open child and no split vote.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishSittingArgs {
@@ -1902,7 +1903,7 @@ pub struct FinishSittingArgs {
     /// The name that holds it. Absent: the runner's seat name.
     #[serde(default)]
     pub assignee: Option<String>,
-    /// Close the ticket as DONE (or CANCELLED with status `cancelled`) once close checks pass: no open children, verified deed for regular done tickets, and settled consensus. Defaults to false.
+    /// Close the ticket as DONE (or CANCELLED with status `cancelled`) after close checks pass. Finish open children first. Regular work needs a verified deed. A solo close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Defaults to false.
     #[serde(default)]
     pub close: bool,
 }
@@ -3960,7 +3961,7 @@ to return only tickets nobody holds.",
     }
 
     #[tool(
-        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place.",
+        description = "Call this when the task is done. Pass the lesson. It files the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim so the session node goes back to ready. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A non-checklist ticket this sitting claimed retries a claim the sitting left pending. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. Pass the issue ljos_start claimed; absent, that issue is the one this sitting has. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.",
         annotations(
             title = "Close a sitting",
             read_only_hint = false,
@@ -4975,7 +4976,7 @@ impl LjosServer {
              the end of the sitting. Completing a session node leaves the\n\
              ticket open, and `ljos_finish` ticks a `checklist` heading with no recorded signoff step done\n\
              and leaves any other ticket open until closed with `close: true` or\n\
-             `ljos finish ID --close` once a verified deed and settled consensus are in place.\n\
+             `ljos finish ID --close` after the close checks pass. Regular work needs a verified deed. A solo close is tagged `double_check`. Decisions and explicit quorums of two or more require consensus.\n\
              \n\
              By hand, in order:\n\
              \n\
@@ -6864,7 +6865,7 @@ mod tests {
         let line = finish_close_line("probe-a1b2", open);
         assert_eq!(
             line,
-            "ticket probe-a1b2 was not closed: pass close=true or run `ljos finish probe-a1b2 --close` once a verified deed and settled consensus are in place\n"
+            "ticket probe-a1b2 was not closed: pass close=true or run `ljos finish probe-a1b2 --close` after the close checks pass. Regular work needs a verified deed. A solo close is tagged `double_check`. Decisions and explicit quorums of two or more require consensus\n"
         );
         assert!(
             finish_close_line("probe-a1b2", "closed the ticket probe-a1b2 as DONE\n").is_empty()
@@ -6987,7 +6988,7 @@ ticked day-ord2\n";
 day-ord1 is not claimed and stays TODO, so run `ljos sitting day-ord1`.
 the quote doesn't release the claim
 closed the ticket day-ord1 as DONE
-ticket day-ord1 was not closed: pass close=true or run `ljos finish day-ord1 --close` once a verified deed and settled consensus are in place
+ticket day-ord1 was not closed: pass close=true or run `ljos finish day-ord1 --close` after the close checks pass. Regular work needs a verified deed. A solo close is tagged `double_check`. Decisions and explicit quorums of two or more require consensus
 tracker git: committed chore; push failed: quoted
 push refused
 still running

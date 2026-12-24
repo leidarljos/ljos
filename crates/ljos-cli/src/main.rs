@@ -3365,7 +3365,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once the proof and settled consensus are in place.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
     ///
     /// The deed is the stored record of finished work.
     ///
@@ -3410,7 +3410,7 @@ enum Cmd {
         /// The name that holds it. Absent: this conversation's holder (`ljos seat`).
         #[arg(long)]
         assignee: Option<String>,
-        /// Complete the claim and close the tracker ticket. For `--status done`, requires no open children, a verified deed, and settled consensus (or passed workflow or signoff checks). CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
+        /// Complete the claim and close the tracker ticket. For `--status done`, finish open children first. Regular work needs a verified deed. One holder may close with `double_check` when consensus falls short, unless quorum is set to two or more. Split, blocking or unreadable ballots stop the close. Decisions need consensus. Workflow and signoff checks still apply. CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
         #[arg(long)]
         close: bool,
         /// Link the memories the ticket's title activates, say whether they

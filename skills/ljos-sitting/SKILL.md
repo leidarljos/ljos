@@ -59,8 +59,12 @@ A finish that omits `--close` ticks a `checklist` heading with no
 recorded signoff step done, and the claim on its parent stays.
 A recorded signoff step stays TODO until its checks pass.
 A ticket that is not a checklist heading closes via `ljos finish ID --close`
-(or MCP `ljos_finish` with `close: true`) once a verified deed and settled
-consensus are in place.
+(or MCP `ljos_finish` with `close: true`) after its checks pass.
+Regular work needs a verified deed.
+A single holder may close when consensus falls short.
+That close gets `double_check`.
+Decisions and explicit quorums of two or more require consensus.
+Split, blocking or unreadable ballots stop the close.
 To stop without finishing, `ljos release ISSUE`.
 
 `/sitting ISSUE` and `/finish ISSUE --lesson "..."` run the same verbs.

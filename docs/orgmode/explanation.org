@@ -30,7 +30,7 @@ before it runs. The first is the seat. The second is =ljos-policyd=.
 
 The claim graph shows itself least, by design. It answers one question while work runs: is
 anyone already on this ticket, here, now? =ljos sitting= takes the ticket's node before the command
-returns. A second sitting on the same ticket learns who has the ticket. =ljos finish= ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) once a verified deed and settled consensus are in place. With =--close= on a ticket that is not a checklist heading and a status of =done= or =cancelled=, that close completes
+returns. A second sitting on the same ticket learns who has the ticket. =ljos finish= ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. With =--close= on a ticket that is not a checklist heading and a status of =done= or =cancelled=, that close completes
 the node and closes the ticket. With =failed= on a ticket that is not a checklist heading, =--close= still hands the node back. A reboot clears the store, and a lease never outlives its holder.
 
 A deed accession is the one identifier the writable stores share. The tracker cites it on a
@@ -39,8 +39,8 @@ ticket, and the pack cites it in a memory. The deed store answers for it.
 * The contracts
 
 - Citing a deed names it. The bytes stay in deedar.
-- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with =ljos finish ID --close= (or =ljos_finish= with =close: true=) once a verified deed and settled consensus are in place.
-- A plain finish ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until closed with verified deed and settled consensus via =ljos finish ID --close= or =ljos_finish= with =close: true=.
+- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with =ljos finish ID --close= (or =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
+- A plain finish ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until closed after its checks pass via =ljos finish ID --close= or =ljos_finish= with =close: true=.
 - Cards are read-only. The seat writes to the pack, and a person writes the cards.
 - A tool that fails is a store refusing or down, and it says which. It is never an empty answer.
 - ljos calls no model, unless the person turns on Jev.
@@ -196,7 +196,7 @@ from a seat it does not list is refused.
   A user or seat layer can set another number.
   A repository layer can raise it.
 - A grant with ~push=own~ lets one named seat push protected branches on tickets it filed or has claimed; legacy ~close=~ rows remain parseable.
-- A =checklist= heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or =ljos_finish= with =close: true=) once a verified deed and settled consensus are in place.
+- A =checklist= heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
 
 A push grant is made with ~ljos seat grant SEAT push=own --quote "..." --at ISO --via RECORDER~. The
 row lives in =vissue.toml=. It holds the quote, the time, the recorder and the tracker commit. A
