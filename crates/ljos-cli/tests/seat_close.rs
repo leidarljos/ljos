@@ -1008,9 +1008,8 @@ echo '[{"agent":"clerk","choice":"hold"},{"agent":"clerk","choice":"ship","sig":
     let key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
     let public = hex::encode(key.verifying_key().to_bytes());
     let pin = format!("clerk {public}\n");
-    let sign = |id: &str, choice: &str| {
-        ballot_sig::sign_bound(&key, id, "clerk", choice, "reader", "-")
-    };
+    let sign =
+        |id: &str, choice: &str| ballot_sig::sign_bound(&key, id, "clerk", choice, "reader", "-");
     let check = |n: usize| {
         let before = w.org();
         let report = audit_json(&w, issue, true);
