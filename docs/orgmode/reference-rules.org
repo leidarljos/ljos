@@ -37,6 +37,16 @@ definitions come off, and quotes, =$'...'= and escapes come off each
 word, so =git 'push'=, =$'git' push= and =git -c alias.p=push p= read as
 =git push=. A line nested more than eight deep is warned on whole.
 
+A pattern is a glob, or a regular expression when it starts with =re:=.
+=A unless B= leaves out the commands that =B= matches. A rule can then name
+the right form beside the wrong one:
+
+#+begin_src sh
+ljos rule --user '*ssh*cluster*make* unless *srun*' --why "builds go through the queue"
+#+end_src
+
+=ssh cluster make= gets the warning, and =ssh cluster srun -c 4 make= does not.
+
 A rule reads the line as written. It does not see a command whose name
 comes from a variable (=$g push=), a script run from a file, an alias or
 git alias defined in an earlier call, a recipe in a Makefile or justfile,

@@ -2748,6 +2748,7 @@ enum Cmd {
     /// Example: `ljos rule "git push *" --why "name the branch"`
     Rule {
         /// A glob over the whole command line: `rm -rf *`, `*--force*`, `git push --force*`.
+        /// `A unless B` leaves out the lines B matches: `*ssh*cluster*make* unless *srun*`.
         pattern: String,
         /// Label the warning deny or ask. With `--user`, at your own terminal or with
         /// `--quote/--at/--via` for an in-chat override, allow clears warnings and push gates

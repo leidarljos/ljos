@@ -33878,11 +33878,23 @@ pub fn is_regex_pattern(pattern: &str) -> bool {
         || (pattern.contains('(') && pattern.contains('|') && pattern.contains(')'))
 }
 
-/// A rule's pattern over one command: a regular expression anchored at the
-/// command's start, else a glob. A pattern that does not compile matches
-/// nothing.
+/// A rule's pattern over one command. `PATTERN unless PATTERN` leaves out
+/// the commands that the second pattern matches, so a rule can name the form
+/// that is right: `*ssh*cluster*make* unless *srun*`.
 #[must_use]
 pub fn rule_matches(pattern: &str, command: &str) -> bool {
+    match pattern.split_once(" unless ") {
+        Some((pattern, exception)) => {
+            pattern_matches(pattern, command) && !pattern_matches(exception, command)
+        }
+        None => pattern_matches(pattern, command),
+    }
+}
+
+/// One pattern over one command: a regular expression anchored at the
+/// command's start, else a glob. A pattern that does not compile matches
+/// nothing.
+fn pattern_matches(pattern: &str, command: &str) -> bool {
     if !is_regex_pattern(pattern) {
         // A trailing `*` straight after a word goes on past the word's
         // end, not into it: `vissue claim*` is `vissue claim` and what
@@ -114602,6 +114614,27 @@ lesson, due yesterday, seat ada
             !rule_matches("re:([", "anything"),
             "a bad pattern matches nothing"
         );
+    }
+
+    #[test]
+    fn a_rule_leaves_out_the_commands_its_exception_matches() {
+        let _env_read = crate::test_env_read_lock();
+        let queue = vec![Rule {
+            pattern: "*ssh*cluster*cargo test* unless *srun*".into(),
+            verdict: "deny".into(),
+            reason: "tests run through the queue".into(),
+        }];
+        assert!(verdict_for(&queue, "ssh cluster 'cd x && cargo test'").is_some());
+        assert!(verdict_for(&queue, "ssh cluster 'cd x && srun -c 4 cargo test'").is_none());
+        // The exception is read per command, not over the whole line.
+        assert!(verdict_for(&queue, "srun hostname; ssh cluster 'cargo test'").is_some());
+        let either = "re:cargo (build|test) unless *--no-run*";
+        assert!(rule_matches(either, "cargo test"));
+        assert!(!rule_matches(either, "cargo test --no-run"));
+        assert!(rule_matches(
+            "git commit*",
+            "git commit -m 'not unless asked'"
+        ));
     }
 
     #[test]
