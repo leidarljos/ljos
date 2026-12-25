@@ -1,40 +1,63 @@
-//! The prompt hook's judgments through Jev, TypeSafe's decision model, on
-//! TypeSafe's own API or OpenRouter's Decisions API: which candidate claims
-//! bear on a prompt, whether the prompt corrects the agent, and whether it
-//! puts a choice.
+//! The seat's judgments through a decision model: which candidate claims
+//! bear on a prompt, whether the prompt corrects the agent and whether it
+//! puts a choice; how a persona votes; whether a turn ends as its last
+//! message says; whether a stored claim still holds.
 //!
-//! One request answers all three: the prompt and the candidates are the
-//! state, and each judgment is a `noul` question, a probability that the
-//! statement is true. Opt-in per machine through `~/.config/ljos/jev.toml`,
-//! because the call sends the prompt and the candidate claims off the
-//! machine; with no file, no key, a failure or a spent budget, the hook
-//! keeps its local path.
+//! One request answers all the questions of a decision: the text is the
+//! state, and each judgment is a question about it, a `noul` for the
+//! probability that a statement is true. Opt-in per machine through
+//! `~/.config/ljos/jev.toml`, because the call sends the prompt and the
+//! candidate claims off the machine; with no file, no key, a failure or a
+//! spent budget, the hook keeps its local path.
 //!
-//! The same questions can go to another judge: `backend = "chat"` sends
-//! them as one JSON-mode chat request to any chat-completions endpoint (a
-//! hosted model, a local llama-server), and `backend = "command"` hands the
-//! request to an argv on stdin and reads the answers from its stdout, so a
-//! harness on the machine can be the judge. Both answer in the shape Jev
-//! does, so the parsers, the cache, the ledger and the callers are shared.
+//! The default judge is Jev, TypeSafe's decision model, on TypeSafe's own
+//! API or OpenRouter's Decisions API. The same questions can go to another
+//! one: `backend = "chat"` sends them as one chat completion to any endpoint
+//! that speaks that API (a hosted model, a local llama-server; see
+//! [`chat`]), and `backend = "command"` hands the request to an argv on
+//! stdin and reads the answers from its stdout, so a harness on the machine
+//! can be the judge. Every backend's answers are kept in Jev's shape, so the
+//! parsers, the cache, the ledger and the callers are shared.
 //!
 //! Several judges can stand side by side: `[judges.NAME]` tables each name
 //! a backend, a model and a key, and `[route]` names which judges answer
 //! each decision (`prompt`, `ballot`, `audit`, `review`). A decision put to
-//! more than one judge is answered by their pool: probabilities by the
-//! weighted mean of their log-odds, choices by the normalised weighted
-//! geometric mean of their distributions, scores by the weighted mean. The
-//! top-level keys are the judge named `default`, which answers every
-//! decision no route names.
+//! more than one judge is answered by their [`pool`]. The top-level keys are
+//! the judge named `default`, which answers every decision no route names.
+//!
+//! A call is held to its judge's `budget_ms`, retries included. A judge that
+//! keeps failing is left alone for a while (see [`health`]). Half an answer
+//! is no answer: the caller gets `None`, and what went wrong is named in the
+//! log and by `ljos doctor`.
 //!
 //! These judges are fast and calibrated, and they do not reason. A
 //! decision they leave open goes to the personas: each with a runner of
 //! its own, in a session it keeps (see `persona_session`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+mod chat;
+mod doctor;
+mod health;
+mod ledger;
+mod question;
+mod secrets;
+#[cfg(test)]
+mod stub;
+mod transport;
+
+use chat::Shape;
+use ledger::state_dir;
+use question::unanswered;
+use transport::Failure;
+
+pub use doctor::doctor_row;
+pub use ledger::{month_calls, month_cost, month_count, read_log, score_log, sha256_hex};
+pub use question::{chat_answers, concentration, pool};
 
 /// Which judge answers the questions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -43,8 +66,8 @@ pub enum Backend {
     /// Jev over TypeSafe's API or OpenRouter's Decisions API.
     #[default]
     Jev,
-    /// One JSON-mode chat completion on a chat-completions endpoint;
-    /// `endpoint` is the base URL and `model` the model name there.
+    /// One chat completion on a chat-completions endpoint; `endpoint` is
+    /// the base URL and `model` the model name there.
     Chat,
     /// The `command` argv, given the request on stdin, answers on stdout.
     Command,
@@ -92,6 +115,14 @@ pub struct Judge {
     /// Absent on `chat` is a refusal: a hosted chat judge is not priced as Jev.
     #[serde(default)]
     pub usd_per_mtok_in: Option<f64>,
+    /// US dollars per million output tokens of a `chat` judge whose host
+    /// does not name the cost in its reply. Absent, the output is free.
+    #[serde(default)]
+    pub usd_per_mtok_out: Option<f64>,
+    /// Further parameters of a `chat` request, such as `temperature`,
+    /// `max_tokens` or `reasoning_effort`. They go over the request's own.
+    #[serde(default)]
+    pub params: serde_json::Map<String, Value>,
     /// This judge's weight in a pool.
     #[serde(default = "default_weight")]
     pub weight: f64,
@@ -163,10 +194,16 @@ pub struct Config {
     #[serde(default = "default_min_candidates")]
     pub min_candidates: usize,
     /// US dollars per million input tokens, for an API whose answer does
-    /// not carry its cost. Output is not charged. Required when
-    /// `backend` is `chat`. Absent on `jev` means 0.042.
+    /// not carry its cost. Required when `backend` is `chat`. Absent on
+    /// `jev` means 0.042, and Jev does not charge for output.
     #[serde(default)]
     pub usd_per_mtok_in: Option<f64>,
+    /// US dollars per million output tokens, as in [`Judge`].
+    #[serde(default)]
+    pub usd_per_mtok_out: Option<f64>,
+    /// Further parameters of a `chat` request, as in [`Judge`].
+    #[serde(default)]
+    pub params: serde_json::Map<String, Value>,
     /// The probability at which a candidate counts as bearing on the
     /// prompt; higher lets fewer off-topic claims through.
     #[serde(default = "default_cut")]
@@ -226,10 +263,24 @@ pub fn price_in(backend: Backend, set: Option<f64>) -> Result<f64, &'static str>
     }
 }
 
+/// What a judge's tokens cost, in US dollars per million.
+#[derive(Debug, Clone, Copy)]
+struct Prices {
+    input: f64,
+    output: f64,
+}
+
 impl Judge {
     /// This judge's token price, or why it cannot be asked.
     pub fn price_in(&self) -> Result<f64, &'static str> {
         price_in(self.backend, self.usd_per_mtok_in)
+    }
+
+    fn prices(&self) -> Result<Prices, &'static str> {
+        Ok(Prices {
+            input: self.price_in()?,
+            output: self.usd_per_mtok_out.unwrap_or(0.0),
+        })
     }
 }
 
@@ -304,8 +355,6 @@ fn key_cache(judge: &str) -> Option<PathBuf> {
 /// Run the key command once, with no terminal to prompt on and three
 /// seconds to answer, and hold what it printed for the rest of the login.
 fn key_by_command(judge: &str, argv: &[String]) -> Option<String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let cache = key_cache(judge);
     if let Some(key) = cache
         .as_ref()
@@ -326,23 +375,35 @@ fn key_by_command(judge: &str, argv: &[String]) -> Option<String> {
         return None;
     }
     let key = key_from(&String::from_utf8_lossy(&out.stdout))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
     if let Some(path) = cache {
         let _ = std::fs::create_dir_all(path.parent()?);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            let _ = writeln!(f, "{key}");
-        }
+        let _ = crate::rewrite_state_file(&path, format!("{key}\n").as_bytes());
     }
     Some(key)
+}
+
+/// How long a key from the key command is taken for the current one.
+const KEY_FRESH: Duration = Duration::from_secs(3600);
+
+/// The key from the key command again, after the endpoint turned `stale`
+/// down: a key renewed since login is still held in its old form.
+///
+/// A key held for less than [`KEY_FRESH`] is the current one. Asking for it
+/// at every refusal could ask the person for a passphrase or a touch each
+/// time.
+fn renewed_key(judge: &str, j: &Judge, stale: &str) -> Option<String> {
+    let argv = j.key_cmd.as_ref()?;
+    let held = key_cache(judge)?;
+    let age = std::fs::metadata(&held)
+        .and_then(|meta| meta.modified())
+        .ok()?
+        .elapsed()
+        .ok()?;
+    if age < KEY_FRESH {
+        return None;
+    }
+    std::fs::remove_file(&held).ok()?;
+    key_by_command(judge, argv).filter(|key| key != stale)
 }
 
 impl Config {
@@ -359,6 +420,8 @@ impl Config {
             endpoint: self.endpoint.clone(),
             budget_ms: self.budget_ms,
             usd_per_mtok_in: self.usd_per_mtok_in,
+            usd_per_mtok_out: self.usd_per_mtok_out,
+            params: self.params.clone(),
             weight: 1.0,
         }
     }
@@ -584,114 +647,150 @@ pub struct LoggedClaim {
     pub kind: String,
 }
 
-/// How one ask ended: `ok`, `cache`, `timeout` or `error`.
-#[must_use]
-pub fn attempt_status(
-    answered: bool,
-    cached: bool,
-    elapsed_ms: u128,
-    budget_ms: u64,
-) -> &'static str {
-    if cached {
-        "cache"
-    } else if answered {
-        "ok"
-    } else if elapsed_ms + 50 >= u128::from(budget_ms) {
-        "timeout"
-    } else {
-        "error"
-    }
+/// What one call to a judge came to.
+struct Asked {
+    /// The answers in Jev's shape, or why there are none.
+    result: Result<Value, Failure>,
+    /// The judge's own words on its answer, from a backend that gives them.
+    why: Option<String>,
+    /// The shape of the last request.
+    shape: Shape,
+    /// Requests sent, over every shape.
+    tries: u32,
+    /// What all of them cost, answered or not.
+    cost: f64,
 }
 
+/// One judge's part in a decision.
 struct Attempt {
     name: String,
     weight: f64,
     backend: &'static str,
     model: String,
-    reply: Option<Value>,
+    /// What it answered, also when a question stayed open.
+    answers: Option<Value>,
+    why: Option<String>,
     cached: bool,
     cost: f64,
     latency_ms: u128,
-    status: &'static str,
+    tries: u32,
+    failure: Option<Failure>,
 }
 
-/// One judge's reply to `body`, from the cache or inside its budget.
-/// A miss is still an attempt, so the log can score a timeout.
-fn ask_one(j: &Judge, key: &str, body: &Value, cache_days: u64, cache: Option<&Path>) -> Attempt {
-    let started = std::time::Instant::now();
-    let backend = j.backend.name();
-    let model = j.model.clone();
-    let miss = |status: &'static str, latency_ms: u128| Attempt {
-        name: String::new(),
+impl Attempt {
+    /// How it ended: `ok`, `cache`, `partial`, `timeout`, `resting` or
+    /// `error`.
+    fn status(&self) -> &'static str {
+        match &self.failure {
+            Some(failure) => failure.status(),
+            None if self.cached => "cache",
+            None => "ok",
+        }
+    }
+
+    /// The row the log keeps beside the decision's own.
+    fn row(&self) -> Value {
+        serde_json::json!({
+            "judge": self.name,
+            "backend": self.backend,
+            "model": self.model,
+            "status": self.status(),
+            "latency_ms": self.latency_ms,
+            "tries": self.tries,
+            "failure": self.failure.as_ref().map(ToString::to_string),
+        })
+    }
+}
+
+/// One judge's reply to `body`, from the cache or inside its budget. A
+/// judge that does not answer still gives an attempt, so the log can count
+/// it.
+fn ask_one(
+    name: &str,
+    j: &Judge,
+    key: &str,
+    body: &Value,
+    cache_days: u64,
+    dirs: &Dirs,
+) -> Attempt {
+    let started = Instant::now();
+    let mut attempt = Attempt {
+        name: name.to_string(),
         weight: j.weight,
-        backend,
-        model: model.clone(),
-        reply: None,
+        backend: j.backend.name(),
+        model: j.model.clone(),
+        answers: None,
+        why: None,
         cached: false,
         cost: 0.0,
-        latency_ms,
-        status,
+        latency_ms: 0,
+        tries: 0,
+        failure: None,
     };
-    let price = match j.price_in() {
-        Ok(p) => p,
-        Err(e) => {
-            say!("jev: {e}");
-            return miss("error", 0);
+    let prices = match j.prices() {
+        Ok(prices) => prices,
+        Err(why) => {
+            attempt.failure = Some(Failure::Settings(why.to_string()));
+            return attempt;
         }
     };
     let mut body = body.clone();
     body["model"] = Value::String(j.model.clone());
-    let request = format!("{}\n{body}", judge_name(j));
-    if let Some(reply) = cached_in(cache, &request, cache_days) {
-        let latency_ms = started.elapsed().as_millis();
-        return Attempt {
-            name: String::new(),
-            weight: j.weight,
-            backend,
-            model,
-            reply: Some(reply),
-            cached: true,
-            cost: 0.0,
-            latency_ms,
-            status: "cache",
-        };
+    let who = judge_name(j);
+    let request = format!("{who}\n{body}");
+    let (state, cache) = (dirs.state.as_deref(), dirs.cache.as_deref());
+    let kept = ledger::cached_in(cache, &request, cache_days)
+        .filter(|kept| unanswered(&body, &kept["answers"]).is_empty());
+    if let Some(mut kept) = kept {
+        attempt.why = kept["why"].as_str().map(str::to_string);
+        attempt.answers = Some(kept["answers"].take());
+        attempt.cached = true;
+        attempt.latency_ms = started.elapsed().as_millis();
+        return attempt;
     }
-    let reply = match j.backend {
-        Backend::Jev => jev_post(j, key, body),
-        Backend::Chat => chat_post(j, key, &body),
-        Backend::Command => command_post(j, &body),
-    };
-    let latency_ms = started.elapsed().as_millis();
-    let answered = reply.as_ref().is_some_and(|r| r.get("answers").is_some());
-    let status = attempt_status(answered, false, latency_ms, j.budget_ms);
-    if answered {
-        if let Some(reply) = reply.as_ref() {
-            if cache_days > 0 {
-                keep_in(cache, &request, reply);
-            }
+    let now = crate::epoch_s();
+    let health = health::of(state, &who);
+    if let Some(why) = health.resting(now) {
+        attempt.failure = Some(Failure::Resting(why));
+        return attempt;
+    }
+    let until = started + Duration::from_millis(j.budget_ms);
+    let mut asked = j.ask(key, &body, health.shape(now), prices, until);
+    if asked.result.as_ref().is_err_and(Failure::refuses_key) {
+        if let Some(key) = renewed_key(name, j, key) {
+            let first = asked.tries;
+            asked = j.ask(&key, &body, asked.shape, prices, until);
+            asked.tries += first;
         }
     }
-    let cost = reply
-        .as_ref()
-        .filter(|_| answered)
-        .map(|r| cost_of(r, price))
-        .unwrap_or(0.0);
-    Attempt {
-        name: String::new(),
-        weight: j.weight,
-        backend,
-        model,
-        reply,
-        cached: false,
-        cost,
-        latency_ms,
-        status,
+    attempt.latency_ms = started.elapsed().as_millis();
+    attempt.tries = asked.tries;
+    attempt.cost = asked.cost;
+    attempt.why = asked.why;
+    match asked.result {
+        Ok(answers) => {
+            health::record(state, &who, None, asked.shape);
+            let open = unanswered(&body, &answers);
+            if !open.is_empty() {
+                attempt.failure = Some(Failure::Partial(open));
+            } else if cache_days > 0 {
+                let kept = serde_json::json!({"answers": answers, "why": attempt.why});
+                ledger::keep_in(cache, &request, &kept, cache_days);
+            }
+            attempt.answers = Some(answers);
+        }
+        Err(failure) => {
+            health::record(state, &who, Some(&failure), asked.shape);
+            attempt.failure = Some(failure.less(body["state"].as_str().unwrap_or("")));
+        }
     }
+    attempt
 }
 
 /// Ask every judge the route names for `kind` at once, each inside its
 /// own budget, and pool what came back; record the cost and log each
-/// judge's answers beside the pool. `None` when no judge answered.
+/// judge's answers beside the pool. `None` when a question the decision
+/// needs stayed open.
 fn post(
     cfg: &Config,
     body: Value,
@@ -704,7 +803,7 @@ fn post(
 
 fn post_in(
     cfg: &Config,
-    body: Value,
+    mut body: Value,
     kind: &str,
     about: Value,
     claims: &[LoggedClaim],
@@ -718,8 +817,36 @@ fn post_in(
     if judges.is_empty() {
         return None;
     }
-    let replies = ask_all(&judges, &body, cfg.cache_days, dirs.cache.as_deref());
-    finish_post_in(&body, kind, about, claims, replies, dirs.state.as_deref())
+    // A turn's tool output can hold a credential, and the state leaves the
+    // machine.
+    if let Some(state) = body["state"].as_str() {
+        body["state"] = Value::String(secrets::withheld(state));
+    }
+    let attempts = ask_all(&judges, &body, cfg.cache_days, dirs);
+    // A person waits on these two. The hooks' own output is read by a
+    // runner, and the log has the rest.
+    if matches!(kind, "ballot" | "review") {
+        say_failures(&attempts);
+    }
+    settle(&body, kind, about, claims, &attempts, dirs.state.as_deref())
+}
+
+/// Say why a judge did not answer, once per reason in a process: a review of
+/// twenty claims meets the same closed port twenty times.
+fn say_failures(attempts: &[Attempt]) {
+    static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    for attempt in attempts {
+        let Some(failure) = &attempt.failure else {
+            continue;
+        };
+        let line = format!("judge {}: {failure}", attempt.name);
+        let mut said = SAID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if said.insert(line.clone()) {
+            say!("{line}");
+        }
+    }
 }
 
 /// Ask each judge at once, each inside its own budget.
@@ -727,242 +854,177 @@ fn ask_all(
     judges: &[(String, Judge, String)],
     body: &Value,
     cache_days: u64,
-    cache: Option<&Path>,
+    dirs: &Dirs,
 ) -> Vec<Attempt> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = judges
             .iter()
             .map(|(name, j, key)| {
-                let name = name.clone();
-                scope.spawn(move || {
-                    let mut attempt = ask_one(j, key, body, cache_days, cache);
-                    attempt.name = name;
-                    attempt
-                })
+                scope.spawn(move || ask_one(name, j, key, body, cache_days, dirs))
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     })
 }
 
-/// Overwrite a choice answer's confidence with [`concentration`].
-fn stamp_confidence(answers: &mut Value) {
-    let Some(obj) = answers.as_object_mut() else {
-        return;
-    };
-    for answer in obj.values_mut() {
-        let Some(probs) = answer
-            .get("probabilities")
-            .and_then(|p| p.as_object())
-            .cloned()
-        else {
-            continue;
-        };
-        let Some(c) = concentration(&probs) else {
-            continue;
-        };
-        if let Some(map) = answer.as_object_mut() {
-            map.insert("confidence".into(), Value::from(c));
-        }
-    }
-}
-
-/// Pool the replies, record the cost and log every attempt, including a
-/// timeout or a failure. `None` when no judge answered.
-fn finish_post_in(
+/// Pool the answers, record the cost and log every attempt, including a
+/// timeout or a failure. `None` when a question the decision needs stayed
+/// open.
+fn settle(
     body: &Value,
     kind: &str,
     about: Value,
     claims: &[LoggedClaim],
-    replies: Vec<Attempt>,
+    attempts: &[Attempt],
     state: Option<&Path>,
 ) -> Option<Value> {
-    if replies.is_empty() {
-        return None;
+    let first = attempts.first()?;
+    let cost: f64 = attempts.iter().map(|a| a.cost).sum();
+    if attempts.iter().all(|a| a.cached) {
+        ledger::count_in(state, "cached");
+    } else if attempts.iter().any(|a| a.tries > 0) {
+        ledger::record_cost_in(state, cost);
     }
-    let ok: Vec<&Attempt> = replies
+    let answered: Vec<(&Attempt, &Value)> = attempts
         .iter()
-        .filter(|r| r.reply.as_ref().is_some_and(|v| v.get("answers").is_some()))
+        .filter_map(|a| Some((a, a.answers.as_ref()?)))
         .collect();
-    let cost: f64 = ok.iter().map(|r| r.cost).sum();
-    if !ok.is_empty() {
-        if ok.iter().all(|r| r.cached) {
-            count_in(state, "cached");
-        } else {
-            record_cost_in(state, cost);
+    let answers = match answered.as_slice() {
+        [] => Value::Null,
+        [(_, only)] => (*only).clone(),
+        several => {
+            let weighted: Vec<(f64, Value)> = several
+                .iter()
+                .map(|(a, answers)| (a.weight, (*answers).clone()))
+                .collect();
+            pool(body, &weighted)
         }
-    }
-    let weighted: Vec<(f64, Value)> = ok
-        .iter()
-        .map(|r| (r.weight, r.reply.as_ref().unwrap()["answers"].clone()))
-        .collect();
-    let mut answers = if ok.is_empty() {
-        Value::Null
-    } else if ok.len() == 1 {
-        ok[0].reply.as_ref().unwrap()["answers"].clone()
-    } else {
-        pool(body, &weighted)
     };
-    stamp_confidence(&mut answers);
-    let per: serde_json::Map<String, Value> = ok
-        .iter()
-        .map(|r| (r.name.clone(), r.reply.as_ref().unwrap()["answers"].clone()))
-        .collect();
-    let why: serde_json::Map<String, Value> = ok
-        .iter()
-        .filter_map(|r| {
-            r.reply.as_ref().and_then(|reply| {
-                reply["why"]
-                    .as_str()
-                    .map(|w| (r.name.clone(), Value::String(w.to_string())))
-            })
-        })
-        .collect();
-    let status = if ok.is_empty() {
-        replies.first().map(|r| r.status).unwrap_or("error")
-    } else if replies.iter().all(|r| r.status == "cache") {
+    let open = !unanswered(body, &answers).is_empty();
+    let status = if answered.is_empty() {
+        first.status()
+    } else if open {
+        "partial"
+    } else if attempts.iter().all(|a| a.cached) {
         "cache"
     } else {
         "ok"
     };
-    let latency_ms = replies.iter().map(|r| r.latency_ms).max().unwrap_or(0);
-    let prompt_hash = sha256_hex(body["state"].as_str().unwrap_or("").as_bytes());
+    let per_judge: serde_json::Map<String, Value> = answered
+        .iter()
+        .map(|(a, answers)| (a.name.clone(), (*answers).clone()))
+        .collect();
+    let why: serde_json::Map<String, Value> = attempts
+        .iter()
+        .filter_map(|a| Some((a.name.clone(), Value::String(a.why.clone()?))))
+        .collect();
     let claims: Vec<Value> = claims
         .iter()
         .map(|c| serde_json::json!({"id": c.id, "kind": c.kind}))
         .collect();
-    log_in(
+    ledger::log_in(
         state,
         &serde_json::json!({
             "ts": crate::now_utc(),
             "kind": kind,
-            "judges": replies.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
+            "judges": attempts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
             "about": about,
-            "answers": answers.clone(),
-            "per_judge": per,
+            "answers": answers,
+            "per_judge": per_judge,
             "why": why,
             "cost": cost,
-            "prompt_hash": prompt_hash,
+            "prompt_hash": sha256_hex(body["state"].as_str().unwrap_or("").as_bytes()),
             "claims": claims,
-            "latency_ms": latency_ms,
+            "latency_ms": attempts.iter().map(|a| a.latency_ms).max(),
             "status": status,
-            "backend": replies.first().map(|r| r.backend).unwrap_or(""),
-            "model": replies.first().map(|r| r.model.clone()).unwrap_or_default(),
+            "backend": first.backend,
+            "model": first.model,
+            "attempts": attempts.iter().map(Attempt::row).collect::<Vec<_>>(),
         }),
     );
-    if ok.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!({
+    let (named, _) = answered.first()?;
+    (!open).then(|| {
+        serde_json::json!({
             "answers": answers,
             "usage": {"cost": cost},
-        }))
+            "model": named.model,
+        })
+    })
+}
+
+impl Judge {
+    /// Put the questions of `body` to this judge, answered by `until`.
+    fn ask(&self, key: &str, body: &Value, shape: Shape, prices: Prices, until: Instant) -> Asked {
+        match self.backend {
+            Backend::Jev => self.jev_post(key, body, prices, until),
+            Backend::Chat => chat::ask(self, key, body, shape, prices, until),
+            Backend::Command => Asked {
+                result: self.command_post(body, until),
+                why: None,
+                shape,
+                tries: 1,
+                cost: 0.0,
+            },
+        }
+    }
+
+    /// The request as Jev takes it: the body as is, the key as a bearer.
+    fn jev_post(&self, key: &str, body: &Value, prices: Prices, until: Instant) -> Asked {
+        let sent = transport::post(&self.endpoint, key, body, until);
+        let reply = sent.result.as_ref().ok();
+        Asked {
+            why: reply.and_then(|r| r["why"].as_str()).map(str::to_string),
+            cost: reply.map_or(0.0, |r| cost_of(r, prices.input)),
+            shape: Shape::default(),
+            tries: sent.tries,
+            result: sent.result.map(|reply| chat_answers(body, &reply)),
+        }
+    }
+
+    /// The command backend: the request on stdin, `{"answers": ...}` on
+    /// stdout, inside the budget, as the key command runs.
+    fn command_post(&self, body: &Value, until: Instant) -> Result<Value, Failure> {
+        let (prog, args) = self
+            .command
+            .as_deref()
+            .and_then(<[String]>::split_first)
+            .ok_or_else(|| Failure::Settings("no command is set".into()))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args).env("LJOS_JUDGE", "1");
+        let left = until.saturating_duration_since(Instant::now());
+        let request = body.to_string();
+        let out = crate::output_within(cmd, Some(request.as_bytes()), left).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                Failure::Timeout
+            } else {
+                Failure::Unusable(format!("the command did not run: {err}"))
+            }
+        })?;
+        if !out.status.success() {
+            return Err(Failure::Unusable(format!(
+                "the command ended with {}",
+                out.status
+            )));
+        }
+        let said = text_json(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| Failure::Unusable("the command printed no JSON object".into()))?;
+        let answers = chat_answers(body, &said);
+        match answers.as_object() {
+            Some(given) if !given.is_empty() => Ok(answers),
+            _ => Err(Failure::Unusable("the command answered no question".into())),
+        }
     }
 }
 
-/// One question's answers pooled across judges, weighted. A question no
-/// judge answered stays missing, so the parser refuses the pool as it
-/// refuses a partial reply.
-#[must_use]
-pub fn pool(body: &Value, replies: &[(f64, Value)]) -> Value {
-    const EPS: f64 = 0.01;
-    let logit = |p: f64| {
-        let p = p.clamp(EPS, 1.0 - EPS);
-        (p / (1.0 - p)).ln()
-    };
-    let mut out = serde_json::Map::new();
-    let Some(questions) = body["questions"].as_object() else {
-        return Value::Object(out);
-    };
-    for (name, q) in questions {
-        let given: Vec<(f64, &Value)> = replies
-            .iter()
-            .filter_map(|(w, a)| a.get(name).map(|x| (*w, x)))
-            .collect();
-        let total: f64 = given.iter().map(|g| g.0).sum();
-        if given.is_empty() || total <= 0.0 {
-            continue;
-        }
-        match q["type"].as_str().unwrap_or("noul") {
-            "score" => {
-                let v: Vec<(f64, f64)> = given
-                    .iter()
-                    .filter_map(|(w, a)| Some((*w, a["score"].as_f64()?)))
-                    .collect();
-                let t: f64 = v.iter().map(|x| x.0).sum();
-                if t > 0.0 {
-                    let s = v.iter().map(|(w, x)| w * x).sum::<f64>() / t;
-                    out.insert(
-                        name.clone(),
-                        serde_json::json!({"type": "score", "score": s}),
-                    );
-                }
-            }
-            "choice" => {
-                let keys: Vec<String> = q["criteria"]
-                    .as_object()
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                let mut logp: BTreeMap<String, f64> = BTreeMap::new();
-                let mut t = 0.0;
-                for (w, a) in &given {
-                    let Some(probs) = a["probabilities"].as_object() else {
-                        continue;
-                    };
-                    t += w;
-                    for k in &keys {
-                        let p = probs.get(k).and_then(Value::as_f64).unwrap_or(0.0).max(EPS);
-                        *logp.entry(k.clone()).or_default() += w * p.ln();
-                    }
-                }
-                if t <= 0.0 || logp.is_empty() {
-                    continue;
-                }
-                let raw: BTreeMap<String, f64> =
-                    logp.into_iter().map(|(k, l)| (k, (l / t).exp())).collect();
-                let z: f64 = raw.values().sum();
-                let probs: serde_json::Map<String, Value> = raw
-                    .iter()
-                    .map(|(k, p)| (k.clone(), Value::from(p / z)))
-                    .collect();
-                let choice = raw
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_default();
-                let confidence = concentration(&probs).unwrap_or(1.0);
-                out.insert(
-                    name.clone(),
-                    serde_json::json!({"type": "choice", "choice": choice, "confidence": confidence, "probabilities": probs}),
-                );
-            }
-            _ => {
-                let v: Vec<(f64, f64)> = given
-                    .iter()
-                    .filter_map(|(w, a)| Some((*w, a["noul"].as_f64()?)))
-                    .collect();
-                let t: f64 = v.iter().map(|x| x.0).sum();
-                if t > 0.0 {
-                    let l = v.iter().map(|(w, p)| w * logit(*p)).sum::<f64>() / t;
-                    let p = 1.0 / (1.0 + (-l).exp());
-                    out.insert(name.clone(), serde_json::json!({"type": "noul", "noul": p}));
-                }
-            }
-        }
-    }
-    Value::Object(out)
-}
-
-/// The request as Jev takes it: the body as is, the key as a bearer.
-fn jev_post(cfg: &Judge, key: &str, body: Value) -> Option<Value> {
-    ureq::post(&cfg.endpoint)
-        .timeout(Duration::from_millis(cfg.budget_ms))
-        .set("Authorization", &format!("Bearer {key}"))
-        .set("Content-Type", "application/json")
-        .send_json(body)
-        .ok()?
-        .into_json()
-        .ok()
+#[cfg(test)]
+fn command_post(j: &Judge, body: &Value) -> Option<Value> {
+    let until = Instant::now() + Duration::from_millis(j.budget_ms);
+    let answers = j.command_post(body, until).ok()?;
+    Some(serde_json::json!({ "answers": answers }))
 }
 
 /// What a chat model is told about the answer shape, so its reply reads
@@ -974,8 +1036,9 @@ instructions is true, judged by its criteria. A question of type \"choice\" take
 criteria>, \"confidence\": p, \"probabilities\": {<key>: p, ...}} over every key, summing to 1. \
 Answer every question. Calibrate: 0.5 means you do not know.";
 
-/// A Jev request as one chat completion: the state and the questions in
-/// the user turn, the answer shape in the system turn, JSON mode on.
+/// A Jev request as one chat completion for an endpoint that takes no
+/// schema: the state and the questions in the user turn, the answer shape
+/// in the system turn, JSON mode on.
 #[must_use]
 pub fn chat_request(model: &str, body: &Value) -> Value {
     let state = body["state"].as_str().unwrap_or("");
@@ -992,6 +1055,7 @@ pub fn chat_request(model: &str, body: &Value) -> Value {
 }
 
 /// The JSON object in a chat reply's content, with a code fence stripped.
+#[cfg(test)]
 fn content_json(reply: &Value) -> Option<Value> {
     text_json(reply["choices"][0]["message"]["content"].as_str()?)
 }
@@ -1012,125 +1076,6 @@ pub fn text_json(text: &str) -> Option<Value> {
     })
 }
 
-/// The answers a chat model gave, in Jev's shape: a bare number or a
-/// boolean under a `noul` question becomes `{"noul": p}`, and a `choice`
-/// answer gets the confidence and probabilities it left out. A question
-/// with no answer stays missing, so the parser refuses the reply.
-#[must_use]
-pub fn chat_answers(body: &Value, content: &Value) -> Value {
-    let given = content.get("answers").unwrap_or(content);
-    let mut answers = serde_json::Map::new();
-    let Some(questions) = body["questions"].as_object() else {
-        return Value::Object(answers);
-    };
-    for (name, q) in questions {
-        let Some(a) = given.get(name) else { continue };
-        let kind = q["type"].as_str().unwrap_or("noul");
-        let fixed = if kind == "score" {
-            let Some(score) = a["score"].as_f64().or_else(|| a.as_f64()) else {
-                continue;
-            };
-            let levels = q["criteria"].as_array().map_or(0, Vec::len);
-            let top = levels.saturating_sub(1) as f64;
-            serde_json::json!({"type": "score", "score": score.clamp(0.0, top.max(0.0))})
-        } else if kind == "choice" {
-            let Some(choice) = a["choice"].as_str().or_else(|| a.as_str()) else {
-                continue;
-            };
-            let mut probs: serde_json::Map<String, Value> =
-                a["probabilities"].as_object().cloned().unwrap_or_default();
-            // A bare choice is sure. A stated confidence is not used: every
-            // backend takes (K·p_max − 1)/(K − 1) from the distribution.
-            if probs.is_empty() {
-                probs.insert(choice.to_string(), Value::from(1.0));
-            }
-            let confidence = concentration(&probs).unwrap_or(0.0);
-            serde_json::json!({
-                "type": "choice",
-                "choice": choice,
-                "confidence": confidence,
-                "probabilities": probs,
-            })
-        } else {
-            let p = a["noul"]
-                .as_f64()
-                .or_else(|| a.as_f64())
-                .or_else(|| a.as_bool().map(|b| if b { 1.0 } else { 0.0 }));
-            let Some(p) = p else { continue };
-            serde_json::json!({"type": "noul", "noul": p.clamp(0.0, 1.0)})
-        };
-        answers.insert(name.clone(), fixed);
-    }
-    Value::Object(answers)
-}
-
-/// Choice confidence, the same cut on every backend:
-/// `(K·p_max − 1)/(K − 1)`. One when all the mass is on one option, zero
-/// when it is spread evenly. `None` for fewer than two options.
-#[must_use]
-pub fn concentration(probs: &serde_json::Map<String, Value>) -> Option<f64> {
-    let p: Vec<f64> = probs.values().filter_map(Value::as_f64).collect();
-    let k = p.len();
-    if k < 2 {
-        return None;
-    }
-    let total: f64 = p.iter().sum();
-    if total <= 0.0 {
-        return None;
-    }
-    let p_max = p.iter().map(|x| x / total).fold(0.0_f64, f64::max);
-    Some(((k as f64) * p_max - 1.0) / (k as f64 - 1.0))
-}
-
-/// One chat completion at `{endpoint}/chat/completions`, read back into
-/// Jev's shape with the prompt tokens as the usage.
-fn chat_post(cfg: &Judge, key: &str, body: &Value) -> Option<Value> {
-    let url = format!("{}/chat/completions", cfg.endpoint.trim_end_matches('/'));
-    let mut req = ureq::post(&url)
-        .timeout(Duration::from_millis(cfg.budget_ms))
-        .set("Content-Type", "application/json");
-    if !key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-    let reply: Value = req
-        .send_json(chat_request(&cfg.model, body))
-        .ok()?
-        .into_json()
-        .ok()?;
-    let content = content_json(&reply)?;
-    Some(serde_json::json!({
-        "answers": chat_answers(body, &content),
-        "usage": {"input_tokens": reply["usage"]["prompt_tokens"].as_f64().unwrap_or(0.0)},
-    }))
-}
-
-/// The command backend: the request on stdin, `{"answers": ...}` on
-/// stdout, inside the budget, as the key command runs.
-fn command_post(cfg: &Judge, body: &Value) -> Option<Value> {
-    let argv = cfg.command.as_deref()?;
-    let (prog, args) = argv.split_first()?;
-    let secs = (cfg.budget_ms.div_ceil(1000)).max(1);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let mut cmd = std::process::Command::new(prog);
-    cmd.args(args).env("LJOS_JUDGE", "1");
-    let text = body.to_string();
-    let out = crate::output_within(
-        cmd,
-        Some(text.as_bytes()),
-        std::time::Duration::from_secs(secs),
-    )
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let content: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let answers = chat_answers(body, &content);
-    (!answers.as_object()?.is_empty()).then(|| serde_json::json!({"answers": answers}))
-}
-
 /// State and cache directories resolved once on the calling thread before
 /// spawning a background judge, so a late reply writes into the `HOME`
 /// and XDG directories that were current at spawn.
@@ -1145,7 +1090,7 @@ impl Dirs {
     pub fn from_env() -> Self {
         Self {
             state: state_dir(),
-            cache: cache_dir_path(),
+            cache: ledger::cache_dir_path(),
         }
     }
 }
@@ -1170,9 +1115,7 @@ pub fn judge_with(
     let body = request(&cfg.model, prompt, candidates);
     let reply = post_in(cfg, body, "hook", Value::Null, claims, dirs)?;
     let mut judged = parse(&reply, candidates.len())?;
-    judged.cost = price_in(cfg.backend, cfg.usd_per_mtok_in)
-        .map(|p| cost_of(&reply, p))
-        .unwrap_or(0.0);
+    judged.cost = reply["usage"]["cost"].as_f64().unwrap_or(0.0);
     judged.bears_at = cfg.bears_at;
     judged.cue_at = cfg.cue_at;
     Some(judged)
@@ -1309,204 +1252,18 @@ pub fn ballot(persona: &str, issue: &str, brief: &str, options: &[String]) -> Op
     let reply = post(&cfg, body, "ballot", about, &[])?;
     let mut b = parse_ballot(&reply, options)?;
     b.escalate_below = cfg.escalate_below;
-    b.model = judges_for(&cfg, "ballot")
-        .into_iter()
-        .next()
-        .map(|(_, j, _)| j.model)
-        .unwrap_or_else(|| cfg.model.clone());
+    b.model = reply["model"].as_str().unwrap_or(&cfg.model).to_string();
     Some(b)
-}
-
-/// SHA-256 of `data`, hex. The cache and the log store this, not the text.
-#[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
-    fn rotr(x: u32, n: u32) -> u32 {
-        x.rotate_right(n)
-    }
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h = [
-        0x6a09e667_u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
-        let (mut e, mut f, mut g, mut hh) = (h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
-}
-
-/// `$XDG_CACHE_HOME/ljos/jev` without creating it yet.
-fn cache_dir_path() -> Option<PathBuf> {
-    Some(
-        std::env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
-            .join("ljos")
-            .join("jev"),
-    )
-}
-
-fn ensure_cache_dir(dir: &Path) -> Option<()> {
-    std::fs::create_dir_all(dir).ok()?;
-    #[cfg(unix)]
-    {
-        let _ = crate::change_mode(dir, 0o700);
-    }
-    Some(())
-}
-
-/// The file an identical request lands in. The name is the hash. The file
-/// holds the hash and the reply, not the request.
-fn cache_file_in(cache: Option<&Path>, request: &str) -> Option<PathBuf> {
-    Some(cache?.join(sha256_hex(request.as_bytes())))
-}
-
-/// The answer to an identical request made within `days`.
-fn cached_in(cache: Option<&Path>, request: &str, days: u64) -> Option<Value> {
-    if days == 0 {
-        return None;
-    }
-    let hash = sha256_hex(request.as_bytes());
-    let path = cache_file_in(cache, request)?;
-    let age = std::fs::metadata(&path)
-        .ok()?
-        .modified()
-        .ok()?
-        .elapsed()
-        .ok()?;
-    if age > Duration::from_secs(days * 86_400) {
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
-    let entry: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-    (entry["hash"].as_str() == Some(hash.as_str())).then(|| entry["reply"].clone())
 }
 
 #[cfg(test)]
 fn cached(request: &str, days: u64) -> Option<Value> {
-    cached_in(cache_dir_path().as_deref(), request, days)
-}
-
-fn keep_in(cache: Option<&Path>, request: &str, reply: &Value) {
-    let hash = sha256_hex(request.as_bytes());
-    let Some(dir) = cache else {
-        return;
-    };
-    if ensure_cache_dir(dir).is_none() {
-        return;
-    }
-    let path = dir.join(&hash);
-    let entry = serde_json::json!({"hash": hash, "reply": reply});
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "opens a path that is not a git hook"
-    )]
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            let _ = f.write_all(entry.to_string().as_bytes());
-            use std::os::unix::fs::PermissionsExt;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "sets the mode of a path that is not a git hook"
-            )]
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "writes a file that is not a git hook"
-        )]
-        let _ = std::fs::write(path, entry.to_string());
-    }
+    ledger::cached_in(ledger::cache_dir_path().as_deref(), request, days)
 }
 
 #[cfg(test)]
 fn keep(request: &str, reply: &Value) {
-    keep_in(cache_dir_path().as_deref(), request, reply);
-}
-
-/// Add one to this month's tally named `what` (`calls`, `cached`).
-fn count_in(state: Option<&Path>, what: &str) {
-    let key = format!("{}-{what}", this_month());
-    update_cost_in(state, |totals| {
-        *totals.entry(key).or_default() += 1.0;
-    });
+    ledger::keep_in(ledger::cache_dir_path().as_deref(), request, reply, 7);
 }
 
 /// The stop audit's cuts. A stop is held back only on a near-certain
@@ -1585,7 +1342,8 @@ pub fn audit(state: &str) -> Option<Audit> {
     parse_audit(&reply)
 }
 
-/// The probability at or over which a reviewed claim is graded recalled.
+/// The probability at or over which a reviewed claim is reported as holding,
+/// for a reader to grade.
 pub const REVIEW_HOLDS_AT: f64 = 0.9;
 /// At or under this a reviewed claim is reported as contradicted, for the
 /// agent to supersede or withdraw; a judge does not lapse it.
@@ -1593,6 +1351,10 @@ pub const REVIEW_FAILS_AT: f64 = 0.1;
 
 /// The review request: the claim and the newer claims about the same
 /// thing as state, one noul on whether it still holds.
+///
+/// A claim with newer ones beside it is asked about them, and a claim with
+/// none about itself. One question that covers both cases with an "if" is
+/// answered worse in each.
 #[must_use]
 pub fn review_request(model: &str, claim: &str, newer: &[&str]) -> Value {
     let mut state = format!(
@@ -1604,19 +1366,29 @@ pub fn review_request(model: &str, claim: &str, newer: &[&str]) -> Value {
     for (i, t) in newer.iter().enumerate() {
         state.push_str(&format!("[{i}] {t}\n"));
     }
+    let holds = if newer.is_empty() {
+        serde_json::json!({
+            "type": "noul",
+            "instructions": "Does the claim under review state a lasting fact or rule, rather than a passing state?",
+            "criteria": {
+                "true": "It stays true until somebody changes it",
+                "false": "It describes a moment, such as an outage or a lock, that will have passed"
+            }
+        })
+    } else {
+        serde_json::json!({
+            "type": "noul",
+            "instructions": "Does the claim under review still hold, given the newer claims?",
+            "criteria": {
+                "true": "No newer claim contradicts, corrects or replaces it",
+                "false": "A newer claim says something different about the same thing"
+            }
+        })
+    };
     serde_json::json!({
         "model": model,
         "state": state,
-        "questions": {
-            "holds": {
-                "type": "noul",
-                "instructions": "Does the claim under review still hold, given the newer claims? With no newer claim, does it read as a durable fact or rule rather than a passing observation?",
-                "criteria": {
-                    "true": "Nothing newer contradicts or replaces it, and it states something that stays true",
-                    "false": "A newer claim contradicts, corrects or replaces it, or it described a state that has passed"
-                }
-            }
-        }
+        "questions": {"holds": holds}
     })
 }
 
@@ -1650,295 +1422,9 @@ pub fn audit_reason(a: &Audit, test_ran: bool) -> Option<String> {
     None
 }
 
-fn state_dir() -> Option<PathBuf> {
-    Some(crate::absolute_state_base()?.join("ljos"))
-}
-
-/// The judge log, one JSON object per line. Missing file is an empty log.
-#[must_use]
-pub fn read_log() -> Vec<Value> {
-    let Some(dir) = state_dir() else {
-        return Vec::new();
-    };
-    crate::complete_rows(&crate::read_state_file(&dir.join("jev-log.jsonl")).unwrap_or_default())
-}
-
-/// Per-decision accuracy and calibration. A ballot joins `about.issue` to
-/// an outcome's choice. A decision with no outcome is counted and not
-/// scored. Brier is the mean squared error of confidence against a hit.
-/// ECE is the weighted gap between mean confidence and hit rate in ten bins.
-#[must_use]
-pub fn score_log(entries: &[Value], outcomes: &BTreeMap<String, String>) -> String {
-    let mut kinds: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
-    for entry in entries {
-        let kind = entry
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        kinds.entry(kind.to_string()).or_default().push(entry);
-    }
-    if kinds.is_empty() {
-        return "no judge log\n".to_string();
-    }
-    let mut out = String::new();
-    for (kind, rows) in &kinds {
-        let timeouts = rows.iter().filter(|e| e["status"] == "timeout").count();
-        let errors = rows.iter().filter(|e| e["status"] == "error").count();
-        if kind != "ballot" {
-            out.push_str(&format!(
-                "{kind}  {} judged  {timeouts} timeout  {errors} error  no outcome to score\n",
-                rows.len()
-            ));
-            continue;
-        }
-        let mut joined = 0usize;
-        let mut correct = 0usize;
-        let mut brier_sum = 0.0;
-        let mut bins = [(0.0_f64, 0.0_f64, 0u32); 10];
-        for entry in rows {
-            let status = entry["status"].as_str().unwrap_or("ok");
-            if status != "ok" && status != "cache" {
-                continue;
-            }
-            let Some(issue) = entry["about"]["issue"].as_str() else {
-                continue;
-            };
-            let Some(choice) = outcomes.get(issue) else {
-                continue;
-            };
-            let Some(said) = entry["answers"]["ballot"]["choice"].as_str() else {
-                continue;
-            };
-            let p = entry["answers"]["ballot"]["confidence"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            let hit = if said == choice { 1.0 } else { 0.0 };
-            joined += 1;
-            if hit == 1.0 {
-                correct += 1;
-            }
-            brier_sum += (p - hit).powi(2);
-            let bin = ((p * 10.0) as usize).min(9);
-            bins[bin].0 += p;
-            bins[bin].1 += hit;
-            bins[bin].2 += 1;
-        }
-        if joined == 0 {
-            out.push_str(&format!(
-                "{kind}  {} judged  {timeouts} timeout  {errors} error  no outcome to score\n",
-                rows.len()
-            ));
-            continue;
-        }
-        let acc = correct as f64 / joined as f64;
-        let brier = brier_sum / joined as f64;
-        let mut ece = 0.0;
-        for (sum_p, sum_o, n) in bins {
-            if n == 0 {
-                continue;
-            }
-            let n = f64::from(n);
-            ece += (n / joined as f64) * ((sum_p / n) - (sum_o / n)).abs();
-        }
-        out.push_str(&format!(
-            "{kind}  {} judged  {joined} with an outcome  accuracy {acc:.2}  brier {brier:.2}  ece {ece:.2}  {timeouts} timeout  {errors} error\n",
-            rows.len()
-        ));
-    }
-    out
-}
-
-/// Every answer Jev gave, one JSON line each in the state directory, so
-/// its probabilities can be scored once the outcomes are known.
-fn log_in(state: Option<&Path>, entry: &Value) {
-    let Some(dir) = state else { return };
-    let _ = std::fs::create_dir_all(dir);
-    let Ok(mut line) = serde_json::to_string(entry) else {
-        return;
-    };
-    line.push('\n');
-    let _ = crate::append_locked_row(
-        &dir.join("jev-log.jsonl"),
-        line.as_bytes(),
-        crate::Durability::BestEffort,
-    );
-}
-
 #[cfg(test)]
 fn log(entry: &Value) {
-    log_in(state_dir().as_deref(), entry);
-}
-
-fn update_cost_in(state: Option<&Path>, mutate: impl FnOnce(&mut BTreeMap<String, f64>)) {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let Some(dir) = state else { return };
-    let _ = std::fs::create_dir_all(dir);
-
-    #[cfg(unix)]
-    let _lock = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::os::unix::io::AsRawFd as _;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "opens a path that is not a git hook"
-        )]
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(".jev-cost.lock"))
-        else {
-            return;
-        };
-        loop {
-            // SAFETY: `file` owns a valid descriptor for the duration of this guard.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return;
-            }
-        }
-        file
-    };
-
-    let path = dir.join("jev-cost.toml");
-    let mut totals: BTreeMap<String, f64> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| toml::from_str(&t).ok())
-        .unwrap_or_default();
-    mutate(&mut totals);
-    let Ok(text) = toml::to_string(&totals) else {
-        return;
-    };
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".jev-cost.{}.{}.tmp", std::process::id(), seq));
-    #[cfg(unix)]
-    let wrote = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "opens a path that is not a git hook"
-        )]
-        let opened = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(text.as_bytes()));
-        opened.is_ok()
-    };
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    let wrote = std::fs::write(&tmp, text.as_bytes()).is_ok();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "renames a path that is not a git hook"
-    )]
-    if !wrote || std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-/// Add a call's cost to this month's running total in the state directory,
-/// so `ljos doctor` can say what Jev has cost.
-fn record_cost_in(state: Option<&Path>, cost: f64) {
-    let month = this_month();
-    update_cost_in(state, |totals| {
-        *totals.entry(format!("{month}-calls")).or_default() += 1.0;
-        *totals.entry(month).or_default() += cost;
-    });
-}
-
-fn month_totals() -> Option<BTreeMap<String, f64>> {
-    let dir = state_dir()?;
-    let text = std::fs::read_to_string(dir.join("jev-cost.toml")).ok()?;
-    toml::from_str(&text).ok()
-}
-
-fn this_month() -> String {
-    crate::now_utc().chars().take(7).collect()
-}
-
-/// This month's recorded Jev spend, in US dollars.
-#[must_use]
-pub fn month_cost() -> Option<f64> {
-    month_totals()?.get(&this_month()).copied()
-}
-
-/// This month's tally named `what`: `calls` made, `cached` answered from
-/// the cache.
-#[must_use]
-pub fn month_count(what: &str) -> u64 {
-    month_totals()
-        .and_then(|t| t.get(&format!("{}-{what}", this_month())).copied())
-        .unwrap_or(0.0) as u64
-}
-
-/// How many calls this month made.
-#[must_use]
-pub fn month_calls() -> u64 {
-    month_count("calls")
-}
-
-/// The `jev` row in `ljos doctor`, only on a machine with a Jev file: off,
-/// on without its key, or on with this month's spend. A setting that does
-/// not parse is not ok, since the hook then keeps its local path silently.
-#[must_use]
-pub fn doctor_row() -> Option<crate::Habitat> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
-    let (state, ok) = match toml::from_str::<Config>(&text) {
-        Err(e) => (format!("{}: {e}", config_path().display()), false),
-        Ok(cfg) if !cfg.enabled => ("off".to_string(), true),
-        Ok(cfg) => {
-            let spent = month_cost().unwrap_or(0.0);
-            let routes: Vec<String> = DECISIONS
-                .iter()
-                .filter(|(d, _)| cfg.route.contains_key(*d))
-                .map(|(d, _)| format!("{d}={}", cfg.route_of(d).join("+")))
-                .collect();
-            let head = format!(
-                "{} {}{}  {} calls, {} cached  ${spent:.4} of ${:.2} this month",
-                cfg.backend.name(),
-                cfg.model,
-                if routes.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", routes.join(" "))
-                },
-                month_calls(),
-                month_count("cached"),
-                cfg.monthly_usd
-            );
-            if spent >= cfg.monthly_usd {
-                (format!("capped  {head}"), true)
-            } else if config().is_none() {
-                let why = if cfg.backend == Backend::Command {
-                    "on, but no command is set"
-                } else {
-                    "on, but the key file or command gave no key"
-                };
-                (why.to_string(), false)
-            } else {
-                (format!("on  {head}"), true)
-            }
-        }
-    };
-    Some(crate::Habitat {
-        name: "jev",
-        state,
-        ok,
-    })
+    ledger::log_in(state_dir().as_deref(), entry);
 }
 
 /// Serialises tests that swap `XDG_CONFIG_HOME`.

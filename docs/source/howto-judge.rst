@@ -1,4 +1,4 @@
-:description: Turn on Jev, or point the same judgments at a local model or a runner, and cast persona ballots through it.
+:description: Turn on Jev, or point the same judgments at a hosted model, a local one or a runner, and cast persona ballots through it.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
 ============================
@@ -11,14 +11,16 @@ Let Jev judge the prompt
 
 The prompt hook makes three judgments locally. A cross-encoder picks
 the claims that bear on the prompt. Two phrase lists spot a correction
-and a choice put to the agent. Jev, TypeSafe's decision model, can answer
-all three in one call, and a fourth route, ``review``, weighs a due claim.
-It stays off unless the machine turns it on, because the call sends the
-prompt and up to ten candidate claims off the machine. When the judge
-does not answer, the hook reranks with the local cross-encoder. A
-correction the hook stores is labelled with whose prompt said it, and a
-pasted or quoted prompt stores none. A standing choice the person states ("from now on",
-"always", "never") is saved in their words, outside code and quotes.
+and a choice put to the agent. Jev, TypeSafe's decision model, can
+answer all three in one call, and a fourth route, ``review``, weighs a
+due claim. It stays off unless the machine turns it on, because the
+call sends the prompt and up to ten candidate claims off the machine,
+without anything shaped like a credential. When the judge does not
+answer, the hook keeps to the local search and the phrase lists. A
+correction the hook stores is labelled with whose prompt said it, and
+a pasted or quoted prompt stores none. A standing choice the person
+states ("from now on", "always", "never") is saved in their words,
+outside code and quotes.
 
 The same call asks two more questions, since a call costs its input
 tokens and each question adds about 70 of them to a median of 933. An
@@ -58,15 +60,13 @@ check              default skipped prompt
 ``monthly_usd``    4.0     any, once the month's spend reaches it
 ================== ======= ======================================
 
-A skipped prompt gets the lexical search and the phrase lists. With Jev
-on, the hook never loads the cross-encoder, so its memory stays free.
-A prompt past 2,000 characters goes out cut to that length.
+A skipped prompt gets the local search and the phrase lists. A prompt past 2,000 characters goes out cut to that length.
 
 A prompt with ten candidates takes about 900 input tokens. At $0.042 per
 million input tokens, with output free, that arithmetic is a prompt cost
 of $0.00004. The
 hook records each call's tokens at ``usd_per_mtok_in``, or the API's own
-figure when OpenRouter sends one, in ``$XDG_STATE_HOME/ljos/jev-cost.toml``.
+figure when the host sends one, in ``$XDG_STATE_HOME/ljos/jev-cost.toml``.
 For OpenRouter, set ``endpoint = "https://openrouter.ai/api/alpha/decisions"``
 and ``model = "typesafe/jev-1.13"``.
 
@@ -77,14 +77,15 @@ off-topic claims come through.
 
 Jev keeps no cache of its own, so ljos keeps one. An identical request
 within ``cache_days`` (7) is answered from ``$XDG_CACHE_HOME/ljos/jev`` at no
-cost, and the doctor row counts those answers as cached. A panel asked
+cost, and the doctor row counts those answers as cached. An answer that
+leaves a question open is not kept. A panel asked
 twice, a retried ballot and a repeated prompt with the same claims all
 hit it. ``cache_days = 0`` turns it off.
 
 Two or more judges can answer side by side. Each ``[judges.NAME]`` table
-names a judge. ``[route]`` says which judges answer each decision. Here a chat
-model on an compatible endpoint judges the prompt, Jev and that
-model pool their ballots, and the chat model reviews due claims:
+names a judge. ``[route]`` says which judges answer each decision. Here a
+hosted chat model judges the prompt, Jev and that model pool their
+ballots, and the chat model reviews due claims:
 
 .. code:: toml
 
@@ -93,10 +94,12 @@ model pool their ballots, and the chat model reviews due claims:
 
    [judges.chat]
    backend = "chat"
-   endpoint = "https://llm.example.org/v1"
+   endpoint = "https://models.example.org/v1"
    model = "model-b"
-   key_env = "LLM_API_KEY"
+   key_env = "MODELS_API_KEY"
    budget_ms = 6000
+   usd_per_mtok_in = 0.10                  # a chat judge without a price is not asked
+   usd_per_mtok_out = 0.40
 
    [route]
    prompt = ["chat"]
@@ -110,9 +113,9 @@ probability is the weighted mean of the judges' log-odds. Two judges at
 the normalised weighted geometric mean of their distributions, and a
 score the weighted mean. ``weight`` in a judge's table moves its share. A
 question no judge answered is missing from the pool, so the caller falls
-back as it does on a partial reply. A caller with no judge at all takes
-its local path on any of these: no file, ``enabled = false``, no key, an
-error, or no answer inside ``budget_ms`` (2000). The log keeps every judge's answer
+back as it does on a partial reply. A caller takes its local path on any
+of these: no file, ``enabled = false``, no key, an error, or no answer inside
+``budget_ms`` (2000). The log keeps every judge's answer
 beside the pool, so each judge can be scored once outcomes are known.
 
 These judges are fast and calibrated, and they do not reason. A
@@ -127,7 +130,7 @@ runner reasons in a session of its own.
      buildengineer reasons in its own session in herdr pane w1:p2; then `ljos consensus surf-ab12`
 
 The runner is any coding runner the machine runs: the terminal harness, the command harness, the build harness, omp, hermes or Antigravity's ``agy``.
-Each runs on whatever model it is set to, and switching one to ``model-b`` on an compatible endpoint changes only the model it reasons with.
+Each runs on whatever model it is set to, and switching one to another model changes only what it reasons with.
 It is a ``[[harness]]`` in ``~/.config/ljos/harnesses.toml``.
 Its ``start`` and ``resume`` argv say how it opens a session and how it resumes the latest one in a directory, for example the ``resume`` argv the harness table names.
 It starts in a pane the person can watch and talk in: a herdr workspace when herdr's server is up, else a window of the tmux session ``ljos-personas``.
@@ -146,20 +149,21 @@ A persona with no runner gets a brief for a subagent, as before.
 
 ``ljos due --judge`` puts the due page to the ``review`` judges. Each claim
 goes with the newer claims the pack keeps on the same subject. A claim
-the pool puts at 0.9 or more is graded recalled. One at 0.1 or less
-is printed as contradicted, for the agent to supersede or withdraw, and
-stays due. Everything between stays due. No judge lapses a claim,
+the pool puts at 0.9 or more is printed as holding, with the
+``ljos graded`` command that marks it recalled. One at 0.1 or less
+is printed as contradicted, for the agent to supersede or withdraw.
+Every claim stays due until a reader grades it. No judge lapses a claim,
 because a lapse says that a reader forgot it.
 
-Put the judgments to a local model or a runner
-==============================================
+Put the judgments to a hosted model, a local one or a runner
+============================================================
 
 The same four judgments go to any judge that answers in Jev's shape.
 ``backend`` in ``jev.toml`` picks it; the parsers, the cache, the ledger and
 the doctor row are shared, and every fallback above still applies.
 
 A chat-completions endpoint, hosted or a local llama-server, takes one
-JSON-mode chat completion per judgment set. ``endpoint`` is the base URL
+chat completion per judgment set. ``endpoint`` is the base URL
 and ``model`` the name the server knows. A local server needs no key;
 ``usd_per_mtok_in = 0`` keeps the ledger exact for one that is free.
 
@@ -171,6 +175,34 @@ and ``model`` the name the server knows. A local server needs no key;
    model = "model-c"
    usd_per_mtok_in = 0
    budget_ms = 6000
+
+A model asked how sure it is answers with a guess in round figures. So
+ljos asks for ``true`` or ``false``, or the number of an option, under a JSON
+schema, and reads the probability from the tokens the model weighed at
+that place. An endpoint that returns no token probabilities is asked for
+whole percents instead, and one that takes no schema is told the answer
+shape in words. ljos keeps for a week which of the three an endpoint
+takes. Prefer an endpoint that returns token probabilities: its answers
+are the ones the cuts above can be trusted on.
+
+``[params]`` adds parameters to the request, over the ones ljos sets. A
+model that reasons before it answers is usually too slow for the prompt,
+and some hosts refuse ``temperature = 0`` for one:
+
+.. code:: toml
+
+   [judges.thinker]
+   backend = "chat"
+   endpoint = "https://models.example.org/v1"
+   model = "model-d"
+   key_file = "~/.config/ljos/models.key"
+   budget_ms = 20000
+   usd_per_mtok_in = 1.00
+   usd_per_mtok_out = 4.00
+
+   [judges.thinker.params]
+   temperature = 1
+   reasoning_effort = "low"
 
 A runner on the machine is the judge through ``command``: an argv that
 reads the request JSON on stdin (``state``, and ``questions``, each with a
@@ -191,6 +223,31 @@ The hook budget bounds the prompt path, so a harness that takes seconds
 suits ballots and the stop audit more than the prompt hook; ``min_words``
 and ``min_candidates`` keep the prompt calls few. The log carries the
 ``backend`` name, and ``ljos doctor`` prints it before the model.
+
+See why a judge does not answer
+===============================
+
+``budget_ms`` covers a whole call. While time is left, a server that is
+busy (408, 429, 5xx) or cannot be reached is asked up to three times, with
+a growing pause or the one its ``Retry-After`` names. A judge that fails
+three times in a row is left alone for a minute, then for longer, up to
+ten minutes, so a host that is down does not hold every prompt and every
+stop.
+
+The hook says nothing when a judge does not answer. ``ljos doctor`` does:
+
+.. code:: console
+
+   $ ljos doctor --all | grep jev
+   no  jev on  chat model-b  prompt=chat  41 calls, 6 cached  $0.0031 of $4.00 this month; judges.chat.modle is not a setting; last 20 calls: 17 ok, 3 timeout (last: chat: no answer inside budget_ms)
+
+A mistake in the settings fails the row: a key that nothing reads, a route
+to a judge that does not exist, a judge without a price, a command or a
+key, a key file that others can read. The row also tells, without
+failing, that a judge is being left alone, that it is asked over plain
+http, and that a prompt's answer usually comes after the hook stopped
+waiting (700 ms). ``ljos vote --jev`` and ``ljos due --judge`` print the
+reason themselves.
 
 Cast persona ballots through Jev
 ================================
@@ -228,9 +285,12 @@ unsure panel casts nothing and writes a brief per seat for subagents.
 The metered model then spends only on the contested questions. A ballot
 costs about 2,000 input tokens, or $0.00008.
 
-Every Jev answer goes to ``$XDG_STATE_HOME/ljos/jev-log.jsonl``, with the
-claim ids, a hash of the prompt, the latency, a timeout or a failure,
-and the backend and model. The file does not keep the prompt or the
+Every call goes to ``$XDG_STATE_HOME/ljos/jev-log.jsonl``, with the
+claim ids, a hash of the prompt, the latency, the backend and the model,
+and under ``attempts`` how each judge ended: ``ok``, ``cache``, ``partial`` (a
+question stayed open), ``timeout``, ``resting`` or ``error``, with the reason.
+The file does not keep the prompt or the
 claim text. ``ljos judge-score`` joins that log with outcomes and reports
-accuracy and calibration per decision. ``ljos learn`` scores a cast
+accuracy and calibration per decision, how the calls ended and the median
+wait. ``ljos learn`` scores a cast
 ballot's confidence as it does any voter's.
