@@ -175,6 +175,7 @@ mod exe_publish;
 pub mod extract;
 pub mod file_type;
 pub mod gates;
+mod git_args;
 pub mod git_hooks;
 mod git_identity;
 pub mod graphify;
@@ -34782,30 +34783,15 @@ fn drop_git_options(words: &mut Vec<String>) {
     if words.first().map(String::as_str) != Some("git") {
         return;
     }
-    let mut i = 1;
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    while let Some(w) = words.get(i) {
-        if matches!(
-            w.as_str(),
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-        ) {
-            if w == "-c" {
-                if let Some((name, value)) = words
-                    .get(i + 1)
-                    .and_then(|kv| kv.strip_prefix("alias."))
-                    .and_then(|kv| kv.split_once('='))
-                {
-                    aliases.push((name.to_string(), value.to_string()));
-                }
-            }
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    words.drain(1..i.min(words.len()));
+    let mut options = git_args::options(&words[1..]);
+    let aliases: Vec<(String, String)> = options
+        .by_ref()
+        .filter(|option| option.name == "-c")
+        .filter_map(|option| option.value?.strip_prefix("alias.")?.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let subcommand = words.len() - options.rest().len();
+    words.drain(1..subcommand);
     // `git -c alias.p=push p` runs `git push`; a `!` alias is a shell line
     // and is left as written.
     if let Some(value) = words
@@ -35470,23 +35456,14 @@ pub fn push_call(line: &str) -> Option<PushCall> {
                 }
             }
             Some("git") => {
-                let mut i = 1;
-                let mut here = dir.clone();
-                while i < words.len() {
-                    match words[i] {
-                        "-C" => {
-                            here = words.get(i + 1).map(|d| d.to_string());
-                            i += 2;
-                        }
-                        "-c" => i += 2,
-                        w if w.starts_with('-') => i += 1,
-                        _ => break,
-                    }
-                }
-                if words.get(i) == Some(&"push") {
+                if let Some((&"push", args)) = git_args::from_subcommand(&words[1..]).split_first()
+                {
+                    let named = git_args::directory(&words[1..]);
                     return Some(PushCall {
-                        dir: here,
-                        args: words[i + 1..].iter().map(|w| w.to_string()).collect(),
+                        dir: named
+                            .map(|named| named.to_string_lossy().into_owned())
+                            .or(dir),
+                        args: args.iter().map(|w| w.to_string()).collect(),
                         cite: cite.filter(|c| !c.is_empty()),
                     });
                 }

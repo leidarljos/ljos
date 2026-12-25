@@ -9,16 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-/// git's own options before the subcommand that take the next word.
-const GIT_VALUED: &[&str] = &[
-    "-C",
-    "-c",
-    "--attr-source",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--config-env",
-];
+use crate::git_args;
 
 /// Substitutions that print the branch checked out, so pushing one is
 /// pushing `HEAD`.
@@ -491,22 +482,11 @@ fn inplace_edit(cmd: &str, words: &[String]) -> bool {
 }
 
 fn git_invocation_is_read(words: &[String]) -> bool {
-    let mut i = 1usize;
-    while i < words.len() {
-        let word = words[i].as_str();
-        if GIT_VALUED.contains(&word) {
-            i += 2;
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    let sub = words.get(i).map(String::as_str).unwrap_or("");
+    let Some((sub, args)) = git_args::from_subcommand(&words[1..]).split_first() else {
+        return false;
+    };
     if matches!(
-        sub,
+        sub.as_str(),
         "status"
             | "log"
             | "diff"
@@ -522,11 +502,15 @@ fn git_invocation_is_read(words: &[String]) -> bool {
             | "describe"
             | "fetch"
             | "version"
+            | "--version"
+            | "-v"
             | "help"
+            | "--help"
+            | "-h"
     ) {
         return true;
     }
-    sub == "config" && git_config_is_read(&words[i + 1..])
+    sub == "config" && git_config_is_read(args)
 }
 
 fn git_config_is_read(args: &[String]) -> bool {
@@ -710,21 +694,9 @@ fn git_hook_disarm(words: &[String], cwd: Option<&Path>) -> bool {
     if git_hook_switches(words) {
         return true;
     }
-    let mut i = 1;
-    while i < words.len() {
-        let word = words[i].as_str();
-        if GIT_VALUED.contains(&word) {
-            i += 2;
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    words.get(i).map(String::as_str) == Some("config")
-        && git_config_hooks_disarm(words, &words[i + 1..], cwd)
+    git_args::from_subcommand(&words[1..])
+        .split_first()
+        .is_some_and(|(sub, args)| sub == "config" && git_config_hooks_disarm(words, args, cwd))
 }
 
 fn git_hook_switches(words: &[String]) -> bool {
@@ -867,7 +839,7 @@ fn config_scope_guarded(
     if let Some(file) = file {
         return crate::cloud_hook::names_protected(file, cwd);
     }
-    let dir = git_dash_c(git_words).unwrap_or_else(|| PathBuf::from("."));
+    let dir = git_args::directory(&git_words[1..]).unwrap_or_else(|| PathBuf::from("."));
     let dir = if dir.is_absolute() {
         dir
     } else {
@@ -877,31 +849,6 @@ fn config_scope_guarded(
         }
     };
     crate::cloud_hook::dir_is_recorded_seat(&dir)
-}
-
-fn git_dash_c(words: &[String]) -> Option<PathBuf> {
-    let mut i = 1usize;
-    while i < words.len() {
-        let word = words.get(i).map(String::as_str)?;
-        if word == "-C" {
-            return words.get(i + 1).map(PathBuf::from);
-        }
-        if let Some(rest) = word.strip_prefix("-C") {
-            if !rest.is_empty() && !word.starts_with("--") {
-                return Some(PathBuf::from(rest));
-            }
-        }
-        if GIT_VALUED.contains(&word) {
-            i += 2;
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    None
 }
 
 fn key_disarms(key: &str) -> bool {
@@ -1119,37 +1066,16 @@ fn git_push(
         env: env.to_vec(),
         ..Checkout::default()
     };
-    let mut i = 0;
-    while let Some(word) = args.get(i).map(String::as_str) {
-        if GIT_VALUED.contains(&word) {
-            let value = args.get(i + 1)?;
-            match word {
-                "-c" => {
-                    at.config.extend(["-c".to_string(), value.clone()]);
-                }
-                "--config-env" => at.config.extend([word.to_string(), value.clone()]),
-                "-C" | "--git-dir" | "--work-tree" => {
-                    at.place.extend([word.to_string(), value.clone()]);
-                }
-                _ => {}
-            }
-            i += 2;
-        } else if word.starts_with("--config-env=") {
-            at.config.push(word.to_string());
-            i += 1;
-        } else if word.starts_with("--git-dir=") || word.starts_with("--work-tree=") {
-            at.place.push(word.to_string());
-            i += 1;
-        } else if word.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
+    let mut options = git_args::options(args);
+    for option in options.by_ref() {
+        let kept = match option.name {
+            "-c" | "--config-env" => &mut at.config,
+            "-C" | "--git-dir" | "--work-tree" => &mut at.place,
+            _ => continue,
+        };
+        kept.extend([option.name.to_string(), option.value?.to_string()]);
     }
-    let sub = args.get(i)?;
-    let mut words: Vec<String> = vec![sub.clone()];
-    words.extend(args[i + 1..].iter().cloned());
-    words = match at.expand_aliases(words, line_aliases) {
+    let words = match at.expand_aliases(options.rest().to_vec(), line_aliases) {
         Ok(Expanded::Argv(words)) => words,
         Ok(Expanded::Shell(script)) => return Some(GitOutcome::Shell(script)),
         Err(why) => return Some(GitOutcome::Push(Box::new(Push::refuse(at, why)))),
@@ -1184,22 +1110,11 @@ fn git_push(
 /// A `git config` write whose key changes where a later push on this line
 /// sends refs. An alias assignment is not one: that alias is judged.
 fn config_affects_push(args: &[String]) -> bool {
-    let mut i = 0;
-    while let Some(word) = args.get(i).map(String::as_str) {
-        if GIT_VALUED.contains(&word) {
-            i += 2;
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    if args.get(i).map(String::as_str) != Some("config") {
+    let args = git_args::from_subcommand(args);
+    if args.first().map(String::as_str) != Some("config") {
         return false;
     }
-    i += 1;
+    let mut i = 1;
     let mut read = false;
     let mut positional: Vec<&str> = Vec::new();
     while let Some(word) = args.get(i).map(String::as_str) {
@@ -1265,20 +1180,11 @@ fn affects_push_key(key: &str) -> bool {
 
 /// A `git config alias.NAME VALUE` assignment from one command line segment.
 fn git_alias_write(args: &[String]) -> Option<(String, String)> {
-    let mut i = 0;
-    while let Some(word) = args.get(i).map(String::as_str) {
-        if GIT_VALUED.contains(&word) {
-            i += 2;
-        } else if word.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if args.get(i).map(String::as_str) != Some("config") {
+    let args = git_args::from_subcommand(args);
+    if args.first().map(String::as_str) != Some("config") {
         return None;
     }
-    let mut key_at = i + 1;
+    let mut key_at = 1;
     while args
         .get(key_at)
         .is_some_and(|word| word.starts_with('-') && word.len() > 1)

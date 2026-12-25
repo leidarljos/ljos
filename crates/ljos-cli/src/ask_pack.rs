@@ -749,8 +749,8 @@ fn command_ask(words: &[String], seg: &str, via_xargs: bool) -> Option<&'static 
             .then_some(&MIRROR_DELETE)
         }
         "git" => {
-            let pos = p(&["-C", "-c", "--git-dir", "--work-tree"]);
-            (pos.starts_with(&["stash", "drop"])).then_some(&STASH_DROP)
+            let pos = positionals(crate::git_args::from_subcommand(args), &[]);
+            pos.starts_with(&["stash", "drop"]).then_some(&STASH_DROP)
         }
         _ => None,
     };
