@@ -149,16 +149,42 @@ pub(crate) fn named_from_env() -> Option<(String, &'static str)> {
     if let Some(name) = parent_record().as_deref().and_then(usable) {
         return Some((name, "parent process seat record"));
     }
-    let write_log = writes_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    if write_log.is_empty() {
-        return None;
-    }
+    let path = writes_path()?;
     let session_ids = lookup_ids();
     let host = crate::sync::host();
-    recent_line(&write_log, &host, &session_ids)
+    read_recent_seat(&path, &host, &session_ids)
         .map(|name| (name, "most recent write from this machine"))
+}
+
+/// Tail window read first from `seat-writes.log` before falling back to a full
+/// scan when no matching entry lies near the end of an append-only log.
+const WRITES_TAIL_BYTES: u64 = 64 * 1024;
+
+fn read_recent_seat(path: &std::path::Path, host: &str, session_ids: &[String]) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len > WRITES_TAIL_BYTES {
+        if file.seek(SeekFrom::Start(len - WRITES_TAIL_BYTES)).is_ok() {
+            let mut tail = Vec::with_capacity(usize::try_from(WRITES_TAIL_BYTES).unwrap_or(65_536));
+            if file.read_to_end(&mut tail).is_ok() {
+                if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+                    let text = String::from_utf8_lossy(&tail[nl + 1..]);
+                    if let Some(name) = recent_line(&text, host, session_ids) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        let write_log = std::fs::read_to_string(path).ok()?;
+        return recent_line(&write_log, host, session_ids);
+    }
+    let mut write_log = String::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.read_to_string(&mut write_log).ok()?;
+    recent_line(&write_log, host, session_ids)
 }
 
 /// The seat a read or a write uses when [`named_from_env`] missed.
@@ -1135,5 +1161,33 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn read_recent_seat_uses_tail_and_falls_back_on_tail_miss() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seat-writes.log");
+        let early = "2026-11-11T00:00:01.000Z\talice\tbox\tsession-early-0001\n";
+        let filler = "2026-11-11T00:00:02.000Z\tbob\tother-host\tsession-noise-0002\n";
+        let tail = "2026-11-11T00:00:03.000Z\tcarol\tbox\tsession-tail-0003\n";
+        let repeats = (usize::try_from(WRITES_TAIL_BYTES).unwrap() / filler.len()) + 64;
+        let mut body = String::with_capacity(early.len() + filler.len() * repeats + tail.len());
+        body.push_str(early);
+        for _ in 0..repeats {
+            body.push_str(filler);
+        }
+        body.push_str(tail);
+        crate::write_file(&path, body.as_bytes()).unwrap();
+
+        assert_eq!(
+            read_recent_seat(&path, "box", &["session-tail-0003".into()]).as_deref(),
+            Some("carol")
+        );
+        assert_eq!(
+            read_recent_seat(&path, "box", &["session-early-0001".into()]).as_deref(),
+            Some("alice")
+        );
+        assert!(read_recent_seat(&path, "box", &["session-missing-0009".into()]).is_none());
     }
 }

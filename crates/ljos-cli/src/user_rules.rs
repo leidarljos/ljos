@@ -1564,12 +1564,6 @@ fn cursor_http_mcp_write(tool: &str, input: &Value) -> bool {
 }
 
 fn github_write(tool: &str, server: Option<&str>, command: Option<&str>) -> bool {
-    // The seat's own tool on its configured server is not a GitHub write,
-    // even when that server key contains "github". A payload command that
-    // is not the seat server is a foreign tool.
-    if crate::subagent::is_confirmed_seat_call(tool, server, command) {
-        return false;
-    }
     let tool_l = tool.to_ascii_lowercase();
     let embedded = crate::subagent::server_prefixed_tool(&tool_l).map(|(name, _)| name.to_string());
     let short = tool_l.rsplit("__").next().unwrap_or(&tool_l);
@@ -1578,6 +1572,12 @@ fn github_write(tool: &str, server: Option<&str>, command: Option<&str>) -> bool
         server.is_some_and(github_server) || embedded.as_deref().is_some_and(github_server);
     let githubish = server_github || tool_l.contains("github");
     if !githubish {
+        return false;
+    }
+    // The seat's own tool on its configured server is not a GitHub write,
+    // even when that server key contains "github". A payload command that
+    // is not the seat server is a foreign tool.
+    if crate::subagent::is_confirmed_seat_call(tool, server, command) {
         return false;
     }
     if short.starts_with("get_")
