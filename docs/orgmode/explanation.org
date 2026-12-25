@@ -123,7 +123,7 @@ $ git -c credential.helper=/path/to/helper push origin REF
 Some commands are not dangerous but wrong for the project.
 A warning about one costs a round trip, and the agent often runs the same line again.
 So =ljos-policyd= can answer with the corrected command: =allow=, =rewrite= and the new command on one line, separated by tabs.
-Its first rewrite runs a Python script through =uv run=: =python x.py= becomes =uv run x.py=.
+Its first rewrite runs a Python script through =uv run=, in a project that uses =uv=: =python x.py= becomes =uv run x.py=.
 
 The new command is judged as well, and it runs only when there is no warning about it.
 Claude Code, Codex, Grok Build and Cursor's =preToolUse= hook accept a changed command, so =ljos= hands the new line back to them.

@@ -2,87 +2,69 @@
 #+description: What the command check warns on, the rewrite, block-on-warning, and which branches the push check covers.
 #+options: toc:nil num:nil
 
+Before an agent's shell command runs, the seat's hook asks =ljos-policyd= about it.
+The answer is a warning at most, and the command runs.
+[[file:explanation.org][Explanation]] gives the reasons for that.
+
 * Read what the command check warns on
 
-Run =ljos policy -- COMMAND= to see one answer. =ljos-policyd= parses the
-command as a shell would. It looks through =sh -c=,
-=env=, =timeout=, =xargs= and =nohup=, through =$cmd=, pipes and quotes. It
-does not run a shell and does not read scripts. The first rule that fires
-is the warning, and the command runs.
+=ljos policy -- COMMAND= prints the answer for one command and does not run it.
+
+=ljos-policyd= parses the command as a shell would.
+It looks inside =sh -c=, =env=, =timeout=, =xargs= and =nohup=, and it follows =$cmd=, pipes and quotes.
+It runs no shell, and it does not read scripts.
+The first rule that matches gives the warning.
 
 It warns on these commands:
 
-- =sudo=, and =curl= or =wget= into a shell, decoded text included.
-- =chmod= that sets setuid, and raw disk writes such as =dd of=/dev/sda= and =mkfs=.
-- =rm -rf= outside the work tree and =/tmp=, and recursive =chmod= or =chown= on system trees.
-- a force push to =main=, =master=, =develop= or a protected branch, and deleting a remote branch.
-- =git filter-branch=, =git filter-repo=, =git reflog expire=, and deleting a published ref.
-- throwing away uncommitted work with =git reset --hard=, =git clean -fd=, =git checkout .= or =git stash clear=.
-- reading a named credential file, or sending one over the network.
-- writes to the hook files, the policy files and the ljos programs.
-- outbound mail whose From is not your own address.
+- =sudo=, and =curl= or =wget= into a shell, decoded text included
+- =chmod= that sets the =setuid= bit, and raw disk writes such as ~dd of=/dev/sda~ and =mkfs=
+- =rm -rf= outside the work tree and =/tmp=, and recursive =chmod= or =chown= on system trees
+- a force push to any branch, =--force-with-lease= included, and deleting a remote branch
+- =git filter-branch=, =git filter-repo=, =git reflog expire=, and deleting a published ref
+- throwing away uncommitted work with =git reset --hard=, =git clean -fd=, =git checkout .= or =git stash clear=
+- reading a named credential file, or sending one over the network
+- writes to the hook files, the policy files and the =ljos= programs
+- outbound mail whose From is not your own address
 
-Each warning is one line, =allow\twarn\tRULE\tWARNING=, and the label is
-kept in =$XDG_DATA_HOME/ljos/bypass.jsonl=.
-The doctor =guard bypass= row names how many commands are in that log, the last rule and the path.
-It does not print the command.
-A hook that fails before a verdict allows the call and prints one line, =ljos hook: ...; the call is allowed=, and tells you to run =ljos doctor=.
-A text past 1000 characters is refused by =ljos remember= with one line that says to pass a shorter text.
+Each warning is one line, =allow\twarn\tRULE\tWARNING=, where =\t= is a tab.
+The log =$XDG_DATA_HOME/ljos/bypass.jsonl= keeps its label.
+The =guard bypass= row of =ljos doctor= names the log, how many commands are in it and the last rule, and it does not print the command.
 
-ljos keeps two checks of its own, because only ljos knows the tracker and the sitting:
+When the hook fails before it has an answer, the command runs.
+The hook then prints one line, =ljos hook: ...; the call is allowed=, and tells you to run =ljos doctor=.
 
-- ljos warns on a hand edit of the tracker's files, from a command or a
-  file tool. Use =ljos file=, =ljos note=, =ljos vote= and =ljos finish=.
-- Under a runner, =judge_line= labels a hold-record write.
-  It also labels a protected-branch push while the ticket still awaits a settled consensus.
-  The labeled command runs.
-  =git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am=, =pull=, and a topic =push= stay outside that label.
-  One active seat settles a protected push only on a go.
-  =revise=, =reject=, =block= and =hold= leave that push unsettled.
-  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
-  The default =quorum= is 2.
-  A user or seat layer can set another number.
-  A repository layer can raise it.
-  =pre-push= returns an error when the ref list or a commit cannot be read.
-  =git push= aborts when that hook exits non-zero.
+** Two checks that need the tracker
+
+=ljos= adds two checks, for which it reads the tracker and the sitting.
+Both warn, and the command runs:
+
+- An edit of the tracker's files by hand, from a command or a file tool. Use =ljos file=, =ljos note=, =ljos vote= and =ljos finish= instead.
+- Under a runner, a command that writes the record of a sitting by hand, or a push onto a protected branch whose ticket has no settled consensus. The last section of this page has the rules for a push.
 
 * Let policyd fix a command
 
-policyd can answer a command with a fixed one instead of a warning.
-The answer is one line of three tab-separated fields: =allow=, =rewrite= and the new command.
-The first rewrite runs a command through =uv run=.
+=ljos-policyd= can answer with a corrected command instead of a warning.
+The answer is one line of three fields with tabs between them: =allow=, =rewrite= and the new command.
+The first rewrite runs a Python script through =uv run=, so =python x.py= becomes =uv run x.py=.
+It applies when the directory or one above it has a =pyproject.toml= or =uv.lock=, or when the script starts with a =# /// script= block.
 
-The new line runs only when the guard has no warning on it. The terminal harness, the command harness, the build harness and
-the editor harness's =preToolUse= take it through the hook's updated input. Other runners run the old line,
-with a warning that names the new command. =ljos policy -- COMMAND=
-prints the answer without running anything, so you can see a rewrite before an agent meets it.
+The new command is judged as well, and it runs only when there is no warning about it.
+Claude Code, Codex, Grok Build and Cursor's =preToolUse= hook take the new command.
+Any other runner runs the old one, and the warning names the new one.
+=ljos policy -- COMMAND= shows a rewrite before an agent meets it.
 
-Each swap also shows a note naming both commands and leaves a row in
-=$XDG_DATA_HOME/ljos/rewrite.jsonl=. Set =rewrite = false= in a repository's
-=ljos.toml= to run its lines as written. The log keeps a row for a swap it declined too.
+Each swap prints a note with both commands and adds a row to =$XDG_DATA_HOME/ljos/rewrite.jsonl=.
+A swap that was declined gets a row too.
+To run the commands of a repository as they are written, set ~rewrite = false~ in its =ljos.toml=.
 
 * block-on-warning warns with a label
 
-block-on-warning does not block.
-policyd answers a command it warns about with =allow=, the rule and one warning, and the command runs.
-The warning is a label.
-ljos stops nothing on it.
+=block-on-warning= is a setting of =ljos-policyd=.
+With it, =ljos-policyd= answers =deny= for a command that it otherwise warns about.
+=ljos= does not block on that answer: it prints the rule and the reason as a warning, and the command runs.
 
-ljos adds a label of its own the same way.
-A command that deletes or moves a tree holding your key directory, such as =rm -rf /=, =rm -rf ~= or =shutil.rmtree(os.path.expanduser('~'))=, runs with =uproots-person-key=.
-Its warning names the tree and the key directory, and the bypass log keeps the label beside policyd's.
-A command that changes the key directory, a file in it or the directory above it, such as =rm -rf ~/.config=, runs with =changes-person-key=.
-A change to the runtime directory where the hook keeps your latest prompt runs with =changes-kept-prompt=.
-A write to any other seat file, such as a hook or an ljos binary, runs with =writes-seat-file=.
-
-#+begin_src console
-$ ljos policy -- rm -rf /
-rm -rf /
-allow	warn	uproots-person-key	the command deletes /, a tree that holds the person's key directory /home/you/.config/ljos
-allow	warn	rm-rf-outside-tmp	a recursive delete reaches outside /tmp and /var/tmp
-#+end_src
-
-Name a policyd config in your own =ljos.toml= and put one line in that config. That line does not block. It warns with the rule's label:
+To set it, name a config file for =ljos-policyd= in your own =ljos.toml=, and put one line in that file:
 
 #+begin_src toml
 # ~/.config/ljos/ljos.toml, or ~/.config/ljos/seats/SEAT/ljos.toml
@@ -94,15 +76,8 @@ policyd_config = "policyd.conf"
 block-on-warning true
 #+end_src
 
-ljos then passes that file every time it asks policyd, as =ljos-policyd check --config PATH -- COMMAND=: the hook, =ljos policy=, =ljos doctor= and the guard shims alike.
-With that line, the call is allowed. ljos warns with the rule's label. It does not block.
-An =ljos-policyd= that does not read the line, 0.7.0 among them, leaves its warnings as labels.
-The line reaches only the commands policyd warns on.
-A command policyd allows with no warning runs, whatever label ljos gives it.
-ljos's own labels stay warnings where policyd warns on the same command. They do not become a block.
-policyd warns on =rm -rf /=, for one.
-Those labels are =uproots-person-key=, =changes-person-key=, =changes-kept-prompt=, =writes-seat-file=, =prefer-keep-faked-terminal= and =git-push-delete=.
-=mv ~ /tmp/x= gets =mv-tree-outside= from policyd alongside ljos's warning, and still runs with both labels.
+=ljos= then passes the file each time it asks, as =ljos-policyd check --config PATH -- COMMAND=.
+That holds for the hook, =ljos policy=, =ljos doctor= and the guard shims.
 
 #+begin_src console
 $ ljos policy -- sudo true
@@ -110,20 +85,51 @@ sudo true
 warning: sudo: a privilege runner is on the command (ljos rule `ljos-policyd`)
 #+end_src
 
-=policyd_config= is read from the user's =ljos.toml= and then the seat's, at the top of the file or under =[gates]=.
-The seat's file wins, and =policyd_config = ""= there names none.
-A relative path is from the directory of the file that names it.
-A repository's =ljos.toml=, =.ljos/gates.toml= and =LJOS_CONFIG= do not name it, since a runner can write them.
+An =ljos-policyd= that does not know the setting, such as 0.7.0, answers with a warning.
 
-A check that fails open still allows.
-A named config that is not there is one: policyd answers every command with =allow= and =fail-open=, without a rule or a warning, and the command runs.
-With no =policyd_config=, ljos asks =check= exactly as it did before, and every warning stays a label.
+** Where the config file is named
+
+=policyd_config= is read from your own =ljos.toml= and then from the seat's, at the top of the file or under =[gates]=.
+The seat's file wins, and ~policyd_config = ""~ there names no file.
+A relative path starts at the directory of the =ljos.toml= it stands in.
+A repository's =ljos.toml=, =.ljos/gates.toml= and =LJOS_CONFIG= cannot set it, since a runner can write them.
+
+When the named file is missing, =ljos-policyd= answers every command with =allow= and =fail-open=, with no rule and no warning, and the command runs.
+=ljos doctor= then prints a =policyd config= row.
+When no file is named, =ljos= asks without =--config=, and every warning is a label.
+
+** Labels for the seat's own files
+
+=ljos= adds these labels itself:
+
+| label | the command |
+|---|---|
+| =uproots-person-key= | deletes or moves a directory tree with your key directory in it, such as =rm -rf /=, =rm -rf ~= or =shutil.rmtree(os.path.expanduser('~'))= |
+| =changes-person-key= | changes the key directory, a file in it or the directory above it, such as =rm -rf ~/.config= |
+| =changes-kept-prompt= | changes the runtime directory where the hook keeps your latest prompt |
+| =writes-seat-file= | writes any other file of the seat, such as a hook or one of the =ljos= programs |
+| =prefer-keep-faked-terminal= | runs =ljos prefer --keep= as if from your own terminal |
+| =git-push-delete= | deletes a remote branch |
+
+They are warnings too, with =block-on-warning= as well, and the command runs.
+The log keeps them beside the labels of =ljos-policyd=, and one command can get both:
+
+#+begin_src console
+$ ljos policy -- rm -rf /
+rm -rf /
+allow	warn	uproots-person-key	the command deletes /, a tree that holds the person's key directory /home/you/.config/ljos
+allow	warn	rm-rf-outside-tmp	a recursive delete reaches outside /tmp and /var/tmp
+#+end_src
+
+In the same way =mv ~ /tmp/x= gets =mv-tree-outside= from =ljos-policyd= and =uproots-person-key= from =ljos=.
 
 * Choose which branches the push check covers
 
-ljos keeps one push check. A push onto a protected branch warns when the ticket of your
-sitting has no settled consensus. The push runs all the same. It covers =develop= and =main=
-unless =consensus_branches= in =ljos.toml= names others. The user and seat files set the list.
+The push check warns when an agent pushes onto a protected branch and the ticket of its sitting has no settled consensus.
+The push runs all the same.
+
+=develop= and =main= are protected unless =consensus_branches= in =ljos.toml= names others.
+Your own file and the seat's set the list.
 The repository's =ljos.toml=, =LJOS_CONFIG= and =.ljos/gates.toml= only add branches to it.
 
 #+begin_src toml
@@ -136,27 +142,36 @@ In a session of a runner, =ljos policy= then answers a push onto =release= like 
 # BEGIN ljos-sample push-branches
 # END ljos-sample push-branches
 
-In your own terminal it prints no warning, because the check leaves a person's push alone.
+In your own terminal it prints no warning, since the check leaves a person's push alone.
 
-Everything else that concerns a push is policyd's. An ordinary push of a branch runs, and so does a
-lease push to a feature branch.
-A lease push or a force push onto a protected branch runs too, with the =git-force-push= warning, and the bypass log keeps the label.
-=main=, =master= and =develop= are always protected, and =protected_branches= adds more.
-Deleting a remote branch runs with the =git-push-delete= warning, and the bypass log keeps the label.
-On a protected branch each warns on the same consensus as an ordinary push, and nothing more.
+** What settles the consensus
 
-With one active seat in =vissue.toml=, that seat settles a protected push only on a go.
-=revise=, =reject=, =block= and =hold= leave that push unsettled.
-This is solo mode.
-With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
-The default =quorum= is 2.
-A user or seat layer can set another number.
-A repository layer can raise it.
-To hold such a push in one checkout, set this there:
+- With one active seat in =vissue.toml=, that seat's own ballot settles it, and only when the ballot is a go. =revise=, =reject=, =block= and =hold= leave the push unsettled. This is /solo mode/.
+- With two or more seats, or with none listed, the seats have to reach a consensus.
+- The /quorum/ is the number of votes that settle a push, 2 by default. Your own file or the seat's can set another number, and a repository can only raise it.
+
+=git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am= and =pull= never get this warning, and neither does a push of a topic branch.
+
+** Force pushes and deletions
+
+- An ordinary push of a branch gets no warning from =ljos-policyd=.
+- A force push to any branch, =--force-with-lease= included, runs with the =git-force-push= warning.
+- Deleting a remote branch runs with the =git-push-delete= warning.
+
+The log keeps the label of both.
+On a protected branch each also gets the warning on the consensus, as an ordinary push does, and nothing more.
+
+=ljos= gives both warnings itself when =ljos-policyd= is not installed.
+A =--force-with-lease= push then counts as a force push onto =main=, =master=, =develop= and the branches that =protected_branches= adds in =ljos.toml=.
+
+** Stop the push instead
+
+To stop such a push in one checkout, set this there:
 
 #+begin_src sh
 git config ljos.requirePushConsensus true
 #+end_src
 
-The =pre-push= hook then stops a push onto a protected branch until its ticket has a settled consensus.
+The =pre-push= hook, which =ljos git-hooks install= adds, then stops an agent's push onto a protected branch until its ticket has a settled consensus.
+When the hook cannot read the list of refs or a commit, it exits with an error, and git aborts the push.
 For a push that must never happen, protect the branch on the forge as well.
