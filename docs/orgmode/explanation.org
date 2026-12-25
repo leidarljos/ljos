@@ -56,8 +56,10 @@ A /runner/ is the program an agent runs in, such as Claude Code, Codex or Cursor
 Before an agent's shell command runs, the runner's hook hands it to =ljos hook=.
 =ljos hook= asks =ljos-policyd= and passes the answer on.
 =ljos-policyd= alone decides whether a command is dangerous.
-Neither program stops the command: the answer is a label and a warning line, and the command runs.
-The push rule for a cloud seat, below, is the one exception.
+Neither program stops an ordinary command: the answer is a label and a warning line, and the command runs.
+Two rules do stop one.
+A cloud seat cannot push outside its branches, as described below.
+And no seat can send a signal to every process of the user, as =kill -9 -1= does.
 
 ** The three answers
 

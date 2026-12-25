@@ -3,7 +3,7 @@
 #+options: toc:nil num:nil
 
 Before an agent's shell command runs, the seat's hook asks =ljos-policyd= about it.
-The answer is a warning at most, and the command runs.
+The answer is a warning, and the command runs, except for the two rules named below.
 [[file:explanation.org][Explanation]] gives the reasons for that.
 
 * Read what the command check warns on
@@ -26,6 +26,11 @@ It warns on these commands:
 - reading a named credential file, or sending one over the network
 - writes to the hook files, the policy files and the =ljos= programs
 - outbound mail whose From is not your own address
+
+Two rules of =ljos= itself stop the command:
+
+- =session-kill= stops a signal to every process of the user. That is =kill= with the target =-1=, =killall5=, =loginctl= with =terminate-user=, =kill-user=, =terminate-session= or =kill-session=, =systemctl --user exit=, and =nsenter --user= without =--pid= around =kill=, =pkill= or =killall=. Name the process ids instead.
+- The push rule for a cloud seat lets it push =develop= and the branches that its =ljos.toml= names. It stops any other push, a forced push, and the deletion of a branch or tag.
 
 Each warning is one line, =allow\twarn\tRULE\tWARNING=, where =\t= is a tab.
 The log =$XDG_DATA_HOME/ljos/bypass.jsonl= keeps its label.
