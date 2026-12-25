@@ -2,11 +2,16 @@
 #+description: Sign a handover bundle and receive from the same sender again.
 #+options: toc:nil num:nil
 
+A /handover/ is a signed directory with what another seat needs to go on with a piece of work: the ticket, the memories and the deeds they cite.
+A /deed/ is the record of what a piece of work produced.
+[[file:explanation.org][Explanation]] says what the receiver can check, and what they cannot.
+
 * Sign what you hand over
 
-=ljos onboard= writes =~/.config/deedar/host.key= when that file is missing.
-Leave it in place. Replacing it makes =ljos doctor= say the key is not a
-signer. Create one only when the file is absent:
+The host key signs a handover.
+=ljos onboard= writes it to =~/.config/deedar/host.key= when that file is missing.
+Leave the file in place: when you replace it, =ljos doctor= says that the key is not a signer.
+Make a key by hand only when there is none:
 
 #+begin_src console
 $ test -f ~/.config/deedar/host.key || { mkdir -p ~/.config/deedar && head -c 32 /dev/urandom > ~/.config/deedar/host.key && chmod 600 ~/.config/deedar/host.key; }
@@ -15,21 +20,32 @@ $ ljos doctor --all | grep 'signing key'
 ok	signing key	/home/you/.config/deedar/host.key, the signing key for deeds
 #+end_src
 
-=handover= then signs the manifest and the log head with the host key.
-Ballot keys are used only for votes. Write the bag, then the other seat
-receives it:
+=ljos handover= signs the list of files and the head of the deed log with this key.
+Votes are signed with other keys, the ballot keys.
+
+Write the directory, and let the other seat receive it.
+=proj-1a2b= stands for a ticket this seat filed:
 
 #+begin_src console
 $ ljos handover --out /tmp/bag --issue proj-1a2b
 $ ljos receive /tmp/bag --keep ~/.local/share/ljos/peer.head
 #+end_src
 
-=proj-1a2b= is an id this seat filed. A receiver adds
-=signer = ed25519:<hex>= to their deed store's =layout= and =receive=
-reports =(accepted)=. Two seats share one ticket by this walk, in
-sequence: A sits and hands over, B imports and sits after A releases,
-both vote, consensus, =finish --close= closes. =scripts/smoke.sh= runs it on
-scratch stores; =scripts/herd.sh= is the concurrent contention check.
+The receiver has to accept the key.
+They add a line ~signer = ed25519:<hex>~ to the file =layout= in their deed store, and =ljos receive= then reports =(accepted)=.
+
+=ljos receive= only checks the directory.
+With =--import= it also stores the memories in the pack of the receiver.
+
+Two seats can work on one ticket in this way, one after the other:
+
+- Seat A opens a sitting, and hands over.
+- Seat B imports the handover, and opens a sitting after A has released the ticket.
+- Both vote, and =ljos consensus= settles the votes.
+- =ljos finish --close= closes the ticket.
+
+=scripts/smoke.sh= runs these steps on scratch stores.
+=scripts/herd.sh= has four seats open sittings at the same moment, two of them on one ticket.
 
 * Receive from the same sender again
 
@@ -48,10 +64,14 @@ signed by 0123456789abcdef
 #+end_src
 # END ljos-sample receive-empty
 
-The sample is a bag with no deeds.
-=--keep= writes the head of the log the bag carried, once a bag has one. Tell the sender its
-=size=; =handover --since-size= puts the bridge from that size into the
-bag. =--since= then needs the bridge to start at the head you kept and end
-at the one in the bag, so a sender who rewrote the log in between fails the
-check. A bridge alone proves nothing, because the sender picks both of its
-ends. This needs deedar with =check --keep=.
+The bag in this sample has no deeds.
+
+A bag with deeds also has the head of the sender's log: the size of the log, and a hash over all of its entries.
+=--keep FILE= writes that head to a file.
+The next bag from the same sender can then show that the log only grew:
+
+- Tell the sender the =size= in the file you kept. =ljos handover --since-size N= puts a /bridge/ from that size into the next bag, the hashes that lead from the earlier log to the later one.
+- Run =ljos receive DIR --since FILE= on that bag. The bridge has to start at the head you kept and end at the one in the bag, so a sender who rewrote the log in between fails the check.
+
+A bridge on its own shows nothing, since the sender picks both of its ends.
+This needs a =deedar= that has =check --keep=.
