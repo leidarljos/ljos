@@ -22,16 +22,55 @@ use std::path::{Path, PathBuf};
 
 /// How long a shell call the hook saw waits to be taken: the longest a
 /// the terminal harness shell command runs.
-const CALL_TTL_MS: u64 = 600_000;
+pub(crate) const CALL_TTL_MS: u64 = 600_000;
 
 /// How long an MCP hook call waits to be taken by `ljos-mcp`.
 const MCP_CALL_TTL_MS: u64 = 30_000;
+
+/// A shell argument can contain the text of a private note. New records
+/// compare fingerprints. A call started before an upgrade can still carry
+/// words, and expires on the same schedule.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Arguments {
+    Captured { words: Vec<Option<String>> },
+    Literal(Vec<String>),
+}
+
+pub(crate) fn fingerprint(word: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(word.as_bytes()))
+}
+
+impl Arguments {
+    fn capture(argv: &[String]) -> Self {
+        // One expansion stands for one argument, as in argv_matches.
+        Self::Captured {
+            words: argv
+                .iter()
+                .map(|word| (!word.contains(EXPANDS)).then(|| fingerprint(word)))
+                .collect(),
+        }
+    }
+
+    fn fits(&self, argv: &[String]) -> bool {
+        match self {
+            Self::Literal(words) => argv_matches(words, argv),
+            Self::Captured { words } => {
+                words.len() == argv.len()
+                    && words.iter().zip(argv).all(|(expected, arg)| {
+                        expected.as_ref().is_none_or(|hash| *hash == fingerprint(arg))
+                    })
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Call {
     session: String,
     agent: String,
-    argv: Vec<String>,
+    argv: Arguments,
     at: u64,
     /// The hook's ancestors, nearest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -45,7 +84,7 @@ struct Call {
     tool: Option<String>,
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     crate::runtime_dir().join("agent-calls")
 }
 
@@ -78,28 +117,39 @@ fn mcp_path(root: &Path, call: &str) -> PathBuf {
     root.join("mcp").join(format!("{call}.json"))
 }
 
-fn put(path: &Path, call: &Call) {
+/// Bound both the bytes left by a hook and what another process reads.
+const MAX_RECORD: u64 = 1024 * 1024;
+
+pub(crate) fn put(path: &Path, call: &impl serde::Serialize) {
     let Some(dir) = path.parent() else {
         return;
     };
-    let Ok(text) = serde_json::to_string(call) else {
+    let Ok(bytes) = serde_json::to_vec(call) else {
         return;
     };
-    if std::fs::create_dir_all(dir).is_err() {
+    if bytes.len() as u64 > MAX_RECORD || crate::private_file::ensure_private_dir(dir).is_err() {
         return;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes and renames a file that is not a git hook"
-    )]
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    // Give the private writer a fresh, exclusively created staging name.
+    let Ok(tmp) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
     };
+    let _ = crate::write_private_through(dir, tmp.path(), path, &bytes);
 }
 
-fn read(path: &Path) -> Option<Call> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+pub(crate) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    use std::io::Read as _;
+
+    let (file, meta) = crate::private_file::open_private_file(path)?;
+    if meta.len() > MAX_RECORD {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The extension a call takes once a process took it. It stays until
@@ -143,7 +193,7 @@ fn listed(dir: &Path, now: u64, ext: &str, ttl: u64) -> Vec<(PathBuf, Call)> {
         if path.extension().is_none_or(|e| e != ext) {
             continue;
         }
-        let Some(call) = read(&path) else {
+        let Some(call) = read_record::<Call>(&path) else {
             continue;
         };
         if now.saturating_sub(call.at) > ttl {
@@ -301,16 +351,17 @@ pub fn payload_names_mcp_tool(input: &str) -> bool {
 
 /// Leave what a hook payload says about its tool call. On `PreToolUse`,
 /// each `ljos` line of a shell call is kept for the process that runs it,
-/// and a subagent's `mcp__SERVER__ljos_NAME` call is kept for the server
-/// whether or not `SERVER` is a configured key. On `PostToolUse` what the
-/// call did not take is dropped. The payload's agent is this hook
-/// process's own. Returns whether the call is a `PreToolUse` on a
-/// confirmed seat server: the server judges that call, so the hook has
-/// nothing more to say.
+/// every command of the line for [`crate::call_line`], and a subagent's
+/// `mcp__SERVER__ljos_NAME` call for the server, whether or not `SERVER` is
+/// a configured key. On `PostToolUse` what the call did not take is
+/// dropped. The payload's agent is this hook process's own. Returns whether
+/// the call is a `PreToolUse` on a confirmed seat server: the server judges
+/// that call, so the hook has nothing more to say.
 pub fn note_hook_call(input: &str, event: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(input.trim()) else {
         return false;
     };
+    let seen = crate::hook_call_as(input, Some(event));
     let agent = text(&v, &["agent_id", "agentId"]).map(|a| crate::ballot_sig::field(&a));
     crate::ballot_sig::hook_agent(agent.clone());
     let tool = text(&v, &["tool_name", "toolName"]).unwrap_or_default();
@@ -324,9 +375,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
     let seat_tool = shaped && is_confirmed_seat_call(&tool, field, command.as_deref());
     let any_mcp_tool = matches!(event, "PreToolUse" | "preToolUse" | "beforeMCPExecution")
         && is_any_seat_mcp_tool(&tool);
-    let session = crate::hook_call_as(input, Some(event))
-        .session
-        .map(|s| crate::ballot_sig::field(&s));
+    let session = seen.session.as_deref().map(crate::ballot_sig::field);
     let call = text(&v, &["tool_use_id", "toolUseId"])
         .map(|c| token(&c))
         .filter(|c| !c.is_empty());
@@ -339,7 +388,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
                 let found = Call {
                     session: id.to_string(),
                     agent: agent.clone().unwrap_or_default(),
-                    argv: Vec::new(),
+                    argv: Arguments::Literal(Vec::new()),
                     at: now_ms(),
                     tree,
                     seat: top.then(|| crate::hook_session_seat(id)).flatten(),
@@ -387,6 +436,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
             let Some(line) = input["command"].as_str() else {
                 return false;
             };
+            crate::call_line::keep(&seen, &call, line);
             let at = now_ms();
             let dir = shell_dir(&root, &session);
             let tree = crate::proc_tree::ancestors();
@@ -394,7 +444,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
                 let found = Call {
                     session: session.clone(),
                     agent: agent.clone().unwrap_or_default(),
-                    argv,
+                    argv: Arguments::capture(&argv),
                     at,
                     tree: tree.clone(),
                     seat: None,
@@ -403,7 +453,10 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
                 put(&dir.join(format!("{call}.{i}.json")), &found);
             }
         }
-        "PostToolUse" | "PostToolUseFailure" => forget(&root, &session, &call),
+        "PostToolUse" | "PostToolUseFailure" => {
+            forget(&root, &session, &call);
+            crate::call_line::forget(&session, &call);
+        }
         _ => {}
     }
     seat_tool
@@ -424,21 +477,30 @@ fn forget(root: &Path, session: &str, call: &str) {
     }
 }
 
+/// The characters that open a word's expansion: a variable, a
+/// substitution, a glob, a tilde.
+pub(crate) const EXPANDS: [char; 6] = ['$', '`', '*', '?', '[', '~'];
+
 /// Whether the line a hook saw runs as `argv`. A word the shell expands
-/// (a variable, a substitution, a glob, a tilde) stands for any one word.
+/// stands for any one word.
 fn argv_matches(written: &[String], argv: &[String]) -> bool {
     written.len() == argv.len()
         && written
             .iter()
             .zip(argv)
-            .all(|(w, a)| w == a || w.contains(['$', '`', '*', '?', '[', '~']))
+            .all(|(w, a)| w == a || w.contains(EXPANDS))
 }
 
-/// The process that ran the hook for `call` and runs this line too: the
-/// nearest of the hook's ancestors still alive, when it is one of `mine`.
+/// The process that ran the hook for `call` and runs this line too.
 /// A record that names none is no call.
 fn harness_of<'a>(call: &'a Call, mine: &[Proc]) -> Option<&'a Proc> {
-    let nearest = call.tree.iter().find(|p| crate::proc_tree::alive(p))?;
+    shared_runner(&call.tree, mine)
+}
+
+/// The nearest of a hook's ancestors `tree` still alive, when it is one of
+/// `mine`: the runner that ran the hook, and runs this process too.
+pub(crate) fn shared_runner<'a>(tree: &'a [Proc], mine: &[Proc]) -> Option<&'a Proc> {
+    let nearest = tree.iter().find(|p| crate::proc_tree::alive(p))?;
     mine.iter().any(|m| m.same(nearest)).then_some(nearest)
 }
 
@@ -503,7 +565,7 @@ pub fn runs_as_ljos() -> bool {
 
 /// This process's argv after the program, when the program is `ljos`: the
 /// hook keeps only lines that run it, so the MCP server takes none.
-fn this_line() -> Option<Vec<String>> {
+pub(crate) fn this_line() -> Option<Vec<String>> {
     let mut args = std::env::args_os();
     let program = PathBuf::from(args.next()?);
     (program.file_name()? == "ljos")
@@ -517,7 +579,7 @@ fn claim_in(
     now: u64,
     mine: &[Proc],
 ) -> Option<Taken> {
-    let fits = |c: &Call| argv_matches(&c.argv, argv) && harness_of(c, mine).is_some();
+    let fits = |c: &Call| c.argv.fits(argv) && harness_of(c, mine).is_some();
     let own =
         session.and_then(|s| claim_from(&[shell_dir(root, s)], now, |c| c.session == s && fits(c)));
     let call = own.or_else(|| {
@@ -754,12 +816,31 @@ mod tests {
         Call {
             session: session.into(),
             agent: agent.into(),
-            argv: words(argv),
+            argv: Arguments::Literal(words(argv)),
             at,
             tree: crate::proc_tree::ancestors(),
             seat: None,
             tool: None,
         }
+    }
+
+    #[test]
+    fn shell_records_match_the_same_arguments_without_storing_their_text() {
+        let _env_read = crate::test_env_read_lock();
+        let argv = words("note demo-a private-sample");
+        let saved = Arguments::capture(&argv);
+        let encoded = serde_json::to_vec(&saved).unwrap();
+        assert!(!String::from_utf8_lossy(&encoded).contains("private-sample"));
+        let read: Arguments = serde_json::from_slice(&encoded).unwrap();
+        let legacy: Arguments = serde_json::from_value(serde_json::json!(&argv)).unwrap();
+        for record in [&read, &legacy] {
+            assert!(record.fits(&argv));
+            assert!(!record.fits(&words("note demo-a different")));
+            assert!(!record.fits(&words("note demo-a")));
+        }
+        let expanded = Arguments::capture(&words("note $ID private-sample"));
+        assert!(expanded.fits(&argv));
+        assert!(!expanded.fits(&words("note demo-a other")));
     }
 
     #[test]
