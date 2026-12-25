@@ -11,6 +11,15 @@ const LOG: &str = "jev-log.jsonl";
 const COST: &str = "jev-cost.toml";
 const COST_LOCK: &str = ".jev-cost.lock";
 
+/// The kind of a row that says what became of a correction. Every other row
+/// is a call to a judge.
+pub(super) const CORRECTION: &str = "correction";
+
+/// Whether a row of the log is a call to a judge.
+pub(super) fn is_call(row: &Value) -> bool {
+    row["kind"] != CORRECTION
+}
+
 /// SHA-256 of `data`, hex. The cache and the log store this, not the text.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -177,7 +186,7 @@ pub(super) fn state_dir() -> Option<PathBuf> {
 
 /// Every decision a judge was asked for, one JSON line each in the state
 /// directory, so its probabilities can be scored once the outcomes are
-/// known.
+/// known. What became of a correction has a row of its own ([`CORRECTION`]).
 pub(super) fn log_in(state: Option<&Path>, entry: &Value) {
     let Some(dir) = state else { return };
     let _ = std::fs::create_dir_all(dir);
@@ -232,7 +241,7 @@ pub(super) fn median_latency(rows: &[&Value]) -> Option<u64> {
 #[must_use]
 pub fn score_log(entries: &[Value], outcomes: &BTreeMap<String, String>) -> String {
     let mut kinds: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for entry in entries {
+    for entry in entries.iter().filter(|entry| is_call(entry)) {
         let kind = entry["kind"].as_str().unwrap_or("unknown");
         kinds.entry(kind).or_default().push(entry);
     }

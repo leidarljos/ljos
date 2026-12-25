@@ -89,6 +89,11 @@ pub(crate) fn keep(atom: &Value, warning: &str) -> Result<Value> {
     Ok(stored)
 }
 
+/// Remove the record `id`. Whether it was there.
+pub(crate) fn remove(id: &str) -> bool {
+    is_atom_id(id) && std::fs::remove_file(dir().join(format!("{id}.json"))).is_ok()
+}
+
 /// Every verbatim record on disk. A file that is not an atom is skipped.
 pub(crate) fn records() -> Vec<Value> {
     let dir = dir();

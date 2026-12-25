@@ -13600,12 +13600,9 @@ fn hook_note_from_pack(call: &HookCall, limit: usize) -> (String, Vec<String>) {
     // the prompt and whether it corrects or puts a choice. Without it, or
     // when it does not answer in time, the local path below runs.
     let (judged, early_pool) = hook_timed("judged_prompt", || judged_with_local(call, cue));
-    let (correction, choice) = judged.as_ref().map_or((None, None), |(_, j)| {
-        (Some(j.correction >= j.cue_at), Some(j.choice >= j.cue_at))
-    });
-    if correction == Some(true) {
-        store_judged_correction(call);
-    }
+    let answer = judged.as_ref().map(|(_, j)| j);
+    let correction = hook_timed("correction_judged", || jev::late::decide(call, answer));
+    let choice = answer.and_then(jev::Judgment::puts_a_choice);
     // Jev's injection answer runs high on plain requests, so it counts
     // only beside pasted material in the prompt: two signals, not one.
     let injection = judged
@@ -13936,26 +13933,33 @@ fn judged_with_local(
             claims,
             dirs,
         };
-        let rx = match spawn_judge_worker(&job) {
-            Some(rx) => rx,
+        let (rx, judge) = match spawn_judge_worker(&job) {
+            Some((rx, stdin)) => (rx, jev::late::Judge::Worker(stdin)),
             None => {
                 let (tx, rx) = std::sync::mpsc::channel();
+                let (line, told) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let refs: Vec<&str> = job.candidates.iter().map(String::as_str).collect();
                     let judged = hook_timed("jev_judge", || {
                         jev::judge_with(&job.cfg, &job.cue, &refs, &job.claims, &job.dirs)
                     });
-                    let _ = tx.send(judged);
+                    let _ = tx.send(judged.clone());
+                    let state = job.dirs.state.as_deref();
+                    jev::late::finish(judged.as_ref(), state, || told.recv().ok());
                 });
-                rx
+                (rx, jev::late::Judge::Thread(line))
             }
         };
-        let judged = rx
-            .recv_timeout(std::time::Duration::from_millis(jev_hook_budget_ms()))
-            .ok()
-            .flatten()
-            .map(|j| (candidates, j));
-        return (judged, Some(local));
+        let budget = std::time::Duration::from_millis(jev_hook_budget_ms());
+        let judged = match rx.recv_timeout(jev::late::wait(budget)) {
+            Ok(judged) => judged,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                jev::late::went_on(judge);
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        };
+        return (judged.map(|j| (candidates, j)), Some(local));
     }
     let (tx, rx) = std::sync::mpsc::channel();
     {
@@ -13984,17 +13988,27 @@ struct JudgeWorkerJob {
 }
 
 /// Run one prompt judgment in a detached worker started by `ljos hook`.
+///
+/// The job is the first line of stdin and the answer goes to stdout. A hook
+/// that went on without the answer says so in a second line, and the worker
+/// then carries the answer out ([`jev::late::finish`]).
 pub fn run_jev_judge_worker() -> anyhow::Result<()> {
-    use std::io::Read;
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let job: JudgeWorkerJob = serde_json::from_str(&raw)?;
+    let line = || {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    };
+    let job: JudgeWorkerJob = serde_json::from_str(&line()?)?;
     let texts: Vec<&str> = job.candidates.iter().map(String::as_str).collect();
     let judged = jev::judge_with(&job.cfg, &job.cue, &texts, &job.claims, &job.dirs);
-    if let Ok(line) = serde_json::to_string(&judged) {
-        emit!("{line}");
-        let _ = output::flush_stdout();
-    }
+    // The hook may have ended by now. That answer is late, and writing it
+    // must not end the worker.
+    block_sigpipe();
+    let answer = serde_json::to_string(&judged)?;
+    let _ = output::emit_bytes(format!("{answer}\n").as_bytes());
+    let state = job.dirs.state.as_deref();
+    jev::late::finish(judged.as_ref(), state, || {
+        serde_json::from_str(&line().ok()?).ok()
+    });
     Ok(())
 }
 
@@ -14032,16 +14046,21 @@ fn prepare_prompt_candidates(
     Some((candidates, texts, claims))
 }
 
+/// A worker's answer, and its stdin for the hook's second line.
+type JudgeWorker = (
+    std::sync::mpsc::Receiver<Option<jev::Judgment>>,
+    std::process::ChildStdin,
+);
+
 #[cfg(unix)]
-fn spawn_judge_worker(
-    job: &JudgeWorkerJob,
-) -> Option<std::sync::mpsc::Receiver<Option<jev::Judgment>>> {
+fn spawn_judge_worker(job: &JudgeWorkerJob) -> Option<JudgeWorker> {
     use std::io::{BufRead, Write};
     use std::os::unix::process::CommandExt as _;
     let exe = std::env::current_exe()
         .ok()
         .filter(|p| p.file_name().is_some_and(|n| n == "ljos"))?;
-    let payload = serde_json::to_vec(job).ok()?;
+    let mut payload = serde_json::to_vec(job).ok()?;
+    payload.push(b'\n');
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -14066,12 +14085,11 @@ fn spawn_judge_worker(
         });
     }
     let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(&payload).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
+    let mut stdin = child.stdin.take()?;
+    if stdin.write_all(&payload).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     }
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -14088,13 +14106,11 @@ fn spawn_judge_worker(
         let _ = tx.send(parsed);
         let _ = child.wait();
     });
-    Some(rx)
+    Some((rx, stdin))
 }
 
 #[cfg(not(unix))]
-fn spawn_judge_worker(
-    _job: &JudgeWorkerJob,
-) -> Option<std::sync::mpsc::Receiver<Option<jev::Judgment>>> {
+fn spawn_judge_worker(_job: &JudgeWorkerJob) -> Option<JudgeWorker> {
     None
 }
 
@@ -17091,6 +17107,19 @@ pub fn arm_side_bound(call: &HookCall) -> Option<SideBound> {
     }
     SIDE_BUDGET.store(SIDE_BUDGET_MS, std::sync::atomic::Ordering::SeqCst);
     Some(SideBound)
+}
+
+/// Run `f` with a side event's whole pack budget, then put back what was
+/// left. A prompt stores a correction after its search, and a search that
+/// timed out must not cost the person that correction.
+fn with_whole_side_budget<R>(f: impl FnOnce() -> R) -> R {
+    let Some(left) = side_remaining_ms() else {
+        return f();
+    };
+    SIDE_BUDGET.store(SIDE_BUDGET_MS, std::sync::atomic::Ordering::SeqCst);
+    let out = f();
+    SIDE_BUDGET.store(left, std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 pub(crate) fn side_remaining_ms() -> Option<u64> {
@@ -20747,7 +20776,7 @@ fn correction_nudge_as(call: &HookCall, verdict: Option<bool>) -> Option<(String
     }
     let key = match verdict {
         Some(false) => return None,
-        Some(true) => correction_key("judged"),
+        Some(true) => correction_key(jev::late::JUDGED),
         None => correction_key(correction_cue(&call.cue)?),
     };
     if seen_ids(call.session.as_deref()).contains(&key) {
@@ -20795,7 +20824,7 @@ pub fn store_correction(call: &HookCall) {
 
 /// Jev said this prompt is a correction, with or without a phrase cue.
 fn store_judged_correction(call: &HookCall) {
-    let _ = file_correction(call, "judged");
+    let _ = file_correction(call, jev::late::cue_of(call));
 }
 
 /// Store the prompt as a correction found by `cue`. Returns the memory as

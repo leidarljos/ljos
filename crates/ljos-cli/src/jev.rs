@@ -43,6 +43,7 @@ use serde_json::Value;
 mod chat;
 mod doctor;
 mod health;
+pub mod late;
 mod ledger;
 mod question;
 mod secrets;
@@ -535,6 +536,37 @@ impl Judgment {
     #[must_use]
     pub fn bears(&self, i: usize) -> bool {
         self.bears.get(i).is_some_and(|p| *p >= self.bears_at)
+    }
+
+    /// Whether the prompt corrects the agent. `None` when the judge is not
+    /// sure, and the phrase list decides.
+    #[must_use]
+    pub fn corrects(&self) -> Option<bool> {
+        self.verdict(self.correction)
+    }
+
+    /// Whether the prompt puts a choice, in the same terms.
+    #[must_use]
+    pub fn puts_a_choice(&self) -> Option<bool> {
+        self.verdict(self.choice)
+    }
+
+    /// A yes, a clear no, or neither.
+    ///
+    /// A yes starts at `cue_at`. A clear no is as sure as a yes: `1 - cue_at`
+    /// or less. The phrase that matched says something too, and a judge that
+    /// only leans against it does not overrule it. One half leans to neither
+    /// side. At the default cut every other probability is a yes or a no.
+    fn verdict(&self, p: f64) -> Option<bool> {
+        if (p - 0.5).abs() < 1e-9 {
+            None
+        } else if p >= self.cue_at {
+            Some(true)
+        } else if 1.0 - p >= self.cue_at {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 

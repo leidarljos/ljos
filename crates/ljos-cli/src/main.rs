@@ -8147,6 +8147,10 @@ fn run_hook(hook: HookArgs) -> Result<()> {
     // the note is the recall a prompt would hand that line.
     // Printed after the recalled lessons, once. A label, not a refusal.
     let mut origin_note: Option<String> = None;
+    // What a judge answered after the last prompt's hook went on without it.
+    let (mut late, mut late_keys) = ljos_cli::hook_timed("late_answer", || {
+        ljos_cli::jev::late::next_event(&call, subagent.is_some(), stop_active)
+    });
     let mut context = match call.event.as_str() {
         "PreToolUse" | "argv" => {
             // A seat verb about to run resets the work count.
@@ -8338,10 +8342,13 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                     ljos_cli::hook_timed("capture", || ljos_cli::capture::capture_stated(&call))
                 })
                 .flatten();
-            if call.event == "UserPromptSubmit" {
-                ljos_cli::hook_timed("correction", || ljos_cli::store_correction(&call));
+            let (mut ctx, mut ids) = ljos_cli::jev::late::prompt(&call, || {
+                ljos_cli::hook_timed("hook_note", || hook_note(&call, limit))
+            });
+            if !late.is_empty() {
+                ctx = ahead_of(&ctx, &std::mem::take(&mut late));
             }
-            let (mut ctx, mut ids) = ljos_cli::hook_timed("hook_note", || hook_note(&call, limit));
+            ids.append(&mut late_keys);
             if let Some((line, keys)) = captured {
                 ctx = ahead_of(&ctx, &line);
                 ids.extend(keys);
@@ -8386,6 +8393,15 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)
         }
     };
+    // After a held prompt note: the answer came later than that note.
+    if !late.is_empty() {
+        context = if context.is_empty() {
+            late
+        } else {
+            format!("{context}\n{late}")
+        };
+    }
+    seen_later.append(&mut late_keys);
     // A receipt line or a tab separated dump from a search merge stays
     // out of the note. The formatted sentences stay.
     context = ljos_cli::without_raw_rows(&context);

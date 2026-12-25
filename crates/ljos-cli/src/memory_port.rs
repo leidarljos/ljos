@@ -3332,6 +3332,17 @@ pub(crate) fn retire_imported(id: &str, why: Option<&str>) -> Result<Option<Reti
     Ok(None)
 }
 
+/// Retire the copy `id` that [`keep_prose`] left under `home`, a
+/// [`Place::home`]. Whether there was one.
+///
+/// # Errors
+///
+/// The copy cannot be rewritten.
+pub(crate) fn retire_copy(home: &Path, id: &str) -> Result<bool> {
+    let _held = lock_home(home);
+    Ok(retire_kept(home, id, None)?.is_some())
+}
+
 fn collect_import_ids(home: &Path, ids: &mut Vec<String>) {
     for row in import_rows(home) {
         if !row_retired(&row) && !row.id.is_empty() {

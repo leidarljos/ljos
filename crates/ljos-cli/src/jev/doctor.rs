@@ -227,7 +227,7 @@ fn recent(log: &[Value]) -> Option<String> {
     let last: Vec<&Value> = log
         .iter()
         .rev()
-        .filter(|row| row["status"] != "cache")
+        .filter(|row| ledger::is_call(row) && row["status"] != "cache")
         .take(RECENT)
         .collect();
     let mut ends: BTreeMap<&str, usize> = BTreeMap::new();
@@ -267,7 +267,8 @@ fn late(log: &[Value]) -> Option<String> {
     let wait = crate::JEV_HOOK_BUDGET_MS;
     (ms > wait).then(|| {
         format!(
-            "a prompt's answer takes {ms} ms and the hook waits {wait} ms, so most are not used"
+            "a prompt's answer takes {ms} ms and the hook waits {wait} ms, so most are not used \
+             to pick memories"
         )
     })
 }
