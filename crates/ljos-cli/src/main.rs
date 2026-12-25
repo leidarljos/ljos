@@ -7072,6 +7072,15 @@ fn write_ack(body: &serde_json::Value, verbose: bool) -> String {
     ljos_cli::format_write_ack_plain(body, &ljos_cli::local_when)
 }
 
+/// The hook's note `ctx` with `line` in front of it.
+fn ahead_of(ctx: &str, line: &str) -> String {
+    if ctx.is_empty() {
+        line.to_string()
+    } else {
+        format!("{line}\n{ctx}")
+    }
+}
+
 /// Print a relay fault in the runner's field names, an allow with a
 /// note, and exit 0.
 fn exit_relay_fault(runner: &str, event: &str, what: &str) -> ! {
@@ -8322,11 +8331,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             let (mut ctx, mut ids) = ljos_cli::hook_timed("hook_note", || hook_note(&call, limit));
             if let Some((line, keys)) = captured {
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
                 ids.extend(keys);
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
@@ -8334,11 +8339,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 if let Some(seat) = ljos_cli::prompt_seat_line() {
                     line = format!("{line}\n{seat}");
                 }
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
             }
             if call.event == "UserPromptSubmit" && ljos_cli::asks_decision(&call.cue) {
                 let panel_cwd = ljos_cli::detached_panel_cwd(input.trim());
@@ -8350,20 +8351,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 .unwrap_or_else(|e| {
                     format!("{}\npanel did not open: {e:#}", ljos_cli::decision_hold())
                 });
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
             }
             if call.event == "UserPromptSubmit" {
                 let (mail, mail_ids) = ljos_cli::hook_timed("mail", ljos_cli::mail::prompt_note);
                 if !mail.is_empty() {
-                    ctx = if ctx.is_empty() {
-                        mail
-                    } else {
-                        format!("{mail}\n{ctx}")
-                    };
+                    ctx = ahead_of(&ctx, &mail);
                     ids.extend(mail_ids);
                 }
             }
