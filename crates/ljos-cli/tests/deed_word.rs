@@ -26,7 +26,7 @@ fn refusal_line(verb: &str, word: &str) -> String {
 
 /// A `deedar` that prints the phrase the refusal keys on.
 ///
-/// Pinned `deedar` 0.8.1 says `unknown accession` for every unmatched word,
+/// The pinned `deedar` says `unknown accession` for every unmatched word,
 /// so these rows speak the older line the refusal reads.
 fn speak_invalid(world: &World) -> PathBuf {
     let dir = world.dir().join("shim-deedar");

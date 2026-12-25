@@ -1,9 +1,9 @@
 # Sibling tools the tests run.
 # Each line is: name repository commit version
-# The commit is the full git object name. A tag moves, so it is not a pin.
+# The commit is the full git object name of the release tag. A tag can move,
+# so the commit is the pin.
 # The version is the first line of `NAME --version` without the name: these
 # tools print `NAME VERSION`. CI builds that commit and puts the binary on PATH.
-# deedar at this commit writes bytes/ and a sources sidecar.
-vissue https://github.com/leidarljos/vissue.git 84b975430189bf0c1a78c8e3bb65a558ef63b662 0.27.3
-claimdag https://github.com/leidarljos/claimdag.git b4b1395ce0b103b8299b1809b45f2214494c60e8 0.10.0
-deedar https://github.com/leidarljos/deedar.git 9f0506f158d601f9455caad5621fb136e6a6f37a 0.8.1
+vissue https://github.com/leidarljos/vissue.git 6c2c31696d0998f5f6485ceb42f42384ba8a1716 0.29.1
+claimdag https://github.com/leidarljos/claimdag.git f9fa15cab435470b0a9b13fbb6e414cbbde6861d 0.12.1
+deedar https://github.com/leidarljos/deedar.git 6ead96bd270b37f24d0d7631f07cc848c883d787 0.9.0

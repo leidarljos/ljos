@@ -93,26 +93,30 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// The rows of the release pin, as `(name, version)`.
+fn release_pins() -> impl Iterator<Item = (&'static str, &'static str)> {
+    include_str!("../../../.github/release-pin")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(' '))
+}
+
+/// The version the release pin names for `tool`.
+fn pinned(tool: &str) -> &'static str {
+    release_pins()
+        .find_map(|(name, version)| (name == tool).then_some(version))
+        .unwrap_or_else(|| panic!("the release pin has no row for {tool}"))
+}
+
+/// The archive stem of `tool` at its pinned version, as in `deedar-v0.9.0`.
+fn pinned_stem(tool: &str) -> String {
+    format!("{tool}-v{}", pinned(tool))
+}
+
 /// vissue, claimdag and deedar come from `.github/release-pin` unless
 /// `--latest` or `--pin` names them.
 #[test]
 fn print_assets_uses_the_release_pin_unless_latest() {
-    let pin = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/release-pin"),
-    )
-    .unwrap();
-    let mut pinned = Vec::new();
-    for line in pin.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let name = parts.next().unwrap();
-        let ver = parts.next().unwrap();
-        pinned.push((name.to_string(), ver.to_string()));
-    }
-    assert!(!pinned.is_empty());
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -136,8 +140,9 @@ fn print_assets_uses_the_release_pin_unless_latest() {
         .unwrap();
     let text = said(&out);
     assert!(out.status.success(), "{text}");
-    for (name, ver) in &pinned {
-        let asset = format!("{name}-v{ver}-x86_64-unknown-linux-gnu.tar.gz");
+    assert!(release_pins().next().is_some());
+    for (tool, version) in release_pins() {
+        let asset = format!("{tool}-v{version}-x86_64-unknown-linux-gnu.tar.gz");
         assert!(
             text.lines().any(|line| line == asset),
             "{text}\nmissing {asset}"
@@ -178,10 +183,9 @@ fn print_assets_uses_the_release_pin_unless_latest() {
             .any(|line| line == "vissue-v9.9.9-x86_64-unknown-linux-gnu.tar.gz"),
         "{text}"
     );
-    let (_, vissue_pin) = pinned.iter().find(|(name, _)| name == "vissue").unwrap();
-    let pinned_stem = format!("vissue-v{vissue_pin}-");
+    let default = format!("{}-", pinned_stem("vissue"));
     assert!(
-        text.lines().all(|line| !line.starts_with(&pinned_stem)),
+        text.lines().all(|line| !line.starts_with(&default)),
         "{text}"
     );
 }
@@ -2545,9 +2549,10 @@ fn a_source_build_is_announced_on_one_line_per_crate() {
         .filter(|line| line.contains("from source with cargo, which is slow"))
         .collect();
     assert!(
-        built
-            .iter()
-            .any(|line| line.contains("building vissue-cli 0.27.3 from source")),
+        built.iter().any(|line| line.contains(&format!(
+            "building vissue-cli {} from source",
+            pinned("vissue")
+        ))),
         "{text}"
     );
     assert!(
@@ -2672,24 +2677,25 @@ fn a_bare_tag_without_a_release_does_not_start_a_source_build() {
     );
 }
 
-/// The release pin names vissue 0.27.3, and that version has a GitHub
-/// release. The script installs that archive. It does not build from
-/// source, and it does not fall back to another tag. Cargo is not started.
+/// The version of vissue that the release pin names has a GitHub release.
+/// The script installs that archive. It does not build from source, and it
+/// does not fall back to another tag. Cargo is not started.
 #[test]
 fn a_default_pin_installs_its_release_archive() {
     let dir = tempfile::tempdir().unwrap();
     let assets = dir.path().join("assets");
     std::fs::create_dir_all(&assets).unwrap();
     let target = "x86_64-unknown-linux-gnu";
+    let [vissue, deedar, claimdag] = ["vissue", "deedar", "claimdag"].map(pinned_stem);
     let packs = [
         ("ljos-v0.42.1", &["ljos", "ljos-mcp"][..]),
         (
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.8.1", &["deedar"][..]),
-        ("claimdag-v0.10.0", &["claimdag"][..]),
+        (vissue.as_str(), &["vissue", "vissue-mcp"][..]),
+        (deedar.as_str(), &["deedar"][..]),
+        (claimdag.as_str(), &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -2825,7 +2831,10 @@ exit 0
         .unwrap();
     let text = said(&out);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("vissue v0.27.3"), "{text}");
+    assert!(
+        text.contains(&format!("vissue v{}", pinned("vissue"))),
+        "{text}"
+    );
     assert!(!text.contains("has no release archive"), "{text}");
     assert!(!text.contains("from source"), "{text}");
     assert!(!cargo_log.exists(), "cargo was started:\n{text}");
@@ -3112,14 +3121,15 @@ fn from_checkout_installs_ljos_and_the_sibling_tools() {
     let target = "x86_64-unknown-linux-gnu";
     let assets = dir.path().join("assets");
     std::fs::create_dir_all(&assets).unwrap();
+    let [vissue, deedar, claimdag] = ["vissue", "deedar", "claimdag"].map(pinned_stem);
     let packs = [
         (
             "packset-v0.18.2",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.8.1", &["deedar"][..]),
-        ("claimdag-v0.10.0", &["claimdag"][..]),
+        (vissue.as_str(), &["vissue", "vissue-mcp"][..]),
+        (deedar.as_str(), &["deedar"][..]),
+        (claimdag.as_str(), &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3291,15 +3301,16 @@ fn a_missing_attestation_is_not_a_failed_check() {
     let assets = dir.path().join("assets");
     std::fs::create_dir_all(&assets).unwrap();
     let target = "x86_64-unknown-linux-gnu";
+    let [vissue, deedar, claimdag] = ["vissue", "deedar", "claimdag"].map(pinned_stem);
     let packs = [
         ("ljos-v0.42.1", &["ljos", "ljos-mcp"][..]),
         (
             "packset-v0.17.10",
             &["packset", "packsetd", "packset-mcp"][..],
         ),
-        ("vissue-v0.27.3", &["vissue", "vissue-mcp"][..]),
-        ("deedar-v0.8.1", &["deedar"][..]),
-        ("claimdag-v0.10.0", &["claimdag"][..]),
+        (vissue.as_str(), &["vissue", "vissue-mcp"][..]),
+        (deedar.as_str(), &["deedar"][..]),
+        (claimdag.as_str(), &["claimdag"][..]),
         ("ljos-policyd-v0.7.0", &["ljos-policyd"][..]),
         ("consensus-v0.10.1", &["ljos-consensus"][..]),
     ];
@@ -3438,7 +3449,10 @@ exit 1
         "{text}"
     );
     assert!(
-        text.contains("deedar-v0.8.1-x86_64-unknown-linux-gnu.tar.gz"),
+        text.contains(&format!(
+            "{}-x86_64-unknown-linux-gnu.tar.gz",
+            pinned_stem("deedar")
+        )),
         "{text}"
     );
     assert!(

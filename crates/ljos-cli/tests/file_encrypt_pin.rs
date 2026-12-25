@@ -15,7 +15,7 @@ mod deed_world;
 use deed_world::{said, World};
 
 /// The refusal line `ljos file --encrypt` prints when `vissue create --help`
-/// lacks `--encrypt`, as vissue 0.25.0 does. The pinned 0.27.3 never prints it.
+/// lacks `--encrypt`, as vissue 0.25.0 does. The pinned release never prints it.
 /// The line names no path and no version, so the whole line is the check.
 const REFUSAL: &str = concat!(
     "vissue failed (exit 2): error: unexpected argument '--encrypt' found ",

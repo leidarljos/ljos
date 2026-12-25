@@ -60,33 +60,28 @@ set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname "$script_path")/.." && pwd)
 pin=$root/.github/sibling-pin
 
-# The commit the cargo test job built for packset and packsetd.
-# install.sh installs the latest packset release when nobody passes --pin.
-# The pin is the commit the v0.20.0 tag points at. A tag can move, so the
-# commit is the pin.
+# install.sh installs the latest release of these three when nobody passes
+# --pin. Each commit is that of a release tag. A tag can move, so the commit
+# is the pin.
 packset_repo=https://github.com/leidarljos/packset.git
-packset_sha=9d5981610421f2b24b89b62a1e06df4bd0cf8d3a
+packset_sha=4b10cd6279fd24f873545cc005bc9ffb7af4f5dd
 # workspace.package.version at that commit.
-packset_version=0.20.0
-# Eight hex digits. packset's build.rs stamps `git rev-parse --short=8 HEAD`
-# into `NAME --version` on a clean tree, which for this commit is 9d598161.
-# PACKSET_COMMIT sets that stamp so a dirty tree does not append `+`.
-packset_stamp=9d598161
+packset_version=0.20.1
+# packset's build.rs stamps `git rev-parse --short=8 HEAD` into
+# `NAME --version` on a clean tree. PACKSET_COMMIT sets that stamp, so a
+# dirty tree does not append `+`.
+packset_stamp=4b10cd62
 
-# phronesis has release tags v0.3.0, v0.3.1 and v0.3.2, none of them is this
-# commit, and a snapshot tag that moves. This script configures the commit
-# with meson, installs it into a prefix, and passes that prefix to the
-# ljos-policyd build as PHRONESIS_DIR. ljos-policyd's own CI builds against
-# it. Its VERSION file reads 0.2.9. ljos-policyd does not print it.
+# meson configures phronesis and installs it into a prefix, which the
+# ljos-policyd build gets as PHRONESIS_DIR. This is v0.4.0.
 phronesis_repo=https://github.com/leidarljos/phronesis.git
-phronesis_sha=7d115de79407a54e0be5050f95107cfa08fe6277
+phronesis_sha=7d308e2d4019e0f5b083ab3d2ff7f09dc3886553
 
-# Cargo.toml version at this commit is 0.8.1. The tag of that name can
-# move, so the commit is the pin. Linked to phronesis, `ljos-policyd
-# version` prints `ljos-policyd 0.8.1 (phronesis)`.
+# Linked to phronesis, `ljos-policyd version` prints
+# `ljos-policyd VERSION (phronesis)`.
 policyd_repo=https://github.com/leidarljos/ljos-policyd.git
-policyd_sha=ccbeb430831896b8ef36835394a2728f816c125b
-policyd_version=0.8.1
+policyd_sha=b2290e8c41acfb78d631feaf24a11b05f6f752e4
+policyd_version=0.10.1
 
 usage() {
   printf '%s\n' "usage: scripts/sibling-tools.sh DEST"

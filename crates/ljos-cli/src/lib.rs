@@ -17169,7 +17169,7 @@ const ENCODER_WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(1
 
 /// Whether status says the encoder child is stopped, idle-reaped, or loading.
 ///
-/// packsetd 0.17.4 through 0.20.0 report an idle stop by clearing
+/// packsetd 0.17.4 and later report an idle stop by clearing
 /// `answering` to null, and send none of `running`, `idle_stopped`, or
 /// `state`. Those three are read for a later writer that names its child.
 /// Such a writer is cold on those words even when a stale `answering`
@@ -35976,7 +35976,7 @@ pub fn deed_token(raw: &str) -> String {
 ///
 /// The text names `verb`, the word as it was typed, and `ljos deed ISSUE`.
 /// `deedar` marks that case by starting its reason with `invalid deed id`.
-/// Pinned `deedar` 0.8.1 says `unknown accession` for an unmatched word,
+/// The pinned `deedar` says `unknown accession` for an unmatched word,
 /// so the helper leaves that word's error alone.
 /// Any other error is returned unchanged, also when the store URL or the
 /// word carries the phrase somewhere else in the line.
