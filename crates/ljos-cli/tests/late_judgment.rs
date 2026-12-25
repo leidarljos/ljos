@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 const PROGRESS: &str = "Why haven't you finished the review of the parser yet?";
 /// A correction that no phrase names.
 const UNNAMED: &str = "The tests belong on the build host. Do not run them here.";
+/// A choice that no phrase names.
+const CHOICE: &str = "Keep the parser in one crate, or split it in two?";
 
 type Held = Arc<Mutex<Vec<Value>>>;
 
@@ -114,8 +116,8 @@ impl Seat {
         ljos_cli::write_file(
             config.join("jev.toml"),
             format!(
-                "enabled = true\nbackend = \"command\"\ncache_days = 0\nmin_words = 1\n\
-                 min_candidates = 2\nbudget_ms = 60000\ncommand = [\"sh\", \"-c\", \"{judge}\"]\n"
+                "enabled = true\nbackend = \"command\"\ncache_days = 0\nbudget_ms = 60000\n\
+                 command = [\"sh\", \"-c\", \"{judge}\"]\n"
             ),
         )
         .unwrap();
@@ -162,12 +164,13 @@ impl Seat {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// Let the judge answer, and wait until its answer is carried out.
-    fn judge_says(&self, correction: f64) {
+    /// Let the judge answer how likely the prompt is a correction and a
+    /// choice, and wait until its answer is carried out.
+    fn judge_says(&self, correction: f64, choice: f64) {
         let noul = |p: f64| json!({ "noul": p });
         let answers = json!({"answers": {
             "bears_0": noul(0.0), "bears_1": noul(0.0),
-            "correction": noul(correction), "choice": noul(0.0),
+            "correction": noul(correction), "choice": noul(choice),
         }});
         let home = self.home.path();
         ljos_cli::write_file(home.join("answers"), answers.to_string()).unwrap();
@@ -206,7 +209,7 @@ fn a_late_no_takes_the_correction_back_and_the_next_tool_result_tells_it() {
         "{heard}"
     );
     assert_eq!(seat.held(), [PROGRESS]);
-    seat.judge_says(0.0);
+    seat.judge_says(0.0, 0.0);
     assert_eq!(seat.held(), [""; 0]);
     let result = json!({
         "hook_event_name": "PostToolUse", "session_id": "late-no",
@@ -231,7 +234,7 @@ fn a_late_yes_is_stored_and_told_behind_a_held_note() {
     }));
     assert!(!heard.contains("correction"), "{heard}");
     assert_eq!(seat.held(), [""; 0]);
-    seat.judge_says(1.0);
+    seat.judge_says(1.0, 0.0);
     assert_eq!(seat.held(), [UNNAMED]);
     assert_eq!(seat.held.lock().unwrap()[0]["source"]["seat"], "probe-seat");
     let heard = seat.hook(json!({
@@ -244,4 +247,31 @@ fn a_late_yes_is_stored_and_told_behind_a_held_note() {
         .find("The prompt of this turn reads as a correction.")
         .unwrap_or_else(|| panic!("{heard}"));
     assert!(note < told, "{heard}");
+}
+
+/// A turn without a tool result hears of the answer at its stop, and a turn
+/// that a runner sends no stop for hears of it with the next prompt. That one
+/// is too short to ask the judge about.
+#[test]
+fn a_late_choice_is_told_at_the_stop_or_with_the_next_prompt() {
+    for (event, told) in [
+        ("Stop", "The prompt of this turn puts a choice."),
+        (
+            "UserPromptSubmit",
+            "The prompt before this one puts a choice.",
+        ),
+    ] {
+        let seat = Seat::new();
+        let heard = seat.hook(json!({
+            "hook_event_name": "UserPromptSubmit", "session_id": "late-choice",
+            "cwd": seat.home.path(), "prompt": CHOICE,
+        }));
+        assert!(!heard.contains("puts a choice"), "{heard}");
+        seat.judge_says(0.0, 1.0);
+        let heard = seat.hook(json!({
+            "hook_event_name": event, "session_id": "late-choice",
+            "cwd": seat.home.path(), "prompt": "Go on.", "stop_hook_active": false,
+        }));
+        assert!(heard.contains(told), "{event}: {heard}");
+    }
 }
