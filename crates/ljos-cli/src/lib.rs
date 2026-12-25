@@ -8756,16 +8756,28 @@ pub const GUARD_SHIM: &str = r#"#!/bin/sh
 # rm, git and find for runners that have no pre-command hook.
 me=${0##*/}
 here=$(cd -- "${0%/*}" 2>/dev/null && pwd -P)
+# Another guard on PATH hands over to the first program of this name that is
+# not itself, and that is this shim again. `exec` keeps the process id, so
+# the id with the programs it was handed to tells that circle from a command
+# that git itself starts. The second pass was judged on the first, and goes
+# to the program behind those.
+passed=:
+case ${_ljos_guard_passed-} in
+  "$$ "*) passed=${_ljos_guard_passed#* } ;;
+esac
 real=
 old_ifs=$IFS; IFS=:
 for d in $PATH; do
   [ -n "$d" ] || continue
   [ "$d" = "${0%/*}" ] && continue
   [ "$(cd -- "$d" 2>/dev/null && pwd -P)" = "$here" ] && continue
+  case $passed in *":$d/$me:"*) continue ;; esac
   if [ -x "$d/$me" ] && [ ! -d "$d/$me" ]; then real=$d/$me; break; fi
 done
 IFS=$old_ifs
 if [ -z "$real" ]; then echo "ljos guard: no $me found on PATH" >&2; exit 127; fi
+export _ljos_guard_passed="$$ $passed$real:"
+[ "$passed" = : ] || exec "$real" "$@"
 # LJOS_OFF, and a HOME that is a temporary directory, are not seats. A
 # temporary working directory is: `cd /tmp && rm -rf ~/proj` is judged.
 # LJOS_GUARD=on keeps the guard on under a temporary HOME. Bookkeeping is
@@ -75084,6 +75096,70 @@ mod tests {
             assert!(!target.exists(), "{name}: the command did not run");
         }
         assert!(super::seat_env_text("example-host").contains("ljos/guard-bin"));
+    }
+
+    /// Another guard hands the command to the first program of the name
+    /// that is not itself, which is the shim again. The command is judged
+    /// once and runs once, also behind a second guard directory of ljos.
+    /// Guards with no program behind them say that there is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_shim_and_another_guard_do_not_circle() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let other = "#!/bin/sh\nIFS=:\nfor d in $PATH; do\n  [ -x \"$d/git\" ] && [ \"$d/git\" != \"$0\" ] && exec \"$d/git\" \"$@\"\ndone\n";
+        for (place, program, text) in [
+            ("ours", "git", super::GUARD_SHIM),
+            ("ours-too", "git", super::GUARD_SHIM),
+            ("other", "git", other),
+            ("real", "git", "#!/bin/sh\necho \"ran $*\"\n"),
+            (
+                "policyd",
+                "ljos-policyd",
+                "#!/bin/sh\nprintf 'allow\\twarn\\tgit-force-push\\tit rewrites a branch\\n'\n",
+            ),
+        ] {
+            std::fs::create_dir_all(dir.path().join(place)).unwrap();
+            publish_exe(&dir.path().join(place).join(program), text);
+        }
+        let run = |places: &[&str]| {
+            let path = std::env::join_paths(places.iter().map(|place| dir.path().join(place)));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "starts a program outside git hook code"
+            )]
+            let mut git = std::process::Command::new(dir.path().join(places[0]).join("git"));
+            git.args(["push", "--force"])
+                .env("PATH", path.unwrap())
+                .env("LJOS_GUARD", "on")
+                .env_remove("LJOS_OFF");
+            let out = super::output_within(git, None, std::time::Duration::from_secs(20)).unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        for places in [
+            &["ours", "real", "policyd"][..],
+            &["ours", "other", "real", "policyd"],
+            &["other", "ours", "real", "policyd"],
+            &["ours", "ours-too", "real", "policyd"],
+            &["ours", "other", "ours-too", "real", "policyd"],
+        ] {
+            let (code, out, err) = run(places);
+            assert_eq!(code, Some(0), "{places:?}: {err}");
+            assert_eq!(out, "ran push --force\n", "{places:?}");
+            assert_eq!(
+                err.matches("git-force-push").count(),
+                1,
+                "{places:?}: {err}"
+            );
+        }
+        let (code, out, err) = run(&["ours", "other", "policyd"]);
+        assert_eq!((code, out.as_str()), (Some(127), ""), "{err}");
+        assert!(err.contains("no git found on PATH"), "{err}");
     }
 
     /// A uid with no passwd entry still runs rm, git and find. `$HOME` is
