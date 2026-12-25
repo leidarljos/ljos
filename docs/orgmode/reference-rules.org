@@ -117,6 +117,7 @@ A repository layer can raise it.
 =pre-push= returns an error when the ref list or a commit cannot be read.
 =git push= aborts when that hook exits non-zero.
 This is solo mode when =vissue.toml= lists one active seat.
+In a checkout whose git config sets =ljos.requirePushConsensus= to true, =pre-push= stops such a push instead of warning.
 
 For a release checkout, set =ljos.releaseTicket= with =git config --local ljos.releaseTicket PROJECT-ID=.
 With =extensions.worktreeConfig= enabled, use =git config --worktree ljos.releaseTicket PROJECT-ID= to bind a single checkout.

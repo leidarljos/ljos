@@ -293,8 +293,8 @@ def self_test():
     )
     doctor = (
         "info\tsitting gate\tnot active here: no agent runner is above this shell, "
-        "so the person's git is not gated; under one, a commit, merge, rebase, "
-        "cherry-pick or push waits for a live sitting"
+        "so the person's git is not gated; under one, a push onto a protected "
+        "branch warns until its ticket has a settled consensus"
     )
     note = (
         "Note: /home/ubuntu/ljos-demo-root/scene1/.local/bin is not on PATH. "

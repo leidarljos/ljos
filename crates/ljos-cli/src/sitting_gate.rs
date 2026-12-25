@@ -139,100 +139,22 @@ fn protected_branch_ask(calls: &[GitCall], line: &str) -> Option<Rule> {
                     continue;
                 }
             }
-            return Some(asked(&protected_ask(&dest, &cfg.branches)));
+            let dest = format!("may land on {dest}");
+            return Some(asked(&push_without_ticket(&dest, &cfg.branches)));
         };
         if crate::seat_roster::push_grant_note(&seat, &issue).is_some() {
             continue;
         }
-        if let Err(reason) = crate::protected_push_refusal(&issue, &seat, cfg.quorum) {
-            let why = format!("the sitting has no settled consensus: {reason}");
-            return Some(asked(&seats_wait(&dest, &cfg.branches, &issue, &why)));
+        if let Err(why) = crate::protected_push_refusal(&issue, &seat, cfg.quorum) {
+            let dest = format!("may land on {dest}");
+            return Some(asked(&unsettled_push(&dest, &cfg.branches, &issue, &why)));
         }
     }
     None
 }
 
-fn protected_ask(dest: &str, branches: &[String]) -> String {
-    format!(
-        "`git push` may land on {dest}, and a push onto {} warns until the sitting's ticket \
-         has a settled consensus (one active seat settles on its own ballot, and two or more \
-         names use the ordinary quorum), so run `ljos consensus`.",
-        quoted_list(branches)
-    )
-}
-
-/// Why `git VERB` waits for a sitting, from [`live_sitting`]'s `why`.
-#[must_use]
-pub fn no_sitting(verb: &str, why: &str) -> String {
-    format!(
-        "`git {verb}` writes history, and {why}, and a subagent whose parent holds ID opens \
-         a child under that id while a new ticket is filed under the parent first, and \
-         {NOT_GATED}, so run `ljos sitting ID`."
-    )
-}
-
-/// Why a push that `dest` (`may land on BRANCH`) is refused for a call
-/// that names no conversation: no ticket's seats can clear it.
-#[must_use]
-pub fn unattributed_push(dest: &str, branches: &[String]) -> String {
-    format!(
-        "`git push` {dest}, and a runner's push onto {} waits for the seats on the ticket \
-         it sits on, but this call names no conversation and holds no live sitting and sits \
-         on no ticket, a push onto a topic branch is not held, and {NOT_GATED}, so run \
-         `ljos sitting ID`.",
-        quoted_list(branches)
-    )
-}
-
-/// How a refusal under a runner in the tree or the scope ends.
-const NOT_GATED: &str = "the person at their own terminal is not gated";
-
-/// `detail`, a refusal from this module, for a call a runner variable
-/// alone refused: the closing sentence names the variables in `marks`
-/// and the two ways out. `has_key` is whether a person passphrase is
-/// kept, and `why` is what the prompt said when one was.
-#[must_use]
-pub fn for_marks(detail: &str, marks: &[String], verb: &str, has_key: bool, why: &str) -> String {
-    let base = without_next(detail);
-    let names = marks.join(", ");
-    let cause = format!(
-        "this shell carries {names}, which a runner leaves on what it starts, and nothing \
-         above it shows a terminal ljos can attribute to you"
-    );
-    if has_key {
-        format!(
-            "{base}, and {cause}, and if this is you, type your person passphrase when asked \
-             or run the {verb} from your own machine, and the prompt did not let it through: \
-             {why}, so run `ljos person-key set`."
-        )
-    } else {
-        format!(
-            "{base}, and {cause}, and no person passphrase is set and ljos asked for a yes at \
-             your terminal: {why}, and if this is you, run the {verb} again and type yes or \
-             run the {verb} from your own machine, so run `ljos person-key set`."
-        )
-    }
-}
-
-/// The fault in `detail` without its closing next-command and without
-/// [`NOT_GATED`], which a mark-only refusal replaces with its own command.
-fn without_next(detail: &str) -> String {
-    let text = detail.replace(NOT_GATED, "");
-    let text = match text.rfind(", so run `") {
-        Some(at) => text[..at].to_string(),
-        None => text.trim_end_matches('.').to_string(),
-    };
-    text.trim()
-        .trim_end_matches(',')
-        .trim()
-        .trim_end_matches("and")
-        .trim()
-        .trim_end_matches(',')
-        .trim()
-        .to_string()
-}
-
-/// Why a push waits when [`crate::gates::consensus_push`] does not read.
+/// Why a push is not judged when [`crate::gates::consensus_push`] does not
+/// read.
 #[must_use]
 pub fn unread_settings(why: &str) -> String {
     format!(
@@ -240,14 +162,25 @@ pub fn unread_settings(why: &str) -> String {
     )
 }
 
-/// Why a push that `dest` (`may land on BRANCH`) waits for the seats on
-/// `issue`, from [`crate::protected_push_stands`]'s `why`.
+/// What a push that `dest` (`may land on BRANCH`, `sends BRANCH`) lacks
+/// when the conversation sits on no ticket. Whether the push still runs is
+/// the caller's to say.
 #[must_use]
-pub fn seats_wait(dest: &str, branches: &[String], issue: &str, why: &str) -> String {
+pub fn push_without_ticket(dest: &str, branches: &[String]) -> String {
     format!(
-        "`git push` {dest}, and a runner's push onto {} waits for the seats on the ticket \
-         it sits on: {why}. The shell check lets a topic push through, \
-         and {NOT_GATED}, so run `ljos consensus {issue} --no-file`.",
+        "`git push` {dest}, and a push onto {} asks for a settled consensus on its ticket, \
+         but this conversation sits on none, so run `ljos sitting ID`.",
+        quoted_list(branches)
+    )
+}
+
+/// What a push that `dest` lacks when the ballots on `issue` settle
+/// nothing, for the reason `why`.
+#[must_use]
+pub fn unsettled_push(dest: &str, branches: &[String], issue: &str, why: &str) -> String {
+    format!(
+        "`git push` {dest}, and a push onto {} asks for a settled consensus on its ticket: \
+         {why}, so run `ljos consensus {issue} --no-file`.",
         quoted_list(branches)
     )
 }
@@ -269,7 +202,7 @@ pub const GATE_IDLE: &str = "not active here: no agent runner is above this shel
 
 /// The doctor row for this check.
 /// Under a runner the row names the seat.
-/// When the settings read, it also names the sitting and the wait for a protected push from `cwd`.
+/// When the settings read, it also names the sitting and what a protected push from `cwd` asks for.
 /// Settings whose read returns `Err` fail the row.
 /// For the person, the row begins with `not active here: no agent runner is above this shell`.
 #[must_use]
@@ -282,8 +215,8 @@ pub fn doctor_row(cwd: Option<&Path>) -> crate::Habitat {
     if !runner() {
         return row(
             format!(
-                "{GATE_IDLE}, so the person's git is not gated; under one, a commit, merge, \
-                 rebase, cherry-pick or push waits for a live sitting"
+                "{GATE_IDLE}, so the person's git is not gated; under one, a push onto a \
+                 protected branch warns until its ticket has a settled consensus"
             ),
             true,
         );
@@ -292,25 +225,24 @@ pub fn doctor_row(cwd: Option<&Path>) -> crate::Habitat {
     let cfg = match crate::gates::consensus_push(cwd) {
         Ok(cfg) => cfg,
         Err(why) => {
+            let unread = unread_settings(&why);
             return row(
                 format!(
-                    "active for {seat}, and {}, so every push onto a protected branch is refused",
-                    unread_settings(&why)
+                    "active for {seat}, and no push onto a protected branch is judged, since \
+                     {unread}"
                 ),
                 false,
-            )
+            );
         }
     };
     let sitting = match live_sitting() {
         Ok(issue) => format!("this conversation sits on {issue}"),
-        Err(why) => format!(
-            "{why}; a commit, merge, rebase, cherry-pick or push opens a sitting or names the open one"
-        ),
+        Err(why) => format!("{why}, so run `ljos sitting ID`"),
     };
     row(
         format!(
-            "active for {seat}: {sitting}; a push onto {} also waits for a quorum of {} names \
-             on that ticket",
+            "active for {seat}: {sitting}; a push onto {} warns until its ticket has a settled \
+             consensus, at a quorum of {}",
             quoted_list(&cfg.branches),
             cfg.quorum
         ),
@@ -472,59 +404,22 @@ mod tests {
         }
     }
 
-    /// A refusal a runner variable alone caused names the variable and
-    /// both ways out, and drops the closing sentence a hard runner gets.
+    /// The push line names the ticket and the reason, and never says that
+    /// the push waits: in an ordinary checkout it runs.
     #[test]
-    fn a_mark_only_refusal_names_the_variable_and_the_ways_out() {
+    fn a_push_line_says_what_is_missing_and_not_that_the_push_waits() {
         let _env_read = crate::test_env_read_lock();
-        let hard = no_sitting("push", "this conversation holds no live sitting");
-        assert!(hard.contains(NOT_GATED), "{hard}");
-        assert!(hard.ends_with(", so run `ljos sitting ID`."), "{hard}");
-        let marks = vec!["CURSOR_AGENT".to_string()];
-        let keyed = for_marks(&hard, &marks, "push", true, "the passphrase did not match");
-        assert!(!keyed.contains(NOT_GATED), "{keyed}");
-        assert!(keyed.starts_with("`git push` writes history"), "{keyed}");
-        assert!(
-            keyed.ends_with(", so run `ljos person-key set`."),
-            "{keyed}"
+        let branches = ["develop".to_string(), "main".to_string()];
+        assert_eq!(
+            unsettled_push("sends `main`", &branches, "x-1", "no ballot on x-1"),
+            "`git push` sends `main`, and a push onto `develop` or `main` asks for a settled \
+             consensus on its ticket: no ballot on x-1, so run `ljos consensus x-1 --no-file`."
         );
-        for part in [
-            "this shell carries CURSOR_AGENT, which a runner leaves on what it starts",
-            "type your person passphrase when asked",
-            "run the push from your own machine",
-            "the prompt did not let it through: the passphrase did not match",
-        ] {
-            assert!(keyed.contains(part), "{part:?} missing: {keyed}");
-        }
-        let unkeyed = for_marks(
-            &hard,
-            &marks,
-            "push",
-            false,
-            "nothing was typed at the terminal",
-        );
-        assert!(!unkeyed.contains(NOT_GATED), "{unkeyed}");
-        assert!(
-            unkeyed.ends_with(", so run `ljos person-key set`."),
-            "{unkeyed}"
-        );
-        for part in [
-            "no person passphrase is set and ljos asked for a yes at your terminal: nothing was typed at the terminal",
-            "run the push again and type yes",
-        ] {
-            assert!(unkeyed.contains(part), "{part:?} missing: {unkeyed}");
-        }
-        let two = vec!["CLAUDECODE".to_string(), "CURSOR_AGENT".to_string()];
-        let both = for_marks(
-            &seats_wait("may land on `main`", &[], "x-1", "no seat voted on x-1"),
-            &two,
-            "push",
-            true,
-            "nothing was typed at the passphrase prompt",
-        );
-        assert!(
-            both.contains("this shell carries CLAUDECODE, CURSOR_AGENT,"),
-            "{both}"
+        assert_eq!(
+            push_without_ticket("may land on `main`", &branches),
+            "`git push` may land on `main`, and a push onto `develop` or `main` asks for a \
+             settled consensus on its ticket, but this conversation sits on none, so run \
+             `ljos sitting ID`."
         );
     }
 
