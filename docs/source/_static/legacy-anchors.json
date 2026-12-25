@@ -16,7 +16,7 @@
     "wire-the-seat-into-the-editor-harness": "howto-runner.html#cursor",
     "spawn-a-persona-as-a-subagent": "howto-personas.html#spawn-a-persona-as-a-subagent",
     "show-the-seat-in-the-status-bar": "howto-runner.html#show-the-seat-in-the-status-bar",
-    "put-the-judgments-to-a-local-model-or-a-runner": "howto-judge.html#put-the-judgments-to-a-local-model-or-a-runner",
+    "put-the-judgments-to-a-local-model-or-a-runner": "howto-judge.html#put-the-judgments-to-a-hosted-model-a-local-one-or-a-runner",
     "give-an-agent-the-protocol-without-a-runner": "howto-runner.html#give-an-agent-the-protocol-without-a-runner",
     "ask-what-a-task-involves": "howto-recall.html#ask-what-a-task-involves",
     "bump-a-recipe-with-eb-stack-and-keep-what-the-campaign-taught": "howto-eb-stack.html#bump-a-recipe-with-eb-stack-and-keep-what-the-campaign-taught",
