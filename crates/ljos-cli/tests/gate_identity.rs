@@ -4195,19 +4195,24 @@ fn a_living_shells_seat_is_the_conversation_that_ran_the_line() {
 /// A runner that a call starts has conversations and records of its own.
 /// The line that started it does not speak for the shells it opens, also
 /// when no hook saw what they run. Its own records do when such a shell is
+/// replaced, and when the runner still carries the id of the shell it
 /// replaced.
 #[test]
 fn a_runner_a_replaced_shell_started_speaks_for_its_own_conversations() {
     let home = Box_::with_ljos();
-    let outer = "exec cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
+    let carrying = "exec cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
+    let clean =
+        "exec env -u CURSOR_CONVERSATION_ID cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
     let as_other = |conv: &str| format!("exec env CURSOR_CONVERSATION_ID={conv} ljos seat");
-    for (line, asked) in [
-        ("ljos seat".to_string(), true),
-        ("ljos seat".to_string(), false),
-        ("ljos seat; exit $?".to_string(), true),
-        ("ljos seat; exit $?".to_string(), false),
-        (as_other(CONV_Z), true),
-        (as_other(CONV_Y), true),
+    for (outer, line, asked) in [
+        (carrying, "ljos seat".to_string(), true),
+        (carrying, "ljos seat; exit $?".to_string(), true),
+        (carrying, "ljos seat; exit $?".to_string(), false),
+        (carrying, as_other(CONV_Z), true),
+        (carrying, as_other(CONV_Y), true),
+        (clean, "ljos seat".to_string(), true),
+        (clean, "ljos seat".to_string(), false),
+        (clean, as_other(CONV_Z), true),
     ] {
         let mut steps = vec![Step::Run(CONV_X, &line)];
         if asked {
@@ -4227,7 +4232,7 @@ fn a_runner_a_replaced_shell_started_speaks_for_its_own_conversations() {
         assert_eq!(
             seat_holder(&said),
             holder(CONV_X),
-            "X's `{line}` under a runner that Z's call started, seen by a hook: {asked}\n{said}"
+            "X's `{line}` under the runner of Z's `{outer}`, seen by a hook: {asked}\n{said}"
         );
     }
 }
@@ -4269,8 +4274,9 @@ fn a_line_two_conversations_wait_for_leaves_the_environment_to_decide() {
     }
 }
 
-/// A record that cannot be read, or whose call is over, says nothing. The
-/// environment decides, and `ljos` does not mention it.
+/// A record that cannot be read, whose call is over, or whose runner is
+/// gone says nothing. The environment decides, and `ljos` does not mention
+/// it.
 #[test]
 fn a_spoilt_record_or_one_whose_call_is_over_leaves_the_environment_to_decide() {
     let line = format!("exec env CURSOR_CONVERSATION_ID={CONV_X} ljos seat");
@@ -4298,6 +4304,13 @@ fn a_spoilt_record_or_one_whose_call_is_over_leaves_the_environment_to_decide() 
         ],
     );
     assert_eq!(over, unasked, "a record whose call is over");
+
+    // Z's runner asks about the line and ends. X runs the same line under
+    // the process that started that runner.
+    let _ = home.runner(&[], &[], &[Step::Ask(CONV_Z, "ljos seat")]);
+    let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
+    let said = text_of(&home.bash(&x, "ljos seat"));
+    assert_eq!(seat_holder(&said), holder(CONV_X), "a runner that is gone");
 }
 
 /// Z's call still runs, and its line has a `ljos seat` in it too. X's
