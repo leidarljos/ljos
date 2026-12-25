@@ -74,7 +74,7 @@ Nothing else looks at the command, so keep backups and protect branches on the f
 It looks inside =sh -c=, =env=, =timeout=, =xargs= and =nohup=, and it follows =$cmd=, pipes and quotes.
 It runs no shell, and it does not read the scripts a command runs.
 
-** The built-in rules
+** What gets a warning
 
 - privilege: =sudo=, and a =chmod= that sets the =setuid= bit
 - code from the network: =curl= or =wget= piped to a shell, and decoded text piped to a shell
@@ -82,7 +82,7 @@ It runs no shell, and it does not read the scripts a command runs.
 - deletes: =rm -rf= outside the work tree and =/tmp=, and recursive =chmod= or =chown= on system trees
 - shared history: a force push to any branch, =--force-with-lease= included
 - published refs: deleting a remote branch, =git filter-branch=, =git filter-repo=, =git reflog expire=, and deleting a published ref
-- uncommitted work: =git reset --hard=, =git clean -fd=, =git checkout .= and =git stash clear=, as one warning
+- uncommitted work: =git reset --hard=, =git clean -fd=, =git checkout .= and =git stash clear=
 - credentials: reading a named credential file, or sending one over the network
 - its own rules: writes to the hook files, the policy files and the =ljos= programs
 - mail: outbound mail whose From is not the person's own address
