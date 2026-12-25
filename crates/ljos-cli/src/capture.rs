@@ -563,7 +563,7 @@ fn write_prompt_bind(
 /// Write `bytes` at `path` as mode 0600.
 /// The previous file stays until the new one is renamed into place.
 /// A symlink at `path` is replaced, so the link target is not truncated.
-fn write_owner_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_owner_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

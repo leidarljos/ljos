@@ -78,6 +78,16 @@
             "timeout": 20
           }
         ]
+      },
+      {
+        "matcher": "^mcp__.+__(agent_prompt|agent_start|pane_run|pane_send_text|pane_send_input|call)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ljos-plugin\" ljos hook",
+            "timeout": 20
+          }
+        ]
       }
     ],
     "SubagentStop": [

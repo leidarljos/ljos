@@ -8046,6 +8046,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         Ok(dir) => Some(dir.clone()),
         Err(_) => ljos_cli::fallback_directory(input.trim()),
     };
+    if call.event == "PreToolUse" {
+        ljos_cli::typed::note_call(&input, &call.cue, cwd.as_deref());
+    }
     let posted = matches!(call.event.as_str(), "PreToolUse" | "beforeMCPExecution")
         .then(|| ljos_cli::user_rules::guard_payload(&input))
         .flatten();
@@ -8280,12 +8283,21 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             // with a payload of its own; only a hook the runner
             // itself spawned carries the person's prompt. What the
             // hook saves from any prompt is labelled with whose it is.
+            // Text that another session typed into this window is that
+            // session's: only its hook saw the tool call that typed it.
             if call.event == "UserPromptSubmit" {
                 ljos_cli::capture::forget_latest_prompt();
             }
+            let typist = (call.event == "UserPromptSubmit")
+                .then(|| ljos_cli::typed::typist_of(&call.cue))
+                .flatten();
             let spawner = if call.event == "UserPromptSubmit" {
-                if let Some(why) = ljos_cli::capture::not_the_person(&input) {
-                    origin_note = Some(ljos_cli::proc_tree::prompt_not_person_label(why));
+                let not_theirs = typist
+                    .as_deref()
+                    .map(ljos_cli::typed::typed_label)
+                    .or_else(|| ljos_cli::capture::not_the_person(&input).map(str::to_string));
+                if let Some(why) = not_theirs {
+                    origin_note = Some(ljos_cli::proc_tree::prompt_not_person_label(&why));
                     None
                 } else {
                     let decision = ljos_cli::proc_tree::hook_runner();
@@ -8367,6 +8379,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 if let Some(line) = ljos_cli::prompt_writer_line() {
                     ctx = ljos_cli::with_writer_line(&ctx, line);
                 }
+            }
+            if let Some(seat) = &typist {
+                ctx = ahead_of(&ctx, &ljos_cli::typed::typed_line(seat));
             }
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)
         }

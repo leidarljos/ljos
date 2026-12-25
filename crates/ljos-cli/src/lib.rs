@@ -269,6 +269,7 @@ pub mod tracker_sync;
 mod tracker_tmp;
 pub mod tree_cleanup;
 pub mod turn_record;
+pub mod typed;
 pub mod undo;
 pub mod uninstall;
 pub mod upgrade;
@@ -9770,7 +9771,11 @@ pub const VISSUE_MCP_MATCHER: &str =
 /// The matchers of the seat's further groups on `event`.
 fn extra_hook_matchers(event: &str) -> &'static [&'static str] {
     if event == "PreToolUse" {
-        &[SEAT_MCP_MATCHER, VISSUE_MCP_MATCHER]
+        &[
+            SEAT_MCP_MATCHER,
+            VISSUE_MCP_MATCHER,
+            typed::TYPING_MCP_MATCHER,
+        ]
     } else {
         &[]
     }
@@ -75904,7 +75909,11 @@ mod tests {
         );
         assert_eq!(v["hooks"]["PreToolUse"][1]["matcher"], SEAT_MCP_MATCHER);
         assert_eq!(v["hooks"]["PreToolUse"][2]["matcher"], VISSUE_MCP_MATCHER);
-        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            v["hooks"]["PreToolUse"][3]["matcher"],
+            typed::TYPING_MCP_MATCHER
+        );
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
         let again = hook_step(&file, &events, false);
         assert!(
             again.detail.contains("carries the memory hook"),
@@ -95095,7 +95104,7 @@ Body.\n",
         assert_eq!(v["theme"], "dark", "the rest of the file is kept");
         assert_eq!(
             v["hooks"]["PreToolUse"].as_array().unwrap().len(),
-            4,
+            5,
             "the other hook stays beside the tool group and the MCP groups"
         );
         assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
@@ -95147,7 +95156,7 @@ Body.\n",
         for group in v["hooks"]["PreToolUse"].as_array().unwrap() {
             assert!(group["hooks"][0]["onFailure"].is_null(), "{group}");
         }
-        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -100264,10 +100273,11 @@ Body.\n",
         let text = super::grok_hooks_json(Path::new("/opt/seat/bin/ljos"));
         let v: Value = serde_json::from_str(&text).expect("the hook file is JSON");
         let pre_groups = v["hooks"]["PreToolUse"].as_array().expect("PreToolUse");
-        assert_eq!(pre_groups.len(), 3);
+        assert_eq!(pre_groups.len(), 4);
         assert_eq!(pre_groups[0]["matcher"], "Bash");
         assert_eq!(pre_groups[1]["matcher"], super::SEAT_MCP_MATCHER);
         assert_eq!(pre_groups[2]["matcher"], super::VISSUE_MCP_MATCHER);
+        assert_eq!(pre_groups[3]["matcher"], super::typed::TYPING_MCP_MATCHER);
         for g in pre_groups {
             let pre = &g["hooks"][0];
             assert_eq!(pre["command"], "/opt/seat/bin/ljos hook");

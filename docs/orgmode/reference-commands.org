@@ -225,7 +225,8 @@ terminal of their own and no runner marks the environment.
 =findings --remember= stores each lesson at L0 with origin =tool-echo=,
 because a campaign file is tool output. The prompt hook stores a
 correction in the prompt's words, marked =hook=: origin =user-declared=
-when the person's own prompt said it, else =agent-derived= at L0. Search
+when the person's own prompt said it, else =agent-derived= at L0. A prompt
+that another session typed into the window is not the person's own. Search
 finds each at once. =ljos accept ID= raises a memory from L0 to
 =explicit= and records a =keep= review; the origin stays. A proposal an
 older ljos left open in =proposals.jsonl= is stored once by the next
