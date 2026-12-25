@@ -2,10 +2,15 @@
 #+description: Open a sitting, end it with a lesson, and hold a done claim that sits beside a failing test.
 #+options: toc:nil num:nil
 
+A /sitting/ is the time one seat works on one ticket.
+=ljos sitting ISSUE= opens it: the command claims the ticket and prints what the seat remembers about it.
+=ljos finish= ends it.
+
 * Open the day's work
 
-A plan files the parent and its checklist in one tracker commit, claims the parent, and prints each item with its id.
-Set =LJOS_SEAT= to the seat that files it. A seat writes whether or not =vissue.toml= lists it. =ljos seat add= writes the row. A =vissue.toml= that does not read refuses the write.
+A /plan/ is a parent ticket with a checklist.
+=ljos sitting --plan= files the parent and its items in one tracker commit, claims the parent, and prints each item with its id.
+Set =LJOS_SEAT= to the seat that files it.
 
 # BEGIN ljos-sample sitting-plan
 #+begin_src console
@@ -33,9 +38,12 @@ See more with `--limit` or `--all`. Narrow with `-p`, `--unclaimed` or `--mine`.
 #+end_src
 # END ljos-sample sitting-plan
 
-Plain =ljos ready= prints 20 tickets and ends a short page with the =--limit= and =--all= hint shown above.
+=ljos finish ITEM= ticks that item off and names the next one, and the claim on the parent stays.
+=ljos ready --mine= names the next unfinished item, or the ticket of the open sitting when that ticket is not a plan.
+Plain =ljos ready= prints 20 tickets, and a list that was cut ends with the =--limit= and =--all= hint shown above.
 
-=ljos note "TEXT"= writes on the open ticket. =ljos finish --lesson "..."= ends it. With no ticket open, each exits 1 and names =ljos sitting ISSUE=. =ljos ready --mine= names the next unfinished item, or the open sitting's ticket when that ticket is not a plan. =ljos finish ITEM= ticks that item off. A sitting without =--verbose= prints the claim, one line when claims were handed back or are still held, what the seat remembers, and the close. A degraded pack is one line, =matched by words (encoder not installed)=. A pack that answers 503, or does not answer, is one line, =These are word matches; the pack did not answer.=, and the sitting continues. That search waits at most fifteen seconds when the encoder is cold, and about a second otherwise. Quiet claims are that one line, =N quiet claims are still yours (ljos release --stale)=. A hand-back is the same line, =handed back N quiet claims=. Each claim is on =--verbose=. A claim untouched for longer than =LJOS_STALE_DAYS= (7) is left out of that count. The line is =N claims untouched for 7+ days: ljos claims --stale=. =ljos claims --stale= lists them, oldest first. =ljos release --stale= releases this seat's claims that have been quiet longer than the hand-back window and whose conversation is not running. =--dry-run= prints the count and changes nothing. =--days= with =--yes= hands back claims untouched for that many days. The ticket stays open.
+A seat writes whether or not =vissue.toml= lists it, and =ljos seat add= writes its row.
+A =vissue.toml= that does not read refuses the write.
 
 * Start a sitting, and end one
 
@@ -73,17 +81,153 @@ events  shown 12 of 12, oldest first
 ...
 #+end_src
 
-The due section, the timeline and the recall list share one subject rule on this issue's text and history. Weak words such as review and order do not count. The project name is not a subject word, in the title or on its own line, and the older word list does not put that name back. A lesson that shares only that name stays out. The name comes out before weak words are judged, so =Review the kiln= on project =kiln= has review as its subject. An identifier in the title, such as review_order, keeps a lesson that contains that name. A title word is the project name when its pieces, split at a hyphen, an underscore or a change of case and taken in lower case, are the project's pieces, so =oak-tree=, =OAK_TREE= and =OakTree= on project =oak-tree=, and =a-b= on project =a-b=, are neither subject words nor identifiers. A word with any other piece still counts, such as =sha-2= on project =sha-1= or =oak_2= on project =oak=. The same rule applies to the issue's body. A word is a run of letters and digits in any script, or such runs joined by a hyphen or an underscore, and every other character ends it, so =sha-2= in =sha-2.txt=, =sha-2:8080=, =sha-2@example.com= or =https://example.com/sha-2/issues= still counts, and =école-2= is kept as written. When the issue's text and history together have no strong word, the older word list is the subject. A weak title with a strong body still uses those strong words, so a lesson that only shares the weak title stays out. The score is that share times the memory's weight, and it has to reach 0.34. This seat's own lesson weighs 1.15, so a share of about 30 percent clears it. A lesson of weight 1 needs 34 percent. A lesson filed on this issue is kept. A lesson filed on another issue, including one in the same project, has to clear the rule. A memory that names another ticket of this project and not this issue stays out, such as =On café-1-wxyz the damper needs oil.= on =café-1-lk1e=. That ticket id is read as the same word, so =école-2= is not a ticket of project =cole=. The weak list is the English list lesson search uses. A =playbook:= note is not part of that history. The due count covers those related memories only. When nothing relevant is due, the verbose due section says =nothing relevant is due=. The short form leaves that line, and the count, for =--verbose=. A pack that has remembered nothing yet still says so. A sitting's timeline lists the related memories with the tracker's events. The short form's line of what the seat remembers is that recall list. A pack read that does not answer still applies the same rule to the slot's word matches.
+** What a sitting prints
 
-One verb, in the protocol's order; it stops at the first store that does
-not answer and claims nothing. =--playbook NAME= copies a recipe
-(=sit=, =arena=, =land=, =company-panel=, =overnight=, =feature=) into the
-playbook section before recall; absent a name, a closed-set token in the
-title else =sit=. The name is a tracker =playbook:= note until finish or
-release. =ljos panel= refuses until one is bound. The =start_a_sitting= prompt
-gives the same order to a runner that prefers single tools. A claim
-refused as busy names the issue you still hold; =ljos complete= completes it
-and =ljos release= hands it back.
+Without =--verbose=, a sitting prints four things:
+
+- the claim
+- one line on quiet claims, when some were handed back or are still held
+- what the seat remembers about the ticket
+- the command that ends the sitting
+
+With =--verbose= it prints one section for each step, in this order:
+
+- =blockers= names the open tickets this one waits on, as =blocked-by:= and their ids. The sitting opens all the same.
+- =reclaim= hands back claims whose conversation is gone.
+- =claim= takes the ticket for this conversation, and sets it to =STARTED= in the tracker.
+- =doctor= prints the rows of =ljos doctor=.
+- =sync= takes in the memory of your other machines, when the repository names a scope.
+- =cards= prints =USER.md= and =MEMORY.md=.
+- =due= lists the memories about this ticket that are due for review, at most eight, and their count.
+- =island= lists the memories that share the ticket's words.
+- =playbook= prints the recipe for this kind of work.
+- =workflow= names the stage and the next step, when the ticket or its parent runs a workflow.
+- =panel= writes one brief for each persona, when the ticket is a decision.
+- =recall= prints the plan, the deeds of the ticket's inputs, and what the ticket cites so far.
+- =timeline= lists the last twelve dated events of the ticket, with at most eight memories about it.
+
+When no memory about the ticket is due, the =due= section says =nothing relevant is due=.
+When the seat has remembered nothing so far, the sitting says that instead.
+
+=ljos-mcp= has a prompt with the same order, =start_a_sitting=, for a runner that prefers single tools.
+
+** When a store does not answer
+
+A sitting reads four stores:
+
+- the tracker, which holds the tickets
+- the deed store, which holds a record of what each piece of work produced
+- the claim graph, which holds who works on which ticket now
+- the pack, which holds the memories
+
+The tracker and the deed store have to answer.
+When one of them does not, the sitting claims nothing, and the refusal names =ljos doctor=, or =ljos onboard= when the machine has no deed store yet.
+
+The sitting goes on without the other two:
+
+- When the claim graph does not answer, the claim is saved in the tracker and there is nothing to run again.
+- When the pack does not answer, the memories are ranked by words, and one line on stderr says so: =Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`.= The line can also say =starting=, =warming up= or =not running=.
+
+The /encoder/ is the program that matches memories by meaning.
+Without it, the sitting prints =matched by words (encoder not installed)=.
+The search waits at most fifteen seconds when the encoder has to load first, and about a second otherwise.
+
+** When the claim is refused
+
+A claim refused as =busy= names the ticket you still hold.
+=ljos complete= completes that one, and =ljos release= hands it back.
+
+** Claims that went quiet
+
+A claim goes quiet when nobody writes a note, cites a deed or finishes for a while.
+A sitting sorts such claims into three groups and puts the counts on one line, such as =handed back 2 quiet claims; kept 1 still running; 35 quiet claims are still yours (ljos release --stale)=:
+
+- handed back: quiet for longer than =LJOS_LEASE_SECS= (900 seconds, and 0 turns this off), and the conversation that held them is gone
+- kept: quiet for as long, and the conversation still runs
+- still yours: claims of this seat with no note, deed or finish for a day
+
+=--verbose= prints a line for each claim.
+
+A claim untouched for longer than =LJOS_STALE_DAYS= (7) is left out of these counts.
+Those claims have a line of their own, =N claims untouched for 7+ days: ljos claims --stale=.
+
+| command | what it does |
+|---|---|
+| =ljos claims --mine= | lists this seat's claims with no note, deed or finish for a day |
+| =ljos claims --stale= | lists the claims untouched for =LJOS_STALE_DAYS=, oldest first |
+| =ljos release --stale= | hands back this seat's claims that are quiet for longer than =LJOS_LEASE_SECS= and whose conversation is not running |
+| =ljos release --stale --dry-run= | prints the count and changes nothing |
+| =ljos release --stale --days N= | lists the claims untouched for =N= days and changes nothing |
+| =ljos release --stale --days N --yes= | hands those claims back |
+
+A ticket whose claim is handed back stays open.
+
+** Which memories count as about the ticket
+
+A sitting shows a memory when it is about the ticket.
+This rule holds for the due section, the timeline and the list of what the seat remembers, and also for the word matches it falls back to when the pack does not answer.
+
+A memory filed on this ticket is always about it.
+Any other memory has to share words with the ticket, and a lesson filed on another ticket of the same project does too.
+
+The words that count are those of the title, the text and the history of the ticket, without these:
+
+- weak words, such as review and order, from the English list that lesson search uses
+- the words =ljos=, =seat=, =sitting=, =note= and =ticket=
+- the project name
+- the text of a =playbook:= note
+
+The score of a memory is the share of those words that it contains, times its weight.
+The score has to reach 0.34:
+
+| memory | weight | share it needs |
+|---|---|---|
+| a lesson or rule of this seat | 1.15 | about 30 percent |
+| most others | 1 | 34 percent |
+| a working note of another seat | 0.45 | about 76 percent |
+
+A working note, of this seat or another, also loses half its weight every 7 days.
+
+Four more rules decide the close cases:
+
+- An identifier in the title, such as =review_order=, lets in a lesson that contains it.
+- When the title has only weak words and the text has strong ones, the strong words count. A lesson that shares only the weak title stays out.
+- When title, text and history have no strong word at all, the weak words count after all.
+- A memory stays out when it names another ticket of the project and not this one. On ticket =café-1-lk1e=, that is =On café-1-wxyz the damper needs oil.=
+
+A word is a run of letters and digits in any script, or several such runs joined by a hyphen or an underscore.
+Every other character ends it.
+So =sha-2= counts in =sha-2.txt=, =sha-2:8080=, =sha-2@example.com= and =https://example.com/sha-2/issues=, and =école-2= stays as it is written.
+Read that way, =école-2= is not a ticket of project =cole=.
+
+To find the project name, a sitting splits each word at hyphens, underscores and changes of case, and compares the parts in lower case:
+
+- On project =oak-tree=, the words =oak-tree=, =OAK_TREE= and =OakTree= are the project name. So is =a-b= on project =a-b=.
+- A word with any other part still counts, such as =sha-2= on project =sha-1= or =oak_2= on project =oak=.
+- The project name comes out first and the weak words after it, so =Review the kiln= on project =kiln= has review as its only word.
+
+** Choose a playbook
+
+A /playbook/ is a recipe for one kind of work.
+The sitting prints it before recall, and keeps its name on the ticket as a =playbook:= note until finish or release.
+There are six: =sit=, =arena=, =land=, =company-panel=, =overnight= and =feature=.
+
+The sitting takes the first of these that exists:
+
+- the name after =--playbook=
+- the name already on the ticket
+- =company-panel=, when the ticket is a decision
+- the workflow of the ticket, when it is the parent of one
+- a name that stands in the title, except =feature=
+- =sit=
+
+=ljos panel= refuses a ticket that has no playbook yet.
+
+** Write a note, and end the sitting
+
+=ljos note "TEXT"= writes on the open ticket.
+=ljos finish --lesson "..."= stores the lesson and ends the sitting.
+With no ticket open, each exits 1 and names =ljos sitting ISSUE=.
 
 #+begin_src console
 $ ljos finish proj-1a2b --lesson "CombMNZ held on turns. RRF lost two points." --outcome ship
@@ -92,11 +236,40 @@ Learned. 6 trust rows rewritten. ... persona anchors moved. The outcome is kept:
 sitting ended; ticket proj-1a2b is still open
 #+end_src
 
+** Close the ticket
+
+What =ljos finish= does to the ticket depends on its kind:
+
+- An item of a plan is ticked off, and the claim on its parent stays.
+- The recorded sign-off step of a workflow stays =TODO= until its checks pass.
+- The claim on any other ticket is handed back, and the ticket stays open. =ljos finish ID --close= closes it. Over MCP that is =ljos_finish= with =close: true=.
+
+The ticket closes when all of these hold, and a refusal writes nothing:
+
+- No child ticket is open.
+- Regular work cites a deed that =deedar= can verify. The refusal names =deedar create= and =ljos deed=.
+- A decision, or a ticket with a quorum of two or more, has a consensus. The refusal names =ljos vote= and =ljos consensus=.
+- No ballot is split, blocking or unreadable.
+- The parent of a workflow has passed its panel, see [[file:howto-workflow.org][Run a recurring release as a workflow]].
+
+One holder may close regular work with no votes, or with too few.
+That ticket gets the tag =double_check=.
+=ljos audit --sample PROJECT --round 1= checks one of these tickets, and a higher round checks the next one.
+
+Work can also end in two other ways:
+
+- =ljos finish ID --status cancelled --close= closes the ticket as =CANCELLED=, when no child is open and the ballots are not split.
+- =ljos finish ID --status failed= hands the claim back and leaves the ticket open, with =--close= as well.
+
+After a plain =ljos finish= the conversation holds no ticket, so close it by its id.
+=ljos finish --close= without an id then says =no open sitting, so run `ljos finish ID --close` with the id of the ticket to close.=
+
 * Memories, a no vote, and a child
 
-A seat remembers with no sitting open. =--as NAME= stores the lesson in
-the set =persona-NAME=. Define each persona first with =ljos persona= before calling =ljos brief=. Each persona's brief then carries that persona's
-lesson, and the lists are not the same.
+A seat can remember something with no sitting open.
+=--as NAME= stores the lesson for the persona =NAME=, in the set =persona-NAME=.
+The brief of a persona carries its own lessons, so the two briefs in this example differ.
+Define each persona with =ljos persona= before you call =ljos brief=.
 
 #+begin_src console
 $ ljos remember --as release-engineer "Cut a release only after the changelog names the search index."
@@ -115,9 +288,9 @@ What you remembered yourself:
 - [lesson, from an agent, today] A newcomer looks for the search index in the notes.
 #+end_src
 
-A no vote has to name an open child. =ljos file --parent= links it in the
-tracker. The parent stays open while that child is open. After the child
-is closed, withdraw the no ballot and vote again, then =ljos consensus=.
+A no vote has to name an open child ticket, the work that would change the vote.
+=ljos file --parent= files that child, and the parent stays open while the child is open.
+After the child is closed, withdraw the no ballot, vote again, and run =ljos consensus=.
 
 #+begin_src console
 $ ljos vote demo-0gmm --against "the notes omit the index" --used none --as perf-reviewer
@@ -139,14 +312,23 @@ no ballot linked to child demo-1zcv. demo-0gmm stays open while demo-1zcv is ope
 
 * Hold a done claim beside a red test
 
-=Stop= also blocks one turn, with no model in the loop, when the
-conversation has no issue and the turn used tools without touching
-the seat. The agent is told to file an issue and sit. The next stop of
-that same turn goes through.
+When an agent is about to end its turn, the =Stop= hook can hold it for one more round.
+The agent gets the reason, and the next stop of the same turn goes through, so it cannot loop.
 
-With Jev on, the =Stop= and =SubagentStop= hooks audit the turn once
-before the agent stops. The audit reads four parts of the turn, bounded
-to a few thousand tokens:
+** Checks that need no model
+
+The hook holds a turn for one of these reasons:
+
+- The runner says that its usage limit is reached. The agent is told to write down what is done and what is left.
+- The person asked for a choice, with words such as "which is right" or "what do we think", and the turn cast no ballot. The agent is told to seat a panel first.
+- The conversation has no ticket, and the turn used tools without touching the seat. The agent is told to file a ticket and sit. This check needs ~LJOS_TRACK_WORK=on~.
+- Mail marked =interrupt= is unread.
+
+** The audit of a turn
+
+Jev is a hosted model that answers a question with a probability, and [[file:howto-judge.org][Put the judgments to a model]] says how to turn it on.
+With Jev on, the =Stop= and =SubagentStop= hooks have it audit the turn once before the agent stops.
+The audit reads four parts of the turn, bounded to a few thousand tokens:
 
 - the person's last request
 - the shell commands the turn ran since that request
@@ -155,14 +337,16 @@ to a few thousand tokens:
 
 Jev answers three questions about it:
 
-| question | blocks the stop at |
-|---|---|
-| =claims_complete= | 0.9 or above, with =tests_green= 0.1 or under and a test run in the turn |
-| =tests_green= | (with the above) |
-| =deferral= | 0.9 or above |
+- =claims_complete=: does the final message say that the work is done?
+- =tests_green=: does the latest test output pass?
+- =deferral=: does the final message put asked work off, and name nothing that blocks it?
 
-Whether a test ran is decided in code, from the command line. A held
-agent gets the reason and one more round; its second attempt to stop is
-never audited, so it cannot loop. A final message under 80 characters is
-not sent. The cuts sit in =jev.rs= beside the questions. A stop costs
-about 3,000 input tokens, or $0.00013.
+The hook holds the turn in two cases:
+
+- A test ran in the turn, =claims_complete= is 0.9 or above, and =tests_green= is 0.1 or under.
+- =deferral= is 0.9 or above.
+
+The hook itself decides whether a test ran, from the command lines.
+It sends no final message under 80 characters.
+The limits are constants beside the questions in =jev.rs=.
+One stop costs about 3,000 input tokens, or $0.00013.
