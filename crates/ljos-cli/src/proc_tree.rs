@@ -1847,8 +1847,34 @@ fn mark_broken() {
             clippy::disallowed_methods,
             reason = "opens a path that is not a git hook"
         )]
-        let _ = options.open(dir.join("tool-calls.broken"));
+        // An empty sentinel counts at every boot, so a write that stops here
+        // refuses too much and never too little.
+        if let Ok(mut sentinel) = options.open(dir.join("tool-calls.broken")) {
+            let _ = std::io::Write::write_all(&mut sentinel, boot().as_bytes());
+        }
     }
+}
+
+/// Whether `dir` holds the sentinel [`mark_broken`] leaves, written since
+/// this machine was started.
+fn marked_broken(dir: &Path) -> bool {
+    match std::fs::read_to_string(dir.join("tool-calls.broken")) {
+        Ok(at) => at.is_empty() || at == boot(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What stands between the cgroup text of a row and the boot the row is of.
+/// The kernel starts each of its own lines with a number.
+const BOOT_LINE: &str = "\nboot:";
+
+/// The cgroup text a row keeps, with the boot the row is of.
+///
+/// A row names processes by pid and by clock ticks after the boot. The copy
+/// of the record under the home directory outlives a restart, and then the
+/// same numbers name other processes.
+fn with_boot(cgroup: &str, boot: &str) -> String {
+    format!("{cgroup}{BOOT_LINE}{boot}")
 }
 
 /// A tool-call record longer than this is cut to its [`first_calls`].
@@ -1867,14 +1893,17 @@ fn call_key(row: &str) -> Option<((&str, &str), u64)> {
 /// [`confirm_runner_at`] uses a watermark only to refuse what is not older
 /// than it, so of rows that are otherwise equal the one with the earliest
 /// watermark refuses all that the others would. `None` for a corrupt
-/// record: it stays as it is, and its readers keep refusing.
+/// record: it stays as it is, and its readers keep refusing. A row of
+/// another boot goes.
 fn first_calls(text: &str) -> Option<String> {
     use std::collections::hash_map::{Entry, HashMap};
 
-    parse_marks(text).ok()?;
     let mut seen = HashMap::new();
     let mut rows: Vec<(u64, &str)> = Vec::new();
     for row in text.lines() {
+        if parse_marks(row).ok()?.is_empty() {
+            continue;
+        }
         let (key, at) = call_key(row)?;
         match seen.entry(key) {
             Entry::Vacant(slot) => {
@@ -1916,9 +1945,7 @@ fn tool_marks() -> Result<Vec<ToolMark>, String> {
     let mut broken = false;
     let mut texts = Vec::new();
     for dir in &dirs {
-        if dir.join("tool-calls.broken").exists() {
-            broken = true;
-        }
+        broken |= marked_broken(dir);
         match std::fs::read_to_string(dir.join("tool-calls")) {
             Ok(text) => texts.push(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1950,6 +1977,8 @@ fn tool_marks() -> Result<Vec<ToolMark>, String> {
     Ok(marks)
 }
 
+/// The tool calls of this boot in the record `text`. A row that does not name
+/// its boot is taken for one of them.
 fn parse_marks(text: &str) -> Result<Vec<ToolMark>, String> {
     let mut marks = Vec::new();
     for line in text.lines() {
@@ -1970,6 +1999,10 @@ fn parse_marks(text: &str) -> Result<Vec<ToolMark>, String> {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or("the tool-call record has a bad cgroup, so nothing is kept as the person's")?;
+        let (cgroup, at_boot) = match cgroup.rsplit_once(BOOT_LINE) {
+            Some((cgroup, at)) => (cgroup.to_string(), at == boot()),
+            None => (cgroup, true),
+        };
         let narrow = |value: u64, label: &str| -> Result<u32, String> {
             u32::try_from(value).map_err(|_| {
                 format!(
@@ -1977,7 +2010,7 @@ fn parse_marks(text: &str) -> Result<Vec<ToolMark>, String> {
                 )
             })
         };
-        marks.push(ToolMark {
+        let mark = ToolMark {
             sid: narrow(number(1, "session")?, "session")?,
             at: number(2, "start")?,
             runner_pid: narrow(number(3, "runner")?, "runner")?,
@@ -1985,7 +2018,10 @@ fn parse_marks(text: &str) -> Result<Vec<ToolMark>, String> {
             shell_pid: narrow(number(5, "shell")?, "shell")?,
             shell_start: number(6, "shell start")?,
             cgroup,
-        });
+        };
+        if at_boot {
+            marks.push(mark);
+        }
     }
     Ok(marks)
 }
@@ -2017,14 +2053,14 @@ pub fn note_tool_call(runner: &Proc) -> Result<(), String> {
         }
     };
     // sid, watermark, runner pid and start, tool shell pid and start
-    // (unset when the shell does not exist yet), cgroup text as hex.
+    // (unset when the shell does not exist yet), cgroup text and boot as hex.
     // One line stays under PIPE_BUF so the append is one write.
     let line = format!(
         "1\t{}\t{at}\t{}\t{}\t0\t0\t{}\n",
         here.sid,
         runner.pid,
         runner.start,
-        hex::encode(here.cgroup.as_bytes())
+        hex::encode(with_boot(&here.cgroup, boot()))
     );
     if line.len() > 4096 {
         mark_broken();
@@ -3765,6 +3801,52 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, corrupt + &row(6, 9));
         assert!(parse_marks(&text).is_err());
+    }
+
+    /// After a restart the numbers in an older row name other processes. Such
+    /// a row refuses nobody and goes with the next cut, and a sentinel of
+    /// another boot does not say that this one lost a record.
+    #[test]
+    fn a_record_of_another_boot_refuses_nobody() {
+        let _env_read = crate::test_env_read_lock();
+        let _guard = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: `test_env_lock` puts HOME back when it drops.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let runner = Proc {
+            pid: 999_999,
+            start: 20,
+            comm: "claude".into(),
+        };
+        let here = Here {
+            sid: 5,
+            cgroup: "0::/\n".into(),
+        };
+        let row = |cgroup: &str| format!("1\t5\t9\t7\t3\t0\t0\t{}\n", hex::encode(cgroup));
+        let refused = |record: &str| {
+            confirm_runner_at(&runner, &here, &parse_marks(record).unwrap(), &[]).is_err()
+        };
+        let this = row(&with_boot(&here.cgroup, boot()));
+        let other = row(&with_boot(&here.cgroup, "0123456789ab"));
+        assert!(refused(&this));
+        assert!(refused(&row(&here.cgroup)), "it does not name its boot");
+        assert!(!refused(&other));
+        assert!(refused(&(other.clone() + &this)));
+        assert_eq!(first_calls(&(other.clone() + &this)).unwrap(), this);
+
+        for (sentinel, counts) in [("0123456789ab", false), (boot(), true), ("", true)] {
+            for dir in record_dirs() {
+                assert!(mkdir_private(&dir));
+                crate::write_file(dir.join("tool-calls.broken"), sentinel).unwrap();
+            }
+            assert_eq!(tool_marks().is_err(), counts, "{sentinel:?}");
+        }
+        for dir in record_dirs() {
+            crate::write_file(dir.join("tool-calls"), &other).unwrap();
+        }
+        assert!(tool_marks().unwrap().is_empty());
+        note_tool_call(&Proc { pid: 1, ..runner }).unwrap();
+        assert_eq!(tool_marks().unwrap().len(), record_dirs().len());
     }
 
     /// The hook writes the tool-call record under the `XDG_RUNTIME_DIR` it
