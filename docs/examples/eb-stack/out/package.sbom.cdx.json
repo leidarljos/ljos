@@ -1,0 +1,14 @@
+{
+  "components": [],
+  "dependencies": [
+    {
+      "ref": "pkg:generic/eOn@2.17.10",
+      "dependsOn": ["pkg:generic/CMake@==4.2.1", "pkg:generic/Eigen@==5.0.0"]
+    },
+    {
+      "ref": "pkg:generic/Eigen@==5.0.0",
+      "dependsOn": ["pkg:generic/CMake@==4.2.1"]
+    },
+    {"ref": "pkg:generic/CMake@==4.2.1"}
+  ]
+}
