@@ -83,6 +83,9 @@ Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a wri
 =ljos onboard --harness json= prints the JSON alone and leaves those stores unchanged.
 Paste it where the runner keeps its MCP servers.
 
+Each window that uses such an entry starts a server of its own.
+[[file:howto-shared-server.org][Run one server for every window]] sets up one server for all of them.
+
 The server stays up when =packsetd= restarts and while the client is quiet.
 A line that is not JSON, an unknown method, a missing tracker, a missing seat, or a busy pack is one line and names the command that fixes it.
 =ljos_show= reads a ticket the way =ljos show= does.
