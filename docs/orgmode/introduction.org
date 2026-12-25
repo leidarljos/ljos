@@ -21,7 +21,7 @@ Each store is a file a person can open.
 * Measured
 
 Each number in the table comes from a file in this repository or in =packset=, the memory program =ljos= drives.
-Each file names the machine, the method and the commands that reproduce it.
+Each file names the machine, the method and the commands that repeat the run.
 
 | What | Result | Source |
 |---+---+---|
@@ -29,7 +29,7 @@ Each file names the machine, the method and the commands that reproduce it.
 | Prompt hook, 10,000 live lessons, warm median | 196.3 ms before, 139.1 ms after, with the same output (=prompt-hook.rows-10000=) | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
 | Prompt hook, 10,000 live lessons, cold median (=prompt-hook.scale-10000=) | 958.4 ms before, 456.4 ms after | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
 | Prompt hook, 1,000 live lessons, warm median (=prompt-hook.scale-1000=) | 89.2 ms before, 36.9 ms after | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
-| Prompt hook on a seat of about 2,500 atoms | 970 ms and 27 pack requests (0.35.1); 247 to 303 ms (0.35.9) and 8 requests (0.35.6) | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
+| Prompt hook on a seat of about 2,500 atoms | 970 ms and 27 pack requests (0.35.1); 370 to 480 ms and 8 requests (0.35.6); 247 to 303 ms (0.35.9) | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
 | =ljos doctor=, warm | 9.0 s (0.35.1); 0.79 to 0.82 s (0.35.7) | [[https://github.com/leidarljos/ljos/blob/develop/measurements/hook-latency.txt][hook-latency.txt]] |
 | Duplicate lessons, 78 duplicate pairs and 186 near-topic pairs | 0 near-topic pairs merged (precision 1.00), 12 duplicates found (recall 0.15); the pack's own rewrite test: precision 0.30, recall 0.12 | [[https://github.com/leidarljos/ljos/blob/develop/measurements/lesson-duplicates.txt][lesson-duplicates.txt]] |
 | Recall by ticket tags, 6 tickets, 48 runs a build | labelled memories shown: median 0 before, 5 after; wall median 99.1 ms before, 99.5 ms after | [[https://github.com/leidarljos/ljos/blob/develop/measurements/recall-tags.txt][recall-tags.txt]] |
@@ -41,7 +41,7 @@ Each file names the machine, the method and the commands that reproduce it.
 How to read the rows:
 
 - /Warm/ is a home where the hook has run before, and /cold/ is a fresh one.
-- An /atom/ is one stored memory.
+- An /atom/ is one stored memory. The =packset= rows call it a claim.
 - =hit@5= is the share of questions with at least one evidence session among the first five results. =recall@5= is the average share of the evidence sessions found there.
 - The LongMemEval_S rows score retrieval: whether the sessions that hold the evidence come back near the top. They are not answer accuracy, and they do not measure the same thing as a question-answering score.
 - The before and after columns compare two =ljos= builds on the same machine and the same input.
@@ -50,5 +50,5 @@ How to read the rows:
 * What it does not do
 
 - It does not read a conversation to find facts nobody said to remember. [[https://docs.mem0.ai/core-concepts/memory-operations/add][Mem0]] sends what it ingests through a model to do that, and so does [[https://github.com/getzep/graphiti][Graphiti]], the graph framework inside Zep.
-- It is not a sandbox. The command check warns and the command runs.
+- It is not a sandbox. The command check warns about a risky command, and the command still runs.
 - It does not host anything. Sync goes through a git remote you own.
