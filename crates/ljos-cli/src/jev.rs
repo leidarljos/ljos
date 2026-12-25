@@ -1528,6 +1528,43 @@ mod tests {
     }
 
     #[test]
+    fn a_no_is_clear_only_when_it_is_as_sure_as_a_yes() {
+        let _env_read = crate::test_env_read_lock();
+        let (yes, no, open) = (Some(true), Some(false), None);
+        for (cue_at, answers) in [
+            (
+                0.5,
+                [(1.0, yes), (0.51, yes), (0.5, open), (0.49, no), (0.0, no)],
+            ),
+            (
+                0.8,
+                [
+                    (0.8, yes),
+                    (0.79, open),
+                    (0.5, open),
+                    (0.21, open),
+                    (0.2, no),
+                ],
+            ),
+            (
+                0.3,
+                [(0.4, yes), (0.3, yes), (0.5, open), (0.29, no), (0.0, no)],
+            ),
+        ] {
+            for (p, verdict) in answers {
+                let noul = serde_json::json!({ "noul": p });
+                let body = serde_json::json!({"answers": {"correction": noul, "choice": noul}});
+                let judged = Judgment {
+                    cue_at,
+                    ..parse(&body, 0).unwrap()
+                };
+                assert_eq!(judged.corrects(), verdict, "{p} at a cut of {cue_at}");
+                assert_eq!(judged.puts_a_choice(), verdict, "{p} at a cut of {cue_at}");
+            }
+        }
+    }
+
+    #[test]
     fn jev_is_off_without_a_file_and_off_when_the_file_says_so() {
         let _env_read = crate::test_env_read_lock();
         let _lock = env_lock();
