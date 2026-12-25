@@ -4,9 +4,9 @@
 
 * Write to another seat
 
-Seats on one pack write to each other as pack atoms. =ljos sync= carries
-those atoms in the sealed log, so a seat on another machine sees them
-after a sync.
+A /seat/ is the name one agent works under, and seats that share a pack can write to each other.
+Each message is a row in the pack, the seat's memory store.
+=ljos sync= carries these rows in the sealed log, so a seat on another machine sees them after a sync.
 
 # BEGIN ljos-sample mail-write
 # END ljos-sample mail-write
@@ -14,45 +14,60 @@ after a sync.
 The third and the fourth line are what =bob= runs in a session of its own.
 The last one shows the sender that =bob= has read the message, and the answer.
 
-=ljos send SEAT TEXT= writes to one seat. =ljos send --group NAME TEXT=
-writes to the other members. A conversation of a runner is a seat with
-its own mail, such as =cursor-nrfrlk4f2u=. =ljos seat= prints that name,
-and a tool call passes it as =seat=. One =ljos-mcp= can serve them all:
-each reads the letters to its own name and no others, also where the
-tracker lists =cursor= as a seat. =--interrupt= puts the message ahead of the
-others on the next prompt. =--issue ID= threads it on that vissue issue,
-and a reply keeps the issue. =ljos inbox= lists what this seat has not
-read, and writes a receipt for each unread message it shows. A pack that does not answer before the command writes is an error that says nothing was written, so the command can run again. A message whose post fails after it went out prints =send: POST /v1/atoms failed= (=reply:= for a reply) and does not say whether it was kept. =ljos inbox --sync= fetches the tracker first, so its line says the pack did not answer after the tracker fetch and does not say nothing was written. A writer that refuses this seat's token prints the =PACKSET_PORT= command to run instead of saying the pack did not answer. A pack that runs out of time prints =pack busy, try again= and exits 75.
-A writer that refuses kind =message= is an error too: the command exits
-non-zero, names packset 0.13.0, and does not print an empty inbox.
-=ljos send= names the packset version that keeps mail. =ljos read ID=
-writes one receipt. =ljos reply ID TEXT= writes back to the sender.
-Sending to a seat the pack has not seen exits non-zero and prints =recipient-unseen= with that seat's name; pass =--new-seat= only when the recipient has not started yet.
+| Command | What it does |
+|---+---|
+| =ljos send SEAT TEXT= | writes to one seat |
+| =ljos send --group NAME TEXT= | writes to the other members of a group |
+| =ljos inbox= | lists what this seat has not read, and marks each message it shows as read |
+| =ljos inbox --all= | also lists what it has read |
+| =ljos read ID= | marks one message as read |
+| =ljos reply ID TEXT= | writes back to the sender |
 
-=ljos hook --prompt= shows unread mail at the start of the next prompt,
-at most eight messages and interrupts first, and writes one receipt for
-each message it shows. The rest stay unread. The receipt atom's text is
-four lines, =read ID=, =by SEAT=, =at STAMP= and =msg ID=. The sender's
-next inbox prints that receipt once, as the message id, the reader and
-the stamp, and a second prompt writes nothing. Shown there is read.
-A shell writes the receipt before the hook exits. The editor harness holds the note
-on the prompt and writes the receipt when it is delivered: =postToolUse=
-puts the note in =additional_context=, and a turn with no tool puts it
-in =followup_message= on =Stop=.
-A shell seat has no hook, so it polls =ljos inbox= and reads with
-=ljos read=.
+- =--interrupt= puts a message ahead of the others on the next prompt.
+- =--issue ID= ties a message to that ticket, and a reply keeps it.
+- A seat that has never stored anything in the pack is refused: =ljos send= exits non-zero and prints =recipient-unseen= with the seat's name. Pass =--new-seat= only when the recipient has not started yet.
+
+A conversation of a runner is a seat with mail of its own, such as =cursor-nrfrlk4f2u=.
+=ljos seat= prints that name, and a tool call passes it as =seat=.
+One =ljos-mcp= can serve them all: each conversation reads the letters to its own name and no others, also where the tracker lists =cursor= as a seat.
+
+** When a message counts as read
+
+To show a message is to read it.
+The seat then writes a /receipt/, and the sender's next inbox prints it once, with the message id, the reader and the time.
+A receipt has four lines in the pack: =read ID=, =by SEAT=, =at STAMP= and =msg ID=.
+
+=ljos hook --prompt= shows unread mail at the start of the next prompt: at most eight messages, interrupts first.
+It writes one receipt for each message it shows, and the rest stay unread.
+A second prompt does not write a receipt again.
+
+- In a shell, the receipt is written before the hook exits.
+- Cursor holds the mail at the prompt and hands it over later: =postToolUse= puts it in =additional_context=, and a turn without a tool puts it in =followup_message= on =Stop=. The receipt is written then.
+- A seat that is only a shell has no hook, so it has to run =ljos inbox= itself from time to time.
+
+** When the pack does not answer
+
+| What the command prints | What it means |
+|---+---|
+| that nothing was written | the pack did not answer before the command wrote, so run it again |
+| =send: POST /v1/atoms failed=, or =reply:= for a reply | the write failed after it was sent, and the pack may have kept the message or not |
+| that the pack did not answer after the tracker fetch | =ljos inbox --sync= fetched the tracker first, and then the pack did not answer |
+| the =PACKSET_PORT= command to run | the pack runs and refuses the token of this seat |
+| =pack busy, try again= | the pack ran out of time, and the command exits 75 |
+| that mail needs =packset= 0.13.0 | the pack is too old to keep mail, and the command exits non-zero, also for =ljos inbox= |
 
 * Wake a seat when mail reaches it
 
 Mail waits until the recipient's next prompt, and an idle agent has no next prompt.
-A seat names how to wake it, and =ljos send= starts that wake after the message is written.
-The sender does not wait on it and needs to know nothing about the recipient's runner.
-The smallest wake writes the mail to a file, and =--fire= runs it once, so you see that it works before a message depends on it:
+So a seat can name a way to wake it, and =ljos send= starts that wake after the message is written.
+The sender does not wait for it, and needs to know nothing about the recipient's runner.
+The smallest wake writes the mail to a file.
+=--fire= runs it once, so you see that it works before a message depends on it:
 
 # BEGIN ljos-sample mail-wake
 # END ljos-sample mail-wake
 
-A wake that resumes a session of a runner is a command too, and a wake can also be a webhook:
+A wake can also resume a session of a runner, or call a webhook:
 
 #+begin_src console
 $ LJOS_SEAT=seat-a ljos wake --timeout 1800 --command 'cd ~/src/app && flock -n /tmp/seat-a.lock runner -p --resume SESSION "Read your ljos mail and act on it."'
@@ -61,27 +76,52 @@ $ LJOS_SEAT=seat-c ljos wake --timeout 1800 --command 'cd ~/src/app && agent -p 
 $ LJOS_SEAT=example-host ljos wake --webhook https://example.invalid/webhook/ID --key-file ~/.config/ljos/example-host.key
 #+end_src
 
-A command runs under =sh -c= with =LJOS_SEAT= set to the recipient, so =ljos inbox= in it reads the right mail.
-With a prefix wake, =LJOS_SEAT= is still the run seat that matched the prefix.
-=LJOS_WAKE_FROM=, =LJOS_WAKE_MSG=, =LJOS_WAKE_ISSUE= and =LJOS_WAKE_INTERRUPT= name the message, so a wake can ignore plain mail and act only on an interrupt.
-policyd reads the command when it is set and again on every run.
-A rule that fires is a warning line in the reply and in =wake.log=, and the command still runs.
-A command under =block-on-warning= warns with that label. It does not block, and the command runs.
-A command is stopped after 30 seconds; =--timeout S= changes that, and an agent run such as a resume command needs a longer one.
-Two sends close together start two wakes, so a wake that resumes a session holds a lock (=flock -n=) and leaves a running session to its =Stop= hook.
+** A wake that runs a command
 
-A webhook gets the envelope as JSON: the seat, the sender, the message id, the issue, the interrupt flag, and =via= when a prefix matched.
-The body stays in the pack, and the woken agent reads it with =ljos inbox=.
-The key is read from =--key-file= or the variable =--key-env= names, and never written to =wake.toml=.
-A key is a prefix only when it ends in one trailing =-= after a non-empty stem; names such as =-=, =--= and =a--= are exact names.
-An agent host with webhook routines wakes this way: make a routine with a webhook trigger, copy its URL and sender key from the routine's panel, and save the key in a file only you can read.
+- The command runs under =sh -c= with =LJOS_SEAT= set to the recipient, so =ljos inbox= in it reads the right mail.
+- =LJOS_WAKE_FROM=, =LJOS_WAKE_MSG=, =LJOS_WAKE_ISSUE= and =LJOS_WAKE_INTERRUPT= describe the message, so a wake can ignore plain mail and act only on an interrupt.
+- The command is stopped after 30 seconds. =--timeout S= changes that, and a command that resumes an agent needs more time.
+- Two messages close together start two wakes. So a wake that resumes a session takes a lock with =flock -n=, and leaves a session that is running to its =Stop= hook.
 
-A wake that fails or runs past its timeout is a line in =~/.local/state/ljos/mail/wake.log=, and the message is still in the pack.
+The command check reads the command when you set it, and again on every run.
+A rule that matches is a warning line in the reply and in =wake.log=, and the command still runs, with =block-on-warning= as well.
+Only the two rules that stop a command in an agent's shell stop a wake too: [[file:howto-command-check.org][Read the command check]] names them.
+
+** A wake that calls a webhook
+
+The address has to start with =https=, or with =http= when it is on this machine.
+A webhook gets a JSON object with the seat, the sender, the message id, the ticket and the interrupt flag.
+The text of the message stays in the pack, and the agent that wakes reads it with =ljos inbox=.
+The key comes from the file =--key-file=, or from the variable that =--key-env= names, and is never written to =wake.toml=.
+
+Some agent hosts start a routine from a webhook.
+Make a routine with a webhook trigger, copy its URL and its sender key from the routine's panel, and save the key in a file that nobody else can read.
+
+** One wake for many seats
+
+A seat name that ends in =-= is a prefix: =ljos wake cursor- --command '...'= wakes every longer seat that starts with =cursor-=.
+A seat with a wake of its own uses that one, and otherwise the longest prefix counts.
+=LJOS_SEAT= is still the full name of the seat, and the JSON for a webhook has the prefix as =via=.
+A name is a prefix only when something stands before one single =-= at the end, so =-=, =--= and =a--= are ordinary names.
+
+** A seat on another machine
+
+The message has to reach the other machine first.
+So when =ljos= pushes the tracker, the wake pushes the sealed log before it runs the command or calls the webhook.
+=LJOS_WAKE_COMMIT=, or =commit= in the JSON of a webhook, is the commit that holds the message.
+=ljos inbox --sync= on the other machine fetches that commit, imports the sealed logs and lists the mail.
+A push that is refused is a line in =wake.log=, and the wake runs all the same.
+
+** When a wake fails
+
+A wake that fails or runs out of time is a line in =~/.local/state/ljos/mail/wake.log=, and the message is still in the pack.
 =ljos wake SEAT --fire= runs the wake now and prints what happened.
-A command that fails includes its own output in the error.
+When a command fails, the error includes what it printed.
+
+** A session that is still working
 
 A session that is still working needs no wake.
 When it is about to stop, its =Stop= hook holds the turn once for unread interrupt mail.
-The terminal, command and build harnesses get =decision: block= with the mail as the reason, and the editor harness gets a =followup_message=.
-Each letter is receipted once it is delivered, so the next stop is not held for it again.
-Plain mail waits for the next prompt or the wake.
+Claude Code, Codex and Grok Build get =decision: block= with the mail as the reason, and Cursor gets a =followup_message=.
+Each message gets its receipt once it has been shown, so it does not hold the next stop.
+Plain mail waits for the next prompt or for the wake.
