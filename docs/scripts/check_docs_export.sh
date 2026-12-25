@@ -69,7 +69,7 @@ trap cleanup EXIT
 
 git -C "$ROOT" worktree add --detach "$wt" HEAD >/dev/null
 git -C "$ROOT" worktree add --detach "$base_wt" "$compare_base" >/dev/null
-PYTHONPATH=docs/scripts python3 -m unittest docs/scripts/test_check_export_sync.py docs/scripts/test_finish_export.py docs/scripts/test_gen_samples.py
+PYTHONPATH=docs/scripts python3 -m unittest docs/scripts/test_check_export_sync.py docs/scripts/test_finish_export.py docs/scripts/test_gen_samples.py docs/scripts/test_run_scenes.py
 cd "$wt"
 
 export PYTHONDONTWRITEBYTECODE=1

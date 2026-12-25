@@ -131,6 +131,13 @@ The repository's =ljos.toml=, =LJOS_CONFIG= and =.ljos/gates.toml= only add bran
 consensus_branches = ["main", "release"]
 #+end_src
 
+In a session of a runner, =ljos policy= then answers a push onto =release= like this:
+
+# BEGIN ljos-sample push-branches
+# END ljos-sample push-branches
+
+In your own terminal it prints no warning, because the check leaves a person's push alone.
+
 Everything else that concerns a push is policyd's. An ordinary push of a branch runs, and so does a
 lease push to a feature branch.
 A lease push or a force push onto a protected branch runs too, with the =git-force-push= warning, and the bypass log keeps the label.

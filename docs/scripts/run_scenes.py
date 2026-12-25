@@ -78,12 +78,15 @@ class Names:
     """The names a page uses for ids that differ from run to run.
 
     A ticket is `demo-1`, `demo-2` and so on in the order the run names them.
-    A memory or a message takes the next id of a fixed list.
+    A memory or a message takes the next id of a fixed list, and so does the
+    key a ballot is signed with.
     """
 
     _TICKET = re.compile(r"\bdemo-[a-z0-9]{4}\b")
     _MEMORY = re.compile(r"\b(?:([0-9a-f]{8})[0-9a-f]{24}|(?<=id )([0-9a-f]{8}))\b")
+    _KEY = re.compile(r"(?<=with key )[0-9a-f]{12}(?=…)")
     _MEMORIES = ("a6ae2751", "f8b725a9", "3c91d0e4", "b75f1a28", "0d4e96c3", "92e8b16f")
+    _KEYS = ("1ddea88a415e", "666df4ff7ce8", "67167b2f383e")
     _STANDIN = re.compile(rf"\bdemo-\d{{1,3}}\b|\b(?:{'|'.join(_MEMORIES)})\b")
 
     def __init__(self) -> None:
@@ -105,10 +108,15 @@ class Names:
 
         def memory(found: re.Match[str]) -> str:
             whole, short = found.groups()
-            name = self._name(whole or short, self._next_memory)
+            name = self._name(whole or short, lambda: self._next(self._MEMORIES))
             return f"{name}…" if whole else name
 
-        return self._MEMORY.sub(memory, self._TICKET.sub(ticket, text))
+        def key(found: re.Match[str]) -> str:
+            return self._name(found.group(), lambda: self._next(self._KEYS))
+
+        for pattern, name in ((self._TICKET, ticket), (self._MEMORY, memory), (self._KEY, key)):
+            text = pattern.sub(name, text)
+        return text
 
     def real(self, line: str) -> str:
         """`line` with the real ids in place of the page's names."""
@@ -124,11 +132,12 @@ class Names:
     def _count(self, start: str) -> int:
         return sum(name.startswith(start) for name in self._real)
 
-    def _next_memory(self) -> str:
-        free = [name for name in self._MEMORIES if name not in self._real]
-        if not free:
-            raise SystemExit("run_scenes: a page names more memories than the list has ids")
-        return free[0]
+    def _next(self, names: tuple[str, ...]) -> str:
+        """The first of `names` this page has not used."""
+        for name in names:
+            if name not in self._real:
+                return name
+        raise SystemExit(f"run_scenes: a page needs more names than {', '.join(names)}")
 
 
 def run_page(page: Page, shell: Shell, settle: Callable[[str], str]) -> dict[str, str]:

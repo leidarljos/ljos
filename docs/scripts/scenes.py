@@ -39,6 +39,8 @@ class Page(NamedTuple):
 
 _RELEASE = "docs/examples/workflows/release.org"
 _RELEASE_PAGE = "docs/examples/workflows/release-public.org"
+# Neither ends a sign-off whose steps are open.
+_SIGNOFF = ("ljos consensus demo-10 --quorum 2", "ljos finish demo-10")
 
 
 def _runner(name: str) -> Scene:
@@ -54,6 +56,7 @@ def _runner(name: str) -> Scene:
 PAGES: dict[str, Page] = {
     "getting-started": Page(
         {
+            "first-screen": Scene(("ljos",)),
             "offboard": Scene(
                 ("ljos offboard",),
                 before=("ljos onboard --harness claude",),
@@ -63,20 +66,19 @@ PAGES: dict[str, Page] = {
     ),
     "howto-by-hand": Page(
         {
+            # The page has the lines of `before` in shell blocks of their own.
             "by-hand-tracker": Scene(
-                (
-                    "mkdir -p ~/tracker/Software",
-                    "printf 'prefix = \"Software\"\\n' > ~/tracker/vissue.toml",
-                    "git -C ~/tracker init -q",
-                    "export VISSUE_ROOT=~/tracker",
-                    "ljos doctor --all | grep tickets",
-                )
+                ("ljos doctor --all | grep tickets",),
+                before=(
+                    'mkdir -p "$HOME/tracker/Software"',
+                    "printf 'prefix = \"Software\"\\n' > \"$HOME/tracker/vissue.toml\"",
+                    'git -C "$HOME/tracker" init -q',
+                    'export VISSUE_ROOT="$HOME/tracker"',
+                ),
             ),
             "by-hand-deeds": Scene(
-                (
-                    'mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/deedar/store"',
-                    "ljos doctor --all | grep deeds",
-                )
+                ("ljos doctor --all | grep deeds",),
+                before=('mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/deedar/store"',),
             ),
             "by-hand-check": Scene(
                 (
@@ -90,10 +92,12 @@ PAGES: dict[str, Page] = {
     "howto-command-check": Page(
         {
             "push-branches": Scene(
-                ("ljos doctor --all | grep 'sitting gate'",),
+                ("ljos policy -- git push origin release",),
                 before=(
                     "git init -q .",
                     "printf 'consensus_branches = [\"main\", \"release\"]\\n' > ljos.toml",
+                    # The check judges a runner's push and leaves a person's alone.
+                    "export CLAUDE_CODE_SESSION_ID=0199a1b2-claude-session-one",
                 ),
             ),
         }
@@ -108,8 +112,15 @@ PAGES: dict[str, Page] = {
                 ),
                 before=('ljos file "Bump eOn to foss 2026.1" -p demo',),
             ),
+            "findings": Scene(
+                (
+                    "ljos findings out/campaign.json",
+                    "ljos findings out/campaign.json --remember --issue demo-1",
+                )
+            ),
         },
         files={
+            "out/campaign.json": "docs/examples/eb-stack/out/campaign.json",
             "out/locks/default.lock.json": "docs/examples/eb-stack/out/locks/default.lock.json",
             "out/package.sbom.cdx.json": "docs/examples/eb-stack/out/package.sbom.cdx.json",
         },
@@ -133,7 +144,7 @@ PAGES: dict[str, Page] = {
                     "ljos group ops --add alice --add bob",
                     'ljos send bob "the build is red" --interrupt',
                     "LJOS_SEAT=bob ljos inbox",
-                    'LJOS_SEAT=bob ljos reply a6ae2751 "looking"',
+                    'LJOS_SEAT=bob ljos reply f8b725a9 "looking"',
                     "ljos inbox",
                 ),
                 before=('LJOS_SEAT=bob ljos remember "The build host is quiet at night."',),
@@ -188,7 +199,7 @@ PAGES: dict[str, Page] = {
                 (
                     'ljos persona reviewer --anchor 0.2 --view "Reads for what breaks in production." --about release',
                     'ljos persona reader --anchor 0.8 --view "Reads as a first-time user of the docs." --about docs',
-                    "ljos brief reviewer demo-1",
+                    "ljos brief reviewer demo-1 | head -n 2",
                 ),
                 before=('ljos file "Ship the release docs?" -p demo',),
             ),
@@ -200,14 +211,15 @@ PAGES: dict[str, Page] = {
                     "ljos consensus demo-1",
                 )
             ),
-            "vote-trust": Scene(("ljos trust reviewer reader 0.9 --why deed-postmortem-2026-09",)),
             "vote-settle": Scene(
                 (
                     "ljos-consensus settle --issue demo-1 --susceptibility 0.8"
                     ' --trust \'[["reviewer","reader",0.9]]\'',
                 )
             ),
-        }
+            "vote-trust": Scene(("ljos trust reviewer reader 0.9 --why deed-postmortem-2026-09",)),
+        },
+        programs=("ljos-consensus",),
     ),
     "howto-workflow": Page(
         {
@@ -226,7 +238,10 @@ PAGES: dict[str, Page] = {
                     "ljos block demo-6 --on demo-12",
                 )
             ),
-            "workflow-signoff": Scene(("ljos consensus demo-10 --quorum 2", "ljos finish demo-10")),
+            "workflow-signoff": Scene(
+                _SIGNOFF,
+                refused=_SIGNOFF,
+            ),
             "workflow-revise": Scene(("ljos workflow revise release --from demo-1",)),
             "workflow-render": Scene(
                 (
