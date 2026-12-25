@@ -48068,33 +48068,15 @@ fn graph_holds(issue: &str) -> bool {
 /// conversations of one seat hold two tickets. The files here are how a
 /// later tag of that seat finds the actor an older tag left.
 fn same_seat_holds_on_ticket(node: &str, assignee: &str) -> Vec<(String, Hold)> {
-    let node = node.trim();
     let want = canonical_seat_name(assignee);
-    if node.is_empty() || want.is_empty() {
+    if want.is_empty() {
         return Vec::new();
     }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if !hold_matches_ticket(&entry.path(), node, &graph) {
-            continue;
-        }
-        let Some(hold) = read_hold(actor) else {
-            continue;
-        };
-        if canonical_seat_name(&hold.seat) == want || canonical_seat_name(&hold.assignee) == want {
-            found.push((actor.to_string(), hold));
-        }
-    }
-    found
+    holds_on_ticket(node)
+        .filter(|(_, hold)| {
+            canonical_seat_name(&hold.seat) == want || canonical_seat_name(&hold.assignee) == want
+        })
+        .collect()
 }
 
 /// Same-seat holds whose conversation is gone, or is this process under
@@ -48780,39 +48762,35 @@ pub(crate) fn live_other_hold_on_ticket(
     actor: &str,
     assignee: &str,
 ) -> Option<(String, Hold)> {
-    let node = node.trim();
-    if node.is_empty() {
-        return None;
-    }
+    holds_on_ticket(node)
+        .find(|(holder, hold)| holder != actor && live_hold_blocks_takeover(hold, assignee))
+}
+
+/// The actors whose hold record on this host names `node` in this claim
+/// graph.
+fn hold_actors_on_ticket(node: &str) -> impl Iterator<Item = String> {
+    let node = node.trim().to_string();
     let graph = claim_graph_scope();
-    let entries = std::fs::read_dir(runtime_dir()).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if hold_actor == actor {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        if lines.get(5).copied() != Some(node) {
-            continue;
-        }
-        if lines.get(6).is_some_and(|g| !g.is_empty() && *g != graph) {
-            continue;
-        }
-        let Some(hold) = read_hold(hold_actor) else {
-            continue;
-        };
-        if live_hold_blocks_takeover(&hold, assignee) {
-            return Some((hold_actor.to_string(), hold));
-        }
-    }
-    None
+    let entries = (!node.is_empty())
+        .then(|| std::fs::read_dir(runtime_dir()).ok())
+        .flatten();
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let actor = name.strip_prefix("hold-")?;
+            hold_matches_ticket(&entry.path(), &node, &graph).then(|| actor.to_string())
+        })
+}
+
+/// [`hold_actors_on_ticket`] with the record of each, where it can be read.
+pub(crate) fn holds_on_ticket(node: &str) -> impl Iterator<Item = (String, Hold)> {
+    hold_actors_on_ticket(node).filter_map(|actor| {
+        let hold = read_hold(&actor)?;
+        Some((actor, hold))
+    })
 }
 
 fn hold_matches_ticket(path: &Path, node: &str, graph: &str) -> bool {
@@ -48832,48 +48810,12 @@ fn has_hold_for_actor_on_ticket(actor: &str, node: &str) -> bool {
 }
 
 fn any_live_hold_on_ticket(node: &str) -> bool {
-    let node = node.trim();
-    if node.is_empty() {
-        return false;
-    }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if !hold_matches_ticket(&entry.path(), node, &graph) {
-            continue;
-        }
-        if read_hold(hold_actor).is_some_and(|h| hold_alive(&h)) {
-            return true;
-        }
-    }
-    false
+    holds_on_ticket(node).any(|(_, hold)| hold_alive(&hold))
 }
 
 fn drop_holds_for_ticket(node: &str) {
-    let node = node.trim();
-    if node.is_empty() {
-        return;
-    }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if hold_matches_ticket(&entry.path(), node, &graph) {
-            drop_hold(hold_actor);
-        }
+    for actor in hold_actors_on_ticket(node) {
+        drop_hold(&actor);
     }
 }
 

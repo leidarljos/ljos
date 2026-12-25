@@ -829,35 +829,15 @@ fn claimed_quiet(rec: &IssueRec, now: u64) -> u64 {
     }
 }
 
-/// The hold record whose sixth line names `ticket`. An alive one wins, so
-/// one live conversation keeps the claim.
+/// The hold record that names `ticket`. An alive one wins, so one live
+/// conversation keeps the claim.
 fn hold_on_ticket(ticket: &str) -> Option<(String, crate::Hold)> {
-    let entries = std::fs::read_dir(crate::runtime_dir()).ok()?;
-    let graph = crate::claim_graph_scope();
     let mut dead = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let mut lines = text.lines().map(str::trim);
-        if lines.nth(5) != Some(ticket) {
-            continue;
-        }
-        if lines.next().is_some_and(|g| !g.is_empty() && g != graph) {
-            continue;
-        }
-        let Some(hold) = crate::read_hold(actor) else {
-            continue;
-        };
+    for (actor, hold) in crate::holds_on_ticket(ticket) {
         if crate::hold_alive(&hold) {
-            return Some((actor.to_string(), hold));
+            return Some((actor, hold));
         }
-        dead = Some((actor.to_string(), hold));
+        dead = Some((actor, hold));
     }
     dead
 }
