@@ -2,44 +2,142 @@
 #+description: User rules, what a rule reads, the checks ljos keeps for the tracker, and the threat model of the pack token.
 #+options: toc:nil num:nil
 
+A rule is a pattern over a shell command, with a verdict and a reason.
+Before a runner's command runs, =ljos hook= tries the rules on it, and then asks =ljos-policyd=, a separate program that judges a command line.
+A rule that fires is one warning line with the rule's reason, and the command runs.
+Two checks do stop a command: a push that a cloud seat may not make, and a command that ends the whole login session.
+Both are described below.
+
 * User rules
 
-=ljos prefer --user TEXT --why REASON= writes one user rule.
-The file is =$XDG_CONFIG_HOME/ljos/user-rules.json=, or =~/.config/ljos/user-rules.json= when that directory is unset.
-Every seat on this machine reads it. The row does not decay and it is not reviewed, and the command does not also store a seat preference.
-=--why= is required with =--user=.
-=--promote ID= copies that lesson into a user rule and leaves the lesson in the pack.
-A promoted rule is stated ahead of a prompt only when the pack answers for that lesson within 400 ms, under the same id, stored as the person's; a pack that is slow, down or answers otherwise leaves it out of the prompt.
-The row keeps a hash of the lesson's kind, text, =ts=, =valid_from= and stored origin, and a record under that id that hashes otherwise, such as an id retracted and posted again, is another lesson; a rule promoted before the hash was kept is not stated until it is promoted again.
-The read goes only with this seat's pack token, and only after the same read without it was refused, so a listener that answers without the token, or a packsetd run with =PACKSET_AUTH=off=, confirms no promoted rule.
-=ljos rules= lists a promoted rule the pack does not confirm apart from the user rules, as =unverified= with the reason.
-The hook still enforces such a rule's pattern and its mention and reply denials, and the denial says the rule is unverified and why.
-=--forget ID= leaves a tombstone so a later sync does not bring the row back.
-=--sync= pulls and pushes user rules through the tracker repository. Nothing leaves the machine unless that repository's =.ljos/sync.toml= names a scope. Then each machine's rules are sealed with age to the scope's recipients as =.ljos/user-rules/<host>.json.age=, and a plaintext =<host>.json= this machine wrote before is removed. Plaintext files other hosts left are still read. A write and the session start run the same pass and follow =LJOS_TRACKER_GIT=; =--sync= always pushes.
-=--deny-mention HANDLE=, =--deny-name NAME=, =--deny-reply-to HANDLE= and =--deny-reply-name NAME= may be repeated.
-=ljos rule --user PATTERN --verdict deny|ask --why TEXT= writes the argv law into the same file instead of the seat pack.
-Without =--user=, both commands keep writing the seat pack.
+A user rule holds for every seat on this machine.
+Every other rule belongs to one seat and is kept with that seat's memories, in its pack.
+
+User rules are in =$XDG_CONFIG_HOME/ljos/user-rules.json=, or =~/.config/ljos/user-rules.json= when that directory is unset.
+A user rule does not lose weight with age, it is not put up for review, and it is not also stored as a seat preference.
+The text a prompt hook puts ahead of a prompt has the user rules first, in at most 1200 characters, and says how many it left out.
+
+The file is read up to 1 MiB.
+When it cannot be read, a post to GitHub gets a warning that it was not checked, and every other command runs without the user rules.
+
+** Write, list and remove
+
+- =ljos prefer --user TEXT --why REASON= :: Writes one user rule in words.
+  =--why= is required with =--user=.
+- =--deny-mention HANDLE=, =--deny-name NAME=, =--deny-reply-to HANDLE=, =--deny-reply-name NAME= :: Go with =ljos prefer --user= and may be repeated.
+  The first two warn on a GitHub post whose text mentions that login or person, and the last two on a reply to them.
+- =ljos rule --user PATTERN --verdict deny= :: Writes a rule over commands into the same file; =--why TEXT= is required.
+  The verdict is =deny=, =ask= or =allow=, and =ask= when the flag is not given.
+- =ljos prefer --user --promote ID= :: Copies a lesson into a user rule and leaves the lesson in the pack.
+- =ljos prefer --user --forget ID= :: Removes the rule and leaves a marker, so a later sync does not bring the row back.
+- =ljos prefer --user --sync= :: Pulls and pushes user rules through the tracker repository.
+- =ljos rules= :: Lists the rules: user rules first, then the rules of this seat.
+
+Without =--user=, =ljos prefer= and =ljos rule= write to the seat's pack.
+
+=deny= and =ask= are labels: both warn, and the command runs.
+A =deny= or =ask= pattern that covers ordinary pushes, such as =git push*=, is refused when it is written.
+Under a runner, a pattern is refused too when its reason quotes one =git push= command and the pattern covers other pushes.
+
+** An allow
+
+~ljos rule --user PATTERN --verdict allow --why TEXT~ switches off the checks of =ljos= for the commands the pattern matches.
+That covers the push check, the checks on tracker and seat files, the other user rules and the two checks that stop a command.
+The rules of the seat, the built-in cases, the label of a force push and =ljos-policyd= still apply in a hook.
+=ljos policy= does not ask =ljos-policyd= about such a command.
+
+An allow is the person's word: they type it at their own terminal.
+A seat can also write it with the person's words: =--quote TEXT --at TIME --via SEAT=, where =SEAT= is the seat that writes.
+=ljos rules= lists such a rule as =granted=, with the quote.
+
+** Whose rule it is
+
+A user rule in words counts as the person's when they typed it at their own terminal, or when its words are in their latest prompt.
+A user rule over commands counts as theirs only when they typed it at their own terminal.
+Any other user rule is =unverified=.
+=ljos rules= lists it apart with the reason, and it is not stated ahead of a prompt.
+Its pattern and its mention and reply denials still warn, and the warning says that the rule is unverified and why.
+
+A user rule from before this mark was kept is listed as =held=.
+=ljos prefer --user --review= lists those rules, and =ljos prefer --user --review --keep ID= keeps one.
+=$XDG_CONFIG_HOME/ljos/user-rule-basis-cutoff= has the time that divides the two, written once.
+
+** A rule copied from a lesson
+
+A rule made with =--promote= is a copy of a lesson.
+It is stated ahead of a prompt only when the pack confirms the lesson within 400 ms.
+The pack confirms it when it answers under the same id, with the lesson stored as the person's.
+A pack that is slow, down or answers otherwise leaves the rule out of the prompt.
+
+The rule keeps a hash of the lesson's kind, text, =ts=, =valid_from= and stored origin.
+A record under that id with another hash is another lesson, such as an id that was retracted and posted again.
+A rule copied before the hash was kept is not stated until it is copied again.
+
+The question goes to the pack only with this seat's pack token, and only after the same question without the token was refused.
+So a listener that answers without the token confirms no copied rule, and neither does a =packsetd= whose =PACKSET_AUTH= is =off=.
+=ljos rules= lists a rule the pack does not confirm as =unverified=, with the reason.
+
+** Sync between machines
+
+Nothing leaves the machine unless the tracker repository's =.ljos/sync.toml= names a scope.
+Then each machine's rules are encrypted with =age= to the scope's recipients, as =.ljos/user-rules/<host>.json.age=.
+An unencrypted =<host>.json= that this machine wrote before is removed, and such files from other hosts are still read.
+
+A write and the start of a session run the same pass and follow =LJOS_TRACKER_GIT=.
+=--sync= always pushes.
+~LJOS_USER_RULES_SYNC=off~ stops all of it.
 
 * What a rule reads
 
-A rule is tried on every command a line runs, the first and the rest. The
-line is split on =&&=, =\vert\vert=, =;=, =\vert=, =&= and new lines
-outside quotes, and each piece is read again inside: the bodies of
-=$(...)=, backticks, =<(...)=, =>(...)= and subshells; the script of
-=sh -c=, =eval=, =env -S=, =trap=, =alias=, =su -c=, =script -c=,
-=flock -c= and =nix-shell --run=; a here-string or here-document fed to a
-shell, and =echo= or =printf= piped into one; the commands of =find
--exec=; and the line =ssh= runs on its host. Leading =NAME=value= words,
-wrappers (=sudo=, =doas=, =env=, =time=, =nohup=, =exec=, =command=,
-=nice=, =ionice=, =timeout=, =setsid=, =stdbuf=, =xargs=, =flock=,
-=chronic=, =unbuffer=, =watch=), =case= patterns and function
-definitions come off, and quotes, =$'...'= and escapes come off each
-word, so =git 'push'=, =$'git' push= and =git -c alias.p=push p= read as
-=git push=. A line nested more than eight deep is warned on whole.
+** The commands in a line
 
-A pattern is a glob, or a regular expression when it starts with =re:=.
-=A unless B= leaves out the commands that =B= matches. A rule can then name
-the right form beside the wrong one:
+A rule is tried on every command a line runs, the first and the rest.
+The line is split on =&&=, =\vert\vert=, =;=, =\vert=, =&= and new lines outside quotes.
+Each piece is read again inside:
+
+- the bodies of =$(...)=, backticks, =<(...)=, =>(...)= and =(...)=;
+- the script of =sh -c=, =eval=, =env -S=, =trap=, =alias=, =su -c=, =runuser -c=, =script -c=, =flock -c=, =nix-shell --run= and a new =tmux= window or session;
+- a here-string or here-document fed to a shell, and =echo= or =printf= piped into one;
+- the commands of =find -exec=;
+- the line =ssh= runs on its host.
+
+These come off the front of a command before it is matched:
+
+- leading =NAME=value= words;
+- the wrappers =sudo=, =doas=, =env=, =time=, =nohup=, =exec=, =command=, =nice=, =ionice=, =timeout=, =setsid=, =stdbuf=, =xargs=, =flock=, =chronic=, =unbuffer=, =watch=, =unshare= and =nsenter=;
+- =case= patterns, function definitions and words such as =if=, =then= and =do=.
+
+Quotes, =$'...'= and escapes come off each word.
+So =git 'push'=, =$'git' push= and =git -c alias.p=push p= read as =git push=.
+A variable set on the same line is put in, and a script written and run on the same line is read.
+A line nested more than eight deep is warned on whole.
+
+** What a rule does not see
+
+A rule reads the line as written.
+It does not see:
+
+- a command whose name comes from a variable set in an earlier call, =$g push=;
+- a script run from a file that an earlier call wrote;
+- an alias or git alias defined in an earlier call;
+- a recipe in a =Makefile= or =justfile=;
+- a call made from inside another language, such as =python -c= or =perl -e=;
+- a build or a test that =ssh= runs on another host, such as =ssh HOST make=, unless the pattern matches the =ssh= command.
+
+A rule warns an agent off its mistakes; it is not a sandbox.
+For a push that must never happen, protect the branch on the forge.
+
+** Patterns
+
+A pattern is a glob over the whole command: =*= is any run of characters, and =?= is one.
+A =*= straight after a word goes on past the end of the word, so =vissue claim*= does not match =vissue claims=.
+
+A pattern is a regular expression when it starts with =re:=.
+It is one too when it has =\b=, =\s=, =\d= or =\w= in it, or a group with alternatives.
+The expression has to match from the start of the command.
+
+=A unless B= leaves out the commands that =B= matches.
+A rule can then have the right form beside the wrong one:
 
 #+begin_src sh
 ljos rule --user '*ssh*cluster*make* unless *srun*' --why "builds go through the queue"
@@ -47,96 +145,134 @@ ljos rule --user '*ssh*cluster*make* unless *srun*' --why "builds go through the
 
 =ssh cluster make= gets the warning, and =ssh cluster srun -c 4 make= does not.
 
-A rule reads the line as written. It does not see a command whose name
-comes from a variable (=$g push=), a script run from a file, an alias or
-git alias defined in an earlier call, a recipe in a Makefile or justfile,
-or a call made from inside another language (=python -c=, =perl -e=). A
-rule warns an agent off its mistakes; it is not a sandbox. For a push that
-must never happen, protect the branch on the forge.
+* Checks =ljos= keeps
 
-* Checks ljos keeps
+** What stops a command
 
-policyd answers every command with one of three answers. ljos keeps two checks of its own,
-because only ljos knows the tracker and the sitting. No answer stops a command: ljos never
-refuses, asks or holds one. A cloud seat's push rule, below, is the one exception.
+| Label | What it stops |
+|---+---|
+| =cloud-cursor-push= | on a cloud seat: a force push, deleting a remote branch or tag, or a push to a branch the seat may not push |
+| =session-kill= | =kill= with process id =-1=, =killall5=, =systemctl --user exit= or starting =exit.target= with it, =loginctl= with =terminate-user=, =kill-user=, =terminate-session= or =kill-session=, and =nsenter --user= without =--pid= running a kill |
+
+Nothing else is refused, asked about or held.
+Every other check, every rule and every answer of =ljos-policyd= is a warning, and the command runs.
+A warning is then the only thing between a runner and a destructive command.
+For a command that must never run, protect the branch on the forge, keep backups, and keep the runner where it cannot reach what it must not touch.
+
+** The answers of the command check
+
+=ljos-policyd= answers every command with one line of fields split by tabs.
 
 | Answer | What happens |
 |---+---|
 | =allow= | the command runs |
 | =allow=, =warn=, rule, warning | the command runs, and the hook shows one line with the rule and its warning |
-| =rewrite= | the command runs in a fixed form |
+| =allow=, =rewrite=, new command | the command runs in a fixed form |
 
-An older policyd that answers =deny= or =prompt= reads as =allow= with that rule's warning. The rule's
-verdict stays a label: =ljos rules= lists it, the book log and =ljos digest= count it, and a hook shows
-it as =warning: REASON (ljos rule `PATTERN`)=. A warning is the only thing between a runner and a
-destructive command. For a command that must never run, protect the branch on the forge, keep backups,
-and keep the runner where it cannot reach what it must not touch.
+A hook shows a warning as =warning: REASON (ljos rule `PATTERN`)=, and a user rule's as =ljos: user-rule: REASON (rule PATTERN)=.
+An older =ljos-policyd= that answers =deny= or =prompt= reads as =allow= with that rule's warning.
 
-On the wire, a rewrite is one line of three tab-separated fields: =allow=, =rewrite= and the new command.
-The new line runs only when the guard has no warning on it. The hook hands it back as the updated input for
-the harnesses that accept one, including the editor harness's =preToolUse=. A runner without that field runs the old line, with
-a warning that names the new command. The first rewrite runs the command through =uv run=.
+If =ljos-policyd= is slow or crashes, the command runs and =ljos= logs a warning.
+If it is not installed, the command runs with no warning.
+Nothing in =ljos= turns a fault into a refusal.
 
-Each swap also shows a note naming both commands and leaves a row in
-=$XDG_DATA_HOME/ljos/rewrite.jsonl=. Set =rewrite = false= in a repository's
-=ljos.toml= to run its lines as written. The log keeps a row for a swap it declined too.
+Two logs in =$XDG_DATA_HOME/ljos= keep what the checks said:
 
-If =ljos-policyd= is missing, slow or crashes, the command runs and ljos logs a warning.
-Nothing in ljos turns a fault into a refusal.
+- =guard.jsonl= has a row for each warning a hook gave; =ljos digest= lists them.
+- =bypass.jsonl= has a row for each label =ljos= adds itself, each fault of the check, and each built-in case that a setting turned off.
 
-By default a warning is =allow=, the rule and one warning, and the command runs.
-block-on-warning does not block.
-ljos asks =ljos-policyd check --config PATH -- COMMAND= when =policyd_config = "PATH"= is in the user's or the seat's =ljos.toml=, at the top or under =[gates]=; the seat's file wins, =""= names none, and a relative path is from that file's directory.
-A repository's =ljos.toml=, =.ljos/gates.toml= and =LJOS_CONFIG= do not name it.
-A config with =block-on-warning true= does not block. ljos warns with the rule's label, and the command runs.
-The hook does not deny the tool call, =ljos policy --fail-on-deny= does not exit 1 for that warning, and a guard shim does not stop the command.
-A static, seat, user or pack rule still warns.
-Without a named config, a =deny= or =prompt= from policyd reads as its warning, and the command runs.
-A check that fails open still allows.
-A named config that is not there fails open on every command, with no rule or warning.
-[[file:howto.org][How-to]] has the steps.
+** A command in a fixed form
 
-A command that deletes or moves a tree holding the person's key directory, such as =rm -rf /=, =rm -rf ~= or =shutil.rmtree(os.path.expanduser('~'))=, runs with ljos's own label =uproots-person-key=.
-Its warning names the tree and the key directory, and the bypass log keeps it as a =warn= row.
-A config with =block-on-warning true= warns with a label where policyd warns on the same command. It does not block.
-The same goes for a recursive delete outside =/tmp=.
-A command that changes the key directory, a file in it or the directory above it runs with =changes-person-key=.
-=changes-kept-prompt= labels a change to the runtime directory where the hook keeps the person's latest prompt, or to a file in it.
-One that writes any other file of the seat, an ljos binary, a hook or the file that registers one or the ljos config, runs with =writes-seat-file=.
-Each warning names the word the command changes.
-A tool call's =ljos prefer --review --keep= keeps the rule as the agent's and names nothing.
-Under =setsid=, =script= or =env -i=, as if from the person's terminal, the call names =prefer-keep-faked-terminal=.
-The rule is still the agent's.
+The first rewrite runs a command through =uv run=.
+The new line runs only when no warning is on it.
+The hook hands it back as the updated input for the runners that accept one, including the editor harness's =preToolUse=.
+A runner without that field runs the old line, with a warning that has the new command in it.
 
-The tracker write check warns on a command, or a file tool, that writes the tracker's files by hand. Ticket text is data.
-A ticket body that names a path or a command is never read as one.
+Each swap also shows a note with both commands and leaves a row in =$XDG_DATA_HOME/ljos/rewrite.jsonl=.
+Set =rewrite = false= in a repository's =ljos.toml= to run its lines as written.
+The log keeps a row for a swap it declined too.
 
-The push check warns on a push onto a protected branch when the ticket of
-the current sitting has no settled consensus. It covers =develop= and =main= unless
-=consensus_branches= in =ljos.toml= names others.
-Under a runner, =judge_line= labels a hold-record write.
-It also labels a protected-branch push while the ticket still awaits a settled consensus.
-The labeled command runs.
-=git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am=, =pull=, and a topic =push= stay outside that label.
-One active seat settles a protected push only on a go.
-=revise=, =reject= and =block= leave that push unsettled.
-With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
-The default =quorum= is 2.
-A user or seat layer can set another number.
-A repository layer can raise it.
-=pre-push= returns an error when the ref list or a commit cannot be read.
-=git push= aborts when that hook exits non-zero.
-This is solo mode when =vissue.toml= lists one active seat.
-In a checkout whose git config sets =ljos.requirePushConsensus= to true, =pre-push= stops such a push instead of warning.
+** A file of your own for the command check
 
-For a release checkout, set =ljos.releaseTicket= with =git config --local ljos.releaseTicket PROJECT-ID=.
-With =extensions.worktreeConfig= enabled, use =git config --worktree ljos.releaseTicket PROJECT-ID= to bind a single checkout.
-A shared repository binding and a checkout binding must agree. A sibling checkout reads its own binding and the shared binding.
-A runner pushing to a protected branch must hold that exact open ticket in its current conversation.
-The hook checks the ticket's signed ballots against the tracker pins and applies the configured quorum.
-A branch-level command allowance carries no ticket signature. Other live tickets cannot supply the release decision.
+=ljos= asks =ljos-policyd check --config PATH -- COMMAND= when =policyd_config = "PATH"= is in the user's or the seat's =ljos.toml=, at the top or under =[gates]=.
+The seat's file wins, and ~""~ names none.
+A relative path starts at the directory of the file it stands in.
+A repository's =ljos.toml=, =.ljos/gates.toml= and =LJOS_CONFIG= do not set it.
 
-Every other push rule is policyd's. Each runs the push.
+- =block-on-warning true= in that file does not stop a command.
+  =ljos= warns with the rule's label, and the command runs.
+- The hook does not deny the tool call, =ljos policy --fail-on-deny= does not exit 1 for that warning, and a guard shim does not stop the command.
+- Without a file of your own, a =deny= or =prompt= from =ljos-policyd= reads as its warning, and the command runs.
+- A file that is not there makes every check pass, with no rule or warning.
+
+[[file:howto-command-check.org][Read the command check]] has the steps.
+
+** Warnings =ljos= adds itself
+
+| Label | When it is on a command |
+|---+---|
+| =uproots-person-key= | it deletes or moves a tree with the person's key directory in it, such as =rm -rf /=, =rm -rf ~= or =shutil.rmtree(os.path.expanduser('~'))= |
+| =changes-person-key= | it changes the key directory, a file in it or the directory above it |
+| =changes-kept-prompt= | it changes the runtime directory where the hook keeps the person's latest prompt, or a file in it |
+| =writes-seat-file= | it writes any other file of the seat: a program of =ljos=, a git hook, the file that registers a hook, or the configuration of =ljos= |
+| =prefer-keep-faked-terminal= | it runs =ljos prefer --review --keep= under =setsid=, =script= or =env -i=, as if from the person's terminal |
+| =rm-rf-outside-tmp=, =find-delete-outside-tmp= | it deletes a tree outside =/tmp= and =/var/tmp= |
+| =git-force-push= | it replaces a published branch |
+| =git-push-delete= | it deletes a remote branch |
+| =git-branch-delete= | it deletes a local branch |
+| =git-push-evidence= | it pushes a commit with no passing =ljos evidence record= run of the command in the =test= key of =ljos.toml= |
+| =vissue VERB= | it writes the tracker past =ljos=, under a runner |
+| =sitting-gate= | it pushes onto a protected branch with no settled consensus, or writes a claim record, under a runner |
+| =ask pack: CLASS= | it is one of the built-in cases below |
+| =user-rule=, =unverified-rule= | a user rule fired; =unverified-rule= is one that is not confirmed as the person's |
+| =nested-too-deep= | it nests more than eight deep |
+
+Each warning about the seat's files or the person's key has the word in it that the command changes.
+They stay warnings when your own file for the command check has =block-on-warning true=.
+
+A tool call's =ljos prefer --review --keep= keeps the rule as the agent's and carries no label.
+Under a faked terminal the rule is still the agent's.
+
+The built-in cases are commands that lose data or reach past the machine:
+
+| Class | Cases |
+|---+---|
+| =db= | dropping, resetting or emptying a database |
+| =cloud= | tearing down infrastructure, or deleting cluster or cloud objects |
+| =containers= | pruning containers |
+| =publish= | publishing or withdrawing a package |
+| =secrets= | reading a secret, or sending one |
+| =files= | emptying or deleting a configuration file, or mirroring a delete into the home directory |
+| =git= | dropping a stash |
+| =path= | putting a directory that anyone can write ahead of =PATH= |
+
+~LJOS_ASK_PACK=off~ turns these cases off, and ~LJOS_ASK_PACK=db,cloud~ keeps only those classes.
+
+** Tracker writes
+
+Under a runner, =ljos= is the way into the tracker.
+A =vissue= command that writes, such as =vissue close= or =vissue update=, is warned on, and the warning has the =ljos= command to run instead.
+A command or a file tool that writes the tracker's files by hand is warned on too.
+Ticket text is data: a ticket body with a path or a command in it is never read as one.
+
+** Pushes
+
+The push check warns on a push onto a protected branch when the ticket of the current sitting has no settled consensus.
+It covers =develop= and =main= unless =consensus_branches= in =ljos.toml= names others.
+It holds under a runner; a person at their own terminal is let through.
+=git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am=, =pull= and a push of a topic branch are not judged.
+
+- The names that voted have to agree on an option that sends the work on.
+  =revise=, =reject=, =block= and =hold= leave the push unsettled.
+- The default =quorum= is 2, and one of the names has to be another than the seat that pushes.
+- With one active seat in =vissue.toml=, that seat's own ballot settles the push when it is a go.
+  This is solo mode.
+- With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
+
+The user's and the seat's =ljos.toml= can set another =quorum= and other branches.
+A repository's file can only raise the =quorum= and add branches.
+An allow rule or the operator's push grant (=ljos seat grant=) clears the push.
+~LJOS_OFF=1~ does not switch this check off.
 
 | Push | Answer |
 |---+---|
@@ -144,24 +280,64 @@ Every other push rule is policyd's. Each runs the push.
 | a lease push or a force push onto a protected branch | runs, named =git-force-push= |
 | deleting a remote branch | runs, named =git-push-delete= |
 | a push onto a protected branch, with no settled consensus on the sitting's ticket | warns |
-| rewriting published history | warns, by policyd's table |
+| rewriting published history | warns, by the table of =ljos-policyd= |
 
-A cloud seat has one push rule. It may push the branches named in its =ljos.toml= and =develop=.
-A cloud seat cannot force push, delete a branch, or push to a branch outside its allowlist.
+The remote is the one in the command, else the branch's upstream, else =origin=.
+It is read in the directory a =cd= or =git -C= before the push gives.
+Opening or merging a pull request is not refused.
+Branch protection on the remote does the rest.
+
+** The pre-push hook
+
+The git hook =pre-push= makes the same check for a runner.
+It prints what the push lacks, and the push runs.
+
+- When the ref list or a commit cannot be read, =pre-push= returns an error, and =git push= stops.
+- In a checkout with the git setting =ljos.requirePushConsensus= at =true=, =pre-push= stops the push instead of warning.
+
+** A checkout with a release ticket
+
+- =git config --local ljos.releaseTicket PROJECT-ID= :: Binds a release checkout to one ticket.
+- =git config --worktree ljos.releaseTicket PROJECT-ID= :: Binds a single checkout, with =extensions.worktreeConfig= enabled.
+
+A shared repository setting and a checkout setting have to agree.
+A sibling checkout reads its own setting and the shared one.
+
+A runner that pushes to a protected branch then has to hold that exact open ticket in its current conversation.
+The hook applies the configured quorum to the ticket's ballots, with a stricter count:
+
+- every ballot that counts is signed, with the key the tracker has on file for that seat;
+- a persona's ballot and a judge's ballot do not count;
+- the seats run at least two model families, or one when the quorum is 1; a seat whose family is not recorded counts as a family of its own.
+
+A push that falls short is stopped.
+Another open ticket cannot supply the release decision.
+
+Two things let the push through without the quorum, and neither is a ballot:
+
+- an allow rule whose pattern matches =git push REMOTE BRANCH= or =git push REMOTE LOCAL:BRANCH=;
+- the operator's push grant for that ticket, written with =ljos seat grant=.
+
+** The push rule of a cloud seat
+
+A cloud seat is a machine on which =ljos cloud up= has run.
+It may push =develop= and the branches listed as =branches= under =[cloud]= in its seat's =ljos.toml=.
+
+A cloud seat cannot force push, delete a remote branch or tag, or push to a branch outside that list.
 Every other push from a cloud seat runs with a warning.
-Opening or merging a pull request is not refused. Branch protection on the remote does the rest.
-
-The remote is the one the command names, else the branch's upstream,
-else =origin=, read in the directory a =cd= or =git -C= before the push
-names.
 
 * Inspect a release acknowledgment
 
 A release review records which revisions the operator considered when issuing a standing rule.
-The receipt shows that rule's command pattern. A runner's ticket-bound protected push still needs the ticket's signed quorum.
+The receipt shows that rule's command pattern.
+A runner's push in a checkout with a release ticket still needs the ticket's signed quorum, unless the rule's pattern matches the push.
 
-Save a request such as the following as =review.json=. Use the repository's HTTPS URL, the full destination branch and both full commit IDs.
-The example records a rule for inspecting the proposed changes. Substitute the actual command pattern, reason and revisions for your review.
+A request is at most 32 KiB and lists 1 to 32 updates.
+
+Save a request such as the following as =review.json=.
+Use the repository's HTTPS URL, the full destination branch and both full commit IDs.
+The example records a rule for inspecting the proposed changes.
+Substitute the actual command pattern, reason and revisions for your review.
 
 #+begin_src json
 {
@@ -178,8 +354,10 @@ The example records a rule for inspecting the proposed changes. Substitute the a
 }
 #+end_src
 
-Run =ljos rules --release-request review.json=. Read the ticket, repository, command pattern and each old and new revision in the output.
-The =sha256= field identifies the reviewed values. A change to any of them produces a different digest.
+Run =ljos rules --release-request review.json=.
+Read the ticket, repository, command pattern and each old and new revision in the output.
+The =sha256= field identifies the reviewed values.
+A change to any of them produces a different digest.
 At your own terminal, use that digest for the rule decision:
 
 #+begin_src sh
@@ -188,18 +366,27 @@ ljos rule 'git show --stat HEAD' --user --verdict allow \
   --review-sha256 "$reviewed_digest"
 #+end_src
 
-The acknowledgment is JSON. Its =rule.id= identifies the local owner rule, which carries the digest in its reason.
-An identical submission returns the active rule's existing ID. Use it to inspect the decision without writing or syncing user rules:
+The acknowledgment is JSON.
+Its =rule.id= identifies the local owner rule, which carries the digest in its reason.
+An identical submission returns the active rule's existing ID.
+Use it to inspect the decision without writing or syncing user rules:
 
 #+begin_src sh
 ljos rules --release-request review.json --receipt "$rule_id"
 #+end_src
 
 An unknown or withdrawn rule, a different request or an unsupported version fails inspection.
-The receipt relies on the integrity of the local user-rule file. Its digest binds the request contents; it does not sign a ballot or authorize a protected push.
-
+The receipt relies on the integrity of the local user-rule file.
+Its digest binds the request contents; the digest does not sign a ballot or authorize a protected push.
 
 * Threat model
 
-The pack token is sent only to the socket address the writer's URL resolved to, and only after that address has refused an unknown atom id with no token and with a token that is not this seat's. The request that carries the token may be the next connection; a later request proves again. A redirect is not followed, and a proxy in the environment is not used.
-A process of the same user that reads the token file can still answer as the pack. The proof cannot tell that process from packsetd; a writer that signs its answers, or that runs as another user, would.
+The pack token is this seat's password for the pack.
+It is sent only to the socket address the writer's URL resolved to.
+It is sent only after that address has refused an unknown atom id twice: with no token, and with a token of another value.
+The request that carries the token may be the next connection, and a later request runs the check again.
+A redirect is not followed, and a proxy in the environment is not used.
+
+A process of the same user that reads the token file can still answer as the pack.
+The check cannot tell that process from =packsetd=.
+A writer that signs its answers, or that runs as another user, would close that gap.
