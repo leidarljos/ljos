@@ -34,7 +34,7 @@ struct Line {
     /// When the hook started, as [`Proc::start`] counts. Nothing the call
     /// starts is older.
     since: u64,
-    /// The hook's ancestors, nearest first.
+    /// The hook's ancestors, nearest first, up to the runner.
     tree: Vec<Proc>,
 }
 
@@ -82,6 +82,12 @@ pub(crate) fn keep(seen: &crate::HookCall, call: &str, line: &str) {
         // [`proc_tree::argv`] has no empty words either.
         command.retain(|word| !word.is_empty());
     }
+    let mut tree = proc_tree::ancestors();
+    // Once the runner is gone, the terminal it ran in does not speak for
+    // it: that started other runners too.
+    if let Some(runner) = tree.iter().position(proc_tree::is_harness) {
+        tree.truncate(runner + 1);
+    }
     subagent::put(
         &path(&dir, session, call),
         &Line {
@@ -89,7 +95,7 @@ pub(crate) fn keep(seen: &crate::HookCall, call: &str, line: &str) {
             variable: variable.to_string(),
             commands,
             since: hook.start,
-            tree: proc_tree::ancestors(),
+            tree,
         },
     );
 }
@@ -185,7 +191,7 @@ fn named_by(kept: &[Line], chain: &[Proc]) -> Option<(String, String)> {
     let top = 1 + above.iter().position(|p| {
         kept.iter().any(|(_, runner)| runner.same(p))
             || p.comm == "node"
-            || crate::is_harness_process(p.pid, &p.comm)
+            || proc_tree::is_harness(p)
     })?;
     // git gives the shell of a hook its own environment.
     let git = chain[..top].iter().rposition(|p| p.comm == "git");
@@ -281,7 +287,13 @@ fn same_word(written: &str, word: &str) -> bool {
 /// Whether the shell can expand `written` to `word`. What stands before
 /// the first expansion stays as it is.
 fn expands_to(written: &str, word: &str) -> bool {
-    let Some(at) = written.find(subagent::EXPANDS) else {
+    // Quotes keep a blank inside a word, and no glob or tilde opens there.
+    let opens: &[char] = if written.contains(char::is_whitespace) {
+        &['$', '`']
+    } else {
+        &subagent::EXPANDS
+    };
+    let Some(at) = written.find(opens) else {
         return same_word(written, word);
     };
     let mut word = plain(word);
@@ -390,6 +402,10 @@ mod tests {
                 &["ljos", "seat"],
             ),
             ("python3 -c 'print([\"make\"])'", &["make"]),
+            (
+                "python3 -c 'e[1] = 2; ask(e)'",
+                &["python3", "-c", "e[1] = 3; ask(e)"],
+            ),
             ("exec python3 ask.py", &["ljos", "seat"]),
         ];
         for (line, argv) in other {
