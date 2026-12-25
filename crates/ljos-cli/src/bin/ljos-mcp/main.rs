@@ -55,6 +55,9 @@ fn flag_line() -> bool {
         );
         ljos_cli::tell!("`--listen ADDR:PORT` serves Streamable HTTP on `/mcp` at that address.");
         ljos_cli::tell!(
+            "A socket a service manager passes by `LISTEN_FDS` is served in place of a new one."
+        );
+        ljos_cli::tell!(
             "`--token-file PATH` is the bearer token for `--listen`. The file is mode 0600, owned by this user, and a trailing CR LF or LF is dropped."
         );
         ljos_cli::tell!(
@@ -67,6 +70,9 @@ fn flag_line() -> bool {
         );
         ljos_cli::tell!(
             "`SIGTERM`, `SIGINT` and `SIGHUP` stop `--listen` accepting. The call in progress writes its result, the batch window's notes are flushed, and the process exits 0."
+        );
+        ljos_cli::tell!(
+            "Once an install has put a new `ljos-mcp` in this one's place, `--listen` hands it the process and the socket at the first moment without a request."
         );
         ljos_cli::tell!("`--version`  print the version and exit");
         ljos_cli::tell!("`--help`     print this help and exit");
@@ -82,9 +88,11 @@ enum Invocation {
         seat: Option<String>,
         tracker: Option<std::path::PathBuf>,
     },
-    /// Streamable HTTP on one address, for one panel run of a tracker copy.
+    /// Streamable HTTP on one address, for the windows of a machine or for
+    /// one panel run of a tracker copy.
     Listen {
         addr: std::net::SocketAddr,
+        socket: Option<std::net::TcpListener>,
         hosts: Vec<String>,
         token: Vec<u8>,
         seat: Option<String>,
@@ -171,6 +179,7 @@ fn parse_invocation() -> anyhow::Result<Invocation> {
         let (addr, hosts) = parse_listen(&text, &extra_hosts)?;
         return Ok(Invocation::Listen {
             addr,
+            socket: http::inherited_socket(addr)?,
             hosts,
             token,
             seat,
@@ -344,10 +353,15 @@ fn apply_place(seat: Option<&str>, tracker: Option<&std::path::Path>) {
 /// and per blocking thread, and those stacks stay for the life of the process.
 const WORKER_STACK: usize = 1024 * 1024;
 
+/// Tool calls a shared server runs at once. Nine windows reach seven calls
+/// in flight, and a call can take twenty seconds. A thread that has had no
+/// call for two seconds ends.
+const SHARED_CALLS: usize = 32;
+
 fn runtime_builder(listening: bool) -> tokio::runtime::Builder {
     let mut builder = if listening {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(2).max_blocking_threads(8);
+        builder.worker_threads(2).max_blocking_threads(SHARED_CALLS);
         builder
     } else {
         let mut builder = tokio::runtime::Builder::new_current_thread();
@@ -399,10 +413,14 @@ fn run() -> anyhow::Result<()> {
     apply_place(seat, tracker);
     let runtime = runtime(listening)?;
     let ended = match invocation {
-        Invocation::Stdio { .. } => runtime.block_on(serve()),
+        Invocation::Stdio { .. } => runtime.block_on(serve()).map(|()| None),
         Invocation::Listen {
-            addr, hosts, token, ..
-        } => runtime.block_on(http::serve(addr, &hosts, token)),
+            addr,
+            socket,
+            hosts,
+            token,
+            ..
+        } => runtime.block_on(http::serve(addr, socket, &hosts, token)),
     };
     // Stdin is read on a blocking thread. After the parent dies with stdin
     // still open that read never returns, and a plain drop would wait on it.
@@ -416,7 +434,10 @@ fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(2)
     };
     runtime.shutdown_timeout(cap);
-    ended
+    match ended? {
+        Some(replacement) => Err(replacement.run()),
+        None => Ok(()),
+    }
 }
 
 /// The seat, the parent watch and the idle work both transports start with.

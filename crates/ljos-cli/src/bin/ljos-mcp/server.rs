@@ -5148,7 +5148,7 @@ pub const FORWARDED: &str = "LJOS_MCP_FORWARDED";
 /// replaced on disk since it started. A runner keeps its server for the
 /// whole conversation, so without this an install reaches no running session.
 #[cfg(target_os = "linux")]
-fn replaced_binary() -> Option<PathBuf> {
+pub(crate) fn replaced_binary() -> Option<PathBuf> {
     if std::env::var_os(FORWARDED).is_some() {
         return None;
     }
@@ -5159,7 +5159,7 @@ fn replaced_binary() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn replaced_binary() -> Option<PathBuf> {
+pub(crate) fn replaced_binary() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     if std::env::var_os(FORWARDED).is_some() {
         return None;
@@ -5218,7 +5218,8 @@ async fn relay_forward_request(
 /// separate places. Calls in flight together on different connections have
 /// no fixed order between them. On HTTP, a client whose read must see its
 /// write waits for the write's response. A write runs when it reaches the
-/// front of the queue and a read runs once every call ahead of it is a read.
+/// front of its lane and a read runs once every call ahead of it in its lane
+/// is a read: see [`Lane::shares_order`].
 /// Every other tool, the guard included, waits for nothing.
 static CALL_QUEUE: std::sync::Mutex<std::collections::VecDeque<QueuedCall>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -5254,13 +5255,33 @@ struct QueuedCall {
     /// JSON-RPC id the stdio order tests print. HTTP keys on `key`.
     #[cfg_attr(not(test), allow(dead_code))]
     id: RequestId,
-    /// Seat or session lane for this call. Calls on distinct named lanes do
-    /// not serialize against each other; `None` is the shared fallback lane
-    /// for unnamed calls.
-    lane: Option<String>,
+    lane: Lane,
     kind: Order,
     /// Permits that still keep this place. It leaves when the last one drops.
     holders: u32,
+}
+
+/// Whose calls one call keeps its order with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Lane {
+    /// The seat or the session the call names.
+    name: Option<String>,
+    /// The client an HTTP call came from: its MCP session, else its
+    /// connection. `None` on stdio, which has one client.
+    client: Option<String>,
+}
+
+impl Lane {
+    /// Whether the later of two calls waits for the earlier one. Two names
+    /// decide that. A call without a name, such as a recall that gives no
+    /// `seat`, keeps its order with the calls of its own client: on a server
+    /// many windows share, it does not wait for another window's sitting.
+    fn shares_order(&self, other: &Self) -> bool {
+        match (&self.name, &other.name) {
+            (Some(one), Some(two)) => one == two,
+            _ => self.client == other.client,
+        }
+    }
 }
 
 /// One ordered call. Stdio uses the JSON-RPC `id`. HTTP uses a slot counter,
@@ -5342,7 +5363,8 @@ fn call_queue() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Que
     CALL_QUEUE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn order_lane_from_parts(
+/// The seat a call's arguments name, else the session its `_meta` names.
+fn lane_name(
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<String> {
@@ -5365,23 +5387,16 @@ fn order_lane_from_parts(
     None
 }
 
-fn order_lane_from_value(value: &serde_json::Value) -> Option<String> {
+fn lane_name_in(value: &serde_json::Value) -> Option<String> {
     let params = value.get("params")?.as_object()?;
     let arguments = params
         .get("arguments")
         .and_then(serde_json::Value::as_object);
     let meta = params.get("_meta").and_then(serde_json::Value::as_object);
-    order_lane_from_parts(arguments, meta)
+    lane_name(arguments, meta)
 }
 
-fn lanes_conflict(earlier: Option<&str>, current: Option<&str>) -> bool {
-    match (earlier, current) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
-fn ensure_queued(key: OrderKey, id: RequestId, order: Order, lane: Option<String>) {
+fn ensure_queued(key: OrderKey, id: RequestId, order: Order, lane: Lane) {
     let mut queue = call_queue();
     if queue.iter().any(|call| call.key == key) {
         return;
@@ -5441,16 +5456,11 @@ fn call_may_run(key: &OrderKey, order: Order) -> bool {
     let Some(pos) = queue.iter().position(|call| &call.key == key) else {
         return false;
     };
-    let lane = queue[pos].lane.as_deref();
+    let lane = &queue[pos].lane;
+    let mut ahead = queue.iter().take(pos);
     match order {
-        Order::Write => queue
-            .iter()
-            .take(pos)
-            .all(|call| !lanes_conflict(call.lane.as_deref(), lane)),
-        Order::Read => queue
-            .iter()
-            .take(pos)
-            .all(|call| call.kind == Order::Read || !lanes_conflict(call.lane.as_deref(), lane)),
+        Order::Write => ahead.all(|call| !call.lane.shares_order(lane)),
+        Order::Read => ahead.all(|call| call.kind == Order::Read || !call.lane.shares_order(lane)),
         Order::Free => true,
     }
 }
@@ -5461,9 +5471,9 @@ fn slot_is_queued(slot: u64) -> bool {
 }
 
 /// [`Order::Free`] returns at once. A write or a read waits until
-/// [`call_may_run`] lets it run: a write runs once no earlier conflicting
-/// lane call is ahead of it, and a read runs once every conflicting earlier
-/// call is a read. Distinct named seats/sessions do not block each other.
+/// [`call_may_run`] lets it run: a write runs once no earlier call of its
+/// lane is ahead of it, and a read runs once every earlier call of its lane
+/// is a read. Distinct named seats or sessions do not block each other.
 /// A free tool does not queue. Dropping the permit releases this holder,
 /// and the row leaves the queue when its last holder drops.
 /// `note_id` records stdio answer order.
@@ -5471,7 +5481,7 @@ async fn acquire_keyed(
     order: Order,
     key: OrderKey,
     note_id: Option<RequestId>,
-    lane: Option<String>,
+    lane: Lane,
 ) -> OrderPermit {
     if order == Order::Free {
         return OrderPermit { key: None };
@@ -5505,7 +5515,13 @@ async fn acquire_keyed(
 /// tests call this directly.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn acquire_call_order(order: Order, id: &RequestId) -> OrderPermit {
-    acquire_keyed(order, OrderKey::Rpc(id.clone()), Some(id.clone()), None).await
+    acquire_keyed(
+        order,
+        OrderKey::Rpc(id.clone()),
+        Some(id.clone()),
+        Lane::default(),
+    )
+    .await
 }
 
 /// The integer a JSON number stands for. `1.0` is an integer written as a
@@ -5541,10 +5557,11 @@ fn take_order_slot(context: &mut rmcp::service::RequestContext<rmcp::RoleServer>
 }
 
 /// Queue one ordered `tools/call` from an HTTP body and stamp its place into
-/// `_meta`. `call_tool` reads that place and removes the key. A free tool
+/// `_meta`. `client` is the [`Lane::client`] the request came from.
+/// `call_tool` reads that place and removes the key. A free tool
 /// and any other message return `None`. The place leaves the queue when the
 /// response body drops and the handler has returned.
-pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit)> {
+pub(crate) fn prepare_ordered_body(bytes: &[u8], client: String) -> Option<(Vec<u8>, OrderPermit)> {
     let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("method").and_then(|method| method.as_str()) != Some("tools/call") {
         return None;
@@ -5557,7 +5574,10 @@ pub(crate) fn prepare_ordered_body(bytes: &[u8]) -> Option<(Vec<u8>, OrderPermit
         return None;
     }
     let id = json_rpc_id(value.get("id")?)?;
-    let lane = order_lane_from_value(&value);
+    let lane = Lane {
+        name: lane_name_in(&value),
+        client: Some(client),
+    };
     let slot = NEXT_ORDER.fetch_add(1, Ordering::Relaxed);
     let params = value.get_mut("params")?.as_object_mut()?;
     let meta = params
@@ -5607,7 +5627,10 @@ fn register_inbound_line(line: &[u8]) {
     crate::lifetime::call_read(&id);
     let order = call_order(&call.params.name);
     if order != Order::Free {
-        let lane = order_lane_from_value(&value);
+        let lane = Lane {
+            name: lane_name_in(&value),
+            client: None,
+        };
         ensure_queued(OrderKey::Rpc(id.clone()), id.clone(), order, lane);
         note_ordered_response(&id);
     }
@@ -6215,7 +6238,11 @@ impl ServerHandler for LjosService {
             Some(slot) if slot_is_queued(slot) => (OrderKey::Slot(slot), None),
             _ => (OrderKey::Rpc(id.clone()), Some(id.clone())),
         };
-        let lane = order_lane_from_parts(request.arguments.as_ref(), Some(&context.meta.0));
+        // An HTTP call that is ordered is already queued with its client.
+        let lane = Lane {
+            name: lane_name(request.arguments.as_ref(), Some(&context.meta.0)),
+            client: None,
+        };
         let order = call_order(&tool);
         let mut cancel_guard =
             OrderedCancelGuard::new((order != Order::Free).then(|| note_id.clone()).flatten());
@@ -8081,8 +8108,8 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         clear_call_queue();
         let null_meta = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ljos_note","arguments":{"text":"one"},"_meta":null}}"#;
         let later = br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ljos_recall","arguments":{}}}"#;
-        let prepared = prepare_ordered_body(null_meta);
-        let following = prepare_ordered_body(later);
+        let prepared = prepare_ordered_body(null_meta, "one".into());
+        let following = prepare_ordered_body(later, "one".into());
         let ids = queued_ids();
         let placed = prepared.as_ref().is_some_and(|(body, permit)| {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -8239,10 +8266,11 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         let bob_write = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"bob","text":"two"}}}"#;
         let ada_read = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"seat":"ada"}}}"#;
 
-        let p_ada_write = prepare_ordered_body(ada_write).expect("ada write");
-        let p_bob_read = prepare_ordered_body(bob_read).expect("bob read");
-        let p_bob_write = prepare_ordered_body(bob_write).expect("bob write");
-        let p_ada_read = prepare_ordered_body(ada_read).expect("ada read");
+        let from_one = |body: &[u8]| prepare_ordered_body(body, "one".into());
+        let p_ada_write = from_one(ada_write).expect("ada write");
+        let p_bob_read = from_one(bob_read).expect("bob read");
+        let p_bob_write = from_one(bob_write).expect("bob write");
+        let p_ada_read = from_one(ada_read).expect("ada read");
 
         let key_of = |p: &(Vec<u8>, OrderPermit)| p.1.key.clone().expect("slot key");
         assert!(call_may_run(&key_of(&p_ada_write), Order::Write));
@@ -8269,6 +8297,46 @@ finish: day-ord1 is a decision and holds 0 ballots; run the panel (`ljos panel d
         assert!(call_may_run(&key_of(&p_ada_read), Order::Read));
         drop(p_bob_write);
         drop(p_ada_read);
+        clear_call_queue();
+    }
+
+    /// A sitting takes many seconds, and most reads name no seat. On a
+    /// server many windows share, such a read keeps its order with its own
+    /// window's calls and with no other's.
+    #[test]
+    fn a_read_without_a_seat_waits_for_its_own_client_only() {
+        let _process = crate::process_lock();
+        let _guard = CALL_QUEUE_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clear_call_queue();
+        let sitting = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ljos_sitting","arguments":{"seat":"ada","issue":"x-1"}}}"#;
+        let recall = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ljos_recall","arguments":{"issue":"x-1"}}}"#;
+        let note = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ljos_note","arguments":{"seat":"bob","text":"two"}}}"#;
+        let key_of = |p: &(Vec<u8>, OrderPermit)| p.1.key.clone().expect("slot key");
+
+        let ada = prepare_ordered_body(sitting, "ada's window".into()).expect("sitting");
+        let hers = prepare_ordered_body(recall, "ada's window".into()).expect("her recall");
+        let his = prepare_ordered_body(recall, "bob's window".into()).expect("his recall");
+        let after = prepare_ordered_body(note, "bob's window".into()).expect("his note");
+        assert!(
+            !call_may_run(&key_of(&hers), Order::Read),
+            "a recall ran before the sitting its own window sent first"
+        );
+        assert!(
+            call_may_run(&key_of(&his), Order::Read),
+            "a recall waited for another window's sitting"
+        );
+        assert!(
+            !call_may_run(&key_of(&after), Order::Write),
+            "a note ran before the recall its own window sent first"
+        );
+        drop(his);
+        assert!(
+            call_may_run(&key_of(&after), Order::Write),
+            "a note waited for another window's calls"
+        );
+        drop((ada, hers, after));
         clear_call_queue();
     }
 

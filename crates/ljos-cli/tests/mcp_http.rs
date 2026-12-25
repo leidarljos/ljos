@@ -4,11 +4,15 @@
 //! not mode 0600 refuses to start. One `ljos_note` commits on the copy,
 //! `SIGTERM` exits 0, and `git fetch` plus `git merge` fold that note into
 //! the main tracker.
+//!
+//! The windows of a machine share one server too. Streams and connections
+//! they leave open keep nobody else waiting, and an install or a service
+//! manager can hand the server its socket.
 
 ljos_test_boot::harness!();
 
 use std::io::{BufRead, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -153,12 +157,21 @@ impl Board {
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
+        self.command(Path::new(env!("CARGO_BIN_EXE_ljos-mcp")))
+            .args(args)
+            .spawn()
+            .unwrap()
+    }
+
+    /// `program` with this board's homes and tools and nothing else of the
+    /// machine the test runs on.
+    fn command(&self, program: &Path) -> Command {
         #[expect(
             clippy::disallowed_methods,
             reason = "starts a program outside git hook code"
         )]
-        Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
-            .args(args)
+        let mut command = Command::new(program);
+        command
             .current_dir(&self.cwd)
             .env_clear()
             .env("PATH", &self.path)
@@ -181,9 +194,101 @@ impl Board {
             .env("LJOS_SYNC_HOST", "runner")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// The arguments that serve this board's copy at `addr`.
+    fn listen_at(&self, addr: &str) -> [String; 8] {
+        [
+            "--listen",
+            addr,
+            "--token-file",
+            &self.token.to_string_lossy(),
+            "--tracker",
+            &self.copy.to_string_lossy(),
+            "--seat",
+            "panel",
+        ]
+        .map(str::to_string)
+    }
+}
+
+/// One client's session.
+struct Session {
+    id: String,
+    version: String,
+}
+
+impl Session {
+    fn open(addr: &str) -> Self {
+        let (status, headers, value) = call(
+            addr,
+            Some("panel-token"),
+            &[],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "probe", "version": "0"}
+                }
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        let session = Self {
+            id: header(&headers, "mcp-session-id").unwrap().to_string(),
+            version: value["result"]["protocolVersion"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        };
+        let (status, _, value) = call(
+            addr,
+            Some("panel-token"),
+            &session.headers(),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        );
+        assert!((200..300).contains(&status), "{status} {value}");
+        session
+    }
+
+    fn headers(&self) -> [(&str, &str); 2] {
+        [
+            ("mcp-session-id", &self.id),
+            ("MCP-Protocol-Version", &self.version),
+        ]
+    }
+
+    /// Open the stream a client reads the server's own messages from. The
+    /// server never ends it.
+    fn stream(&self, addr: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nAuthorization: Bearer panel-token\r\n"
+        );
+        for (name, value) in self.headers() {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+        while !answer.ends_with(b"\r\n\r\n") {
+            assert_eq!(stream.read(&mut byte).unwrap(), 1, "the stream ended");
+            answer.push(byte[0]);
+        }
+        assert!(
+            answer.starts_with(b"HTTP/1.1 200 "),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        stream
     }
 }
 
@@ -642,6 +747,126 @@ fn a_signal_during_a_note_returns_the_result() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The stream a client holds open for the server's own messages has no end.
+/// A stop ends it, and a service manager does not have to kill the server.
+#[test]
+fn a_stop_does_not_wait_for_an_open_stream() {
+    let board = Board::new(0o600);
+    let mut child = board
+        .command(Path::new(env!("CARGO_BIN_EXE_ljos-mcp")))
+        .args(board.listen_at("127.0.0.1:0"))
+        .spawn()
+        .unwrap();
+    let lines = stderr_lines(&mut child);
+    let addr = wait_listening(&mut child, &lines);
+    let _stream = Session::open(&addr).stream(&addr);
+    let start = Instant::now();
+    stop(&mut child);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "the stop took {took:?}");
+}
+
+/// A client library keeps its connections open between calls, and a machine
+/// has many windows.
+#[test]
+fn a_hundred_idle_connections_leave_room_for_a_call() {
+    let board = Board::new(0o600);
+    let mut child = board
+        .command(Path::new(env!("CARGO_BIN_EXE_ljos-mcp")))
+        .args(board.listen_at("127.0.0.1:0"))
+        .spawn()
+        .unwrap();
+    let lines = stderr_lines(&mut child);
+    let addr = wait_listening(&mut child, &lines);
+    let idle: Vec<TcpStream> = (0..100)
+        .map(|_| TcpStream::connect(&addr).unwrap())
+        .collect();
+    Session::open(&addr);
+    drop(idle);
+    stop(&mut child);
+}
+
+/// An install puts a new binary in the old one's place. The server runs it in
+/// its own process, on the socket the clients already know.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_binary_takes_over_the_socket() {
+    let board = Board::new(0o600);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let program = dir.path().join("ljos-mcp");
+    let install = || {
+        let _ = std::fs::remove_file(&program);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "gives the built server a second name on the same disk"
+        )]
+        std::fs::hard_link(env!("CARGO_BIN_EXE_ljos-mcp"), &program).unwrap();
+    };
+    install();
+    let mut child = board
+        .command(&program)
+        .args(board.listen_at("127.0.0.1:0"))
+        .spawn()
+        .unwrap();
+    let lines = stderr_lines(&mut child);
+    let addr = wait_listening(&mut child, &lines);
+    let _stream = Session::open(&addr).stream(&addr);
+    let running = PathBuf::from(format!("/proc/{}/exe", child.id()));
+
+    install();
+    assert_ne!(std::fs::read_link(&running).unwrap(), program);
+    assert_eq!(wait_listening(&mut child, &lines), addr);
+    assert_eq!(std::fs::read_link(&running).unwrap(), program);
+    Session::open(&addr);
+    stop(&mut child);
+}
+
+/// A service manager can own the socket and pass it as descriptor 3, with the
+/// process it is for in `LISTEN_PID`.
+#[test]
+fn a_passed_socket_is_served_at_its_own_address_only() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let board = Board::new(0o600);
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bound = socket.local_addr().unwrap().to_string();
+    let start = |addr: &str| {
+        let passed = socket.as_raw_fd();
+        let mut command = board.command(Path::new("/bin/sh"));
+        command
+            .args(["-c", "export LISTEN_PID=$$; exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_ljos-mcp"))
+            .args(board.listen_at(addr))
+            .env("LISTEN_FDS", "1");
+        // SAFETY: `dup2` and `fcntl` are async-signal-safe, and the closure
+        // allocates nothing.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(passed, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().unwrap()
+    };
+
+    let mut other = start("127.0.0.1:9");
+    let (code, said) = finish_soon(&mut other);
+    assert_ne!(code, Some(0), "{said}");
+    assert!(
+        said.contains(&bound) && said.contains("127.0.0.1:9"),
+        "{said}"
+    );
+    assert!(!said.contains("listening"), "{said}");
+
+    let mut child = start(&bound);
+    let lines = stderr_lines(&mut child);
+    assert_eq!(wait_listening(&mut child, &lines), bound);
+    Session::open(&bound);
+    stop(&mut child);
 }
 
 #[test]
