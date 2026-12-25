@@ -2026,3 +2026,56 @@ fn ordinary_non_permission_events_do_not_stall_on_hung_pack() {
         "the hung listener saw an unexpected number of requests\n{answers}"
     );
 }
+
+/// Saturating `hookd-slow.sock` (used by `Stop`/`UserPromptSubmit`) must not
+/// delay or refuse fast `PreToolUse` gates on `hookd.sock`.
+#[test]
+fn slow_lane_saturation_does_not_block_fast_pretooluse() {
+    let hab = hab("slow-lane-iso");
+    let mut server = ljos(&hab, &["hookd"])
+        .env("LJOS_HOOK_SLOTS", "1")
+        .env("LJOS_HOOK_QUEUE", "1")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let fast_sock = hab.run.join("ljos/hookd.sock");
+    let slow_sock = hab.run.join("ljos/hookd-slow.sock");
+    wait_for(&fast_sock);
+    assert!(slow_sock.exists(), "hookd did not bind hookd-slow.sock");
+
+    let hold_slow = |ms: u64| {
+        let mut s = std::os::unix::net::UnixStream::connect(&slow_sock).unwrap();
+        writeln!(s, "wait {ms}").unwrap();
+        s
+    };
+    let slow_holder = hold_slow(5000);
+    let mut said = [0u8; 3];
+    std::io::Read::read_exact(&mut &slow_holder, &mut said).unwrap();
+    assert_eq!(&said, b"go ");
+    let _slow_queued = hold_slow(5000);
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut cmd = ljos(&hab, &["hook"]);
+    cmd.env("LJOS_HOOK_ADMIT_MS", "500");
+    let (took, out) = finished(
+        feed(cmd, &cursor_shell(&hab, "fast", "ls")),
+        Duration::from_secs(4),
+        "fast gate while slow lane is saturated",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\"permission\":\"allow\""), "{stdout}");
+    assert!(
+        !stderr.contains("judged in this process"),
+        "fast gate was blocked by slow lane: {stderr}"
+    );
+    assert!(
+        took < Duration::from_millis(1500),
+        "fast gate waited {took:?} while slow lane was full"
+    );
+
+    drop(slow_holder);
+    let _ = server.kill();
+    let _ = server.wait();
+}

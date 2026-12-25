@@ -135,9 +135,15 @@ pub fn admit() {
             ));
         }
     }
-    let gate = !args.iter().any(|a| a == "--prompt")
-        && crate::is_gate_event(&crate::hook_call_as(&input, event.as_deref()).event);
-    match wait_turn() {
+    let prompt_flag = args.iter().any(|a| a == "--prompt");
+    let call_event = if prompt_flag {
+        "UserPromptSubmit".to_string()
+    } else {
+        crate::hook_call_as(&input, event.as_deref()).event
+    };
+    let gate = !prompt_flag && crate::is_gate_event(&call_event);
+    let slow = is_slow_event(&call_event, prompt_flag);
+    match wait_turn(slow) {
         Ok((held, waited)) => {
             WAITED_MS.store(waited, Ordering::Relaxed);
             *HELD
@@ -223,19 +229,19 @@ fn parse_count(raw: Option<&str>) -> Option<usize> {
 }
 
 /// `LJOS_HOOK_SLOTS` as a count. Zero and other text stay at the CPU
-/// count, from 2 to 8.
+/// count, from 4 to 16.
 #[must_use]
 pub(crate) fn slots_counted(raw: Option<&str>) -> crate::Counted {
     match parse_count(raw).filter(|n| *n > 0) {
         Some(n) => crate::Counted::Used(u64::try_from(n).unwrap_or(u64::MAX)),
-        None => crate::Counted::Ignored(u64::try_from(slot_fallback()).unwrap_or(2)),
+        None => crate::Counted::Ignored(u64::try_from(slot_fallback()).unwrap_or(4)),
     }
 }
 
 fn slot_fallback() -> usize {
     std::thread::available_parallelism()
-        .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(2, 8)
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(4, 16)
 }
 
 /// `LJOS_HOOK_QUEUE` as a count. Other text stays at [`QUEUE_CAP`].
@@ -253,10 +259,22 @@ fn admit_budget() -> Duration {
 }
 
 /// `LJOS_HOOK_ADMIT_MS` as milliseconds. Other text stays at
-/// [`ADMIT_MS`] cut by [`crate::HOOK_WALL_BUDGET_MS`]. `0` is kept.
+/// [`ADMIT_MS`] cut by half of [`crate::HOOK_WALL_BUDGET_MS`], leaving room
+/// for the guard verdict inside the wall budget. `0` is kept.
 #[must_use]
 pub(crate) fn admit_from(raw: Option<&str>) -> crate::Counted {
-    crate::counted_u64(raw, ADMIT_MS.min(crate::HOOK_WALL_BUDGET_MS))
+    crate::counted_u64(raw, ADMIT_MS.min(crate::HOOK_WALL_BUDGET_MS / 2))
+}
+
+/// Whether a hook event runs long pack/audit work and should use the separate
+/// slow lane (`hookd-slow.sock`) so bursts of prompts or stops cannot starve
+/// fast `PreToolUse`/`PostToolUse` tool gates on `hookd.sock`.
+fn is_slow_event(event: &str, prompt_flag: bool) -> bool {
+    prompt_flag
+        || matches!(
+            event,
+            "Stop" | "SubagentStop" | "UserPromptSubmit" | "PostToolUseFailure" | "SessionStart"
+        )
 }
 
 enum Ask {
@@ -266,15 +284,27 @@ enum Ask {
 
 /// A turn from the server, or with no server, this seat's flight lock.
 /// The error says why no turn came within the budget.
-fn wait_turn() -> Result<(Held, u64), String> {
+fn wait_turn(slow: bool) -> Result<(Held, u64), String> {
     let dir = run_dir();
     let sock = dir.join("hookd.sock");
+    let slow_sock = dir.join("hookd-slow.sock");
     let deadline = started() + admit_budget();
     // No server can listen on a path this long; do not wait for one.
     if sock.as_os_str().len() > SOCKET_PATH_MAX {
         return flight(&dir, deadline);
     }
-    match ask(&sock, deadline) {
+    let use_slow = slow && slow_sock.as_os_str().len() <= SOCKET_PATH_MAX;
+    let ask_lane = || -> Result<(Held, u64), Ask> {
+        if use_slow {
+            match ask(&slow_sock, deadline) {
+                Err(Ask::NoServer) => ask(&sock, deadline),
+                other => other,
+            }
+        } else {
+            ask(&sock, deadline)
+        }
+    };
+    match ask_lane() {
         Ok(turn) => return Ok(turn),
         Err(Ask::Refused(why)) => return Err(why),
         Err(Ask::NoServer) => {}
@@ -289,7 +319,7 @@ fn wait_turn() -> Result<(Held, u64), String> {
         while Instant::now() < retry_until {
             std::thread::sleep(Duration::from_millis(backoff_ms));
             backoff_ms = (backoff_ms * 2).min(5);
-            match ask(&sock, deadline) {
+            match ask_lane() {
                 Ok(turn) => {
                     outcome = Some(Ok(turn));
                     break;
@@ -663,7 +693,7 @@ fn flight(dir: &Path, deadline: Instant) -> Result<(Held, u64), String> {
 }
 
 /// How many hook calls may run at once: `LJOS_HOOK_SLOTS`, else the CPU
-/// count between 2 and 8.
+/// count between 4 and 16.
 fn slots() -> usize {
     usize::try_from(slots_counted(std::env::var("LJOS_HOOK_SLOTS").ok().as_deref()).value())
         .unwrap_or_else(|_| slot_fallback())
@@ -974,65 +1004,22 @@ fn same_user(_stream: &UnixStream) -> bool {
     true
 }
 
-/// `ljos hookd`: hand out hook slots on `hookd.sock` in the runtime
-/// directory until idle. A second server finds the lock taken and exits
-/// 0, so starting one is safe at any time. The server also exits when its
-/// socket is removed or replaced.
-#[must_use]
-pub fn serve() -> i32 {
-    let dir = run_dir();
-    let Some(lock) = open_lock(&dir.join("hookd.lock")) else {
-        say!(
-            "ljos hookd: cannot open {}",
-            dir.join("hookd.lock").display()
-        );
-        return 1;
-    };
-    if !try_flock(&lock) {
-        return 0;
-    }
-    let sock = dir.join("hookd.sock");
-    let _ = std::fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
-        Ok(listener) => listener,
-        Err(e) => {
-            say!("ljos hookd: cannot listen on {}: {e}", sock.display());
-            return 1;
-        }
-    };
+fn bind_socket(sock: &Path) -> std::io::Result<(UnixListener, u64)> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "sets the mode of a path that is not a git hook"
     )]
-    let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-    let ino = std::fs::metadata(&sock).map(|m| m.ino()).unwrap_or(0);
-    write_capnp_marker(&sock, ino);
-    // The binary this server runs. An install replaces the file under its
-    // path; the server then exits as soon as no call holds or waits for a
-    // slot, and the next call starts one from the installed binary.
-    let exe = std::env::current_exe().ok();
-    let exe_stamp = exe.as_deref().and_then(binary_stamp);
-    let gate = Arc::new(Gate::new(slots(), queue_cap()));
-    {
-        let gate = Arc::clone(&gate);
-        let sock = sock.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if !std::fs::metadata(&sock).is_ok_and(|m| m.ino() == ino) {
-                std::process::exit(0);
-            }
-            let replaced = exe
-                .as_deref()
-                .is_some_and(|path| binary_stamp(path) != exe_stamp);
-            if gate.idle() || (replaced && gate.drained()) {
-                let _ = std::fs::remove_file(&sock);
-                let _ = std::fs::remove_file(hookd_capnp_path(&sock));
-                std::process::exit(0);
-            }
-        });
-    }
-    // Reusable bounded worker pool: avoids per-connection OS thread creation
-    // under hook bursts while keeping idle workers capped and short-lived.
+    let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600));
+    let ino = std::fs::metadata(sock).map(|m| m.ino()).unwrap_or(0);
+    write_capnp_marker(sock, ino);
+    Ok((listener, ino))
+}
+
+/// Accept loop backed by a reusable bounded worker pool: avoids per-connection
+/// OS thread creation under hook bursts while keeping idle workers capped.
+fn run_listener(listener: UnixListener, gate: Arc<Gate>, thread_name: &'static str) {
     struct PoolState {
         pending: std::collections::VecDeque<UnixStream>,
         workers: usize,
@@ -1078,7 +1065,7 @@ pub fn serve() -> i32 {
             let gate = Arc::clone(&gate);
             let pool = Arc::clone(&pool);
             if std::thread::Builder::new()
-                .name("hookd-call".into())
+                .name(thread_name.into())
                 .stack_size(128 * 1024)
                 .spawn(move || {
                     let (lock, cv) = &*pool;
@@ -1116,6 +1103,99 @@ pub fn serve() -> i32 {
             }
         }
     }
+}
+
+/// `ljos hookd`: hand out fast tool-gate hook slots on `hookd.sock` and slow
+/// prompt/stop hook slots on `hookd-slow.sock` in the runtime directory until
+/// idle (or indefinitely with `--stay`, for a supervised user service). A
+/// second server finds the lock taken and exits 0, so starting one is safe at
+/// any time. The server also exits when its socket is removed or replaced, or
+/// when its installed binary is replaced and both lanes have drained.
+#[must_use]
+pub fn serve() -> i32 {
+    let stay = std::env::args_os().skip(2).any(|a| a == "--stay");
+    let dir = run_dir();
+    let Some(lock) = open_lock(&dir.join("hookd.lock")) else {
+        say!(
+            "ljos hookd: cannot open {}",
+            dir.join("hookd.lock").display()
+        );
+        return 1;
+    };
+    if !try_flock(&lock) {
+        return 0;
+    }
+    let slot_count = slots();
+    let cap = queue_cap();
+    let gate = Arc::new(Gate::new(slot_count, cap));
+    let slow_gate = Arc::new(Gate::new(slot_count, cap));
+
+    // Bind the slow lane before the fast lane so any caller waiting on
+    // `hookd.sock` sees both sockets ready.
+    let slow_sock = dir.join("hookd-slow.sock");
+    let has_slow = if slow_sock.as_os_str().len() <= SOCKET_PATH_MAX {
+        match bind_socket(&slow_sock) {
+            Ok((slow_listener, _)) => {
+                let slow_gate = Arc::clone(&slow_gate);
+                let _ = std::thread::Builder::new()
+                    .name("hookd-slow-accept".into())
+                    .spawn(move || run_listener(slow_listener, slow_gate, "hookd-slow"));
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    let sock = dir.join("hookd.sock");
+    let (listener, ino) = match bind_socket(&sock) {
+        Ok(bound) => bound,
+        Err(e) => {
+            if has_slow {
+                let _ = std::fs::remove_file(&slow_sock);
+                let _ = std::fs::remove_file(hookd_capnp_path(&slow_sock));
+            }
+            say!("ljos hookd: cannot listen on {}: {e}", sock.display());
+            return 1;
+        }
+    };
+    // The binary this server runs. An install replaces the file under its
+    // path; the server then exits as soon as no call holds or waits for a
+    // slot, and the next call starts one from the installed binary.
+    let exe = std::env::current_exe().ok();
+    let exe_stamp = exe.as_deref().and_then(binary_stamp);
+    {
+        let gate = Arc::clone(&gate);
+        let slow_gate = Arc::clone(&slow_gate);
+        let sock = sock.clone();
+        let slow_sock = has_slow.then_some(slow_sock);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !std::fs::metadata(&sock).is_ok_and(|m| m.ino() == ino) {
+                if let Some(slow) = &slow_sock {
+                    let _ = std::fs::remove_file(slow);
+                    let _ = std::fs::remove_file(hookd_capnp_path(slow));
+                }
+                std::process::exit(0);
+            }
+            let replaced = exe
+                .as_deref()
+                .is_some_and(|path| binary_stamp(path) != exe_stamp);
+            let idle = !stay && gate.idle() && slow_gate.idle();
+            let drained = gate.drained() && slow_gate.drained();
+            if idle || (replaced && drained) {
+                let _ = std::fs::remove_file(&sock);
+                let _ = std::fs::remove_file(hookd_capnp_path(&sock));
+                if let Some(slow) = &slow_sock {
+                    let _ = std::fs::remove_file(slow);
+                    let _ = std::fs::remove_file(hookd_capnp_path(slow));
+                }
+                std::process::exit(0);
+            }
+        });
+    }
+    run_listener(listener, gate, "hookd-call");
     drop(lock);
     0
 }
@@ -1594,5 +1674,39 @@ mod tests {
         let res = ask(&sock, Instant::now() + Duration::from_secs(2));
         assert!(matches!(res, Ok((_, 7))), "unexpected capnp reply");
         let _ = capnp_server.join();
+    }
+
+    #[test]
+    fn slow_events_use_separate_lane_and_default_admit_leaves_guard_budget() {
+        let _env_read = crate::test_env_read_lock();
+        for fast in [
+            "PreToolUse",
+            "PostToolUse",
+            "PreCompact",
+            "TurnEnd",
+            "SessionEnd",
+            "beforeShellExecution",
+            "beforeMCPExecution",
+            "beforeReadFile",
+        ] {
+            assert!(!is_slow_event(fast, false), "{fast} should use fast lane");
+        }
+        for slow in [
+            "Stop",
+            "SubagentStop",
+            "UserPromptSubmit",
+            "PostToolUseFailure",
+            "SessionStart",
+        ] {
+            assert!(is_slow_event(slow, false), "{slow} should use slow lane");
+        }
+        assert!(is_slow_event("PreToolUse", true));
+        assert!((4..=16).contains(&slot_fallback()));
+        assert!(
+            admit_from(None).value() <= crate::HOOK_WALL_BUDGET_MS / 2,
+            "default admit budget {} ms exceeds half of wall budget {} ms",
+            admit_from(None).value(),
+            crate::HOOK_WALL_BUDGET_MS
+        );
     }
 }
