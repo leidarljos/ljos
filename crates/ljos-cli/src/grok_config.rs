@@ -2,7 +2,9 @@
 //! `config.toml`. Its agent host starts a server with `HOME`, `PATH` and
 //! little else, so every value the seat resolves through the environment
 //! has to be written into the server's entry, and the vault's skills
-//! directory has to be one of the paths it reads skills from.
+//! directory has to be one of the paths it reads skills from. An entry
+//! that names a `url` reaches a server that already runs, with an
+//! environment of its own, so nothing is written for it.
 //!
 //! The file is edited as text so the person's comments and order stay;
 //! every edit is parsed again before it is kept.
@@ -60,17 +62,40 @@ fn parsed(text: &str) -> Option<toml::Table> {
     text.parse::<toml::Table>().ok()
 }
 
+fn server(table: &toml::Table) -> Option<&toml::Table> {
+    table.get("mcp_servers")?.get("ljos")?.as_table()
+}
+
 fn server_env(table: &toml::Table) -> Option<&toml::Table> {
-    table
-        .get("mcp_servers")?
-        .get("ljos")?
-        .get("env")?
-        .as_table()
+    server(table)?.get("env")?.as_table()
+}
+
+/// The address of the `ljos` server in `text` when its entry names a `url`
+/// and no `command`. A runner starts no process for such an entry.
+#[must_use]
+pub(crate) fn http_url(text: &str) -> Option<String> {
+    let table = parsed(text)?;
+    let entry = server(&table)?;
+    let given = |key: &str| {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if given("command").is_some() {
+        return None;
+    }
+    given("url").map(str::to_string)
 }
 
 /// Each key in `wanted` the `ljos` server's environment in `text` lacks.
+/// A server reached by its address lacks none.
 #[must_use]
 pub(crate) fn missing_env<'a>(text: &str, wanted: &'a [(&'static str, String)]) -> Vec<&'a str> {
+    if http_url(text).is_some() {
+        return Vec::new();
+    }
     let table = parsed(text).unwrap_or_default();
     let env = server_env(&table);
     wanted
@@ -78,6 +103,45 @@ pub(crate) fn missing_env<'a>(text: &str, wanted: &'a [(&'static str, String)]) 
         .map(|(key, _)| *key)
         .filter(|key| !env.is_some_and(|env| env.contains_key(*key)))
         .collect()
+}
+
+/// What the doctor says about the environment of the `ljos` server in
+/// `text`, and whether it is in order. `None` when there is nothing to
+/// give it.
+#[must_use]
+pub(crate) fn env_state(harness: &str, config: &Path, text: &str) -> Option<(String, bool)> {
+    let file = config.display();
+    if let Some(url) = http_url(text) {
+        let url = crate::tracker_attach::redact(&url);
+        return Some((
+            format!(
+                "{harness}: {file} names the ljos server at {url}, which has its own environment"
+            ),
+            true,
+        ));
+    }
+    let wanted = wanted_env();
+    if wanted.is_empty() {
+        return None;
+    }
+    let missing = missing_env(text, &wanted).join(", ");
+    Some(if missing.is_empty() {
+        let given: Vec<&str> = wanted.iter().map(|(key, _)| *key).collect();
+        (
+            format!(
+                "{harness}: the ljos server in {file} is given {}",
+                given.join(", ")
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "{harness}: the ljos server in {file} is not given {missing}, and its agent host passes no other environment, so it reads another seat, tracker or pack; run `ljos onboard --harness {harness}`."
+            ),
+            false,
+        )
+    })
 }
 
 /// Whether `text` names the `ljos` server at all.
@@ -349,12 +413,17 @@ pub(crate) fn onboard_step(config: &Path, dry: bool) -> Step {
         };
     }
     if edited == text {
+        let file = config.display();
+        let detail = match http_url(&text) {
+            Some(url) => format!(
+                "{file} names the ljos server at {}, and its skills paths are set",
+                crate::tracker_attach::redact(&url)
+            ),
+            None => format!("the ljos server environment and skills paths in {file} are set"),
+        };
         return Step {
             what,
-            detail: format!(
-                "the ljos server environment and skills paths in {} are set",
-                config.display()
-            ),
+            detail,
             ok: true,
         };
     }
@@ -493,5 +562,40 @@ mod tests {
             ["/a".to_string(), "/v/skills".to_string()]
         );
         assert_eq!(parsed(&edited).unwrap()["x"]["y"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn a_server_reached_by_its_address_gets_no_environment() {
+        let _env_read = crate::test_env_read_lock();
+        let address = "http://127.0.0.1:8762/mcp";
+        for text in [
+            format!("[mcp_servers.ljos]\nurl = \"{address}\"\nenabled = true\n"),
+            format!("mcp_servers.ljos.url = \"{address}\"\n"),
+            format!("[mcp_servers.ljos]\ncommand = \"\"\nurl = \" {address} \"\n"),
+        ] {
+            assert_eq!(http_url(&text).as_deref(), Some(address), "{text}");
+            assert!(missing_env(&text, &wanted()).is_empty(), "{text}");
+            assert_eq!(with_env(&text, &wanted()), None, "{text}");
+        }
+        for text in [
+            "[mcp_servers.ljos]\nurl = \"  \"\n".to_string(),
+            "[mcp_servers.ljos]\ncommand = \"ljos-mcp\"\n".to_string(),
+            format!("[mcp_servers.ljos]\ncommand = \"ljos-mcp\"\nurl = \"{address}\"\n"),
+        ] {
+            assert_eq!(http_url(&text), None, "{text}");
+            assert_eq!(missing_env(&text, &wanted()).len(), 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_doctor_names_the_address_without_a_password() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "[mcp_servers.ljos]\nurl = \"http://me:pw@127.0.0.1:8762/mcp\"\n";
+        let (said, ok) = env_state("grok", Path::new("/c/config.toml"), text).unwrap();
+        assert!(ok);
+        assert_eq!(
+            said,
+            "grok: /c/config.toml names the ljos server at http://127.0.0.1:8762/mcp, which has its own environment"
+        );
     }
 }

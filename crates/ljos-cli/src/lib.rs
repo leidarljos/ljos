@@ -21861,29 +21861,12 @@ fn harness_rows() -> Vec<Habitat> {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
                     let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    let wanted = grok_config::wanted_env();
-                    let missing = grok_config::missing_env(&text, &wanted);
-                    if !wanted.is_empty() {
+                    if let Some((state, ok)) = grok_config::env_state(&h.name, &path, &text) {
                         rows.push(Habitat {
-                        name: "runner mcp env",
-                        state: if missing.is_empty() {
-                            format!(
-                                "{}: the ljos server in {} is given {}",
-                                h.name,
-                                path.display(),
-                                wanted.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
-                            )
-                        } else {
-                            format!(
-                                "{}: the ljos server in {} is not given {}, and its agent host passes no other environment, so it reads another seat, tracker or pack; run `ljos onboard --harness {}`.",
-                                h.name,
-                                path.display(),
-                                missing.join(", "),
-                                h.name
-                            )
-                        },
-                        ok: missing.is_empty(),
-                    });
+                            name: "runner mcp env",
+                            state,
+                            ok,
+                        });
                     }
                     if let Some(dir) = grok_config::wanted_skills() {
                         let listed = grok_config::has_skill_path(&text, &dir);
