@@ -1,4 +1,5 @@
-//! A test asks for `age-keygen`, `emacs`, `packsetd` or `vissue` before it runs.
+//! A test asks for `age-keygen`, `emacs`, `ljos-consensus`, `packsetd` or
+//! `vissue` before it runs.
 //!
 //! A missing tool prints one line and the test returns. The line names the
 //! tool, the version and the one command that installs it.
@@ -6,7 +7,8 @@
 //! that set the variable cannot pass a test it did not run.
 //!
 //! `vissue` is the row in `.github/sibling-pin`. `packsetd` is the version
-//! and stamp in `scripts/sibling-tools.sh`. `age-keygen` 1.1.1 is the `age`
+//! and stamp in `scripts/sibling-tools.sh`, which names the version of
+//! `ljos-consensus` as well. `age-keygen` 1.1.1 is the `age`
 //! package the `test` job installs on Ubuntu 24.04. That binary's
 //! `--version` line is the number alone, so the check is that `age-keygen`
 //! is a file on `PATH`. A newer age-keygen still runs the test. The number
@@ -52,6 +54,8 @@ const SIBLING_COMMAND: &str = "source scripts/sibling-tools.sh";
 pub enum Tool {
     /// `age-keygen` from the `age` package.
     AgeKeygen,
+    /// `ljos-consensus` at the commit `scripts/sibling-tools.sh` builds.
+    Consensus,
     /// `emacs` with Org, from the `emacs-nox` package.
     Emacs,
     /// `packsetd` at the commit `scripts/sibling-tools.sh` builds.
@@ -64,6 +68,7 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::AgeKeygen => "age-keygen",
+            Self::Consensus => "ljos-consensus",
             Self::Emacs => "emacs",
             Self::Packsetd => "packsetd",
             Self::Vissue => "vissue",
@@ -74,7 +79,7 @@ impl Tool {
         match self {
             Self::AgeKeygen => AGE_COMMAND,
             Self::Emacs => EMACS_COMMAND,
-            Self::Packsetd | Self::Vissue => SIBLING_COMMAND,
+            Self::Consensus | Self::Packsetd | Self::Vissue => SIBLING_COMMAND,
         }
     }
 
@@ -83,6 +88,7 @@ impl Tool {
     fn version(self) -> String {
         match self {
             Self::AgeKeygen => AGE_VERSION.to_string(),
+            Self::Consensus => pins().consensus_version.clone(),
             Self::Emacs => EMACS_VERSION.to_string(),
             Self::Packsetd => {
                 let pin = pins();
@@ -102,6 +108,7 @@ struct Pins {
     vissue_version: String,
     packset_version: String,
     packset_stamp: String,
+    consensus_version: String,
 }
 
 fn pins() -> &'static Pins {
@@ -126,6 +133,7 @@ fn read_pins() -> Pins {
         vissue_version: vissue_version(&pin_text),
         packset_version: assignment(&script_text, "packset_version"),
         packset_stamp: assignment(&script_text, "packset_stamp"),
+        consensus_version: assignment(&script_text, "consensus_version"),
     }
 }
 
@@ -281,6 +289,14 @@ fn act(tool: Tool, path: &OsStr, require_tools: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
+    const EVERY_TOOL: [Tool; 5] = [
+        Tool::AgeKeygen,
+        Tool::Consensus,
+        Tool::Emacs,
+        Tool::Packsetd,
+        Tool::Vissue,
+    ];
+
     fn stand_in(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
         ljos_cli::install_executable(&path, body)
@@ -297,7 +313,7 @@ mod tests {
     #[test]
     fn a_missing_tool_skips() {
         let _env = env_lock();
-        for tool in [Tool::AgeKeygen, Tool::Emacs, Tool::Packsetd, Tool::Vissue] {
+        for tool in EVERY_TOOL {
             let line = skip_line(tool);
             assert_eq!(line.lines().count(), 1, "{line}");
             assert!(line.contains(tool.name()), "{line}");
@@ -354,12 +370,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vissue = format!("#!/bin/sh\necho 'vissue {}'\n", Tool::Vissue.version());
         let packsetd = format!("#!/bin/sh\necho 'packsetd {}'\n", Tool::Packsetd.version());
+        let consensus = format!(
+            "#!/bin/sh\necho 'ljos-consensus {}'\n",
+            Tool::Consensus.version()
+        );
         stand_in(dir.path(), "vissue", &vissue);
         stand_in(dir.path(), "packsetd", &packsetd);
+        stand_in(dir.path(), "ljos-consensus", &consensus);
         stand_in(dir.path(), "age-keygen", "#!/bin/sh\nexit 0\n");
         stand_in(dir.path(), "emacs", "#!/bin/sh\nexit 0\n");
         let path = dir.path().as_os_str();
-        for tool in [Tool::AgeKeygen, Tool::Emacs, Tool::Packsetd, Tool::Vissue] {
+        for tool in EVERY_TOOL {
             assert_eq!(consider(path, tool, None), Action::Run, "{tool:?}");
             assert_eq!(consider(path, tool, Some("1")), Action::Run, "{tool:?}");
             assert!(!act(tool, path, Some("1")), "{tool:?} did not run");

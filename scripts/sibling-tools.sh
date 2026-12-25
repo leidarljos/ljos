@@ -12,10 +12,10 @@
 # $XDG_CACHE_HOME/ljos/sibling-bin, else ~/.cache/ljos/sibling-bin.
 # Running the file still takes DEST and installs there.
 #
-# .github/sibling-pin names vissue, claimdag and deedar. packset, phronesis
-# and ljos-policyd are pinned below. Those three are not rows of the pin
-# file: the tests parse that file as exactly vissue, claimdag and deedar,
-# and these three are not built the same way. CI and a local run both
+# .github/sibling-pin names vissue, claimdag and deedar. packset, phronesis,
+# ljos-policyd and ljos-consensus are pinned below. Those four are not rows
+# of the pin file: the tests parse that file as exactly vissue, claimdag and
+# deedar, and these four are not built the same way. CI and a local run both
 # call this script, so the commits live in one place.
 #
 # Each tool's first --version line has to be the whole pin. A substring
@@ -82,6 +82,10 @@ phronesis_sha=7d308e2d4019e0f5b083ab3d2ff7f09dc3886553
 policyd_repo=https://github.com/leidarljos/ljos-policyd.git
 policyd_sha=b2290e8c41acfb78d631feaf24a11b05f6f752e4
 policyd_version=0.10.1
+
+consensus_repo=https://github.com/leidarljos/consensus.git
+consensus_sha=1f57d1314a6835f9f618241674d4a91d55e86762
+consensus_version=0.12.0
 
 usage() {
   printf '%s\n' "usage: scripts/sibling-tools.sh DEST"
@@ -177,6 +181,7 @@ already() {
   matches "$dest/packset" "packset ${packset_version} (${packset_stamp})" --version || return 1
   matches "$dest/packsetd" "packsetd ${packset_version} (${packset_stamp})" --version || return 1
   matches "$dest/ljos-policyd" "ljos-policyd ${policyd_version} (phronesis)" version || return 1
+  matches "$dest/ljos-consensus" "ljos-consensus ${consensus_version}" --version || return 1
 }
 
 verify() {
@@ -187,6 +192,7 @@ verify() {
   expect_line "packset --version" "$dest/packset" "packset ${packset_version} (${packset_stamp})" --version || ok=1
   expect_line "packsetd --version" "$dest/packsetd" "packsetd ${packset_version} (${packset_stamp})" --version || ok=1
   expect_line "ljos-policyd version" "$dest/ljos-policyd" "ljos-policyd ${policyd_version} (phronesis)" version || ok=1
+  expect_line "ljos-consensus --version" "$dest/ljos-consensus" "ljos-consensus ${consensus_version}" --version || ok=1
   return "$ok"
 }
 
@@ -264,6 +270,14 @@ build_policyd() {
   install -m 0755 "$pol/target/release/ljos-policyd" "$dest/ljos-policyd"
 }
 
+build_consensus() {
+  local dir=$work/consensus
+  printf 'sibling-tools: building ljos-consensus %s\n' "$consensus_sha"
+  fetch_commit "$dir" "$consensus_repo" "$consensus_sha"
+  cargo build --locked --manifest-path "$dir/Cargo.toml" --bin ljos-consensus
+  install -m 0755 "$dir/target/debug/ljos-consensus" "$dest/ljos-consensus"
+}
+
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   usage
   exit 0
@@ -294,4 +308,5 @@ trap 'rm -rf "$work"' EXIT
 build_siblings
 build_packset
 build_policyd
+build_consensus
 verify
