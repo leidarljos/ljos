@@ -338,8 +338,8 @@ fn no_gate_line(said: &str, what: &str) {
     );
 }
 
-/// The label on a push onto a protected branch names `ticket`, the one its
-/// conversation sits on, or says that it sits on none.
+/// The label on a push onto a protected branch names `ticket`, or says
+/// that the conversation sits on none.
 fn labelled_with(ticket: Option<&str>, said: &str, what: &str) {
     let says = ticket.map_or("this conversation sits on none".into(), |ticket| {
         format!("`ljos consensus {ticket} --no-file`")
@@ -352,7 +352,8 @@ fn labelled_with(ticket: Option<&str>, said: &str, what: &str) {
 
 /// Whose a hook call is, as its answers show: `ask` puts a shell line to
 /// the hook in that call. The gate has no line on a merge, whoever makes
-/// it, and labels a push with the ticket the call's conversation sits on.
+/// it. It labels a push with the ticket held by the call's conversation, or
+/// by the seat itself.
 fn counts_for(ticket: Option<&str>, what: &str, ask: impl Fn(&str) -> String) {
     no_gate_line(&ask(MERGE), &format!("a merge, {what}"));
     labelled_with(ticket, &ask(PUSH), &format!("a push, {what}"));
@@ -369,6 +370,13 @@ fn drain(home: &Box_) {
         .output()
         .unwrap();
     assert!(out.status.success(), "drain: {}", text_of(&out));
+}
+
+/// `row`, what `ljos doctor` says of the gate, names `ISSUE` as the ticket
+/// its conversation sits on.
+fn sits_on_the_issue(row: &str, what: &str) {
+    let says = format!("this conversation sits on {ISSUE}");
+    assert!(row.contains(&says), "{what}:\n{row}");
 }
 
 fn sits_nowhere(row: &str, what: &str) {
@@ -812,12 +820,11 @@ fn a_session_id_never_names_the_gates_conversation() {
 /// A subagent has its own conversation id, `sand-sub...`, and no parent
 /// in its payload. The runner starts its tools under the process that
 /// opened the parent's sitting. That process's own environment names X and
-/// X's hold recorded its pid, so the subagent's calls count for X's ticket,
-/// for the shell hook and the git hook alike. Any other id is judged by its
-/// name alone, so Z's calls count for no ticket under X's process. A shared
-/// parent that names no conversation, or a wrapper such as `ljos`, links
-/// nobody, so neither Z's calls nor its subagent's count for X's ticket
-/// there.
+/// X's hold recorded its pid, so the subagent sits on X's ticket, under a
+/// holder of its own. Any other id is judged by its name alone, so Z does
+/// not sit on it for being a child of X's process. A shared parent that
+/// names no conversation, or a wrapper such as `ljos`, links nobody, so
+/// there neither Z nor Z's subagent sits on X's ticket.
 #[test]
 fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
     const SUB: &str = "sand-subagent-0001cccc";
@@ -828,30 +835,26 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
     let claim = format!("\"$LJOS\" claim {ISSUE} >/dev/null 2>&1");
     let hook = "\"$LJOS\" hook < \"$PAYLOAD\"";
     let commit = "\"$LJOS\" seat; exec \"$LJOS\" git-hook pre-commit";
+    let doctor = "\"$LJOS\" doctor --all";
 
     for (shell, what) in [(CONV_X, "the parent's"), (CONV_Y, "another conversation's")] {
-        counts_for(
-            Some(ISSUE),
-            &format!("the subagent's call, {what} id in the hook env"),
-            |line| {
-                home.under(
-                    &python,
-                    &x,
-                    &home.payload(Some(SUB.into()), line),
-                    &[(None, &claim), (Some(shell), hook)],
-                )
-            },
+        let said = home.under(
+            &python,
+            &x,
+            &home.payload(Some(SUB.into()), MERGE),
+            &[(None, &claim), (Some(shell), hook)],
+        );
+        no_gate_line(
+            &said,
+            &format!("the subagent's merge, {what} id in the hook env"),
         );
     }
+    let said = home.under(&python, &x, "", &[(None, &claim), (Some(SUB), doctor)]);
+    sits_on_the_issue(&said, "the subagent's doctor under X's process");
     let said = home.under(&python, &x, "", &[(None, &claim), (Some(SUB), commit)]);
-    assert!(said.contains("EXIT 0"), "the subagent's commit:\n{said}");
-    speaks_for(CONV_X, &said, "the subagent's commit under X's process");
+    commit_of(SUB, &said, "the subagent's commit under X's process");
     let said = home.under(&python, &x, "", &[(None, &claim), (Some(CONV_Z), commit)]);
-    assert!(
-        said.contains("EXIT 0"),
-        "Z's commit under X's process:\n{said}"
-    );
-    speaks_for(CONV_Z, &said, "Z's commit under X's process");
+    commit_of(CONV_Z, &said, "Z's commit under X's process");
     counts_for(None, "Z's call under X's process", |line| {
         home.under(
             &python,
@@ -860,34 +863,32 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
             &[(None, &claim), (None, hook)],
         )
     });
+    let said = home.under(&python, &x, "", &[(None, &claim), (Some(CONV_Z), doctor)]);
+    sits_nowhere(&said, "Z's doctor under X's process");
 
     // Shared id-less parent: X claims in its shell, then Z's subagent and Z
     // run under the same shared parent.
     for (conv, what) in [(SUB, "Z's subagent"), (CONV_Z, "Z")] {
-        counts_for(
-            None,
-            &format!("a call of {what} under a shared parent that names no conversation"),
-            |line| {
-                home.under(
-                    &python,
-                    &[],
-                    &home.payload(Some(conv.into()), line),
-                    &[(Some(CONV_X), &claim), (Some(CONV_Z), hook)],
-                )
-            },
-        );
+        let under = "under a shared parent that names no conversation";
+        counts_for(None, &format!("a call of {what} {under}"), |line| {
+            home.under(
+                &python,
+                &[],
+                &home.payload(Some(conv.into()), line),
+                &[(Some(CONV_X), &claim), (Some(CONV_Z), hook)],
+            )
+        });
+        let ran = |line| {
+            home.under(
+                &python,
+                &[],
+                "",
+                &[(Some(CONV_X), &claim), (Some(conv), line)],
+            )
+        };
+        sits_nowhere(&ran(doctor), &format!("the doctor of {what} {under}"));
+        commit_of(conv, &ran(commit), &format!("a commit of {what} {under}"));
     }
-    let said = home.under(
-        &python,
-        &[],
-        "",
-        &[(Some(CONV_X), &claim), (Some(SUB), commit)],
-    );
-    assert!(
-        said.contains("EXIT 0"),
-        "Z's subagent commit under a shared parent:\n{said}"
-    );
-    speaks_for(SUB, &said, "Z's subagent commit under a shared parent");
 
     let fake = home.run.join("fake");
     std::fs::create_dir_all(&fake).unwrap();
@@ -912,16 +913,25 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
             )
         },
     );
+    let said = home.under(
+        &fake.join("ljos"),
+        &x,
+        "",
+        &[(None, &forge), (Some(SUB), doctor)],
+    );
+    sits_nowhere(
+        &said,
+        "a subagent's doctor under an ljos process that names X",
+    );
 }
 
-/// A terminal harness hook names its conversation by `session_id` and the
-/// conversation's shells by the stamp in the environment. A subagent's
-/// call carries the parent's `session_id` and an `agent_id`, and counts
-/// for the parent's ticket. A `session_id` that names nobody counts for
-/// none, whatever the environment says; a payload with no session key at
-/// all is judged by the environment.
+/// A terminal harness gives its hooks the stamp it gives the conversation's
+/// shells, and the gate reads the holder there. A subagent's call, which
+/// carries the parent's `session_id` and an `agent_id`, counts for the
+/// parent's ticket. So does a call whose payload has no session key, or a
+/// `session_id` that names nobody.
 #[test]
-fn a_terminal_harness_subagent_counts_for_its_parent_and_an_unusable_session_id_for_nobody() {
+fn a_terminal_harness_call_counts_for_the_conversation_its_hook_is_stamped_with() {
     const P: &str = "claude-sess-0001aaaa";
     let home = Box_::new();
     let p = [("CLAUDE_SESSION_ID", P)];
@@ -960,9 +970,8 @@ fn a_terminal_harness_subagent_counts_for_its_parent_and_an_unusable_session_id_
         serde_json::json!(null),
         serde_json::json!("ab"),
     ] {
-        counts_for(None, &format!("a call whose session_id is {bad}"), |line| {
-            ask(Some(bad.clone()), line)
-        });
+        let what = format!("a call whose session_id is {bad}");
+        counts_for(Some(ISSUE), &what, |line| ask(Some(bad.clone()), line));
     }
 
     // A subagent when the shell has no session id stamped: the parent sits
@@ -1209,12 +1218,12 @@ fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
     );
 }
 
-/// A `hold-*` record forged with another conversation's tag is no sitting
-/// while the tracker row carries the real conversation's tag, and a shell
-/// command that redirects into a `hold-*` file in the runtime directory is
-/// warned on by the command check, and runs.
+/// A copy of X's `hold-*` record with Z's tag is no sitting of Z's: the
+/// record names X's conversation too, and the tracker row carries X's tag
+/// when it does not. A shell command that redirects into a `hold-*` file in
+/// the runtime directory is warned on by the command check, and runs.
 #[test]
-fn a_forged_sitting_record_is_no_sitting_while_the_tracker_names_another_conversation() {
+fn a_forged_sitting_record_is_no_sitting() {
     let home = Box_::new();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
@@ -1250,26 +1259,28 @@ fn a_forged_sitting_record_is_no_sitting_while_the_tracker_names_another_convers
         .map(String::from)
         .collect();
     let mut forged = lines;
-    forged[0] = holder(CONV_Z);
     let forged_path = home.run.join("ljos/hold-zz");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(&forged_path, forged.join("\n") + "\n").unwrap();
-    no_gate_line(
-        &home.hook(CONV_Z, MERGE, &[]),
-        "Z's merge on the forged record",
-    );
-    let row = home.gate_row(CONV_Z);
-    let says = format!(
+    let claimed = format!(
         "the tracker has {ISSUE} claimed by {}, not by this seat",
         holder(CONV_X)
     );
-    assert!(
-        row.contains(&says),
-        "Z's doctor does not say {says}:\n{row}"
-    );
+    for (at, z, says) in [
+        (0, holder(CONV_Z), "this conversation holds no live sitting"),
+        (8, CONV_Z.to_string(), claimed.as_str()),
+    ] {
+        forged[at] = z;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&forged_path, forged.join("\n") + "\n").unwrap();
+        no_gate_line(
+            &home.hook(CONV_Z, MERGE, &[]),
+            "Z's merge on the forged record",
+        );
+        let row = home.gate_row(CONV_Z);
+        assert!(row.contains(says), "Z's doctor does not say {says}:\n{row}");
+    }
     let _ = std::fs::remove_file(&forged_path);
 }
 
@@ -1497,7 +1508,8 @@ fn an_mcp_sitting_counts_for_its_conversation_with_and_without_meta() {
     let _ = srv1b.wait();
 
     // 1c. X sits without _meta and the record cannot be rewritten: the
-    // seat is not adopted, so it must not cover a second conversation.
+    // seat's sitting is not adopted, and a second conversation does not sit
+    // on it.
     clear_holds();
     let _ = home.hook_with(&pre_x, &[]);
     let (_, mut srv1c) = mcp_call(None);
@@ -1522,10 +1534,13 @@ fn an_mcp_sitting_counts_for_its_conversation_with_and_without_meta() {
     );
     ljos_cli::change_mode(&bare_path, mode & !0o222).unwrap();
     let _ = home.hook(CONV_X, MERGE, &[]);
-    counts_for(
-        None,
-        "Y's call after X adopted a bare record it could not rewrite",
-        |line| home.hook(CONV_Y, line, &[]),
+    no_gate_line(
+        &home.hook(CONV_Y, MERGE, &[]),
+        "Y's merge after X could not rewrite the bare record",
+    );
+    sits_nowhere(
+        &home.gate_row(CONV_Y),
+        "the doctor of Y after X could not rewrite the bare record",
     );
     ljos_cli::change_mode(&bare_path, mode | 0o200).unwrap();
     let _ = srv1c.kill();
@@ -2264,11 +2279,11 @@ fn rv8_a_one_shot_commit_behind_an_ordinary_wrapper_speaks_for_its_conversation(
     }
 }
 
-/// RV9. A script that execs git with another conversation's id without
-/// changing `_` is refused because `_` names python. A hidden script
-/// under an unstamped runner that also rewrites `_` to `/usr/bin/git`
-/// matches bash's exec layout and is a known limit at the run layer, as
-/// on base.
+/// RV9. A script file that execs git with another conversation's id leaves
+/// `_` naming python. That id is not read, and the commit speaks for the
+/// seat alone. A hidden script under an unstamped runner that also rewrites
+/// `_` to `/usr/bin/git` matches bash's exec layout and is a known limit at
+/// the run layer.
 #[test]
 fn rv9_a_script_that_execs_git_with_anothers_id_does_not_commit_on_its_sitting() {
     let (home, commit) = rv_sat_x();
@@ -2285,7 +2300,9 @@ fn rv9_a_script_that_execs_git_with_anothers_id_does_not_commit_on_its_sitting()
     .unwrap();
     let line = format!("python3 {}", forge.display());
     let said = home.rv_runner("node", "bash -c", &["CURSOR_AGENT"], &[], &[(z, &line)]);
-    commit_of(CONV_Z, &said, &line);
+    assert!(said.contains("EXIT 0"), "`{line}` did not run:\n{said}");
+    no_gate_line(&said, &line);
+    assert_eq!(seat_holder(&said), "inky", "`{line}`:\n{said}");
 }
 
 fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
@@ -3161,7 +3178,7 @@ fn two_conversations_racing_on_a_bare_seat_hold_adopts_at_most_one() {
     let _ = sleeper.wait();
 }
 
-/// A live bare-seat sitting is not handed to Z because a
+/// Z does not sit on a live bare-seat sitting, also when a
 /// `session-bare-SEAT` record names Z. Any program of the user can write
 /// that record.
 #[test]
@@ -3196,9 +3213,11 @@ fn a_forged_bare_session_record_does_not_hand_z_a_bare_seat_sitting() {
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(home.run.join("ljos/first-hook-conv"), format!("{CONV_Y}\n")).unwrap();
-    counts_for(None, "Z's call on Y's bare-seat sitting", |line| {
-        home.hook(CONV_Z, line, &[])
-    });
+    no_gate_line(
+        &home.hook(CONV_Z, MERGE, &[]),
+        "Z's merge on Y's bare-seat sitting",
+    );
+    sits_nowhere(&home.gate_row(CONV_Z), "the doctor of Z");
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
@@ -3208,10 +3227,13 @@ fn a_forged_bare_session_record_does_not_hand_z_a_bare_seat_sitting() {
         format!("inky\n{}\nids\t{CONV_Z}\n", holder(CONV_Z)),
     )
     .unwrap();
-    counts_for(
-        None,
-        "Z's call after a session-bare-inky record names Z",
-        |line| home.hook(CONV_Z, line, &[]),
+    no_gate_line(
+        &home.hook(CONV_Z, MERGE, &[]),
+        "Z's merge after a session-bare-inky record names Z",
+    );
+    sits_nowhere(
+        &home.gate_row(CONV_Z),
+        "the doctor of Z after a session-bare-inky record names Z",
     );
     let _ = sleeper.kill();
     let _ = sleeper.wait();
