@@ -87,7 +87,7 @@ The built-in law covers:
 - deletes: ``rm -rf`` outside the work tree and ``/tmp``, and recursive ``chmod`` or ``chown`` on system trees
 - shared history: a force push to ``main``, ``master``, ``develop`` or a protected branch
 - published refs: deleting a remote branch, ``git filter-branch``, ``git filter-repo``, ``git reflog expire``, and deleting a published ref
-- uncommitted work: ``git reset --hard``, ``git clean -f``, ``git checkout .`` and ``git stash clear``, as one warning
+- uncommitted work: ``git reset --hard``, ``git clean -fd``, ``git checkout .`` and ``git stash clear``, as one warning
 - credentials: reading a named credential file, or sending one over the network
 - its own rules: writes to the hook files, the policy files and the ljos programs
 - mail: outbound mail whose From is not the person's own address
