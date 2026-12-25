@@ -8,11 +8,14 @@
 //! and the chained hook both see the old and new shas.
 //!
 //! When `core.hooksPath` already names a directory, install leaves that
-//! setting alone and adds a delimited block to each hook there. Pre-push
-//! runs its guard before the user’s commands and restores stdin. The
-//! block calls `ljos git-hook <name>`. A missing hook file is created
-//! executable. Text that was already in the file is kept. Uninstall removes
-//! only that block, and deletes a file that held nothing else.
+//! setting alone and adds a delimited block to each active hook there
+//! (`pre-commit`, `post-commit`, `pre-push`, `post-rewrite`), removing any
+//! leftover blocks from inactive hooks. `pre-commit`, `pre-push`, and
+//! `post-rewrite` run their block before the user's commands; `pre-push` and
+//! `post-rewrite` restore stdin and unlink their temporary copy. A missing
+//! active hook file is created executable. Text that was already in the file
+//! is kept. Uninstall removes only that block, and deletes a file that held
+//! nothing else.
 //!
 //! `post-commit` and `post-rewrite` book the commit.
 //! A booking error leaves the hook successful.
@@ -93,12 +96,20 @@ pub(crate) const HOOK_NAMES: &[&str] = &[
     "post-index-change",
 ];
 
+/// Hooks that `ljos git-hook` acts on. When `core.hooksPath` belongs to the
+/// user, only these hooks need a chained block.
+const ACTIVE_HOOK_NAMES: &[&str] = &["pre-commit", "post-commit", "pre-push", "post-rewrite"];
+
 fn books_commit(name: &str) -> bool {
     matches!(name, "post-commit" | "post-rewrite")
 }
 
 fn gates_git(name: &str) -> bool {
     matches!(name, "pre-commit" | "pre-push")
+}
+
+fn prepends_block(name: &str) -> bool {
+    gates_git(name) || name == "post-rewrite"
 }
 
 /// `install`, `uninstall`, or `status`.
@@ -486,7 +497,7 @@ fn hook_block_for(name: &str, bin: &str) -> String {
         // Opening stdin twice gives the guard and the user hook independent offsets.
         return format!(
             r#"{BLOCK_BEGIN}
-_ljos_in=$(mktemp) || exit 1
+_ljos_in=$(mktemp) || {{ echo "pre-push: no temporary file can be made; nothing was pushed." >&2; exit 1; }}
 trap 'rm -f -- "$_ljos_in"' 0
 trap 'exit 1' HUP INT TERM
 cat > "$_ljos_in" || exit 1
@@ -506,10 +517,14 @@ unset _ljos_in
     if name == "post-rewrite" {
         return format!(
             "{BLOCK_BEGIN}\n\
+             _ljos_own=0\n\
              if [ -z \"${{_ljos_in:-}}\" ]; then\n\
              \t_ljos_in=$(mktemp 2>/dev/null || true)\n\
              \tif [ -n \"$_ljos_in\" ]; then\n\
+             \t\t_ljos_own=1\n\
+             \t\ttrap 'rm -f -- \"$_ljos_in\"' 0\n\
              \t\tcat > \"$_ljos_in\" || true\n\
+             \t\texec < \"$_ljos_in\" || true\n\
              \tfi\n\
              fi\n\
              if command -v ljos >/dev/null 2>&1; then\n\
@@ -525,6 +540,12 @@ unset _ljos_in
              \t\t{bin} git-hook {name} \"$@\" >&2 || {fail}\n\
              \tfi\n\
              fi\n\
+             if [ \"$_ljos_own\" = 1 ]; then\n\
+             \trm -f -- \"$_ljos_in\" || true\n\
+             \ttrap - 0\n\
+             \tunset _ljos_in\n\
+             fi\n\
+             unset _ljos_own\n\
              {BLOCK_END}\n"
         );
     }
@@ -572,7 +593,7 @@ fn shell_hook(text: &str) -> bool {
 /// path into the same block. A block from an older build, such as one
 /// whose gated call ends in `|| true`, does not count.
 fn carries_block(text: &str, name: &str) -> bool {
-    if name == "pre-push" && !shell_hook(text) {
+    if gates_git(name) && !shell_hook(text) {
         return false;
     }
     // A path cannot hold NUL, so it marks where the fallback goes.
@@ -582,7 +603,7 @@ fn carries_block(text: &str, name: &str) -> bool {
         return text.contains(&template);
     };
     text.match_indices(head).any(|(at, _)| {
-        if name == "pre-push"
+        if gates_git(name)
             && text[..at].lines().any(|line| {
                 let line = line.trim_start();
                 !line.is_empty() && !line.starts_with('#')
@@ -627,7 +648,7 @@ fn strip_all(text: &str) -> String {
 }
 
 fn merge_block(text: &str, name: &str) -> String {
-    if name != "pre-push" && has_block(text, name) {
+    if !prepends_block(name) && has_block(text, name) {
         return text.to_string();
     }
     let stripped = strip_all(text);
@@ -635,7 +656,7 @@ fn merge_block(text: &str, name: &str) -> String {
     if stripped.trim().is_empty() {
         return format!("#!/bin/sh\n{block}");
     }
-    if name == "pre-push" {
+    if prepends_block(name) {
         if stripped.starts_with("#!") {
             if let Some((shebang, body)) = stripped.split_once('\n') {
                 return format!("{shebang}\n{block}{body}");
@@ -697,7 +718,7 @@ fn owned_installed(dir: &Path) -> bool {
 }
 
 fn user_chained(dir: &Path) -> bool {
-    HOOK_NAMES.iter().all(|name| {
+    ACTIVE_HOOK_NAMES.iter().all(|name| {
         let path = dir.join(name);
         let Ok(text) = fs::read_to_string(&path) else {
             return false;
@@ -802,68 +823,25 @@ fn install_repo_push() -> Result<PathBuf> {
 }
 
 fn chain_user_hooks(dir: &Path) -> Result<()> {
-    chain_selected_hooks(dir, HOOK_NAMES)
+    let inactive: Vec<&str> = HOOK_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !ACTIVE_HOOK_NAMES.contains(name))
+        .collect();
+    chain_and_prune_hooks(dir, ACTIVE_HOOK_NAMES, &inactive)
 }
 
 fn chain_selected_hooks(dir: &Path, names: &[&str]) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("git-hooks: {}", dir.display()))?;
-    let held = crate::exe_publish::HeldDirectory::open(dir)
-        .with_context(|| format!("git-hooks: {}", dir.display()))?;
-    let mut entries = Vec::new();
-    for &name in names {
-        let path = dir.join(name);
-        let existing = held
-            .read(name)
-            .with_context(|| format!("git-hooks: {}", path.display()))?;
-        if name == "pre-push"
-            && existing
-                .as_ref()
-                .is_some_and(|entry| !std::str::from_utf8(&entry.bytes).is_ok_and(shell_hook))
-        {
-            bail!(
-                "git-hooks: {} cannot be chained as a shell hook; the hooks were left in place",
-                path.display()
-            );
-        }
-        entries.push((name, existing));
-    }
-    for (name, existing) in entries {
-        let path = dir.join(name);
-        if let Some(entry) = &existing {
-            let bytes = &entry.bytes;
-            if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
-                say!("ljos: {} is not a shell script; left it", path.display());
-                continue;
-            }
-        }
-        let text = existing
-            .as_ref()
-            .map(|entry| std::str::from_utf8(&entry.bytes).unwrap_or(""))
-            .unwrap_or("");
-        let next = merge_block(text, name);
-        let mode = existing.as_ref().map_or(0o755, |entry| entry.mode);
-        let published = if existing.is_none() {
-            held.publish(name, next.as_bytes(), 0o755)
-        } else if next != text || chained_mode(mode) != mode {
-            held.publish(name, next.as_bytes(), chained_mode(mode))
-        } else {
-            Ok(())
-        };
-        published.with_context(|| format!("git-hooks: {}", path.display()))?;
-    }
-    Ok(())
+    chain_and_prune_hooks(dir, names, &[])
 }
 
-fn strip_user_hooks(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err).with_context(|| format!("git-hooks: {}", dir.display())),
-    }
-    let held = crate::exe_publish::HeldDirectory::open(dir)
-        .with_context(|| format!("git-hooks: {}", dir.display()))?;
+fn read_strip_entries<'a>(
+    dir: &Path,
+    held: &crate::exe_publish::HeldDirectory,
+    names: &[&'a str],
+) -> Result<Vec<(&'a str, Option<crate::exe_publish::DirectoryEntry>)>> {
     let mut entries = Vec::new();
-    for &name in HOOK_NAMES {
+    for &name in names {
         let path = dir.join(name);
         if held
             .is_symlink(name)
@@ -890,6 +868,14 @@ fn strip_user_hooks(dir: &Path) -> Result<()> {
             .with_context(|| format!("git-hooks: {}", path.display()))?;
         entries.push((name, existing));
     }
+    Ok(entries)
+}
+
+fn apply_strip_entries(
+    dir: &Path,
+    held: &crate::exe_publish::HeldDirectory,
+    entries: Vec<(&str, Option<crate::exe_publish::DirectoryEntry>)>,
+) -> Result<()> {
     for (name, existing) in entries {
         let path = dir.join(name);
         let Some(existing) = existing else {
@@ -911,6 +897,68 @@ fn strip_user_hooks(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn chain_and_prune_hooks(dir: &Path, names: &[&str], prune: &[&str]) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("git-hooks: {}", dir.display()))?;
+    let held = crate::exe_publish::HeldDirectory::open(dir)
+        .with_context(|| format!("git-hooks: {}", dir.display()))?;
+    let mut entries = Vec::new();
+    for &name in names {
+        let path = dir.join(name);
+        let existing = held
+            .read(name)
+            .with_context(|| format!("git-hooks: {}", path.display()))?;
+        if gates_git(name)
+            && existing
+                .as_ref()
+                .is_some_and(|entry| !std::str::from_utf8(&entry.bytes).is_ok_and(shell_hook))
+        {
+            bail!(
+                "git-hooks: {} cannot be chained as a shell hook; the hooks were left in place",
+                path.display()
+            );
+        }
+        entries.push((name, existing));
+    }
+    let prune_entries = read_strip_entries(dir, &held, prune)?;
+    for (name, existing) in entries {
+        let path = dir.join(name);
+        if let Some(entry) = &existing {
+            let bytes = &entry.bytes;
+            if bytes.contains(&0) || !std::str::from_utf8(bytes).is_ok_and(shell_hook) {
+                say!("ljos: {} is not a shell script; left it", path.display());
+                continue;
+            }
+        }
+        let text = existing
+            .as_ref()
+            .map(|entry| std::str::from_utf8(&entry.bytes).unwrap_or(""))
+            .unwrap_or("");
+        let next = merge_block(text, name);
+        let mode = existing.as_ref().map_or(0o755, |entry| entry.mode);
+        let published = if existing.is_none() {
+            held.publish(name, next.as_bytes(), 0o755)
+        } else if next != text || chained_mode(mode) != mode {
+            held.publish(name, next.as_bytes(), chained_mode(mode))
+        } else {
+            Ok(())
+        };
+        published.with_context(|| format!("git-hooks: {}", path.display()))?;
+    }
+    apply_strip_entries(dir, &held, prune_entries)
+}
+
+fn strip_user_hooks(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("git-hooks: {}", dir.display())),
+    }
+    let held = crate::exe_publish::HeldDirectory::open(dir)
+        .with_context(|| format!("git-hooks: {}", dir.display()))?;
+    let entries = read_strip_entries(dir, &held, HOOK_NAMES)?;
+    apply_strip_entries(dir, &held, entries)
 }
 
 fn remove_owned_hooks(dir: &Path) -> Result<()> {
@@ -2679,6 +2727,177 @@ mod tests {
         strip_user_hooks(&hooks).unwrap();
         strip_user_hooks(&hooks).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_pre_commit_prepends_gate_and_rejects_appended_block() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("ours");
+        let hooks = dir.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let path = hooks.join("pre-commit");
+        let original = "#!/bin/sh\nprintf 'user\\n' > user.ran\nexit 17\n";
+        crate::install_executable(&path, original).unwrap();
+        crate::install_executable(
+            &dir.path().join("ljos"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > guard.args\nexit \"$VERDICT\"\n",
+        )
+        .unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        assert!(
+            installed.starts_with("#!/bin/sh\n# ljos:begin"),
+            "{installed}"
+        );
+        assert!(installed.ends_with("exit 17\n"), "{installed}");
+        chain_user_hooks(&hooks).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+
+        for (verdict, status) in [("1", 1), ("0", 17)] {
+            let _ = fs::remove_file(dir.path().join("user.ran"));
+            let out = crate::program("sh")
+                .unwrap()
+                .arg(&path)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .env("VERDICT", verdict)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status), "{out:?}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("guard.args")).unwrap(),
+                "git-hook\npre-commit\n"
+            );
+            assert_eq!(dir.path().join("user.ran").exists(), verdict == "0");
+        }
+
+        let hooks_s = hooks.display().to_string();
+        let appended = format!("#!/bin/sh\nexit 17\n{}", super::hook_block("pre-commit"));
+        crate::install_executable(&path, &appended).unwrap();
+        assert!(!carries_block(&appended, "pre-commit"));
+        assert!(!super::hooks_state(&ours, Some(&hooks_s)).0);
+        chain_user_hooks(&hooks).unwrap();
+        assert!(super::hooks_state(&ours, Some(&hooks_s)).0);
+        let repaired = fs::read_to_string(&path).unwrap();
+        assert!(
+            repaired.starts_with("#!/bin/sh\n# ljos:begin"),
+            "{repaired}"
+        );
+        assert!(repaired.ends_with("exit 17\n"), "{repaired}");
+
+        let py = "#!/usr/bin/python3\nprint(1)\n";
+        crate::install_executable(&path, py).unwrap();
+        let err = format!("{:#}", chain_user_hooks(&hooks).unwrap_err());
+        assert!(err.contains("pre-commit") && err.contains("shell"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), py);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_post_rewrite_replays_stdin_and_cleans_up_temp_file() {
+        let _env_read = crate::test_env_read_lock();
+        use std::io::Write;
+        use std::process::Stdio;
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        let spool = dir.path().join("spool");
+        fs::create_dir(&hooks).unwrap();
+        fs::create_dir(&spool).unwrap();
+        let path = hooks.join("post-rewrite");
+        let original = "#!/bin/sh\nprintf '%s\\n' \"$@\" > user.args\ncat > user.in\n";
+        crate::install_executable(&path, original).unwrap();
+        crate::install_executable(
+            &dir.path().join("ljos"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > guard.args\ncat > guard.in\n",
+        )
+        .unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let pairs =
+            b"1111111111111111111111111111111111111111 2222222222222222222222222222222222222222\n";
+        let mut script = crate::program("sh").unwrap();
+        let mut child = script
+            .arg(&path)
+            .arg("amend")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("TMPDIR", &spool)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(pairs).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read(dir.path().join("guard.in")).unwrap(), pairs);
+        assert_eq!(fs::read(dir.path().join("user.in")).unwrap(), pairs);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("user.args")).unwrap(),
+            "amend\n"
+        );
+        assert!(
+            fs::read_dir(&spool).unwrap().next().is_none(),
+            "post-rewrite leaked a temp file in TMPDIR"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chain_user_hooks_only_chains_active_hooks_and_prunes_stale_noops() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("ours");
+        let hooks = dir.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let lfs_user = "#!/bin/sh\necho lfs\n";
+        crate::install_executable(
+            &hooks.join("post-checkout"),
+            format!("{lfs_user}{}", super::hook_block("post-checkout")),
+        )
+        .unwrap();
+        crate::install_executable(
+            &hooks.join("fsmonitor-watchman"),
+            format!("#!/bin/sh\n{}", super::hook_block("fsmonitor-watchman")),
+        )
+        .unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let hooks_s = hooks.display().to_string();
+        assert!(super::hooks_state(&ours, Some(&hooks_s)).0);
+        for &name in ACTIVE_HOOK_NAMES {
+            assert!(hooks.join(name).is_file(), "missing active hook {name}");
+        }
+        assert!(
+            !hooks.join("fsmonitor-watchman").exists(),
+            "stale no-op stub was not pruned"
+        );
+        assert!(!hooks.join("p4-changelist").exists());
+        assert!(!hooks.join("reference-transaction").exists());
+        assert_eq!(
+            fs::read_to_string(hooks.join("post-checkout")).unwrap(),
+            lfs_user
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_push_reports_why_when_mktemp_fails() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        let fake = dir.path().join("fake");
+        fs::create_dir(&hooks).unwrap();
+        fs::create_dir(&fake).unwrap();
+        crate::install_executable(&fake.join("mktemp"), "#!/bin/sh\nexit 1\n").unwrap();
+        chain_user_hooks(&hooks).unwrap();
+        let out = crate::program("sh")
+            .unwrap()
+            .arg(hooks.join("pre-push"))
+            .arg("origin")
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("nothing was pushed"), "{err}");
     }
 
     #[cfg(unix)]
