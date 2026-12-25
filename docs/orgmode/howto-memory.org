@@ -1,56 +1,64 @@
 #+title: Keep memory current
-#+description: Keep the cards, record a number that is measured again and again, and retire a memory with its reason.
+#+description: Store a lesson, keep the cards, record a number that is measured again and again, and retire a memory with its reason.
 #+options: toc:nil num:nil
 
 * Remember a lesson
 
-=ljos remember= stores one lesson as written. A claim is two sentences at
-most, counted the same way the pack counts them, so an abbreviation or a
-decimal does not start a second lesson. A longer text is stored as one
-claim per pair of sentences. The command says it was split, then prints
-each stored id and its text, and names =ljos search=.
-The pack's limit is 29 words a sentence. A sentence the person types is
-kept, and =ljos remember --verbose= names the count and the limit.
-A sentence from anywhere else that passes that limit is kept on this
-machine only. The command says the pack refused it, that =ljos search=
-still finds the copy, and that the hook does not show it. Split the
-sentence and remember each part.
-=ljos recall ISSUE= with no lesson on that issue says so and names
-=ljos search= and =ljos remember=. Lessons that matched the title or
-the issue's tags, and were not filed on the issue, are listed under
-Related, with shown N of M. An id the tracker does not hold names =ljos search=,
-=ljos ready= and =ljos file=.
-With no =LJOS_SEAT=, the command says no seat was named and uses
-the login name, or a short stable name when that login is missing.
-The line is printed once. Set the seat before a lesson you want
-under your own name.
+A /lesson/ is a sentence the seat should remember.
+=ljos remember "TEXT"= stores it in the pack, the seat's memory store, as you wrote it.
+A lesson you type in your own terminal is stored as yours, and one that an agent stores is labelled as the agent's.
 
-A pack that answers 503, or 429, or a JSON =code= of =busy=, =queue_full=,
-=locked=, or =lock_timeout=, is asked again for =LJOS_SEARCH_BUSY_WAIT=
-seconds (2 when unset, =0= does not wait). The pause grows. A =Retry-After= in whole seconds, or a JSON =retry_ms=
-number, is one pause when it is longer than the growing pause and still fits
-in the time left in that bound.
-Words in the body are not that signal. A lesson that is not public is written to
-=~/.local/state/ljos/note-queue.jsonl= before the pack is called, so a
-busy or absent pack does not drop it. A public lesson is not queued. When the pack is busy the command exits 1 and prints =Nothing was stored. Run `ljos remember` again.= When the pack does not answer the command exits 1 and prints =remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.= When the pack stays busy, a lesson that is not public
-exits 0 and prints =Queued; indexing waits for the pack.= A later
-ljos command sends the copy, and it stays queued if ljos is not run again. A second send does not
-store another lesson. The queued copy keeps the =--valid-from= and =--valid-to= window. A send that comes back as a different atom leaves that row queued and prints one warning.
-A refusal on content names the case: size, or policy.
-A lesson that duplicates an atom already in the pack prints that atom id.
+- A memory holds at most two sentences. A longer text becomes one memory for each pair of sentences, and the command prints each id with its text. An abbreviation or a decimal does not end a sentence.
+- A text of more than 1000 characters is refused, and so is an empty one. Both exit 2.
+- A sentence has room for 29 words. A longer sentence that you type is kept, and =ljos remember --verbose= prints its length and the limit. A longer one from any other source stays on this machine: =ljos search= finds it, and the prompt hook does not show it. Split the sentence and remember each part.
+- A lesson that the pack already has is not stored again, and the command prints the id of the first one.
+- When the pack refuses the text itself, the message names the reason: size, or policy.
+
+With no seat set, the lesson is stored under the login name, or under a short name when there is no login name, and the first such write says so.
+Set =LJOS_SEAT= before you store a lesson that should have your own seat's name.
+
+** See the lessons on a ticket
+
+=ljos recall ISSUE= prints the ticket and the lessons that were filed on it.
+Under =Related= it lists lessons that match the ticket's title or tags and were not filed on it, with a count such as =shown 2 of 7=.
+When no lesson was filed on the ticket, it says so and names =ljos remember=.
+For an id that the tracker does not have, it names the closest id, or =ljos ready=.
+
+** When the pack is busy
+
+A lesson that is not public is written to =~/.local/state/ljos/note-queue.jsonl= before the pack is called.
+So a pack that is busy or stopped does not lose it, and a later =ljos= command sends it.
+When no =ljos= command runs again, it stays in the queue.
+A public lesson is not queued, so run the command again.
+
+| The pack | A lesson that is not public | A public lesson (=--public=) |
+|---+---+---|
+| stays busy | exits 0 with =Queued; indexing waits for the pack.= | exits 1 with =Nothing was stored. Run `ljos remember` again.= |
+| does not answer | exits 0 with =Memory busy: queued 1 write, it will be saved on a later call.= | exits 1 with =remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.= |
+
+The queued copy keeps its =--valid-from= and =--valid-to= dates.
+Sending it twice does not store it twice.
+When the pack answers with a different memory, the copy stays in the queue and the command prints one warning.
+
+The pack counts as busy when it answers 503 or 429, or when the =code= in its JSON answer is =busy=, =queue_full=, =locked= or =lock_timeout=.
+The words in the answer do not matter.
+=ljos= asks again for =LJOS_SEARCH_BUSY_WAIT= seconds, 2 when it is not set, and =0= does not wait.
+The pause between two tries grows.
+A =Retry-After= in whole seconds, or a =retry_ms= number in the JSON, is used as the pause when it is longer and still fits in the time that is left.
 
 * Keep the cards
 
-Cards are two files you write in the working directory: =USER.md= and
-=MEMORY.md=. =LJOS_CARDS_DIR=, or =ljos cards --dir=, names another directory.
-=ljos cards= prints the files. It does not write them. With neither file
-it names the directory. The pack is where the seat writes.
+The /cards/ are two files that a person writes, =USER.md= and =MEMORY.md=.
+=ljos cards= prints the two from the working directory, and it does not write them.
+=ljos cards --dir DIR=, or =LJOS_CARDS_DIR=, names another directory.
+With neither file there, it names the directory.
+What the seat learns goes to the pack.
 
 * Keep a number
 
-A number the seat measures again and again, a benchmark score, a hook
-latency, a count of open tickets, is a habit. A reading is one verb.
-The one below is an example:
+A /habit/ is a number you measure again and again, such as a benchmark score, the time a hook takes, or a count of open tickets.
+=ljos habit NAME VALUE= stores one reading.
+This one is an example:
 
 #+begin_src console
 $ ljos habit mab-cr-all 0.535 --unit acc --every 7d --source example-0000
@@ -65,14 +73,19 @@ $ ljos habit
 mab-cr-all	0.579 acc	+0.044 since 0.535 (8 days ago)	today	next reading in 7 days	example-0001
 #+end_src
 
-The second reading supersedes the first, so the pack keeps one live value
-for a habit, and =ljos search mab-cr-all --as-of 2026-09-15= still answers
-what it stood at then. The cadence is the reading's review clock: when a
-week passes with no new reading, =ljos due= lists the habit and the hook
-says so once a session. The sheet a paper's table is written from is the
-pack, and it is dated.
+The second reading replaces the first, so the pack keeps one live value for each habit.
+=ljos search mab-cr-all --as-of 2026-09-15= still says what it was on that day.
+
+=--every= sets when the next reading is due.
+When a week passes with no new reading, =ljos due= lists the habit, and the prompt hook says so once a session.
+A table in a paper can take its numbers from here, and each of them has a date and a source.
 
 * Close what a later lesson replaced
+
+A new lesson closes the earlier one that it rewrites.
+That is one with the same opening words and a new ending, one that it corrects, or one that it names.
+A pack that is older than this rule, or was filled by a handover, can hold pairs that the rule never saw.
+=ljos consolidate= lists them, and =--apply= closes the earlier one of each pair:
 
 #+begin_src console
 $ ljos consolidate
@@ -85,25 +98,32 @@ closes 3f9c…  The default fuse is Borda.
 1 of 97 live memories closed
 #+end_src
 
-A write closes the earlier claim it rewrites on arrival (same opening
-words, a new object; a correction; an explicit supersedes). A pack written
-before that rule, or filled by a handover, has pairs the rule never saw;
-=consolidate= reports them, =--apply= closes them. The closed claim keeps
-its window: =ljos search --as-of= finds it at the time it was live.
+A closed memory keeps its dates, so =ljos search --as-of= finds it at a time when it was live.
 
-* Retire a claim with its reason
+* Retire a memory with its reason
+
+#+begin_export html
+<span id="retire-a-claim-with-its-reason"></span>
+#+end_export
+
+=ljos forget ID= retires a memory that is wrong:
 
 # BEGIN ljos-sample memory-retire
 # END ljos-sample memory-retire
 
-Copy the id from =ljos search=. Eight hex characters are enough, and more when several memories share them. =ljos show= opens that id, including a =local:= id.
-=--why= is a deed id. Omit it when you have no deed. An id the pack does
-not hold names =ljos search= again.
-=ljos memories review --edit ID --text TEXT= writes a new row and keeps
-it. =ljos memories list= leaves that row out. =ljos memories list --all=
-shows it, and the edit line names =ljos forget= for the new id. An id
-that matches nothing names =ljos memories list --all --user= and
-=ljos search=.
-The pack tombstones the claim and records the deed that withdrew it.
-Disagreeing with a claim is not showing it wrong; a retraction names its
-evidence.
+Copy the id from =ljos search=.
+Its first eight characters are enough, or more when several memories share them.
+=ljos show ID= opens the memory first, also when its id starts with =local:=.
+For an id that the pack does not hold, the message names =ljos search= again.
+
+=--why= names the deed that shows the memory is wrong, and the pack records it.
+A deed that =deedar= does not know is refused, and without a deed you leave =--why= out.
+To disagree with a memory does not show that it is wrong, so give the evidence when there is some.
+The text stays in the pack, marked as withdrawn.
+
+* Change the text of a memory
+
+=ljos memories review --edit ID --text TEXT= stores a new text for a memory and marks it as reviewed.
+=ljos memories list= shows what nobody has reviewed, so it leaves the new row out, and =ljos memories list --all= shows it.
+The command prints the line =ljos forget ID= for the new row, which takes it back.
+For an id that matches nothing, it names =ljos memories list --all --user= and =ljos search=.
