@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Step;
+use crate::{mcp_address, Step};
 
 /// Keys the server needs in its environment, when this process has them.
 const ENV_KEYS: &[&str] = &[
@@ -70,30 +70,11 @@ fn server_env(table: &toml::Table) -> Option<&toml::Table> {
     server(table)?.get("env")?.as_table()
 }
 
-/// The address of the `ljos` server in `text` when its entry names a `url`
-/// and no `command`. A runner starts no process for such an entry.
-#[must_use]
-pub(crate) fn http_url(text: &str) -> Option<String> {
-    let table = parsed(text)?;
-    let entry = server(&table)?;
-    let given = |key: &str| {
-        entry
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
-    if given("command").is_some() {
-        return None;
-    }
-    given("url").map(str::to_string)
-}
-
 /// Each key in `wanted` the `ljos` server's environment in `text` lacks.
 /// A server reached by its address lacks none.
 #[must_use]
 pub(crate) fn missing_env<'a>(text: &str, wanted: &'a [(&'static str, String)]) -> Vec<&'a str> {
-    if http_url(text).is_some() {
+    if mcp_address::in_config_toml(text).is_some() {
         return Vec::new();
     }
     let table = parsed(text).unwrap_or_default();
@@ -111,7 +92,7 @@ pub(crate) fn missing_env<'a>(text: &str, wanted: &'a [(&'static str, String)]) 
 #[must_use]
 pub(crate) fn env_state(harness: &str, config: &Path, text: &str) -> Option<(String, bool)> {
     let file = config.display();
-    if let Some(url) = http_url(text) {
+    if let Some(url) = mcp_address::in_config_toml(text) {
         let url = crate::tracker_attach::redact(&url);
         return Some((
             format!(
@@ -414,7 +395,7 @@ pub(crate) fn onboard_step(config: &Path, dry: bool) -> Step {
     }
     if edited == text {
         let file = config.display();
-        let detail = match http_url(&text) {
+        let detail = match mcp_address::in_config_toml(&text) {
             Some(url) => format!(
                 "{file} names the ljos server at {}, and its skills paths are set",
                 crate::tracker_attach::redact(&url)
@@ -573,7 +554,8 @@ mod tests {
             format!("mcp_servers.ljos.url = \"{address}\"\n"),
             format!("[mcp_servers.ljos]\ncommand = \"\"\nurl = \" {address} \"\n"),
         ] {
-            assert_eq!(http_url(&text).as_deref(), Some(address), "{text}");
+            let found = mcp_address::in_config_toml(&text);
+            assert_eq!(found.as_deref(), Some(address), "{text}");
             assert!(missing_env(&text, &wanted()).is_empty(), "{text}");
             assert_eq!(with_env(&text, &wanted()), None, "{text}");
         }
@@ -582,7 +564,7 @@ mod tests {
             "[mcp_servers.ljos]\ncommand = \"ljos-mcp\"\n".to_string(),
             format!("[mcp_servers.ljos]\ncommand = \"ljos-mcp\"\nurl = \"{address}\"\n"),
         ] {
-            assert_eq!(http_url(&text), None, "{text}");
+            assert_eq!(mcp_address::in_config_toml(&text), None, "{text}");
             assert_eq!(missing_env(&text, &wanted()).len(), 2, "{text}");
         }
     }

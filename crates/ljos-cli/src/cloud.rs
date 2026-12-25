@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::mcp_address::{self, Answer};
+
 const REQUIRED_BINS: &[&str] = &["ljos", "ljos-mcp", "ljos-policyd"];
 const OPTIONAL_BINS: &[&str] = &[
     "packsetd",
@@ -508,6 +510,14 @@ struct LaunchSpec {
     env_path: Option<String>,
 }
 
+/// How a runner's entry gets to the server.
+enum Entry {
+    /// The runner starts this program.
+    Starts(LaunchSpec),
+    /// A server that already runs answers at this address.
+    At(String),
+}
+
 enum LaunchCheck {
     Ready,
     Warn(String),
@@ -518,12 +528,14 @@ fn mcp_problem() -> McpProblem {
     let mut missing = Vec::new();
     let mut warned = Vec::new();
     let mut ready = Vec::new();
+    // Several runners name one shared server, which is asked once.
+    let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for file in mcp_files() {
         if !file.path.is_file() {
             continue;
         }
-        let launch = match &file.probe {
-            McpProbe::Json(pointer) => match read_json_launch(&file.path, pointer) {
+        let entry = match &file.probe {
+            McpProbe::Json(pointer) => match read_json_entry(&file.path, pointer) {
                 Ok(found) => found,
                 Err(e) if file.strict => {
                     missing.push(format!(
@@ -535,10 +547,16 @@ fn mcp_problem() -> McpProblem {
                 }
                 Err(_) => None,
             },
-            McpProbe::Text(marker) => read_text_launch(&file.path, marker),
+            McpProbe::Text(marker) => read_text_entry(&file.path, marker),
         };
-        let Some(launch) = launch else {
-            continue;
+        let launch = match entry {
+            None => continue,
+            Some(Entry::At(url)) => {
+                let files = shared.entry(url).or_default();
+                files.push(file.path.display().to_string());
+                continue;
+            }
+            Some(Entry::Starts(launch)) => launch,
         };
         match launch_check(&file, &launch) {
             LaunchCheck::Ready => {
@@ -553,6 +571,22 @@ fn mcp_problem() -> McpProblem {
                 "ljos-mcp: {why} ({}) and the MCP client has no tools, so run `{}`.",
                 file.path.display(),
                 file.advice
+            )),
+        }
+    }
+    for (url, files) in &shared {
+        let files = files.join(", ");
+        let shown = crate::tracker_attach::redact(url);
+        match mcp_address::ask(url) {
+            Answer::Seat => ready.push(format!("{shown} answers for {files}")),
+            Answer::Unread => {
+                ready.push(format!("the client expands the address {shown} in {files}"));
+            }
+            Answer::Other(status) => warned.push(format!(
+                "ljos-mcp: {shown} answers with status {status} and does not name itself ljos-mcp ({files}), so check that address."
+            )),
+            Answer::Nothing(why) => missing.push(format!(
+                "ljos-mcp: no server answers at {shown}: {why} ({files}) and the MCP client has no tools, so start `ljos-mcp --listen` there."
             )),
         }
     }
@@ -755,7 +789,7 @@ fn harness_shapes_for(include_user_harness: bool) -> Vec<crate::Harness> {
 /// not a config this hook will trust.
 const MCP_CONFIG_CAP: u64 = 1024 * 1024;
 
-/// Server keys whose command is this seat's MCP server.
+/// Server keys whose entry is this seat's MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SeatMcpKeys {
     /// No config file was there.
@@ -766,7 +800,8 @@ pub(crate) enum SeatMcpKeys {
     Known(BTreeSet<String>),
 }
 
-/// Keys in the seat's MCP config whose command is `ljos-mcp`.
+/// Keys in the seat's MCP config whose command is `ljos-mcp`, and the key
+/// `ljos` when its entry names the address of a server.
 /// An absent config is [`SeatMcpKeys::Unknown`]. A strict file that is
 /// not readable JSON is [`SeatMcpKeys::Ambiguous`] only when no other
 /// file or plugin install named a key. One unreadable file hides its
@@ -1350,7 +1385,9 @@ fn entry_is_off(disabled: Option<bool>, enabled: Option<bool>) -> bool {
     disabled == Some(true) || enabled == Some(false)
 }
 
-fn json_entry_launches(value: &serde_json::Value) -> bool {
+/// Whether the entry `value` under `key` starts the seat's server or names
+/// the address of one.
+fn json_entry_is_seat(key: &str, value: &serde_json::Value) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
@@ -1361,6 +1398,7 @@ fn json_entry_launches(value: &serde_json::Value) -> bool {
         return false;
     }
     command_and_args(value).is_some_and(|spec| command_launches_seat(&spec.command, &spec.args))
+        || (mcp_address::names_seat(key) && mcp_address::in_json(value).is_some())
 }
 
 fn json_seat_keys(value: &serde_json::Value) -> BTreeSet<String> {
@@ -1376,7 +1414,7 @@ fn json_seat_keys(value: &serde_json::Value) -> BTreeSet<String> {
             return;
         };
         for (key, child) in obj {
-            if json_entry_launches(child) {
+            if json_entry_is_seat(key, child) {
                 remember_key(out, key);
             }
             walk(child, out);
@@ -1402,7 +1440,8 @@ fn toml_strings(value: Option<&toml::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn toml_entry_launches(value: &toml::Value) -> bool {
+/// [`json_entry_is_seat`] for a TOML table.
+fn toml_entry_is_seat(key: &str, value: &toml::Value) -> bool {
     let Some(table) = value.as_table() else {
         return false;
     };
@@ -1411,6 +1450,9 @@ fn toml_entry_launches(value: &toml::Value) -> bool {
         toml_bool(table.get("enabled")),
     ) {
         return false;
+    }
+    if mcp_address::names_seat(key) && mcp_address::in_toml(value).is_some() {
+        return true;
     }
     let args = toml_strings(table.get("args"));
     let Some(cmd) = table.get("command").or_else(|| table.get("cmd")) else {
@@ -1441,7 +1483,7 @@ fn toml_seat_keys(value: &toml::Value) -> BTreeSet<String> {
             return;
         };
         for (key, child) in table {
-            if toml_entry_launches(child) {
+            if toml_entry_is_seat(key, child) {
                 remember_key(out, key);
             }
             walk(child, out);
@@ -1477,7 +1519,7 @@ fn text_marker_key(text: &str, marker: &str) -> Option<String> {
     marker_server_key(marker)
 }
 
-fn read_json_launch(path: &Path, pointer: &str) -> Result<Option<LaunchSpec>> {
+fn read_json_entry(path: &Path, pointer: &str) -> Result<Option<Entry>> {
     let text = fs::read_to_string(path).with_context(|| path.display().to_string())?;
     if text.trim().is_empty() {
         return Ok(None);
@@ -1487,7 +1529,9 @@ fn read_json_launch(path: &Path, pointer: &str) -> Result<Option<LaunchSpec>> {
     let Some(entry) = doc.pointer(pointer) else {
         return Ok(None);
     };
-    Ok(command_and_args(entry))
+    Ok(mcp_address::in_json(entry)
+        .map(Entry::At)
+        .or_else(|| command_and_args(entry).map(Entry::Starts)))
 }
 
 fn command_and_args(entry: &serde_json::Value) -> Option<LaunchSpec> {
@@ -1539,20 +1583,22 @@ fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `command` or `cmd` in the section the harness marker names.
-fn read_text_launch(path: &Path, marker: &str) -> Option<LaunchSpec> {
+/// The address, or the `command` or `cmd`, in the section the harness marker
+/// names.
+fn read_text_entry(path: &Path, marker: &str) -> Option<Entry> {
     let text = fs::read_to_string(path).ok()?;
     let window = entry_text(&text, marker)?;
+    if let Some(url) = mcp_address::in_config_toml(&window) {
+        return Some(Entry::At(url));
+    }
     let command = keyed_value(&window, "command").or_else(|| keyed_value(&window, "cmd"))?;
-    if command.is_empty() {
-        None
-    } else {
-        Some(LaunchSpec {
+    (!command.is_empty()).then(|| {
+        Entry::Starts(LaunchSpec {
             command,
             args: Vec::new(),
             env_path: keyed_value(&window, "PATH"),
         })
-    }
+    })
 }
 
 /// The marker's own table, including dotted children such as
@@ -4815,6 +4861,70 @@ mod tests {
         assert!(keys.contains("via"), "{keys:?}");
         assert!(!keys.contains("github"), "{keys:?}");
         assert!(!keys.contains("off"), "{keys:?}");
+    }
+
+    /// A shared server's entry has an address and no command. Under any other
+    /// name an address says nothing about the program that answers it.
+    #[test]
+    fn an_address_names_the_seat_under_its_own_key_only() {
+        let _env_read = crate::test_env_read_lock();
+        let url = "http://127.0.0.1:8762/mcp";
+        let named = |key: &str, more: serde_json::Value| {
+            let mut entry = serde_json::json!({"url": url});
+            if let (Some(entry), Some(more)) = (entry.as_object_mut(), more.as_object()) {
+                entry.extend(more.clone());
+            }
+            json_seat_keys(&serde_json::json!({"mcpServers": {key: entry}}))
+        };
+        assert!(named("ljos", serde_json::json!({"type": "http"})).contains("ljos"));
+        assert!(named("github", serde_json::json!({})).is_empty());
+        assert!(named("ljos", serde_json::json!({"disabled": true})).is_empty());
+        assert!(named("ljos", serde_json::json!({"command": "other-mcp"})).is_empty());
+        let config: toml::Value = toml::from_str(&format!(
+            "[mcp_servers.ljos]\nurl = \"{url}\"\n[mcp_servers.notes]\nurl = \"{url}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            toml_seat_keys(&config),
+            BTreeSet::from(["ljos".to_string()])
+        );
+    }
+
+    /// The doctor asks a shared server once, however many runners name it,
+    /// and says so when nothing answers there.
+    #[test]
+    fn the_doctor_names_a_shared_server_that_does_not_answer() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
+            for name in ["LJOS_MCP_CONFIG", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+                std::env::remove_var(name);
+            }
+        }
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = socket.local_addr().unwrap();
+        drop(socket);
+        let url = format!("http://{place}/mcp");
+        let entry = serde_json::json!({"mcpServers": {"ljos": {"type": "http", "url": url}}});
+        for file in [".claude.json", ".cursor/mcp.json"] {
+            let path = home.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::write_file(&path, entry.to_string()).unwrap();
+        }
+        let row = mcp_row();
+        assert!(!row.ok, "{}", row.state);
+        assert_eq!(
+            row.state.matches("no server answers").count(),
+            1,
+            "{}",
+            row.state
+        );
+        for part in [url.as_str(), ".claude.json", ".cursor/mcp.json"] {
+            assert!(row.state.contains(part), "{part}: {}", row.state);
+        }
     }
 
     #[test]

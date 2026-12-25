@@ -205,6 +205,7 @@ pub mod ljos_capnp;
 pub mod long_note;
 pub mod mail;
 pub mod mailbox;
+mod mcp_address;
 mod memlock;
 pub mod memories;
 pub mod memory_port;
@@ -7990,7 +7991,9 @@ fn env_var_names(line: &str) -> Option<Vec<String>> {
 
 /// Add to the `env_vars` of the entry under `marker` in `path` the names
 /// the shipped `snippet` forwards and the entry does not, keeping its
-/// own. An entry with no `env_vars` gets the snippet's list.
+/// own. An entry with no `env_vars` gets the snippet's list. One that names
+/// an address is left alone: it starts no program to forward them to, and
+/// the command harness refuses its whole configuration over the key.
 fn heal_env_vars(path: &Path, marker: &str, snippet: &str, dry: bool) -> Result<Option<String>> {
     let Some(want) = snippet.lines().find_map(env_var_names) else {
         return Ok(None);
@@ -7999,6 +8002,9 @@ fn heal_env_vars(path: &Path, marker: &str, snippet: &str, dry: bool) -> Result<
         return Ok(None);
     }
     let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    if mcp_address::in_config_toml(&text).is_some() {
+        return Ok(None);
+    }
     let Some(found) = text.find(marker) else {
         return Ok(None);
     };
@@ -124172,6 +124178,49 @@ lesson, due yesterday, seat ada
         let again =
             super::heal_registered(codex, Path::new("/x/ljos-mcp"), "/x/ljos-mcp", false).unwrap();
         assert!(again.is_none(), "{again:?}");
+    }
+
+    /// Every window of a machine can share one server by its address. An
+    /// onboard run must not turn that entry back into one that starts a
+    /// server, nor give it a key only such an entry takes.
+    #[test]
+    fn onboarding_leaves_an_entry_that_names_an_address_as_it_is() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let shipped: super::Harnesses = toml::from_str(super::HARNESSES_EXAMPLE).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _hold = HoldEnv::set(&[("HOME", home.path().to_str().unwrap())]);
+        let url = "http://127.0.0.1:8762/mcp";
+        let server = home.path().join("ljos-mcp");
+        super::install_executable(&server, "#!/bin/sh\n").unwrap();
+        for (runner, file, text) in [
+            (
+                "codex",
+                ".codex/config.toml",
+                format!(
+                    "model = \"x\"\n\n[mcp_servers.ljos]\nurl = \"{url}\"\n\n\
+                     [mcp_servers.ljos.http_headers]\nAuthorization = \"Bearer t\"\n"
+                ),
+            ),
+            (
+                "cursor",
+                ".cursor/mcp.json",
+                format!("{{\"mcpServers\": {{\"ljos\": {{\"url\": \"{url}\"}}}}}}\n"),
+            ),
+        ] {
+            let h = shipped.harness.iter().find(|h| h.name == runner).unwrap();
+            let config = home.path().join(file);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            super::write_file(&config, &text).unwrap();
+            let step = super::register_step(h, &server, false);
+            assert!(step.ok, "{runner}: {}", step.detail);
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                text,
+                "{runner}: {}",
+                step.detail
+            );
+        }
     }
 
     #[test]
