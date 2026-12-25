@@ -58535,6 +58535,45 @@ const TRACKER_GC_PRUNE: &str = "gc.pruneExpire=2.weeks.ago";
 /// is git's own default for `git worktree prune`.
 const TRACKER_GC_WORKTREE_PRUNE: &str = "gc.worktreePruneExpire=3.months.ago";
 
+/// The file whose time says when the last full clean-up of a tracker
+/// started, beside [`TRACKER_GC_LOCK`].
+const TRACKER_GC_FULL: &str = "ljos-gc.full";
+
+/// How long after a full clean-up a tracker gets the next one.
+const TRACKER_GC_FULL_EVERY: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Whether the last full clean-up is [`TRACKER_GC_FULL_EVERY`] ago by the
+/// time of `stamp`. A tracker without that file never had one.
+fn full_gc_due(stamp: &Path) -> bool {
+    let since = std::fs::metadata(stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    since.is_none_or(|since| since >= TRACKER_GC_FULL_EVERY)
+}
+
+/// What git is asked to do in a clean-up.
+///
+/// `git gc` writes every object again, the unreachable ones included, and
+/// deletes those past the grace. For a tracker of some gigabytes that is
+/// minutes, and gigabytes on the disk, whatever changed. A geometric
+/// `git repack` writes the loose objects, joins small packs, and leaves a
+/// pack that holds most of the objects as it is.
+fn tracker_gc_args(full: bool) -> &'static [&'static str] {
+    if full {
+        &["gc", "--quiet"]
+    } else {
+        &[
+            "repack",
+            "-d",
+            "-l",
+            "--geometric=2",
+            "--no-write-bitmap-index",
+            "--quiet",
+        ]
+    }
+}
+
 /// What [`maybe_gc_tracker`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackerGc {
@@ -58544,9 +58583,9 @@ pub(crate) enum TrackerGc {
     Below,
     /// A writer holds [`TRACKER_LOCK`], or another gc holds [`TRACKER_GC_LOCK`].
     Busy,
-    /// A `git gc` started in its own session.
+    /// A `git gc` or a `git repack` started in its own session.
     Started,
-    /// The lock or the gc could not be started.
+    /// The lock or the clean-up could not be started.
     Failed,
 }
 
@@ -58557,14 +58596,15 @@ pub(crate) fn maybe_gc_tracker(root: &Path) -> TrackerGc {
     gc_tracker_past(root, tracker_gc_bytes())
 }
 
-/// [`maybe_gc_tracker`] with the limit given. The `git gc` runs in a
-/// session of its own and holds [`TRACKER_LOCK`] and [`TRACKER_GC_LOCK`]
-/// until it and every git it starts have exited. A writer takes the same
-/// commit lock, so it waits, and a gc that finds either lock held is
-/// skipped. The command passes [`TRACKER_GC_PRUNE`] and
-/// [`TRACKER_GC_WORKTREE_PRUNE`], ahead of the checkout's own values.
-/// This returns once the gc has started: the caller's deadline neither
-/// waits for it nor stops it.
+/// [`maybe_gc_tracker`] with the limit given. The clean-up packs what is
+/// loose, and once in [`TRACKER_GC_FULL_EVERY`] it is a full `git gc`. It
+/// runs in a session of its own and holds [`TRACKER_LOCK`] and
+/// [`TRACKER_GC_LOCK`] until it and every git it starts have exited. A
+/// writer takes the same commit lock, so it waits, and a clean-up that
+/// finds either lock held is skipped. The command passes
+/// [`TRACKER_GC_PRUNE`] and [`TRACKER_GC_WORKTREE_PRUNE`], ahead of the
+/// checkout's own values. This returns once git has started: the caller's
+/// deadline neither waits for it nor stops it.
 pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
     use std::os::unix::io::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
@@ -58593,20 +58633,16 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
         Ok(file) => file,
         Err(state) => return state,
     };
+    let full_stamp = common.join(TRACKER_GC_FULL);
+    let full = full_gc_due(&full_stamp);
     let mut gc = git_cmd();
     apply_git_command_env(&mut gc);
     clear_git_repo_env(&mut gc);
     gc.current_dir(cwd_probe::stable_child_dir())
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            TRACKER_GC_PRUNE,
-            "-c",
-            TRACKER_GC_WORKTREE_PRUNE,
-            "gc",
-            "--quiet",
-        ])
+        .args(["-c", TRACKER_GC_PRUNE, "-c", TRACKER_GC_WORKTREE_PRUNE])
+        .args(tracker_gc_args(full))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -58667,6 +58703,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             #[cfg(test)]
             GC_MIDDLE_PID.with(|pid| pid.set(middle.id()));
             let _ = middle.wait();
+            if full {
+                let _ = write_file(&full_stamp, format!("{}\n", now_utc()));
+            }
             TrackerGc::Started
         }
         Err(_) => TrackerGc::Failed,
@@ -83055,6 +83094,60 @@ mod tests {
             .count();
         assert!(packs >= 1, "no pack after the gc");
         assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Below);
+    }
+
+    /// A full clean-up writes every object again, so a tracker gets one a
+    /// week. Between two of them only the loose objects are packed, and the
+    /// large pack stays the file it is.
+    #[test]
+    fn a_clean_up_within_a_week_leaves_the_large_pack_alone() {
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seeded_tracker(root);
+        let common = super::git_common_dir(root).unwrap();
+        let add_files = |name: &str, count: usize| {
+            for at in 0..count {
+                crate::write_file(root.join(format!("{name}-{at}")), format!("{name} {at}"))
+                    .unwrap();
+            }
+            git_text(root, &["add", "."]);
+            git_text(root, &["commit", "-q", "-m", name]);
+        };
+        let packs_after_a_clean_up = || -> std::collections::BTreeSet<_> {
+            assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Started);
+            assert!(
+                wait_until(std::time::Duration::from_secs(60), || {
+                    super::loose_object_bytes(root) == Some(0)
+                        && gc_lock_free(&common.join(super::TRACKER_GC_LOCK))
+                }),
+                "loose bytes left: {:?}",
+                super::loose_object_bytes(root)
+            );
+            std::fs::read_dir(common.join("objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .collect()
+        };
+
+        add_files("first", 60);
+        let first = packs_after_a_clean_up();
+        assert_eq!(first.len(), 1, "a full clean-up leaves one pack: {first:?}");
+
+        add_files("second", 3);
+        let second = packs_after_a_clean_up();
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert!(second.is_superset(&first), "{first:?} became {second:?}");
+
+        crate::tracker_tmp::tests::age(
+            &common.join(super::TRACKER_GC_FULL),
+            super::TRACKER_GC_FULL_EVERY,
+        );
+        add_files("third", 3);
+        let third = packs_after_a_clean_up();
+        assert_eq!(third.len(), 1, "a week later: {third:?}");
+        assert!(!super::full_gc_due(&common.join(super::TRACKER_GC_FULL)));
     }
 
     /// The tracker gc's grandchild closes inherited regular files before it
