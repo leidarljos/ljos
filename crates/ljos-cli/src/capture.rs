@@ -1026,8 +1026,8 @@ pub fn capture_stated(call: &HookCall) -> Option<(String, Vec<String>)> {
     // The correction hook would store the same words again and say so;
     // they are already saved.
     if let Some(cue) = super::correction_cue(&call.cue) {
-        now.push(format!("correction:{cue}"));
-        now.push(format!("correction-stored:{cue}"));
+        now.push(super::correction_key(cue));
+        now.push(super::correction_stored_key(cue));
     }
     mark_seen(session, &now);
     let what = if stated.kind == "lesson" {

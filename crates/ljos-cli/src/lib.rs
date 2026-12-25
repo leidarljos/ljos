@@ -20747,20 +20747,33 @@ fn correction_nudge_as(call: &HookCall, verdict: Option<bool>) -> Option<(String
     }
     let key = match verdict {
         Some(false) => return None,
-        Some(true) => "correction:judged".to_string(),
-        None => format!("correction:{}", correction_cue(&call.cue)?),
+        Some(true) => correction_key("judged"),
+        None => correction_key(correction_cue(&call.cue)?),
     };
     if seen_ids(call.session.as_deref()).contains(&key) {
         return None;
     }
-    Some((
-        key,
-        "This prompt reads as a correction. The hook stored it as written. \
+    Some((key, correction_line("This prompt")))
+}
+
+/// What the agent hears about a correction. `which` names the prompt.
+fn correction_line(which: &str) -> String {
+    format!(
+        "{which} reads as a correction. The hook stored it as written. \
          Before the work: write what it corrects as one \
          `ljos prefer \"...\"` (a standing choice) or `ljos remember \"...\"` (a lesson), \
          so the pack holds the point in a sentence the hook can raise next time."
-            .to_string(),
-    ))
+    )
+}
+
+/// The key of a session that heard [`correction_line`] for `cue`.
+fn correction_key(cue: &str) -> String {
+    format!("correction:{cue}")
+}
+
+/// The key of a session that stored a correction for `cue`.
+fn correction_stored_key(cue: &str) -> String {
+    format!("correction-stored:{cue}")
 }
 
 /// The first cue in [`CORRECTION_CUES`] that `text` contains.
@@ -20775,53 +20788,52 @@ pub fn correction_cue(text: &str) -> Option<&'static str> {
 /// ([`capture::persons_prompt`]). Once per session per cue. A pack that
 /// does not answer is left for the note.
 pub fn store_correction(call: &HookCall) {
-    let Some(hit) = correction_cue(&call.cue) else {
-        return;
-    };
-    file_correction(call, &format!("correction-stored:{hit}"));
+    if let Some(cue) = correction_cue(&call.cue) {
+        let _ = file_correction(call, cue);
+    }
 }
 
 /// Jev said this prompt is a correction, with or without a phrase cue.
 fn store_judged_correction(call: &HookCall) {
-    file_correction(call, "correction-stored:judged");
+    let _ = file_correction(call, "judged");
 }
 
-fn file_correction(call: &HookCall, key: &str) {
-    if call.event != "UserPromptSubmit" {
-        return;
-    }
-    if pasted_or_quoted(&call.cue) {
-        return;
-    }
-    if seen_ids(call.session.as_deref()).contains(key) {
-        return;
+/// Store the prompt as a correction found by `cue`. Returns the memory as
+/// it was sent and as the pack answered it.
+fn file_correction(call: &HookCall, cue: &str) -> Option<(Value, Value)> {
+    let atom = correction_atom(call, cue)?;
+    let posted = with_pack_timeout(1500, || {
+        let client = pack().ok()?;
+        admit::store_labelled(&client, atom.clone()).ok()
+    })?;
+    mark_seen(call.session.as_deref(), &[correction_stored_key(cue)]);
+    Some((atom, posted))
+}
+
+/// The memory that keeps this prompt as a correction found by `cue`. `None`
+/// for a prompt that is none of its writer's words, or too short, and for a
+/// cue the session has stored one under. The pack's client names the
+/// workspace when it is stored.
+fn correction_atom(call: &HookCall, cue: &str) -> Option<Value> {
+    if call.event != "UserPromptSubmit"
+        || pasted_or_quoted(&call.cue)
+        || seen_ids(call.session.as_deref()).contains(&correction_stored_key(cue))
+    {
+        return None;
     }
     let text: String = call.cue.trim().chars().take(400).collect();
     if text.len() < 12 {
-        return;
+        return None;
     }
-    let key = key.to_string();
-    let persons = capture::persons_prompt();
-    let wrote = with_pack_timeout(1500, || {
-        let Ok(client) = pack() else {
-            return false;
-        };
-        let workspace = client.workspace();
-        let mut atom = atom_body("preference", &text, &workspace);
-        stamp_horizon(&mut atom, "preference", &text, Some(false));
-        if persons {
-            admit::stamp_person(&mut atom);
-        } else {
-            admit::stamp_origin(&mut atom, admit::ORIGIN_AGENT);
-        }
-        if let Some(map) = atom.as_object_mut() {
-            map.insert("hook".into(), Value::Bool(true));
-        }
-        admit::store_labelled(&client, atom).is_ok()
-    });
-    if wrote {
-        mark_seen(call.session.as_deref(), &[key]);
+    let mut atom = atom_body("preference", &text, "");
+    stamp_horizon(&mut atom, "preference", &text, Some(false));
+    if capture::persons_prompt() {
+        admit::stamp_person(&mut atom);
+    } else {
+        admit::stamp_origin(&mut atom, admit::ORIGIN_AGENT);
     }
+    atom["hook"] = Value::Bool(true);
+    Some(atom)
 }
 
 /// How this runner calls the pack. Its tools are not in the built-in list.
@@ -20933,18 +20945,23 @@ fn decision_nudge_as(call: &HookCall, verdict: Option<bool>) -> Option<(String, 
             DECISION_CUES.iter().find(|c| cue_at_word_end(&lower, c))?;
         }
     }
-    let key = "decision-nudge".to_string();
-    if seen_ids(call.session.as_deref()).contains(&key) {
+    if seen_ids(call.session.as_deref()).contains(CHOICE_KEY) {
         return None;
     }
-    Some((
-        key,
-        "This prompt puts a choice. Before choosing: put it on an issue whose body has an \
+    Some((CHOICE_KEY.to_string(), choice_line("This prompt")))
+}
+
+/// The key of a session that heard [`choice_line`].
+const CHOICE_KEY: &str = "decision-nudge";
+
+/// What the agent hears about a choice put to it. `which` names the prompt.
+fn choice_line(which: &str) -> String {
+    format!(
+        "{which} puts a choice. Before choosing: put it on an issue whose body has an \
          `Options: A, B` line, then `ljos sitting ISSUE` writes one brief per persona the \
          title names; start one subagent per brief, each casting `ljos vote ISSUE --for \
          OPTION --expect OPTION --as NAME`, and settle with `ljos consensus ISSUE`."
-            .to_string(),
-    ))
+    )
 }
 
 /// On a prompt, once per session: how many claims are due for review. The
@@ -72397,6 +72414,20 @@ fn capture_timed_out(err: &anyhow::Error) -> bool {
     call_deadline::stalled(&text) || text.contains(" timed out")
 }
 
+/// Block SIGPIPE on this thread. `main` restores that signal, and writing to
+/// a program that has gone would then end this one. Blocked, the write
+/// returns EPIPE.
+fn block_sigpipe() {
+    // SAFETY: the set is initialized before it is read, and the mask changes
+    // only this thread.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 /// Run `cmd` and stop it if it is still going after `deadline`.
 /// `stdin` is written and closed first, so a child that reads until
 /// end of file can finish. Stdout and stderr are drained while it runs.
@@ -72458,17 +72489,9 @@ fn output_within(
         let bytes = bytes.to_vec();
         let mut input = child.stdin.take();
         std::thread::spawn(move || {
-            // `main` restores SIGPIPE. A child that exits before it reads
-            // would otherwise end this process. Blocked, the write returns
-            // EPIPE and the child's status is what the caller sees.
-            // SAFETY: the set is initialized before it is read, and the
-            // mask changes only this thread.
-            unsafe {
-                let mut set = std::mem::zeroed::<libc::sigset_t>();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGPIPE);
-                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-            }
+            // A child that exits before it reads: its status is what the
+            // caller sees.
+            block_sigpipe();
             if let Some(input) = input.as_mut() {
                 use std::io::Write;
                 let _ = input.write_all(&bytes);
