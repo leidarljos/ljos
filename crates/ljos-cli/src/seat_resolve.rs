@@ -542,7 +542,7 @@ fn lookup_ids() -> Vec<String> {
         "GITHUB_RUN_ID",
     ] {
         if let Ok(value) = std::env::var(key) {
-            push(value);
+            push(crate::call_line::id_under(key, value));
         }
     }
     ids

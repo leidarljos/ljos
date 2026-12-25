@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// How long a shell call the hook saw waits to be taken: the longest a
 /// the terminal harness shell command runs.
-const CALL_TTL_MS: u64 = 600_000;
+pub(crate) const CALL_TTL_MS: u64 = 600_000;
 
 /// How long an MCP hook call waits to be taken by `ljos-mcp`.
 const MCP_CALL_TTL_MS: u64 = 30_000;
@@ -44,7 +44,7 @@ struct Call {
     tool: Option<String>,
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     crate::runtime_dir().join("agent-calls")
 }
 
@@ -77,7 +77,7 @@ fn mcp_path(root: &Path, call: &str) -> PathBuf {
     root.join("mcp").join(format!("{call}.json"))
 }
 
-fn put(path: &Path, call: &Call) {
+pub(crate) fn put(path: &Path, call: &impl serde::Serialize) {
     let Some(dir) = path.parent() else {
         return;
     };
@@ -295,6 +295,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(input.trim()) else {
         return false;
     };
+    let seen = crate::hook_call_as(input, Some(event));
     let agent = text(&v, &["agent_id", "agentId"]).map(|a| crate::ballot_sig::field(&a));
     crate::ballot_sig::hook_agent(agent.clone());
     let tool = text(&v, &["tool_name", "toolName"]).unwrap_or_default();
@@ -308,9 +309,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
     let seat_tool = shaped && is_confirmed_seat_call(&tool, field, command.as_deref());
     let any_mcp_tool = matches!(event, "PreToolUse" | "preToolUse" | "beforeMCPExecution")
         && is_any_seat_mcp_tool(&tool);
-    let session = crate::hook_call_as(input, Some(event))
-        .session
-        .map(|s| crate::ballot_sig::field(&s));
+    let session = seen.session.as_deref().map(crate::ballot_sig::field);
     let call = text(&v, &["tool_use_id", "toolUseId"])
         .map(|c| token(&c))
         .filter(|c| !c.is_empty());
@@ -371,6 +370,7 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
             let Some(line) = input["command"].as_str() else {
                 return false;
             };
+            crate::call_line::keep(&seen, &call, line);
             let at = now_ms();
             let dir = shell_dir(&root, &session);
             let tree = crate::proc_tree::ancestors();
@@ -387,7 +387,10 @@ pub fn note_hook_call(input: &str, event: &str) -> bool {
                 put(&dir.join(format!("{call}.{i}.json")), &found);
             }
         }
-        "PostToolUse" | "PostToolUseFailure" => forget(&root, &session, &call),
+        "PostToolUse" | "PostToolUseFailure" => {
+            forget(&root, &session, &call);
+            crate::call_line::forget(&session, &call);
+        }
         _ => {}
     }
     seat_tool
@@ -408,21 +411,30 @@ fn forget(root: &Path, session: &str, call: &str) {
     }
 }
 
+/// The characters that open a word's expansion: a variable, a
+/// substitution, a glob, a tilde.
+pub(crate) const EXPANDS: [char; 6] = ['$', '`', '*', '?', '[', '~'];
+
 /// Whether the line a hook saw runs as `argv`. A word the shell expands
-/// (a variable, a substitution, a glob, a tilde) stands for any one word.
+/// stands for any one word.
 fn argv_matches(written: &[String], argv: &[String]) -> bool {
     written.len() == argv.len()
         && written
             .iter()
             .zip(argv)
-            .all(|(w, a)| w == a || w.contains(['$', '`', '*', '?', '[', '~']))
+            .all(|(w, a)| w == a || w.contains(EXPANDS))
 }
 
-/// The process that ran the hook for `call` and runs this line too: the
-/// nearest of the hook's ancestors still alive, when it is one of `mine`.
+/// The process that ran the hook for `call` and runs this line too.
 /// A record that names none is no call.
 fn harness_of<'a>(call: &'a Call, mine: &[Proc]) -> Option<&'a Proc> {
-    let nearest = call.tree.iter().find(|p| crate::proc_tree::alive(p))?;
+    shared_runner(&call.tree, mine)
+}
+
+/// The nearest of a hook's ancestors `tree` still alive, when it is one of
+/// `mine`: the runner that ran the hook, and runs this process too.
+pub(crate) fn shared_runner<'a>(tree: &'a [Proc], mine: &[Proc]) -> Option<&'a Proc> {
+    let nearest = tree.iter().find(|p| crate::proc_tree::alive(p))?;
     mine.iter().any(|m| m.same(nearest)).then_some(nearest)
 }
 
@@ -487,7 +499,7 @@ pub fn runs_as_ljos() -> bool {
 
 /// This process's argv after the program, when the program is `ljos`: the
 /// hook keeps only lines that run it, so the MCP server takes none.
-fn this_line() -> Option<Vec<String>> {
+pub(crate) fn this_line() -> Option<Vec<String>> {
     let mut args = std::env::args_os();
     let program = PathBuf::from(args.next()?);
     (program.file_name()? == "ljos")

@@ -555,7 +555,7 @@ const WRAPPERS: &[&str] = &[
     "flock", "sudo", "doas", "xargs",
 ];
 
-fn is_shell(p: &Proc) -> bool {
+pub(crate) fn is_shell(p: &Proc) -> bool {
     SHELLS.contains(&p.comm.as_str())
 }
 
