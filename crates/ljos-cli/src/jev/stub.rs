@@ -1,5 +1,6 @@
 //! A local endpoint for the judge tests. It answers each request with the
-//! next reply of a script and keeps what it was sent.
+//! next reply of a script, or with what a function says to it, and keeps
+//! what it was sent.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -75,6 +76,33 @@ impl Stub {
                     .push(request);
                 std::thread::sleep(reply.wait);
                 give(&stream, &reply);
+            }
+        });
+        Self { url, seen }
+    }
+
+    /// Answer every request with what `on` says to it, each on a thread of
+    /// its own, so one that waits does not hold up another.
+    pub(super) fn answering(on: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let on = Arc::new(on);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (kept, on) = (Arc::clone(&kept), Arc::clone(&on));
+                std::thread::spawn(move || {
+                    let Some(request) = take(&stream) else {
+                        return;
+                    };
+                    kept.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(request.clone());
+                    let reply = on(&request);
+                    std::thread::sleep(reply.wait);
+                    give(&stream, &reply);
+                });
             }
         });
         Self { url, seen }
