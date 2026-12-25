@@ -1206,17 +1206,15 @@ struct Node {
 
 /// Lines for trees that have run away: more descendants than the budget,
 /// or panel rounds that grew without a new blocking objection. The top of
-/// the tree is named, not every child. `apply` names the open ticket and
+/// the tree is named, not every child. `export` is `vissue export`, one
+/// JSON issue a line. `apply` names the open ticket and
 /// does not change its state. Close it with `ljos finish ID --close` after
 /// its checks pass (or `--status cancelled --close` for a cancellation).
 #[must_use]
-pub fn reap_runaways(apply: bool) -> String {
-    let Ok(said) = crate::run_captured("vissue", &["export"]) else {
-        return String::new();
-    };
+pub fn reap_runaways(export: &str, apply: bool) -> String {
     let budget = load_budget();
     let mut out = String::new();
-    for (id, why) in flag_runaways(&said.stdout, &budget) {
+    for (id, why) in flag_runaways(export, &budget) {
         out.push_str(&format!("runaway: {id} {why}\n"));
         if apply {
             out.push_str(&format!(

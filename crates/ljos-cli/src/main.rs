@@ -2338,7 +2338,7 @@ enum Cmd {
     ///
     /// Example: `ljos reap`
     Reap {
-        /// How long a claim may sit with no claim or tracker commit: 6h, 90m, 2d.
+        /// How long a claim may sit with no claim, logbook entry or tracker commit: 6h, 90m, 2d.
         #[arg(long, default_value = "6h")]
         idle: DurationText,
         /// Release and mail. Absent: print what would happen.

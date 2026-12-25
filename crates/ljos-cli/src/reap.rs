@@ -1,10 +1,12 @@
 //! Reap idle claims: a sitting nobody finished goes back to ready, and its
-//! seat hears why. A claim is idle when neither its claim time nor the
-//! newest tracker commit naming it falls inside the window.
+//! seat hears why. A claim is idle when neither its claim time, nor its
+//! newest logbook entry, nor a tracker commit that names it falls inside
+//! the window.
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// One claim the reaper looked at.
@@ -13,7 +15,8 @@ pub struct Held {
     pub id: String,
     pub holder: String,
     pub title: String,
-    /// Newest sign of life: claim time or last tracker commit, Unix seconds.
+    /// Newest sign of life: claim time, logbook entry or tracker commit,
+    /// Unix seconds.
     pub last: Option<i64>,
 }
 
@@ -83,23 +86,76 @@ pub fn held_from_json(json: &str) -> Result<Vec<Held>> {
         .collect())
 }
 
+/// When the window of `idle` before `now` opens, Unix seconds.
+fn window_start(idle: Duration, now: i64) -> i64 {
+    now.saturating_sub_unsigned(idle.as_secs())
+}
+
 /// The claims idle past `idle` at `now`. A claim with no time is idle.
 pub fn idle_claims(held: &[Held], idle: Duration, now: i64) -> Vec<Held> {
-    let cut = now - idle.as_secs() as i64;
+    let cut = window_start(idle, now);
     held.iter()
         .filter(|h| h.last.is_none_or(|t| t < cut))
         .cloned()
         .collect()
 }
 
-/// Newest tracker commit whose subject names `id`, Unix seconds.
-fn last_commit(id: &str) -> Option<i64> {
-    let root = std::env::var("VISSUE_ROOT").ok()?;
-    let out = crate::git_cmd()
-        .args(["-C", &root, "log", "-1", "--format=%ct", "-F", "--grep", id])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+/// The newest logbook entry of each ticket in `vissue export` (one JSON
+/// issue a line), Unix seconds.
+fn newest_entries(export: &str) -> HashMap<String, i64> {
+    export
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|issue| {
+            let newest = issue["logbook"]
+                .as_array()?
+                .iter()
+                .filter_map(|entry| entry["timestamp"].as_str().and_then(org_ts))
+                .max()?;
+            Some((issue["id"].as_str()?.to_string(), newest))
+        })
+        .collect()
+}
+
+/// The newest commit since `cut` that names each ticket, Unix seconds.
+///
+/// One walk over the history answers for every claim, and it ends at `cut`:
+/// an older commit does not keep a claim. Empty for a tracker that is not
+/// a git checkout.
+fn newest_commits(cut: i64) -> HashMap<String, i64> {
+    let log = vissue_core::Layout::resolve(None, None)
+        .ok()
+        .and_then(|layout| {
+            let since = format!("--since=@{cut}");
+            crate::git_ok_stdout(layout.root(), &["log", "-z", &since, "--format=%ct %B"])
+        });
+    let mut newest = HashMap::new();
+    for commit in log.iter().flat_map(|log| log.split('\0')) {
+        let Some((at, message)) = commit.split_once(' ') else {
+            continue;
+        };
+        let Ok(at) = at.parse::<i64>() else {
+            continue;
+        };
+        for id in id_words(message) {
+            let have = newest.entry(id.to_string()).or_insert(at);
+            *have = at.max(*have);
+        }
+    }
+    newest
+}
+
+/// The words of a commit message that can be a ticket id. An issue file
+/// `Software/demo/issues/demo-1a2b.org` names its ticket too.
+fn id_words(message: &str) -> impl Iterator<Item = &str> {
+    message
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|word| word.trim_end_matches('.'))
+        .map(|word| word.strip_suffix(".org").unwrap_or(word))
+        .filter(|word| {
+            word.split_once('-')
+                .is_some_and(|(project, tag)| !project.is_empty() && !tag.is_empty())
+        })
 }
 
 fn when(t: Option<i64>) -> String {
@@ -113,22 +169,25 @@ fn when(t: Option<i64>) -> String {
 pub fn reap(idle: Duration, apply: bool) -> Result<String> {
     let said = crate::run_captured("vissue", &["claims", "--json"])?;
     let mut held = held_from_json(&said.stdout)?;
-    for h in &mut held {
-        if let Some(c) = last_commit(&h.id) {
-            h.last = Some(h.last.map_or(c, |t| t.max(c)));
-        }
-    }
+    let export = crate::run_captured("vissue", &["export"])?.stdout;
     let now = Local::now().timestamp();
+    let entries = newest_entries(&export);
+    let commits = newest_commits(window_start(idle, now));
+    for h in &mut held {
+        h.last = h
+            .last
+            .max(entries.get(&h.id).copied())
+            .max(commits.get(&h.id).copied());
+    }
     let idle_ones = idle_claims(&held, idle, now);
     let mut out = String::new();
-    let hours = idle.as_secs() as f64 / 3600.0;
+    let window = crate::takeover::span_words(idle.as_secs());
     for h in &idle_ones {
         let seat = seat_of(&h.holder);
         let note = format!(
-            "auto-released {}: idle since {} (over {hours:.1}h), and finish it when the work is done, so run `ljos claim {}`.",
-            h.id,
-            when(h.last),
-            h.id
+            "{id} is free again: nothing was written on it since {last}, over {window}. `ljos claim {id}` takes it up again.",
+            id = h.id,
+            last = when(h.last),
         );
         if !apply {
             out.push_str(&format!(
@@ -167,10 +226,10 @@ pub fn reap(idle: Duration, apply: bool) -> Result<String> {
             Err(e) => out.push_str(&mail_failed(&h.id, &seat, &e)),
         }
     }
-    out.push_str(&enforce_quorum_deadlines(apply));
-    out.push_str(&crate::converge::reap_runaways(apply));
+    out.push_str(&enforce_quorum_deadlines(&export, apply));
+    out.push_str(&crate::converge::reap_runaways(&export, apply));
     out.push_str(&format!(
-        "reap: {} of {} claims idle over {hours:.1}h{}\n",
+        "reap: {} of {} claims idle over {window}{}\n",
         idle_ones.len(),
         held.len(),
         if apply {
@@ -301,12 +360,9 @@ fn quorum_already_noted(id: &str) -> bool {
 /// Run the quorum count on every vote that is due. A vote short of its
 /// quorum lapses (one note); one that met its quorum is left to its settle.
 /// A dry run says which would be checked.
-fn enforce_quorum_deadlines(apply: bool) -> String {
-    let Ok(said) = crate::run_captured("vissue", &["export"]) else {
-        return String::new();
-    };
+fn enforce_quorum_deadlines(export: &str, apply: bool) -> String {
     let mut out = String::new();
-    for (id, n, at) in due_quorums(&said.stdout, chrono::Utc::now()) {
+    for (id, n, at) in due_quorums(export, chrono::Utc::now()) {
         if !apply {
             out.push_str(&format!("would check {id}: quorum {n} was due {at}\n"));
             continue;
@@ -401,6 +457,98 @@ mod tests {
             .map(|h| h.id)
             .collect();
         assert_eq!(ids, ["a-1", "a-3"]);
+    }
+
+    #[test]
+    fn a_logbook_entry_is_a_sign_of_life() {
+        let _env_read = crate::test_env_read_lock();
+        let export = r#"{"id":"a-1","logbook":[{"timestamp":"[2026-10-13 Tue 06:00]"},{"timestamp":"[2026-10-13 Tue 09:00]"}]}
+{"id":"a-2","logbook":[]}
+not a ticket
+{"id":"a-3","logbook":[{"raw":"- a line without a time"}]}"#;
+        assert_eq!(
+            newest_entries(export),
+            HashMap::from([("a-1".to_string(), org_ts("[2026-10-13 Tue 09:00]").unwrap())])
+        );
+    }
+
+    #[test]
+    fn a_commit_names_a_ticket_by_its_id_or_its_file() {
+        let _env_read = crate::test_env_read_lock();
+        let message = "chore(issues): demo-1a2b with 2 more\n\n- gpr_optim-5gtl noted.\n- my.site.io-dlff filed\n- Software/demo/issues/demo-3c4d.org";
+        assert_eq!(
+            id_words(message).collect::<Vec<_>>(),
+            [
+                "demo-1a2b",
+                "gpr_optim-5gtl",
+                "my.site.io-dlff",
+                "demo-3c4d"
+            ]
+        );
+    }
+
+    /// One walk answers for every ticket, with the newest commit of each,
+    /// and a commit before the window is not in the answer.
+    #[test]
+    fn one_walk_finds_the_newest_commit_of_each_ticket() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        write_text(&tracker.join("vissue.toml"), "prefix = \"Software\"\n");
+        let git = |at: i64, args: &[&str]| {
+            let out = crate::git_cmd()
+                .arg("-C")
+                .arg(&tracker)
+                .args([
+                    "-c",
+                    "user.name=seat",
+                    "-c",
+                    "user.email=seat@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", format!("@{at} +0000"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        const DAY: i64 = 24 * 60 * 60;
+        let start = 1_700_000_000;
+        git(start, &["init", "-q"]);
+        for (day, message) in [
+            (1, "a-1 and a-2 noted"),
+            (5, "a-2 noted"),
+            (6, "a-3 filed\n\n- a-2 cited a deed"),
+        ] {
+            git(
+                start + day * DAY,
+                &["commit", "-q", "--allow-empty", "-m", message],
+            );
+        }
+        // SAFETY: the test holds the environment lock.
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &tracker);
+            std::env::set_var("VISSUE_NO_ROUTE", "1");
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_PREFIX");
+        }
+        let newest = newest_commits(start + 4 * DAY);
+        assert_eq!(
+            newest,
+            HashMap::from([
+                ("a-2".to_string(), start + 6 * DAY),
+                ("a-3".to_string(), start + 6 * DAY),
+            ])
+        );
     }
 
     fn write_text(path: &std::path::Path, body: &str) {
