@@ -191,7 +191,7 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``release ID [--assignee NAME]`` / ``release --stale [--older-than DURATION] [--dry-run] [--verbose]`` / ``release --stale [--days N] [--yes]``
    Stores: claim graph, tracker. Hand one ticket back. It stays open, and the claim generation moves. A node a gone conversation of this seat holds is released under that conversation's name. ``--stale`` releases every claim this seat holds that has been quiet longer than ``--older-than`` (``LJOS_LEASE_SECS``, 900 seconds when unset) and whose conversation is not running on this host. Another seat's claim stays. The ticket stays open. ``--dry-run`` prints the count and changes nothing. ``--verbose`` prints one line per released ticket. ``--days`` lists claims untouched for that many days and writes nothing. ``--yes`` hands those back. ``--stale`` with an id is refused.
 ``reap [--idle 6h] [--apply]``
-   Stores: claim graph. Release claims idle past a window and mail each seat. Without ``--apply`` it prints what would happen. ``--idle`` is how long a claim may sit with no claim or tracker commit: ``6h``, ``90m``, ``2d``.
+   Stores: claim graph. Release claims idle past a window and mail each seat. Without ``--apply`` it prints what would happen. ``--idle`` is how long a claim may sit with no claim, logbook entry or tracker commit: ``6h``, ``90m``, ``2d``.
 ``complete ID [--status done|failed|cancelled] [--gen G] [--assignee NAME]``
    Stores: claim graph. Complete the session node; does not close the ticket; ``--gen`` and ``--assignee`` as on ``finish``; a node a gone conversation of this seat holds is completed under that conversation's name, or claimed first and completed under this name when its hold record names another claim graph; another seat's is refused.
 ``cards [--dir DIR]``
@@ -348,7 +348,8 @@ terminal of their own and no runner marks the environment.
 ``findings --remember`` stores each lesson at L0 with origin ``tool-echo``,
 because a campaign file is tool output. The prompt hook stores a
 correction in the prompt's words, marked ``hook``: origin ``user-declared``
-when the person's own prompt said it, else ``agent-derived`` at L0. Search
+when the person's own prompt said it, else ``agent-derived`` at L0. A prompt
+that another session typed into the window is not the person's own. Search
 finds each at once. ``ljos accept ID`` raises a memory from L0 to
 ``explicit`` and records a ``keep`` review; the origin stays. A proposal an
 older ljos left open in ``proposals.jsonl`` is stored once by the next

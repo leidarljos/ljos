@@ -152,6 +152,11 @@ Session two stores a lesson, so the pack has heard from it. ``ljos send`` prints
 
 .. END ljos-sample agents-mail
 
+A session can also type into the other window, with ``herdr agent prompt``, ``tmux send-keys`` or an MCP tool that does the same.
+To the other runner such a text is a prompt like the person's own, so the hook of the session that types keeps a hash of it.
+The hook in the other window then tells its agent which seat typed the prompt, and stores nothing from it as the person's words.
+A prompt to which the person adds a line of their own is theirs.
+
 Split the tickets
 =================
 

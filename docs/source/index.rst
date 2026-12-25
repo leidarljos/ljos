@@ -60,7 +60,7 @@ Install
    $ ljos doctor
    warn	seat source	no seat is set; reads use every seat, so run `export LJOS_SEAT=NAME`.
    info	encoder	not installed. Search matches words, so run `cargo install --locked packset-embed`.
-   info	sitting gate	not active here: no agent runner is above this shell, so the person's git is not gated; under one, a commit, merge, rebase, cherry-pick or push waits for a live sitting
+   info	sitting gate	not active here: no agent runner is above this shell, so the person's git is not gated; under one, a push onto a protected branch warns until its ticket has a settled consensus
    ok	config	no ljos.toml key and no LJOS_ variable is set; defaults stand
    ljos needs action: 1 row needs action. Optional extras: `ljos doctor --all`.
 
