@@ -2,128 +2,189 @@
 #+description: How trust rows move after an outcome, and the settings that bound them.
 #+options: toc:nil num:nil
 
-=learn= adds the outcome to each voter's record of hits and misses. A
-voter's accuracy is read off its record and shrunk toward the panel's
-pooled accuracy by empirical Bayes (Efron and Morris,
-doi:10.1080/01621459.1975.10479864). The prior weakens as the records
-spread beyond binomial noise; the first outcome leaves every voter alike,
-and a long record keeps the differences it shows.
+=ljos learn ID --outcome OPTION= tells the seat which option of a ticket turned out right.
+It then moves the trust rows, and the next =ljos consensus= weighs the ballots by them.
+The push check counts ballots and reads no weight.
 
-The weight every other voter gives a voter is the log odds of that
-accuracy, Nitzan and Paroush's weight (doi:10.2307/2526438); the best
-voter weighs one and none weighs less than 0.01. A panel with nobody above
-chance weighs every voter 0.01. Rows are written complete, so the settle
-sees the whole graph, and each carries its voter's record. =learn= also
-writes an =outcome= atom, the issue and the option it closed on.
+| Word | Meaning |
+|---+---|
+| trust row | how much one voter counts the ballot of another: a number above 0 and at most 1, kept in the seat's memory |
+| settle | the weighing of a ticket's ballots by the trust rows; =ljos consensus= prints it as advice |
+| outcome | the option a ticket closed on |
+| persona | a voter with a view of its own, written with =ljos persona= |
+| anchor | how far a voter moves off its own ballot in a settle: 0 not at all, 1 all the way |
 
-=--rule hedge= runs the multiplicative weights rule of Hedge
-(doi:10.1006/jcss.1997.1504) instead. Every voter whose ballot the outcome
-refuted shrinks in every other voter's row by =beta= (default 0.5),
-floored at 0.01. A vindicated voter keeps its weight, and a missing row
-starts at 1.
+* The record rule
 
-=consensus= reads each issue's ballots beside the option it closed on once
-six issues have an outcome, and asks =ljos-consensus correlation= how far
-the voters share their mistakes. A pair counts only when its correlation
-passes the one-sided test of independence at five percent. A voter's
-inbound weight in the settle is multiplied by
-=1 / (1 + the sum of its counted correlations)= (=settle --discount-of=);
-exact clones count as one voter under it if their record has a hit and a
-miss, and a looser cluster as more than one. A line before the settle
-names the outcomes read, the independent voices the voters hold and each
-voter discounted. Nothing is passed or printed when no pair counts.
+This is the default, =--rule record=.
+=learn= adds the outcome to each voter's record of hits and misses.
+There is one record per voter, over every topic.
 
-The settle also weighs each model family as one voter. A ballot's family
-is the model its verified slot records, else the model a judge ballot
-(=judge:MODEL=) names, else the runner its persona runs on. A label that
-contains a family name a panel rotates, such as =opus= or =codex=, is
-that family; any other label is its own. Ballots that name none share
-one =unknown= family; they are not one family each. Each of a family's
-/k/ voters keeps =1/k= of its inbound weight, the share =correlation=
-gives /k/ exact clones, multiplied into any correlation discount. Ten
-unlabelled ballots then weigh as one voter
-beside two ballots from two labelled families. Under one family, or with
-one ballot per family, nothing is passed. When a family holds more than
-one ballot, a line before the settle names the ballots, the families and
-each family's count; =--json= carries =families=, with =voices= the
-number of families and =of= the voters in each. The tracker's settle
-weighs no family. That weighing is advice. The push check counts every
-named ballot. The listing shows each ballot row. The quorum counts
-=holder_parts= names, so two conversation tags of one seat are one name
-toward quorum and toward another name beside the pushing seat. The listed
-rows clear a protected push when they agree on an option that sends the work on,
-at least the quorum have voted, and another name has voted beside the
-pushing seat. With one active seat
-in =vissue.toml=, that seat decides the push only when its single ballot
-is a go; =revise=, =reject=, =block= and =hold= do not settle the push, so it warns and runs.
+A voter's accuracy is read off its record and shrunk toward the panel's pooled accuracy by empirical Bayes (Efron and Morris, doi:10.1080/01621459.1975.10479864).
+The prior weakens as the records spread beyond binomial noise.
+The first outcome leaves every voter alike, and a long record keeps the differences it shows.
 
-A row carries the domains it is scoped to. An unscoped row applies to
-every issue; a scoped row applies when one of its domains is a word of the
-issue's title. =learn= writes its rows scoped to the entities of the island
-the issue's title activates, eight at most, so a voter refuted on one topic
-keeps its standing on the rest; a scoped learn starts from the unscoped row
-when it has none of its own and leaves the unscoped row standing. When
-both apply, the scoped row is the one the settle sees. =--share S= then lifts
-every row by =S= of its distance to one, the fixed-share rule of Herbster
-and Warmuth (doi:10.1023/A:1007424614876). A voter refuted long ago is not
-held down forever, and the best voter can change. The default is zero,
-plain Hedge. An outcome also
-moves the anchor of every persona it refuted toward one by =1 - beta= of
-the gap: a persona that keeps being wrong listens more.
+The weight every other voter gives a voter is the log odds of that accuracy, the weight of Nitzan and Paroush (doi:10.2307/2526438).
+The best voter weighs one, and none weighs less than 0.01.
+A panel with nobody above chance weighs every voter 0.01.
 
-A persona is a =persona= atom: a name, an anchor in [0, 1], a view, and the
-domains it speaks to. =consensus= passes the anchor of each persona on the
-ballot to both settles as =--susceptibility-of=, and gives every other voter
-on that ballot, the seat included, an anchor of 0.5. A ballot with no
-persona settles as plain DeGroot. At 1 a persona keeps none of its
-ballot. An anchor below 0.5 settles at 0.5: under Friedkin-Johnsen with
-equal trust, the share of its ballot a voter keeps is its weight, and a
-stubborn voter pulls the rest toward it (Acemoglu, Como, Fagnani and
-Ozdaglar, doi:10.1287/moor.1120.0570). A persona at 0 would count as two
-seats and tie a 2-to-1 vote on its own. Trust rows still weigh voters as
-they say. Before the default, the seat sat at 1, so any anchored persona
-took the whole settle. The page prints the tracker's weighted settle
-when that command answers: the count, each seat's social power, and the
-option with its share of the group's weight. =vissue= is a step when it
-is on =PATH= and either =--compare= is given or no model crate is on
-=PATH=. Its stdout is printed, and a failing =vissue= ends the command.
-With =--compare=, =ljos-consensus= on =PATH= and =vissue= absent,
-the step list is the model settle only and the model reading is printed.
-With neither binary the command errors. When the model crate is on
-=PATH=, =vissue= is on =PATH= and =--compare= is absent, the settle
-loop runs the model settle and a second tracker settle, and that page is
-printed when it contains =social power=. Above that settle, =consensus= prints what every
-named ballot decides, a persona ballot and a =judge:= ballot included,
-or why it decides nothing. This is what the push check reads. With one
-active seat in =vissue.toml=, that seat decides the push only when its
-single ballot is a go; =revise=, =reject=, =block= and =hold= do not settle the push, so it warns and runs. This
-is solo mode. The settle below is advice and decides no push.
-When trust rows exist, the standing beside the settle names the voters on
-this issue; the other names in the rows are counted, and =--json= lists
-them.
-=consensus ID --json= prints one JSON document, and nothing else on
-stdout. The push cite stays at the top level under =push_cite=, with the
-keys it already uses (=issue=, =pusher=, =stands=, and =choice= with
-=counted=, or =refusal=). The model crate's settle is under =settle=.
-=surprising= and =reputation= are present when those readings ran.
-=consensus ID --compare= also runs =vissue consensus=, the tracker's
-settle, and that output is under =tracker= in the same document. The
-tracker also runs when =ljos-consensus= is not installed. Without
-=--compare=, and with the model crate installed, the document has no
-=tracker= key. An issue with no ballots is refused before any settle
-runs, in the command and in the MCP tool, and the message says how to
-cast one (=ljos vote ID --for OPTION=, or =ljos panel ID=).
-A vissue with =--file-dissent= files dissent children only under
-that flag; an older one files them on every run.
+A row is written for every pair of voters, so the settle sees the whole graph.
+Each row has its voter's record.
+=learn= also writes an =outcome= atom: the issue, and the option it closed on.
+A panel of fewer than two voters is refused, since there is nothing to weigh.
 
-A ballot's =--confidence= is recorded and weighs no settle and no push
-cite. =consensus= says on how many ballots it was stated. =learn ID
---outcome OPTION= scores it once the outcome is known: Brier and log score
-and calibration per voter.
+* The Hedge rule
 
-Without an outcome, =calibrate= estimates each voter's accuracy from the
-project's issues with two or more ballots, by expectation maximisation
-over the items' hidden answers (Dawid and Skene, doi:10.2307/2346806). It
-then writes the log odds of each accuracy as the weight every other voter
-gives that voter. The most reliable voter weighs one, and no weight
-falls below 0.01.
+=--rule hedge= runs the multiplicative weights rule of Hedge (doi:10.1006/jcss.1997.1504) instead.
+
+- =--beta B= :: Every voter whose ballot the outcome refuted shrinks by this factor in every other voter's row.
+  The default is 0.5, and the value has to lie between 0 and 1.
+  No row falls below 0.01.
+  A voter who was right keeps its weight, and a missing row starts at 1.
+- =--share S= :: Every row then rises by =S= of its distance to one, the fixed-share rule of Herbster and Warmuth (doi:10.1023/A:1007424614876).
+  A voter refuted long ago is not held down forever, and the best voter can change.
+  The default is 0, plain Hedge.
+
+* The topics a row applies to
+
+A row lists the topics it applies to; =ljos trust= sets them with =--about=.
+A row with no topic applies to every issue.
+A row with topics applies when one of them is a word of the issue's title, three letters or longer.
+When both kinds apply to a pair of voters, the settle sees the row with the topic.
+
+=learn= writes its rows for the topics of the memories that the issue's title brings up, eight topics at most.
+So a voter refuted on one topic keeps its weight on the rest.
+The row with no topic stays as it is.
+Under =--rule hedge=, a topic with no row of its own starts from the row with no topic.
+
+* Personas and anchors
+
+A persona is a =persona= atom: a name, an anchor from 0 to 1, a view, and the domains it speaks to.
+
+An outcome moves the anchor of every persona it refuted toward one, by =1 - beta= of the gap.
+A persona that keeps being wrong listens more.
+
+=consensus= passes the anchor of each persona on the ballot to the settle as =--susceptibility-of=.
+Every other voter on that ballot, the seat included, gets an anchor of 0.5.
+A ballot with no persona settles as plain DeGroot.
+At 1 a persona keeps none of its ballot.
+
+An anchor below 0.5 settles at 0.5.
+Under Friedkin-Johnsen with equal trust, the share of its ballot a voter keeps is its weight, and a stubborn voter pulls the rest toward it (Acemoglu, Como, Fagnani and Ozdaglar, doi:10.1287/moor.1120.0570).
+A persona at 0 would count as two seats and tie a 2-to-1 vote on its own.
+A seat at 1 would keep none of its ballot, and any anchored persona would decide the whole settle.
+Trust rows still weigh voters as they say.
+
+Both settles get these anchors when =--compare= is given.
+The tracker's settle that =consensus= prints without =--compare= gets each persona's anchor as it is stored.
+
+* Voters who share their mistakes
+
+Once six issues have an outcome, =consensus= reads each one's ballots beside the option it closed on.
+It asks =ljos-consensus correlation= how far the voters share their mistakes.
+A pair counts only when its correlation passes the one-sided test of independence at five percent.
+
+A voter's weight in the settle is multiplied by =1 / (1 + the sum of its counted correlations)=, passed as =settle --discount-of=.
+Exact clones count as one voter under it when their record has a hit and a miss.
+A looser cluster counts as more than one.
+
+A line before the settle has the number of outcomes read, the independent voices the voters hold, and each voter discounted.
+Nothing is passed or printed when no pair counts.
+
+* Model families
+
+The settle also weighs each model family as one voter.
+A ballot's family is the first of these that is known:
+
+- the model in its verified slot, the signed note about a cloud run on the ticket;
+- the model in the name of a judge's ballot, =judge:MODEL=;
+- the runner its persona runs on.
+
+A label with the name of a family that a panel rotates in it, such as =opus= or =codex=, is that family.
+Any other label is a family of its own.
+Ballots with no label share one =unknown= family.
+
+Each of the /k/ voters of a family keeps =1/k= of its weight, the share =correlation= gives /k/ exact clones.
+A correlation discount is multiplied in.
+So ten ballots with no label weigh as one voter beside two ballots from two labelled families.
+Under one family, or with one ballot per family, nothing is passed.
+
+When a family holds more than one ballot, a line before the settle has the ballots, the families and the count of each family.
+=--json= has them as =families=: =voices= is the number of families, and =of= lists the voters in each.
+The tracker's settle weighs no family.
+
+* What decides a push
+
+=consensus= first prints what the ballots decide for a push, or why they decide nothing.
+This is what the push check reads, and no weight changes it.
+
+The ballots clear a push onto a protected branch when all three hold:
+
+- every ballot has the same option, and the option is a go;
+- at least the quorum of names have voted;
+- one of those names is not the seat that pushes.
+
+=revise=, =reject=, =block= and =hold= are not a go: the push warns and runs.
+Every named ballot counts, a persona's and a judge's included.
+Two conversations of one seat are one name.
+
+With one active seat in =vissue.toml=, that seat's own ballot decides the push when it is a go.
+This is solo mode.
+[[file:reference-rules.org][Rules and checks]] has the quorum, the protected branches and the stricter count of a release ticket.
+
+* The settle that is printed
+
+=ljos-consensus= and =vissue= can both weigh the ballots.
+The settle is advice and decides no push.
+
+| On =PATH= | =--compare= | The settle that is printed |
+|---+---+---|
+| both | not given | the tracker's, when its page has =social power= in it; else the model's |
+| both | given | the tracker's; a failing =vissue= ends the command |
+| =ljos-consensus= only | either | the model's |
+| =vissue= only | either | the tracker's; a failing =vissue= ends the command |
+| neither | either | none; the command fails |
+
+The tracker's page has the count, each seat's social power, and the option with its share of the group's weight.
+When trust rows exist, the standing beside the settle names the voters on this issue.
+The other names in the rows are counted, and =--json= lists them.
+
+An issue with no ballots is refused before any settle runs, in the command and in the MCP tool.
+The message says how to cast one: =ljos vote ID --for OPTION=, or =ljos panel ID=.
+When the operator's push grant covers such an issue, the grant is printed instead.
+
+A =vissue= with the flag =--file-dissent= files dissent children only when that flag is given.
+A =vissue= without the flag files them on every run.
+
+* The JSON document
+
+=consensus ID --json= prints one JSON document, and nothing else on standard output.
+
+| Key | Contents |
+|---+---|
+| =push_cite= | =issue=, =pusher= and =stands=, with =choice= and =counted=, or =refusal= |
+| =protected_push= | whether the ballots clear a push onto the protected branches, with =quorum= and =branches= |
+| =settle= | the settle of =ljos-consensus= |
+| =tracker= | the settle of =vissue consensus=, with =--compare= or when =ljos-consensus= is not installed |
+| =families= | =voices= and =of= |
+| =surprising= | the surprisingly popular answer, when two or more voters forecast the others |
+| =reputation= | the standing of the voters, when trust rows exist |
+| =provenance= | the session that cast each ballot and its parent session, when they are recorded |
+| =dissent= | the objections this reading filed or noted, when there are any |
+
+* Confidence on a ballot
+
+A ballot's =--confidence= is recorded, and no settle and no push check weighs it.
+=consensus= says on how many ballots it was stated.
+=learn ID --outcome OPTION= scores it once the outcome is known.
+It prints the Brier score, the log score and the calibration of each voter.
+
+* Weights without an outcome
+
+=ljos calibrate --project PROJECT= estimates each voter's accuracy from the project's issues with two or more ballots.
+It uses expectation maximisation over the hidden answers of the items (Dawid and Skene, doi:10.2307/2346806).
+It then writes the log odds of each accuracy as the weight every other voter gives that voter.
+The most reliable voter weighs one, and no weight falls below 0.01.
+
+=--method dmi= scores the voters by determinant mutual information instead, from =ljos-consensus peer-score=.
+The best score weighs one, and no weight falls below 0.01.
