@@ -7,28 +7,35 @@ use super::{
 
 const MARKER: &str = "\n#+VISSUE_LEDGER_LOG:\n";
 
-/// An ordinary append retains the entire saved file. Independent edits can
-/// also have been reconciled by the ledger merger. Check that merging the
-/// saved heading would add no records or conflicts, without writing a file.
-fn covers(live: &str, saved: &str) -> bool {
-    if live.starts_with(saved) {
+/// Whether the log of `later` holds every entry of `earlier`.
+///
+/// The text above the log is not compared. It is the ticket as somebody last
+/// wrote it, and one edited line there must not hold back the entries of every
+/// other ticket.
+fn keeps_entries(later: &str, earlier: &str) -> bool {
+    let (Some((heading, log)), Some((_, entries))) =
+        (later.split_once(MARKER), earlier.split_once(MARKER))
+    else {
+        return later.starts_with(earlier);
+    };
+    // An ordinary append starts with the entries that were there.
+    if log.starts_with(entries) {
         return true;
     }
-    let Some((header, _)) = saved.split_once(MARKER) else {
-        return false;
-    };
-    let base = &saved[..header.len() + MARKER.len()];
-    live.starts_with(base)
-        && vissue_core::ledger::merge_file(base, live, saved)
-            .is_ok_and(|merged| merged.conflicts == 0 && merged.text == live)
+    // The ledger merger can also have joined independent entries. Merging the
+    // earlier ones again then adds no record and no conflict.
+    let base = [heading, MARKER].concat();
+    vissue_core::ledger::merge_file(&base, later, &[base.as_str(), entries].concat())
+        .is_ok_and(|merged| merged.conflicts == 0 && merged.text == later)
 }
 
 #[derive(Default)]
 pub(super) struct Ledgers(BTreeMap<String, Vec<(u64, String)>>);
 
 impl Ledgers {
-    /// One pack reader serves the batch. A shorter retry must not erase the
-    /// longer append. An explicit delete ends the history for that path.
+    /// The pending texts whose log entries no other pending text of the path
+    /// holds. One pack reader serves the batch. An explicit delete ends the
+    /// history for that path.
     pub(super) fn capture(store: &PackStore, ops: &[PendingWrite]) -> Result<Self> {
         let mut snapshots = Self::default();
         let records: BTreeMap<_, _> = ops
@@ -71,16 +78,21 @@ impl Ledgers {
                 continue;
             }
             let versions = snapshots.0.entry(rel.clone()).or_default();
-            if versions.iter().any(|(_, prior)| prior.starts_with(&text)) {
+            // A shorter retry must not erase the longer append.
+            if versions
+                .iter()
+                .any(|(_, prior)| keeps_entries(prior, &text))
+            {
                 continue;
             }
-            versions.retain(|(_, prior)| !text.starts_with(prior));
+            versions.retain(|(_, prior)| !keeps_entries(&text, prior));
             versions.push((index, text));
         }
         Ok(snapshots)
     }
 
-    /// A checkout must retain all pending changes, including divergent edits.
+    /// A checkout must retain all pending log entries, including those of
+    /// divergent edits.
     pub(super) fn check(&self, root: &Path) -> Result<()> {
         for (rel, versions) in &self.0 {
             let path = root.join(rel);
@@ -90,7 +102,10 @@ impl Ledgers {
                 bail!("cannot verify {rel} against pending tracker records");
             }
             let live = std::fs::read_to_string(&path)?;
-            if let Some((index, _)) = versions.iter().find(|(_, saved)| !covers(&live, saved)) {
+            if let Some((index, _)) = versions
+                .iter()
+                .find(|(_, saved)| !keeps_entries(&live, saved))
+            {
                 bail!("stale ticket {rel} would discard tracker record {index}; pending changes retained");
             }
         }

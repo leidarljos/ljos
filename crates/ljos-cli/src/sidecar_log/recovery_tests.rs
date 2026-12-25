@@ -240,6 +240,58 @@ fn a_longer_divergent_ledger_with_an_org_preamble_cannot_erase_a_completion() {
     assert!(verify(&root, None).unwrap().ok);
 }
 
+/// The text above the log is edited by hand and put back while the ticket has
+/// pending notes, and edited once more after the last of them. No text of the
+/// ticket starts with all the others, but its log holds every note, so the
+/// flush takes it, and the ticket of another seat goes with it.
+#[test]
+fn an_edited_body_holds_back_no_ticket() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let issue = root.join(REL);
+    let note = |text: &str| format!("%% log {}\n{text}\n", text.len());
+    let (first, second) = (note("the body had a typo"), note("the body is as filed"));
+    let edited = BOARD.replace("Sample", "Simple");
+    let record = |text: &str| {
+        crate::write_file(&issue, text).unwrap();
+        spill(&root);
+    };
+    record(BOARD);
+    record(&format!("{edited}{first}"));
+    record(&format!("{BOARD}{first}{second}"));
+    let other = "Software/demo/issues/demo-f00e.org";
+    crate::write_file(root.join(other), BOARD.replace("f00d", "f00e")).unwrap();
+    let entries = LoggedPaths::from([(
+        other.to_owned(),
+        (
+            root.join(other),
+            vec![("demo-f00e".to_owned(), "filed".to_owned())],
+        ),
+    )]);
+    queue_pending(&root, &entries, "other", unix_now()).unwrap();
+    let on_disk = format!("{edited}{first}{second}");
+    crate::write_file(&issue, &on_disk).unwrap();
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), on_disk);
+    git(&root, &["cat-file", "-e", &format!("HEAD:{other}")]);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+
+    // An edit that comes with an older log would lose a note.
+    let third = note("a note the edit does not have");
+    record(&format!("{on_disk}{third}"));
+    record(&format!("{BOARD}{first}{second}"));
+    let err = flush_for_sync(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("stale ticket"), "{err:#}");
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), on_disk);
+}
+
 #[test]
 fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
     let _env = crate::test_env_lock();
