@@ -1399,8 +1399,11 @@ def receive_sample(ljos: Path) -> str:
     )
 
 
-def handbook_sample(ljos: Path) -> str:
-    """One project's handbook, from a scratch tracker and a scratch pack."""
+def handbook_samples(ljos: Path) -> dict[str, str]:
+    """One project's handbook, from a scratch tracker and a scratch pack.
+
+    The second block writes the document to a file and checks that file.
+    """
     home = Path(tempfile.mkdtemp(prefix="ljos-doc-handbook-"))
     try:
         for rel in (
@@ -1493,6 +1496,10 @@ def handbook_sample(ljos: Path) -> str:
                 stderr=subprocess.PIPE,
                 check=False,
             )
+            to_file = "ljos handbook --project kiln --out release.org"
+            check = "".join(
+                _show(line.split(), env, root, line) for line in (to_file, f"{to_file} --check")
+            )
         if result.returncode != 0:
             raise SystemExit(
                 f"gen_samples: handbook exited {result.returncode}:\n{result.stderr}\n{result.stdout}"
@@ -1525,9 +1532,9 @@ def handbook_sample(ljos: Path) -> str:
             "Guards",
             "dropped",
         ):
-            if leak in block:
-                raise SystemExit(f"gen_samples: handbook sample contains {leak!r}:\n{block}")
-        return block
+            if leak in block or leak in check:
+                raise SystemExit(f"gen_samples: handbook sample contains {leak!r}:\n{block}{check}")
+        return {"handbook": block, "handbook-check": check}
     finally:
         _drop_home(home)
 
@@ -1598,10 +1605,41 @@ def _writer(env: dict[str, str], store: Path) -> Iterator[None]:
 
 _ORG_STAMP = re.compile(r"\[\d{4}-\d{2}-\d{2} \w{3}( \d{2}:\d{2})?\]")
 
+# What else differs from run to run on a how-to page, and what the page shows
+# for it: a review date, the time of a receipt, how long a wake took, the
+# mark around quoted tracker text, and the version of the tracker program.
+_PAGE_STANDINS = (
+    (re.compile(r"\b(next review|due) \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}"), r"\1 2026-11-12 21:40 +00:00"),
+    (_STAMP, "\t2026-10-05T09:00:00.000Z"),
+    (re.compile(r"\bran in \d+ ms\b"), "ran in 62 ms"),
+    (_FENCE, "fence 576073050594e00a"),
+    (re.compile(r"\bvissue \d+\.\d+\.\d+\b"), "vissue 0.29.1"),
+)
+
+
+def _install_ljos(ljos: Path, bindir: Path) -> None:
+    """The two ljos programs as files of the seat, as an installer leaves them.
+
+    `ljos uninstall` and `ljos onboard` print where the programs are, and a
+    link would resolve to this checkout.
+    """
+    bindir.mkdir(parents=True, exist_ok=True)
+    for name in ("ljos", "ljos-mcp"):
+        built = ljos.with_name(name)
+        if not built.is_file():
+            raise SystemExit(f"gen_samples: no {name} beside {ljos}; build it with `cargo build -p ljos --bins`")
+        try:
+            os.link(built, bindir / name)
+        except OSError:
+            # A scratch home on another file system than the build.
+            shutil.copy2(built, bindir / name)
+
 
 def page_samples(ljos: Path, page: Page) -> dict[str, str]:
     """The console blocks of one how-to page, from a seat of its own."""
     home, env, work = _howto_seat(ljos, "ljos-doc-page-", page.programs)
+    _install_ljos(ljos, home / ".local/bin")
+    env["PATH"] = f"{home / 'stub'}:{home / '.local/bin'}:{home / 'bin'}:/usr/bin:/bin"
     # The page names the directories a login has, so the seat uses them.
     for name in ("CACHE", "CONFIG", "DATA", "STATE"):
         env.pop(f"XDG_{name}_HOME")
@@ -1610,7 +1648,8 @@ def page_samples(ljos: Path, page: Page) -> dict[str, str]:
         text = text.replace(str(home), "/home/ada")
         text = text.replace(env["PACKSET_PORT"], "8761")
         text = _ORG_STAMP.sub(lambda at: "[2026-10-05 Mon 09:00]" if at[1] else "[2026-10-05 Mon]", text)
-        text = _REVIEW.sub("next review 2026-11-12 21:40 +00:00", text)
+        for varies, shown in _PAGE_STANDINS:
+            text = varies.sub(shown, text)
         return as_terminal(text)
 
     try:
@@ -1637,6 +1676,7 @@ _WALK_PAGES = {
     "sitting-plan": "howto-sitting",
     "receive-empty": "howto-handover",
     "handbook": "howto-handbook",
+    "handbook-check": "howto-handbook",
 }
 
 
@@ -1761,8 +1801,8 @@ def main() -> int:
         "calibrate": calibrate_sample(ljos),
         "sitting-plan": sitting_plan_sample(ljos),
         "receive-empty": receive_sample(ljos),
-        "handbook": handbook_sample(ljos),
     }
+    walks |= handbook_samples(ljos)
     for page in PAGES.values():
         walks |= page_samples(ljos, page)
     files = rewritten(doctor, help_text, agent_samples(ljos), tutorials, walks)
