@@ -886,7 +886,7 @@ fn core_arguments_show_an_example_and_core_descriptions_say_what_comes_back() {
     );
     assert!(
         finish.contains(
-            "A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket once a verified deed and settled consensus are in place."
+            "A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close."
         ),
         "{finish}"
     );

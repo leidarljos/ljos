@@ -3365,7 +3365,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once the proof and settled consensus are in place.
+    /// Finish work on a ticket: remember the lesson. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this conversation claimed hands the claim back. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified record of the result. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
     ///
     /// The deed is the stored record of finished work.
     ///
@@ -3410,7 +3410,7 @@ enum Cmd {
         /// The name that holds it. Absent: this conversation's holder (`ljos seat`).
         #[arg(long)]
         assignee: Option<String>,
-        /// Complete the claim and close the tracker ticket. For `--status done`, requires no open children, a verified deed, and settled consensus (or passed workflow or signoff checks). CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
+        /// Complete the claim and close the tracker ticket. For `--status done`, finish open children first. Regular work needs a verified deed. One holder may close with `double_check` when consensus falls short, unless quorum is set to two or more. Split, blocking or unreadable ballots stop the close. Decisions need consensus. Workflow and signoff checks still apply. CANCELLED with `--status cancelled` when no child is open and ballots are not split. With `--status failed` the claim is handed back and the ticket stays open.
         #[arg(long)]
         close: bool,
         /// Link the memories the ticket's title activates, say whether they
@@ -3485,9 +3485,17 @@ enum Cmd {
     /// Exits 1 when a cited file fails integrity or lineage verification, sealed chunk verification fails, or consensus fails.
     ///
     /// Example: `ljos audit proj-1a2b`
+    /// At a release checkpoint run `ljos audit --sample proj --round 1`.
     Audit {
         /// The ticket id to audit.
-        id: String,
+        #[arg(required_unless_present = "sample", conflicts_with_all = ["sample", "round"])]
+        id: Option<String>,
+        /// Check one completed double_check ticket without claiming it or casting a vote.
+        #[arg(long, value_name = "PROJECT", requires = "round")]
+        sample: Option<String>,
+        /// One-based review round. Visit sorted ticket ids in turn. An empty JSON sample is null.
+        #[arg(long, value_name = "N", requires = "sample")]
+        round: Option<std::num::NonZeroUsize>,
         /// Print the audit report as JSON.
         #[arg(long)]
         json: bool,
@@ -12294,9 +12302,30 @@ fn run_command() -> Result<()> {
                 ljos_cli::tell!("{} weighs {} at {:.3}", row.from, row.to, row.weight);
             }
         }
-        Cmd::Audit { id, json } => {
-            stop_ticket(&id);
-            let report = ljos_cli::sota::audit_issue(&id)?;
+        Cmd::Audit {
+            id,
+            sample,
+            round,
+            json,
+        } => {
+            let report = match (id, sample, round) {
+                (Some(id), None, None) => {
+                    stop_ticket(&id);
+                    ljos_cli::sota::audit_issue(&id)?
+                }
+                (None, Some(project), Some(round)) => {
+                    let Some(report) = ljos_cli::sota::audit_sample(&project, round)? else {
+                        if json {
+                            ljos_cli::emit!("null");
+                        } else {
+                            ljos_cli::emit!("No completed double_check tickets in {project}.");
+                        }
+                        return Ok(());
+                    };
+                    report
+                }
+                _ => bail!("pass an issue id or --sample PROJECT --round N"),
+            };
             if json {
                 ljos_cli::emit!("{}", serde_json::to_string_pretty(&report)?);
             } else {

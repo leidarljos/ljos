@@ -130,8 +130,10 @@ pub fn start_plan(
     assignee: &str,
 ) -> Result<Opened> {
     if let Some(id) = parent {
+        crate::bookkeep::check_start_target(id, assignee)?;
         return add_to_parent(id, items, parallel, Some(assignee));
     }
+    crate::bookkeep::check_start_owner(assignee)?;
     let mut plan = open_plan_with_mode(None, title, items, false, parallel)?;
     let claimed = crate::claim(&plan.parent, assignee)
         .with_context(|| format!("could not claim the filed plan {}", plan.parent))?;

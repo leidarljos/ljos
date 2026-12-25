@@ -800,6 +800,293 @@ fn settled_consensus_untags_double_check() {
         .contains("-t double_check"));
 }
 
+#[test]
+fn sample_audits_one_eligible_ticket_without_writing() {
+    let w = World::new();
+    let path = w.tracker.join("Software/proj/issues.org");
+    let org = w.org().replace(
+        "* STARTED [#C] already tagged",
+        "* DONE [#C] already tagged",
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sets the tagged fixture ticket to its completed state"
+    )]
+    std::fs::write(path, &org).unwrap();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        &format!(
+            r#"#!/bin/sh
+echo "vissue $*" >> '{}'
+case "$*" in
+    'list --project proj --state DONE --tag double_check --json')
+        echo '[{{"id":"proj-dchk","state":"DONE","project":"proj"}}]' ;;
+    'vote proj-dchk --json') echo '[]' ;;
+    *) exit 1 ;;
+esac
+"#,
+            w.log.display()
+        ),
+    );
+    let args = ["audit", "--sample", "proj", "--round", "2", "--json"];
+    let run = w.ljos("papers", &args, false);
+    assert!(run.status.success(), "{}", text(&run));
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["issue"], "proj-dchk");
+    assert_eq!(report["deeds"][0]["accession"], "deed-dchk");
+    assert!(report["notes"]
+        .to_string()
+        .contains("Sample round 2 from 1"));
+    assert_eq!(w.org(), org);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("vissue update"), "{calls}");
+    assert!(!calls.contains("vissue note"), "{calls}");
+    assert!(!calls.contains("claimdag complete"), "{calls}");
+    assert!(!calls.contains("vissue consensus"), "{calls}");
+}
+
+#[test]
+fn sample_rejects_a_stale_ticket_and_invalid_rounds() {
+    let w = World::new();
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        r#"#!/bin/sh
+echo '[{"id":"proj-own","state":"DONE","project":"proj"}]'
+"#,
+    );
+    for args in [
+        vec!["audit", "--sample", "proj", "--round", "1"],
+        vec!["audit", "--sample", "proj", "--round", "0"],
+        vec!["audit", "--sample", "proj"],
+        vec!["audit", "proj-own", "--sample", "proj", "--round", "1"],
+        vec!["audit", "proj-own", "--round", "1"],
+    ] {
+        let run = w.ljos("papers", &args, false);
+        assert!(!run.status.success(), "{args:?}: {}", text(&run));
+    }
+}
+
+#[test]
+fn malformed_ballots_cannot_become_a_solo_close() {
+    for invalid in [
+        "",
+        "[",
+        "null",
+        "{}",
+        "[null]",
+        r#"[{"agent":"clerk"}]"#,
+        r#"[{"agent":" ","choice":"block"}]"#,
+        r#"[{"agent":"clerk","choice":" "},{"agent":"papers","choice":"ship"}]"#,
+    ] {
+        let w = World::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a malformed tracker response to the fixture"
+        )]
+        std::fs::write(w.votes_dir.join("proj-own.json"), invalid).unwrap();
+        let refused = runner_finish(&w, "papers", "proj-own");
+        let said = text(&refused);
+        assert!(said.contains("Nothing was written."), "{invalid:?}: {said}");
+        assert!(said.contains("ballots"), "{said}");
+        assert_eq!(log_updates(&w, "proj-own"), 0);
+        assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+        assert!(!std::fs::read_to_string(&w.log)
+            .unwrap()
+            .contains("claimdag complete"));
+    }
+}
+
+#[test]
+fn an_unreadable_vote_stops_cancellation() {
+    let w = World::new();
+    w.set_vote_error("proj-own");
+    let result = w.ljos(
+        "papers",
+        &["finish", "proj-own", "--status", "cancelled", "--close"],
+        true,
+    );
+    let said = text(&result);
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+    assert!(w.heading("proj-own").contains(":CLAIMED_BY: papers"));
+}
+
+fn audit_json(w: &World, issue: &str, success: bool) -> serde_json::Value {
+    let result = w.ljos("papers", &["audit", issue, "--json"], false);
+    assert_eq!(result.status.success(), success, "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", text(&result)));
+    assert_eq!(report["ok"], success, "{report}");
+    report
+}
+
+#[test]
+fn a_settled_distribution_cannot_clear_an_objection_on_closed_work() {
+    for (votes, choice, pass, winner) in [
+        (vec![("papers", "ship")], "ship", true, None),
+        (vec![("papers", "hold")], "hold", false, None),
+        (
+            vec![("papers", "ship"), ("clerk", "hold")],
+            "ship",
+            false,
+            None,
+        ),
+        (
+            vec![("papers", "ship"), ("clerk", "ship")],
+            "ship",
+            true,
+            Some("ship"),
+        ),
+    ] {
+        let w = World::new();
+        let org = w.org().replace(
+            "* STARTED [#C] already tagged",
+            "* DONE [#C] already tagged",
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sets the tagged fixture ticket to its completed state"
+        )]
+        std::fs::write(w.tracker.join("Software/proj/issues.org"), &org).unwrap();
+        w.set_votes("proj-dchk", &votes);
+        script(
+            &w.root.join("bin"),
+            "vissue",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+    vote) cat '{}/proj-dchk.json' ;;
+    consensus) echo '{{"settling":"agreed","choices":["{choice}"],"consensus":[1.0]}}' ;;
+    *) exit 1 ;;
+esac
+"#,
+                w.votes_dir.display()
+            ),
+        );
+        let report = audit_json(&w, "proj-dchk", pass);
+        assert_eq!(report["consensus_winner"].as_str(), winner, "{report}");
+        if pass && winner.is_none() {
+            assert!(report["consensus_ok"].is_null(), "{report}");
+            assert!(report["notes"].to_string().contains("solo"), "{report}");
+        } else {
+            assert_eq!(report["consensus_ok"], pass, "{report}");
+        }
+        assert_eq!(w.org(), org);
+    }
+}
+
+#[test]
+fn audit_checks_the_latest_signature_on_the_ticket_against_its_pin() {
+    use ljos_cli::ballot_sig;
+
+    let w = World::new();
+    let issue = "proj-dchk";
+    let org = w.org().replace(
+        "* STARTED [#C] already tagged",
+        "* DONE [#C] already tagged",
+    );
+    let write = |path: &str, text: &str| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a private tracker fixture"
+        )]
+        std::fs::write(w.tracker.join(path), text).unwrap();
+    };
+    write("Software/proj/issues.org", &org);
+    script(
+        &w.root.join("bin"),
+        "vissue",
+        r#"#!/bin/sh
+test "$1" = vote || exit 1
+echo '[{"agent":"clerk","choice":"hold"},{"agent":"clerk","choice":"ship","sig":"yes","signature":"yes"}]'
+"#,
+    );
+    let layout = vissue_core::Layout::new(w.tracker.clone(), "Software");
+    let note = |text: &str| vissue_core::ops::note(&layout, issue, text).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    let public = hex::encode(key.verifying_key().to_bytes());
+    let pin = format!("clerk {public}\n");
+    let sign =
+        |id: &str, choice: &str| ballot_sig::sign_bound(&key, id, "clerk", choice, "reader", "-");
+    let check = |n: usize| {
+        let before = w.org();
+        let report = audit_json(&w, issue, true);
+        assert_eq!(report["ballots"], 1, "{report}");
+        assert_eq!(report["signed_ballots"], n, "{report}");
+        assert!(report["consensus_ok"].is_null(), "{report}");
+        assert_eq!(w.org(), before);
+        report
+    };
+
+    let pins = ".ljos-seat-keys";
+    assert_eq!(check(0)["verdict"], "warn");
+    note(&sign(issue, "ship"));
+    check(0);
+    write(pins, &pin);
+    check(1);
+    write(pins, &format!("{pin}reviewer {public}\n"));
+    check(0);
+    write(pins, &format!("{pin}{pin}"));
+    assert!(check(0)["notes"].to_string().contains("signing pins"));
+    write(pins, &pin);
+    note(&sign("proj-own", "ship"));
+    check(0);
+    note(&sign(issue, "hold"));
+    check(0);
+    note(&sign(issue, "ship"));
+    check(1);
+    note(&ballot_sig::withdrawn_line("clerk", "reader", "-"));
+    check(0);
+    note(&sign(issue, "ship"));
+    check(1);
+}
+
+#[test]
+fn audit_distinguishes_a_read_error_from_no_ballots() {
+    let w = World::new();
+    let empty = audit_json(&w, "proj-own", true);
+    assert!(empty["consensus_ok"].is_null(), "{empty}");
+    w.set_vote_error("proj-own");
+    let broken = audit_json(&w, "proj-own", false);
+    assert_eq!(broken["consensus_ok"], false, "{broken}");
+    assert!(broken["notes"].to_string().contains("ballots unreadable"));
+    assert_eq!(log_updates(&w, "proj-own"), 0);
+}
+
+#[test]
+fn audit_requires_agreement_and_reports_the_choice() {
+    for (reply, pass) in [
+        (r#"{"settling":"split","consensus":null}"#, false),
+        (
+            r#"{"settling":"agreed","choices":["a","b"],"consensus":[0.5,0.5]}"#,
+            false,
+        ),
+        (
+            r#"{"settling":"agreed","choices":["ship"],"consensus":[1.0]}"#,
+            true,
+        ),
+        ("{}", false),
+    ] {
+        let w = World::new();
+        script(
+            &w.root.join("bin"),
+            "vissue",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n vote) echo '[{{\"agent\":\"clerk\",\"choice\":\"ship\"}},{{\"agent\":\"papers\",\"choice\":\"ship\"}}]' ;;\n consensus) echo '{reply}' ;;\n *) exit 1 ;;\nesac\n"
+            ),
+        );
+        let report = audit_json(&w, "proj-own", pass);
+        assert_eq!(report["consensus_ok"], pass, "{report}");
+        if pass {
+            assert_eq!(report["consensus_winner"], "ship");
+        } else {
+            assert!(report["consensus_winner"].is_null());
+        }
+    }
+}
+
 /// A `vissue vote` that errors still fails closed. A missing ballot list is
 /// not the same as an unreadable one.
 #[test]

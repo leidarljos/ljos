@@ -482,7 +482,11 @@ pub fn check_tracker(root: &Path) -> Result<TrackerReport> {
 /// told apart by [`crate::ballot_sig::key_fingerprint`]. Two rows that
 /// [`voter_seat`] folds to one seat, such as `inky` and `inky@39u`, may
 /// share a key, unless both are among `cast`, the voters on this issue.
-fn shared_key(voter: &str, pins: &BTreeMap<String, String>, cast: &[&str]) -> Option<String> {
+pub(crate) fn shared_key(
+    voter: &str,
+    pins: &BTreeMap<String, String>,
+    cast: &[&str],
+) -> Option<String> {
     let key = crate::ballot_sig::key_fingerprint(pins.get(voter)?);
     let seat = voter_seat(voter);
     let others: Vec<&str> = pins

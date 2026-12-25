@@ -123,12 +123,13 @@ pub fn assemble_audit_report(
     let consensus_failed = consensus_ok == Some(false);
     let any_lineage_skipped = deeds.iter().any(|row| row.lineage_ok.is_none());
 
-    if deeds.is_empty() && ballots == 0 {
+    if deeds.is_empty() && ballots == 0 && !consensus_failed {
         notes.push("No cited stored files or ballots recorded on this ticket.".to_string());
     }
-    if ballots > 0 && signed_ballots < ballots {
+    let unverified = signed_ballots < ballots;
+    if unverified {
         notes.push(format!(
-            "{} of {} ballot(s) carry no cryptographic signature.",
+            "{} of {} ballot(s) lack a verified signature under a unique tracker pin.",
             ballots - signed_ballots,
             ballots
         ));
@@ -142,7 +143,7 @@ pub fn assemble_audit_report(
 
     let verdict = if any_deed_failed || consensus_failed {
         "fail"
-    } else if (deeds.is_empty() && ballots == 0) || any_lineage_skipped {
+    } else if (deeds.is_empty() && ballots == 0) || any_lineage_skipped || unverified {
         "warn"
     } else {
         "pass"
@@ -257,6 +258,150 @@ fn verify_sealed_audit(
     summary
 }
 
+/// Ask the tracker for a settled distribution and report its unique leader.
+/// The gate checks the vote. A successful command alone does not describe it.
+fn audit_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<String> {
+    let mut args = vec!["consensus", issue, "--gate", "--json"];
+    let quorum = crate::card_quorum(card).map(|n| n.to_string());
+    if let Some(n) = quorum.as_deref() {
+        args.extend(["--quorum", n]);
+    }
+    let said = run_captured("vissue", &args)?;
+    let value: Value = serde_json::from_str(&said.stdout).context("consensus output not JSON")?;
+    let choices = value["choices"].as_array().context("missing choices")?;
+    let weights = value["consensus"].as_array().context("no consensus")?;
+    if value["settling"] != "agreed" || choices.is_empty() || choices.len() != weights.len() {
+        bail!("no settled distribution");
+    }
+    let mut seen = BTreeSet::new();
+    let mut high = 0.0;
+    let mut total = 0.0;
+    let mut winner = None;
+    for (choice, weight) in choices.iter().zip(weights) {
+        let name = choice.as_str().context("invalid choice")?;
+        if name.trim().is_empty() || !seen.insert(name) || !rows.iter().any(|v| v["choice"] == name)
+        {
+            bail!("missing, repeated or unknown choice");
+        }
+        let score = weight.as_f64().context("invalid score")?;
+        if !(0.0..=1.0).contains(&score) {
+            bail!("invalid score");
+        }
+        total += score;
+        if score > high {
+            high = score;
+            winner = Some(name);
+        } else if (score - high).abs() <= f64::EPSILON {
+            winner = None;
+        }
+    }
+    if (total - 1.0).abs() > 1e-6 {
+        bail!("invalid distribution");
+    }
+    winner
+        .map(str::to_string)
+        .context("no single leading choice")
+}
+
+/// A settled distribution need not satisfy the ticket's close rules.
+/// Reuse the distinct-voter and objection checks for completed work.
+/// A tagged solo close can have evidence without having a winning vote.
+fn completed_choice(issue: &str, card: &Value, rows: &[Value]) -> Result<Option<String>> {
+    use crate::CloseClass;
+
+    let solo = crate::card_has_tag(card, crate::DOUBLE_CHECK_TAG)
+        && !crate::is_decision(card)
+        && crate::card_quorum(card).is_none_or(|n| n < 2);
+    // A completed ticket need not record the closer. The identity of
+    // the reader plays no part in the audit.
+    let expected = match crate::classify_close_ballots(card, "", rows, &BTreeSet::new()) {
+        CloseClass::UnderCount { .. } | CloseClass::OnlyCloser { .. } if solo => return Ok(None),
+        class => crate::close_from_class(issue, class)?.choice,
+    };
+    let winner = audit_choice(issue, card, rows)?;
+    if !expected.eq_ignore_ascii_case(&winner) {
+        bail!("the reported choice differs from the counted ballots");
+    }
+    Ok(Some(winner))
+}
+
+fn select_sample(
+    raw: &str,
+    project: &str,
+    round: std::num::NonZeroUsize,
+) -> Result<Option<(String, usize)>> {
+    #[derive(Deserialize)]
+    struct Candidate {
+        id: String,
+        project: String,
+        state: String,
+    }
+
+    let rows: Vec<Candidate> = serde_json::from_str(raw).context("audit: invalid sample list")?;
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        if row.project != project || row.state != "DONE" {
+            bail!("audit: sample contains a ticket outside the requested project or state");
+        }
+        if row.id.is_empty()
+            || row.id.starts_with('-')
+            || row.id.chars().any(char::is_whitespace)
+            || row.id.chars().any(char::is_control)
+            || crate::project_name(&row.id).as_deref() != Ok(row.id.as_str())
+            || !ids.insert(row.id)
+        {
+            bail!("audit: invalid or duplicate sample id");
+        }
+    }
+    let count = ids.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    let offset = (round.get() - 1) % count;
+    Ok(ids.into_iter().nth(offset).map(|id| (id, count)))
+}
+
+/// Audit one completed, tagged ticket without claiming it or writing a ballot.
+/// Rounds start at one. An unchanged set visits each id once before wrapping.
+///
+/// # Errors
+///
+/// An unknown project, an unreadable listing or a changed ticket stops the sample.
+pub fn audit_sample(project: &str, round: std::num::NonZeroUsize) -> Result<Option<AuditReport>> {
+    let project = crate::require_known_project(project)?;
+    let raw = crate::tracker_listing(&[
+        "list",
+        "--project",
+        &project,
+        "--state",
+        "DONE",
+        "--tag",
+        crate::DOUBLE_CHECK_TAG,
+        "--json",
+    ])?;
+    let Some((issue, count)) = select_sample(&raw, &project, round)? else {
+        return Ok(None);
+    };
+    let card = tracker_show_json(&issue)?;
+    if card["id"] != issue
+        || card["project"] != project
+        || card["state"] != "DONE"
+        || !crate::card_has_tag(&card, crate::DOUBLE_CHECK_TAG)
+    {
+        bail!("audit: the selected ticket changed or no longer qualifies. Read the list again.");
+    }
+    let mut report = audit_card(&issue, &card);
+    report.notes.push(format!(
+        "Sample round {round} from {count} double_check ticket(s) in {project}. Review the evidence independently."
+    ));
+    if report.deeds.is_empty() {
+        report.notes.push("A solo close needs a cited deed.".into());
+        report.verdict = "fail".into();
+        report.ok = false;
+    }
+    Ok(Some(report))
+}
+
 /// Audit one issue across tracker metadata, `deedar` evidence & transitive
 /// lineage, ballot signatures, and `vissue consensus`.
 ///
@@ -286,14 +431,13 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
             return Err(err).with_context(|| format!("audit: cannot read {issue}"));
         }
     };
+    Ok(audit_card(issue, &card))
+}
+
+fn audit_card(issue: &str, card: &Value) -> AuditReport {
     let title = card["title"].as_str().unwrap_or("").to_string();
     let state = card["state"].as_str().unwrap_or("UNKNOWN").to_string();
-    let accessions: Vec<String> = card["deeds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
+    let accessions = crate::card_deed_ids(card);
 
     let mut deed_rows = Vec::with_capacity(accessions.len());
     for acc in accessions {
@@ -342,48 +486,57 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
     }
 
     let mut notes = Vec::new();
-    let ballots_vec = match raw_ballot_rows(issue) {
-        Ok(rows) => rows,
+    let ballot_read = raw_ballot_rows(issue);
+    let unreadable = ballot_read.is_err();
+    let ballots_vec = match ballot_read {
+        Ok(rows) => crate::panel_gate::counted_ballots(issue, &rows),
         Err(err) => {
             notes.push(format!("ballots unreadable: {err:#}"));
             Vec::new()
         }
     };
     let ballots = ballots_vec.len();
-    let signed_ballots = ballots_vec
-        .iter()
-        .filter(|row| {
-            row.get("signature")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-                || row
-                    .get("sig")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
-        .count();
+    let signed_ballots = if ballots == 0 {
+        0
+    } else {
+        match crate::ballot_sig::pins_for_check_of(issue) {
+            Ok((pins, _)) => crate::panel_gate::verified_signatures(
+                issue,
+                &ballots_vec,
+                &crate::ballot_sig::notes_of(card),
+                &pins,
+            ),
+            Err(err) => {
+                notes.push(format!("Could not read the ticket's signing pins: {err:#}"));
+                0
+            }
+        }
+    };
 
-    let (consensus_winner, consensus_ok) = if ballots > 0 {
-        match run_captured("vissue", &["consensus", issue, "--json"]) {
-            Ok(said) => match serde_json::from_str::<Value>(&said.stdout) {
-                Ok(v) => {
-                    let winner = v["winner"]
-                        .as_str()
-                        .or_else(|| v["choice"].as_str())
-                        .or_else(|| v["decision"].as_str())
-                        .map(str::to_string);
-                    (winner, Some(true))
-                }
-                Err(err) => {
-                    notes.push(format!("consensus output not JSON: {err}"));
-                    (None, Some(false))
-                }
-            },
+    let (consensus_winner, consensus_ok) = if unreadable {
+        (None, Some(false))
+    } else if ballots > 0 {
+        let result = if state == "DONE" {
+            completed_choice(issue, card, &ballots_vec)
+        } else {
+            audit_choice(issue, card, &ballots_vec).map(Some)
+        };
+        match result {
+            Ok(Some(choice)) => (Some(choice), Some(true)),
+            Ok(None) => {
+                notes.push("The solo close has fewer votes than a quorum.".into());
+                (None, None)
+            }
             Err(err) => {
                 notes.push(format!("consensus check failed: {err:#}"));
                 (None, Some(false))
             }
         }
+    } else if state == "DONE"
+        && (crate::is_decision(card) || crate::card_quorum(card).is_some_and(|n| n >= 2))
+    {
+        notes.push("No ballots for a closed ticket that requires consensus.".into());
+        (None, Some(false))
     } else {
         (None, None)
     };
@@ -405,7 +558,7 @@ pub fn audit_issue(issue: &str) -> Result<AuditReport> {
         attach_sealed_audit(&mut report, summary);
     }
 
-    Ok(report)
+    report
 }
 
 /// Render an [`AuditReport`] as concise human-readable text.
@@ -443,7 +596,7 @@ pub fn format_audit(report: &AuditReport) -> String {
     }
     let _ = writeln!(
         out,
-        "Ballots: {} total, {} signed",
+        "Ballots: {} named, {} with verified signatures",
         report.ballots, report.signed_ballots
     );
     if let Some(ok) = report.consensus_ok {
@@ -997,6 +1150,39 @@ pub fn trim_hook_context_to_budget(text: &str, budget_tokens: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_visit_each_closed_id_once_for_a_stable_list() {
+        let _guard = crate::test_env_read_lock();
+        let rows = r#"[{"project":"p","state":"DONE","id":"p-c"},
+                       {"project":"p","state":"DONE","id":"p-a"},
+                       {"project":"p","state":"DONE","id":"p-b"}]"#;
+        for (round, id) in [(1, "p-a"), (2, "p-b"), (3, "p-c"), (4, "p-a")] {
+            assert_eq!(
+                select_sample(rows, "p", std::num::NonZeroUsize::new(round).unwrap()).unwrap(),
+                Some((id.to_string(), 3))
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_valid_empty_listing_means_no_sample() {
+        let _guard = crate::test_env_read_lock();
+        let round = std::num::NonZeroUsize::MIN;
+        assert_eq!(select_sample("[]", "p", round).unwrap(), None);
+        for invalid in [
+            "",
+            "null",
+            "{}",
+            r#"[{"project":"other","state":"DONE","id":"p-1"}]"#,
+            r#"[{"project":"p","state":"TODO","id":"p-1"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"--help"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"../other"}]"#,
+            r#"[{"project":"p","state":"DONE","id":"p-1"},{"project":"p","state":"DONE","id":"p-1"}]"#,
+        ] {
+            assert!(select_sample(invalid, "p", round).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn submodular_budget_prefers_diverse_coverage_over_duplicates() {

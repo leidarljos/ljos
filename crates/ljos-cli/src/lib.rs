@@ -114,6 +114,7 @@ pub use output::{emit_text, say_text, tell_text};
 
 pub mod admit;
 pub mod ask_pack;
+mod background;
 pub mod ballot_sig;
 pub mod book_queue;
 pub mod bookkeep;
@@ -2366,8 +2367,9 @@ pub fn mcp_forward_with_requests(
             .stderr(Stdio::inherit())
             .spawn()
     };
-    let mut child =
-        spawn_while_busy(spawn).with_context(|| format!("{}: spawn", program.display()))?;
+    let mut forwarded = background::Forwarded::start(|| spawn_while_busy(spawn))
+        .with_context(|| format!("{}: spawn", program.display()))?;
+    let child = forwarded.child_mut();
     let init = init.unwrap_or_else(|| {
         serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "runner", "version": "0"}})
@@ -2429,9 +2431,6 @@ pub fn mcp_forward_with_requests(
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                drop(child.stdin.take());
-                let _ = child.kill();
-                let _ = child.wait();
                 let msg = format!("{name} timed out");
                 tool_bound::mark_failed(msg.clone());
                 bail!(msg);
@@ -2439,22 +2438,19 @@ pub fn mcp_forward_with_requests(
             let line = match rx.recv_timeout(left) {
                 Ok(line) => line?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    drop(child.stdin.take());
-                    let _ = child.kill();
-                    let _ = child.wait();
                     let msg = format!("{name} timed out");
                     tool_bound::mark_failed(msg.clone());
                     bail!(msg);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            if take(&line, &mut child, &mut request)? {
+            if take(&line, child, &mut request)? {
                 break;
             }
         }
     } else {
         for line in std::io::BufReader::new(stdout).lines() {
-            if take(&line?, &mut child, &mut request)? {
+            if take(&line?, child, &mut request)? {
                 break;
             }
         }
@@ -16398,6 +16394,18 @@ pub fn recorded_sitting() -> Option<String> {
 /// PID nor its seat record can identify the caller's ticket. Delegated
 /// calls still need the chain to find their parent's sitting.
 fn sitting_ancestry() -> Vec<(u32, String)> {
+    // The process tree belongs to the shared server. An ordinary call
+    // with its own tagged holder can use only that holder's records.
+    if let Some(call) = call_seat_now() {
+        let (session, agent) = ballot_sig::call_session_snapshot();
+        let delegated = agent.is_some()
+            || session
+                .or_else(call_conversation_now)
+                .is_some_and(|id| subagent_id(&id));
+        if !delegated && holder_parts(&call.holder).1.is_some() {
+            return Vec::new();
+        }
+    }
     if cursor_conversation().is_none()
         && runner_session_id().is_some_and(|id| {
             !subagent_id(&id) && holder_name() == holder_for_session(&seat_name(), &id)
@@ -19146,10 +19154,10 @@ fn encoder_is_cold() -> bool {
 /// kill the load.
 fn start_encoder_warm() {
     if take_warm_turn(&runtime_dir().join("encoder-warming")) {
-        // The unit-test binary is this process. Spawning it re-enters the harness.
+        // Keep the unit-test process from starting the installed helper.
         #[cfg(not(test))]
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = warm_command(&exe).spawn();
+        if let Some(exe) = book_queue::ljos_exe() {
+            let _ = background::spawn(&mut warm_command(&exe));
         }
     }
 }
@@ -30531,7 +30539,7 @@ A sitting on one issue. Name this recipe at open (`ljos sitting ISSUE --playbook
 2. Grade due claims (`ljos graded ID`).
 3. Do the work on this claim only. Artefacts are deeds, then `ljos deed ISSUE --add ACCESSION`. Under a runner `ljos remember` is stored at once as an unreviewed lesson that the person reviews; keep it to two sentences.
 4. One playbook step is the whole sitting. A subagent takes this recipe and this issue; it does not resume a later phase.
-5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` once a verified deed and settled consensus are in place.
+5. End with `ljos finish ISSUE --lesson \"...\"`. On a ticket this sitting claimed, other than a checklist heading, it hands the session node back. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ISSUE --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
 ";
 
 const ARENA_BODY: &str = "\
@@ -30551,7 +30559,7 @@ Land a chosen design on the real surface.
 2. Prove on the real surface: the host the users run, the crate they install. A cheaper substitute is not the result.
 3. Keep A's fence: no 47 skills, no poteto-mode, no Benny, musl iced-free, `ljos vote --as` and DeGroot stay.
 4. One step per subagent. Open a sibling first when a second implementer is in flight.
-5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place. Do not count a tally as consensus.
+5. End with `ljos finish`. A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. Do not count a tally as consensus.
 ";
 
 const COMPANY_PANEL_BODY: &str = "\
@@ -37322,8 +37330,8 @@ fn raw_tracker_write(line: &str) -> Option<Rule> {
 /// the claim on its parent stays. On a ticket this sitting claimed, other
 /// than a checklist heading, that finish ends the sitting. A recorded
 /// signoff step stays TODO until its checks pass. A ticket that is not a
-/// checklist heading closes via `ljos finish ID --close` once a verified
-/// deed and settled consensus are in place. The finish is a different
+/// checklist heading closes via `ljos finish ID --close` after its checks
+/// pass. Regular work needs a verified deed. The finish is a different
 /// command from the tracker write. A
 /// cancel or a state of CANCELLED maps to `--status cancelled --close`,
 /// since a cancelled finish with no `--close` only releases the claim.
@@ -57530,11 +57538,9 @@ fn close_from_ballots(
     )
 }
 
-/// Refuse closing a cancelled ticket if existing ballots are split.
+/// Refuse cancellation if ballots are split or cannot be checked.
 fn verify_cancel_ballots(issue: &str) -> Result<()> {
-    let Ok((ballots, personas)) = cite_ballots(issue) else {
-        return Ok(());
-    };
+    let (ballots, personas) = cite_ballots(issue).map_err(|why| ballots_unreadable(issue, &why))?;
     let votes = seat_ballots(&ballots, &personas);
     let Some(&(_, first)) = votes.first() else {
         return Ok(());
@@ -57954,6 +57960,15 @@ pub fn finish(
                 // `call_deadline::stall_line` text, which starts with
                 // `git did not answer in`.
                 tool_bound::clear_failure();
+                None
+            }
+            // The tracker saved this handback. An invalid response to the
+            // separate learning read cannot undo it or stand in for votes.
+            Err(err) if graph_quiet && !closing && err.is::<serde_json::Error>() => {
+                out.push_str(&format!(
+                    "finish: the ballots were not read from a valid list, \
+                     `ljos learn {issue} --outcome {option}` retries\n"
+                ));
                 None
             }
             other => Some(other.with_context(|| {
@@ -66806,9 +66821,12 @@ fn persist_one_tracker_file(
     // The first attempt is this push. A non-fast-forward comes back here
     // and [`tracker_push::publish_explicit`] unions the org headings, then
     // retries to the same checked destination.
-    let mut child = match spawn_background_push(dir, &destination.remote, &destination.branch, out)
-    {
-        Ok(Some(child)) => child,
+    let started_push = background::Waiter::ready().and_then(|waiter| {
+        spawn_background_push(dir, &destination.remote, &destination.branch, out)
+            .map(|child| child.map(|child| (waiter, child)))
+    });
+    let (waiter, mut child) = match started_push {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             let _ = std::fs::remove_file(&log);
             let _ = std::fs::remove_file(push_child_record(&log));
@@ -66911,12 +66929,14 @@ fn persist_one_tracker_file(
                     std::thread::sleep(std::time::Duration::from_millis(200).min(left));
                     continue;
                 }
+                waiter.watch(child);
                 return say(background(started.elapsed()));
             }
             Err(e) => {
+                waiter.watch(child);
                 return say(format!(
                     "tracker git: committed {message}; push failed: {e}\n"
-                ))
+                ));
             }
         }
     }
@@ -70954,11 +70974,20 @@ pub fn settle_in_words(
 ///
 /// # Errors
 ///
-/// The tracker did not list them.
+/// The tracker could not supply a list of named votes.
 pub fn raw_ballot_rows(issue: &str) -> Result<Vec<Value>> {
     let said = tracker_listing(&["vote", issue, "--json"])
         .with_context(|| format!("vote: the tracker did not list ballots on {issue}"))?;
-    Ok(serde_json::from_str(said.trim()).unwrap_or_default())
+    let rows: Vec<Value> = serde_json::from_str(said.trim())
+        .with_context(|| format!("vote: invalid ballot list on {issue}"))?;
+    for (i, row) in rows.iter().enumerate() {
+        for field in ["agent", "choice"] {
+            if row[field].as_str().is_none_or(|s| s.trim().is_empty()) {
+                bail!("vote: missing {field} on ballot {} of {issue}", i + 1);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// [`raw_ballot_rows`] as the JSON text `vissue vote ID --json` prints.
@@ -99218,6 +99247,33 @@ Body.\n",
         );
     }
 
+    #[test]
+    fn a_tagged_call_ignores_a_newer_sitting_on_the_shared_process() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (pid, comm) = this_comm();
+        for (tag, tick) in [("self", 1), ("peer", 2)] {
+            let body = format!(
+                "reader@{tag}\nreader\n{pid}\n{comm}\n2026-11-16T00:00:0{tick}Z\nexample-{tag}\n-\n\n\n"
+            );
+            plant_state(&dir.path().join(format!("hold-{tag}")), body.as_bytes());
+        }
+        let _seat = BoundCallSeat::enter(Seat {
+            seat: "reader".into(),
+            holder: "reader@self".into(),
+            source: "test".into(),
+        });
+        for id in [None, Some("reader-thread-0001")] {
+            let _thread = id.map(|value| BoundCallConversation::enter(value.into()));
+            let chain = sitting_ancestry();
+            assert!(chain.is_empty());
+            let held =
+                held_from_records_in(&conversation_holders(), dir.path(), &chain, "reader", "-");
+            assert_eq!(held.as_deref(), Some("example-self"));
+        }
+    }
+
     /// Two conversations of one seat share the runner pid. The hold the
     /// other conversation wrote is not this conversation's sitting.
     #[test]
@@ -123123,7 +123179,7 @@ lesson, due yesterday, seat ada
         assert!(
             finish.contains("ljos finish")
                 && finish.contains(
-                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` once a verified deed and settled consensus are in place"
+                    "A `checklist` heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close"
                 )
         );
         let launcher = read("bin/ljos-plugin");

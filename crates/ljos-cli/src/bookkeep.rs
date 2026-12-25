@@ -15,7 +15,14 @@ static DURABLE_WRITES: AtomicUsize = AtomicUsize::new(0);
 /// Per-conversation issue `ljos_start` / `ljos_sitting` / `ljos_claim` opened
 /// in this process, keyed by conversation/holder scope so a shared MCP server
 /// never leaks one conversation's sitting into another.
-static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> =
+type IssueKey = (String, String);
+
+struct OpenIssue {
+    id: String,
+    tagged: bool,
+}
+
+static OPEN_ISSUES: std::sync::Mutex<std::collections::BTreeMap<IssueKey, OpenIssue>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Held for the body of a write that replaces a file.
@@ -168,20 +175,79 @@ pub fn blank_issue(id: &str) -> bool {
     )
 }
 
-fn canonical_holder_key() -> (String, String) {
-    let seat = super::canonical_seat_name(&super::seat_name());
-    let holder = format!("holder:{seat}");
-    (seat, holder)
+// The default sitting and a plain start are the same caller. Only
+// the reserved seat key has this spelling. Real session tags stay distinct.
+fn caller_holder(raw: &str) -> &str {
+    let Some((seat, _)) = raw.split_once('@') else {
+        return raw;
+    };
+    if raw == super::holder_for_session(seat, &super::seat_conversation_key(seat)) {
+        seat
+    } else {
+        raw
+    }
 }
 
-fn issue_scope_key(session: Option<&str>) -> String {
-    if let Some(id) = session.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("session:{id}");
+fn peer_issue(raw: &str) -> Option<String> {
+    let (seat, scope) = issue_scope_key(None);
+    let raw = raw.trim();
+    let slots = OPEN_ISSUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slots.iter().find_map(|((other, key), slot)| {
+        (other == &seat
+            && key != &scope
+            && (slot.id == raw || (raw.len() == 32 && super::work_id(&slot.id) == raw)))
+            .then(|| slot.id.clone())
+    })
+}
+
+fn check_shared_target(raw: &str) -> anyhow::Result<()> {
+    let assignee = super::holder_name();
+    if let Some(issue) = peer_issue(raw) {
+        return check_start_target(&issue, &assignee);
     }
-    if let Some(conv) = super::conversation_id() {
-        return format!("session:{conv}");
+    // A different server may own the sitting. Check the ticket's project
+    // directly, without treating a graph node or prose as a tracker id.
+    let id = raw.trim();
+    let Some(spot) = super::issue_spot::find(id) else {
+        return Ok(());
+    };
+    let card = spot
+        .card()
+        .ok_or_else(|| anyhow::anyhow!("claim: cannot read the holder of {id}"))?;
+    let held = super::unscoped_holder(card["claimed_by"].as_str().unwrap_or_default(), id);
+    // Other seats can contribute to the ticket under their own names.
+    if !held.is_empty() && super::holder_parts(held).0 == super::holder_parts(&assignee).0 {
+        check_recorded_holder(id, &assignee, &card)?;
     }
-    canonical_holder_key().1
+    Ok(())
+}
+
+/// Protect a ticket open in another conversation of the same seat.
+/// Re-read the holder after a handoff or a new connection.
+///
+/// # Errors
+///
+/// The tracker cannot confirm the caller or still names another holder.
+pub async fn check_shared_write(raw: &str) -> anyhow::Result<()> {
+    let raw = raw.to_string();
+    super::tool_bound::blocking(move || check_shared_target(&raw)).await?
+}
+
+fn issue_scope_key(session: Option<&str>) -> IssueKey {
+    let seat = super::canonical_seat_name(&super::seat_name());
+    let id = session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(super::ballot_sig::call_session)
+        .or_else(super::conversation_id);
+    let scope = match id {
+        Some(id) => format!("session:{id}"),
+        None => format!("holder:{}", caller_holder(&super::holder_name())),
+    };
+    (seat, scope)
 }
 
 /// The issue `raw` names. A placeholder is not an issue. A blank argument
@@ -201,37 +267,12 @@ pub fn canonical_issue(raw: Option<&str>, session: Option<&str>) -> Option<Strin
 /// The issue this conversation's `ljos_start` / `ljos_sitting` opened.
 #[must_use]
 pub fn session_issue(session: Option<&str>) -> Option<String> {
-    let explicit = session.map(str::trim).filter(|s| !s.is_empty());
-    let slots = OPEN_ISSUES
+    let key = issue_scope_key(session);
+    OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(id) = explicit {
-        return slots
-            .get(&format!("session:{id}"))
-            .map(|(_, issue)| issue.clone());
-    }
-    let (seat, holder_key) = canonical_holder_key();
-    if let Some(conv) = super::conversation_id() {
-        if let Some((_, issue)) = slots.get(&format!("session:{conv}")) {
-            return Some(issue.clone());
-        }
-        return slots.get(&holder_key).map(|(_, issue)| issue.clone());
-    }
-    if let Some((_, issue)) = slots.get(&holder_key) {
-        return Some(issue.clone());
-    }
-    let mut matched: Option<&str> = None;
-    for (k, (entry_seat, issue)) in slots.iter() {
-        if !k.starts_with("session:") || entry_seat != &seat {
-            continue;
-        }
-        match matched {
-            None => matched = Some(issue.as_str()),
-            Some(prev) if prev == issue.as_str() => {}
-            Some(_) => return None,
-        }
-    }
-    matched.map(str::to_string)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .map(|slot| slot.id.clone())
 }
 
 /// The issue [`start_work`] filed and claimed for the current conversation,
@@ -248,36 +289,79 @@ pub fn remember_issue(id: &str) {
         return;
     }
     let key = issue_scope_key(None);
-    let (seat, holder_key) = canonical_holder_key();
-    let mut slots = OPEN_ISSUES
+    let slot = OpenIssue {
+        id: id.to_string(),
+        tagged: super::holder_parts(caller_holder(&super::holder_name()))
+            .1
+            .is_some(),
+    };
+    OPEN_ISSUES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if key.starts_with("session:")
-        && slots.get(&holder_key).map(|(_, issue)| issue.as_str()) == Some(id)
-    {
-        slots.remove(&holder_key);
-    }
-    slots.insert(key, (seat, id.to_string()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, slot);
 }
 
 /// Drop the issue [`start_work`] opened for the current conversation, once that
 /// issue is finished or released.
 pub fn note_finished(issue: &str) {
     let key = issue_scope_key(None);
-    let (seat, holder_key) = canonical_holder_key();
     let mut slots = OPEN_ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slots.get(&key).map(|(_, id)| id.as_str()) == Some(issue) {
+    if slots.get(&key).is_some_and(|slot| slot.id == issue) {
         slots.remove(&key);
     }
-    if slots.get(&holder_key).map(|(_, id)| id.as_str()) == Some(issue) {
-        slots.remove(&holder_key);
+}
+
+/// A write cannot take a different caller's issue by spelling only the
+/// shared seat. Re-read the tracker so release still permits a handoff.
+pub(crate) fn check_start_target(issue: &str, assignee: &str) -> anyhow::Result<()> {
+    check_recorded_holder(issue, assignee, &super::tracker_show_json(issue)?)
+}
+
+fn check_recorded_holder(issue: &str, assignee: &str, card: &Value) -> anyhow::Result<()> {
+    if matches!(card["state"].as_str(), Some("DONE" | "CANCELLED")) {
+        return Ok(());
     }
-    if !key.starts_with("session:") {
-        slots.retain(|k, (entry_seat, id)| {
-            !(k.starts_with("session:") && entry_seat == &seat && id == issue)
-        });
+    let held = card["claimed_by"].as_str().unwrap_or_default().trim();
+    let clean = super::unscoped_holder(held, issue);
+    if !held.is_empty()
+        && caller_holder(clean) != caller_holder(super::unscoped_holder(assignee, issue))
+    {
+        let seat = super::holder_parts(clean).0;
+        return Err(super::policy_label::labelled(
+            "claim-conflict",
+            format!(
+                "claim: {issue} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {seat} TEXT`."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Two tagged sessions may work independently. A call that gained or
+/// lost its tag must resolve the existing claim before filing a new one.
+pub(crate) fn check_start_owner(assignee: &str) -> anyhow::Result<()> {
+    let (seat, _) = issue_scope_key(None);
+    let tagged = super::holder_parts(caller_holder(assignee)).1.is_some();
+    let candidates: Vec<String> = OPEN_ISSUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|((other_seat, _), slot)| *other_seat == seat && slot.tagged != tagged)
+        .map(|(_, slot)| slot.id.clone())
+        .collect();
+    for issue in candidates {
+        check_start_target(&issue, assignee)?;
+    }
+    Ok(())
+}
+
+fn claim_error(err: &anyhow::Error, id: &str) -> String {
+    if let Some(policy) = super::policy_label::as_policy(err) {
+        format!("label {}: {}", policy.label, policy.detail)
+    } else {
+        format!("ljos_start could not claim {id}: {err:#}")
     }
 }
 
@@ -299,29 +383,23 @@ pub fn start_work(issue: Option<&str>, repo: Option<&str>, task: &str) -> Result
         .filter(|id| !blank_issue(id))
         .map(str::to_string);
     let current = open_issue();
+    let assignee = super::holder_name();
+    if let Some(id) = explicit.as_ref().or(current.as_ref()) {
+        check_start_target(id, &assignee).map_err(|err| claim_error(&err, id))?;
+    }
     let (id, fresh) = if let Some(explicit_id) = explicit {
         if current.as_deref() == Some(explicit_id.as_str()) {
             (explicit_id, false)
         } else {
-            if super::tracker_show_json(&explicit_id).is_err() {
-                return Err(format!("issue {explicit_id} not found"));
-            }
             (explicit_id, true)
         }
     } else if let Some(id) = current {
         (id, false)
     } else {
+        check_start_owner(&assignee).map_err(|err| claim_error(&err, "a new ticket"))?;
         (file_task(&task, repo)?, true)
     };
-    // A bare caller and a tagged caller can find the same open issue.
-    // Only its owner can bind it to a conversation and add the task.
-    let claimed = super::claim(&id, &super::holder_name()).map_err(|err| {
-        if let Some(policy) = super::policy_label::as_policy(&err) {
-            format!("label {}: {}", policy.label, policy.detail)
-        } else {
-            format!("ljos_start could not claim {id}: {err:#}")
-        }
-    })?;
+    let claimed = super::claim(&id, &assignee).map_err(|err| claim_error(&err, &id))?;
     remember_issue(&id);
     let noted = if fresh {
         String::new()
@@ -419,7 +497,10 @@ pub fn note_issue(raw: Option<&str>) -> Result<String, String> {
         return Ok(id);
     }
     match super::held_issue_read() {
-        Ok(Some(id)) => Ok(id),
+        Ok(Some(id)) => {
+            check_shared_target(&id).map_err(|err| claim_error(&err, &id))?;
+            Ok(id)
+        }
         Ok(None) => Err("ljos_note: pass an issue id".into()),
         Err(err) => Err(err.to_string()),
     }
@@ -776,6 +857,53 @@ mod temp_path_tests {
         let reason = guard_off_reason().unwrap();
         assert!(!reason.contains('\n'), "{reason:?}");
         assert!(reason.contains("\\nrun-this"), "{reason}");
+    }
+
+    // Only the reserved default maps to the bare caller.
+    #[test]
+    fn the_default_sitting_and_a_plain_start_share_one_holder() {
+        let _read = crate::test_env_read_lock();
+        let seat = "scope-default";
+        let bare = crate::holder_for_session(seat, &crate::seat_conversation_key(seat));
+        let tagged = crate::holder_for_session(seat, "explicit-session");
+        assert_eq!(caller_holder(&bare), seat);
+        assert_eq!(caller_holder(seat), seat);
+        assert_eq!(caller_holder(&tagged), tagged);
+    }
+
+    #[test]
+    fn a_shared_server_keys_an_issue_by_both_seat_and_call() {
+        let _read = crate::test_env_read_lock();
+        let seat = |name: &str| {
+            crate::BoundCallSeat::enter(crate::Seat {
+                seat: name.into(),
+                holder: format!("{name}@testholder"),
+                source: "test".into(),
+            })
+        };
+        let _first = seat("scope-first");
+        let _outer = crate::BoundCallConversation::enter("dialogue-a".into());
+        remember_issue("example-alpha");
+        {
+            let _second = seat("scope-second");
+            assert_eq!(open_issue(), None);
+            remember_issue("example-beta");
+            assert_eq!(open_issue().as_deref(), Some("example-beta"));
+            note_finished("example-beta");
+        }
+        {
+            let _other = crate::ballot_sig::bind_call_session(Some("dialogue-b".into()), None);
+            assert_eq!(open_issue(), None);
+            remember_issue("example-alpha");
+            note_finished("example-alpha");
+            assert_eq!(open_issue(), None);
+        }
+        assert_eq!(open_issue().as_deref(), Some("example-alpha"));
+        assert_eq!(
+            canonical_issue(Some("example-next"), None).as_deref(),
+            Some("example-next")
+        );
+        note_finished("example-alpha");
     }
 
     #[test]
