@@ -57503,6 +57503,28 @@ fn verify_cancel_ballots(issue: &str) -> Result<()> {
     Ok(())
 }
 
+/// End the sitting a window opened on the plan item `issue` itself.
+///
+/// The claim on a plan is its parent's as a rule, and then no hold names the
+/// item and there is nothing to end. A window that sat on the item holds the
+/// item, and its hold would go on naming a ticket that is done. The tick is
+/// written before this runs: a claim graph that refuses or does not answer
+/// keeps its claim until the lease runs out, and the hold goes all the same.
+fn end_item_sitting(issue: &str, assignee: &str) -> String {
+    if hold_actors_on_ticket(issue).next().is_none() {
+        return String::new();
+    }
+    let bound = arm_wall_budget_for(finish_graph_wait(), FINISH_WALL);
+    if complete_with_grant(issue, Some("done"), assignee, None, false, true).is_err() {
+        tool_bound::clear_failure();
+        drop_holds_for_ticket(issue);
+        drop_playbook(issue);
+    }
+    drop(bound);
+    clear_claim_pending(issue);
+    format!("the sitting on {issue} ended\n")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The public finish signature preserves its independent command options"
@@ -57527,6 +57549,7 @@ pub fn finish(
         workflow_skel::signoff_block(issue)?;
     }
     if let Some(mut ticked) = plan::tick_checklist(issue, width)? {
+        ticked.push_str(&end_item_sitting(issue, assignee));
         if let Some(text) = lesson.map(str::trim).filter(|text| !text.is_empty()) {
             for claim in lesson_claims(text) {
                 ticked.push_str(&finish_lesson(issue, &claim));
