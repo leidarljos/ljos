@@ -961,7 +961,7 @@ pub(crate) fn git_line(dir: Option<&Path>, args: &[&str]) -> Option<String> {
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().ok()?;
+    let mut child = crate::background::Watched::new(cmd.spawn().ok()?);
     let mut out = child.stdout.take()?;
     let started = std::time::Instant::now();
     let status = loop {
@@ -988,7 +988,7 @@ pub(crate) fn git_line(dir: Option<&Path>, args: &[&str]) -> Option<String> {
     Some(buf.trim().to_string())
 }
 
-fn stop_group(child: &mut std::process::Child) {
+fn stop_group(child: &mut crate::background::Watched) {
     #[cfg(unix)]
     {
         let pid = child.id() as i32;
@@ -997,14 +997,7 @@ fn stop_group(child: &mut std::process::Child) {
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     let _ = child.kill();
-    let until = std::time::Instant::now() + Duration::from_millis(200);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if std::time::Instant::now() >= until => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
+    crate::reap_child(child);
 }
 
 /// Absolute stored `CARGO_TARGET_DIR`, [`exe_layout_root`] of this

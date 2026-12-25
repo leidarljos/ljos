@@ -190,6 +190,8 @@ The separate `.sidecar/ljos-pack.lock` coordinates local writers
 through an advisory lock.
 
 A present PID may still hold the pack.
+A process that was killed or has ended counts as absent, also while its
+parent has not collected it: it answers a signal and writes nothing.
 An unknown writer means the lock or its owner cannot be verified.
 Leave both kinds of lock in place.
 A PID reported as absent locally can still be active on another host

@@ -42344,7 +42344,9 @@ mod doctor_fast_tests {
     }
 }
 
-/// Whether a pid is running; a leftover `tracker-push-<pid>.log` names one.
+/// Whether the kernel knows `pid` as a process this user may signal. A
+/// zombie counts until its parent collects it. [`proc_tree::running`] says
+/// whether a process can still do something.
 pub(crate) fn pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -42358,36 +42360,9 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 /// A live pid that is not a zombie or dead task. `kill(pid, 0)` is true for
 /// a zombie, and a killed holder stays visible that way until it is reaped.
 fn publication_pid_running(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    if !pid_alive(pid) {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let path = format!("/proc/{pid}/stat");
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                if bytes.is_empty() || publication_stat_is_zombie(&bytes) {
-                    return false;
-                }
-            }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                // Process exited and was reaped between `kill(pid, 0)` and
-                // reading `/proc/{pid}/stat`. Only fall back to `kill`'s
-                // result when `/proc` itself is absent or unmounted.
-                if Path::new("/proc/self/stat").exists() {
-                    return false;
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    true
+    // `pid_alive` is false for a pid of another user. A holder is this
+    // user's own process.
+    pid_alive(pid) && proc_tree::running(pid)
 }
 
 /// Whether the state field of a `/proc/<pid>/stat` byte record marks a zombie
@@ -42508,13 +42483,13 @@ fn git_parents() -> GitParents {
 /// only while ljos is still in its wait. After it returns, the push is
 /// the recorded shell, or a git child of that shell.
 fn push_still_running_among(log: &Path, launcher: u32, gits: &GitParents) -> bool {
-    if pid_alive(launcher) {
+    if publication_pid_running(launcher) {
         return true;
     }
     let Some(child) = recorded_push_pid(log) else {
         return false;
     };
-    pid_alive(child) || gits.contains(&child)
+    publication_pid_running(child) || gits.contains(&child)
 }
 
 /// Newest leftover tracker-push log whose process has exited, and whether
@@ -71769,12 +71744,13 @@ pub fn run_as(bin: &str, args: &[impl AsRef<str>], identity: Option<&str>) -> Re
     }
     // The child keeps the terminal, so it streams and can prompt on stdin.
     // Its output is passed through as it writes it, not wrapped here.
-    let mut child = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("{bin}: could not start"))?;
+    let mut child = background::Watched::new(
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("{bin}: could not start"))?,
+    );
     let started = std::time::Instant::now();
     let mut noted = false;
     let waited = call_deadline::waiting_label(bin);
@@ -72433,7 +72409,7 @@ fn output_within(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = background::Watched::new(cmd.spawn()?);
     let mut out_pipe = child
         .stdout
         .take()
@@ -72529,7 +72505,7 @@ fn output_within(
 
 /// Stop `child` and the process group it leads. A grandchild that kept
 /// the pipe open dies with the group, so the reader is not left waiting.
-fn stop_output_group(child: &mut std::process::Child) {
+fn stop_output_group(child: &mut background::Watched) {
     stop_output_group_within(child, STOP_GRACE);
 }
 
@@ -72537,7 +72513,7 @@ fn stop_output_group(child: &mut std::process::Child) {
 /// SIGKILL. The process group stop tests pass a grace longer than any
 /// scheduling delay, so a busy host that runs a trap late cannot fail
 /// them.
-fn stop_output_group_within(child: &mut std::process::Child, grace: std::time::Duration) {
+fn stop_output_group_within(child: &mut background::Watched, grace: std::time::Duration) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -72572,7 +72548,7 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// got an end of file could not finish.
 fn take_output(
     handle: std::thread::JoinHandle<Vec<u8>>,
-    child: &mut std::process::Child,
+    child: &mut background::Watched,
 ) -> Vec<u8> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -72603,7 +72579,7 @@ fn join_soon<T: Send + 'static>(handle: std::thread::JoinHandle<T>) -> Option<T>
 
 /// Stop `child`. When `group` is set, also signal the process group the
 /// child leads, so a grandchild cannot keep a pipe open.
-fn stop_captured(child: &mut std::process::Child, group: bool) {
+fn stop_captured(child: &mut background::Watched, group: bool) {
     if group {
         let pid = child.id() as i32;
         // SAFETY: `pid` is the child's process group, started above with
@@ -72617,7 +72593,7 @@ fn stop_captured(child: &mut std::process::Child, group: bool) {
 /// What [`spawn_within`] saw before its wait ran out.
 enum Spawned {
     /// The child, and the command back for a retry.
-    Started(std::process::Child, Box<std::process::Command>),
+    Started(background::Watched, Box<std::process::Command>),
     Failed(std::io::Error),
     /// The spawn was still blocked when the wait ran out.
     /// Set when the child was past its stop check and was killed, so it may
@@ -72776,7 +72752,7 @@ fn spawn_within(
     // fails and hands the late child back to the helper to reap.
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
-        let spawned = cmd.spawn();
+        let spawned = cmd.spawn().map(background::Watched::new);
         if let Err(std::sync::mpsc::SendError((Ok(mut child), _))) = tx.send((spawned, cmd)) {
             stop_captured(&mut child, true);
         }
@@ -72905,8 +72881,9 @@ pub(crate) fn mark_past_gate_for_test(mark: &std::path::Path) -> SpawnDelay {
 
 /// Wait until `child` exits, but not past a short grace. A child stuck in
 /// an uninterruptible read of a mount must not keep the command after the
-/// deadline: this process exits and the child is reparented.
-fn reap_child(child: &mut std::process::Child) {
+/// deadline. The caller lets go of it then, and the waiter collects it
+/// when it does exit.
+fn reap_child(child: &mut background::Watched) {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
         match child.try_wait() {
@@ -74668,7 +74645,7 @@ pub(crate) fn bounded_output(
     cmd.stdin(std::process::Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = background::Watched::new(cmd.spawn()?);
     let mut out_pipe = child
         .stdout
         .take()
@@ -82261,12 +82238,14 @@ mod tests {
             mark.display(),
             ready.display()
         );
-        let mut child = crate::program("sh")
-            .unwrap()
-            .args(["-c", &script])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = background::Watched::new(
+            crate::program("sh")
+                .unwrap()
+                .args(["-c", &script])
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             if std::time::Instant::now() >= until {
@@ -82328,12 +82307,14 @@ mod tests {
             sub_ready.display(),
             ready.display()
         );
-        let mut child = crate::program("sh")
-            .unwrap()
-            .args(["-c", &script])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = background::Watched::new(
+            crate::program("sh")
+                .unwrap()
+                .args(["-c", &script])
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() || !sub_ready.exists() {
             if std::time::Instant::now() >= until {
@@ -82372,13 +82353,15 @@ mod tests {
              : > \"{}\"; while :; do sleep 0.05; done",
             ready.display()
         );
-        let mut child = crate::program("sh")
-            .unwrap()
-            .args(["-c", &script])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = background::Watched::new(
+            crate::program("sh")
+                .unwrap()
+                .args(["-c", &script])
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         let mut stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -82432,13 +82415,15 @@ mod tests {
         // SIGTERM is ignored, so the child ends when its sleep ends and
         // not when the stop starts. The sleep keeps stdout open until then.
         let script = format!("trap '' TERM; : > \"{}\"; exec sleep 0.1", ready.display());
-        let mut child = crate::program("sh")
-            .unwrap()
-            .args(["-c", &script])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = background::Watched::new(
+            crate::program("sh")
+                .unwrap()
+                .args(["-c", &script])
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         let mut stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -82482,12 +82467,14 @@ mod tests {
             "trap '' TERM; : > \"{}\"; while :; do sleep 0.05; done",
             ready.display()
         );
-        let mut child = crate::program("sh")
-            .unwrap()
-            .args(["-c", &script])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = background::Watched::new(
+            crate::program("sh")
+                .unwrap()
+                .args(["-c", &script])
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             if std::time::Instant::now() >= until {

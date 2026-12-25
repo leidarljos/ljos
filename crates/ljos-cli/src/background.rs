@@ -2,6 +2,7 @@
 //! Keep their handles separate from children whose exit status a caller needs.
 
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
@@ -74,6 +75,49 @@ impl Drop for Forwarded {
                 Err(_) => {}
             }
             self.waiter.watch(child);
+        }
+    }
+}
+
+/// A child whose exit this process collects, whatever its caller's wait
+/// does. A caller that stops waiting, at a deadline or on an early return,
+/// drops it, and the waiter takes a child that still has an exit to give.
+/// A process that lives for hours keeps no zombie that way. A zombie's pid
+/// still answers a signal, so a lock file that names it reads as held.
+pub(super) struct Watched(Option<Child>);
+
+impl Watched {
+    pub(super) fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+}
+
+impl Deref for Watched {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        self.0.as_ref().expect("only Drop takes the child")
+    }
+}
+
+impl DerefMut for Watched {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("only Drop takes the child")
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // A collected child has given its exit. One that cannot be waited
+        // for is no child of this process, and the waiter could not
+        // collect it either.
+        if matches!(child.try_wait(), Ok(None)) {
+            if let Ok(waiter) = Waiter::ready() {
+                waiter.watch(child);
+            }
         }
     }
 }
@@ -151,6 +195,34 @@ mod tests {
         assert_eq!(other.wait().unwrap().code(), Some(1));
         drop(pipe);
         wait_for_collection(&[pid]);
+    }
+
+    #[test]
+    fn a_child_let_go_while_it_runs_is_collected_when_it_ends() {
+        let _env_read = crate::test_env_read_lock();
+        let mut child = Watched::new(
+            crate::program("cat")
+                .unwrap()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.id();
+        let pipe = child.stdin.take().unwrap();
+        drop(child);
+        assert!(crate::pid_alive(pid));
+        // The end of its input ends `cat`. Only the waiter collects it now.
+        drop(pipe);
+        wait_for_collection(&[pid]);
+    }
+
+    #[test]
+    fn a_child_collected_by_its_caller_is_left_alone() {
+        let _env_read = crate::test_env_read_lock();
+        let mut child = Watched::new(crate::program("true").unwrap().spawn().unwrap());
+        assert!(child.wait().unwrap().success());
+        drop(child);
     }
 
     #[test]

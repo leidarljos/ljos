@@ -61,15 +61,26 @@ fn ancestor_stats() -> &'static AncestorStats {
 
 #[cfg(target_os = "linux")]
 fn stat_read(pid: u32) -> Option<Stat> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // A name need not be UTF-8. The fields after it are.
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    stat_line(&String::from_utf8_lossy(&raw))
+}
+
+/// One `/proc/PID/stat` line. After the name come the state, the parent
+/// and, as fields 20 and 22 of proc_pid_stat(5), the thread count and the
+/// start time.
+#[cfg(target_os = "linux")]
+fn stat_line(raw: &str) -> Option<Stat> {
     let open = raw.find('(')?;
     let close = raw.rfind(')')?;
     let comm = raw.get(open + 1..close)?.to_string();
-    // After the name: state, ppid, ... and starttime, field 22 of stat(5).
     let rest: Vec<&str> = raw.get(close + 1..)?.split_whitespace().collect();
+    // The first thread of a process can end while its other threads run
+    // on. Its state reads as a zombie then, and the count stays above one.
+    let threads: u32 = rest.get(17)?.parse().ok()?;
     Some(Stat {
         comm,
-        dead: matches!(*rest.first()?, "Z" | "X" | "x"),
+        dead: matches!(*rest.first()?, "Z" | "X" | "x") && threads <= 1,
         ppid: rest.get(1)?.parse().ok()?,
         start: rest.get(19)?.parse().ok()?,
     })
@@ -80,11 +91,12 @@ fn stat_read(pid: u32) -> Option<Stat> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
     // SAFETY: the buffer is a zeroed proc_bsdinfo of the size passed.
+    // The argument 1 makes the kernel answer for a zombie as well.
     let n = unsafe {
         libc::proc_pidinfo(
             libc::c_int::try_from(pid).ok()?,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             std::ptr::addr_of_mut!(info).cast(),
             size,
         )
@@ -120,11 +132,12 @@ fn short_stat(pid: u32) -> Option<Stat> {
     let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
     let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
     // SAFETY: the buffer is a zeroed proc_bsdshortinfo of the size passed.
+    // The argument 1 makes the kernel answer for a zombie as well.
     let n = unsafe {
         libc::proc_pidinfo(
             libc::c_int::try_from(pid).ok()?,
             libc::PROC_PIDT_SHORTBSDINFO,
-            0,
+            1,
             std::ptr::addr_of_mut!(info).cast(),
             size,
         )
@@ -468,6 +481,35 @@ pub fn started_by_runner() -> Option<u32> {
 #[must_use]
 pub fn alive(p: &Proc) -> bool {
     stat(p.pid).is_some_and(|s| s.start == p.start && !s.dead)
+}
+
+/// Whether `pid` names a process that can still do something: one the
+/// kernel knows, and not a zombie that waits for its parent to collect it.
+/// A zombie holds no file, no lock and no memory, and its pid still answers
+/// a signal. A process of another user counts as running.
+#[must_use]
+pub fn running(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    let known = || {
+        // SAFETY: signal 0 delivers nothing. It asks whether `raw` exists.
+        let answer = unsafe { libc::kill(raw, 0) };
+        answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    if !known() {
+        return false;
+    }
+    // Read now, and not from what a hook saw of its ancestors at its start.
+    match stat_read(pid) {
+        Some(stat) => !stat.dead,
+        // The process ended between the two looks, or this system has no
+        // state to read. The signal tells the two apart.
+        None => known(),
+    }
 }
 
 /// This boot, so a process recorded before a reboot or on another machine
@@ -2504,6 +2546,57 @@ pub fn prompt_not_person_label(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_killed_child_that_nobody_collected_does_not_run() {
+        let _env_read = crate::test_env_read_lock();
+        let mut child = crate::program("sleep").unwrap().arg("60").spawn().unwrap();
+        let pid = child.id();
+        assert!(running(pid));
+        child.kill().unwrap();
+        // Nothing waits for the child here, so it stays a zombie.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while running(pid) {
+            assert!(
+                std::time::Instant::now() < until,
+                "a killed child still counts as running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.wait().unwrap();
+        assert!(!running(pid));
+    }
+
+    #[test]
+    fn only_a_pid_the_kernel_knows_runs() {
+        let _env_read = crate::test_env_read_lock();
+        assert!(running(std::process::id()));
+        assert!(!running(0));
+        assert!(!running(u32::MAX));
+        assert!(!running(i32::MAX as u32));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_thread_that_ended_is_dead_only_with_its_process() {
+        let _env_read = crate::test_env_read_lock();
+        let line = |state: &str, threads: u32| {
+            format!(
+                "77 (a (b) c) {state} 1 77 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 4242 0 0"
+            )
+        };
+        let read = |state: &str, threads: u32| stat_line(&line(state, threads)).unwrap();
+        assert!(read("Z", 1).dead);
+        assert!(read("X", 1).dead);
+        assert!(!read("Z", 3).dead, "its other threads still run");
+        assert!(!read("S", 1).dead);
+        let stat = read("R", 2);
+        assert_eq!(
+            (stat.comm.as_str(), stat.ppid, stat.start),
+            ("a (b) c", 1, 4242)
+        );
+        assert!(stat_line("77 (cut short) Z 1").is_none());
+    }
 
     /// [`runner_of_file`] for the file `path` names now.
     #[cfg(target_os = "linux")]

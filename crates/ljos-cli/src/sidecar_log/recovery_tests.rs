@@ -415,6 +415,63 @@ fn only_the_dead_local_writers_own_lock_can_be_recovered() {
     assert!(verify(&root, None).unwrap().ok);
 }
 
+// A writer that was killed, and that its parent never waited for, holds
+// nothing. Its pid still answers a signal for as long as the parent lives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_writer_that_nobody_collected_gives_up_the_pack() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    spill(&root);
+    let lock = root.join(".sidecar/pack.lock");
+    let guard = root.join(TRACKER_PACK_LOCK);
+    let mut writer = crate::program("sleep").unwrap().arg("60").spawn().unwrap();
+    let pid = writer.id();
+    crate::write_file(&lock, format!("{pid}\n")).unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let ns = std::fs::metadata("/proc/self/ns/pid").unwrap().ino();
+    let m = std::fs::symlink_metadata(&lock).unwrap();
+    let record = format!(
+        "ljos-pack-v1 {} {ns} {pid} {} {} {} {}\n",
+        boot.trim(),
+        m.dev(),
+        m.ino(),
+        m.ctime(),
+        m.ctime_nsec()
+    );
+    let opts = FlushOptions {
+        no_git: true,
+        push: false,
+        ..FlushOptions::default()
+    };
+    crate::write_file(&guard, &record).unwrap();
+    let held = flush_tracker_log(&root, opts).unwrap_err();
+    assert!(held.to_string().contains("live PID"), "{held:#}");
+    assert!(lock.exists());
+    assert!(pending_waiting(&root));
+
+    writer.kill().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while crate::proc_tree::running(pid) {
+        assert!(
+            std::time::Instant::now() < until,
+            "a killed writer still counts as running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::write_file(&guard, &record).unwrap();
+    let report = flush_tracker_log(&root, opts).unwrap();
+    assert!(!report.skipped);
+    assert!(!lock.exists());
+    assert!(!pending_waiting(&root));
+    assert_eq!(read_log(&root, Some(REL), 0).unwrap().len(), 1);
+    assert!(verify(&root, None).unwrap().ok);
+    writer.wait().unwrap();
+}
+
 #[test]
 fn inner_locks_need_one_unambiguous_dead_writer() {
     let _env = crate::test_env_read_lock();

@@ -594,22 +594,6 @@ fn flight_path(dir: &Path) -> PathBuf {
     dir.join(format!("hookd.flight-{}", seat_token()))
 }
 
-/// Whether `pid` is still a process. `EPERM` counts as alive. A pid that
-/// does not fit `pid_t`, or that the kernel does not know, is finished.
-fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 does not deliver a signal. It only asks if `pid` exists.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
 fn recorded_pid(path: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(path).ok()?;
     text.split_whitespace().next()?.parse().ok()
@@ -620,7 +604,7 @@ fn recorded_pid(path: &Path) -> Option<u32> {
 /// in some other process does not keep the old inode's lock on this path.
 /// `None` when a live holder still has it. The try does not wait.
 fn take_flight(path: &Path) -> Option<std::fs::File> {
-    if recorded_pid(path).is_some_and(|pid| !pid_alive(pid)) {
+    if recorded_pid(path).is_some_and(|pid| !crate::proc_tree::running(pid)) {
         let _ = std::fs::remove_file(path);
     }
     let mut file = open_lock(path)?;

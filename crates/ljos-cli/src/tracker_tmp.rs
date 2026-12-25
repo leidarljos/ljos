@@ -149,25 +149,12 @@ pub(crate) fn temp_writer_pid(name: &str) -> Option<u32> {
     pid.parse().ok().filter(|pid| *pid > 0)
 }
 
-/// Whether a process with `pid` exists. One owned by another user still
-/// counts: `kill` then fails with `EPERM`.
-fn writer_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: signal 0 only probes for the process; nothing is delivered.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 /// Remove temporaries in `dir` older than [`STALE_AFTER`] whose writer pid
-/// is no longer running. Returns how many went. A file with no pid in its
+/// is no longer running. A writer of another user still counts as running. Returns how many went. A file with no pid in its
 /// name, one that its writer has locked, or one that cannot be read or
 /// removed, is left.
 pub(crate) fn sweep_stale(dir: &Path) -> usize {
-    sweep_older_than(dir, STALE_AFTER, |pid| !writer_alive(pid))
+    sweep_older_than(dir, STALE_AFTER, |pid| !crate::proc_tree::running(pid))
 }
 
 /// [`sweep_stale`] once per directory per process. A tracker write opens
@@ -187,7 +174,9 @@ pub(crate) fn sweep_stale_once(dir: &Path) -> usize {
 /// so one of writer 1 that nobody has locked was abandoned.
 pub(crate) fn sweep_own_once(dir: &Path) -> usize {
     if first_sweep(dir) {
-        sweep_older_than(dir, STALE_AFTER, |pid| pid == 1 || !writer_alive(pid))
+        sweep_older_than(dir, STALE_AFTER, |pid| {
+            pid == 1 || !crate::proc_tree::running(pid)
+        })
     } else {
         0
     }

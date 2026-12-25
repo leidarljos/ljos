@@ -483,19 +483,10 @@ fn sensitive_name(name: &str) -> bool {
         || name.contains("passwd")
 }
 
-/// `ESRCH` is a process that is gone. `EPERM` is a process we must not move.
+/// A process the kernel does not know is gone, and so is a killed one that
+/// nobody collected. One of another user is a process we must not move.
 fn process_gone(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 asks whether `pid` exists. It does not deliver a signal.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return false;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    libc::pid_t::try_from(pid).is_ok_and(|raw| raw > 0) && !crate::proc_tree::running(pid)
 }
 
 fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
