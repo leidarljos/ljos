@@ -6,5 +6,5 @@ A notes-band ticket from another seat ranks behind this seat's rows
 and behind a memory or a title match.
 `ljos search --mine` keeps this seat's lessons and tickets.
 A warm search waits `LJOS_SEARCH_BUSY_WAIT` when that is longer than
-three seconds.
+three seconds, and never past the call deadline `LJOS_CALL_TIMEOUT`.
 `--explain` names why a busy search fell back.
