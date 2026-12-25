@@ -216,7 +216,7 @@ jobs:
           prefix="$RUNNER_TEMP/onnxruntime"
           archive="$RUNNER_TEMP/onnxruntime-$TARGET.tar.gz"
           url="https://github.com/leidarljos/ljos/releases/download/$ORT_SOURCE_RELEASE/onnxruntime-$TARGET.tar.gz"
-          curl -fsSL "$url" -o "$archive"
+          curl -fsSL --retry 5 "$url" -o "$archive"
           echo "$ORT_SHA256  $archive" | shasum -a 256 -c -
           mkdir -p "$prefix"
           tar -C "$prefix" -xzf "$archive"
