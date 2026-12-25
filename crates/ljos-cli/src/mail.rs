@@ -6,7 +6,7 @@
 //! and the log are append-only, and an import tells two atoms apart by the
 //! hash of their text, so the text of a message carries its id.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -521,13 +521,30 @@ pub fn prompt_lines(letters: &[Letter], receipts: &[Receipt]) -> (String, Vec<St
     (lines.join("\n"), ids)
 }
 
+/// The message `id` names: its whole id, or a start of it that fits one
+/// message. `ljos show` reads the id of a memory by the same rule.
 fn find_letter(atoms: &[Value], id: &str) -> Result<Letter> {
-    atoms
+    let mut found: BTreeMap<String, Letter> = atoms
         .iter()
         .enumerate()
         .filter_map(|(seq, atom)| letter_of(atom, seq))
-        .find(|letter| letter.id == id)
-        .ok_or_else(|| anyhow::anyhow!("no message {id}"))
+        .filter(|letter| crate::show_memory::id_matches(id, &letter.id))
+        .map(|letter| (letter.id.clone(), letter))
+        .collect();
+    if let Some(letter) = found.remove(id) {
+        return Ok(letter);
+    }
+    if found.len() > 1 {
+        bail!(
+            "{id} starts {} message ids, so write more of the one you mean: {}",
+            found.len(),
+            found.into_keys().collect::<Vec<_>>().join(", ")
+        );
+    }
+    found
+        .pop_first()
+        .map(|(_, letter)| letter)
+        .with_context(|| format!("no message {id}"))
 }
 
 /// Every seat this pack has heard from: a sender, a reader, a group
@@ -1166,6 +1183,7 @@ pub fn read(id: &str) -> Result<String> {
     let atoms = load("read")?;
     let seat = super::seat_name();
     let letter = find_letter(&atoms, id).context("read")?;
+    let id = letter.id.as_str();
     if !letter.to.iter().any(|to| to == &seat) {
         return Err(crate::policy_label::labelled(
             "message-owner-warning",
@@ -1224,6 +1242,7 @@ pub fn reply(id: &str, text: &str, interrupt: bool) -> Result<String> {
     check_length("reply", text)?;
     let atoms = load("reply")?;
     let parent = find_letter(&atoms, id).context("reply")?;
+    let id = parent.id.as_str();
     let from = super::seat_name();
     if parent.from == from {
         return Err(crate::policy_label::labelled(
@@ -1618,6 +1637,34 @@ mod tests {
         assert_eq!(keys.len(), 1);
         let (again, _) = render_inbox(&held, "alice", false, &keys.into_iter().collect());
         assert_eq!(again, "inbox: nothing unread\n");
+    }
+
+    #[test]
+    fn a_short_id_names_the_one_message_it_starts() {
+        let _env_read = crate::test_env_read_lock();
+        let atoms = ["a6ae2751aaaa", "a6ae2751bbbb", "a6ae2751", "f8b725a90000"].map(|id| {
+            atom(
+                &outgoing(id, "alice", &["bob"], "ok"),
+                "2026-10-09T00:00:00Z",
+            )
+        });
+        let id_of = |input: &str| {
+            find_letter(&atoms, input)
+                .map(|letter| letter.id)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(id_of("f8b725a9").as_deref(), Ok("f8b725a90000"));
+        assert_eq!(id_of("a6ae2751").as_deref(), Ok("a6ae2751"), "a whole id");
+        assert_eq!(
+            id_of("a6ae27"),
+            Err(
+                "a6ae27 starts 3 message ids, so write more of the one you mean: \
+                 a6ae2751, a6ae2751aaaa, a6ae2751bbbb"
+                    .to_string()
+            )
+        );
+        // Five characters are too few to name a message.
+        assert_eq!(id_of("f8b72"), Err("no message f8b72".to_string()));
     }
 
     #[test]

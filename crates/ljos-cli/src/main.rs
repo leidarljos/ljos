@@ -2080,18 +2080,18 @@ enum Cmd {
     },
     /// Write a read receipt for one message.
     ///
-    /// Example: `ljos read 1`
+    /// Example: `ljos read a6ae2751`
     Read {
-        /// The id `send` printed.
+        /// The id `send` printed, or its first six characters or more.
         id: String,
     },
     /// Answer a message. The reply goes to its sender and keeps its issue.
     ///
     /// An empty reply exits 2.
     ///
-    /// Example: `ljos reply 1 agreed`
+    /// Example: `ljos reply a6ae2751 agreed`
     Reply {
-        /// The id `send` printed.
+        /// The id `send` printed, or its first six characters or more.
         id: String,
         /// The reply; several words are one reply.
         #[arg(required = true, num_args = 1..)]

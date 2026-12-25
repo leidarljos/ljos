@@ -166,7 +166,7 @@ fn matching(atoms: &[Value], input: &str) -> Vec<usize> {
 }
 
 /// Exact id, a prefix of at least six characters, or the hex tail `ljos search` prints.
-fn id_matches(input: &str, id: &str) -> bool {
+pub(crate) fn id_matches(input: &str, id: &str) -> bool {
     let input = input.trim();
     let id = id.trim();
     if input.is_empty() || id.is_empty() {
