@@ -1,56 +1,72 @@
 #+TITLE: Architecture
 #+OPTIONS: toc:t num:nil
 
-=ljos= coordinates the pack, the tracker, the claim graph and the policy
-check for the runners it sits in. A persona runs in its own pane. The seat
-process does not share that pane's address space.
+=ljos= coordinates the memory store, the ticket tracker, the claim graph and the command check for the runners it works in.
+[[file:seat.org][The programs of a seat]] says which program answers which question.
+This page says who writes to each store, how a persona gets a pane, and how a runner calls =ljos=.
 
-* One writer
+* One writer for each store
 
-The pack is one daemon and one Lightning Memory-Mapped Database (LMDB)
-file. The claim graph has one mutator,
-the host. Deed appends take a file lock, so two processes minting at once
-write whole lines. The packset README records the hammer: zero errors at
-32 clients, and a herd of 32 writing 6400 distinct claims into one
-workspace keeps 6382 live and 18 closed. A second runtime would not change
-that shape. The [[file:integration.org][integration]] page says why the
-seat stayed in Rust.
+- The pack is one daemon, =packsetd=, and one Lightning Memory-Mapped Database (LMDB) file.
+- The claim graph lives in one process, the host, and only the host changes it.
+- The deed store takes a file lock for each append, so two processes that write at once write whole lines.
 
-* Personas
+The README of =packset= has the load test.
+With 32 clients there were no errors.
+When 32 clients wrote 6400 different memories into one workspace, 6382 stayed live and 18 were closed.
+A second runtime would not change this, since the one writer sets the pace.
+[[file:integration.org][Integration]] says why the seat stayed in Rust.
 
-A persona's home is =$XDG_STATE_HOME/ljos/personas/NAME=. =hand= writes a
-markdown file under =inbox/= and types one line into the pane.
-=hand_actor= writes the same file with an =ActorMessage= kept in a
-comment. The message is one of =cast=, =call=, =event= or =exit=.
+* A persona and its pane
 
-A persona's pane opens through the =[[tool]]= table in
-=crates/ljos-cli/src/persona_session.rs=. Herdr is up when =herdr= is on
-=PATH= and =herdr workspace list= exits 0. =herdr agent get persona-NAME=
-is how the seat reads that agent's status. When herdr is down the pane
-falls back to tmux. =ljos doctor= has a =panes= row for which tool opened.
+A /persona/ is a named voter with a view of its own.
+It runs in a pane of its own, as a separate process that shares no address space with the seat.
+Its home is the directory =$XDG_STATE_HOME/ljos/personas/NAME=.
 
-=ljos supervise= reads one runner exit and prints =restart=, =stop= or
-=give-up=. A restart line is =herdr agent start persona-NAME=. The command
-prints the line and does not run it. The pane the persona already has is
-the one =persona_session= opened.
+Two functions in =crates/ljos-cli/src/persona_session.rs= give it work:
+
+- =hand= writes a Markdown file under =inbox/= and types one line into the pane, which names the file.
+- =hand_actor= writes the same file and keeps an =ActorMessage= in a comment. The message is =cast= for a task, =call= for a request that expects an outcome, =event= for a notice, or =exit= for a stop.
+
+A =[[tool]]= table says how a program opens a pane and types into it.
+=harnesses.toml= can declare such tables, and =crates/ljos-cli/src/tools.rs= has the two that come with =ljos=, for =herdr= and =tmux=.
+=herdr= is used when it is on =PATH= and =herdr workspace list= exits 0.
+Otherwise the pane opens in =tmux=.
+The =panes= row of =ljos doctor --all= names the tool that opens a pane on this machine.
+
+The seat reads the status of a persona's agent with =herdr agent get persona-NAME=.
+
+* When a runner exits
+
+The script in a persona's pane resumes a runner that failed, at most three times in sixty seconds.
+A runner that exits 0 is done.
+
+=ljos supervise= judges one exit and prints =restart=, =stop= or =give-up=.
+With =restart= it also prints the line that would start the runner again, =herdr agent start persona-NAME=.
+It prints that line and does not run it.
 
 * Hooks
 
-Each runner names its own events. The terminal harness registers eight:
-=UserPromptSubmit=, =SessionEnd=, =Stop=, =PostToolUse=,
-=PreToolUse=, =SubagentStop=, =PreCompact= and =SessionStart=. The command harness registers six:
-=SessionStart=, =UserPromptSubmit=, =PreToolUse=, =PostToolUse=,
-=Stop= and =SessionEnd=. The build harness's frozen file,
-=crates/ljos-cli/assets/grok/ljos.json=, registers eight:
-=UserPromptSubmit=, =PostToolUse=, =PostToolUseFailure=, =PreToolUse=,
-=PreCompact=, =Stop=, =SessionEnd= and =SubagentStop=. The build harness discards
-prompt stdout, so the note is held until the first tool result. The
-[[file:grok-build.org][build harness]] page is that path in full.
+A /hook/ is a program that a runner starts at a set moment, such as before a command runs.
+=ljos onboard --harness NAME= registers =ljos hook= for one runner.
+Each runner has its own names for these moments, its events.
+The source and this page name a runner by what it is: Claude Code is the terminal harness, Codex the command harness, Cursor the editor harness and Grok Build the build harness.
 
-The Model Context Protocol (MCP) server and the Heads-Up Display (HUD)
-use Tokio. =ljos onboard --harness grok= bumps
-=LJOS_MCP_GENERATION= in =~/.grok/config.toml= when the crate version
-moved, and the build harness respawns the server. The [[https://github.com/leidarljos/ljos/blob/main/CHANGELOG.md][changelog]] records a prompt
-hook median of 38 ms over eight prompts, measured with
-=scripts/hook-bench.sh=. That is the latency the seat
-has measured.
+- The terminal harness registers eight: =SessionStart=, =UserPromptSubmit=, =PreToolUse=, =PostToolUse=, =PreCompact=, =Stop=, =SubagentStop= and =SessionEnd=.
+- The command harness registers six: =SessionStart=, =UserPromptSubmit=, =PreToolUse=, =PostToolUse=, =Stop= and =SessionEnd=.
+- The build harness registers eight: =UserPromptSubmit=, =PreToolUse=, =PostToolUse=, =PostToolUseFailure=, =PreCompact=, =Stop=, =SubagentStop= and =SessionEnd=. They are in the file =crates/ljos-cli/assets/grok/ljos.json=.
+
+Grok Build drops what a hook prints at a prompt, so =ljos= holds the note until the first tool result.
+The [[file:grok-build.org][Grok Build]] page follows that path event by event.
+
+* The server and the display
+
+=ljos-mcp=, the Model Context Protocol (MCP) server, and =ljos-hud=, the Heads-Up Display (HUD), use the =tokio= runtime.
+
+Grok Build starts the server again when =LJOS_MCP_GENERATION= in =~/.grok/config.toml= changes.
+When the file has that line, =ljos onboard --harness grok= sets it to the version that is installed.
+
+* The speed of the prompt hook
+
+The [[https://github.com/leidarljos/ljos/blob/main/CHANGELOG.md][changelog]] of version 0.26.0 records a median of 38 ms over eight prompts, measured with =scripts/hook-bench.sh=.
+[[file:introduction.org][Introduction]] has later measurements, with the number of memories in the store.
