@@ -1,20 +1,9 @@
-#+TITLE: The build harness
+#+TITLE: Grok Build
 #+OPTIONS: toc:t num:nil
 
-The pack only helps a build harness session if it reaches the model.
-
-The build harness discards =UserPromptSubmit= stdout. It passes =PostToolUse=
-=additionalContext= to the model after the first tool. =ljos hook=
-searches on the prompt, keeps the text, and emits it once on
-=PostToolUse=. With =LJOS_TRACK_WORK=on=, a conversation with no issue is
-told, on that first result, to open one and sit, and =Stop= blocks such a
-turn once when it used tools and never touched the seat. A prompt that asks which answer is right forks a panel opener before
-the model speaks. The opener files or reuses the decision and starts
-one headless member per brief. The model is told not to pick and not
-to ssh. =Stop= still blocks the turn once if it picks with no ballot.
-=PreToolUse= runs the Trusted Computing Base (TCB) check and the pack
-rules; a rule that fires is one warning line, and the call runs. Nothing
-needs a =sync.sh=.
+=ljos= reaches the model in Grok Build through hooks.
+A /hook/ is a program that a runner starts at a set moment, such as after a tool has run.
+Grok Build drops what a hook prints at a prompt, so the memories for a prompt reach the model with the first tool result.
 
 * Install
 
@@ -22,55 +11,63 @@ needs a =sync.sh=.
 $ ljos onboard --harness grok
 #+end_src
 
-That writes =~/.grok/hooks/ljos.json= once, naming =ljos= by the absolute
-path beside =ljos-mcp=, so a build harness started outside a login shell still finds
-it. Then
-=/hooks= then =r= *once*. Later =cargo binstall ljos= is live on the
-next event. Name =ljos-mcp= on PATH in =~/.grok/config.toml=.
-=ljos onboard --harness grok= bumps =LJOS_MCP_GENERATION= in that table
-when the crate version moved, so the build harness's config watcher respawns the
-server; a session restart is not required.
+Run it once.
+It writes =~/.grok/hooks/ljos.json= and registers the server =ljos-mcp= in =~/.grok/config.toml=.
+The hooks file names =ljos= by its absolute path, beside =ljos-mcp=, so a Grok Build that was started outside a login shell still finds it.
+Grok Build also runs the hooks in =~/.claude/settings.json=, so an event which that file already sends to =ljos= is left out of the new one.
 
-* Why these events
+Then type =/hooks= in Grok Build and press =r=, once.
+After that, a new version from =cargo binstall ljos= is live on the next event.
 
-| Event | What =ljos hook= does | What the build harness does with stdout |
+Grok Build watches =~/.grok/config.toml= and starts the server again when =LJOS_MCP_GENERATION= changes there.
+When the file has that line, =ljos onboard --harness grok= sets it to the installed version.
+You do not have to restart the session.
+
+* What happens at each event
+
+| Event | What =ljos hook= does | What Grok Build does with the output |
 |-------+------------------------+----------------------------|
-| =UserPromptSubmit= | searches, keeps the text | discarded |
-| =PostToolUse= | emits the kept text once; with no issue open, the first result says to file and sit | passed to the model after the tool |
-| =PostToolUseFailure= | searches the pack on the failed command and its error; up to three standing claims that share at least two content words with them | passed with the failed result |
-| =PreToolUse= | TCB and pack rules; a rule is a warning in =additionalContext=, and the call runs | a turn has many tool calls |
-| =PreCompact= | fires up to eight memories injected so far and lets a later prompt bring them back; keeps a note naming the issue the conversation still has open | ignored; the next =PostToolUse= passes the note on |
-| =Stop= | with no issue open, blocks one turn that used tools and never touched the seat | =decision= =block= continues the turn once |
-| =SessionEnd= | fires injected memories | ignored |
+| =UserPromptSubmit= | searches the memories for the prompt and keeps the text | drops it |
+| =PreToolUse= | runs the command check and the rules stored in the pack | shows a warning, and the call runs |
+| =PostToolUse= | prints the kept text once | passes it to the model after the tool |
+| =PostToolUseFailure= | searches the pack for the failed command and its error, and prints up to three memories that share at least two subject words with them | passes it on with the failed result |
+| =PreCompact= | strengthens the links between up to eight of the memories given so far, lets a later prompt bring them back, and keeps a note with the id of the open ticket | ignores it; the next =PostToolUse= passes the note on |
+| =Stop= | holds a turn once, for the reasons in the next section | continues the turn once on =decision= =block= |
+| =SubagentStop= | holds a subagent once while its parent has a ticket open, so that it can vote or leave a note | continues the subagent once |
+| =SessionEnd= | strengthens the links between up to eight of the memories given | ignores it |
 
-The build harness's hook dispatcher, =the harness hook dispatcher=, hands a hook's
-added context to the model after the three tool events, =Stop= and
-=SubagentStop=. It drops it after a prompt or at the start of a session.
+Grok Build hands a hook's added context to the model after the three tool events, =Stop= and =SubagentStop=.
+It drops the context after a prompt and at the start of a session.
 
-The frozen file is
-=crates/ljos-cli/assets/grok/ljos.json=.
-Its ={ljos}= is filled in at onboard. =PreToolUse= gets 10 seconds, the
-TCB check's budget, as do the two tool-result events; the prompt, =Stop=
-and =SubagentStop= get 15, and =PreCompact= and =SessionEnd= 5, the build harness's
-default.
+* What holds a turn
 
-The build harness's stdin is camelCase (=hookEventName=, =sessionId=, =toolInput=), and
-=ljos hook= reads it as the snake_case fields. A rule that fires is its
-warning in =hookSpecificOutput= =additionalContext=, with no =decision=, so
-The build harness runs the call and shows the warning.
+A prompt that asks which answer is right opens a panel before the model speaks.
+A /panel/ is a set of personas that each vote on a decision.
+The program that opens it files the decision, or uses the one that is there, writes one brief for each persona and runs each member in the background.
+The model is told not to pick an answer, and not to hold the panel on another host over =ssh=.
+If it picks one while no ballot is cast, =Stop= holds the turn once.
 
-* A panel member is a supervised child
+With ~LJOS_TRACK_WORK=on~, the first tool result tells a conversation without a ticket to file one and open a sitting.
+=Stop= then holds a turn once when it used tools and never touched the seat.
+Without that setting, =ljos= says nothing about a missing ticket.
 
-A child that exits is classified before it is started again.
-=ljos supervise NAME --harness grok --exit crash --at SECONDS= prints
-=restart=, =stop= or =give-up=, and on a restart the herdr line
-=herdr agent start persona-NAME --no-focus --cwd HOME -- sh SCRIPT=.
-The same command with =--harness claude= or =--harness codex= covers the
-other runners: the policy is one, and only the runner name changes. =permanent= restarts however it exited, =transient= only on a
-crash, =temporary= never. Three restarts inside sixty seconds give up.
-The command prints the decision. It does not start the pane.
+* The hooks file
 
-* Smoke
+The file comes from =crates/ljos-cli/assets/grok/ljos.json=, and =ljos onboard= fills in ={ljos}= there.
+
+| Event | Seconds before Grok Build stops waiting |
+|---+---|
+| =UserPromptSubmit=, =Stop=, =SubagentStop= | 15 |
+| =PreToolUse=, =PostToolUse=, =PostToolUseFailure= | 10 |
+| =PreCompact=, =SessionEnd= | 5, the default of Grok Build |
+
+=PreToolUse= runs for shell commands, for the tools of =ljos-mcp=, for the tracker tools that write, and for the tools that type into a pane.
+
+Grok Build sends its fields in camel case (=hookEventName=, =sessionId=, =toolInput=), and =ljos hook= reads them as the names with underscores.
+A rule that matches puts its warning into =additionalContext= of =hookSpecificOutput= and sends no =decision=.
+So Grok Build runs the call and shows the warning.
+
+* Try the hooks
 
 #+begin_src console
 $ echo '{"hook_event_name":"PreToolUse","tool_input":{"command":"echo"}}' | ljos hook
@@ -79,27 +76,37 @@ $ echo '{"hookEventName":"pre_tool_use","toolInput":{"command":"git push --force
 $ echo '{"hook_event_name":"PostToolUse","session_id":"s"}' | ljos hook
 #+end_src
 
-An allow prints nothing unless a prompt has already kept pack text or a rule warned, as the force push does.
-The bypass log keeps that label.
-A TCB rule is a warning too; the call runs.
-=block-on-warning= does not block. It is a warning with the rule's label in =hookSpecificOutput=. The build harness runs the call.
+An allowed call prints nothing, unless a prompt has kept text for the model or a rule warned, as it does for the force push.
+The log of warnings keeps the rule's label.
+=block-on-warning= does not block a call either: it is a warning with the rule's label.
 
-* Personas as the build harness agents
+* Personas as agents
 
-The build harness spawns a subagent by its agent definition, a Markdown file with YAML
-front matter in =~/.grok/agents=. =ljos onboard --harness grok= and
-=ljos agents --harness grok= write each persona there as =ljos-NAME.md=.
-The build harness's own parser, =AgentDefinition::parse= in
-=the harness agent config=, accepts each file. Its front matter sets
-=capabilityMode: execute=: it reads and runs commands and has no edit
-tool. The persona runs =ljos brief NAME ISSUE=, casts one ballot before
-reading the others, notes why, and stops. A panel is one =spawn_subagent=
-call a persona, with =subagent_type= =ljos-NAME= and the issue id as its
-prompt; the main agent then runs =ljos consensus ISSUE=.
+Grok Build starts a subagent from an agent definition, a Markdown file with YAML front matter in =~/.grok/agents=.
+=ljos onboard --harness grok= and =ljos agents --harness grok= write each persona there as =ljos-NAME.md=, in a form that Grok Build's own parser accepts.
+The front matter sets ~capabilityMode: execute~, so the persona reads and runs commands and has no edit tool.
 
-On a prompt that asks which answer is right, the seat opens a panel
-itself and starts its members with the table's =headless= argv.
-=ljos onboard --example= prints that argv.
+The persona runs =ljos brief NAME ISSUE=, casts one ballot before it reads the others, notes why, and stops.
+For a panel, call =spawn_subagent= once for each persona, with =subagent_type= set to =ljos-NAME= and the ticket id as the prompt.
+The main agent then runs =ljos consensus ISSUE=.
+
+When a prompt asks which answer is right, =ljos= opens the panel itself and starts its members with the =headless= command of the runners file.
+
+* When a panel member exits
+
+=ljos supervise NAME --harness grok --exit crash --at SECONDS= judges the exit of a member and prints =restart=, =stop= or =give-up=.
+With =restart= it also prints the line =herdr agent start persona-NAME --no-focus --cwd HOME -- sh SCRIPT=.
+It does not run that line.
+
+=--restart= takes one of three rules:
+
+- =permanent=, the default, restarts a member however it exited.
+- =transient= restarts it only after a crash.
+- =temporary= never restarts it.
+
+After three restarts inside sixty seconds, the next exit prints =give-up=.
+=--max-restarts= and =--window= change the two numbers.
+The rules are the same with =--harness claude= and =--harness codex=.
 
 * Status line
 
@@ -109,12 +116,13 @@ type = "command"
 command = "ljos statusline"
 #+end_src
 
-The row shows the seat, the issue this conversation has open and the
-claims due; each session's row is cached for fifteen seconds.
+The line shows the seat, the ticket this conversation has open and the memories that are due for review.
+Each session's line is kept for fifteen seconds.
 
 * The runners file
 
-The runners file has one table for this harness. The table names the
-config path, the marker, the skills directory, the hooks file, the agents
-directory, and the argv that starts a headless run and the argv that
-resumes one. =ljos onboard --example= prints the table.
+The runners file, =harnesses.toml=, has one table for Grok Build.
+The table names the config file, the marker =ljos= looks for in it, the skills directory and the agents directory.
+It also has the command that starts a run in the background, =headless=, and the command that resumes one, =resume=.
+The hooks file always has the path given above.
+=ljos onboard --example= prints the table.
