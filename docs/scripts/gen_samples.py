@@ -24,17 +24,23 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ljos_version  # noqa: E402
+from run_scenes import Shell, run_page  # noqa: E402
+from scenes import PAGES, Page  # noqa: E402
 
 # Pandoc writes the committed rst with a tab stop of 4, which is what an org
 # source tab becomes in the howto and reference samples checked in today.
@@ -340,9 +346,7 @@ def free_loopback_port() -> int:
 
 
 def _need_tool(name: str) -> None:
-    from shutil import which
-
-    if which(name) is None:
+    if shutil.which(name) is None:
         raise SystemExit(f"gen_samples: {name} is not on PATH")
 
 
@@ -770,8 +774,6 @@ def agent_samples(ljos: Path) -> dict[str, str]:
                 raise SystemExit(f"ljos seat with LJOS_SEAT exited {fix_code}:\n{fix_text}")
             noid = bare + "\n$ export LJOS_SEAT=ada\n$ ljos seat\n" + fix_text.rstrip("\n") + "\n"
         finally:
-            import shutil
-
             shutil.rmtree(side, ignore_errors=True)
         parts = {
             "seats": seats,
@@ -792,8 +794,6 @@ def agent_samples(ljos: Path) -> dict[str, str]:
             stderr=subprocess.DEVNULL,
             timeout=30,
         )
-        import shutil
-
         shutil.rmtree(home, ignore_errors=True)
     canon = {key: _canon_agents(value, home).rstrip() + "\n" for key, value in parts.items()}
     _assert_agents(canon)
@@ -835,10 +835,8 @@ def tutorial_timeline(ljos: Path) -> str:
             (home / rel).mkdir(parents=True)
         bind = home / "bin"
         bind.joinpath("ljos").symlink_to(ljos)
-        from shutil import which
-
         for name in ("vissue", "claimdag", "deedar", "git"):
-            found = which(name)
+            found = shutil.which(name)
             if found:
                 bind.joinpath(name).symlink_to(found)
         subprocess.run(
@@ -887,8 +885,6 @@ def tutorial_timeline(ljos: Path) -> str:
         )
         block = noted + timed
     finally:
-        import shutil
-
         shutil.rmtree(home, ignore_errors=True)
     text = block.replace(str(home), "/home/you")
     text = text.replace(one, "demo-2f5j")
@@ -1009,10 +1005,8 @@ def tutorial_search(ljos: Path) -> dict[str, str]:
         pack_home.mkdir()
         bind = home / "bin"
         bind.joinpath("ljos").symlink_to(ljos)
-        from shutil import which
-
         for name in ("packset", "packsetd"):
-            found = which(name)
+            found = shutil.which(name)
             if found is None:
                 raise SystemExit(f"gen_samples: {name} is not on PATH")
             bind.joinpath(name).symlink_to(found)
@@ -1058,8 +1052,6 @@ def tutorial_search(ljos: Path) -> dict[str, str]:
             stderr=subprocess.DEVNULL,
             timeout=30,
         )
-        import shutil
-
         shutil.rmtree(home, ignore_errors=True)
 
     def scrub(text: str, standin: str) -> str:
@@ -1107,15 +1099,18 @@ def tutorial_search(ljos: Path) -> dict[str, str]:
     return {"search": search, "prefer": prefer, "index": index, "script": script}
 
 
-def _howto_seat(ljos: Path, prefix: str) -> tuple[Path, dict[str, str], Path]:
+def _howto_seat(
+    ljos: Path, prefix: str, more: tuple[str, ...] = ()
+) -> tuple[Path, dict[str, str], Path]:
     """A scratch seat whose pack port is closed, so memory is down.
 
     A missing program's row has no crates.io version because the install
     arm in `doctor_seat_at` returns first for `packset-embed`, `ljos-hud`,
     `landscape` and an installer sibling. curl is a stub that exits 1.
-    The tools the sitting needs are linked under the seat.
+    The tools the sitting needs are linked under the seat, and those in `more`.
     """
-    for name in ("vissue", "claimdag", "deedar", "git", "bash", "packset", "packsetd"):
+    tools = ("vissue", "claimdag", "deedar", "git", "bash", "packset", "packsetd", *more)
+    for name in tools:
         _need_tool(name)
     home = Path(tempfile.mkdtemp(prefix=prefix))
     for rel in (
@@ -1132,10 +1127,8 @@ def _howto_seat(ljos: Path, prefix: str) -> tuple[Path, dict[str, str], Path]:
         (home / rel).mkdir(parents=True)
     bind = home / "bin"
     bind.joinpath("ljos").symlink_to(ljos)
-    from shutil import which
-
-    for name in ("vissue", "claimdag", "deedar", "git", "bash", "packset", "packsetd"):
-        found = which(name)
+    for name in tools:
+        found = shutil.which(name)
         if found:
             bind.joinpath(name).symlink_to(found)
     stub = home / "stub/curl"
@@ -1165,8 +1158,6 @@ def _howto_seat(ljos: Path, prefix: str) -> tuple[Path, dict[str, str], Path]:
 
 
 def _drop_home(home: Path) -> None:
-    import shutil
-
     shutil.rmtree(home, ignore_errors=True)
 
 
@@ -1410,16 +1401,7 @@ def receive_sample(ljos: Path) -> str:
 
 def handbook_sample(ljos: Path) -> str:
     """One project's handbook, from a scratch tracker and a scratch pack."""
-    import shutil
-
-    packsetd = shutil.which("packsetd")
-    if packsetd is None:
-        sibling = Path.home() / ".cache/ljos/sibling-bin/packsetd"
-        packsetd = str(sibling) if sibling.is_file() else None
-    if packsetd is None:
-        raise SystemExit("gen_samples: packsetd is not on PATH")
     home = Path(tempfile.mkdtemp(prefix="ljos-doc-handbook-"))
-    proc: subprocess.Popen[str] | None = None
     try:
         for rel in (
             "tmp",
@@ -1472,25 +1454,38 @@ def handbook_sample(ljos: Path) -> str:
                 "LJOS_USER_RULES_SYNC": "off",
             },
         )
-        proc = subprocess.Popen(
-            [packsetd, "--port", "0", "--home", str(home / "data/packset")],
-            cwd=root,
-            env=env,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        port = _writer_port(proc)
-        env["PACKSET_PORT"] = str(port)
-        env["PACKSET_URL"] = f"http://127.0.0.1:{port}"
-        for args in (
-            ["remember", "-p", "kiln", "--public", "Publish the signed archive."],
-            ["remember", "-p", "kiln", "Keep the glaze recipe at home."],
-            ["prefer", "-p", "kiln", "--public", "Count the samples twice."],
-        ):
-            wrote = subprocess.run(
-                [str(ljos), *args],
+        with _writer(env, home / "data/packset"):
+            for args in (
+                ["remember", "-p", "kiln", "--public", "Publish the signed archive."],
+                ["remember", "-p", "kiln", "Keep the glaze recipe at home."],
+                ["prefer", "-p", "kiln", "--public", "Count the samples twice."],
+            ):
+                wrote = subprocess.run(
+                    [str(ljos), *args],
+                    cwd=root,
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                if wrote.returncode != 0:
+                    raise SystemExit(
+                        f"gen_samples: {' '.join(args)} exited {wrote.returncode}:\n{wrote.stderr}"
+                    )
+            shown = [
+                "handbook",
+                "--project",
+                "kiln",
+                "--tree",
+                "kiln-a",
+                "--title",
+                "Kiln release notes",
+                "--out",
+                "-",
+            ]
+            result = subprocess.run(
+                [str(ljos), *shown],
                 cwd=root,
                 env=env,
                 text=True,
@@ -1498,30 +1493,6 @@ def handbook_sample(ljos: Path) -> str:
                 stderr=subprocess.PIPE,
                 check=False,
             )
-            if wrote.returncode != 0:
-                raise SystemExit(
-                    f"gen_samples: {' '.join(args)} exited {wrote.returncode}:\n{wrote.stderr}"
-                )
-        shown = [
-            "handbook",
-            "--project",
-            "kiln",
-            "--tree",
-            "kiln-a",
-            "--title",
-            "Kiln release notes",
-            "--out",
-            "-",
-        ]
-        result = subprocess.run(
-            [str(ljos), *shown],
-            cwd=root,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
         if result.returncode != 0:
             raise SystemExit(
                 f"gen_samples: handbook exited {result.returncode}:\n{result.stderr}\n{result.stdout}"
@@ -1558,16 +1529,6 @@ def handbook_sample(ljos: Path) -> str:
                 raise SystemExit(f"gen_samples: handbook sample contains {leak!r}:\n{block}")
         return block
     finally:
-        if proc is not None and proc.poll() is None:
-            import os
-            import signal
-
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5)
         _drop_home(home)
 
 
@@ -1598,11 +1559,76 @@ def _writer_port(proc: subprocess.Popen[str]) -> int:
                 port = listening_port(buf)
                 if port is not None:
                     if port == 0 or port == 8761:
-                        raise SystemExit(f"gen_samples: handbook writer bound {port}")
+                        raise SystemExit(f"gen_samples: the writer bound {port}")
                     return port
         if proc.poll() is not None:
             break
-    raise SystemExit(f"gen_samples: handbook writer did not listen:\n{buf}")
+    raise SystemExit(f"gen_samples: the writer did not listen:\n{buf}")
+
+
+@contextmanager
+def _writer(env: dict[str, str], store: Path) -> Iterator[None]:
+    """A memory writer on a free port. `env` names it from here on."""
+    sibling = Path.home() / ".cache/ljos/sibling-bin/packsetd"
+    packsetd = shutil.which("packsetd") or (str(sibling) if sibling.is_file() else None)
+    if packsetd is None:
+        raise SystemExit("gen_samples: packsetd is not on PATH")
+    proc = subprocess.Popen(
+        [packsetd, "--port", "0", "--home", str(store)],
+        env=env,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        port = _writer_port(proc)
+        env["PACKSET_PORT"] = str(port)
+        env["PACKSET_URL"] = f"http://127.0.0.1:{port}"
+        yield
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+
+_ORG_STAMP = re.compile(r"\[\d{4}-\d{2}-\d{2} \w{3}( \d{2}:\d{2})?\]")
+
+
+def page_samples(ljos: Path, page: Page) -> dict[str, str]:
+    """The console blocks of one how-to page, from a seat of its own."""
+    home, env, work = _howto_seat(ljos, "ljos-doc-page-", page.programs)
+    # The page names the directories a login has, so the seat uses them.
+    for name in ("CACHE", "CONFIG", "DATA", "STATE"):
+        env.pop(f"XDG_{name}_HOME")
+
+    def settle(text: str) -> str:
+        text = text.replace(str(home), "/home/ada")
+        text = text.replace(env["PACKSET_PORT"], "8761")
+        text = _ORG_STAMP.sub(lambda at: "[2026-10-05 Mon 09:00]" if at[1] else "[2026-10-05 Mon]", text)
+        text = _REVIEW.sub("next review 2026-11-12 21:40 +00:00", text)
+        return as_terminal(text)
+
+    try:
+        for path, source in page.files.items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / source, work / path)
+        with _writer(env, home / ".local/share/packset"), Shell(env, work) as shell:
+            if page.onboard:
+                status, text = shell.run("ljos onboard")
+                if status != 0:
+                    raise SystemExit(f"gen_samples: onboard exited {status}:\n{text}")
+            blocks = run_page(page, shell, settle)
+    finally:
+        _drop_home(home)
+    for key, block in blocks.items():
+        if "/tmp" in block or "ljos-doc-page" in block:
+            raise SystemExit(f"gen_samples: {key} names a temporary directory:\n{block}")
+    return blocks
 
 
 _WALK_PAGES = {
@@ -1677,7 +1703,8 @@ def rewritten(doctor: str, help_text: str, agents: dict[str, str], tutorials: di
             md_src(tutorials["search"]),
         )
     )
-    for key, page in _WALK_PAGES.items():
+    walk_pages = _WALK_PAGES | {key: name for name, page in PAGES.items() for key in page.scenes}
+    for key, page in walk_pages.items():
         body = walks[key]
         org_body = org_example(body) if key == "handbook" else org_src(body, "console")
         regions.append(
@@ -1736,6 +1763,8 @@ def main() -> int:
         "receive-empty": receive_sample(ljos),
         "handbook": handbook_sample(ljos),
     }
+    for page in PAGES.values():
+        walks |= page_samples(ljos, page)
     files = rewritten(doctor, help_text, agent_samples(ljos), tutorials, walks)
     for text in files.values():
         _assert_doctor_command_tails(text)
