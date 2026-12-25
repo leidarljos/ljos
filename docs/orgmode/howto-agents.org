@@ -1,16 +1,28 @@
 #+title: Run two agents on one repository
-#+description: Two agents on one repository each get a seat, so they can mail each other and each hold a ticket. Search and recall stay one family for a runner.
+#+description: Two agents on one repository each get a seat, so each can hold its own ticket and they can write to each other.
 #+options: toc:nil num:nil
 
-Two agents on one repository each get a seat. One can mail the other, and each can hold its own ticket. A lesson stored by one session of a runner is there for the other sessions of that runner.
+Two agents that work in one repository each get a /seat/, the name one agent works under.
+So each can hold its own ticket, and one can write mail to the other.
+A lesson that one session of a runner stores is there for the other sessions of that runner.
 
-=ljos seat= prints the seat, the holder, and where the name came from. With =LJOS_SEAT= unset, the name comes from the session id in this process. An id that exists only on a parent does not count.
-
-A ticket id, a message id, a review time and the home directory below stand in for the ones that run printed. In a claim line, =…= stands in for whether that process is still running, and the time.
+A ticket id, a message id, a review time and the home directory below stand in for the ones that run printed.
+In a claim line, =…= stands for whether that process is still running, and for the time.
 
 * See the seat
 
-Claude Code reads =CLAUDE_CODE_SESSION_ID=. Codex reads =CODEX_THREAD_ID=, and =CODEX_SESSION_ID= when the thread id is unset. Cursor reads =CURSOR_CONVERSATION_ID=. The seat is the runner's name plus a short id of that value. With none of those set, and no seat named, =ljos seat= prints =none= and reads use every seat.
+=ljos seat= prints the seat, the holder, and where the name came from.
+A runner puts the id of each session into an environment variable, and =ljos= makes the seat's name from it:
+
+| Runner | Variable |
+|---+---|
+| Claude Code | =CLAUDE_CODE_SESSION_ID= |
+| Codex | =CODEX_THREAD_ID=, or =CODEX_SESSION_ID= when the first is not set |
+| Cursor | =CURSOR_CONVERSATION_ID= |
+
+The seat is the runner's name plus a short form of the id.
+Only an id in this process counts, and not one that only a parent process has.
+With none of these set, and no seat named, =ljos seat= prints =none=, and a command that reads looks at every seat.
 
 # BEGIN ljos-sample agents-seats
 #+begin_src console
@@ -52,11 +64,16 @@ source	CURSOR_CONVERSATION_ID in this process
 #+end_src
 # END ljos-sample agents-seats
 
-When both Codex variables are set, =CODEX_THREAD_ID= is the one that names the seat. The holder is the seat, an =@=, and the same short id. Mail is addressed to the seat. A claim is held under the holder, so two sessions do not hold one ticket together.
+The /holder/ is the seat, an =@=, and the same short id.
+Mail goes to a seat, and a claim belongs to a holder.
+So two sessions do not hold one ticket together.
 
 * Set a name when the sessions should be one seat
 
-=LJOS_SEAT= and =--seat= are the seat as written. Set one when these sessions should be a single seat, or when you want a name you chose. The session id tags the holder and is named in the source. It does not print a note, and the write uses your name.
+=LJOS_SEAT= and =--seat= name the seat, and =ljos= uses the name as you wrote it.
+Set one when several sessions should be a single seat, or when you prefer a name of your own.
+The session id is then only a part of the holder and of the =source= line.
+A write uses your name, without a warning that the session has a name of its own.
 
 # BEGIN ljos-sample agents-named
 #+begin_src console
@@ -74,7 +91,10 @@ source	--seat; session CLAUDE_CODE_SESSION_ID
 
 * What the sessions share
 
-Search and recall treat every session of one runner as one family. The second session's search of the first session's lesson has no =from= line. A Cursor session's search names the Claude session the lesson came from. Mail, a claim and a sitting stay with the session that holds them.
+Search and recall treat every session of one runner as one family.
+So the second session's search finds the first session's lesson, and the result has no =from= line.
+A search in a Cursor session finds it too, and names the Claude Code session it came from.
+Mail, a claim and a sitting stay with the session that holds them.
 
 # BEGIN ljos-sample agents-memory
 #+begin_src console
@@ -107,11 +127,18 @@ lesson, from an agent, today, from claude-f2pu9d56g0
 #+end_src
 # END ljos-sample agents-memory
 
-The id on a search row opens with =ljos show=. A =local:= id opens the same way.
+=ljos show ID= opens the memory behind an id in the search result.
+An id that starts with =local:= opens the same way.
 
 * Mail the other session
 
-Session two stores a lesson, so the pack has heard from it. =ljos send= prints =sent ID from SEAT to RECIPIENT=. The recipient's inbox shows the message. The sender's inbox shows a receipt once that message has been read, not the message itself. A name no seat has written under is refused, and the line lists every seat that has. =--new-seat= writes to a seat that has not started.
+=ljos send SEAT TEXT= writes to another seat and prints =sent ID from SEAT to RECIPIENT=.
+The recipient's inbox shows the message.
+Once it has been read, the sender's inbox shows a receipt, and not the message itself.
+
+You can write to a seat that has stored something before, so session two stores a lesson first.
+Any other name is refused, and the answer lists every seat that has written.
+=--new-seat= writes to a seat that has not started yet.
 
 # BEGIN ljos-sample agents-mail
 #+begin_src console
@@ -138,13 +165,21 @@ label recipient-unseen: send: no seat named claude has written to this pack, so 
 # END ljos-sample agents-mail
 
 A session can also type into the other window, with =herdr agent prompt=, =tmux send-keys= or an MCP tool that does the same.
-To the other runner such a text is a prompt like the person's own, so the hook of the session that types keeps a hash of it.
+To the other runner, such a text looks like a prompt from the person.
+So the hook of the session that types keeps a hash of it.
 The hook in the other window then tells its agent which seat typed the prompt, and stores nothing from it as the person's words.
-A prompt to which the person adds a line of their own is theirs.
+When the person adds a line of their own, the prompt counts as theirs.
 
 * Split the tickets
 
-One session claims a ticket. The other session's claim is refused and names the holder, and =ljos send= reaches that seat. Separate home directories sharing one tracker still enforce that occupancy from the tracker's claimed seat. The second session files its own ticket, claims it, and =ljos finish= ends that sitting. =ljos sitting= on the ticket the first session claimed is refused the same way. The first ticket stays with the first session.
+One session claims a ticket.
+When the other session claims it too, the claim is refused and names the holder, and =ljos send= reaches that seat.
+=ljos sitting= on that ticket is refused in the same way.
+The second session files a ticket of its own, claims it, and ends its sitting there with =ljos finish=.
+The first ticket stays with the first session.
+
+The tracker says which seat has claimed a ticket.
+So this holds as well for sessions with separate home directories that share one tracker.
 
 # BEGIN ljos-sample agents-tickets
 #+begin_src console
@@ -191,7 +226,8 @@ claude-dxw6sq4j7l@dxw6sq4j7l, so run `ljos send claude-f2pu9d56g0 TEXT`.
 #+end_src
 # END ljos-sample agents-tickets
 
-=ljos recall= prints the ticket from the one tracker, so both sessions read the same text. The related lesson is this runner's, so it has no =from= line. The Cursor search above is the one that names the other runner.
+=ljos recall= prints the ticket from the one tracker, so both sessions read the same text.
+The related lesson comes from this runner, so it has no =from= line.
 
 # BEGIN ljos-sample agents-recall
 #+begin_src console
@@ -222,7 +258,10 @@ Related  shown 1 of 1, fused order, not filed on this issue
 
 * When the session has no id
 
-A process with no session id, whose seat would be the bare runner name, shares that name. Here the last write on this machine was the seat =claude=, and this process has no session id. =ljos seat= says so. The fix is one line. A different name in each session splits them. The same name in every session is one seat.
+A process without a session id gets the bare name of its runner and shares it with every other such process.
+Here the last write on this machine was made by the seat =claude=, and this process has no session id.
+=ljos seat= says so and names the fix, which is one line.
+A different name in each session splits them, and the same name in every session makes them one seat.
 
 # BEGIN ljos-sample agents-noid
 #+begin_src console
