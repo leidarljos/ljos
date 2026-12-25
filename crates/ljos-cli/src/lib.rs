@@ -28884,6 +28884,9 @@ pub fn user_fault_line(err: &anyhow::Error) -> String {
 /// [`user_fault_line`] with the command the line tells the person to run again.
 #[must_use]
 pub fn user_fault_for(err: &anyhow::Error, again: &str) -> String {
+    if let Some(list) = err.downcast_ref::<workflow_skel::Unsigned>() {
+        return list.to_string();
+    }
     let top = flatten_line(&err.to_string());
     if top.contains(WRITER_PORT_FIX) {
         return top;

@@ -724,6 +724,27 @@ pub fn recorded_signoff_step(issue: &str) -> bool {
     }
 }
 
+/// What a signoff step still needs, one item to a line.
+///
+/// A fault reaches the person as one line. This one is a list, and
+/// [`crate::user_fault_for`] prints it as it is.
+#[derive(Debug)]
+pub(crate) struct Unsigned {
+    issue: String,
+    missing: Vec<String>,
+}
+
+impl std::fmt::Display for Unsigned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "signoff: {} is missing", self.issue)?;
+        self.missing
+            .iter()
+            .try_for_each(|item| write!(f, "\n  {item}"))
+    }
+}
+
+impl std::error::Error for Unsigned {}
+
 /// Refuse to complete or finish a signoff step that is still missing work.
 ///
 /// The pinned skeleton decides. The step is found by the ticket id the start
@@ -783,12 +804,11 @@ pub fn signoff_block(issue: &str) -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
-    let mut msg = format!("signoff: {issue} is missing\n");
-    for line in &missing {
-        msg.push_str(line);
-        msg.push('\n');
+    Err(Unsigned {
+        issue: issue.to_string(),
+        missing,
     }
-    bail!("{msg}");
+    .into())
 }
 
 /// The skeleton version a run pinned at start.

@@ -531,6 +531,33 @@ fn start_release(board: &Board) -> (String, String, String, String) {
     (parent, changelog, version, signoff)
 }
 
+/// The list reads as a list: the head names the step, and each line under
+/// it is one thing that is still open.
+#[test]
+fn a_refused_signoff_puts_each_open_item_on_its_own_line() {
+    let board = Board::new();
+    let (_, _, _, signoff) = start_release(&board);
+    for verb in ["finish", "complete"] {
+        let refused = board.fail(&[verb, &signoff]);
+        let lines: Vec<&str> = refused.lines().collect();
+        let head = lines
+            .iter()
+            .position(|line| *line == format!("signoff: {signoff} is missing"))
+            .unwrap_or_else(|| panic!("{verb}: {refused}"));
+        assert_eq!(
+            lines[head + 1..],
+            [
+                "  changelog is TODO",
+                "  version is TODO",
+                "  consensus has 0 of 2 ballots",
+                "  consensus has not settled ship",
+                "  no deed is named on the step",
+            ],
+            "{verb}: {refused}"
+        );
+    }
+}
+
 #[test]
 fn retagging_the_signoff_kind_away_does_not_skip_the_gate() {
     let board = Board::new();
