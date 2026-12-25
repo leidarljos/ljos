@@ -1626,6 +1626,7 @@ type LoggedPaths = BTreeMap<String, (PathBuf, Vec<(String, String)>)>;
 fn queue_pending(root: &Path, entries: &LoggedPaths, seat: &str, now: u64) -> std::io::Result<()> {
     let dir = root.join(PENDING_DIR);
     std::fs::create_dir_all(&dir)?;
+    tracker_tmp::sweep_own_once(&dir);
     for (rel, (abs, list)) in entries {
         let (op, bytes) = if abs.is_file() {
             ("put", std::fs::read(abs)?)

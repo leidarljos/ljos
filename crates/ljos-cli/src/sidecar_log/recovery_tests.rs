@@ -41,6 +41,33 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Writers killed between the write and the rename leave their temporaries in
+/// the queue. The next queued write takes the old ones, also those of a
+/// writer in a process namespace of its own, which names itself process 1.
+#[test]
+fn a_queued_write_sweeps_what_killed_writers_left() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    let queue = root.join(PENDING_DIR);
+    std::fs::create_dir_all(&queue).unwrap();
+    let gone = crate::tracker_tmp::tests::dead_pid();
+    let place = |suffix: String| queue.join(format!(".1-1-0000.leaf.tmp.{suffix}"));
+    let killed = place(format!("{gone}-1-0"));
+    let in_a_namespace = place("1-1-0".into());
+    let fresh = place(format!("{gone}-2-0"));
+    for path in [&killed, &in_a_namespace, &fresh] {
+        crate::write_file(path, "rel half").unwrap();
+    }
+    for path in [&killed, &in_a_namespace] {
+        crate::tracker_tmp::tests::age(path, crate::tracker_tmp::STALE_AFTER * 2);
+    }
+    spill(&root);
+    assert!(!killed.exists() && !in_a_namespace.exists());
+    assert!(fresh.exists());
+    assert_eq!(pending_files(&root).unwrap().len(), 1);
+}
+
 #[test]
 fn sync_seals_a_pending_only_write_and_replays_an_interrupted_ack_once() {
     let _env = crate::test_env_lock();
