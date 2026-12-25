@@ -1,10 +1,12 @@
 #+title: Bring memory into the prompt
-#+description: Turn on the prompt hook, ask what a task touches, and read an issue's history as one dated list.
+#+description: Turn on the prompt hook, ask what a task touches, and read a ticket's history as one dated list.
 #+options: toc:nil num:nil
 
 * Inject memory before the agent acts
 
-Add =hooks= to the runner's table and onboard again:
+The prompt hook searches the pack, the seat's memory store, for each prompt and hands the memories it finds to the agent.
+=ljos onboard --harness NAME= turns it on for a runner that =ljos= knows.
+For a runner of your own, add =hooks= to its table in =~/.config/ljos/harnesses.toml= and onboard it again:
 
 #+begin_src toml
 [[harness]]
@@ -26,37 +28,42 @@ ok	memory	memory writer is up at http://127.0.0.1:8761
 ok	signing key	/home/you/.config/deedar/host.key exists. The deed store lists this key.
 #+end_src
 
-From then on, before each prompt, the runner pipes it to =ljos hook= and
-the memories it activates return as context, preferences first.
-A prompt that matches nothing prints nothing.
-Do not add =PreToolUse= as a search event. A turn issues many tool
-calls and one prompt. On a tool call the hook asks =ljos-policyd=, the
-Trusted Computing Base (TCB), and then applies pack rules. A rule that fires
-is one warning line the runner shows, and the command runs. The hook never
-answers deny, ask or block.
-If policyd is missing, slow or crashes, the command runs and ljos logs a warning.
-A force push or a recursive delete outside =/tmp= runs, and the answer carries its rule and warning.
-The bypass log keeps the label.
+From then on the runner passes each prompt to =ljos hook=, and the memories that bear on it come back as context, preferences first.
+A prompt that matches nothing adds nothing.
+
+Grok Build and Cursor drop what a hook prints at a prompt, so there the memories arrive with the first tool result.
+[[file:grok-build.org][Grok Build]] has the install and the events for that runner.
+
+** Tool calls are checked, not searched
+
+A turn has one prompt and many tool calls, so the hook searches for the prompt only.
+The table above registers it for the prompt and for the end of a session.
+To have commands checked too, name the events in the table: ~hook_events = ["UserPromptSubmit", "SessionEnd", "PreToolUse"]~.
+
+On a tool call the hook asks =ljos-policyd= and then applies the rules stored in the pack.
+A rule that matches is one warning line, which the runner shows, and the command runs.
+So a force push runs, and so does a recursive delete outside the work tree and =/tmp=, and the answer carries the rule and its warning.
+The log =$XDG_DATA_HOME/ljos/bypass.jsonl= keeps the rule's label.
+
+When =ljos-policyd= is missing, slow or crashes, the command runs and =ljos= logs a warning.
 
 #+begin_src console
 $ echo '{"hook_event_name":"PreToolUse","tool_input":{"command":"git push --force"}}' | ljos hook
 {"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"allow\twarn\tgit-force-push\ta force push rewrites a published branch"}}
 #+end_src
 
-That JSON is what the runner reads. The same warning is also written on standard error, for the person at the terminal.
+That JSON is what the runner reads.
+The same warning goes to standard error, for the person at the terminal.
 The sample is from inside a repository, on a branch other than =develop= or =main=.
-Outside a repository the JSON also names =sitting-gate=, because the branch cannot be read.
+Outside a repository the JSON also names =sitting-gate=, since the branch cannot be read there.
 
-A warning is the only thing between a runner and a destructive command.
-Keep backups, protect branches on the forge, and keep a runner where it
-cannot reach what it must not touch.
+[[file:howto-command-check.org][Read the command check]] names the two kinds of command that are stopped.
+For any other command, a warning is all that protects you.
+Keep backups, protect branches on the forge, and keep a runner where it cannot reach what it must not touch.
 
-**The build harness.** =ljos onboard --harness grok= writes
-=~/.grok/hooks/ljos.json=. The hook searches on the prompt, keeps the
-text, and emits it on =PostToolUse=. The [[file:grok-build.org][build harness]] page
-is the install.
+** Without a runner
 
-A policy daemon does the same with the argv:
+=ljos hook= also takes a plain command line on standard input, and =ljos policy= adds the answer of the command check:
 
 #+begin_src console
 $ echo "cargo test --release" | ljos hook
@@ -72,6 +79,8 @@ Remembered, shown 1 of 1, fused order, so run `ljos search`.
 #+end_src
 
 * Ask what a task involves
+
+An /island/ is the group of memories a task activates: those that your words find, and those linked to them.
 
 #+begin_src text
 $ ljos island "write the handbook tutorial for the seat"
@@ -94,14 +103,17 @@ seed, activation 0.89, today
   lesson, id 27e39df0
 #+end_src
 
-The command says what an island is, and that this one was not fired.
-=activation= is spread from the search seeds along the pack's links.
-=seed= is a claim the search found. The rest were reached along the links.
-The age says when each was written. Add =--fire= when you go on to
-use the island: the strongest eight fire together and their links gain
-weight. =--json= prints the same rows for a script.
+=seed= marks a memory that the search found, and the others were reached along the links between memories.
+=activation= says how strongly each one is tied to your words.
+The age says when it was written.
+
+Add =--fire= once you have used the island.
+The strongest eight memories then fire together, and the links between them get stronger.
+=--json= prints the same rows for a script.
 
 * Ask when
+
+=ljos timeline ISSUE= prints what happened on one ticket, oldest first:
 
 #+begin_src console
 $ ljos timeline proj-1a2b
@@ -127,16 +139,24 @@ events  shown 6 of 6, oldest first
   note: the fused panel held at ten conversations
 #+end_src
 
-=proj-1a2b= is a sample id =ljos file= printed. An unknown id prints
-=issue proj-1a2b not found. `ljos ready` lists the open tickets.=
-Three stores, one dated list, oldest first: the tracker's logbook, the
-deeds the issue cites with the time each was produced, and the memories the
-issue's title activates with the time each was written. Each block names
-its date, its age, the gap since the one before, and the store it came
-from. The reader gets time as data rather than timestamps to subtract, and a
-later block supersedes an earlier one on the same matter. =ljos sitting=
-prints the last twelve as its =timeline= section. =--json= prints the rows.
+=proj-1a2b= stands for the id that =ljos file= printed.
+For an id that does not exist, the command prints =issue proj-1a2b not found. `ljos ready` lists the open tickets.=
 
-=ljos search TOPIC --as-of 2026-09-01= asks the pack as it was then:
-memories withdrawn since included, memories written since left out. The
-pack tombstones rather than erases, so the question has an answer.
+The list joins three stores:
+
+- the tracker's logbook
+- the deeds the ticket cites, with the time each was produced
+- the memories that the ticket's title activates, with the time each was written
+
+Each block names its date, its age, the time since the block before it, and the store it came from.
+So the agent reads the time that has passed and does not have to subtract dates.
+When two blocks speak of the same matter, the later one replaces the earlier.
+
+=ljos sitting= prints the last twelve events as its =timeline= section.
+=--json= prints the rows for a script.
+
+* Ask what was known on a day
+
+=ljos search TOPIC --as-of 2026-09-01= asks the pack as it was on that day.
+It includes memories that were withdrawn since, and leaves out memories written since.
+This works because the pack marks a withdrawn memory and does not erase it.
