@@ -1,448 +1,618 @@
 #+title: Explanation
+#+description: Why the stores are split, what the command check can and cannot do, how a vote settles, and how memory is ranked, reviewed and handed over.
 #+options: toc:nil num:nil
 
 # [[[cog import ljos_version as v; v.lines("This page describes ljos {version}.")]]]
 This page describes ljos 1.4.0.
 # [[[end]]]
 
-* One seat over the habitats
+Read it to learn why =ljos= works the way it does.
+To do a task, open a [[file:howto.org][how-to guide]].
+To look up a command, an option or a file, open the [[file:reference.org][reference]].
 
-#+ATTR_HTML: :alt The seat over five habitats, joined by the deed accession :width 100%
+* One seat over four stores
+
+#+ATTR_HTML: :alt One seat over four stores, vissue for tickets, packset for memory, deedar for finished work and claimdag for claims; the id of a deed joins them :width 100%
 [[file:_static/seat.svg]]
 
-ljos keeps nothing of its own. Each kind of fact lives in one store. ljos calls that
-store's command line to read or write it.
+A /seat/ is the name one agent works under.
+=ljos= keeps no facts of its own.
+Each kind of fact lives in one store, and =ljos= calls that store's program to read or write it.
 
-The aim is plain. Several agents work on one project, and they should reach agreement and
-work things out between them. They need a place to say what the work is, who holds it, and
-what each of them thinks. They also need something underneath that stops a dangerous command
-before it runs. The first is the seat. The second is =ljos-policyd=.
+Several agents on one project have to agree on what to do and on who does it.
+So they need a place that says what the work is, who holds it and what each of them says about it.
+The stores are that place.
+They also need a check that warns about a dangerous command before it runs, and that check is =ljos-policyd=.
 
 | Store | Keeps | Lives | Lasts | Written by | Look at it |
 |---+---+---+---+---+---|
-| tracker (vissue) | tickets, notes, votes, the deeds a ticket cites | org files in a git repository | as long as the repository | =ljos file=, =note=, =vote=, =finish= | =vissue show ID= |
-| pack (packset) | memories: lessons, preferences, personas, trust | the =packsetd= daemon's store | until superseded or forgotten | =ljos remember=, =prefer=, =accept=, =learn= | =ljos search WORDS= |
-| deed store (deedar) | signed records of what a piece of work produced | a content-addressed directory | permanent | =deedar create= | =ljos evidence ACCESSION= |
-| claim graph (claimdag) | who is working on what right now, as a lease per sitting | =$XDG_RUNTIME_DIR/claimdag=, one per machine | until reboot | =ljos sitting=, =finish=, =release= | =claimdag list --all= |
+| tracker (=vissue=) | tickets, notes, votes, the deeds a ticket cites | Org files in a git repository | as long as the repository | =ljos file=, =note=, =vote=, =finish= | =vissue show ID= |
+| pack (=packset=) | memories: lessons, preferences, personas, trust | the store of the memory writer, =packsetd= | until superseded or forgotten | =ljos remember=, =prefer=, =accept=, =learn= | =ljos search WORDS= |
+| deed store (=deedar=) | signed records of what a piece of work produced | a content-addressed directory | permanent | =deedar create= | =ljos evidence ACCESSION= |
+| claim graph (=claimdag=) | who is working on what right now, as a lease per sitting | =$XDG_RUNTIME_DIR/claimdag=, one per machine | until reboot | =ljos sitting=, =finish=, =release= | =claimdag list --all= |
 | consensus | the weighting that settles a vote | computed from the tracker and the pack | nothing stored | =ljos consensus= | =ljos consensus ID= |
 
-=ljos search= reads the pack and the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term in one body, one logbook entry, or one drawer, or in the title plus that unit. Words scattered across separate notes are not a notes match. A notes-band ticket from another seat ranks behind this seat's rows and behind a memory or a title match. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. The row names the ticket id and the title, so =ljos recall ID= opens it. A search that found nothing prints no match-mode line. The line is =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion=.
+A /ticket/ is one piece of work, and a /sitting/ is the time a seat works on it.
+The claim graph answers one question while work runs: is anyone on this ticket, here, now?
+=ljos sitting= takes the ticket before the command returns, so a second sitting on the same ticket learns who has it.
+The claim is a /lease/: it ends with =ljos finish= or =ljos release=, and it never outlives its holder.
+A reboot clears this store.
 
-The claim graph shows itself least, by design. It answers one question while work runs: is
-anyone already on this ticket, here, now? =ljos sitting= takes the ticket's node before the command
-returns. A second sitting on the same ticket learns who has the ticket. =ljos finish= ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. With =--close= on a ticket that is not a checklist heading and a status of =done= or =cancelled=, that close completes
-the node and closes the ticket. With =failed= on a ticket that is not a checklist heading, =--close= still hands the node back. A reboot clears the store, and a lease never outlives its holder.
+A /deed/ is the record of what a piece of work produced.
+Its id, the /accession/, is the one name the stores share.
+The tracker cites it on a ticket, the pack cites it in a memory, and the deed store answers for it.
 
-A deed accession is the one identifier the writable stores share. The tracker cites it on a
-ticket, and the pack cites it in a memory. The deed store answers for it.
+* Rules the stores keep
 
-* The contracts
-
-- Citing a deed names it. The bytes stay in deedar.
-- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with =ljos finish ID --close= (or =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
-- A plain finish ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until closed after its checks pass via =ljos finish ID --close= or =ljos_finish= with =close: true=.
-- Cards are read-only. The seat writes to the pack, and a person writes the cards.
-- A tool that fails is a store refusing or down, and it says which. It is never an empty answer.
-- ljos calls no model, unless the person turns on Jev.
+- A ticket cites a deed by its accession. The files themselves stay in =deedar=.
+- =ljos finish= ends a sitting. Closing the ticket is a second step with checks of its own. [[file:howto-sitting.org][Sit an issue]] has those checks, and the rules for plan items and workflow steps.
+- The /cards/ are two files, =USER.md= and =MEMORY.md=. A person writes them, and a seat only reads them. What a seat learns goes to the pack.
+- When a store refuses or is down, the command fails and says which store it was. It never prints an empty answer instead.
+- =ljos= calls no model unless a person turns on Jev, described below.
 
 * How a shell command is judged
 
-Before an agent's shell command runs, the runner's hook hands it to =ljos hook=. =ljos hook=
-asks =ljos-policyd= and relays the answer. policyd is the one place that says whether a
-command is dangerous. It is the trusted part. ljos is not. By default neither stops the
-command: the answer is a label and a warning line, and the command runs.
-block-on-warning does not block. It warns with the rule's label.
-A cloud seat's push rule, below, is the one exception.
+A /runner/ is the program an agent runs in, such as Claude Code, Codex or Cursor.
+Before an agent's shell command runs, the runner's hook hands it to =ljos hook=.
+=ljos hook= asks =ljos-policyd= and passes the answer on.
+=ljos-policyd= alone decides whether a command is dangerous.
+Neither program stops the command: the answer is a label and a warning line, and the command runs.
+The push rule for a cloud seat, below, is the one exception.
 
-An earlier ljos ran nine checks of its own before it asked policyd. Each check came from a
-real incident, and each one refused work it should not have. A parser cannot stop a hostile
-process of the same user, and it can refuse a harmless command. So 0.35.0 drops those checks.
-Two remain, because only ljos knows the tracker and the sitting. They are described below.
+** The three answers
 
-** Three answers
+- *Allow.* The command runs.
+- *Warn.* The command runs, and the runner shows one line with the rule's name and the reason.
+- *Rewrite.* The answer holds a corrected command, and that one runs instead.
 
-policyd answers allow, warn or rewrite. A warning names the rule and says why, and the runner
-shows it as one line while the command runs. An older policyd that answers deny or prompt reads as
-the same warning. A policyd config that sets =block-on-warning= does not block. ljos warns with the rule's label.
-The command runs. A refusal that stalls a turn costs more than the mistake it stops, and a
-warning still reaches the person. It is also the only thing between a runner and the command,
-so keep backups and protect branches on the forge.
+A refusal that stalls a turn costs more than the mistake it stops, and a warning still reaches the person.
+An older =ljos-policyd= can answer deny or prompt, and =ljos= reads both as a warning.
+A =ljos-policyd= config that sets =block-on-warning= does not block either: the warning carries the rule's label, and the command runs.
+Nothing else looks at the command, so keep backups and protect branches on the forge.
 
-It reads the command as a shell does. It looks through =sh -c=, =env=, =timeout=, =xargs= and
-=nohup=. It follows =$cmd=, pipes and quotes. It does not run a shell, and it does not read the
-scripts a command runs.
+=ljos-policyd= reads the command as a shell does.
+It looks inside =sh -c=, =env=, =timeout=, =xargs= and =nohup=, and it follows =$cmd=, pipes and quotes.
+It runs no shell, and it does not read the scripts a command runs.
 
-The built-in law covers:
+** The built-in rules
 
-- privilege: =sudo=, and =chmod= that sets setuid
+- privilege: =sudo=, and a =chmod= that sets the =setuid= bit
 - code from the network: =curl= or =wget= piped to a shell, and decoded text piped to a shell
-- raw disks: writes with =dd of=/dev/...=, =mkfs= and =wipefs=
+- raw disks: writes with ~dd of=/dev/...~, =mkfs= and =wipefs=
 - deletes: =rm -rf= outside the work tree and =/tmp=, and recursive =chmod= or =chown= on system trees
-- shared history: a force push to =main=, =master=, =develop= or a protected branch
+- shared history: a force push to any branch, =--force-with-lease= included
 - published refs: deleting a remote branch, =git filter-branch=, =git filter-repo=, =git reflog expire=, and deleting a published ref
 - uncommitted work: =git reset --hard=, =git clean -fd=, =git checkout .= and =git stash clear=, as one warning
 - credentials: reading a named credential file, or sending one over the network
-- its own rules: writes to the hook files, the policy files and the ljos programs
+- its own rules: writes to the hook files, the policy files and the =ljos= programs
 - mail: outbound mail whose From is not the person's own address
 
-An ordinary push of a branch runs.
-A lease push or a force push runs too, with one =allow\twarn\tgit-force-push\t...= line, and the bypass log keeps the label.
-A recursive delete outside =/tmp= runs the same way under =rm-rf-outside-tmp=, and a write to the hook files, the policy files or the ljos programs under =writes-seat-file=.
+An ordinary push of a branch gets no warning.
+A force push runs with one line, =allow\twarn\tgit-force-push\t...=, where =\t= is a tab.
+A recursive delete outside =/tmp= runs the same way under =rm-rf-outside-tmp=, and a write to the hook files, the policy files or the =ljos= programs under =writes-seat-file=.
+=$XDG_DATA_HOME/ljos/bypass.jsonl= keeps the label of each warning.
 
 ** Pushing with a credential
 
-policyd warns on a token on the command line. A remote URL that carries a token is that same
-line, so the warning is the same. The line is kept in shell history, and the token is visible
-in the process list.
+A token on the command line stays in the shell history, and anyone who lists the processes can see it.
+=ljos-policyd= warns about that, and also about a remote URL that carries a token.
 
 Push with a credential through GIT_ASKPASS or a git credential helper, never with a token in the URL or argv.
 
-GIT_ASKPASS names a program. Git runs that program and reads the password from its standard
-output. The program prints the token alone. Git passes its prompt as the program's only
-argument. /path/to/askpass and REF are placeholders.
+=GIT_ASKPASS= names a program that prints the token and nothing else.
+Git runs it with the prompt as its only argument and reads the password from its standard output.
+=/path/to/askpass= and =REF= are placeholders.
 
 #+begin_src console
 $ GIT_ASKPASS=/path/to/askpass git push origin REF
 #+end_src
 
-A git credential helper is a program git runs when it needs a password. Git passes the
-argument get. The helper prints two lines. The first line is username=USER. The second line
-is password= with the token immediately after the equals sign. The helper reads the token
-from a file. The git command names the helper. /path/to/helper, USER and REF are placeholders.
+A git credential helper is a program that git runs when it needs a password.
+Git passes it the argument =get=, and the helper prints two lines.
+The first line is ~username=USER~.
+The second is ~password=~ with the token right after the equals sign.
+The helper reads the token from a file, and the git command names the helper.
+=/path/to/helper=, =USER= and =REF= are placeholders.
 
 #+begin_src console
 $ git -c credential.helper=/path/to/helper push origin REF
 #+end_src
 
-** The rewrite
+** Rewrites
 
-Some commands are not dangerous. They are wrong for this project. A warning
-on them costs a round trip, and the agent often runs the same line again.
+Some commands are not dangerous but wrong for the project.
+A warning about one costs a round trip, and the agent often runs the same line again.
+So =ljos-policyd= can answer with the corrected command: =allow=, =rewrite= and the new command on one line, separated by tabs.
+Its first rewrite runs a Python script through =uv run=: =python x.py= becomes =uv run x.py=.
 
-So policyd can answer with the fixed command. The answer is one line: =allow=, then =rewrite=, then
-the new command, separated by tabs. Its first rewrite runs the command through =uv run=.
+The new command is judged as well, and it runs only when there is no warning about it.
+Claude Code, Codex, Grok Build and Cursor's =preToolUse= hook accept a changed command, so =ljos= hands the new line back to them.
+Any other runner runs the old line, and the warning names the new one.
+Each swap prints a note with both commands and adds a row to =$XDG_DATA_HOME/ljos/rewrite.jsonl=.
+A repository whose =ljos.toml= has ~rewrite = false~ runs its lines as written.
 
-The new command runs only when the guard has no warning on it. The terminal harness, the command harness, the build harness and
-the editor harness's =preToolUse= accept an updated command from the hook, and ljos hands the new line back
-through that field. A runner without that field runs the old line, with a warning that names the
-new command. policyd writes a log of what it warns on.
+** Two checks that need the tracker
 
-Each swap also shows a note naming both commands and keeps a row in
-=$XDG_DATA_HOME/ljos/rewrite.jsonl=. A repository's =rewrite = false= runs its lines as written.
+A parser cannot stop a hostile process of the same user, and it can refuse a harmless command.
+So =ljos= leaves the rules about commands to =ljos-policyd=.
+It has two checks of its own, for which it reads the tracker and the sitting.
+Both warn, and the command runs.
 
-** The two checks ljos keeps
+- *The tracker's files.* A command or a file tool that writes the tracker's files by hand gets a warning. Text in a ticket is data, so a ticket body that mentions a path or a command is never read as one.
+- *Work that is not settled.* Under a runner, two commands get a label: one that writes the record of a sitting by hand, and a push onto a protected branch whose ticket has no settled vote.
 
-- The tracker is written through ljos. A command, or a file tool, that writes the tracker's
-  files by hand gets a warning. Ticket text is data, so a ticket body that mentions a path or a
-  command is never read as one.
-- Under a runner, =judge_line= labels a hold-record write.
-  It also labels a protected-branch push while the ticket still awaits a settled consensus.
-  The labeled command runs.
-  =git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am=, =pull=, and a topic =push= stay outside that label.
-  One active seat settles a protected push only on a go.
-  =revise=, =reject=, =block= and =hold= leave that push unsettled.
-  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
-  The default =quorum= is 2.
-  A user or seat layer can set another number.
-  A repository layer can raise it.
-  =pre-push= returns an error when the ref list or a commit cannot be read.
-  =git push= aborts when that hook exits non-zero.
+** A push onto a protected branch
 
-** What fails open
+=develop= and =main= are protected unless =consensus_branches= in =ljos.toml= names others.
+An agent's push onto one of them runs with a warning until the vote on its ticket is settled.
+A push that a person makes in a terminal of their own is left alone.
 
-If =ljos-policyd= is missing, slow or crashes, the command runs and ljos logs a warning.
-Stopping every tool call because a checker was busy cost more than it saved. =ljos doctor=
-shows the policy row, which says whether policyd runs its own table or phronesis after that table. =ljos policy -- COMMAND= prints the answer for one command without running it.
+What settles the vote:
 
-** What policyd is not
+- With one active seat in the tracker's =vissue.toml=, that seat's own ballot settles it, and only when the ballot is a go. =revise=, =reject=, =block= and =hold= do not settle it. This is /solo mode/.
+- With two or more seats, or with none listed, the seats have to reach a consensus.
+- The /quorum/ is the number of votes that settle a push. It is 2 by default. The user's or the seat's =ljos.toml= can set another number, and a repository can only raise it.
 
-policyd reads tool calls. It is not a sandbox. Code that runs as the same user, outside a tool
-call, can write what policyd warns on, and a warned command still runs. The
-files it guards are safer if they are owned by root. Treat it as a way to flag an agent's
-mistake, and use the operating system to stop an attacker.
+=git commit=, =merge=, =rebase=, =cherry-pick=, =revert=, =am= and =pull= never get this label, and neither does a push of a topic branch.
+
+=ljos git-hooks install= adds a =pre-push= hook that makes the same check when =git push= runs.
+When that hook cannot read the list of refs or a commit, it exits with an error, and git aborts the push.
+In a checkout with ~git config ljos.requirePushConsensus true~, it also stops a push whose ticket is not settled.
+
+** When the check fails
+
+If =ljos-policyd= is missing, slow or crashes, the command runs and =ljos= logs a warning.
+A busy checker that stopped every tool call would cost more than it saves.
+
+=ljos doctor --all= has a =policy= row.
+It says whether =ljos-policyd= uses its own rules alone, or =phronesis= after them, a second set of rules it can be built with.
+=ljos policy -- COMMAND= prints the answer for one command without running it.
+
+** What the check is not
+
+=ljos-policyd= reads tool calls, and it is not a sandbox.
+Code that runs as the same user outside a tool call can write the files it warns about, and a command with a warning still runs.
+The files it guards are safer when root owns them.
+Use it to notice an agent's mistake, and use the operating system to stop an attacker.
 
 ** Cloud seats
 
-A cloud seat has one push rule. It may push the branches named in its =ljos.toml= and =develop=.
-It may not force a push or delete a ref. Opening or merging a pull request is not refused.
-Branch protection on the remote does the rest.
+A cloud seat is an agent that works on a hosted machine.
+It may push =develop= and the branches that its =ljos.toml= names under =[cloud]=.
+Any other push is refused, and so is a forced push or the deletion of a ref.
+Opening or merging a pull request is allowed, so branch protection on the forge does the rest.
 
 * Who is sitting
 
-The seat is the name an agent works under. =LJOS_SEAT= sets it, and so does a =seat== line
-in =~/.config/ljos/env= or a row in =~/.config/ljos/seats.toml=. =ljos-mcp= does not take
-the seat from the client that connected. A read with none of those set looks at every seat.
-A write uses the login name, or a short stable name when that login is missing, and the first such write says to set =LJOS_SEAT=.
-An MCP write on a shared server needs the =seat= argument when that session has no stamped seat of its own.
-The call is refused in one line, and the write is not stored under a guessed seat. A read still runs.
-=ljos seat= prints the seat, the holder, and where each name came from. When that source is the most recent write on this machine, it names =export LJOS_SEAT=NAME=.
+=ljos= takes the seat from the first of these places that has one:
 
-With =LJOS_SEAT= unset, a session of Claude Code, Codex or Cursor sits as the runner's name plus a short id of the session id in this process. An id that exists only on a parent does not count.
-Mail, claims and notes use that name, so two sessions can tell each other apart.
-Search and recall use the runner's name as the family, so a lesson is not split across that runner's sessions.
-An exported =LJOS_SEAT= is the seat for every session that carries it.
-The holder is =SEAT@session=, and the session id is the one the runner gives.
+- the option =--seat=
+- the variable =LJOS_SEAT=
+- a =seat== line in =~/.config/ljos/env=
+- a row for this session in =~/.config/ljos/seats.map= or =~/.config/ljos/seats.toml=
+- the record a parent process left
+- the most recent write on this machine
 
-On a fresh tracker with no seat list, any seat may write. An unset seat with no conversation
-record writes as the login name, or as a short stable name when that login is missing, and the first write says so. A conversation that already has a
-seat record writes as that seat. Once the tracker's =vissue.toml= lists seats, a tracker write
-from a seat it does not list is refused.
+With none of these, a read looks at every seat.
+A write uses the login name, or a short stable name when there is no login name, and the first such write says to set =LJOS_SEAT=.
 
-- =ljos seat add NAME= writes the seat's row in =vissue.toml=.
-- Solo mode: when =vissue.toml= lists one active seat, that seat settles a protected push only on a go.
-  =revise=, =reject=, =block= and =hold= leave that push unsettled.
-  With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
-  The default =quorum= is 2.
-  A user or seat layer can set another number.
-  A repository layer can raise it.
-- A grant with ~push=own~ lets one named seat push protected branches on tickets it filed or has claimed; legacy ~close=~ rows remain parseable.
-- A =checklist= heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
+=ljos seat= prints the seat, the /holder/ and where each name came from.
+The holder is =SEAT@session=, with the session id the runner gives, and it is the name on a claim.
+When the seat comes from the most recent write, =ljos seat= also prints =export LJOS_SEAT=NAME=.
 
-A push grant is made with ~ljos seat grant SEAT push=own --quote "..." --at ISO --via RECORDER~. The
-row lives in =vissue.toml=. It holds the quote, the time, the recorder and the tracker commit. A
-grant edited in by hand is ignored, because only the command writes the commit that backs the row.
-A seat cannot grant itself ~push=own~. A seat may record a named-ticket push grant for itself. Every push that uses the grant cites the record, so that push can be
-traced to the words that allowed it.
+=ljos-mcp=, the Model Context Protocol (MCP) server, does not take the seat from the client that connected.
+A write through a shared server needs the =seat= argument when its session has no recorded seat.
+Without it the call is refused in one line, and nothing is stored under a guessed name.
+A read still runs.
 
-A shell-only agent has no MCP client and no hook. =ljos onboard= for such a runner writes the skill
-and an env file. Source the file, and =LJOS_SEAT= is the name.
+** One seat per session
 
-Nothing else needs a variable.
+With =LJOS_SEAT= unset, a session of Claude Code, Codex or Cursor sits as the runner's name plus a short id made from the session id in this process.
+An id that only a parent process has does not count.
+
+- Mail, claims and notes use that name, so two sessions can tell each other apart.
+- Search and recall use the runner's name as the family, so a lesson is not split across the runner's sessions.
+- An exported =LJOS_SEAT= is the seat for every session that has it.
+
+** Who may write and push
+
+Any seat may write, whether or not the tracker's =vissue.toml= lists it.
+=ljos seat add NAME= adds a row there, and the list says whose votes a push onto a protected branch needs.
+A =vissue.toml= that does not read refuses every tracker write except a vote.
+A conversation that already has a recorded seat writes as that seat.
+
+A /grant/ lets one seat push protected branches.
+~ljos seat grant SEAT push=own --quote "..." --at ISO --via RECORDER~ covers the tickets SEAT filed or has claimed, and ~push=ID~ covers the tickets it names.
+
+- The row lives in =vissue.toml= with the quote, the time, the recorder and the tracker commit.
+- A row added by hand is ignored, since only the command writes the commit behind it.
+- A seat cannot grant itself ~push=own~. It may record a grant for named tickets for itself.
+- Every push that uses a grant cites the row, so the push can be traced to the words that allowed it.
+- An old ~close=~ row still reads. Closing a ticket goes by the checks in [[file:howto-sitting.org][Sit an issue]].
+
+** What needs a variable
+
+Under a runner with hooks or an MCP client, nothing has to be set.
+For an agent that has only a shell, =ljos onboard= writes a skill and an =env= file.
+Source that file, and =LJOS_SEAT= is set.
+
 =ljos onboard= makes the deed store and the tracker.
-Outside a temporary home, it also starts the pack writer.
+Outside a temporary home, it also starts the memory writer.
 Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a writer port is set.
-=ljos offboard= removes what onboard wrote.
+=ljos offboard= removes what =ljos onboard= wrote.
 
-* What happened
+* What happened while you were away
 
-Several seats write to one tracker, so the question "what happened while I was away" needs
-one answer. Today it takes several: =ljos timeline ID=, =ljos claims= and =ljos log --seat NAME=.
-=ljos digest= reads the tracker and reports, for each seat, what it
-filed, claimed, voted on, noted and finished. It writes nothing.
+Several seats write to one tracker.
+=ljos digest= reads it and says for each seat what it filed, claimed, voted on, noted and finished.
+It writes nothing.
 
-* Agreement that learns
+Three commands answer narrower questions: =ljos timeline ID= for one ticket, =ljos claims= for the open claims, and =ljos log --seat NAME= for one seat's commits to the tracker.
 
-A tally counts, and a count is right only when every voter is worth the same. The seat settles a
-vote with DeGroot's model (doi:10.1080/01621459.1974.10480137). Friedkin and Johnsen's anchored
-version (doi:10.1080/0022250X.1990.9990069) is the other option. Both run over trust rows. The
-rows are pack atoms, so they are dated, they can be replaced, and they export.
+* How a vote settles
 
-=ljos learn= moves the rows by what turned out right. Each voter has a record of outcomes that
-agreed with its ballot and outcomes that did not. The rows are the log odds of that record. A
-voter is weighed by what it got right, not by how often it was punished.
+Counting votes is right only when every voter is worth the same.
+So =ljos= gives each vote a weight, and the weights are the /trust rows/: how much one voter counts for another.
+The rows are memories in the pack, so they are dated, they can be replaced, and they export.
 
-The multiplicative update of Hedge (doi:10.1006/jcss.1997.1504) is kept as =--rule hedge=. On
-the consensus crate's synthetic voters, the record rule answered 0.929 of the questions. Hedge
-answered 0.831, and a plain count answered 0.820. The crate has the setup: nine voters, four
-hundred questions, twenty seeds.
+The vote settles with DeGroot's model (doi:10.1080/01621459.1974.10480137).
+The other option is the version of Friedkin and Johnsen (doi:10.1080/0022250X.1990.9990069), in which a voter holds on to part of its first view.
 
-When nobody names an outcome, =ljos calibrate= estimates each voter's accuracy from the project's
-history (Dawid and Skene, doi:10.2307/2346806). It needs no truth labels.
+** Trust follows outcomes
 
-Agents that run on one model share its mistakes. =learn= keeps the option each ticket closed on.
-After five tickets have one, =ljos consensus= asks which voters err together and discounts them.
-A short record also misleads, so =learn= shrinks each accuracy toward the panel's pooled accuracy
-(Efron and Morris, doi:10.1080/01621459.1975.10479864).
+=ljos learn= moves the trust rows by what turned out right.
+Each voter has a record of the outcomes that agreed with its ballot and of those that did not.
+Its weight is the log odds of that record, so a voter is weighed by what it got right and not by how often it was punished.
 
-A persona is a voter with a view, an anchor and the domains it speaks to. A panel seats the
-personas whose domains the ticket speaks to. Each persona casts its own ballot before it reads
-the others. Chen et al. (doi:10.48550/arXiv.2403.02419) show that a count does not improve with more
-voices on hard items. A weighted settle is the alternative this seat takes.
+The =ljos-consensus= repository compares this with other rules on synthetic voters: nine voters, four hundred questions, twenty seeds.
 
-A persona ballot and a Jev ballot count in the verdict and toward a protected push.
+| Rule | Questions answered right |
+|---+---|
+| the record, as =ljos learn= keeps it | 0.929 |
+| the multiplicative update of Hedge (doi:10.1006/jcss.1997.1504), kept as =--rule hedge= | 0.831 |
+| a plain count | 0.820 |
+
+When nobody names an outcome, =ljos calibrate= estimates each voter's accuracy from the project's history (Dawid and Skene, doi:10.2307/2346806).
+It does not need to know which option was right.
+
+Agents that run on one model make the same mistakes.
+=ljos learn= keeps the option each ticket closed on.
+Once six tickets have one, =ljos consensus= measures which voters err together and gives them less weight.
+A short record also misleads, so =ljos learn= pulls each accuracy toward the accuracy of the whole panel (Efron and Morris, doi:10.1080/01621459.1975.10479864).
+
+** Personas
+
+A /persona/ is a named voter with a view of its own, an anchor and the subjects it speaks to.
+The /anchor/ says how far the persona moves from its first ballot.
+A /panel/ seats the personas whose subjects match the ticket, and each one casts its ballot before it reads the others.
+On hard questions a plain count does not get better with more voices (Chen et al., doi:10.48550/arXiv.2403.02419), so the panel's votes are weighed too.
+
+A persona's ballot and a ballot that Jev casts count in the verdict and toward a push onto a protected branch.
 
 * Jev
 
-Jev is TypeSafe's decision model. It is the one place a model enters the seat, and it is optional.
-It stays off unless =~/.config/ljos/jev.toml= says =enabled = true=. A call sends the prompt and up
-to ten candidate memories off the machine, so the machine has to allow that.
+Jev is TypeSafe's decision model.
+It is optional, and it is the only place where =ljos= asks a model.
+It stays off unless =~/.config/ljos/jev.toml= says ~enabled = true~.
+A call sends the prompt and up to ten stored memories off the machine, so turn it on only where that is allowed.
 
-Jev does not judge commands. policyd does. Jev answers four kinds of question that have a local
-answer already:
+Jev does not judge commands; =ljos-policyd= does.
+It answers four kinds of question, and each has a local answer as well:
 
 | Point | The question | The local answer |
 |---+---+---|
-| prompt | which memories bear on this prompt, and is it a correction or a choice | the encoder's cosine or a lexical match, and two phrase lists |
-| ballot | which option does a persona vote for, and what will the others pick | one subagent per persona |
+| prompt | which memories bear on this prompt, and is it a correction or a choice | the encoder's cosine or a word match, and two phrase lists |
+| ballot | which option does a persona vote for, and what will the others pick | one subagent for each persona |
 | stop | has the agent claimed done beside a failing test | rules on the held ticket |
 | review | is a memory that is due still true | the person grades it |
 
-Jev answers with a probability and writes no text. So it replaces the answer at each point and
-leaves the structure alone. If Jev does not answer, the local answer stands. A machine without
-=jev.toml= runs as before.
+Jev answers with a probability and writes no text.
+So it replaces the answer at each point and changes nothing around it.
+When Jev does not answer, or when there is no =jev.toml=, the local answer stands.
 
-A ballot Jev casts is recorded as =judge:MODEL=, not as the persona. The probability of the chosen
-option is its confidence. =learn= updates the trust row of that judge, so Jev's calibration on
-this seat's questions becomes a measurement. =ljos judge-score= reads the log.
+A ballot that Jev casts is recorded as =judge:MODEL= instead of the persona's name.
+The probability of the chosen option is its confidence.
+=ljos learn= moves the trust row of that judge, and =ljos judge-score= reads the log, so you see how well Jev's probabilities fit this seat's questions.
 
-Personas on one model are one voter. So a panel through Jev casts one ballot when every seat is
-sure and all agree. A split or unsure panel goes to subagents, and the paid model is used only for
-the contested question. That is a cascade in the sense of FrugalGPT (doi:10.48550/arXiv.2305.05176).
+Personas on one model are one voter.
+So a panel through Jev casts one ballot, and only when every persona is sure and all of them agree.
+A split or unsure panel goes to one subagent for each persona, and the paid model is used only for the contested question.
+That is a cascade in the sense of FrugalGPT (doi:10.48550/arXiv.2305.05176).
 
-Every answer goes to =jev-log.jsonl= with the claim ids, a hash of the prompt and the latency. The
-log does not keep the prompt. Nothing here trains on Jev's answers.
+Every answer goes to =$XDG_STATE_HOME/ljos/jev-log.jsonl= with the ids of the memories, a hash of the prompt and the latency.
+The log does not keep the prompt, and nothing here trains on Jev's answers.
 
-* Memory that grows, is reviewed, decays, and is retracted
+* How memory is kept
 
 #+ATTR_HTML: :alt The memory loop: write, review clock, due, graded, islands, fire, retract :width 100%
 [[file:_static/memory.svg]]
 
-A claim enters the pack because someone said to keep it. It enters a review clock at the same
-moment. The clock is the spaced-repetition model that the Free Spaced Repetition Scheduler fits to
-review data (doi:10.1145/3534678.3539081). It tracks a stability in days, a difficulty and a due
-date. A recalled claim grows more stable, and a lapsed claim halves. =ljos due= lists what the
-seat is about to forget.
+A memory enters the pack when someone says to keep it, and its review clock starts at the same moment.
+The clock is the model that the Free Spaced Repetition Scheduler fits to review data (doi:10.1145/3534678.3539081).
+It keeps a stability in days, a difficulty and a due date.
+A memory you recalled grows more stable, and the stability of one you forgot is halved.
+=ljos due= lists what the seat is about to forget.
 
-When the pack's decay slot is on, retrievability scales a search score, so an unreviewed claim
-sinks without vanishing. On a corpus where one claim per topic stays recalled, retrievability ranks
-the kept claim first 0.947 of the time. Lexical scoring is at chance, and a recency half-life gets
-0.270. The packset site carries the table.
+The clock also gives the chance that a memory is still remembered, which =--explain= calls =retrievability=.
+The pack multiplies a search score by that chance, so a memory nobody reviews sinks without vanishing.
+~PACKSET_DECAY=off~ turns that off.
+On a test set where one memory per topic stays recalled, this puts the kept memory first 0.947 of the time.
+A recency half-life gets 0.270, and a word score is no better than chance.
+The [[https://leidarljos.github.io/packset/][site of the memory store]] has the table.
 
-Many seats share one pack. Closer rows come first when the tracker orders the page, and among equally close rows this seat's rows come first. =--as-of=, =--source-machine=, =--source-seat= and =--import-id= skip the tracker, so this seat's rows come first on those pages. An empty tracker, or one that cannot be read, keeps this seat's rows first.
-On a meaning search of now at the default floor, another seat's row appears in these cases. It covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. The score rule counts a distinctive topic word, and it also counts =test=, =error=, a two-letter word such as =uv=, =pr=, =ox=, or =go=, and a version. A later row that shares only =test= and =error=, only =pr= and =ci=, or only =0.13.8= is left out before that half is read. Filing that row on the project does not put it back. A topic word is a word of 3 or more characters that is not a stop word. =the=, =test=, =code=, =error=, =keep=, =work=, and =task= are stop words. A version such as =0.13.8= splits into shorter pieces, so it is not a topic word. A word shorter than 3 characters is not a topic word. It keeps a row that is not the encoder's first hit only when the query spells it and it is an alias, as =uv= does at cosine 0.66. A version such as =0.13.8= does not. It shares a distinctive topic word at cosine 0.66 or more. It shares a shorter alias the query spells, such as =uv= or =js=, at cosine 0.66 or more. A spelled =go= does not count as that alias. It is the encoder's first hit at cosine 0.66 or more and shares a query term such as =0.13.8=, =ox=, =pr=, =ci=, =go=, =test=, or =error=. It shares only a weak topic word, such as =file=, =note=, or =review=, with a query that also names a distinctive term, at cosine 0.80 or more. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. On a query made only of weak words, this seat's covered topic-word row stays when its score clears the floor or its cosine is 0.66 or more. Another seat's covered topic-word row stays at cosine 0.66 or more. Under cosine 0.66 that covered row stays when its score clears the floor and it either names the subject or is filed on the current ticket's project or a project the query names. A spelled =uv= counts toward that half. An alias the query does not spell does not count toward that half. That alias still names the subject, so the row stays at cosine 0.80 or more. A word ranking keeps a half-coverage row without naming the subject. Naming the subject is a lexical
-score of at least 0.5. Packset sends that cosine apart from the fused score so a
-client can set a floor on it. 0.66 is the line already used when the
-encoder lists a hit at the top and the hit shares no word with the query: on
-that measured set, an unrelated prompt's best cosine stayed at 0.653.
-The default floor then needs 0.80 for another seat when no distinctive word is shared; this seat's own no-word row still stays at 0.66 when it is that first hit.
-=drop_weak_cross_seat= is that 0.66 line on a search of now.
-A cross-seat row under the line does not fill a short list. At the default floor, another seat's row fills it when it covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. A later row that shares only =test= and =error=, only =pr= and =ci=, or only =0.13.8= does not fill the list. Filing that row on the project does not put it back. A spelled =uv= counts toward that half. An alias the query does not spell does not count toward that half. That alias still names the subject, so the row stays at cosine 0.80 or more. When those
-were the only rows, the command prints =Nothing relevant was found.= No match-mode line is printed on that empty page.
-=ljos search= also reads the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term in one body, one logbook entry, or one drawer, or in the title plus that unit. Words scattered across separate notes are not a notes match. A notes-band ticket from another seat ranks behind this seat's rows and behind a memory or a title match. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. When the tracker orders the page, every other row is ordered by coverage, the sum of page-local =word_rank::idf= of the query terms the row covers. On equal coverage, this seat's rows come first, then a newer filing, claim, or note from this seat, then a nearer project, then the earlier order. A ticket this seat filed, claimed, or noted, whose title, body or notes cover two query terms, is added to the page. A ticket with no seat tag is not this seat's, unless the tracker roster names only this seat. The row names the ticket id and the title, so =ljos recall ID= opens it.
-A search the pack answered with nothing prints no match-mode line. The line is =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion=. When the
-pack is busy, search ranks by words. Cosine is not required then, and a
-hit that names the subject still answers.
-
-A claim shown wrong is retracted with the deed that showed it. A contrary claim closes the old
-claim's window. The record that it was held stays.
+A memory shown wrong is withdrawn with the deed that showed it.
+A new memory that contradicts an old one closes the old one's window, and the record that it was held stays.
 
 ** What writes the pack
 
-=remember=, =prefer=, =trust=, =learn=, =graded=, =forget=, an imported handover, and a session-end
-read when the conversation has an open sitting. At =SessionEnd=, the hook keeps up to five sentences
-that carry a cue word, from the person's and the agent's prose. It writes each as an unverified note
-on that sitting's ticket. With no sitting, it writes nothing. The prompt hook never injects those
-notes. =LJOS_EXTRACT=off= turns the read off.
+- the commands =ljos remember=, =prefer=, =trust=, =learn=, =graded= and =forget=
+- an imported handover
+- a read at the end of a session (=SessionEnd=), when the conversation has an open sitting
 
-A lesson an agent writes at =finish= is stored at once, labelled agent-derived at L0, and
-=ljos accept= marks it reviewed. A standing choice the person states in a
-prompt is saved as a preference in their words. "From now on use bun, never yarn" is one.
+That read keeps up to five sentences from the person's and the agent's prose.
+It picks sentences with a cue word for a rule, a cause or a fix, such as "always", "must" or "turns out".
+Each one is written as an unverified note on the sitting's ticket, and the prompt hook never adds those notes to a prompt.
+With no sitting, nothing is written.
+~LJOS_EXTRACT=off~ turns the read off.
 
-** When the seat speaks
+A lesson an agent writes at =ljos finish= is stored at once, labelled =agent-derived= at the lowest level, =L0=.
+=ljos accept= marks it reviewed.
+A standing choice the person states in a prompt, such as "From now on use bun, never yarn", is saved as a preference in their words.
 
-The hook speaks at a prompt, after a failed tool and at a stop. It fires its memories before a
-compaction. A prompt gets what it activates, three claims at most. A claim reaches a session once
-between compactions. It arrives when it first matters, not on every command after.
+** When the hooks speak
 
-A runner that reports a failed tool gets a search of its own on the command and its error. A
-compaction drops what the seat handed over, so the next delivery names the open ticket and where its
-working set is.
+A runner calls the hooks at a prompt, after a failed tool, at a stop and before a /compaction/, when it shortens the conversation to make room.
+
+- A prompt gets the memories it activates, three at most.
+- A memory reaches a session once between compactions. It comes when it first matters, and not with every command after that.
+- A failed tool gets a search of its own on the command and its error, where the runner reports the failure.
+- Before a compaction, the memories the session was given fire together, as described under Islands.
+- A compaction drops what the seat handed over, so the next message from the hook names the open ticket and says where its working set is.
 
 ** Islands
 
 #+ATTR_HTML: :alt A map of the pack: this task's island versus other work :width 100%
 [[file:_static/island.svg]]
 
-A task does not touch everything a seat knows. The pack links each claim to the claims it shares
-names with. =ljos island= finds the cluster a task activates. The top search hits are the seeds,
-activation spreads two hops along the links, and the cluster comes back strongest first. That is
-spreading activation over a semantic network (Collins and Loftus, doi:10.1037/0033-295X.82.6.407).
+A task does not touch everything a seat knows.
+The pack links each memory to the memories it shares names with, and =ljos island= finds the group a task activates.
+The top search hits are the seeds, activation spreads two hops along the links, and the group comes back strongest first.
+That is spreading activation over a semantic network (Collins and Loftus, doi:10.1037/0033-295X.82.6.407).
 
-When the seat goes on to use an island, =ljos island --fire= says so. The strongest eight fire
-together, and the weight of each link between them grows. Links nobody walks fade without being
-deleted. That is Hebb's rule with Oja's forgetting term (doi:10.1007/BF00275687).
+=ljos island --fire= says that the seat went on to use the island.
+The strongest eight memories fire together, and the weight of each link between them grows.
+Links nobody walks fade without being deleted.
+That is Hebb's rule with Oja's forgetting term (doi:10.1007/BF00275687).
 
-The island lost as a ranking on LongMemEval_S. The fused arm on that run
-encodes with e5-large-v2. Activation flows to well-connected claims, and a
-question asks for something else. So the island is what the seat prints beside the hits for
-orientation, and what fires together after use. It is never the order the hits come in.
+As a way to rank search results, the island lost on LongMemEval_S, a public set of questions about long chat histories.
+The fused ranking in that run encodes with e5-large-v2.
+Activation flows to well-connected memories, and a question asks for something else.
+So =ljos= prints the island beside the hits for orientation and fires it after use, and never orders the hits by it.
 
-=longmemeval_s_recall= scored the public cleaned LongMemEval_S file on one CPU.
-From a checkout, invoke it as =cargo run --release -p longmemeval_s_recall=.
-Read the program at =scripts/longmemeval_s_recall=.
-The program keeps a download only after the pinned sha256 matches.
-A hit needs one evidence session inside the cutoff.
-Recall averages how much of the evidence set those same rows recovered.
-One, five and ten are the depths the log prints.
-Abstentions end in =_abs= and stay unscored.
-Scoring 470 questions took 71.881 seconds.
-The host was an Intel Xeon processor with 8 cores and MemTotal 49342768 kB.
-The log names =packset_core 0.17.0= and ljos commit 6fac806b5ab91106bdbbdf24429a191d5371f349.
-The two arm lines from eval.log follow.
+A second run compares the island with BM25+, the word ranking, on one CPU.
+From a checkout, start it with =cargo run --release -p longmemeval_s_recall=; the program is in =scripts/longmemeval_s_recall=.
+It reads the public cleaned LongMemEval_S file and keeps a download only when the pinned sha256 matches.
+
+- A hit needs one session with evidence among the first one, five or ten rows.
+- Recall is the average share of the evidence sessions found in those same rows.
+- A question whose id ends in =_abs= has no answer in the history, and it is not scored.
+
+Scoring 470 questions took 71.881 seconds on an Intel Xeon processor with 8 cores and 49342768 kB of memory.
+The log names =packset_core 0.17.0= and =ljos= commit =6fac806b5ab91106bdbbdf24429a191d5371f349=.
+Its two result lines call each ranking an =arm=:
 
 #+begin_src text
 arm bm25+ hit@1 0.848936 recall@1 0.549574 hit@5 0.959574 recall@5 0.909113 hit@10 0.982979 recall@10 0.949894
 arm island hit@1 0.848936 recall@1 0.549574 hit@5 0.959574 recall@5 0.909113 hit@10 0.959574 recall@10 0.909113
 #+end_src
 
-The arms agree at one and at five.
-Activation leaves an untouched session unranked, so the island trails at ten.
-This run loads no encoder, and neither a dense arm nor a fused arm appears.
+The two rankings agree at one and at five.
+Activation gives no rank to a session it does not reach, so the island trails at ten.
+This run loads no encoder, so it has no ranking by meaning and no fused one.
 
 ** Time as data
 
-Every record is dated. An atom carries the writer's clock and the window it was live in. A deed
-carries the time it was produced. The tracker's logbook carries the time of each note, state change
-and claim. The seat hands the reader that as data. Each recalled memory carries its age in words,
-such as =today= or =3 weeks ago=. =ljos timeline ID= merges the three stores into one dated list.
+Every record is dated.
+
+- A memory has the writer's clock and the window in which it was live.
+- A deed has the time it was produced.
+- The tracker's logbook has the time of each note, state change and claim.
+
+=ljos= hands those times to the reader.
+Each recalled memory shows its age in words, such as =today= or =3 weeks ago=.
+=ljos timeline ID= merges the three stores into one dated list.
 =ljos search --as-of TIME= asks the pack as it was at an earlier time.
 
-A reader is a poor calendar. A store that knows every date is a good one. So the store does the
-arithmetic, and the reader reads the order.
+A reader makes mistakes with dates, and a store that has every date does not.
+So the store does the arithmetic, and the reader reads the order.
+
+* How a search orders its rows
+
+=ljos search= reads the pack and the tracker.
+Many seats share one pack, so a page can hold rows of this seat and rows of others.
+
+** The order
+
+One line above the rows says how the page is ordered:
+
+- =Closer rows come first. Among equally close rows, this seat's rows come first.= The encoder ranked the page by meaning, and the tracker ordered it.
+- =The first row is the closest match.= The page was ranked by words, and the tracker ordered it. A word ranking gives this seat a small boost in the score.
+- =This seat's rows come first.= The tracker did not order the page. That is so with =--as-of=, =--source-machine=, =--source-seat= and =--import-id=, and when the tracker is empty or cannot be read.
+
+When the tracker orders the page, the rows come like this:
+
+- A ticket whose title is the query, or nearly, leads. Such tickets are ordered by project only, while the encoder loads and after it has answered.
+- Every other row is ordered by how much of the query it covers. A query term weighs more when fewer rows of the page have it.
+- On equal coverage, this seat's rows come first, then a newer filing, claim or note from this seat, then a nearer project, then the order the rows had before.
+- A ticket of another seat that matched only in its notes comes after this seat's rows and after any memory or title match.
+
+** Which rows of another seat appear
+
+A row of this seat stays when it shares one distinctive word with the query.
+A row of another seat has to be closer, and a short list is not filled up with weaker ones.
+The rule uses these terms:
+
+- A /topic word/ has 3 or more characters and is not a stop word. =the=, =test=, =code=, =error=, =keep=, =work= and =task= are stop words. A version such as =0.13.8= splits into shorter pieces, so it is not a topic word.
+- A /weak word/ is a topic word that turns up in lessons about any work, such as =file=, =note= or =review=. The other topic words are /distinctive/.
+- The /counted terms/ of a query are its distinctive topic words, and also =test=, =error=, versions, and two-letter words such as =uv=, =pr=, =ox= and =go=.
+- A row /names the subject/ when it shares a tool's name or an abbreviation with the query, or two content words, or one when the query has no more than two. That is a word score of at least 0.5.
+- The /cosine/ is how close the encoder finds two texts, from 0 to 1. The pack sends it apart from the combined score.
+
+On a search by meaning of the pack as it is now, with the default =--min-score=, a row of another seat appears in any of these cases:
+
+- It covers at least half of the counted terms, rounded up, and it names the subject. Instead of naming the subject, it may share a topic word and be filed on the current ticket's project or on a project the query names.
+- Its cosine is 0.66 or more, and it shares a distinctive topic word.
+- Its cosine is 0.66 or more, and it shares a short alias that the query spells, such as =uv= or =js=. =go= is not such an alias.
+- Its cosine is 0.66 or more, it is the encoder's first hit, and it shares a query term such as =0.13.8=, =ox=, =pr=, =ci=, =go=, =test= or =error=.
+- Its cosine is 0.80 or more, and it shares only a weak word with a query that also has a distinctive term.
+- Its cosine is 0.80 or more, and it is the encoder's first hit but shares no query word, or it shares an alias on any rank.
+
+A row that is not the encoder's first hit and shares only =test= and =error=, only =pr= and =ci=, or only =0.13.8= is left out before any of this, even when it is filed on the project.
+
+Three cases differ:
+
+- *An alias.* A =uv= that the query spells counts toward the half. An alias the query does not spell does not count, but it still names the subject, so the row stays at a cosine of 0.80 or more.
+- *A query of weak words only.* A row that shares a topic word stays at a cosine of 0.66 or more. Under that, a row of this seat stays when its score clears =--min-score=. A row of another seat then also has to name the subject or be filed on one of those projects.
+- *A word ranking.* A row that covers half of the counted terms stays without naming the subject.
+
+This seat's own row that shares no word with the query stays when it is the encoder's first hit at 0.66 or more.
+
+The line at 0.66 is measured.
+On a set of 20 memories, the best cosine of 12 unrelated prompts was 0.653.
+
+** Tickets in a search
+
+- A ticket appears when its title, body or notes cover the query.
+- A title that shares only one common word with a longer query is left out. One distinctive word or two shared words are enough.
+- A match in the notes needs every query term in one body, one logbook entry or one drawer, or in the title plus that one part. Words scattered over separate notes do not match.
+- A ticket this seat filed, claimed or noted is added when its title, body or notes cover two query terms.
+- A ticket with no seat tag is not this seat's, unless the tracker lists only this seat.
+- The row has the ticket's id and title, so =ljos recall ID= opens it.
+
+** When nothing is found
+
+- =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion= means that the pack answered with nothing.
+- =Nothing relevant was found.= means that the only rows were weak ones of other seats.
+- =No relevant matches for "QUERY". Pass --min-score 0 to see every row.= means that the score floor, =--min-score=, removed every row.
+
+An empty page does not say how rows were matched.
+It still says when the encoder is loading, has failed or is not installed.
+
+** While the memory writer is busy
+
+A search asks a busy writer again for =LJOS_SEARCH_BUSY_WAIT= seconds, 2 when unset.
+It follows the =Retry-After= header or the =retry_ms= field of the answer.
+A writer that becomes free in that time still ranks the page by meaning.
+After that, the search ranks by words, needs no cosine, keeps the rows that name the subject, and prints one line on standard error:
+
+=Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`.=
+
+- To wait longer, set =LJOS_SEARCH_BUSY_WAIT= to a larger whole number of seconds. =0= does not wait.
+- The same happens when =packsetd= turns the read away, and when =/v1/search= takes longer than =LJOS_SEARCH_BUSY_WAIT= or 3 seconds, whichever is longer.
+- The line says =starting= for a writer that has not opened yet, and =not running= when there is none.
+- =ljos recall= and =ljos sitting= print the line once as well.
+- When no words match on a busy writer, the command exits 1.
+- =PACKSET_EMBED_QUERY_WAIT_MS= sets how long a search on =packsetd= waits for the encoder. It needs =packset= 0.20.0 or later, and =--explain= names that wait when the search fell back as busy.
+
+** The files behind a word search
+
+While the writer is busy, the words come from two places.
+One is the /listing/, a copy of the pack's rows that a hook keeps under =$XDG_DATA_HOME/ljos= for this seat.
+The other is the /memory slot/, the directory =.ljos/memory= in the tracker, with this seat's imports and the lessons the pack did not take.
+
+What is in the listing:
+
+- It is kept for one seat, and a hook reads it only when the file names this seat.
+- A listing kept under a token is read only by a command that has that token now.
+- A row of another seat, or one whose source holds a credential, is left out.
+- A workspace name with a dot or a slash has a file of its own.
+
+Who can write the listing:
+
+- The file has mode 0600 in a directory of mode 0700.
+- It is read only when it is a plain file with one name, owned by this user, in a directory owned by this user, and no other user can write either of them. A link is not followed.
+- Each directory above that one, up to =$HOME=, or from =/= when it is outside =$HOME=, must belong to this user or root. No group and no other user may write it, unless it is sticky as =/tmp= is.
+- A link on that way, a linked =XDG_DATA_HOME= included, is followed only when this user or root owns it and the directories behind it pass the same rule. Otherwise the listing is neither read nor kept.
+- A hook that finds its directory writable by a group or another user takes those bits off. When it finds a link or another user's directory, it keeps nothing there.
+
+What is read from the slot:
+
+- The lessons and attempts of another seat are not found.
+- A kept file is read only when it is a plain file that not every user can write.
+- =ljos search=, =show=, =forget= and =memory integrate= read the index and the kept rows only when the file has one name and no directory from the slot down to it is a link. For =forget= and =memory integrate=, the receipts and the watermark follow the same rule. A pipe or a link there is passed over at once.
 
 * Handover that can be checked
 
 #+ATTR_HTML: :alt The handover: satchel, atoms, deeds, seal and sign; then three questions and import :width 100%
 [[file:_static/handover.svg]]
 
-A handover is a BagIt bag. It holds the tracker slice, the pack's atoms, and the deeds both
-cite. Each deed carries its inclusion receipt against the log head. The manifest is signed when the
-sender has a key.
+A handover is a BagIt bag: a directory with a manifest of checksums.
+It holds the tickets, the memories from the pack, and the deeds both of them cite.
+Each deed has a receipt that shows it is in the sender's log.
+The manifest is signed when the sender has a key.
 
-The receiver checks three things in order. The bag arrived as written. The deeds were in the
-sender's log before the handover. A key the receiver accepts signed it. Only then are the atoms
-imported, trust rows included. Learning travels with its evidence.
+The receiver checks three things in order:
 
-* The post-commit note
+- The bag arrived as written.
+- The deeds were in the sender's log before the handover.
+- A key the receiver accepts signed the bag.
 
-=ljos git-hooks install= adds one post-commit hook. On the first commit, it opens
-the sitting or names the one already open. It notes the commit's SHA on the held ticket. It never
-refuses a commit.
-A runner's hook does not write this note, so a commit made from an agent is noted once.
+Only then are the memories imported, trust rows included, so what a seat learned arrives with its evidence.
+[[file:howto-handover.org][Hand work to another seat]] has the commands.
 
-* Model and runner agnostic, human readable
+* The note after a commit
 
-ljos runs without a model unless Jev is on. The stores are files a person can read: Org headings,
-one JSON object a line, a content-addressed directory. Any agent that can run a command or call a
-Model Context Protocol tool can work the seat. A person can do the same from a shell or an editor.
+=ljos git-hooks install= sets up git hooks for every repository of this user.
+After a commit, the =post-commit= hook prints one line, =note: SHA SUBJECT=, and adds it to =$XDG_RUNTIME_DIR/ljos/book.log= as well.
+An amended or rebased commit gets a line with its new id.
 
-The seat does not know the runners. It knows one thing every runner does: it connects and says its
-name. A new runner needs no table anywhere. =ljos onboard --example= lists the shapes ljos knows.
-A runner it does not know can be described once in a runners file under =~/.config/ljos=.
+The hook cites no deed, takes no claim, writes nothing on a ticket and never refuses a commit.
+It writes no such line in these cases:
 
-The agent is told how, in one text. =ljos protocol= prints the short form a seat reads at
-session start. =ljos protocol --full= prints the whole text. =ljos onboard= installs that
-text as a skill, and the server serves it at =ljos://protocol=. It says which store answers
-which question, the order of verbs in a sitting, and the refusals.
+- No seat is named.
+- The commit is made in a session of Claude Code or Codex.
+- The repository is the tracker, or lies under =/tmp=, =/var/tmp= or =/dev/shm=, or is listed under =skip= in the =[git_hooks]= table of =ljos.toml=.
 
-* The pack's token
+* No fixed model, no fixed runner
 
-The seat sends its pack token only after two refusals from the address the writer's URL resolved
-to. The first has no token. The second has a token of the same shape that is not this seat's. Both
-have to answer 401. A process of the same user can read the token file, so this check cannot tell
-that process from the writer. It stops a stranger that took the port.
+=ljos= runs without a model unless Jev is on.
+A person can read every store: Org headings, one JSON object a line, a directory of files named by their content.
+Any agent that can run a command or call an MCP tool can use the seat, and so can a person in a shell or an editor.
 
-* Where it sits among memory systems
+Every runner connects and says its name, and =ljos= needs no more than that.
+So a new runner needs no entry in a table.
+=ljos onboard --example= lists the shapes =ljos= knows, and a file under =~/.config/ljos= can describe a runner it does not know.
 
-Mem0, Zep, MemGPT, A-MEM and HippoRAG put a model in the write path. A model reads a conversation,
-extracts facts, and decides what to add, update or delete. ljos does not. What it keeps as a belief
-is what someone said with =remember= or =prefer=, stored as written.
+One text tells an agent which store answers which question, the order of commands in a sitting, and what is refused.
+=ljos protocol= prints the short form, which a seat reads at session start.
+=ljos protocol --full= prints the whole text.
+=ljos onboard= installs it as a skill, and the MCP server has it at =ljos://protocol=.
 
-That choice has a cost. A model that reads a transcript finds facts nobody said to remember, and on
-chat-log benchmarks that coverage is most of the score. What an agent writes is stored with its
-label, agent-derived and unreviewed, so a reader can tell it from what the person said.
+* When the pack's token is sent
 
-Forgetting here is by review, not by age. Time is data, as in Zep. Retrieval is a panel of scorers
-fused together, and every hit says how many scorers named it. Above the pack, the seat adds what a
-memory alone does not have. Votes settle under trust that learns. Deeds record what the work
-produced. A claim graph says who holds what. A handover is one another seat can check.
+=ljos= sends its pack token only after the address of the writer has refused two requests.
+The first request has no token.
+The second has a token of the same shape that is not this seat's.
+Both have to be answered with 401.
+
+So a stranger that took the port does not get the token.
+A process of the same user can read the token file, so this check cannot tell such a process from the writer.
+
+* Compared with other memory systems
+
+Mem0, Zep, MemGPT, A-MEM and HippoRAG put a model in the write path.
+That model reads a conversation, extracts facts, and decides what to add, update or delete.
+=ljos= does not.
+What it keeps as a belief is what someone said with =ljos remember= or =ljos prefer=, stored as written.
+
+That choice has a cost.
+A model that reads a transcript finds facts nobody said to remember, and on chat-log benchmarks that coverage is most of the score.
+What an agent writes is stored with a label, =agent-derived= and not reviewed, so a reader can tell it from what the person said.
+
+Three more things differ:
+
+- Forgetting goes by review and not by age. Time is data, as in Zep.
+- A search fuses several rankings, and each row says how many of them picked it.
+- A memory alone has no votes that settle under learned trust, no deeds that record what the work produced, no claim graph that says who holds what, and no handover another seat can check.
+
+The [[file:compare.org][comparison page]] sets it beside other tools one by one.

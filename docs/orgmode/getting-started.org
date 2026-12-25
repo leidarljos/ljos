@@ -5,105 +5,65 @@
 A plan is how a seat opens a day's work: one parent, an ordered checklist, and the next unfinished item. This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. It describes ljos 1.4.0.
 # [[[end]]]
 
-Do the sections in order. They install ljos, store a lesson, search it, and open a day's work as a plan.
-The last section puts a second seat on a single ticket. The how-to guides cover one task each after that.
-Mem0 stores memory by running a model over what it ingests. The lesson below is stored as written.
-beads keeps a ticket queue in Dolt. The ticket below is an Org heading in a git repository.
+A /seat/ is the name one agent works under.
+A /ticket/ is one piece of work, written as a heading in an Org file inside a git repository.
+A /lesson/ is a sentence the seat should remember.
+
+Do the sections in order: each one uses what the one before it set up.
+The [[file:howto.org][how-to guides]] cover one task each after that.
 
 * Install
 
-Linux and macOS are supported. Windows works through Windows Subsystem for Linux (WSL) and is untested.
+Linux and macOS are supported.
+Windows works through Windows Subsystem for Linux (WSL) and is untested.
 
 #+begin_src console
 $ curl -fsSLO https://github.com/leidarljos/ljos/releases/latest/download/install.sh && sh install.sh
 $ export PATH="$HOME/.local/bin:$PATH"
 #+end_src
 
-The release is a complete install of ljos, the sibling tools and the encoder.
-The installer downloads the encoder model and onboards the coding runners it finds.
-Pass =--no-embed= to skip the encoder and its model download, or =--no-onboard= to register runners later.
-If you install Claude Code, Cursor or Codex afterwards, run =ljos onboard=.
-From a checkout, =sh scripts/install.sh --from-checkout= installs that checkout instead.
+The first command downloads the installer and runs it.
+To read the script first, open =scripts/install.sh= in this repository.
+The programs go to =~/.local/bin=, and the second command puts that directory on your =PATH=.
+
+| Program | What it is |
+|---+---|
+| =ljos= | the command this page uses; it calls the others |
+| =ljos-mcp= | the server that gives an agent the same commands as Model Context Protocol (MCP) tools |
+| =vissue=, =vissue-mcp= | the ticket tracker, and its MCP server |
+| =packset=, =packsetd=, =packset-mcp= | the memory store, called the /pack/: its command, the /memory writer/ that runs in the background, and its MCP server |
+| =deedar= | the store of signed records of finished work |
+| =claimdag= | the record of who is working on which ticket now |
+| =ljos-policyd= | the command check, which reads a shell command before an agent runs it |
+| =ljos-consensus= | the program that weighs the votes on a ticket |
+| =packset-embed= | the /encoder/, a local program that lets a search match by meaning |
+
+The installer does this:
+
+- It checks each download against its published SHA-256 sum. Where a platform has no release, it compiles the program with =cargo=.
+- It downloads the encoder's model.
+- It runs =ljos onboard= for each runner it finds. A /runner/ is the program an agent runs in, such as Claude Code, Codex or Cursor.
+
+These options change that:
+
+- =--no-embed= leaves out the encoder and its model. Search then matches words.
+- =--no-onboard= leaves the runners alone. Run =ljos onboard= later.
+- =--from-checkout= installs the checkout the script is in: =sh scripts/install.sh --from-checkout=.
 
 =ljos= with no arguments says what it is and which commands come first:
 
 # BEGIN ljos-sample first-screen
 # END ljos-sample first-screen
 
-The second sentence names the seat it would use and where that name came from. A read with no seat named uses every seat.
-A binary that is not the installed program prints the install line as well. =ljos help= lists the rest.
+The second sentence names the seat it would use and where that name came from.
+With no seat named, a read covers every seat.
+A copy of =ljos= that is not the installed one prints the install command as well.
+=ljos help= lists the rest.
 
-Shell completion is one line in the shell's startup file. =install.sh= prints that line and does not write the file.
+** Check the install
 
-#+begin_src console
-$ source <(ljos completions bash)
-#+end_src
-
-The same line with =zsh=, or =ljos completions fish | source= for fish, is what the script prints for those shells.
-PowerShell is =ljos completions powershell | Out-String | Invoke-Expression= in the profile.
-Elvish is =eval (ljos completions elvish)= in =rc.elv=.
-The command reference names the file each shell reads.
-
-The =install.sh= attached to the 0.41.1 release asked for =vissue-cli-<target>.tar.xz=. The 0.41.2 script fetches =vissue-v<version>-<target>.tar.gz=.
-The vissue release publishes =vissue-v<version>-<target>.tar.gz=.
-
-** When the install stops
-
-The script names the cause and the command that fixes it.
-
-- There is no network, or the release download fails. Check the connection and run =sh install.sh= again. A version you name is =sh install.sh --version VER=. Archives already on disk are =sh install.sh --asset-dir DIR=.
-- The OS or CPU is not Linux or macOS on x86_64 or aarch64. The script prints one line naming those systems and =cargo install --locked= for the seat programs. On Windows, run the script inside WSL.
-- =curl= or =wget=, =tar=, or =sha256sum= is missing. On macOS the checksum tool is =shasum=. The script names the missing tool. Install it and run =sh install.sh= again. Programs already unpacked are =sh install.sh --from-dir DIR=.
-- A checksum does not match, or the download stops early. The script stops, deletes the partial file, and says to run =sh install.sh= again.
-- The install directory is not writable.
-  The script names it and =sh install.sh --bin-dir DIR=.
-  An empty or blank =--bin-dir= is refused before a program is installed.
-  A colon or newline is refused because that directory becomes one =PATH= entry.
-  A relative directory is normalized before the script checks =PATH=.
-- The install directory is not on =PATH=.
-  The script prints the line for bash (=~/.bashrc=), zsh (=~/.zshrc=), dash (=~/.profile=) and fish (=~/.config/fish/config.fish=).
-  Each line uses the absolute install path and quotes it for that shell.
-  The script does not edit those files.
-  =--modify-path= writes =~/.profile= and =~/.bashrc=, and writes =~/.zshrc= only when that file already exists.
-  The Next line puts that directory on PATH and names the following command.
-  With =--no-onboard= that command is =ljos onboard=.
-  An install that already ran =ljos onboard= names =ljos doctor=.
-  The command guard and shell completion hints print one POSIX line, plus a fish line when fish needs different quoting.
-- An older =ljos= is earlier on =PATH=. The script names both binaries and prints the =export PATH= line that puts the new one first.
-- Running the script again over the same version says it reinstalled that version. An older install says it updated, and names both versions.
-- =--version VER= or =--pin REPO=VER= for a release that does not exist says so, names the releases page, and the command =sh install.sh --version VER= or =sh install.sh --pin REPO=VER=. A version the script itself names, when that release is not published and Rust is not installed, installs the latest release of that program and says so. With Rust installed, it builds that version from source.
-- A running =ljos-mcp= keeps the previous binary. Restart the assistant, or =kill= the pid the script prints, then run =ljos doctor=.
-
-=ljos onboard= with no coding tool installed says so.
-It still sets up the ticket tracker and deed store.
-Outside a temporary home, it also sets up the memory writer.
-Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a writer port is set.
-The line names that setup and =ljos doctor= as the next command.
-The deed row names its directory and says it is for signed records of finished work.
-Install an agent, then run =ljos onboard=.
-=ljos onboard --example= lists the tools.
-A pipe follows the same temporary-home rule, with the Model Context Protocol (MCP) entry as the only text on stdout and the setup lines on stderr.
-
-=ljos offboard= after a hand edit that it cannot undo names the file and leaves the ljos entry. Edit that file, delete the ljos entry, and run =ljos offboard= again.
-
-=ljos uninstall= while an assistant still points at ljos names that file. Edit it and delete the ljos entry. The programs are still removed. A stub named =ljos= answers a hook that a running session cached. Later, upgrade with =ljos upgrade=. It names a download that failed, a machine with no release archive, and a =ljos-mcp= that is still running the previous binary.
-
-The programs go to =~/.local/bin=. They are =ljos=, =ljos-mcp=, =packset=,
-=packsetd=, =packset-mcp=, =vissue=, =vissue-mcp=, =deedar=, =claimdag=, =ljos-policyd= and =ljos-consensus=.
-An assistant that starts =ljos mcp= lists its tools before any of those are running.
-No seat, no =PACKSET_HOME=, and no =packsetd= are required for that list.
-A search then says to install =packset= or to run =packset ensure=, as a tool error the model can read.
-The installer checks each download against its published SHA-256 sum.
-It builds from source with =cargo= where a platform has no release.
-=--no-embed= leaves out the encoder. Search then matches words, and a search prints =matched by words (encoder not installed)= and names the install command =ljos doctor= names when that command is a cargo one. When it would be a download run through a shell, the line points at the install page, https://leidarljos.github.io/ljos/getting-started.html#install, and at =ljos doctor= instead. An MCP server names that install step on its first such search and leaves it off later searches.
-
-Read the script before you run it. It is =scripts/install.sh= in this repository.
-It runs =ljos onboard= for each coding runner it finds.
-With none found, it still sets up the ticket tracker and deed store.
-Outside a temporary home, it also sets up the memory writer.
-Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a writer port is set.
-
-The tracker commits each change, so git needs an identity:
+The tracker commits each change, so git needs an identity.
+=ljos doctor= then says what is missing:
 
 #+begin_src console
 $ cd "$HOME"
@@ -117,19 +77,46 @@ ok	config	no ljos.toml key and no LJOS_ variable is set; defaults stand
 ljos needs action: 1 row needs action. Optional extras: `ljos doctor --all`.
 #+end_src
 
-Without those two commands, =ljos doctor= adds a =warn= row named =git identity= that names them, and a tracker write is refused with the same two commands.
-On a clean install with no seat named, that sample's one =warn= row is =seat source=, and the summary says 1 row needs action. The ready line, which names memory, the tracker and the command guard, appears only when no =warn= or =no= row is printed. The =encoder= row is =info= and is not part of that count.
-Run =ljos doctor= from your home directory. In a checkout that has =.ljos/gates.toml=, the config row names that file.
-With no seat named, a =seat source= row says no seat is set, that reads use every seat, and how to set =LJOS_SEAT=.
-When the encoder is not installed, an =encoder= row follows and names the install command this machine can run. That is =cargo binstall --locked packset-embed= when cargo-binstall is installed, =cargo install --locked packset-embed= when cargo is, and the release install line otherwise. The sample shows the cargo line.
-A writer with no encoder binary is not described as loading, even if an earlier availability value is still present.
-The =sitting-gate= row follows that. With no agent runner above the shell the word is =info=, and the person's commits, merges and pushes are not held.
-Under a runner the same row names the seat, the ticket it sits on, the branches the push check covers, =develop= and =main=, and the quorum.
-A fresh tracker has no seat list, so that quorum is 2. When =vissue.toml= lists one active seat, that seat decides the push only when its single ballot is a go; =revise=, =reject=, =block= and =hold= do not settle the push, so it warns and runs.
-A =warn= or =no= row names anything that still needs action. The summary counts those rows and does not call ljos ready while any remain. A ready line appears only when no row needs action. The config row is always printed. With nothing set it says the defaults apply. A missing =ljos.toml= is not a warning, because those defaults cover it. =ljos doctor --fix= writes that file when asked, and the file sets no keys. The next command is still =ljos remember=. Add =--all= to see every row.
-=ljos doctor --all= also prints the optional =git hooks= row. When =core.hooksPath= is unset, that row ends with =, so run `ljos git-hooks install`.= It stays outside the short report and its action-row count.
+Run =ljos doctor= from your home directory.
+Each row has a word, a name and a sentence.
+=warn= and =no= mark a row that needs action, and the last line counts those rows.
+When there is none, the last line says that memory, the tracker and the command guard are ready.
+=info= and =ok= rows are not counted.
 
-To install by hand, with =cargo-binstall= already on =PATH=, or to see what onboarding would write:
+- =seat source= warns that no seat is named, so a read uses every seat. The row gives the command that sets =LJOS_SEAT=.
+- =encoder= gives the install command this machine can run. That is =cargo binstall --locked packset-embed= when =cargo-binstall= is installed, =cargo install --locked packset-embed= when =cargo= is, and the release install line otherwise. The sample shows the =cargo= line.
+- =sitting gate= is about pushes to a protected branch, =develop= or =main=. With no runner above the shell it is =info=, and your own commits, merges and pushes are not held. Under a runner the row names the seat, its ticket, the protected branches and the /quorum/, the number of votes that settle a push. On a fresh tracker that is 2. [[file:howto-command-check.org][Read the command check]] has the rules.
+- =config= says that the defaults apply when nothing is set. A missing =ljos.toml= is not a warning. =ljos doctor --fix= writes that file when asked, and the file sets no keys. In a checkout that has =.ljos/gates.toml=, the row names that file.
+- =git identity= is a =warn= row that appears when git has no name or no email. It gives the two =git config= commands above. Until you run them a new ticket is written to its file, but the tracker commit is refused.
+
+=ljos doctor --all= prints every row, among them the optional =git hooks= row.
+When =core.hooksPath= is unset, that row ends with =, so run `ljos git-hooks install`.=
+It is not counted among the rows that need action.
+
+** Connect a runner
+
+=ljos onboard= writes the MCP entry, the hooks and the skill into each runner it finds.
+It also sets up three stores, so nothing else needs a variable set:
+
+- the ticket tracker, with a configuration file for =vissue=. The ticket row names both.
+- the deed store, for signed records of finished work. The deed row names its directory.
+- the memory writer, when the home directory is not a temporary one. The memory row says the writer started and does not print its local address.
+
+Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a writer port is set.
+
+With no runner installed, =ljos onboard= says so, sets up the stores all the same, and names =ljos doctor= as the next command.
+Install a runner, then run =ljos onboard= again.
+=ljos onboard --example= lists the runners =ljos= knows.
+When its output goes into a pipe, only the MCP entry is on standard output, and the setup lines are on standard error.
+
+A runner starts a hook only after you trust it.
+Trust each =ljos= hook in the runner, and trust it again after an upgrade rewrites one.
+
+A runner that starts =ljos mcp= gets the list of tools before any other program runs.
+That list needs no seat, no =PACKSET_HOME= and no =packsetd=.
+A search then returns a tool error that says to install =packset= or to run =packset ensure=.
+
+To install by hand, with =cargo-binstall= already on =PATH=, or to see what =ljos onboard= would write:
 
 #+begin_src console
 $ cargo binstall --locked ljos packset deedar-cli claimdag-cli vissue-cli vissue-mcp ljos-policyd ljos-consensus
@@ -138,18 +125,45 @@ $ ljos onboard
 $ ljos doctor
 #+end_src
 
-=ljos onboard= writes the MCP entry, the hooks and the skill into each runner it finds.
-Its ticket row names the new tracker directory and the configuration file it wrote.
-Its memory row says the writer started without printing its local address.
-=ljos onboard --example= lists the runners ljos knows.
+** Shell completion
 
-Nothing else needs a variable set.
-=ljos onboard= makes a deed store, a tracker and a config file for =vissue=.
-Outside a temporary home, it also starts the memory writer.
-Under a temporary home, memory is off unless =PACKSET_URL= names a pack or a writer port is set.
+Completion is one line in the shell's startup file.
+For =bash= the file is =~/.bashrc= and the line is this one:
 
-The runner runs a hook only after you trust it. Trust each ljos hook in the runner.
-Trust it again after an upgrade rewrites one.
+#+begin_src console
+$ source <(ljos completions bash)
+#+end_src
+
+- =zsh= reads =~/.zshrc=, and its line is =source <(ljos completions zsh)=.
+- =fish= reads =config.fish=, and its line is =ljos completions fish | source=.
+- PowerShell reads =$PROFILE=, and its line is =ljos completions powershell | Out-String | Invoke-Expression=.
+- Elvish reads =rc.elv=, and its line is =eval (ljos completions elvish)=.
+
+The installer's last line names =ljos completions --help=, which lists those files.
+Neither of the two writes to one.
+
+** When the install stops
+
+The script names the cause and the command that fixes it.
+
+- There is no network, or a download fails. Check the connection and run =sh install.sh= again. =sh install.sh --version VER= installs a version you name. =sh install.sh --asset-dir DIR= takes archives that are already on disk, under the names a release gives them, such as =vissue-v<version>-<target>.tar.gz=.
+- The system is not Linux or macOS on x86_64 or aarch64. The script prints one line with those systems and the =cargo install --locked= command for the seat programs. On Windows, run the script inside WSL.
+- A tool is missing. The script needs =tar=, =curl= or =wget=, and =sha256sum=, which is =shasum= on macOS. It names the missing one. Install it and run =sh install.sh= again. =sh install.sh --from-dir DIR= takes programs that are already unpacked.
+- A checksum does not match, or a download stops early. The script stops, deletes the partial file, and says to run =sh install.sh= again.
+- The install directory is not writable. The script names it, and =sh install.sh --bin-dir DIR= installs into another one. An empty or blank =--bin-dir= is refused before a program is installed. The directory becomes one =PATH= entry, so a colon or a newline in it is refused too. A relative directory is normalized before the script checks =PATH=.
+- The install directory is not on =PATH=. The script prints the line for your shell, with the absolute path quoted for that shell, and does not edit the shell's file. That file is =~/.bashrc= for =bash=, =~/.zshrc= for =zsh=, =~/.profile= for =dash= and =~/.config/fish/config.fish= for =fish=. With =--modify-path= the script writes =~/.profile= and =~/.bashrc=, and =~/.zshrc= when that file already exists.
+- An older =ljos= is earlier on =PATH=. The script names both programs and prints the =export PATH= line that puts the new one first.
+- You name a version that does not exist, with =--version VER= or ~--pin REPO=VER~. The script says so, and names the releases page and the command to run instead. When a version the script itself pins has no release and Rust is not installed, the script installs the latest release of that program and says so. With Rust installed, it compiles the pinned version from source.
+- =ljos-mcp= is still running. It stays the previous program until it restarts. Restart the runner, or =kill= the process id the script prints, then run =ljos doctor=.
+
+When it is done, the script names the next command: =ljos doctor=, or =ljos onboard= after =--no-onboard=.
+When this shell does not find the new program yet, that line puts the directory on =PATH= first.
+The hints for the command guard and for completion are one line for every POSIX shell, plus one for =fish= when =fish= quotes the path differently.
+
+Running the script again over the same version says that it reinstalled that version.
+Over an older one it says that it updated, and names both versions.
+Later, =ljos upgrade= installs a newer release.
+It names a download that failed, a machine with no release archive, and a =ljos-mcp= that still runs the previous program.
 
 * A lesson and a search
 
@@ -174,11 +188,21 @@ lesson, today
 #+end_src
 # END ljos-sample tutorial-search
 
-The id and the review time are the ones that run printed. =ljos show a6ae2751= opens that memory. A =local:= id opens the same way. The name is the login name. This sample's login is ada.
-That line is printed on the first write that had to pick a seat. A later write in the same place does not print it again. A conversation that already has a seat record writes as that seat and does not print the line.
-Typed at a terminal, the search row says =lesson, today=.
-With no terminal, a script or cron as well as a runner, the same row says =lesson, from an agent=.
-A container, a CI runner, =setsid=, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. =ljos remember= still stores the lesson as an agent's, and it prints one sentence, =stored from an agent because no terminal was found or a runner was detected; typing `ljos remember` in your own login terminal stores it as yours.= The search row stays =lesson, from an agent=. Run the same command from your own login terminal when the row should say =lesson, today=. An agent is not treated as that person.
+=ljos remember= stores the sentence as written.
+It prints the id of the new memory and the time it comes up for review.
+=ljos show a6ae2751= opens that memory, and an id that starts with =local:= opens the same way.
+Your ids and times differ from the ones on this page.
+
+The second line of the sample appears on the first write that had to pick a seat.
+No seat was named, so the write took the login name, which is =ada= here.
+A later write in the same place does not print the line again.
+A conversation that already has a seat record writes as that seat and does not print it either.
+
+The search row says who stored the lesson.
+Typed at a terminal, it is =lesson, today=.
+With no terminal, a script or cron as well as a runner, it is =lesson, from an agent=.
+A container, a CI job, =setsid= and a parent process that carries a runner's variables count as no terminal too.
+The lesson is stored all the same, and one sentence says how to store it as yours:
 
 # BEGIN ljos-sample tutorial-script
 #+begin_src console
@@ -203,15 +227,8 @@ lesson, from an agent, today
 #+end_src
 # END ljos-sample tutorial-script
 
-A preference stored at that terminal is =preference, today=.
-With no terminal, a script or cron as well as a runner, the preference row is =preference, from an agent, not checked=.
-Search matches words when the encoder is absent. =ljos search fusing= finds a preference that contains that word.
-=ljos search "which fusion"= shares no word with either sentence and prints =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion=. A match-mode line is not printed.
-When the encoder ranked the page and the tracker orders it, closer rows come first, and among equally close rows this seat's rows come first. =--as-of=, =--source-machine=, =--source-seat= and =--import-id= skip the tracker, so this seat's rows come first on those pages. An empty tracker, or one that cannot be read, keeps this seat's rows first. A word ranking gives this seat a small boost in the score. When the tracker orders that page, the line is =The first row is the closest match.= When the tracker does not order it, this seat's rows come first. On a meaning search of now at the default floor, another seat's row appears in these cases. It covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. The score rule counts a distinctive topic word, and it also counts =test=, =error=, a two-letter word such as =uv=, =pr=, =ox=, or =go=, and a version. A later row that shares only =test= and =error=, only =pr= and =ci=, or only =0.13.8= is left out before that half is read. Filing that row on the project does not put it back. A topic word is a word of 3 or more characters that is not a stop word. =the=, =test=, =code=, =error=, =keep=, =work=, and =task= are stop words. A version such as =0.13.8= splits into shorter pieces, so it is not a topic word. A word shorter than 3 characters is not a topic word. It keeps a row that is not the encoder's first hit only when the query spells it and it is an alias, as =uv= does at cosine 0.66. A version such as =0.13.8= does not. It shares a distinctive topic word at cosine 0.66 or more. It shares a shorter alias the query spells, such as =uv= or =js=, at cosine 0.66 or more. A spelled =go= does not count as that alias. It is the encoder's first hit at cosine 0.66 or more and shares a query term such as =0.13.8=, =ox=, =pr=, =ci=, =go=, =test=, or =error=. It shares only a weak topic word, such as =file=, =note=, or =review=, with a query that also names a distinctive term, at cosine 0.80 or more. It shares no query word and is the encoder's first hit at cosine 0.80 or more, or it shares an alias at that cosine on any rank. On a query made only of weak words, this seat's covered topic-word row stays when its score clears the floor or its cosine is 0.66 or more. Another seat's covered topic-word row stays at cosine 0.66 or more. Under cosine 0.66 that covered row stays when its score clears the floor and it either names the subject or is filed on the current ticket's project or a project the query names. A spelled =uv= counts toward that half. An alias the query does not spell does not count toward that half. That alias still names the subject, so the row stays at cosine 0.80 or more. A word ranking keeps a half-coverage row without naming the subject.
-The default line says whether the printed rows matched by meaning, words, or both. =--explain= names CombMNZ, MMR and FSRS.
-0.66 is the line the prompt hook uses for a hit the encoder lists at the top. The default floor then needs 0.80 for another seat when no distinctive word is shared; this seat's own no-word row still stays at 0.66 when it is that first hit.
-A weaker cross-seat hit does not fill a short list. At the default floor, another seat's row fills that list when it covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. A later row that shares only =test= and =error=, only =pr= and =ci=, or only =0.13.8= does not fill the list. Filing that row on the project does not put it back. When those were the only rows, the line is =Nothing relevant was found.= A match-mode line is not printed on that empty page.
-A busy pack is asked again for =LJOS_SEARCH_BUSY_WAIT= seconds (2 when unset, =0= does not wait), following =Retry-After= or a JSON =retry_ms=, and a writer that becomes free still ranks by meaning. When that wait runs out, search ranks by words, keeps a hit that names the subject, and prints one line on stderr, =Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`.= The fallback also runs when packsetd sheds the read, or when =/v1/search= takes longer than =LJOS_SEARCH_BUSY_WAIT= or the 3 second warm budget, whichever is longer. Set =LJOS_SEARCH_BUSY_WAIT= to a larger whole number of seconds to wait longer. =PACKSET_EMBED_QUERY_WAIT_MS= sets how long a search on packsetd waits for its embed encoder; that setting is in packset 0.20.0 and later. =--explain= names that wait when the search fell back as busy. A writer that has not opened, or is not running, gets the same line with =starting= or =not running=. The words come from the listing a hook last kept on this machine and this seat's memory slot. That listing is the one kept for this seat, and a listing kept under a token is read only by a command that carries that token now. A row of another seat, or one whose source carries a credential, is left out. The files are kept with mode 0600 in a directory of mode 0700. A kept file is read only when it is a plain file of this user, with one name, that no other user can write, in a directory of this user that no other user can write, and a link is not followed. Each directory above that one, up to =$HOME= or from =/= when it is outside =$HOME=, must be owned by this user or root and not writable by a group or another user unless it is sticky as =/tmp= is. A link on that way, a linked =XDG_DATA_HOME= among them, is followed only when this user or root owns it and the directories it leads through pass the same rule; otherwise the listing is neither read nor kept. A hook that finds that directory writable by a group or another user takes those bits off, and one that finds a link or another user's directory keeps nothing there. A hook reads its kept listing only when the file names this seat. A workspace name with a dot or a slash has a file of its own. The tracker's kept and attempt rows of another seat are not found, and a file there is read only when it is a plain file that not every user can write. A search, =ljos show=, =ljos forget= and =ljos memory integrate= read the slot's index and kept rows, and forget and integrate its receipts and watermark, only when the file has one name and no directory from the slot down to it is a link, so a pipe or a link there is passed over at once. =ljos recall= and =ljos sitting= print the line once as well. When no words match on a busy writer, the command exits 1.
+A /preference/ says how work should be done.
+Its row follows the same rule: =preference, today= from a terminal, and =preference, from an agent, not checked= without one.
 
 # BEGIN ljos-sample tutorial-prefer
 #+begin_src console
@@ -231,8 +248,19 @@ preference, today
 #+end_src
 # END ljos-sample tutorial-prefer
 
-=ljos due= lists claims when their review time arrives. A claim you stop reviewing sinks in search.
-The how-to [[file:howto-memory.org][Keep memory current]] is the review clock, =ljos graded= and =ljos forget=.
+The first line of a search says how the rows matched: by meaning, by words, or by both.
+
+- Without the encoder, a search matches words. =ljos search fusing= finds the preference because the preference holds that word.
+- The line =matched by words (encoder not installed)= names the same install command as =ljos doctor=, when that is a =cargo= command. When it is a download that a shell runs, the line names the install page and =ljos doctor= instead. An MCP server says so on its first such search only.
+- =ljos search "which fusion"= shares no word with either sentence. It prints =Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion=, and no match line.
+- =--explain= says how the rows are ordered and names the three methods behind it: CombMNZ joins the word and meaning rankings, Maximal Marginal Relevance (MMR) varies the rows, and the Free Spaced Repetition Scheduler (FSRS) weighs them by how well each is remembered.
+
+The rows of other seats come into the same search.
+[[file:explanation.org][Explanation]] says which of them are shown, in what order, and what a search does while the memory writer is busy.
+
+=ljos due= lists the memories whose review time has come.
+A memory you stop reviewing sinks in search.
+[[file:howto-memory.org][Keep memory current]] covers the review clock, =ljos graded= and =ljos forget=.
 
 * A ticket
 
@@ -245,22 +273,35 @@ file: /home/you/.local/share/vissue/tracker/Software/demo/issues.org
 next: `ljos sitting demo-2f5j` starts work.
 #+end_src
 
-The id is the only line on standard output, so =id=$(LJOS_SEAT=alice ljos file ...)= captures it.
-The heading, path and next command are on standard error. A commit that landed is not printed. =ljos file --verbose= prints it. A refusal is still printed. The id in the heading is the same one.
-The =file:= line is the absolute path. =/home/you= above names the home directory.
-Under a runner that already recorded a seat, ljos names both and writes as =LJOS_SEAT=.
+=/home/you= stands for your home directory.
+The =file:= line is the absolute path of the Org file.
+=vissue show demo-2f5j= prints the heading, and the =tickets= row of =ljos doctor --all= names the repository.
 
-Two sessions of one runner do not share a seat. With =LJOS_SEAT= unset, Claude Code, Codex and Cursor each take a name from the session id in this process, such as =claude-k3j9x0a1b2=. An id that exists only on a parent does not count. Mail, claims and notes use that name, so one session can write to the other. Search and recall still read the whole runner: a lesson stored by one session is there for the next. Set =LJOS_SEAT= to a name of your own when the sessions should be one seat. =ljos seat= prints the name and where it came from. The how-to [[file:howto-agents.org][Run two agents on one repository]] walks that case.
-With no git identity the heading is still written, and the last line is =The tracker commit was refused: Author identity unknown. Set it with `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then run the command again.=
-=ljos doctor= then warns that the issue file is uncommitted.
+- Only the id is on standard output, so ~id=$(LJOS_SEAT=alice ljos file ...)~ captures it. The heading, the path and the next command are on standard error.
+- A commit that landed is not printed unless you pass =--verbose=. A refused one always is.
+- With no git identity the heading is still written, and the last line is =The tracker commit was refused: Author identity unknown. Set it with `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then run the command again.= =ljos doctor= then warns that the issue file is uncommitted.
+- A sitting that is open on another tracker is not this ticket's parent. The line names that sitting's ticket, and the new ticket goes to the top of the project.
+- This ticket is a decision between two options. A /persona/ is a named voter with a view of its own. When you open a decision and no persona exists, the sitting prints a complete example: =ljos persona reviewer --anchor 0.5 --view "checks codec choices" --about codec=.
 
-The file is Org. =vissue show demo-2f5j= prints the heading, and the tracker repository is the one =ljos doctor --all= names under =tracker=.
-A sitting recorded for another tracker is not this ticket's parent. The line names that ticket and the new ticket is filed at the top of the project.
-When a decision has no personas, the sitting names a complete example: =ljos persona reviewer --anchor 0.5 --view "checks codec choices" --about codec=.
+** Which seat a session gets
+
+Two sessions of one runner do not share a seat.
+With =LJOS_SEAT= unset, Claude Code, Codex and Cursor each take a name from the session id in this process, such as =claude-k3j9x0a1b2=.
+An id that only a parent process has does not count.
+
+- Mail, claims and notes use that name, so one session can write to the other.
+- Search and recall read the whole runner, so a lesson one session stored is there for the next.
+- To make the sessions one seat, set =LJOS_SEAT= to a name of your own. Under a runner that already recorded a seat, =ljos= names both and writes as =LJOS_SEAT=.
+
+=ljos seat= prints the name and where it came from.
+[[file:howto-agents.org][Run two agents on one repository]] shows the whole case.
 
 * Open the day's work
 
-A plan files one parent and its checklist in a single tracker commit, claims the parent, and prints the items with their ids. The next unfinished item is the one to do. =ljos finish= on that id marks it done and names the one after it. =ljos ready --mine= names the same next item later, without opening the sitting again.
+A plan files one parent and its checklist in a single tracker commit, claims the parent, and prints the items with their ids.
+The next unfinished item is the one to do.
+=ljos finish= on its id marks it done and names the one after it.
+=ljos ready --mine= names the same item later, without opening the plan again.
 
 #+begin_src console
 $ LJOS_SEAT=alice ljos sitting --plan "Ship the codec" -p day -- "measure the files" "pick a default" "write the note"
@@ -280,31 +321,52 @@ $ LJOS_SEAT=alice ljos ready --mine
 next: day-ef56  pick a default
 #+end_src
 
-=ljos ready= without =--mine= prints the first 20 open tickets, headed =ready  shown X of Y=, and ends a truncated page with a hint naming =--limit=, =--all=, =-p=, =--unclaimed= and =--mine=. It omits the hint when every ticket fits.
-This seat's claims come first, then unclaimed work by priority and recent activity, then other seats' claims, with long-stale claims last.
-=ljos claim= with no id claims the first ready ticket in =ljos ready= order that no other seat holds, and the first claim creates the claim graph. After =ljos file "Pick a codec" -p demo=, that claim takes the ticket just filed. A seat that already holds a ready ticket is refused, and the refusal names how to finish or release it. When no ticket is left, the line is =claim: no ticket is ready on this seat, so file one with `ljos file "TITLE" -p PROJECT`=.
-=--all= prints every ticket, and =--limit N= prints N.
+Opening a ticket this way is a /sitting/: the ticket stays claimed for this seat until =ljos finish= ends it.
+The parent is claimed, and each item stays open until =ljos finish= ticks it.
 
-=ljos list= and =ljos ls= are the same command. They take the same flags, including =-p PROJECT=, and print the same page.
+A sitting prints the claim, what the seat remembers about the work, and the command that closes it.
+With =--verbose= it prints every section.
+Three more lines may appear:
 
-To work one ticket with no plan, run =ljos sitting ID=.
+- =matched by words (encoder not installed)= says there is no encoder, as after =--no-embed=.
+- =N quiet claims are still yours (ljos release --stale)= counts claims you left open.
+- One line names =ljos claims --stale= when claims are untouched for longer than =LJOS_STALE_DAYS= days, 7 when unset.
+
+Under a runner the holder on the =STARTED= line can be =alice= plus =@= and a session tag.
+The claim command in the next section prints the seat name.
+
+** One ticket without a plan
+
+=ljos sitting ID= opens one ticket.
 It claims the ticket and prints what the seat remembers about it.
-When the pack answers but nothing matches, it prints =No matching memories for this task.= instead of leaving that part blank.
-=ljos note "TEXT"= writes on that ticket, and =ljos finish= with no id ends the sitting of a ticket this sitting claimed, other than a checklist heading. A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
-For regular work, finish open children and cite a deed that passes =deedar evidence=. To cancel, use =--status cancelled --close= when no child is open and ballots are not split.
-When a required deed or consensus is missing, the refusal names =deedar create= and =ljos deed= or =ljos vote= and =ljos consensus=, and writes nothing.
-A plain =ljos finish= has ended the sitting, so close that ticket by its id with =ljos finish ID --close=.
-=ljos finish --close= with no id and no open sitting says so and names that form.
-While a sitting is open, =ljos file= files the new ticket under it, and =--top= files it at the top of the project.
-While a non-plan sitting is open, =ljos ready --mine= names its ticket and says it =has no plan items=.
-After plain =ljos finish= ends that sitting, =ljos ready --mine= prints =no unfinished item=.
+When memory answers and nothing matches, it prints =No matching memories for this task.=
 
-The ids are the ones that run printed. The parent is claimed. Each item stays open until =ljos finish= ticks it. A sitting with no =--verbose= prints the claim, one line for claims still held, what the seat remembers, and the close. With =--no-embed= the pack has no encoder, so the sitting prints =matched by words (encoder not installed)=. Quiet claims are =N quiet claims are still yours (ljos release --stale)=. Claims untouched for longer than =LJOS_STALE_DAYS= (7) are one line, =ljos claims --stale=. =ljos sitting ISSUE --verbose= prints every section.
-Under a runner the holder on the =STARTED= line can be =alice= plus =@= and a session tag. The claim command below prints the seat name.
+- =ljos note "TEXT"= writes on that ticket.
+- =ljos file= files a new ticket under it. =--top= files at the top of the project instead.
+- =ljos ready --mine= names the ticket and says it =has no plan items=. After =ljos finish= it prints =no unfinished item=.
+- =ljos finish= with no id ends the sitting and leaves the ticket open. =ljos finish ID --close= closes the ticket once its checks pass.
+
+[[file:howto-sitting.org][Sit an issue]] lists those checks.
+
+** Find the next ticket
+
+=ljos ready= without =--mine= lists the open tickets that do not wait on another open ticket.
+Your seat's claims come first, then unclaimed work by priority and recent activity, then the claims of other seats, with long-stale claims last.
+It prints the first 20 under =ready  shown X of Y=.
+A page that leaves tickets out ends with a hint naming =--limit=, =--all=, =-p=, =--unclaimed= and =--mine=.
+=--limit N= prints N tickets, and =--all= prints every one.
+=ljos list= and =ljos ls= are the same command with the same flags.
+
+=ljos claim= with no id claims the first ticket in that order that no other seat holds.
+After =ljos file "Pick a codec" -p demo= it takes the ticket just filed.
+The first claim creates the claim graph, the store behind =claimdag=.
+A seat that already holds a ready ticket is refused, and the refusal says how to finish or release it.
+When no ticket is left, the line is =claim: no ticket is ready on this seat, so file one with `ljos file "TITLE" -p PROJECT`=.
 
 * A second seat
 
-One seat holds a ticket at a time. Bob's claim is refused, and the refusal names alice:
+One seat holds a ticket at a time.
+Bob's claim is refused, and the refusal names alice:
 
 #+begin_src console
 $ LJOS_SEAT=alice ljos claim demo-2f5j --assignee alice
@@ -315,9 +377,12 @@ $ LJOS_SEAT=bob ljos claim demo-2f5j --assignee bob
 claim: demo-2f5j is held by another (alice, seat alice, still running, since TIME), not by bob, so run `ljos send alice TEXT`.
 #+end_src
 
-The line goes to stderr and the exit status is 1. It names =ljos send=. TIME is when alice claimed it. The ticket stays with alice.
-The same refusal over =ljos mcp= starts with =label claim-conflict:=.
-Bob can file another ticket. To help on this one, bob writes a note.
+=TIME= is when alice claimed the ticket, and the ticket stays with alice.
+The refusal goes to standard error, and the exit status is 1.
+Over =ljos mcp= the same refusal starts with =label claim-conflict:=.
+Bob can write to alice with the command it names, or file another ticket.
+To help on this one, bob writes a note.
+A note lands on the ticket's timeline:
 
 # BEGIN ljos-sample tutorial-timeline
 #+begin_src console
@@ -342,13 +407,19 @@ events  shown 4 of 4, oldest first
 #+end_src
 # END ljos-sample tutorial-timeline
 
-=ljos timeline= prints the ticket's rows oldest first.
-The note is one row: =note: [unverified HASH]= the text =[end HASH]=. The hash is the fence. The text inside is tracker text from the ticket.
-A row that does not fit wraps. The next line starts with =|= and keeps =[end HASH]= whole.
-=vissue show demo-2f5j= prints the heading and the log, newest first, including the note. =ljos recall= prints the issue as unverified tracker text. The note is on the timeline, not in that text.
-=ljos digest= reads the tracker and says what each seat filed, claimed and voted on.
+=ljos timeline= prints the history of the ticket, oldest first.
+A note is one row: =note: [unverified HASH]=, the text, and =[end HASH]=.
+The text comes from the ticket and nobody has checked it, so the two marks fence it off.
+A row that does not fit wraps: the next line starts with =|= and keeps =[end HASH]= whole.
 
-Both seats can vote. From one shell each name counts, and =ljos consensus= names both ballots:
+Three other commands read the same ticket:
+
+- =vissue show demo-2f5j= prints the heading and the log, newest first, with the note.
+- =ljos recall= prints the ticket's own text, marked as unverified, without the note.
+- =ljos digest= reads the whole tracker and says what each seat filed, claimed and voted on.
+
+Both seats can vote.
+From one shell each name counts, and =ljos consensus= names both ballots:
 
 #+begin_src console
 $ LJOS_SEAT=alice ljos vote demo-2f5j --for keep --used none
@@ -390,35 +461,43 @@ demo-2f5j: 2 ballots over 1 option, trust default (equal weight)
   holds: keep (1.000 of the group's weight)
 #+end_src
 
-The first line is the verdict: which option the ballots pick, and whether that clears a push onto =develop= or =main=. =push cite= and =protected push= are the same checks in full.
-From one shell the two names both count, and those two clear the protected-branch check.
-The lines under =advice= are the weighted settle.
-They count every recorded ballot. The verdict counts every named ballot, a persona ballot included.
-The advice does not replace that count.
-=social power= names each seat's weight. =holds= names the option and its share of the group's weight.
-A signature line and =tracker git:= follow each vote. A later ballot by the same name replaces the earlier one.
-The how-to [[file:howto-vote.org][Vote and settle a decision]] is that case, and =ljos learn=.
-The docs of beads, Mem0, Letta, Zep, Basic Memory and git-bug, read on 2026-11-10, describe no vote. The comparison is [[file:compare.org][How ljos compares]].
+The first line is the verdict: the option the ballots pick, and whether that clears a push onto =develop= or =main=.
+It counts every ballot cast under a name, a persona's included.
+Here two names voted from one shell, and those two clear the push.
+
+- =push cite= and =protected push= are the same checks in full.
+- The lines under =advice= are a weighted settle over every recorded ballot. They do not replace the verdict.
+- =social power= is each seat's weight. =holds= is the option and its share of the group's weight.
+- A signature line and =tracker git:= follow each vote. A later ballot by the same name replaces the earlier one.
+
+[[file:howto-vote.org][Vote and settle a decision]] goes on from here, with =ljos learn=.
 
 * Take it off
 
 # BEGIN ljos-sample offboard
 # END ljos-sample offboard
 
-=ljos offboard= removes the ljos entries from each runner's files and leaves the rest of each file as it was.
-With no runner onboarded it prints =ok=, =offboard=, =nothing installed by ljos onboard=.
+=ljos offboard= removes the =ljos= entries from each runner's files and leaves the rest of each file as it was.
+With no runner connected it prints =ok=, =offboard=, =nothing installed by ljos onboard=.
+When you edited a file by hand and it cannot undo the change, it names the file and leaves the =ljos= entry.
+Delete that entry and run =ljos offboard= again.
 
 # BEGIN ljos-sample uninstall
 # END ljos-sample uninstall
 
-=ljos uninstall --dry-run= names each step and takes none. Without the flag, =ljos uninstall= takes them:
-every runner is offboarded, the global git hooks go back,
-the ljos programs are removed, and a stub named =ljos= stays behind to answer every hook
-with an allow until each running agent session restarts. packset, vissue, deedar and claimdag stay.
-The memory writer keeps running until =packset stop=. =ljos uninstall --all= removes the seat programs.
-With the binary already gone,
-=curl -fsSLO https://github.com/leidarljos/ljos/releases/latest/download/uninstall.sh && sh uninstall.sh=
-does the same.
+=ljos uninstall --dry-run= names each step and takes none.
+Without the flag, =ljos uninstall= takes them:
+
+- It runs =ljos offboard= for every runner. When a runner's file still points at =ljos=, it names the file, so delete the entry there. The programs are removed all the same.
+- It puts the global git hooks back.
+- It removes the =ljos= programs. =packset=, =vissue=, =deedar= and =claimdag= stay, unless you pass =--all=.
+- It leaves a stub named =ljos= that answers every hook with an allow, until each running agent session restarts.
+
+The memory writer keeps running until =packset stop=.
+Tickets, memories and settings stay on disk unless you pass =--purge=.
+
+When the =ljos= program is already gone, this does the same:
+=curl -fsSLO https://github.com/leidarljos/ljos/releases/latest/download/uninstall.sh && sh uninstall.sh=.
 
 * Where next
 
@@ -426,4 +505,4 @@ does the same.
 - [[file:howto-agents.org][Run two agents on one repository]]: the seat each session gets, mail between them, and how they split the tickets.
 - [[file:reference.org][Reference]]: every verb, the MCP tools, the hooks and the variables.
 - [[file:explanation.org][Explanation]]: why the stores are split the way they are.
-- [[file:compare.org][How ljos compares]]: the tables behind the comparisons above.
+- [[file:compare.org][How ljos compares]]: Mem0 runs a model over what it ingests, and =beads= keeps its ticket queue in Dolt. The page has the tables, for Letta, Zep, Basic Memory and git-bug too. The docs of all six, read on 2026-11-10, describe no vote.
