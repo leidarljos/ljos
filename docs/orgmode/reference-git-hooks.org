@@ -2,46 +2,147 @@
 #+description: The global git hooks that book commits, and how to install, remove and check them.
 #+options: toc:nil num:nil
 
-=ljos git-hooks install-repo-push= installs the release check in the pre-push hook Git selects for this checkout.
-It preserves the project hook and Git configuration. Run this from a working tree whose hooks live in the checkout or its Git directory.
+The git hooks of =ljos= do two jobs.
+=post-commit= and =post-rewrite= book a commit: they write one line about it to the seat's book log.
+=pre-push= checks what a push sends onto a protected branch.
 
-=ljos git-hooks install= writes a stub for every standard git hook and sets the global =core.hooksPath= to that directory.
-The directory is =$LJOS_GIT_HOOKS= when that is set, otherwise =$XDG_DATA_HOME/ljos/git-hooks=, otherwise =~/.local/share/ljos/git-hooks=.
-It prints =installed= and the directory.
-A =core.hooksPath= that was already set is saved as =previous-hooks-path= in that directory.
-When =core.hooksPath= still names that directory, =ljos git-hooks uninstall= puts the saved path back, or unsets it. It then removes the stubs and prints =uninstalled=.
-=ljos git-hooks status= prints =hooks:= and the directory, or =not installed=, then =core.hooksPath:= and the configured value, or =(unset)=. A third line says =ljos hooks run= when the stubs are the configured hooks, or =ljos hooks do not run; ljos git-hooks install= when they are not.
-=ljos onboard --harness example-host= installs the same hooks.
+* Commands
 
-Each stub chains to the repository's =.git/hooks/<name>= when that file is executable, otherwise to the saved path's hook of the same name, and keeps that hook's exit status.
-=post-commit= and =post-rewrite= also run =ljos hook --git-commit --git-hook NAME=.
-Booking never fails the hook. A line it prints goes to stderr, and a habitat that did not answer is a line in the book log.
-=LJOS_OFF= set to =1=, =true=, =yes= or =on=, in either case, skips the booking, and the stub still chains.
+| Command | What it does | What it prints |
+|---+---+---|
+| =ljos git-hooks install= | installs the hooks for every repository of this user | =installed= and the directory |
+| =ljos git-hooks install-repo-push= | installs the push check in this checkout only | =installed= and the path of the hook |
+| =ljos git-hooks uninstall= | removes what =install= wrote | =uninstalled= |
+| =ljos git-hooks status= | changes nothing | the three lines under "Status" on this page |
 
-=ljos hook --git-commit= books the commit git just created.
-=post-commit= reads no stdin.
-=post-rewrite= reads the old and new shas and moves the citation onto the new commit. A dropped commit, an all-zero new sha, loses its citation.
-=--git-hook= is =post-commit= or =post-rewrite=.
-An amend or a rebase moves the deed onto the new sha and does not leave the replaced sha cited.
-The sitting's lesson is written again for the new sha and closes the one that named the replaced sha.
-A =post-commit= in the middle of a rebase or a merge does not book. =post-rewrite= does.
-A commit already cited on an open sitting in that checkout is not opened as a second book.
+Any other word exits 1 and names these four.
+=ljos onboard --harness example-host= installs the same hooks as =ljos git-hooks install=.
 
-The hook books as a seat. The holder is =SEAT@TAG=, the same name =ljos claim= uses for that conversation.
-=LJOS_SESSION_ID= alone is kept as written.
-=LJOS_SEAT= wins when it is set and is not =seat=, =you=, =agent=, or a name that slugs to =runner=.
-Otherwise ljos derives the name from the markers the runner leaves in the environment, and a derived name is a seat.
-When nothing named the seat, an =ANTIGRAVITY_CONVERSATION_ID= books as =antigravity= and an =OPENCODE_SESSION_ID= books as =opencode=.
-A terminal harness or the command harness session, named by =CLAUDECODE=, =CODEX_THREAD_ID= or =CODEX_SESSION_ID=, is not booked.
-An opencode session is booked by this hook, including a commit from its shell or a subprocess.
-An agy session is booked the same way when no seat was named.
-Without these hooks, =Stop= and =SessionEnd= cite each commit HEAD's reflog says the checkout wrote since the sitting began, so a commit from a script, or one chained before a step that failed, still has a deed.
-A pull, a merge or a checkout adds none.
+* Install
 
-The env file =ljos onboard= writes sets =LJOS_GIT_HOOKS= to =${LJOS_GIT_HOOKS:-${XDG_DATA_HOME:-$HOME/.local/share}/ljos/git-hooks}=, the same directory the hooks install into.
-=ljos doctor= reports an env file that sets a different directory.
+=ljos git-hooks install= reads the global =core.hooksPath= first.
 
-Commits under =[git_hooks] skip= in =ljos.toml= are not booked, and neither are =/tmp=, =/var/tmp=, =/dev/shm=, the tracker (=VISSUE_ROOT= or =ISSUE_ROOT=), =CLAIMDAG_DIR=, and the deedar store.
-The table is read from =$LJOS_CONFIG=, from =./ljos.toml=, from =~/.config/ljos/ljos.toml=, and from =~/.config/ljos/seats/$LJOS_SEAT/ljos.toml=.
-A reinstall rewrites the hook scripts and leaves that file alone.
+- =core.hooksPath= is not set :: =ljos= writes a stub for every standard git hook into its own directory, and sets =core.hooksPath= to that directory.
+  The directory is =$LJOS_GIT_HOOKS= when that is set, otherwise =$XDG_DATA_HOME/ljos/git-hooks=, otherwise =~/.local/share/ljos/git-hooks=.
+- =core.hooksPath= names that directory :: The stubs are written again.
+- =core.hooksPath= names another directory :: The setting stays as it is.
+  =pre-commit=, =post-commit=, =pre-push= and =post-rewrite= there each gain a marked block that calls =ljos=.
+  The block runs before the hook's own commands, and in =post-commit= after them.
+  Those commands are kept, and a missing hook is created.
+  A =pre-commit= or =pre-push= that is not a shell script stops the install, and every hook is left in place.
+  A =post-commit= or =post-rewrite= that is not a shell script is left alone, and one line says so.
+
+=ljos git-hooks install-repo-push= adds that block to the one =pre-push= hook git selects for this checkout.
+It keeps the project's hook and the Git configuration.
+Run it from a working tree whose hooks are in the checkout or its Git directory.
+A hook directory anywhere else is refused.
+
+The =pre-commit= framework follows =core.hooksPath= too, so its =install= replaces the stub.
+Install it into the repository, and the stub runs it:
+
+#+begin_src sh
+dir=$(git rev-parse --git-dir)
+git config --local core.hooksPath "$dir/hooks"
+pre-commit install
+git config --local --unset core.hooksPath
+#+end_src
+
+=ljos onboard= writes an environment file for a shell runner.
+That file sets =LJOS_GIT_HOOKS= to =${LJOS_GIT_HOOKS:-${XDG_DATA_HOME:-$HOME/.local/share}/ljos/git-hooks}=, the same directory the hooks install into.
+=ljos doctor= reports an environment file that sets a different directory.
+
+* Uninstall
+
+When =core.hooksPath= names the =ljos= directory, =ljos git-hooks uninstall= clears the setting and removes the stubs.
+A file =previous-hooks-path= in that directory names an older setting that =ljos= replaced, and =uninstall= puts that path back.
+When =core.hooksPath= is not set, =uninstall= only removes the stubs.
+When it names another directory, =uninstall= takes the marked block out of each hook there.
+A hook that held nothing else is deleted.
+
+* Status
+
+=ljos git-hooks status= prints three lines.
+
+| Line | Value |
+|---+---|
+| =hooks:= | the directory that holds the hooks, or =not installed= |
+| =core.hooksPath:= | the configured value, or =(unset)= |
+| last line | one of the three answers below |
+
+- =ljos hooks run= :: Git runs these hooks.
+- =ljos hooks do not run; ljos git-hooks install= :: Git does not run them, and the line names the command that installs them.
+- =ljos hooks run, but ...= :: The =pre-commit= or =pre-push= hook is from an older =ljos= and lets a refused commit or push through.
+  The line names the hook and the same command.
+
+The =git hooks= row of =ljos doctor= makes the same check.
+
+* What a hook runs
+
+Each stub calls =ljos git-hook NAME= and then runs your own hook.
+That is the repository's =.git/hooks/NAME= when the file is executable, otherwise the hook of that name in the directory =previous-hooks-path= names.
+The stub keeps the exit status of your hook.
+=post-rewrite= and =pre-push= read standard input, and both sides get the same copy.
+
+Booking never fails a hook.
+The line it prints goes to standard error, and an error goes to the book log.
+A =pre-push= that =ljos= refuses does fail, and git stops the push.
+
+* Book a commit
+
+To book a commit is to write one line about it.
+The line is =note:=, the first 12 characters of the commit hash, and the subject.
+It is printed, and it is appended to =$XDG_RUNTIME_DIR/ljos/book.log=.
+No deed is cited, and no claim is taken.
+
+- Only =HEAD= is booked, and only once, after an amend or a rebase too.
+- A =post-commit= in the middle of a rebase or a merge does not book.
+  The =post-rewrite= that ends it does.
+- =ljos hook --git-commit= books =HEAD= the same way.
+  Its =--git-hook= is =post-commit= or =post-rewrite=, and =post-commit= when it is left out.
+- No other hook books a commit.
+  The =PostToolUse=, =Stop= and =SessionEnd= hooks of a runner write no such line.
+
+** Commits that are not booked
+
+- =LJOS_OFF= is set to =1=, =true=, =yes= or =on=, in lower or upper case.
+  The stub still runs your own hook.
+- =HOME= is a temporary directory, and =LJOS_GUARD= does not keep the guard on.
+- The commit comes from a Claude Code or Codex session: =CLAUDECODE=, =CODEX_THREAD_ID= or =CODEX_SESSION_ID= is set.
+- No seat is named, as the next section says.
+- The repository is under a path that =[git_hooks] skip= lists.
+- The repository is under a temporary directory such as =/tmp=, =/var/tmp= or =/dev/shm=.
+- The repository is in =CLAIMDAG_DIR= or in the =deedar= store.
+- The repository is the tracker (=VISSUE_ROOT= or =ISSUE_ROOT=).
+  A commit made there with no seat prints one line that says so, and the book log keeps it.
+
+=[git_hooks] skip= is a list of paths in =ljos.toml=.
+The lists of =$LJOS_CONFIG=, =./ljos.toml=, =~/.config/ljos/ljos.toml= and =~/.config/ljos/seats/$LJOS_SEAT/ljos.toml= are added together.
+A reinstall rewrites the hook scripts and leaves those files alone.
 =examples/ljos.toml= shows the table.
+
+* The seat a hook uses
+
+A hook takes the first seat it finds here, and it never reads the process tree.
+
+- =LJOS_SEAT= :: The name as it is set.
+  =seat=, =you=, =agent= and =runner= are not names.
+- =~/.config/ljos/seats.toml= :: The seat this file gives for the conversation id in the environment.
+- The runner's session id :: The runner's name and a short tag, such as =opencode-TAG= for =OPENCODE_SESSION_ID=, =antigravity-TAG= for =ANTIGRAVITY_CONVERSATION_ID= and =cursor-TAG= for =CURSOR_CONVERSATION_ID=.
+  A commit from the shell of an =opencode= session, or from a program that shell starts, counts as that session.
+
+A subagent that none of these names has no seat.
+Its commit is not booked, and one line says to export the parent's seat.
+
+The hook acts under the holder name =SEAT@TAG=, the name =ljos claim= uses for that conversation.
+A holder that =LJOS_SESSION_ID= names is kept as it is written.
+
+* The push check
+
+=pre-push= reads the list of refs git sends.
+It fails when that list or a commit in it cannot be read.
+A commit message that carries the mark of an automated author is reported, and the push runs.
+
+Under a runner, =pre-push= also asks whether the ticket of the current sitting has a settled consensus before a push onto a protected branch.
+By default it prints what is missing, and the push runs.
+=git config ljos.requirePushConsensus true= makes one checkout hold such a push, and so does =ljos.releaseTicket=.
+[[file:reference-rules.org][Rules and checks]] has the protected branches, the quorum and the release ticket.
