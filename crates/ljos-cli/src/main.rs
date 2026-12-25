@@ -8342,7 +8342,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                     ljos_cli::hook_timed("capture", || ljos_cli::capture::capture_stated(&call))
                 })
                 .flatten();
-            let (mut ctx, mut ids) = ljos_cli::jev::late::prompt(&call, || {
+            let (mut ctx, mut ids) = ljos_cli::jev::late::prompt(&call, subagent.is_some(), || {
                 ljos_cli::hook_timed("hook_note", || hook_note(&call, limit))
             });
             if !late.is_empty() {

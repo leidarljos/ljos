@@ -72,6 +72,7 @@ thread_local! {
 /// With a judge on, a match of the phrase list waits for [`decide`].
 pub fn prompt(
     call: &HookCall,
+    subagent: bool,
     note: impl FnOnce() -> (String, Vec<String>),
 ) -> (String, Vec<String>) {
     if call.event != "UserPromptSubmit" {
@@ -86,7 +87,7 @@ pub fn prompt(
         crate::hook_timed("correction", || crate::store_correction(call));
     }
     let noted = note();
-    crate::hook_timed("correction_left", || settle(call, &noted.1));
+    crate::hook_timed("correction_left", || settle(call, subagent, &noted.1));
     noted
 }
 
@@ -149,10 +150,10 @@ pub(crate) fn went_on(judge: Judge) {
 /// Store a match whose judge was never asked, and tell a judge that is still
 /// at work what was done, so that it can carry its answer out. `ids` are the
 /// keys of the note this prompt gets.
-fn settle(call: &HookCall, ids: &[String]) {
+fn settle(call: &HookCall, subagent: bool, ids: &[String]) {
     store_match(call);
     let open = OPEN.take();
-    let (Some(judge), Some(slot)) = (open.judge, slot_of(call)) else {
+    let (Some(judge), Some(slot)) = (open.judge, slot_of(call, subagent)) else {
         return;
     };
     let cue = cue_of(call);
@@ -418,10 +419,11 @@ struct Said {
 }
 
 /// Where the slot of this call's session lies. A hash makes a file name of
-/// any id.
-fn slot_of(call: &HookCall) -> Option<PathBuf> {
+/// any id. A subagent has no slot: its runner may give it the session of the
+/// agent that started it.
+fn slot_of(call: &HookCall, subagent: bool) -> Option<PathBuf> {
     let session = call.session.as_deref()?.trim();
-    if session.is_empty() {
+    if subagent || session.is_empty() {
         return None;
     }
     let name = &ledger::sha256_hex(session.as_bytes())[..32];
@@ -502,7 +504,7 @@ fn take(path: &Path, ends: bool, now: u64) -> Option<Said> {
 ///
 /// A tool result and the stop tell it in the prompt's own turn, and the next
 /// prompt tells it when neither came. The stop and the next prompt also end
-/// the wait. A subagent's events are not the prompt's.
+/// the wait.
 #[must_use]
 pub fn next_event(call: &HookCall, subagent: bool, stop_active: bool) -> (String, Vec<String>) {
     next_event_at(call, subagent, stop_active, now_ms())
@@ -526,8 +528,7 @@ fn next_event_at(
         "TurnEnd" => (true, false),
         _ => return Default::default(),
     };
-    let slot = if subagent { None } else { slot_of(call) };
-    let Some(said) = slot.and_then(|slot| take(&slot, ends, now)) else {
+    let Some(said) = slot_of(call, subagent).and_then(|slot| take(&slot, ends, now)) else {
         return Default::default();
     };
     let which = if call.event == "UserPromptSubmit" {
@@ -755,7 +756,7 @@ mod tests {
         fn prompt(&self, session: &str, text: &str) -> String {
             let call = call("UserPromptSubmit", session, text);
             let (late, mut keys) = next_event(&call, false, false);
-            let (note, mut ids) = prompt(&call, || crate::hook_note(&call, 5));
+            let (note, mut ids) = prompt(&call, false, || crate::hook_note(&call, 5));
             ids.append(&mut keys);
             crate::mark_seen(Some(session), &ids);
             format!("{late}\n{note}")
@@ -771,7 +772,7 @@ mod tests {
         /// Let the judge speak after the hook went on, and wait until it has
         /// carried its answer out.
         fn late_answer(&self, session: &str) {
-            let slot = slot_of(&call("Stop", session, "")).unwrap();
+            let slot = slot(session);
             assert!(
                 read(&slot).is_some_and(|slot| slot.said.is_none()),
                 "the prompt waits for its answer"
@@ -844,9 +845,13 @@ mod tests {
         }
     }
 
+    fn slot(session: &str) -> PathBuf {
+        slot_of(&call("Stop", session, ""), false).unwrap()
+    }
+
     /// A slot that waits since `at`, as the hook leaves it.
     fn waiting(session: &str, at: u64) -> (PathBuf, Asked) {
-        let slot = slot_of(&call("Stop", session, "")).unwrap();
+        let slot = slot(session);
         let asked = Asked {
             at,
             by: std::process::id(),
@@ -916,7 +921,7 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let seat = Seat::without_judge();
         let call = call("UserPromptSubmit", "one", PROGRESS);
-        let noted = prompt(&call, || {
+        let noted = prompt(&call, false, || {
             assert_eq!(seat.held(), [PROGRESS]);
             crate::hook_note(&call, 5)
         });
@@ -1217,6 +1222,23 @@ mod tests {
     }
 
     #[test]
+    fn a_subagent_s_brief_leaves_the_slot_of_its_parent_alone() {
+        let _env_read = crate::test_env_read_lock();
+        let seat = Seat::new(|_| (0.0, 0.0));
+        let _wait = crate::JudgeBudget::hold(TOO_SHORT);
+        let (slot, asked) = waiting("one", now_ms());
+        let brief = call("UserPromptSubmit", "one", PROGRESS);
+        prompt(&brief, true, || crate::hook_note(&brief, 5));
+        assert_eq!(seat.held(), [PROGRESS], "the phrase list decides");
+        assert_eq!(read(&slot).map(|slot| slot.asked), Some(asked));
+        // No judge outlives its test.
+        seat.speak.send(()).unwrap();
+        until("the judge is done", || {
+            ledger::read_log().iter().any(ledger::is_call)
+        });
+    }
+
+    #[test]
     fn two_windows_at_once_each_get_their_own_answer() {
         let _env_read = crate::test_env_read_lock();
         let seat = Seat::new(|state| (f64::from(u8::from(state.contains("build host"))), 0.0));
@@ -1224,7 +1246,7 @@ mod tests {
         seat.prompt("one", PROGRESS);
         seat.prompt("two", UNNAMED);
         assert_eq!(seat.held(), [PROGRESS]);
-        let slots = ["one", "two"].map(|window| slot_of(&call("Stop", window, "")).unwrap());
+        let slots = ["one", "two"].map(slot);
         assert!(slots.iter().all(|slot| read(slot).is_some()));
         seat.speak.send(()).unwrap();
         seat.speak.send(()).unwrap();
@@ -1274,7 +1296,7 @@ mod tests {
         crate::write_file(&broken, "{").unwrap();
         seat.prompt("one", PROGRESS);
         assert!(!stale.exists() && !broken.exists(), "they go with the next");
-        let slot = slot_of(&call("Stop", "one", "")).unwrap();
+        let slot = slot("one");
         let mode = std::fs::metadata(&slot).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         for _ in 0..2 {
