@@ -131,13 +131,14 @@ pub fn claim_takeover(node: &str, assignee: &str) -> Result<String> {
     if let Some((_, live)) = crate::live_other_hold_on_ticket(node, &actor, assignee) {
         return Err(refused(format!(
             "claim: {node} is held by another ({}, seat {}, still running, since {}), so `--takeover` refuses it and changes nothing. `ljos send {} TEXT` reaches the holder.",
-            live.assignee, live.seat, live.since_when(), live.seat
+            live.assignee, live.seat, live.since_when(), live.mailbox()
         )));
     }
+    let mailbox = crate::mailbox_of(&old);
     let lease = crate::lease_secs();
     if lease == 0 {
         return Err(refused(format!(
-            "claim: {node} is held by another ({old}, seat {seat}), and `--takeover` is off while LJOS_LEASE_SECS is 0, so it changes nothing. `ljos send {seat} TEXT` reaches the holder."
+            "claim: {node} is held by another ({old}, seat {seat}), and `--takeover` is off while LJOS_LEASE_SECS is 0, so it changes nothing. `ljos send {mailbox} TEXT` reaches the holder."
         )));
     }
     let quiet = crate::tracker_show_json(node)
@@ -152,7 +153,7 @@ pub fn claim_takeover(node: &str, assignee: &str) -> Result<String> {
             None => "the ticket carries no time to judge the claim by".to_string(),
         };
         return Err(refused(format!(
-            "claim: {node} is held by another ({old}, seat {seat}), and {said}, so `--takeover` refuses it and changes nothing. `ljos send {seat} TEXT` reaches the holder."
+            "claim: {node} is held by another ({old}, seat {seat}), and {said}, so `--takeover` refuses it and changes nothing. `ljos send {mailbox} TEXT` reaches the holder."
         )));
     };
 

@@ -828,7 +828,7 @@ fn invocations(line: &str, base: &Path, depth: u8) -> Vec<Inv> {
             if super::base_name(&cmd[0]) == "cd" {
                 if let Some(d) = cmd.get(1) {
                     if d != "-" && !d.starts_with('-') {
-                        cwd = join_dir(&cwd, d);
+                        cwd = cwd.join(d);
                     }
                 }
                 continue;
@@ -843,86 +843,31 @@ fn invocations(line: &str, base: &Path, depth: u8) -> Vec<Inv> {
     out
 }
 
-fn join_dir(base: &Path, dir: &str) -> PathBuf {
-    let path = Path::new(dir);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
 fn parse_git(inv: &Inv) -> Option<GitCmd> {
-    if super::base_name(&inv.words[0]) != "git" {
+    let (program, args) = inv.words.split_first()?;
+    if super::base_name(program) != "git" {
         return None;
     }
-    let mut i = 1;
     let mut cwd = inv.cwd.clone();
     let mut config = Vec::new();
-    while i < inv.words.len() {
-        let w = inv.words[i].as_str();
-        if w == "--" {
-            i += 1;
-            break;
-        }
-        if w == "-C" {
-            if let Some(d) = inv.words.get(i + 1) {
-                cwd = join_dir(&cwd, d);
+    let mut options = super::git_args::options(args);
+    for option in options.by_ref() {
+        match (option.name, option.value) {
+            ("-C", Some(dir)) => cwd = cwd.join(dir),
+            // `-c KEY` sets the key to true.
+            ("-c", Some(setting)) => {
+                let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
+                config.push((key.to_string(), value.to_string()));
             }
-            i += 2;
-            continue;
+            _ => {}
         }
-        if w == "-c" {
-            if let Some((k, v)) = inv.words.get(i + 1).and_then(|kv| kv.split_once('=')) {
-                config.push((k.to_string(), v.to_string()));
-            }
-            i += 2;
-            continue;
-        }
-        if let Some((k, v)) = w
-            .strip_prefix("-c")
-            .filter(|s| !s.is_empty() && s.contains('='))
-            .and_then(|kv| kv.split_once('='))
-        {
-            config.push((k.to_string(), v.to_string()));
-            i += 1;
-            continue;
-        }
-        if matches!(
-            w,
-            "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--config-env"
-                | "--exec-path"
-                | "--super-prefix"
-        ) {
-            i += 2;
-            continue;
-        }
-        if w.starts_with("--git-dir=")
-            || w.starts_with("--work-tree=")
-            || w.starts_with("--namespace=")
-            || w.starts_with("--config-env=")
-            || w.starts_with("--exec-path=")
-            || w.starts_with("--super-prefix=")
-        {
-            i += 1;
-            continue;
-        }
-        if w.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
     }
-    let sub = inv.words.get(i)?.clone();
-    let args = inv.words.get(i + 1..).unwrap_or(&[]).to_vec();
+    let (sub, args) = options.rest().split_first()?;
     Some(GitCmd {
         cwd,
         config,
-        sub,
-        args,
+        sub: sub.clone(),
+        args: args.to_vec(),
         shell: None,
     })
 }
@@ -1169,6 +1114,15 @@ mod tests {
         assert_eq!(calls[0].cwd, root.join("sub").join(".."));
         assert_eq!(calls[2].args, ["origin", "HEAD"]);
         assert!(git_calls("ls -la", Some(root)).unwrap().is_empty());
+        let calls = git_calls(
+            "git --attr-source HEAD -c push.followTags push; git --help push",
+            Some(root),
+        )
+        .unwrap();
+        assert_eq!(calls[0].sub, "push", "{calls:?}");
+        let setting = ("push.followTags".to_string(), "true".to_string());
+        assert_eq!(calls[0].config, [setting]);
+        assert_eq!(calls[1].sub, "--help", "{calls:?}");
 
         for (name, next) in [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")] {
             git(

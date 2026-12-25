@@ -1,10 +1,12 @@
-//! What a long-lived ljos-mcp gives back once nobody is calling it.
+//! What a long-lived ljos-mcp gives back between calls.
 //!
 //! A tool call parses whole pack listings, tracker files and transcripts.
 //! The parse is freed when the call returns, but glibc keeps freed pages
-//! in its arenas, so a server that answered a burst stayed at the burst's
-//! size for days. After [`drop_after`] without a call the server drops
-//! the listing it caches and asks the allocator to return free pages.
+//! in its arenas, and a server that answered a burst would stay at the
+//! burst's size for days. Once every [`drop_after`], while no call runs, the
+//! server drops the listing it caches and asks the allocator to return free
+//! pages. It does not wait for that long without a call: many conversations
+//! can share one server, and it is seldom quiet.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -241,6 +243,26 @@ fn parse_orphan(raw: &str) -> Option<Duration> {
     as_window(read_text(raw, ORPHAN_DEFAULT, true))
 }
 
+/// Have glibc return the free end of an arena once it is longer than its
+/// documented 128 KiB.
+///
+/// Without this call glibc raises that limit to twice the largest block it
+/// has freed, up to 64 MiB, and a pack listing is such a block. The arena of
+/// a thread grows in pieces of 64 MiB, so it would keep all it ever held:
+/// `malloc_trim` returns the end of the main arena and no other.
+///
+/// Call it before the process has a second thread.
+pub fn return_free_ends() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const KEPT: libc::c_int = 128 * 1024;
+        // SAFETY: mallopt takes no pointer, and no other thread allocates yet.
+        unsafe {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, KEPT);
+        }
+    }
+}
+
 /// Drop what the process caches and return free pages to the system.
 pub fn release_memory() {
     crate::drop_listing_cache();
@@ -271,16 +293,15 @@ pub fn call_started() -> CallActivity {
     CallActivity(())
 }
 
-/// Whether the server has sat without a call for `limit` since `last`:
-/// nothing in flight, and the last activity old enough.
+/// Whether no call is in flight and `since` is at least `limit` ago.
 #[must_use]
-pub fn idle_now(now: u64, last: u64, limit: Duration) -> bool {
-    IN_FLIGHT.load(Ordering::SeqCst) == 0 && crate::bookkeep::idle_due(now, last, limit)
+pub fn idle_now(now: u64, since: u64, limit: Duration) -> bool {
+    IN_FLIGHT.load(Ordering::SeqCst) == 0 && crate::bookkeep::idle_due(now, since, limit)
 }
 
-/// Start the thread that calls [`release_memory`] once the last tool call
-/// is [`drop_after`] old. One drop per quiet spell: a server nobody calls
-/// does not trim again and again.
+/// Start the thread that calls [`release_memory`] every [`drop_after`],
+/// between two calls when they keep coming. A server that nobody called
+/// since the last release has nothing to give back.
 pub fn spawn_idle_drop() {
     let Some(limit) = drop_after() else {
         return;
@@ -291,13 +312,13 @@ pub fn spawn_idle_drop() {
         .name("ljos-mcp-drop".into())
         .stack_size(64 * 1024)
         .spawn(move || {
-            let mut dropped_at = 0;
+            let mut released = crate::bookkeep::now_secs();
             loop {
                 std::thread::sleep(tick);
-                let last = crate::bookkeep::last_activity();
-                if last != dropped_at && idle_now(crate::bookkeep::now_secs(), last, limit) {
+                let now = crate::bookkeep::now_secs();
+                if crate::bookkeep::last_activity() >= released && idle_now(now, released, limit) {
                     release_memory();
-                    dropped_at = last;
+                    released = now;
                 }
             }
         });

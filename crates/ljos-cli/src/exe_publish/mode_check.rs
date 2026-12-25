@@ -36,6 +36,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the HUD creates its private socket directory before changing its mode",
     ),
     (
+        "crates/ljos-cli/src/bin/ljos-mcp/http.rs",
+        "run",
+        1,
+        "runs the installed server in this process's place",
+    ),
+    (
         "crates/ljos-cli/src/book_queue.rs",
         "kick",
         1,

@@ -111,7 +111,7 @@ The tracker commits each change, so git needs an identity:
    $ ljos doctor
    warn	seat source	no seat is set; reads use every seat, so run `export LJOS_SEAT=NAME`.
    info	encoder	not installed. Search matches words, so run `cargo install --locked packset-embed`.
-   info	sitting gate	not active here: no agent runner is above this shell, so the person's git is not gated; under one, a commit, merge, rebase, cherry-pick or push waits for a live sitting
+   info	sitting gate	not active here: no agent runner is above this shell, so the person's git is not gated; under one, a push onto a protected branch warns until its ticket has a settled consensus
    ok	config	no ljos.toml key and no LJOS_ variable is set; defaults stand
    ljos needs action: 1 row needs action. Optional extras: `ljos doctor --all`.
 
@@ -122,7 +122,7 @@ With no seat named, a ``seat source`` row says no seat is set, that reads use ev
 When the encoder is not installed, an ``encoder`` row follows and names the install command this machine can run. That is ``cargo binstall --locked packset-embed`` when cargo-binstall is installed, ``cargo install --locked packset-embed`` when cargo is, and the release install line otherwise. The sample shows the cargo line.
 A writer with no encoder binary is not described as loading, even if an earlier availability value is still present.
 The ``sitting-gate`` row follows that. With no agent runner above the shell the word is ``info``, and the person's commits, merges and pushes are not held.
-Under a runner the same row names the seat and the branches a push waits on, ``develop`` or ``main``, and a quorum of N names that push waits for.
+Under a runner the same row names the seat, the ticket it sits on, the branches the push check covers, ``develop`` and ``main``, and the quorum.
 A fresh tracker has no seat list, so that quorum is 2. When ``vissue.toml`` lists one active seat, that seat decides the push only when its single ballot is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs.
 A ``warn`` or ``no`` row names anything that still needs action. The summary counts those rows and does not call ljos ready while any remain. A ready line appears only when no row needs action. The config row is always printed. With nothing set it says the defaults apply. A missing ``ljos.toml`` is not a warning, because those defaults cover it. ``ljos doctor --fix`` writes that file when asked, and the file sets no keys. The next command is still ``ljos remember``. Add ``--all`` to see every row.
 ``ljos doctor --all`` also prints the optional ``git hooks`` row. When ``core.hooksPath`` is unset, that row ends with ``, so run `ljos git-hooks install`.`` It stays outside the short report and its action-row count.
@@ -181,7 +181,7 @@ The id and the review time are the ones that run printed. ``ljos show a6ae2751``
 That line is printed on the first write that had to pick a seat. A later write in the same place does not print it again. A conversation that already has a seat record writes as that seat and does not print the line.
 Typed at a terminal, the search row says ``lesson, today``.
 With no terminal, a script or cron as well as a runner, the same row says ``lesson, from an agent``.
-A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, ``stored from an agent because no terminal was found or a runner was detected; from your own login terminal, so run `ljos remember`.`` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
+A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, ``stored from an agent because no terminal was found or a runner was detected; typing `ljos remember` in your own login terminal stores it as yours.`` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
 
 .. BEGIN ljos-sample tutorial-script
 
@@ -194,7 +194,7 @@ A container, a CI runner, ``setsid``, or a parent process that carries a runner'
      id a6ae2751, next review 2026-11-12 21:40 +00:00
    saved as a standing lesson; run `ljos search "QUERY"` to read it
    stored from an agent because no terminal was found or a runner was detected;
-   from your own login terminal, so run `ljos remember`.
+   typing `ljos remember` in your own login terminal stores it as yours.
    $ ljos search "lexical default"
    matched by words (encoder not installed), so read
    https://leidarljos.github.io/ljos/getting-started.html#install or run

@@ -22,7 +22,11 @@ after a sync.
    $ ljos reply ID "looking"
 
 ``ljos send SEAT TEXT`` writes to one seat. ``ljos send --group NAME TEXT``
-writes to the other members. ``--interrupt`` puts the message ahead of the
+writes to the other members. A conversation of a runner is a seat with
+its own mail, such as ``cursor-nrfrlk4f2u``. ``ljos seat`` prints that name,
+and a tool call passes it as ``seat``. One ``ljos-mcp`` can serve them all:
+each reads the letters to its own name and no others, also where the
+tracker lists ``cursor`` as a seat. ``--interrupt`` puts the message ahead of the
 others on the next prompt. ``--issue ID`` threads it on that vissue issue,
 and a reply keeps the issue. ``ljos inbox`` lists what this seat has not
 read, and writes a receipt for each unread message it shows. A pack that does not answer before the command writes is an error that says nothing was written, so the command can run again. A message whose post fails after it went out prints ``send: POST /v1/atoms failed`` (``reply:`` for a reply) and does not say whether it was kept. ``ljos inbox --sync`` fetches the tracker first, so its line says the pack did not answer after the tracker fetch and does not say nothing was written. A writer that refuses this seat's token prints the ``PACKSET_PORT`` command to run instead of saying the pack did not answer. A pack that runs out of time prints ``pack busy, try again`` and exits 75.

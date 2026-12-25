@@ -130,7 +130,7 @@ Choose which branches the push check covers
 ===========================================
 
 ljos keeps one push check. A push onto a protected branch warns when the ticket of your
-sitting has no settled consensus. The push runs either way. It covers ``develop`` and ``main``
+sitting has no settled consensus. The push runs all the same. It covers ``develop`` and ``main``
 unless ``consensus_branches`` in ``ljos.toml`` names others. The user and seat files set the list.
 The repository's ``ljos.toml``, ``LJOS_CONFIG`` and ``.ljos/gates.toml`` only add branches to it.
 
@@ -153,4 +153,11 @@ With two or more names, or an empty roster, the push warns until the names reach
 The default ``quorum`` is 2.
 A user or seat layer can set another number.
 A repository layer can raise it.
+To hold such a push in one checkout, set this there:
+
+.. code:: bash
+
+   git config ljos.requirePushConsensus true
+
+The ``pre-push`` hook then stops a push onto a protected branch until its ticket has a settled consensus.
 For a push that must never happen, protect the branch on the forge as well.

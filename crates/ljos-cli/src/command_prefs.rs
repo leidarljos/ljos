@@ -202,7 +202,11 @@ fn command_words(line: &str) -> CommandWords {
         let program = program.rsplit('/').next().unwrap_or(program).to_lowercase();
         heads.push(program.clone());
         let rest: Vec<&str> = toks.collect();
-        if let Some(sub) = rest.iter().find(|w| !w.starts_with('-')) {
+        let words = match program.as_str() {
+            "git" => super::git_args::from_subcommand(&rest),
+            _ => rest.as_slice(),
+        };
+        if let Some(sub) = words.iter().find(|w| !w.starts_with('-')) {
             if matches!(
                 program.as_str(),
                 "git" | "cargo" | "go" | "docker" | "kubectl" | "npm"

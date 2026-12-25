@@ -31,7 +31,7 @@ A release newer than the crates.io copy says ``ahead of crates.io`` on that prog
 That is the release you installed. Search without the encoder is the ``encoder`` row:
 ``not installed. Search matches words``. A loaded encoder says ``loaded``. One that is still starting says ``loading``, and about how long is left when the writer reports it. One whose last encode failed says ``failed`` and the reason. The ``packset-embed`` row names ``cargo binstall --locked packset-embed`` when cargo-binstall is installed, ``cargo install --locked packset-embed`` when cargo is, ``sh scripts/install.sh`` when that file is in the working directory, and the release install line otherwise. ``ljos statusline`` works without ``ljos-hud``.
 ``ljos doctor`` with no ``--all`` also prints the sitting gate. Under a runner it
-names the seat and what a push onto a protected branch waits for. With no
+names the seat and the branches whose push it warns about. With no
 runner above the shell it says the person's git is not gated.
 ``info`` rows, including a missing cloud guard, are optional. A cloud seat runs
 ``ljos cloud up`` for that row. A machine that is not one can leave it.

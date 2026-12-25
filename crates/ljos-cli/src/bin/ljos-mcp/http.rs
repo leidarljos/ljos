@@ -1,6 +1,9 @@
-//! Streamable HTTP for one panel run.
+//! Streamable HTTP: one server for every window of a machine, or for one
+//! panel run.
 //!
-//! `--listen` binds the address it is given and serves `/mcp`.
+//! `--listen` binds the address it is given and serves `/mcp`. A socket the
+//! process was started with is used in place of a new one: see
+//! [`inherited_socket`].
 //! `--token-file` is the bearer token. The file is opened once with
 //! `O_NOFOLLOW`, `O_NONBLOCK` and `O_CLOEXEC`, and `fstat` on that handle
 //! requires a regular file of mode 0600 owned by this user. A trailing CR LF
@@ -10,16 +13,21 @@
 //! A present `Origin` outside the allow list is 403 before the bearer check
 //! and before the path check. A loopback bind allows a loopback `Origin`.
 //! `SIGTERM`, `SIGINT` and `SIGHUP` stop accepting. The call in progress
-//! writes its result, the batch window's notes are flushed, and the process
-//! exits 0.
+//! writes its result, the streams clients hold open are ended, the batch
+//! window's notes are flushed, and the process exits 0.
+//! When an install puts a new binary in this one's place, the server closes
+//! the same way at the first moment without a request, and the new binary
+//! takes over the process and its socket.
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, RawFd};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -27,19 +35,36 @@ use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{header, HeaderMap, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper::{header, HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::{watch, Semaphore};
 
 type ReplyBody = BoxBody<Bytes, Infallible>;
 type McpService = StreamableHttpService<super::server::LjosService, LocalSessionManager>;
 
 const TOKEN_CAP: u64 = 4096;
+
+/// Connections served at once. A window keeps one open for what the server
+/// sends on its own and opens another for each call, so this leaves room for
+/// well over a hundred windows. `main` raises the open-file limit above it.
+const MAX_CONNECTIONS: usize = 512;
+
+/// How long a connection may stay open without a request on it. HTTP clients
+/// commonly keep an unused connection 90 seconds for the next call. Closing
+/// later than they do means a call is not written to a closing connection.
+const IDLE_CONNECTION: Duration = Duration::from_secs(120);
+
+/// How often the server looks for a new binary in its place.
+const LOOK_FOR_BINARY: Duration = Duration::from_secs(5);
+
+/// The header that carries a client's session.
+const SESSION_HEADER: &str = "mcp-session-id";
 
 /// The token in `--token-file`.
 ///
@@ -50,7 +75,6 @@ const TOKEN_CAP: u64 = 4096;
 /// handle. A trailing CR LF or LF is dropped.
 pub(crate) fn read_token(path: &Path) -> anyhow::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     #[expect(
         clippy::disallowed_methods,
         reason = "opens the token file with O_NOFOLLOW, which File::open cannot set"
@@ -351,13 +375,15 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// The service `stdio` serves, behind `rmcp`'s Streamable HTTP handler.
-fn mcp_service(hosts: &[String], origins: &[String]) -> McpService {
+/// The service `stdio` serves, behind `rmcp`'s Streamable HTTP handler, and
+/// the call that ends every session with the stream it holds open.
+fn mcp_service(hosts: &[String], origins: &[String]) -> (McpService, impl FnOnce()) {
     let config = StreamableHttpServerConfig::default()
         .enforce_origin_validation()
         .with_allowed_hosts(hosts.iter().cloned())
         .with_allowed_origins(origins.iter().cloned());
-    StreamableHttpService::new(
+    let sessions = config.cancellation_token.clone();
+    let service = StreamableHttpService::new(
         || {
             Ok(super::server::LjosService(
                 super::server::LjosServer::from_env(),
@@ -365,15 +391,51 @@ fn mcp_service(hosts: &[String], origins: &[String]) -> McpService {
         },
         Arc::new(LocalSessionManager::default()),
         config,
-    )
+    );
+    (service, move || sessions.cancel())
 }
 
-/// Keeps this request's queue place until the response body is dropped.
-/// `call_tool` keeps the same place until the handler returns, and the
-/// place leaves the queue when both are gone.
+/// The requests whose answer has not been written. The stream a client opens
+/// with `GET` for the server's own messages is left out: it has no end.
+#[derive(Clone)]
+struct Requests(Arc<watch::Sender<usize>>);
+
+impl Requests {
+    fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+
+    fn enter(&self) -> Running {
+        self.0.send_modify(|count| *count += 1);
+        Running(self.clone())
+    }
+
+    fn none(&self) -> bool {
+        *self.0.borrow() == 0
+    }
+
+    async fn finished(&self) {
+        // The sender is `self`, so the channel stays open while this waits.
+        let _ = self.0.subscribe().wait_for(|count| *count == 0).await;
+    }
+}
+
+/// One request in [`Requests`], until this is dropped.
+struct Running(Requests);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0 .0.send_modify(|count| *count -= 1);
+    }
+}
+
+/// Keeps this request's queue place and its place in [`Requests`] until the
+/// response body is dropped. `call_tool` keeps the same queue place until the
+/// handler returns, and the place leaves the queue when both are gone.
 struct HeldBody {
     inner: ReplyBody,
     permit: Option<super::server::OrderPermit>,
+    _running: Option<Running>,
 }
 
 impl Body for HeldBody {
@@ -402,20 +464,25 @@ impl Drop for HeldBody {
     }
 }
 
-fn hold_permit(
+fn hold_until_written(
     response: Response<ReplyBody>,
     permit: Option<super::server::OrderPermit>,
+    running: Option<Running>,
 ) -> Response<ReplyBody> {
     let (parts, body) = response.into_parts();
     let held = HeldBody {
         inner: body,
         permit,
+        _running: running,
     };
     Response::from_parts(parts, held.boxed())
 }
 
+/// Read the body and queue its call. `connection` names the client: see
+/// [`connection_name`].
 async fn buffered(
     req: Request<Incoming>,
+    connection: String,
 ) -> Result<(Request<Full<Bytes>>, Option<super::server::OrderPermit>), Response<ReplyBody>> {
     const CAP: usize = 4 * 1024 * 1024;
     if req
@@ -455,24 +522,41 @@ async fn buffered(
         }
     };
     let bytes = collected.to_bytes();
-    let (body, permit) = match super::server::prepare_ordered_body(&bytes) {
+    let (body, permit) = match super::server::prepare_ordered_body(&bytes, connection) {
         Some((rewritten, permit)) => (Bytes::from(rewritten), Some(permit)),
         None => (bytes, None),
     };
     Ok((Request::from_parts(parts, Full::new(body)), permit))
 }
 
+/// The client a request belongs to: its session, else its own connection. A
+/// protocol version without sessions names none, and one connection carries
+/// one request at a time.
+fn connection_name(headers: &HeaderMap, peer: SocketAddr) -> String {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map_or_else(|| peer.to_string(), str::to_string)
+}
+
+/// What every connection of one server shares.
+struct Shared {
+    service: McpService,
+    token: Vec<u8>,
+    origins: Vec<String>,
+    requests: Requests,
+}
+
 async fn dispatch(
-    service: Arc<McpService>,
-    token: Arc<Vec<u8>>,
-    origins: Arc<Vec<String>>,
+    shared: &Shared,
+    peer: SocketAddr,
     req: Request<Incoming>,
 ) -> Response<ReplyBody> {
     super::lifetime::note_request();
-    if origin_rejected(req.headers(), &origins) {
+    if origin_rejected(req.headers(), &shared.origins) {
         return plain(StatusCode::FORBIDDEN, AuthHeader::None, b"forbidden\n");
     }
-    match bearer(req.headers(), &token) {
+    match bearer(req.headers(), &shared.token) {
         Bearer::Absent => {
             return plain(
                 StatusCode::UNAUTHORIZED,
@@ -499,30 +583,209 @@ async fn dispatch(
     if req.uri().path() != "/mcp" {
         return plain(StatusCode::NOT_FOUND, AuthHeader::None, b"not found\n");
     }
-    let (req, permit) = match buffered(req).await {
+    let running = (req.method() != Method::GET).then(|| shared.requests.enter());
+    let connection = connection_name(req.headers(), peer);
+    let (req, permit) = match buffered(req, connection).await {
         Ok(pair) => pair,
         Err(response) => return response,
     };
-    let response = service.handle(req).await;
-    hold_permit(response, permit)
+    let response = shared.service.handle(req).await;
+    hold_until_written(response, permit, running)
 }
 
-/// Bind `addr` and serve until `SIGTERM`, `SIGINT`, `SIGHUP`, or an accept
-/// error other than `Interrupted`.
+/// The first descriptor `LISTEN_FDS` counts from.
+const LISTEN_FD: RawFd = 3;
+
+/// The variables a service manager names passed sockets with.
+const LISTEN_VARS: [&str; 4] = [
+    "LISTEN_PID",
+    "LISTEN_PIDFDID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
+
+/// Set or clear close-on-exec, so a program this one starts does not keep
+/// the port open.
+fn set_close_on_exec(fd: RawFd, on: bool) -> std::io::Result<()> {
+    let flags = if on { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: `F_SETFD` takes the descriptor and an integer, no pointer.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The listening socket this process was started with, by the `LISTEN_FDS`
+/// protocol of `sd_listen_fds(3)`: from a systemd socket unit, or from the
+/// server whose place it took ([`Replacement::run`]). `None` when it was
+/// handed none.
 ///
-/// That event stops the accept loop. Connections already accepted run to
-/// completion and write their results. The batch window's notes are flushed
+/// The variables are removed, so no program this one starts reads them. Call
+/// this on the main thread before the runtime starts.
+///
+/// # Errors
+///
+/// More than one socket was passed, or one that listens on another address
+/// than `--listen` names.
+pub(crate) fn inherited_socket(addr: SocketAddr) -> anyhow::Result<Option<std::net::TcpListener>> {
+    let passed = std::env::var("LISTEN_FDS").ok();
+    let owner = std::env::var("LISTEN_PID").ok();
+    for name in LISTEN_VARS {
+        // SAFETY: this runs on the main thread before the runtime starts,
+        // so no other thread is reading the environment.
+        unsafe { std::env::remove_var(name) };
+    }
+    if owner.and_then(|pid| pid.parse().ok()) != Some(std::process::id()) {
+        return Ok(None);
+    }
+    match passed.and_then(|count| count.parse::<u32>().ok()) {
+        None | Some(0) => return Ok(None),
+        Some(1) => {}
+        Some(count) => {
+            anyhow::bail!("`LISTEN_FDS` passes {count} sockets, and `--listen` takes one")
+        }
+    }
+    set_close_on_exec(LISTEN_FD, true).context("the socket `LISTEN_FDS` passes")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "takes the listening socket this process was started with"
+    )]
+    // SAFETY: the protocol hands this process descriptor 3 as its own, and
+    // the variables that name it are gone, so nothing takes it twice.
+    let socket = unsafe { std::net::TcpListener::from_raw_fd(LISTEN_FD) };
+    let bound = socket
+        .local_addr()
+        .context("the socket `LISTEN_FDS` passes")?;
+    let any_port = addr.port() == 0 && bound.ip() == addr.ip();
+    if bound != addr && !any_port {
+        anyhow::bail!("`LISTEN_FDS` passes a socket on {bound}, and `--listen` names {addr}");
+    }
+    socket.set_nonblocking(true)?;
+    Ok(Some(socket))
+}
+
+/// A new binary in this one's place, and the socket it is to serve.
+pub(crate) struct Replacement {
+    program: PathBuf,
+    socket: std::net::TcpListener,
+}
+
+impl Replacement {
+    /// Run the new binary in this process with the same arguments. Clients
+    /// that connect meanwhile wait in the socket's queue, and a service
+    /// manager sees no restart. Returns only when the program does not start.
+    pub(crate) fn run(self) -> anyhow::Error {
+        use std::os::unix::process::CommandExt as _;
+        let socket = self.socket.into_raw_fd();
+        if socket != LISTEN_FD {
+            // SAFETY: both are plain descriptors of this process. What held
+            // number 3 belongs to this program, which is about to end.
+            if unsafe { libc::dup2(socket, LISTEN_FD) } == -1 {
+                return std::io::Error::last_os_error().into();
+            }
+        }
+        if let Err(err) = set_close_on_exec(LISTEN_FD, false) {
+            return err.into();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs the installed `ljos-mcp` in this process's place"
+        )]
+        let err = std::process::Command::new(&self.program)
+            .args(std::env::args_os().skip(1))
+            .env("LISTEN_FDS", "1")
+            .env("LISTEN_PID", std::process::id().to_string())
+            .exec();
+        anyhow::Error::new(err).context(format!("start {}", self.program.display()))
+    }
+}
+
+/// Whether `program` starts here and takes a passed socket. A copy still
+/// being written does not start, and a version without [`inherited_socket`]
+/// would find its port taken.
+fn takes_socket(program: &Path) -> bool {
+    program.to_str().is_some_and(|program| {
+        ljos_cli::run_for(program, &["--help"], Duration::from_secs(5))
+            .is_ok_and(|said| said.stdout.contains("LISTEN_FDS"))
+    })
+}
+
+/// Why the server stops accepting.
+enum End {
+    Stopped,
+    Replaced(PathBuf),
+}
+
+/// The three signals that stop the server.
+struct Signals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn any(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
+}
+
+/// Wait for a stop signal, or for a moment without a request once a new
+/// binary is in this one's place.
+async fn ending(mut signals: Signals, requests: Requests) -> End {
+    let mut look = tokio::time::interval(LOOK_FOR_BINARY);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = signals.any() => return End::Stopped,
+            _ = look.tick() => {}
+        }
+        let Some(program) = super::server::replaced_binary() else {
+            continue;
+        };
+        let asked = program.clone();
+        let ready = tokio::task::spawn_blocking(move || takes_socket(&asked)).await;
+        if ready.unwrap_or(false) && requests.none() {
+            return End::Replaced(program);
+        }
+    }
+}
+
+/// Serve `addr` until `SIGTERM`, `SIGINT`, `SIGHUP`, an accept error other
+/// than `Interrupted`, or a new binary in this one's place, which is returned
+/// with the socket.
+///
+/// That event stops the accept loop. Connections already accepted write the
+/// answers they owe. The streams clients hold open have no end, so they are
+/// ended once those answers are out. The batch window's notes are flushed
 /// after that, and the function returns so the process can exit 0.
 pub(crate) async fn serve(
     addr: SocketAddr,
+    socket: Option<std::net::TcpListener>,
     hosts: &[String],
     token: Vec<u8>,
-) -> anyhow::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
+) -> anyhow::Result<Option<Replacement>> {
     ljos_cli::shield_tool_children();
     let _book_finish = super::arm_server();
-    let listener = TcpListener::bind(addr).await?;
+    let listener = match socket {
+        Some(socket) => TcpListener::from_std(socket)?,
+        None => TcpListener::bind(addr).await?,
+    };
     let bound = listener.local_addr()?;
+    let signals = Signals::new()?;
     ljos_cli::say!("ljos-mcp listening on {bound}");
     #[expect(
         clippy::disallowed_methods,
@@ -530,73 +793,75 @@ pub(crate) async fn serve(
     )]
     let _ = std::io::stderr().flush();
 
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hangup = signal(SignalKind::hangup())?;
     let origins = allowed_origins(addr.ip().is_loopback(), hosts);
-    let service = Arc::new(mcp_service(hosts, &origins));
-    let token = Arc::new(token);
-    let origins = Arc::new(origins);
+    let (service, end_sessions) = mcp_service(hosts, &origins);
+    let requests = Requests::new();
+    let shared = Arc::new(Shared {
+        service,
+        token,
+        origins,
+        requests: requests.clone(),
+    });
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(IDLE_CONNECTION);
     let graceful = GracefulShutdown::new();
-    const MAX_HTTP_CONNECTIONS: usize = 64;
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut ending = std::pin::pin!(ending(signals, requests.clone()));
 
-    loop {
+    let end = loop {
         let permit = tokio::select! {
             biased;
-            _ = term.recv() => break,
-            _ = interrupt.recv() => break,
-            _ = hangup.recv() => break,
-            permit = Arc::clone(&conn_limit).acquire_owned() => match permit {
+            end = &mut ending => break end,
+            permit = Arc::clone(&free).acquire_owned() => match permit {
                 Ok(permit) => permit,
-                Err(_) => break,
+                Err(_) => break End::Stopped,
             },
         };
         let accepted = tokio::select! {
             biased;
-            _ = term.recv() => None,
-            _ = interrupt.recv() => None,
-            _ = hangup.recv() => None,
-            accepted = listener.accept() => Some(accepted),
+            end = &mut ending => break end,
+            accepted = listener.accept() => accepted,
         };
-        let Some(accepted) = accepted else {
-            drop(permit);
-            break;
-        };
-        let (stream, _) = match accepted {
+        let (stream, peer) = match accepted {
             Ok(pair) => pair,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                drop(permit);
-                continue;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 ljos_cli::say!("ljos-mcp stopped accepting: {err}");
-                drop(permit);
-                break;
+                break End::Stopped;
             }
         };
         let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
-        let service = Arc::clone(&service);
-        let token = Arc::clone(&token);
-        let origins = Arc::clone(&origins);
-        let svc = service_fn(move |req| {
-            let service = Arc::clone(&service);
-            let token = Arc::clone(&token);
-            let origins = Arc::clone(&origins);
-            async move { Ok::<_, Infallible>(dispatch(service, token, origins, req).await) }
+        let shared = Arc::clone(&shared);
+        let answer = service_fn(move |req| {
+            let shared = Arc::clone(&shared);
+            async move { Ok::<_, Infallible>(dispatch(&shared, peer, req).await) }
         });
-        let conn = http1::Builder::new().serve_connection(io, svc);
-        let watched = graceful.watch(conn);
+        let watched = graceful.watch(http.serve_connection(TokioIo::new(stream), answer));
         tokio::spawn(async move {
             let _permit = permit;
             let _ = watched.await;
         });
-    }
+    };
 
-    drop(listener);
-    let _ = tokio::time::timeout(super::lifetime::settle_window(), graceful.shutdown()).await;
+    let replacement = match end {
+        End::Stopped => {
+            drop(listener);
+            None
+        }
+        End::Replaced(program) => Some(Replacement {
+            program,
+            socket: listener.into_std()?,
+        }),
+    };
+    let closed = async {
+        tokio::join!(graceful.shutdown(), async {
+            requests.finished().await;
+            end_sessions();
+        });
+    };
+    let _ = tokio::time::timeout(super::lifetime::settle_window(), closed).await;
     let _ = tokio::task::spawn_blocking(ljos_cli::flush_held_tracker_writes).await;
     ljos_cli::retire_seat(ljos_cli::runner_pid());
-    Ok(())
+    Ok(replacement)
 }

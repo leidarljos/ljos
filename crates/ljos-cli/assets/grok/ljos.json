@@ -63,6 +63,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "^mcp__.+__(agent_prompt|agent_start|pane_run|pane_send_text|pane_send_input|call)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{ljos} hook",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreCompact": [

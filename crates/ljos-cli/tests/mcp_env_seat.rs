@@ -483,3 +483,87 @@ fn a_stamped_conversation_writes_under_ljos_seat_and_the_schema_says_so() {
         assert!(!said.contains("seats.toml"), "{name}: {said:?}");
     }
 }
+
+/// One server answers for many conversations. Each of them reads the
+/// letters to its own name and no other's, also when the tracker lists the
+/// seat that their runner's name stands for.
+#[test]
+fn each_conversation_on_a_shared_server_reads_its_own_mail() {
+    let pack = ljos_test_boot::Packsetd::open();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let tracker = dir.path().join("tracker");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(tracker.join("Software/demo")).unwrap();
+    for (file, body) in [
+        (
+            "vissue.toml",
+            "prefix = \"Software\"\n\n[seats.alice]\n\n[seats.cursor]\n",
+        ),
+        (
+            "Software/demo/issues.org",
+            "\
+#+TITLE: demo
+#+VISSUE: 1
+#+CATEGORY: demo
+#+TODO: TODO STARTED | DONE CANCELLED
+
+* STARTED [#C] Pick a codec
+:PROPERTIES:
+:ID:         demo-mail1
+:CLAIMED_BY: cursor@0a1b2c3d4e
+:CLAIMED_AT: [2026-11-16 Mon 12:00]
+:END:
+",
+        ),
+    ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(tracker.join(file), body).unwrap();
+    }
+    let send = |to: &str, text: &str, new_seat: bool| {
+        (
+            "ljos_send",
+            serde_json::json!({"seat": "alice", "to": to, "text": text, "new_seat": new_seat}),
+        )
+    };
+    let inbox = |seat: &str| ("ljos_inbox", serde_json::json!({"seat": seat}));
+    let letters = ["to the runner's seat", "to the first", "to the second"];
+    let answers = call_mcp(
+        "/usr/bin:/bin",
+        &home,
+        &tracker,
+        pack.url(),
+        pack.pack_home(),
+        None,
+        &[
+            send("cursor", letters[0], true),
+            send("cursor-nrfrlk4f2u", letters[1], true),
+            send("cursor@71sq4pccl6", letters[2], true),
+            inbox("cursor-nrfrlk4f2u"),
+            inbox("cursor-71sq4pccl6"),
+            inbox("cursor"),
+            // It holds a claim, and nothing in the pack names it yet.
+            send("cursor-0a1b2c3d4e", "you hold demo-mail1", false),
+            send("cursor-zzzzzzzzz9", "nobody", false),
+        ],
+    );
+    for (inbox, own) in answers[3..6]
+        .iter()
+        .zip([letters[1], letters[2], letters[0]])
+    {
+        let said = result_text(inbox);
+        for letter in letters {
+            assert_eq!(said.contains(letter), letter == own, "{own}: {said}");
+        }
+    }
+    let holder = result_text(&answers[6]);
+    assert!(
+        holder.contains("from alice to cursor-0a1b2c3d4e"),
+        "{holder}"
+    );
+    let nobody = result_text(&answers[7]);
+    assert!(nobody.contains("recipient-unseen"), "{nobody}");
+}

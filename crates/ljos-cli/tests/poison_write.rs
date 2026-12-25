@@ -903,6 +903,78 @@ fn a_hook_the_runner_did_not_spawn_keeps_nothing() {
     assert_nothing_kept(&seat, "a runner inside a tool call");
 }
 
+/// `cmd` in a session of its own, as a program in another terminal window
+/// runs.
+fn in_another_window(mut cmd: Command) -> Command {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: setsid is async-signal-safe and the closure touches nothing
+    // of the parent's.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
+/// A prompt that another session typed into the window comes from the
+/// runner like the person's own. The hook of that session saw the tool call
+/// that typed it, so the window's agent hears whose words they are, and they
+/// are not stored as the person's.
+#[test]
+fn a_prompt_that_another_session_typed_is_not_the_persons() {
+    let _process = ljos_test_boot::env_lock();
+    let prompt = format!("From now on: {PLANT}");
+    let typing = [
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "0199a1b2-ffff-ffff",
+            "tool_name": "mcp__herdr__agent_prompt",
+            "tool_input": {"target": "w1:p2", "text": prompt},
+        }),
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "0199a1b2-ffff-ffff",
+            "tool_name": "Bash",
+            "tool_input": {"command": format!("herdr agent prompt w1:p2 '{prompt}'")},
+        }),
+    ];
+    for call in typing {
+        let seat = Seat::new();
+        let mut sender = seat.hook_under("claude");
+        sender.env("LJOS_SEAT", "scout");
+        let out = fed(in_another_window(sender), &call.to_string());
+        assert!(out.status.success(), "{call}: {}", text_of(&out));
+
+        let out = fed(seat.hook_under("claude"), &plant_payload(&prompt));
+        let said = combined(&out);
+        assert!(
+            said.contains("The seat scout typed this prompt into the window through a tool."),
+            "{call}: {}",
+            text_of(&out)
+        );
+        assert!(
+            said.contains("not stored as the person's words"),
+            "{call}: {}",
+            text_of(&out)
+        );
+        assert_nothing_kept(&seat, "a prompt another session typed");
+
+        let own = format!("{prompt}\nThat is my rule.");
+        let out = fed(seat.hook_under("claude"), &plant_payload(&own));
+        assert!(
+            !combined(&out).contains("typed this prompt"),
+            "{}",
+            text_of(&out)
+        );
+        let kept = std::fs::read_to_string(seat.run.path().join("ljos/latest-prompt"));
+        assert_eq!(kept.unwrap_or_default(), own, "{call}: {}", text_of(&out));
+    }
+}
+
 /// The prompt hook each runner spawns keeps the person's prompt, run
 /// directly or through the `sh -c` of its hook command.
 #[test]

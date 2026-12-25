@@ -5,7 +5,8 @@
 //! returns early drops the guard, and the drop removes the temporary. A
 //! process killed between the write and the rename leaves one behind;
 //! [`sweep_stale`] removes those once they are an hour old and the
-//! process named in them is gone.
+//! process named in them is gone. A writer holds a lock on its temporary
+//! until the rename, and a locked one is never swept.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -61,6 +62,9 @@ impl TempFile {
             .write(true)
             .create_new(true)
             .open(&path)?;
+        // The kernel drops the lock with the process. A filesystem without
+        // locks leaves the sweep with the pid in the name.
+        let _ = file.try_lock();
         Ok((
             Self {
                 path,
@@ -113,9 +117,13 @@ pub(crate) fn replace_file_with(
     let (tmp, mut file) = TempFile::beside(path)?;
     file.write_all(body.as_bytes())?;
     file.sync_all()?;
-    drop(file);
     before_rename(tmp.path())?;
-    tmp.publish(path)
+    // The lock holds until the temporary has the name of `path`. A child
+    // that another thread has just started shares it, so closing `file`
+    // alone could leave it held for a moment.
+    let published = tmp.publish(path);
+    let _ = file.unlock();
+    published
 }
 
 /// Whether `name` is a temporary this module or vissue writes:
@@ -156,57 +164,75 @@ fn writer_alive(pid: u32) -> bool {
 
 /// Remove temporaries in `dir` older than [`STALE_AFTER`] whose writer pid
 /// is no longer running. Returns how many went. A file with no pid in its
-/// name, or that cannot be read or removed, is left.
+/// name, one that its writer has locked, or one that cannot be read or
+/// removed, is left.
 pub(crate) fn sweep_stale(dir: &Path) -> usize {
-    sweep_older_than(dir, STALE_AFTER)
+    sweep_older_than(dir, STALE_AFTER, |pid| !writer_alive(pid))
 }
 
 /// [`sweep_stale`] once per directory per process. A tracker write opens
 /// the same directory many times in a sitting.
 pub(crate) fn sweep_stale_once(dir: &Path) -> usize {
-    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    {
-        let mut seen = SWEPT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !seen.get_or_insert_with(HashSet::new).insert(key) {
-            return 0;
-        }
+    if first_sweep(dir) {
+        sweep_stale(dir)
+    } else {
+        0
     }
-    sweep_stale(dir)
 }
 
-fn sweep_older_than(dir: &Path, age: Duration) -> usize {
+/// [`sweep_stale_once`] for a directory whose only writer is this module.
+///
+/// A writer in a process namespace of its own is process 1 there, and a host
+/// always has a process 1. Every writer here holds a lock on its temporary,
+/// so one of writer 1 that nobody has locked was abandoned.
+pub(crate) fn sweep_own_once(dir: &Path) -> usize {
+    if first_sweep(dir) {
+        sweep_older_than(dir, STALE_AFTER, |pid| pid == 1 || !writer_alive(pid))
+    } else {
+        0
+    }
+}
+
+/// Whether this process has not swept `dir` yet.
+fn first_sweep(dir: &Path) -> bool {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    SWEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(key)
+}
+
+fn sweep_older_than(dir: &Path, age: Duration, gone: impl Fn(u32) -> bool) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let now = SystemTime::now();
-    let mut gone = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| is_temp_name(name)) else {
-            continue;
-        };
-        match temp_writer_pid(name) {
-            Some(pid) if !writer_alive(pid) => {}
-            _ => continue,
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let old = meta
-            .modified()
-            .ok()
-            .and_then(|at| now.duration_since(at).ok())
-            .is_some_and(|since| since >= age);
-        if old && std::fs::remove_file(entry.path()).is_ok() {
-            gone += 1;
-        }
-    }
-    gone
+    entries
+        .flatten()
+        .filter(|entry| old_temp_writer(entry, age).is_some_and(&gone))
+        .map(|entry| entry.path())
+        .filter(|path| !locked(path) && std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// The writer pid in the name of `entry`, when that is a temporary last
+/// written at least `age` ago.
+fn old_temp_writer(entry: &std::fs::DirEntry, age: Duration) -> Option<u32> {
+    let name = entry.file_name();
+    let writer = temp_writer_pid(name.to_str().filter(|name| is_temp_name(name))?)?;
+    let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+    let since = SystemTime::now().duration_since(meta.modified().ok()?);
+    since.is_ok_and(|since| since >= age).then_some(writer)
+}
+
+/// Whether a process holds a lock on `path`.
+fn locked(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -318,7 +344,7 @@ pub(crate) mod tests {
         pid
     }
 
-    fn age(path: &Path, by: Duration) {
+    pub(crate) fn age(path: &Path, by: Duration) {
         #[expect(
             clippy::disallowed_methods,
             reason = "opens a path that is not a git hook"
@@ -389,6 +415,55 @@ pub(crate) mod tests {
             assert!(path.exists(), "{} was swept", path.display());
         }
         assert!(!dead.exists());
+    }
+
+    /// In a directory that only this module writes to, the lock tells
+    /// whether writer 1 is at work: on the host that number is always taken.
+    #[test]
+    fn an_unlocked_temporary_of_writer_one_goes_where_every_writer_locks() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let place = |suffix: &str| dir.path().join(format!(".1.leaf.tmp.{suffix}"));
+        let left = place("1-1-0");
+        let at_work = place("1-2-0");
+        let young = place("1-3-0");
+        let mine = place(&format!("{}-1-0", std::process::id()));
+        for path in [&left, &at_work, &young, &mine] {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "writes a file that is not a git hook"
+            )]
+            std::fs::write(path, "half a write").unwrap();
+        }
+        for path in [&left, &at_work, &mine] {
+            age(path, STALE_AFTER * 3);
+        }
+        let writer = std::fs::File::open(&at_work).unwrap();
+        writer.try_lock().unwrap();
+        assert_eq!(sweep_own_once(dir.path()), 1);
+        assert!(!left.exists());
+        for path in [&at_work, &young, &mine] {
+            assert!(path.exists(), "{} was swept", path.display());
+        }
+        assert_eq!(sweep_own_once(dir.path()), 0, "once per process");
+    }
+
+    /// A temporary is locked from its first byte to the rename, so a sweep
+    /// by any process on the host leaves it, however old it is.
+    #[test]
+    fn a_writer_at_work_holds_the_lock_on_its_temporary() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issues.org");
+        replace_file_with(&path, "new\n", |tmp| {
+            assert!(locked(tmp), "{}", tmp.display());
+            age(tmp, STALE_AFTER * 3);
+            assert_eq!(sweep_older_than(dir.path(), STALE_AFTER, |_| true), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!locked(&path), "the published file is free");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
     }
 
     #[test]

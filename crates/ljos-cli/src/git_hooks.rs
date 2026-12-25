@@ -1337,19 +1337,25 @@ fn gate(name: &str, refs: &str) -> Result<()> {
     deliver_refusal(name, refused, blocking)
 }
 
+/// What an ordinary checkout adds to a push line.
+const RUNS_ANYWAY: &str =
+    "the push runs; `git config ljos.requirePushConsensus true` makes this checkout hold one";
+
 /// Hand `refused` back to the hook.
 ///
 /// A release checkout and `ljos.requirePushConsensus` return the error, so
 /// a current pre-push block (`|| exit 1`) stops the push. An ordinary
-/// checkout prints the refusal and the push runs. The drop note is printed
-/// only then, and only when the hook git actually runs predates this gate.
+/// checkout prints what the push lacks, says that it runs, and lets it run.
+/// The drop note is printed only then, and only when the hook git actually
+/// runs predates this gate.
 /// A blocking refusal stays an error even if that script ignores the exit;
 /// [`dropped`] adds the note to the error instead of turning it into success.
 fn deliver_refusal(name: &str, refused: anyhow::Error, blocking: bool) -> Result<()> {
     if blocking {
         return Err(refused);
     }
-    say!("ljos: sitting-gate: {refused:#}");
+    say!("ljos: {refused:#}");
+    say!("ljos: {RUNS_ANYWAY}");
     if let Some(why) = dropped_refusal(name) {
         say!("ljos: {why}");
     }
@@ -1687,21 +1693,20 @@ fn gate_runner(name: &str, refs: &str, expected: Option<&str>) -> Result<()> {
         return Err(anyhow!("sitting-gate: {}", crate::push_tracker_slow_line()));
     }
     if issue.is_empty() {
-        let why = "the sitting has no settled consensus".to_string();
-        let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
-        return Err(anyhow!("sitting-gate: {wait}"));
+        let lacks = crate::sitting_gate::push_without_ticket(&dest, &cfg.branches);
+        return Err(anyhow!("sitting-gate: {lacks}"));
     }
     if let Err(reason) =
         crate::protected_push_decision(&issue, &active_seat, cfg.quorum, expected.is_some())
     {
-        let why = format!("the sitting has no settled consensus: {reason}");
         if expected.is_some() {
+            let why = format!("the sitting has no settled consensus: {reason}");
             return Err(anyhow!(
                 "sitting-gate: {dest}: {why}. This checkout requires signed ticket consensus on {issue}, or an operator push grant (`ljos seat grant {seat_slug} push={issue} --quote TEXT --at TIME --via {seat_slug}`)."
             ));
         }
-        let wait = crate::sitting_gate::seats_wait(&dest, &cfg.branches, &issue, &why);
-        return Err(anyhow!("sitting-gate: {wait}"));
+        let lacks = crate::sitting_gate::unsettled_push(&dest, &cfg.branches, &issue, &reason);
+        return Err(anyhow!("sitting-gate: {lacks}"));
     }
     Ok(())
 }

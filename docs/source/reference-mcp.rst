@@ -117,3 +117,58 @@ takes ``issue``, the checklist id, and ``lesson``. It marks that id done and nam
 ``ljos_schedule`` is a read-only tool outside the core set (``LJOS_MCP_TOOLS=core,schedule`` or ``all``).
 It plans conflict-free parallel execution waves over open tracker tickets and live holds, or
 audits git-touched paths under ``repo_root`` against one ticket's declared ``FILES`` scopes when ``audit`` is passed.
+
+Over HTTP
+=========
+
+``ljos-mcp`` reads JSON-RPC from standard input.
+With ``--listen`` it serves the same tools over Streamable HTTP at ``/mcp``.
+:doc:`Run one server for every window <howto-shared-server>` sets one up.
+
+====================== ====================================================================================================================================================================
+Flag                   Meaning
+====================== ====================================================================================================================================================================
+``--listen ADDR:PORT`` the address to serve
+``--token-file PATH``  the bearer token, which ``--listen`` needs: a regular file of mode 0600 that this user owns, at most 4 KiB, and no symbolic link; a line break at its end is dropped
+``--host NAME``        one more name for the ``Host`` allow list; repeat the flag for each name
+``--seat NAME``        the seat a read runs as, the same as ``LJOS_SEAT``
+``--tracker DIR``      the tracker to serve, the same as ``VISSUE_ROOT``
+====================== ====================================================================================================================================================================
+
+Every request carries ``Authorization: Bearer TOKEN``.
+
+============================================ =============================================================================
+Answer                                       When
+============================================ =============================================================================
+401 with ``realm``"ljos-mcp"=                the request has no credential
+401 with ``error``"invalid\ :sub:`token`"=   the token does not match
+400 with ``error``"invalid\ :sub:`request`"= the ``Authorization`` header is malformed or sent twice
+403                                          the ``Origin`` is not on the allow list; this is checked first, on every path
+404                                          the path is not ``/mcp``, or the session has ended
+413                                          the body is larger than 4 MiB
+============================================ =============================================================================
+
+A request without an ``Origin`` is allowed.
+A server on a loopback address allows the origins ``http://127.0.0.1:*``, ``http://localhost:*`` and ``http://[::1]:*``.
+A server that listens on every address answers to this machine's host name and to each ``--host`` value.
+
+A session ends after five minutes without a request, and the client opens a new one.
+The server takes 512 connections, closes one that has been idle for two minutes, and runs 32 calls at once.
+
+``SIGTERM``, ``SIGINT`` and ``SIGHUP`` stop it.
+The calls in progress write their results, the event streams end, the notes of the batch window are committed, and the process exits 0.
+After an install it runs the new ``ljos-mcp`` in its own process, on the same socket, at the first moment without a request.
+A service manager can own the socket and pass it with ``LISTEN_FDS``, as systemd does for a socket unit.
+
+Serve a copy of the tracker
+---------------------------
+
+A panel can write to a throwaway clone, served with ``--tracker``.
+Fold the clone's commits back from the main tracker:
+
+.. code:: console
+
+   $ git fetch /path/to/copy HEAD
+   $ git merge --ff-only FETCH_HEAD
+
+When ``issues.org`` conflicts, the line ``*.org merge=ljos-org`` in the tracker's ``.gitattributes`` names the merge driver, ``ljos merge-org %O %A %B``.

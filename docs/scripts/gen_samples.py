@@ -290,6 +290,11 @@ def rst_src(body: str, lang: str = "text") -> str:
     return f"\n.. code:: {lang}\n\n" + indented + "\n\n"
 
 
+def md_src(body: str) -> str:
+    """A `text` fence. The README's plain fences are commands a test runs."""
+    return "```text\n" + body.rstrip("\n") + "\n```\n"
+
+
 def replace_region(text: str, begin: str, end: str, body: str) -> str:
     start = text.find(begin)
     stop = text.find(end, start + len(begin)) if start >= 0 else -1
@@ -967,7 +972,7 @@ def as_terminal(text: str) -> str:
             inside = True
         if not inside:
             kept.append(line)
-        elif line.rstrip().endswith("so run `ljos remember`."):
+        elif line.rstrip().endswith("stores it as yours."):
             inside = False
     return "".join(kept)
 
@@ -1664,6 +1669,14 @@ def rewritten(doctor: str, help_text: str, agents: dict[str, str], tutorials: di
                 rst_src(body, "console"),
             )
         )
+    regions.append(
+        (
+            ROOT / "README.md",
+            "<!-- BEGIN ljos-sample tutorial-search -->",
+            "<!-- END ljos-sample tutorial-search -->",
+            md_src(tutorials["search"]),
+        )
+    )
     for key, page in _WALK_PAGES.items():
         body = walks[key]
         org_body = org_example(body) if key == "handbook" else org_src(body, "console")

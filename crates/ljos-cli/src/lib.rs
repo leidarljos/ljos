@@ -175,6 +175,7 @@ mod exe_publish;
 pub mod extract;
 pub mod file_type;
 pub mod gates;
+mod git_args;
 pub mod git_hooks;
 mod git_identity;
 pub mod graphify;
@@ -205,6 +206,7 @@ pub mod ljos_capnp;
 pub mod long_note;
 pub mod mail;
 pub mod mailbox;
+mod mcp_address;
 mod memlock;
 pub mod memories;
 pub mod memory_port;
@@ -269,6 +271,7 @@ pub mod tracker_sync;
 mod tracker_tmp;
 pub mod tree_cleanup;
 pub mod turn_record;
+pub mod typed;
 pub mod undo;
 pub mod uninstall;
 pub mod upgrade;
@@ -5738,6 +5741,52 @@ pub(crate) fn seat_alias_in(name: &str, known: &std::collections::BTreeSet<Strin
     session_hash_base(&slug, known).unwrap_or_else(|| name.to_string())
 }
 
+/// The mailbox of `holder` when it is one conversation of a runner.
+///
+/// A runner starts many conversations, and each is a seat of its own, such
+/// as `cursor-nrfrlk4f2u`. A tool call of that conversation sits as the
+/// `cursor` that the roster lists, and holds as `cursor@nrfrlk4f2u`. Both
+/// names are the mailbox `cursor-nrfrlk4f2u`. `None` for any other holder:
+/// the conversations of a seat that a person named share its mailbox.
+#[must_use]
+pub(crate) fn conversation_mailbox(holder: &str) -> Option<String> {
+    let (body, _) = split_claim_scope(holder.trim());
+    let (seat, tag) = holder_parts(body);
+    if split_session_seat(&seat).is_some() {
+        return Some(seat);
+    }
+    let name = format!("{seat}-{}", tag?);
+    split_session_seat(&name).is_some().then_some(name)
+}
+
+/// The name `ljos send` takes to reach `holder`: its conversation's own
+/// mailbox, or the one of its seat.
+#[must_use]
+pub(crate) fn mailbox_of(holder: &str) -> String {
+    conversation_mailbox(holder).unwrap_or_else(|| {
+        let (seat, _) = holder_parts(holder);
+        if seat.is_empty() {
+            holder.to_string()
+        } else {
+            seat
+        }
+    })
+}
+
+/// `seat` as a tool call that named itself `named` sends and reads mail.
+/// [`resolve_call_seat`] sits a conversation of a runner as the roster's
+/// seat, which all its conversations share. A letter is to one of them.
+#[must_use]
+pub fn mail_seat(seat: Seat, named: &str) -> Seat {
+    match conversation_mailbox(named) {
+        Some(mailbox) => Seat {
+            seat: mailbox,
+            ..seat
+        },
+        None => seat,
+    }
+}
+
 /// `family` and the tag when `name` is a session seat.
 fn split_session_seat(name: &str) -> Option<(&'static str, &str)> {
     const KEYS: &[&str] = &[
@@ -7943,7 +7992,9 @@ fn env_var_names(line: &str) -> Option<Vec<String>> {
 
 /// Add to the `env_vars` of the entry under `marker` in `path` the names
 /// the shipped `snippet` forwards and the entry does not, keeping its
-/// own. An entry with no `env_vars` gets the snippet's list.
+/// own. An entry with no `env_vars` gets the snippet's list. One that names
+/// an address is left alone: it starts no program to forward them to, and
+/// the command harness refuses its whole configuration over the key.
 fn heal_env_vars(path: &Path, marker: &str, snippet: &str, dry: bool) -> Result<Option<String>> {
     let Some(want) = snippet.lines().find_map(env_var_names) else {
         return Ok(None);
@@ -7952,6 +8003,9 @@ fn heal_env_vars(path: &Path, marker: &str, snippet: &str, dry: bool) -> Result<
         return Ok(None);
     }
     let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    if mcp_address::in_config_toml(&text).is_some() {
+        return Ok(None);
+    }
     let Some(found) = text.find(marker) else {
         return Ok(None);
     };
@@ -8710,16 +8764,28 @@ pub const GUARD_SHIM: &str = r#"#!/bin/sh
 # rm, git and find for runners that have no pre-command hook.
 me=${0##*/}
 here=$(cd -- "${0%/*}" 2>/dev/null && pwd -P)
+# Another guard on PATH hands over to the first program of this name that is
+# not itself, and that is this shim again. `exec` keeps the process id, so
+# the id with the programs it was handed to tells that circle from a command
+# that git itself starts. The second pass was judged on the first, and goes
+# to the program behind those.
+passed=:
+case ${_ljos_guard_passed-} in
+  "$$ "*) passed=${_ljos_guard_passed#* } ;;
+esac
 real=
 old_ifs=$IFS; IFS=:
 for d in $PATH; do
   [ -n "$d" ] || continue
   [ "$d" = "${0%/*}" ] && continue
   [ "$(cd -- "$d" 2>/dev/null && pwd -P)" = "$here" ] && continue
+  case $passed in *":$d/$me:"*) continue ;; esac
   if [ -x "$d/$me" ] && [ ! -d "$d/$me" ]; then real=$d/$me; break; fi
 done
 IFS=$old_ifs
 if [ -z "$real" ]; then echo "ljos guard: no $me found on PATH" >&2; exit 127; fi
+export _ljos_guard_passed="$$ $passed$real:"
+[ "$passed" = : ] || exec "$real" "$@"
 # LJOS_OFF, and a HOME that is a temporary directory, are not seats. A
 # temporary working directory is: `cd /tmp && rm -rf ~/proj` is judged.
 # LJOS_GUARD=on keeps the guard on under a temporary HOME. Bookkeeping is
@@ -9712,7 +9778,11 @@ pub const VISSUE_MCP_MATCHER: &str =
 /// The matchers of the seat's further groups on `event`.
 fn extra_hook_matchers(event: &str) -> &'static [&'static str] {
     if event == "PreToolUse" {
-        &[SEAT_MCP_MATCHER, VISSUE_MCP_MATCHER]
+        &[
+            SEAT_MCP_MATCHER,
+            VISSUE_MCP_MATCHER,
+            typed::TYPING_MCP_MATCHER,
+        ]
     } else {
         &[]
     }
@@ -20631,7 +20701,8 @@ fn with_pack_timeout<R>(ms: u64, f: impl FnOnce() -> R) -> R {
 /// Phrases a person uses when the agent has forgotten something it was
 /// told. A prompt that opens this way is a preference or a lesson the
 /// pack does not hold yet, and the moment to write it is now, before the
-/// work that follows.
+/// work that follows. Each names what the agent did or left out. A bare
+/// "still not" does not: "is it still not done?" asks how the work stands.
 pub const CORRECTION_CUES: &[&str] = &[
     "do you not remember",
     "don't you remember",
@@ -20646,7 +20717,12 @@ pub const CORRECTION_CUES: &[&str] = &[
     "i've told you",
     "as i said",
     "again you",
-    "still not",
+    "still not what i",
+    "still not how i",
+    "still not right",
+    "you still do not",
+    "you still don't",
+    "you still dont",
     "not even able",
     "you never",
     "no one ever",
@@ -20672,11 +20748,7 @@ fn correction_nudge_as(call: &HookCall, verdict: Option<bool>) -> Option<(String
     let key = match verdict {
         Some(false) => return None,
         Some(true) => "correction:judged".to_string(),
-        None => {
-            let lower = call.cue.to_lowercase();
-            let hit = CORRECTION_CUES.iter().find(|c| lower.contains(*c))?;
-            format!("correction:{hit}")
-        }
+        None => format!("correction:{}", correction_cue(&call.cue)?),
     };
     if seen_ids(call.session.as_deref()).contains(&key) {
         return None;
@@ -21592,6 +21664,25 @@ pub fn answer_denies(text: &str) -> bool {
     })
 }
 
+/// The one word for an answer of [`policy_with_memory`]: `deny`, `warn`
+/// when a rule fired, `allow` otherwise. A rule's line opens with
+/// `allow`, `warn` and tabs, or with [`Rule::warning`]'s `warning: `. A
+/// remembered lesson is indented, so its words are no verdict.
+#[must_use]
+pub fn policy_verdict(text: &str) -> &'static str {
+    const FIRED: [&str; 4] = ["allow\twarn\t", "warning: ", "warn:", "warn\t"];
+    if answer_denies(text) {
+        "deny"
+    } else if text
+        .lines()
+        .any(|line| FIRED.iter().any(|mark| line.starts_with(mark)))
+    {
+        "warn"
+    } else {
+        "allow"
+    }
+}
+
 fn json_denies(value: &Value) -> bool {
     let decision = value
         .get("permission")
@@ -21777,29 +21868,12 @@ fn harness_rows() -> Vec<Habitat> {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
                     let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    let wanted = grok_config::wanted_env();
-                    let missing = grok_config::missing_env(&text, &wanted);
-                    if !wanted.is_empty() {
+                    if let Some((state, ok)) = grok_config::env_state(&h.name, &path, &text) {
                         rows.push(Habitat {
-                        name: "runner mcp env",
-                        state: if missing.is_empty() {
-                            format!(
-                                "{}: the ljos server in {} is given {}",
-                                h.name,
-                                path.display(),
-                                wanted.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
-                            )
-                        } else {
-                            format!(
-                                "{}: the ljos server in {} is not given {}, and its agent host passes no other environment, so it reads another seat, tracker or pack; run `ljos onboard --harness {}`.",
-                                h.name,
-                                path.display(),
-                                missing.join(", "),
-                                h.name
-                            )
-                        },
-                        ok: missing.is_empty(),
-                    });
+                            name: "runner mcp env",
+                            state,
+                            ok,
+                        });
                     }
                     if let Some(dir) = grok_config::wanted_skills() {
                         let listed = grok_config::has_skill_path(&text, &dir);
@@ -28995,11 +29069,11 @@ pub fn remember_horizon(transient: bool, standing: bool, under_runner: bool) -> 
     }
 }
 
-/// Why `ljos remember` stored the lesson as an agent's, and the terminal
-/// the person runs instead. One sentence. Printed when this process has
-/// no login terminal or a runner is detected, and the stored record is
-/// not the person's.
-pub const STORED_ORIGIN_LINE: &str = "stored from an agent because no terminal was found or a runner was detected; from your own login terminal, so run `ljos remember`.";
+/// Why `ljos remember` stored the lesson as an agent's, and what stores it
+/// as the person's. One sentence. Printed when this process has no login
+/// terminal or a runner is detected, and the stored record is not the
+/// person's.
+pub const STORED_ORIGIN_LINE: &str = "stored from an agent because no terminal was found or a runner was detected; typing `ljos remember` in your own login terminal stores it as yours.";
 
 /// What `ljos remember` prints when the pack refused the sentence and the
 /// copy lives only in this seat's state directory. Search still finds it.
@@ -34709,30 +34783,15 @@ fn drop_git_options(words: &mut Vec<String>) {
     if words.first().map(String::as_str) != Some("git") {
         return;
     }
-    let mut i = 1;
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    while let Some(w) = words.get(i) {
-        if matches!(
-            w.as_str(),
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-        ) {
-            if w == "-c" {
-                if let Some((name, value)) = words
-                    .get(i + 1)
-                    .and_then(|kv| kv.strip_prefix("alias."))
-                    .and_then(|kv| kv.split_once('='))
-                {
-                    aliases.push((name.to_string(), value.to_string()));
-                }
-            }
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    words.drain(1..i.min(words.len()));
+    let mut options = git_args::options(&words[1..]);
+    let aliases: Vec<(String, String)> = options
+        .by_ref()
+        .filter(|option| option.name == "-c")
+        .filter_map(|option| option.value?.strip_prefix("alias.")?.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let subcommand = words.len() - options.rest().len();
+    words.drain(1..subcommand);
     // `git -c alias.p=push p` runs `git push`; a `!` alias is a shell line
     // and is left as written.
     if let Some(value) = words
@@ -35397,23 +35456,14 @@ pub fn push_call(line: &str) -> Option<PushCall> {
                 }
             }
             Some("git") => {
-                let mut i = 1;
-                let mut here = dir.clone();
-                while i < words.len() {
-                    match words[i] {
-                        "-C" => {
-                            here = words.get(i + 1).map(|d| d.to_string());
-                            i += 2;
-                        }
-                        "-c" => i += 2,
-                        w if w.starts_with('-') => i += 1,
-                        _ => break,
-                    }
-                }
-                if words.get(i) == Some(&"push") {
+                if let Some((&"push", args)) = git_args::from_subcommand(&words[1..]).split_first()
+                {
+                    let named = git_args::directory(&words[1..]);
                     return Some(PushCall {
-                        dir: here,
-                        args: words[i + 1..].iter().map(|w| w.to_string()).collect(),
+                        dir: named
+                            .map(|named| named.to_string_lossy().into_owned())
+                            .or(dir),
+                        args: args.iter().map(|w| w.to_string()).collect(),
                         cite: cite.filter(|c| !c.is_empty()),
                     });
                 }
@@ -47338,7 +47388,7 @@ pub fn held_by_another_message(node: &str, assignee: &str, hold: &Hold, alive: b
     if alive {
         return format!(
             "claim: {node} is held by another ({}, seat {}, still running, since {}), not by {assignee}, so run `ljos send {} TEXT`.",
-            hold.assignee, hold.seat, hold.since_when(), hold.seat
+            hold.assignee, hold.seat, hold.since_when(), hold.mailbox()
         );
     }
     format!(
@@ -47388,7 +47438,8 @@ pub fn assist_note_line(issue: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{holder_seat} holds {issue}. This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {holder_seat} TEXT` reaches the holder now\n"
+        "{holder_seat} holds {issue}. This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {} TEXT` reaches the holder now\n",
+        mailbox_of(clean)
     ))
 }
 
@@ -47397,7 +47448,7 @@ fn assist_line(issue: &str, hold: &Hold, seat: &str) -> Option<String> {
     (!acting_seat(&hold.seat, seat)).then(|| {
         format!(
             "{} holds {issue} (since {}). This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {} TEXT` reaches the holder now\n",
-            hold.seat, hold.since_when(), hold.seat
+            hold.seat, hold.since_when(), hold.mailbox()
         )
     })
 }
@@ -47547,7 +47598,8 @@ fn check_tracker_claim_conflict(node: &str, assignee: &str) -> Result<(String, S
             return Err(policy_label::labelled(
                 "claim-conflict",
                 format!(
-                    "claim: {node} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {seat} TEXT`."
+                    "claim: {node} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {} TEXT`.",
+                    mailbox_of(clean)
                 ),
             ));
         }
@@ -48068,33 +48120,15 @@ fn graph_holds(issue: &str) -> bool {
 /// conversations of one seat hold two tickets. The files here are how a
 /// later tag of that seat finds the actor an older tag left.
 fn same_seat_holds_on_ticket(node: &str, assignee: &str) -> Vec<(String, Hold)> {
-    let node = node.trim();
     let want = canonical_seat_name(assignee);
-    if node.is_empty() || want.is_empty() {
+    if want.is_empty() {
         return Vec::new();
     }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if !hold_matches_ticket(&entry.path(), node, &graph) {
-            continue;
-        }
-        let Some(hold) = read_hold(actor) else {
-            continue;
-        };
-        if canonical_seat_name(&hold.seat) == want || canonical_seat_name(&hold.assignee) == want {
-            found.push((actor.to_string(), hold));
-        }
-    }
-    found
+    holds_on_ticket(node)
+        .filter(|(_, hold)| {
+            canonical_seat_name(&hold.seat) == want || canonical_seat_name(&hold.assignee) == want
+        })
+        .collect()
 }
 
 /// Same-seat holds whose conversation is gone, or is this process under
@@ -48780,39 +48814,35 @@ pub(crate) fn live_other_hold_on_ticket(
     actor: &str,
     assignee: &str,
 ) -> Option<(String, Hold)> {
-    let node = node.trim();
-    if node.is_empty() {
-        return None;
-    }
+    holds_on_ticket(node)
+        .find(|(holder, hold)| holder != actor && live_hold_blocks_takeover(hold, assignee))
+}
+
+/// The actors whose hold record on this host names `node` in this claim
+/// graph.
+fn hold_actors_on_ticket(node: &str) -> impl Iterator<Item = String> {
+    let node = node.trim().to_string();
     let graph = claim_graph_scope();
-    let entries = std::fs::read_dir(runtime_dir()).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if hold_actor == actor {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        if lines.get(5).copied() != Some(node) {
-            continue;
-        }
-        if lines.get(6).is_some_and(|g| !g.is_empty() && *g != graph) {
-            continue;
-        }
-        let Some(hold) = read_hold(hold_actor) else {
-            continue;
-        };
-        if live_hold_blocks_takeover(&hold, assignee) {
-            return Some((hold_actor.to_string(), hold));
-        }
-    }
-    None
+    let entries = (!node.is_empty())
+        .then(|| std::fs::read_dir(runtime_dir()).ok())
+        .flatten();
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let actor = name.strip_prefix("hold-")?;
+            hold_matches_ticket(&entry.path(), &node, &graph).then(|| actor.to_string())
+        })
+}
+
+/// [`hold_actors_on_ticket`] with the record of each, where it can be read.
+pub(crate) fn holds_on_ticket(node: &str) -> impl Iterator<Item = (String, Hold)> {
+    hold_actors_on_ticket(node).filter_map(|actor| {
+        let hold = read_hold(&actor)?;
+        Some((actor, hold))
+    })
 }
 
 fn hold_matches_ticket(path: &Path, node: &str, graph: &str) -> bool {
@@ -48832,48 +48862,12 @@ fn has_hold_for_actor_on_ticket(actor: &str, node: &str) -> bool {
 }
 
 fn any_live_hold_on_ticket(node: &str) -> bool {
-    let node = node.trim();
-    if node.is_empty() {
-        return false;
-    }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if !hold_matches_ticket(&entry.path(), node, &graph) {
-            continue;
-        }
-        if read_hold(hold_actor).is_some_and(|h| hold_alive(&h)) {
-            return true;
-        }
-    }
-    false
+    holds_on_ticket(node).any(|(_, hold)| hold_alive(&hold))
 }
 
 fn drop_holds_for_ticket(node: &str) {
-    let node = node.trim();
-    if node.is_empty() {
-        return;
-    }
-    let graph = claim_graph_scope();
-    let Ok(entries) = std::fs::read_dir(runtime_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hold_actor) = name.strip_prefix("hold-") else {
-            continue;
-        };
-        if hold_matches_ticket(&entry.path(), node, &graph) {
-            drop_hold(hold_actor);
-        }
+    for actor in hold_actors_on_ticket(node) {
+        drop_hold(&actor);
     }
 }
 
@@ -49010,6 +49004,12 @@ impl Hold {
     #[must_use]
     pub fn since_when(&self) -> String {
         local_when(&self.since)
+    }
+
+    /// The name `ljos send` takes to reach the conversation of this hold.
+    #[must_use]
+    pub fn mailbox(&self) -> String {
+        conversation_mailbox(&self.assignee).unwrap_or_else(|| self.seat.clone())
     }
 }
 
@@ -56322,17 +56322,12 @@ pub fn not_assignee_message(
             if let Some(hold) = hold {
                 format!(
                     "{node} is held by {name} (seat {}), not by {mine}, so run `ljos send {} TEXT`.",
-                    hold.seat, hold.seat
+                    hold.seat, hold.mailbox()
                 )
             } else {
-                let (seat, _) = holder_parts(&name);
-                let seat = if seat.is_empty() {
-                    name.as_str()
-                } else {
-                    seat.as_str()
-                };
                 format!(
-                    "{node} is held by another ({name}), not by {mine}, so run `ljos send {seat} TEXT`."
+                    "{node} is held by another ({name}), not by {mine}, so run `ljos send {} TEXT`.",
+                    mailbox_of(&name)
                 )
             }
         }
@@ -57561,6 +57556,28 @@ fn verify_cancel_ballots(issue: &str) -> Result<()> {
     Ok(())
 }
 
+/// End the sitting a window opened on the plan item `issue` itself.
+///
+/// The claim on a plan is its parent's as a rule, and then no hold names the
+/// item and there is nothing to end. A window that sat on the item holds the
+/// item, and its hold would go on naming a ticket that is done. The tick is
+/// written before this runs: a claim graph that refuses or does not answer
+/// keeps its claim until the lease runs out, and the hold goes all the same.
+fn end_item_sitting(issue: &str, assignee: &str) -> String {
+    if hold_actors_on_ticket(issue).next().is_none() {
+        return String::new();
+    }
+    let bound = arm_wall_budget_for(finish_graph_wait(), FINISH_WALL);
+    if complete_with_grant(issue, Some("done"), assignee, None, false, true).is_err() {
+        tool_bound::clear_failure();
+        drop_holds_for_ticket(issue);
+        drop_playbook(issue);
+    }
+    drop(bound);
+    clear_claim_pending(issue);
+    format!("the sitting on {issue} ended\n")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The public finish signature preserves its independent command options"
@@ -57585,6 +57602,7 @@ pub fn finish(
         workflow_skel::signoff_block(issue)?;
     }
     if let Some(mut ticked) = plan::tick_checklist(issue, width)? {
+        ticked.push_str(&end_item_sitting(issue, assignee));
         if let Some(text) = lesson.map(str::trim).filter(|text| !text.is_empty()) {
             for claim in lesson_claims(text) {
                 ticked.push_str(&finish_lesson(issue, &claim));
@@ -58570,6 +58588,45 @@ const TRACKER_GC_PRUNE: &str = "gc.pruneExpire=2.weeks.ago";
 /// is git's own default for `git worktree prune`.
 const TRACKER_GC_WORKTREE_PRUNE: &str = "gc.worktreePruneExpire=3.months.ago";
 
+/// The file whose time says when the last full clean-up of a tracker
+/// started, beside [`TRACKER_GC_LOCK`].
+const TRACKER_GC_FULL: &str = "ljos-gc.full";
+
+/// How long after a full clean-up a tracker gets the next one.
+const TRACKER_GC_FULL_EVERY: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Whether the last full clean-up is [`TRACKER_GC_FULL_EVERY`] ago by the
+/// time of `stamp`. A tracker without that file never had one.
+fn full_gc_due(stamp: &Path) -> bool {
+    let since = std::fs::metadata(stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    since.is_none_or(|since| since >= TRACKER_GC_FULL_EVERY)
+}
+
+/// What git is asked to do in a clean-up.
+///
+/// `git gc` writes every object again, the unreachable ones included, and
+/// deletes those past the grace. For a tracker of some gigabytes that is
+/// minutes, and gigabytes on the disk, whatever changed. A geometric
+/// `git repack` writes the loose objects, joins small packs, and leaves a
+/// pack that holds most of the objects as it is.
+fn tracker_gc_args(full: bool) -> &'static [&'static str] {
+    if full {
+        &["gc", "--quiet"]
+    } else {
+        &[
+            "repack",
+            "-d",
+            "-l",
+            "--geometric=2",
+            "--no-write-bitmap-index",
+            "--quiet",
+        ]
+    }
+}
+
 /// What [`maybe_gc_tracker`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackerGc {
@@ -58579,9 +58636,9 @@ pub(crate) enum TrackerGc {
     Below,
     /// A writer holds [`TRACKER_LOCK`], or another gc holds [`TRACKER_GC_LOCK`].
     Busy,
-    /// A `git gc` started in its own session.
+    /// A `git gc` or a `git repack` started in its own session.
     Started,
-    /// The lock or the gc could not be started.
+    /// The lock or the clean-up could not be started.
     Failed,
 }
 
@@ -58592,14 +58649,15 @@ pub(crate) fn maybe_gc_tracker(root: &Path) -> TrackerGc {
     gc_tracker_past(root, tracker_gc_bytes())
 }
 
-/// [`maybe_gc_tracker`] with the limit given. The `git gc` runs in a
-/// session of its own and holds [`TRACKER_LOCK`] and [`TRACKER_GC_LOCK`]
-/// until it and every git it starts have exited. A writer takes the same
-/// commit lock, so it waits, and a gc that finds either lock held is
-/// skipped. The command passes [`TRACKER_GC_PRUNE`] and
-/// [`TRACKER_GC_WORKTREE_PRUNE`], ahead of the checkout's own values.
-/// This returns once the gc has started: the caller's deadline neither
-/// waits for it nor stops it.
+/// [`maybe_gc_tracker`] with the limit given. The clean-up packs what is
+/// loose, and once in [`TRACKER_GC_FULL_EVERY`] it is a full `git gc`. It
+/// runs in a session of its own and holds [`TRACKER_LOCK`] and
+/// [`TRACKER_GC_LOCK`] until it and every git it starts have exited. A
+/// writer takes the same commit lock, so it waits, and a clean-up that
+/// finds either lock held is skipped. The command passes
+/// [`TRACKER_GC_PRUNE`] and [`TRACKER_GC_WORKTREE_PRUNE`], ahead of the
+/// checkout's own values. This returns once git has started: the caller's
+/// deadline neither waits for it nor stops it.
 pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
     use std::os::unix::io::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
@@ -58628,20 +58686,16 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
         Ok(file) => file,
         Err(state) => return state,
     };
+    let full_stamp = common.join(TRACKER_GC_FULL);
+    let full = full_gc_due(&full_stamp);
     let mut gc = git_cmd();
     apply_git_command_env(&mut gc);
     clear_git_repo_env(&mut gc);
     gc.current_dir(cwd_probe::stable_child_dir())
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            TRACKER_GC_PRUNE,
-            "-c",
-            TRACKER_GC_WORKTREE_PRUNE,
-            "gc",
-            "--quiet",
-        ])
+        .args(["-c", TRACKER_GC_PRUNE, "-c", TRACKER_GC_WORKTREE_PRUNE])
+        .args(tracker_gc_args(full))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -58702,6 +58756,9 @@ pub(crate) fn gc_tracker_past(root: &Path, limit: u64) -> TrackerGc {
             #[cfg(test)]
             GC_MIDDLE_PID.with(|pid| pid.set(middle.id()));
             let _ = middle.wait();
+            if full {
+                let _ = write_file(&full_stamp, format!("{}\n", now_utc()));
+            }
             TrackerGc::Started
         }
         Err(_) => TrackerGc::Failed,
@@ -74464,6 +74521,7 @@ pub(crate) fn git_cmd() -> std::process::Command {
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = std::process::Command::new("git");
+    cmd.args(git_args::for_a_mapped_owner());
     strip_guard_bin(&mut cmd);
     no_git_prompt(&mut cmd);
     cmd
@@ -75031,6 +75089,70 @@ mod tests {
             assert!(!target.exists(), "{name}: the command did not run");
         }
         assert!(super::seat_env_text("example-host").contains("ljos/guard-bin"));
+    }
+
+    /// Another guard hands the command to the first program of the name
+    /// that is not itself, which is the shim again. The command is judged
+    /// once and runs once, also behind a second guard directory of ljos.
+    /// Guards with no program behind them say that there is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_shim_and_another_guard_do_not_circle() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let other = "#!/bin/sh\nIFS=:\nfor d in $PATH; do\n  [ -x \"$d/git\" ] && [ \"$d/git\" != \"$0\" ] && exec \"$d/git\" \"$@\"\ndone\n";
+        for (place, program, text) in [
+            ("ours", "git", super::GUARD_SHIM),
+            ("ours-too", "git", super::GUARD_SHIM),
+            ("other", "git", other),
+            ("real", "git", "#!/bin/sh\necho \"ran $*\"\n"),
+            (
+                "policyd",
+                "ljos-policyd",
+                "#!/bin/sh\nprintf 'allow\\twarn\\tgit-force-push\\tit rewrites a branch\\n'\n",
+            ),
+        ] {
+            std::fs::create_dir_all(dir.path().join(place)).unwrap();
+            publish_exe(&dir.path().join(place).join(program), text);
+        }
+        let run = |places: &[&str]| {
+            let path = std::env::join_paths(places.iter().map(|place| dir.path().join(place)));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "starts a program outside git hook code"
+            )]
+            let mut git = std::process::Command::new(dir.path().join(places[0]).join("git"));
+            git.args(["push", "--force"])
+                .env("PATH", path.unwrap())
+                .env("LJOS_GUARD", "on")
+                .env_remove("LJOS_OFF");
+            let out = super::output_within(git, None, std::time::Duration::from_secs(20)).unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        for places in [
+            &["ours", "real", "policyd"][..],
+            &["ours", "other", "real", "policyd"],
+            &["other", "ours", "real", "policyd"],
+            &["ours", "ours-too", "real", "policyd"],
+            &["ours", "other", "ours-too", "real", "policyd"],
+        ] {
+            let (code, out, err) = run(places);
+            assert_eq!(code, Some(0), "{places:?}: {err}");
+            assert_eq!(out, "ran push --force\n", "{places:?}");
+            assert_eq!(
+                err.matches("git-force-push").count(),
+                1,
+                "{places:?}: {err}"
+            );
+        }
+        let (code, out, err) = run(&["ours", "other", "policyd"]);
+        assert_eq!((code, out.as_str()), (Some(127), ""), "{err}");
+        assert!(err.contains("no git found on PATH"), "{err}");
     }
 
     /// A uid with no passwd entry still runs rm, git and find. `$HOME` is
@@ -75775,7 +75897,11 @@ mod tests {
         );
         assert_eq!(v["hooks"]["PreToolUse"][1]["matcher"], SEAT_MCP_MATCHER);
         assert_eq!(v["hooks"]["PreToolUse"][2]["matcher"], VISSUE_MCP_MATCHER);
-        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            v["hooks"]["PreToolUse"][3]["matcher"],
+            typed::TYPING_MCP_MATCHER
+        );
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
         let again = hook_step(&file, &events, false);
         assert!(
             again.detail.contains("carries the memory hook"),
@@ -83090,6 +83216,60 @@ mod tests {
             .count();
         assert!(packs >= 1, "no pack after the gc");
         assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Below);
+    }
+
+    /// A full clean-up writes every object again, so a tracker gets one a
+    /// week. Between two of them only the loose objects are packed, and the
+    /// large pack stays the file it is.
+    #[test]
+    fn a_clean_up_within_a_week_leaves_the_large_pack_alone() {
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        seeded_tracker(root);
+        let common = super::git_common_dir(root).unwrap();
+        let add_files = |name: &str, count: usize| {
+            for at in 0..count {
+                crate::write_file(root.join(format!("{name}-{at}")), format!("{name} {at}"))
+                    .unwrap();
+            }
+            git_text(root, &["add", "."]);
+            git_text(root, &["commit", "-q", "-m", name]);
+        };
+        let packs_after_a_clean_up = || -> std::collections::BTreeSet<_> {
+            assert_eq!(super::gc_tracker_past(root, 1), super::TrackerGc::Started);
+            assert!(
+                wait_until(std::time::Duration::from_secs(60), || {
+                    super::loose_object_bytes(root) == Some(0)
+                        && gc_lock_free(&common.join(super::TRACKER_GC_LOCK))
+                }),
+                "loose bytes left: {:?}",
+                super::loose_object_bytes(root)
+            );
+            std::fs::read_dir(common.join("objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .collect()
+        };
+
+        add_files("first", 60);
+        let first = packs_after_a_clean_up();
+        assert_eq!(first.len(), 1, "a full clean-up leaves one pack: {first:?}");
+
+        add_files("second", 3);
+        let second = packs_after_a_clean_up();
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert!(second.is_superset(&first), "{first:?} became {second:?}");
+
+        crate::tracker_tmp::tests::age(
+            &common.join(super::TRACKER_GC_FULL),
+            super::TRACKER_GC_FULL_EVERY,
+        );
+        add_files("third", 3);
+        let third = packs_after_a_clean_up();
+        assert_eq!(third.len(), 1, "a week later: {third:?}");
+        assert!(!super::full_gc_due(&common.join(super::TRACKER_GC_FULL)));
     }
 
     /// The tracker gc's grandchild closes inherited regular files before it
@@ -94500,6 +94680,40 @@ Body.\n",
         }
     }
 
+    /// A conversation of a runner is one mailbox under every name it goes
+    /// by. The conversations of a seat that a person named share its mail.
+    #[test]
+    fn a_conversation_of_a_runner_has_a_mailbox_of_its_own() {
+        let _env_read = crate::test_env_read_lock();
+        let own = "cursor-nrfrlk4f2u";
+        for name in [
+            own,
+            "cursor@nrfrlk4f2u",
+            "cursor-nrfrlk4f2u@nrfrlk4f2u",
+            "cursor@nrfrlk4f2u:demo-1a2b",
+        ] {
+            assert_eq!(conversation_mailbox(name).as_deref(), Some(own), "{name:?}");
+            assert_eq!(mailbox_of(name), own, "{name:?}");
+        }
+        for name in ["cursor", "cursor-laptop", "saddle", "saddle@nrfrlk4f2u", ""] {
+            assert_eq!(conversation_mailbox(name), None, "{name:?}");
+        }
+        assert_eq!(mailbox_of("saddle@nrfrlk4f2u"), "saddle");
+
+        let hold = Hold {
+            assignee: "cursor@nrfrlk4f2u".to_string(),
+            seat: "cursor".to_string(),
+            pid: 1,
+            comm: "agent".to_string(),
+            since: "2026-11-16T12:00:00Z".to_string(),
+        };
+        let said = held_by_another_message("demo-1a2b", "saddle", &hold, true);
+        assert!(
+            said.contains("so run `ljos send cursor-nrfrlk4f2u TEXT`"),
+            "{said}"
+        );
+    }
+
     /// `cursor-nrfrlk4f2u` is the roster seat `cursor` plus a session hash.
     /// A configured seat of the whole name stays itself. A word glued on
     /// with `-` is not a hash, and `eessi-bot` is not `eessi`.
@@ -94878,7 +95092,7 @@ Body.\n",
         assert_eq!(v["theme"], "dark", "the rest of the file is kept");
         assert_eq!(
             v["hooks"]["PreToolUse"].as_array().unwrap().len(),
-            4,
+            5,
             "the other hook stays beside the tool group and the MCP groups"
         );
         assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
@@ -94930,7 +95144,7 @@ Body.\n",
         for group in v["hooks"]["PreToolUse"].as_array().unwrap() {
             assert!(group["hooks"][0]["onFailure"].is_null(), "{group}");
         }
-        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 4);
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -98082,6 +98296,31 @@ Body.\n",
     }
 
     #[test]
+    fn a_question_about_progress_is_not_a_correction() {
+        let _env_read = crate::test_env_read_lock();
+        for asked in [
+            "is this still not fixed?",
+            "and still not done?",
+            "how is the build still not ready",
+            "why is the queue still not moving?",
+            "list what is still not released",
+        ] {
+            assert_eq!(correction_cue(asked), None, "{asked}");
+        }
+        for (said, cue) in [
+            ("That is still not what I asked for.", "still not what i"),
+            ("still not right, the table goes first", "still not right"),
+            ("You still don't read the ticket first", "you still don't"),
+            (
+                "is it still not done? you should have used the cluster",
+                "you should have",
+            ),
+        ] {
+            assert_eq!(correction_cue(said), Some(cue), "{said}");
+        }
+    }
+
+    #[test]
     fn each_runner_is_told_only_its_own_way_to_the_pack() {
         let _env_read = crate::test_env_read_lock();
         let _g = env_guard();
@@ -99948,6 +100187,21 @@ Body.\n",
         assert!(!answer_denies(&plain), "{plain}");
         assert!(answer_denies("git push --force\ndeny\tgit-force-push\n"));
         assert!(!answer_denies("git status\nallow\t\n"));
+        for (text, verdict) in [
+            ("git push --force\ndeny\tgit-force-push\n", "deny"),
+            (
+                "git push --force\nallow\twarn\tgit-force-push\ta force push\n",
+                "warn",
+            ),
+            (
+                "sudo true\nwarning: sudo: a privilege runner is on the command (ljos rule `ljos-policyd`)\n",
+                "warn",
+            ),
+            ("git status\nallow\t\n", "allow"),
+            ("git status\n    warning: a lesson about warnings\n", "allow"),
+        ] {
+            assert_eq!(super::policy_verdict(text), verdict, "{text}");
+        }
         let prompt = prompt_call("tag the release");
         assert_eq!(prompt.event, "UserPromptSubmit");
         assert_eq!(prompt.cue, "tag the release");
@@ -100047,10 +100301,11 @@ Body.\n",
         let text = super::grok_hooks_json(Path::new("/opt/seat/bin/ljos"));
         let v: Value = serde_json::from_str(&text).expect("the hook file is JSON");
         let pre_groups = v["hooks"]["PreToolUse"].as_array().expect("PreToolUse");
-        assert_eq!(pre_groups.len(), 3);
+        assert_eq!(pre_groups.len(), 4);
         assert_eq!(pre_groups[0]["matcher"], "Bash");
         assert_eq!(pre_groups[1]["matcher"], super::SEAT_MCP_MATCHER);
         assert_eq!(pre_groups[2]["matcher"], super::VISSUE_MCP_MATCHER);
+        assert_eq!(pre_groups[3]["matcher"], super::typed::TYPING_MCP_MATCHER);
         for g in pre_groups {
             let pre = &g["hooks"][0];
             assert_eq!(pre["command"], "/opt/seat/bin/ljos hook");
@@ -123901,6 +124156,49 @@ lesson, due yesterday, seat ada
         let again =
             super::heal_registered(codex, Path::new("/x/ljos-mcp"), "/x/ljos-mcp", false).unwrap();
         assert!(again.is_none(), "{again:?}");
+    }
+
+    /// Every window of a machine can share one server by its address. An
+    /// onboard run must not turn that entry back into one that starts a
+    /// server, nor give it a key only such an entry takes.
+    #[test]
+    fn onboarding_leaves_an_entry_that_names_an_address_as_it_is() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let shipped: super::Harnesses = toml::from_str(super::HARNESSES_EXAMPLE).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _hold = HoldEnv::set(&[("HOME", home.path().to_str().unwrap())]);
+        let url = "http://127.0.0.1:8762/mcp";
+        let server = home.path().join("ljos-mcp");
+        super::install_executable(&server, "#!/bin/sh\n").unwrap();
+        for (runner, file, text) in [
+            (
+                "codex",
+                ".codex/config.toml",
+                format!(
+                    "model = \"x\"\n\n[mcp_servers.ljos]\nurl = \"{url}\"\n\n\
+                     [mcp_servers.ljos.http_headers]\nAuthorization = \"Bearer t\"\n"
+                ),
+            ),
+            (
+                "cursor",
+                ".cursor/mcp.json",
+                format!("{{\"mcpServers\": {{\"ljos\": {{\"url\": \"{url}\"}}}}}}\n"),
+            ),
+        ] {
+            let h = shipped.harness.iter().find(|h| h.name == runner).unwrap();
+            let config = home.path().join(file);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            super::write_file(&config, &text).unwrap();
+            let step = super::register_step(h, &server, false);
+            assert!(step.ok, "{runner}: {}", step.detail);
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                text,
+                "{runner}: {}",
+                step.detail
+            );
+        }
     }
 
     #[test]

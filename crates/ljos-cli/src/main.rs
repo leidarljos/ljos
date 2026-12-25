@@ -2338,7 +2338,7 @@ enum Cmd {
     ///
     /// Example: `ljos reap`
     Reap {
-        /// How long a claim may sit with no claim or tracker commit: 6h, 90m, 2d.
+        /// How long a claim may sit with no claim, logbook entry or tracker commit: 6h, 90m, 2d.
         #[arg(long, default_value = "6h")]
         idle: DurationText,
         /// Release and mail. Absent: print what would happen.
@@ -7072,6 +7072,15 @@ fn write_ack(body: &serde_json::Value, verbose: bool) -> String {
     ljos_cli::format_write_ack_plain(body, &ljos_cli::local_when)
 }
 
+/// The hook's note `ctx` with `line` in front of it.
+fn ahead_of(ctx: &str, line: &str) -> String {
+    if ctx.is_empty() {
+        line.to_string()
+    } else {
+        format!("{line}\n{ctx}")
+    }
+}
+
 /// Print a relay fault in the runner's field names, an allow with a
 /// note, and exit 0.
 fn exit_relay_fault(runner: &str, event: &str, what: &str) -> ! {
@@ -8037,6 +8046,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         Ok(dir) => Some(dir.clone()),
         Err(_) => ljos_cli::fallback_directory(input.trim()),
     };
+    if call.event == "PreToolUse" {
+        ljos_cli::typed::note_call(&input, &call.cue, cwd.as_deref());
+    }
     let posted = matches!(call.event.as_str(), "PreToolUse" | "beforeMCPExecution")
         .then(|| ljos_cli::user_rules::guard_payload(&input))
         .flatten();
@@ -8271,12 +8283,21 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             // with a payload of its own; only a hook the runner
             // itself spawned carries the person's prompt. What the
             // hook saves from any prompt is labelled with whose it is.
+            // Text that another session typed into this window is that
+            // session's: only its hook saw the tool call that typed it.
             if call.event == "UserPromptSubmit" {
                 ljos_cli::capture::forget_latest_prompt();
             }
+            let typist = (call.event == "UserPromptSubmit")
+                .then(|| ljos_cli::typed::typist_of(&call.cue))
+                .flatten();
             let spawner = if call.event == "UserPromptSubmit" {
-                if let Some(why) = ljos_cli::capture::not_the_person(&input) {
-                    origin_note = Some(ljos_cli::proc_tree::prompt_not_person_label(why));
+                let not_theirs = typist
+                    .as_deref()
+                    .map(ljos_cli::typed::typed_label)
+                    .or_else(|| ljos_cli::capture::not_the_person(&input).map(str::to_string));
+                if let Some(why) = not_theirs {
+                    origin_note = Some(ljos_cli::proc_tree::prompt_not_person_label(&why));
                     None
                 } else {
                     let decision = ljos_cli::proc_tree::hook_runner();
@@ -8322,11 +8343,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             }
             let (mut ctx, mut ids) = ljos_cli::hook_timed("hook_note", || hook_note(&call, limit));
             if let Some((line, keys)) = captured {
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
                 ids.extend(keys);
             }
             if call.shape == ljos_cli::HookShape::CamelCase && call.event == "UserPromptSubmit" {
@@ -8334,11 +8351,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 if let Some(seat) = ljos_cli::prompt_seat_line() {
                     line = format!("{line}\n{seat}");
                 }
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
             }
             if call.event == "UserPromptSubmit" && ljos_cli::asks_decision(&call.cue) {
                 let panel_cwd = ljos_cli::detached_panel_cwd(input.trim());
@@ -8350,20 +8363,12 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 .unwrap_or_else(|e| {
                     format!("{}\npanel did not open: {e:#}", ljos_cli::decision_hold())
                 });
-                ctx = if ctx.is_empty() {
-                    line
-                } else {
-                    format!("{line}\n{ctx}")
-                };
+                ctx = ahead_of(&ctx, &line);
             }
             if call.event == "UserPromptSubmit" {
                 let (mail, mail_ids) = ljos_cli::hook_timed("mail", ljos_cli::mail::prompt_note);
                 if !mail.is_empty() {
-                    ctx = if ctx.is_empty() {
-                        mail
-                    } else {
-                        format!("{mail}\n{ctx}")
-                    };
+                    ctx = ahead_of(&ctx, &mail);
                     ids.extend(mail_ids);
                 }
             }
@@ -8374,6 +8379,9 @@ fn run_hook(hook: HookArgs) -> Result<()> {
                 if let Some(line) = ljos_cli::prompt_writer_line() {
                     ctx = ljos_cli::with_writer_line(&ctx, line);
                 }
+            }
+            if let Some(seat) = &typist {
+                ctx = ahead_of(&ctx, &ljos_cli::typed::typed_line(seat));
             }
             prompt_hook_stdout(call.shape, call.session.as_deref(), &ctx, &ids)
         }
@@ -11446,20 +11454,9 @@ fn run_command() -> Result<()> {
             }
             let text = policy_with_memory(&argv)?;
             if capnp {
-                let denied = ljos_cli::answer_denies(&text);
-                let verdict = if denied {
-                    "deny"
-                } else if text.lines().any(|line| {
-                    let trimmed = line.trim_start();
-                    trimmed.starts_with("warn:")
-                        || trimmed.starts_with("warn\t")
-                        || trimmed.starts_with("allow\twarn\t")
-                }) {
-                    "warn"
-                } else {
-                    "allow"
-                };
-                let bytes = ljos_cli::wire::encode_policy_output(denied, verdict, &text)?;
+                let verdict = ljos_cli::policy_verdict(&text);
+                let bytes =
+                    ljos_cli::wire::encode_policy_output(verdict == "deny", verdict, &text)?;
                 ljos_cli::output::emit_bytes(&bytes)?;
             } else {
                 ljos_cli::emit_raw!("{text}");

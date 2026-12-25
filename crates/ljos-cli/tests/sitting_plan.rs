@@ -156,88 +156,150 @@ fn a_busy_pack_costs_one_read_and_the_sitting_stays_quiet() {
     );
 }
 
+/// A plan with one open item, in a tracker, home and runtime directory of
+/// its own.
+struct Plan {
+    dir: tempfile::TempDir,
+    layout: vissue_core::Layout,
+    parent: String,
+    item: String,
+}
+
+impl Plan {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = dir.path().join("tracker");
+        std::fs::create_dir_all(tracker.join("Software/day")).unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        std::fs::create_dir_all(dir.path().join("claims")).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        let layout = vissue_core::Layout::new(&tracker, "Software");
+        let file = |title: &str, tag: &str, parent: Option<&str>| {
+            vissue_core::ops::create(
+                &layout,
+                "day",
+                title,
+                vissue_core::ops::CreateOpts {
+                    issue_type: Some("task"),
+                    tags: Some(tag),
+                    parent,
+                    quiet: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let parent = file("Ship the codec", "plan", None);
+        let item = file("measure the files", "checklist", Some(&parent));
+        script(
+            dir.path(),
+            "vissue",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  *) exit 0 ;;\nesac\n",
+                tracker.display()
+            ),
+        );
+        // A claim graph of one file per node: `get` prints it, a claim and a
+        // completion write it.
+        script(
+            dir.path(),
+            "claimdag",
+            &format!(
+                "#!/bin/sh\nnode='{}/'\"$2\"\ncase \"$1\" in\n  get) cat \"$node\" 2>/dev/null || {{ echo 'not found' >&2; exit 1; }} ;;\n  claim) echo \"$2  claimed  gen=2  assignee=$4\" > \"$node\"; cat \"$node\" ;;\n  complete) echo \"$2  done  gen=3\" > \"$node\"; cat \"$node\" ;;\nesac\n",
+                dir.path().join("claims").display()
+            ),
+        );
+        script(dir.path(), "deedar", "#!/bin/sh\necho head\nexit 0\n");
+        Self {
+            dir,
+            layout,
+            parent,
+            item,
+        }
+    }
+
+    /// What `ljos` with `args` prints. It has to succeed.
+    fn ljos(&self, args: &[&str]) -> String {
+        let home = self.dir.path().join("home");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+            .args(args)
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.dir.path().display()),
+            )
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".state"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            .env("VISSUE_ROOT", self.layout.root())
+            .env("VISSUE_NO_ROUTE", "1")
+            .env("LJOS_SEAT", "ada")
+            .env("LJOS_TRACKER_GIT", "off")
+            .env("LJOS_HOOKD", "off")
+            .env("PACKSET_URL", "off")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{args:?}\n{said}");
+        said
+    }
+
+    fn state_of(&self, id: &str) -> String {
+        let board = self.layout.project_issues_path("day");
+        vissue_core::IssueDoc::parse_file("day", &board)
+            .unwrap()
+            .headings
+            .into_iter()
+            .find(|heading| heading.id == id)
+            .unwrap()
+            .state
+    }
+
+    /// The tickets that hold records name.
+    fn held(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.dir.path().join("run/ljos")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("hold-"))
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .filter_map(|record| record.lines().nth(5).map(str::to_string))
+            .collect()
+    }
+}
+
 #[test]
 fn finishing_the_last_plan_item_names_the_parent_finish_command() {
-    let dir = tempfile::tempdir().unwrap();
-    let tracker = dir.path().join("tracker");
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(tracker.join("Software/day")).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
-    let layout = vissue_core::Layout::new(&tracker, "Software");
-    let parent = vissue_core::ops::create(
-        &layout,
-        "day",
-        "Ship the codec",
-        vissue_core::ops::CreateOpts {
-            issue_type: Some("task"),
-            tags: Some("plan"),
-            quiet: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    let child = vissue_core::ops::create(
-        &layout,
-        "day",
-        "measure the files",
-        vissue_core::ops::CreateOpts {
-            issue_type: Some("task"),
-            tags: Some("checklist"),
-            parent: Some(&parent),
-            quiet: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    script(
-        dir.path(),
-        "vissue",
-        &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  *) exit 0 ;;\nesac\n",
-            tracker.display()
-        ),
-    );
-    script(dir.path(), "deedar", "#!/bin/sh\necho head\nexit 0\n");
-    let path = format!("{}:/usr/bin:/bin", dir.path().display());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
-        .args(["finish", &child])
-        .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_STATE_HOME", home.join(".state"))
-        .env("XDG_RUNTIME_DIR", dir.path().join("run"))
-        .env("VISSUE_ROOT", &tracker)
-        .env("VISSUE_NO_ROUTE", "1")
-        .env("LJOS_SEAT", "ada")
-        .env("LJOS_TRACKER_GIT", "off")
-        .env("LJOS_HOOKD", "off")
-        .env("PACKSET_URL", "off")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stdout}{stderr}");
+    let plan = Plan::new();
+    let said = plan.ljos(&["finish", &plan.item]);
     assert!(
-        stdout.contains(&format!(
-            "plan complete, so run `ljos finish {parent} --lesson \"...\"`."
+        said.contains(&format!(
+            "plan complete, so run `ljos finish {} --lesson \"...\"`.",
+            plan.parent
         )),
-        "last item did not name parent finish:\n{stdout}{stderr}"
+        "last item did not name parent finish:\n{said}"
+    );
+    assert!(
+        !said.contains("the sitting on"),
+        "nobody sat on it:\n{said}"
     );
 }
 
@@ -245,91 +307,36 @@ fn finishing_the_last_plan_item_names_the_parent_finish_command() {
 /// is ticked, and the heading is `DONE`.
 #[test]
 fn a_checklist_heading_with_a_signoff_note_and_no_run_is_ticked() {
-    let dir = tempfile::tempdir().unwrap();
-    let tracker = dir.path().join("tracker");
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(tracker.join("Software/day")).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
-    let layout = vissue_core::Layout::new(&tracker, "Software");
-    let parent = vissue_core::ops::create(
-        &layout,
-        "day",
-        "Ship the codec",
-        vissue_core::ops::CreateOpts {
-            issue_type: Some("task"),
-            tags: Some("plan"),
-            quiet: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    let child = vissue_core::ops::create(
-        &layout,
-        "day",
-        "measure the files",
-        vissue_core::ops::CreateOpts {
-            issue_type: Some("task"),
-            tags: Some("checklist"),
-            parent: Some(&parent),
-            quiet: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    vissue_core::ops::note(&layout, &child, "kind: signoff").unwrap();
-    script(
-        dir.path(),
-        "vissue",
-        &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  identity) printf '%s\\n' 'vissue test' 'root={}' 'prefix=Software' ;;\n  *) exit 0 ;;\nesac\n",
-            tracker.display()
-        ),
-    );
-    script(dir.path(), "deedar", "#!/bin/sh\necho head\nexit 0\n");
-    let path = format!("{}:/usr/bin:/bin", dir.path().display());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
-        .args(["finish", &child])
-        .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_STATE_HOME", home.join(".state"))
-        .env("XDG_RUNTIME_DIR", dir.path().join("run"))
-        .env("VISSUE_ROOT", &tracker)
-        .env("VISSUE_NO_ROUTE", "1")
-        .env("LJOS_SEAT", "ada")
-        .env("LJOS_TRACKER_GIT", "off")
-        .env("LJOS_HOOKD", "off")
-        .env("PACKSET_URL", "off")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stdout}{stderr}");
+    let plan = Plan::new();
+    vissue_core::ops::note(&plan.layout, &plan.item, "kind: signoff").unwrap();
+    let said = plan.ljos(&["finish", &plan.item]);
+    assert!(said.contains(&format!("ticked {}", plan.item)), "{said}");
+    assert_eq!(plan.state_of(&plan.item), "DONE", "{said}");
+}
+
+/// A window that sat on a plan item holds the item. The tick ends that
+/// sitting: no hold names the done item, and its node in the claim graph is
+/// complete.
+#[test]
+fn a_ticked_item_is_no_longer_an_open_sitting() {
+    let plan = Plan::new();
+    let claimed = plan.ljos(&["claim", &plan.item]);
+    assert_eq!(plan.held(), [plan.item.as_str()], "{claimed}");
+
+    let said = plan.ljos(&["finish", &plan.item]);
+    assert!(said.contains(&format!("ticked {}", plan.item)), "{said}");
     assert!(
-        stdout.contains(&format!("ticked {child}")),
-        "{stdout}{stderr}"
+        said.contains(&format!("the sitting on {} ended", plan.item)),
+        "{said}"
     );
-    let heading = vissue_core::IssueDoc::parse_file("day", &layout.project_issues_path("day"))
+    assert_eq!(plan.state_of(&plan.item), "DONE", "{said}");
+    assert_eq!(plan.held(), Vec::<String>::new(), "{said}");
+    let nodes: Vec<String> = std::fs::read_dir(plan.dir.path().join("claims"))
         .unwrap()
-        .headings
-        .into_iter()
-        .find(|heading| heading.id == child)
-        .unwrap();
-    assert_eq!(heading.state, "DONE", "{stdout}{stderr}");
+        .map(|node| std::fs::read_to_string(node.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        matches!(&nodes[..], [node] if node.contains("  done  ")),
+        "{nodes:?}\n{said}"
+    );
 }

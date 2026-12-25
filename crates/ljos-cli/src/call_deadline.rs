@@ -132,24 +132,11 @@ fn arg(args: &[impl AsRef<str>], index: usize) -> &str {
     args.get(index).map(AsRef::as_ref).unwrap_or("")
 }
 
-/// The git verb, skipping the options that name a directory or a config.
-fn git_verb(args: &[impl AsRef<str>]) -> &str {
-    let mut index = 0;
-    while index < args.len() {
-        match arg(args, index) {
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" => index += 2,
-            word if word.starts_with('-') => index += 1,
-            word => return word,
-        }
-    }
-    ""
-}
-
 /// What this call did not finish.
 #[must_use]
 pub fn unfinished(program: &str, args: &[impl AsRef<str>]) -> &'static str {
     let verb = match base(program) {
-        "git" => git_verb(args),
+        "git" => arg(crate::git_args::from_subcommand(args), 0),
         _ => arg(args, 0),
     };
     match (base(program), verb) {
@@ -336,6 +323,10 @@ mod tests {
         let secs = Duration::from_secs(60);
         assert_eq!(
             stall_line("git", &["-C", "/tmp/x", "commit", "-m", "n"], secs),
+            "git did not answer in 60s; the commit was not written, so run it again"
+        );
+        assert_eq!(
+            stall_line("git", &["-C", "x", "-c", "gc.auto=0", "commit"], secs),
             "git did not answer in 60s; the commit was not written, so run it again"
         );
         assert_eq!(
