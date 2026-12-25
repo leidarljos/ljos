@@ -1077,9 +1077,19 @@ mod tests {
             told.starts_with("The prompt of this turn puts a choice."),
             "{told}"
         );
-        seat.prompt("one", CHOICE);
-        seat.late_answer("one");
+        // The session has heard it, and does not hear it of another prompt.
+        let (slot, asked) = waiting("one", now_ms());
+        let said = Said {
+            choice: true,
+            ..Said::default()
+        };
+        close(&slot, asked, &said);
         assert_eq!(seat.event("PostToolUse", "one"), "", "once a session");
+        // A phrase named this choice, and the prompt's own note spoke of it.
+        let heard = seat.prompt("two", "Which is better, one crate or two of them?");
+        assert!(heard.contains("This prompt puts a choice."), "{heard}");
+        seat.late_answer("two");
+        assert_eq!(seat.event("Stop", "two"), "");
         assert_eq!(logged(), [Value::Null; 0], "no correction was at stake");
     }
 

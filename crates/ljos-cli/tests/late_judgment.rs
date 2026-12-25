@@ -144,7 +144,7 @@ impl Seat {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("PACKSET_URL", &self.url)
             .env("PACKSET_WORKSPACE", "seat")
-            .env("PACKSET_AUTH", "off")
+            .env("PACKSET_TOKEN", "stub-pack-token")
             .env("LJOS_SEAT", "probe-seat")
             .env("LJOS_USER_RULES_SYNC", "off")
             .env("LJOS_HOOKD", "off")
@@ -201,7 +201,7 @@ impl Seat {
 fn a_late_no_takes_the_correction_back_and_the_next_tool_result_tells_it() {
     let seat = Seat::new();
     let heard = seat.hook(json!({
-        "hook_event_name": "UserPromptSubmit", "session_id": "late-no",
+        "hook_event_name": "UserPromptSubmit", "session_id": "session-late-no",
         "cwd": seat.home.path(), "prompt": PROGRESS,
     }));
     assert!(
@@ -212,7 +212,7 @@ fn a_late_no_takes_the_correction_back_and_the_next_tool_result_tells_it() {
     seat.judge_says(0.0, 0.0);
     assert_eq!(seat.held(), [""; 0]);
     let result = json!({
-        "hook_event_name": "PostToolUse", "session_id": "late-no",
+        "hook_event_name": "PostToolUse", "session_id": "session-late-no",
         "cwd": seat.home.path(), "tool_name": "Bash",
         "tool_input": {"command": "echo hi"}, "tool_response": {"stdout": "hi"},
     });
@@ -229,7 +229,7 @@ fn a_late_no_takes_the_correction_back_and_the_next_tool_result_tells_it() {
 fn a_late_yes_is_stored_and_told_behind_a_held_note() {
     let seat = Seat::new();
     let heard = seat.hook(json!({
-        "hookEventName": "user_prompt_submit", "sessionId": "late-yes",
+        "hookEventName": "user_prompt_submit", "sessionId": "session-late-yes",
         "cwd": seat.home.path(), "prompt": UNNAMED,
     }));
     assert!(!heard.contains("correction"), "{heard}");
@@ -238,7 +238,7 @@ fn a_late_yes_is_stored_and_told_behind_a_held_note() {
     assert_eq!(seat.held(), [UNNAMED]);
     assert_eq!(seat.held.lock().unwrap()[0]["source"]["seat"], "probe-seat");
     let heard = seat.hook(json!({
-        "hookEventName": "post_tool_use", "sessionId": "late-yes",
+        "hookEventName": "post_tool_use", "sessionId": "session-late-yes",
         "cwd": seat.home.path(), "toolName": "run_terminal_command",
         "toolInput": {"command": "echo hi"}, "toolOutput": "hi",
     }));
@@ -263,13 +263,13 @@ fn a_late_choice_is_told_at_the_stop_or_with_the_next_prompt() {
     ] {
         let seat = Seat::new();
         let heard = seat.hook(json!({
-            "hook_event_name": "UserPromptSubmit", "session_id": "late-choice",
+            "hook_event_name": "UserPromptSubmit", "session_id": "session-late-choice",
             "cwd": seat.home.path(), "prompt": CHOICE,
         }));
         assert!(!heard.contains("puts a choice"), "{heard}");
         seat.judge_says(0.0, 1.0);
         let heard = seat.hook(json!({
-            "hook_event_name": event, "session_id": "late-choice",
+            "hook_event_name": event, "session_id": "session-late-choice",
             "cwd": seat.home.path(), "prompt": "Go on.", "stop_hook_active": false,
         }));
         assert!(heard.contains(told), "{event}: {heard}");
