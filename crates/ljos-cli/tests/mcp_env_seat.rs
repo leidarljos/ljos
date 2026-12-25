@@ -523,12 +523,13 @@ fn each_conversation_on_a_shared_server_reads_its_own_mail() {
         )]
         std::fs::write(tracker.join(file), body).unwrap();
     }
-    let send = |to: &str, text: &str, new_seat: bool| {
+    let send_as = |seat: &str, to: &str, text: &str, new_seat: bool| {
         (
             "ljos_send",
-            serde_json::json!({"seat": "alice", "to": to, "text": text, "new_seat": new_seat}),
+            serde_json::json!({"seat": seat, "to": to, "text": text, "new_seat": new_seat}),
         )
     };
+    let send = |to: &str, text: &str, new_seat: bool| send_as("alice", to, text, new_seat);
     let inbox = |seat: &str| ("ljos_inbox", serde_json::json!({"seat": seat}));
     let letters = ["to the runner's seat", "to the first", "to the second"];
     let answers = call_mcp(
@@ -548,6 +549,7 @@ fn each_conversation_on_a_shared_server_reads_its_own_mail() {
             // It holds a claim, and nothing in the pack names it yet.
             send("cursor-0a1b2c3d4e", "you hold demo-mail1", false),
             send("cursor-zzzzzzzzz9", "nobody", false),
+            send_as("cursor-nrfrlk4f2u", "alice", "an answer", false),
         ],
     );
     for (inbox, own) in answers[3..6]
@@ -566,4 +568,10 @@ fn each_conversation_on_a_shared_server_reads_its_own_mail() {
     );
     let nobody = result_text(&answers[7]);
     assert!(nobody.contains("recipient-unseen"), "{nobody}");
+    // The sender is the conversation, so an answer reaches its mailbox.
+    let answer = result_text(&answers[8]);
+    assert!(
+        answer.contains("from cursor-nrfrlk4f2u to alice"),
+        "{answer}"
+    );
 }
