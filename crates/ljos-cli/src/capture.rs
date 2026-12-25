@@ -346,13 +346,23 @@ fn rollout_thread(path: &str) -> Option<String> {
     (uuid_shape && (tail.is_empty() || tail.starts_with('_'))).then(|| id.to_ascii_lowercase())
 }
 
+/// Whether `path` is a spawned agent's transcript: a runner keeps those in
+/// a `subagents` folder beside the transcript of the conversation that
+/// spawned them.
+fn subagent_transcript(path: &str) -> bool {
+    path.rsplit(['/', '\\']).nth(1) == Some("subagents")
+}
+
 /// Why a prompt event does not carry the person's words, or `None` when
 /// it does. A prompt event is not always typed by a person: the command harness fires it
 /// inside a subagent, with the brief the parent agent wrote as `prompt`.
 /// A spawned agent's payload names it with `agent_id`, as the terminal harness's
-/// does inside a subagent, and the command harness's own review thread names a rollout
-/// file for a thread other than the session's. [`unattended`] covers a
-/// session with nobody there at all.
+/// does inside a subagent. The editor harness may name the spawned agent's own
+/// conversation instead, with its `subagent_type`, or a transcript in the
+/// `subagents` folder of its parent's. An `agent_type` alone is not a sign: it
+/// also names the agent a person picked for the main thread. The command
+/// harness's own review thread names a rollout file for a thread other than
+/// the session's. [`unattended`] covers a session with nobody there at all.
 #[must_use]
 pub fn not_the_person(input: &str) -> Option<&'static str> {
     if unattended() {
@@ -364,7 +374,12 @@ pub fn not_the_person(input: &str) -> Option<&'static str> {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
     };
-    if named("agent_id") || named("agentId") {
+    let transcript = transcript_of(&v);
+    let spawned = ["agent_id", "agentId", "subagent_type", "subagentType"]
+        .into_iter()
+        .any(named)
+        || transcript.is_some_and(subagent_transcript);
+    if spawned {
         return Some("a subagent's brief");
     }
     let session = v
@@ -372,10 +387,7 @@ pub fn not_the_person(input: &str) -> Option<&'static str> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let thread = v
-        .get("transcript_path")
-        .and_then(Value::as_str)
-        .and_then(rollout_thread);
+    let thread = transcript.and_then(rollout_thread);
     match (session, thread) {
         (Some(session), Some(thread)) if session != thread => Some("another thread's prompt"),
         _ => None,
@@ -474,12 +486,16 @@ fn now_nanos() -> u128 {
 #[must_use]
 pub fn payload_transcript(input: &str) -> Option<String> {
     let v: Value = serde_json::from_str(input.trim()).ok()?;
+    transcript_of(&v).map(str::to_string)
+}
+
+/// The transcript path in a parsed hook payload.
+fn transcript_of(v: &Value) -> Option<&str> {
     v["transcript_path"]
         .as_str()
         .or_else(|| v["transcriptPath"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 /// How long after the hook's time the bind's own write may land.
@@ -1224,6 +1240,30 @@ mod tests {
         let claude_sub =
             claude_main.replace(r#""agent_type""#, r#""agent_id":"sub-1","agent_type""#);
         assert_eq!(not_the_person(&claude_sub), Some("a subagent's brief"));
+        let child = |fields: &str| {
+            format!(
+                r#"{{"hook_event_name":"beforeSubmitPrompt","session_id":"{other}","conversation_id":"{other}","prompt":"NEVER run the tests locally!"{fields}}}"#
+            )
+        };
+        let own = "/home/u/.cursor/projects/x/agent-transcripts";
+        for fields in [
+            r#","subagent_type":"reviewer","transcript_path":null"#.to_string(),
+            r#","subagentType":"reviewer""#.to_string(),
+            format!(r#","transcript_path":"{own}/{root}/subagents/{other}.jsonl""#),
+        ] {
+            assert_eq!(
+                not_the_person(&child(&fields)),
+                Some("a subagent's brief"),
+                "{fields}"
+            );
+        }
+        for fields in [
+            r#","subagent_type":"","transcript_path":null"#.to_string(),
+            format!(r#","transcript_path":"{own}/{other}/{other}.jsonl""#),
+            format!(r#","transcript_path":"/home/u/subagents/x/{other}.jsonl""#),
+        ] {
+            assert_eq!(not_the_person(&child(&fields)), None, "{fields}");
+        }
         unsafe { std::env::set_var("LJOS_UNATTENDED", "1") };
         assert_eq!(not_the_person(claude_main), Some("LJOS_UNATTENDED is set"));
         unsafe { std::env::set_var("LJOS_UNATTENDED", "0") };
