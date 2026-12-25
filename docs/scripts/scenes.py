@@ -1,10 +1,10 @@
 """What the how-to pages show: the lines a reader types, page by page.
 
-`gen_samples.py` runs these lines and writes them with their answers between
-the `ljos-sample` markers of each page. A page is one scratch seat with a
-tracker, a deed store and a memory writer of its own. One shell runs its
-scenes from top to bottom, so a block can use what the block above it stored,
-and an `export` holds for the rest of the page.
+`run_scenes.py` runs these lines, and `gen_samples.py` writes them with their
+answers between the `ljos-sample` markers of each page. A page is one scratch
+seat with a tracker, a deed store and a memory writer of its own. One shell
+runs its scenes from top to bottom, so a block can use what the block above it
+stored, and an `export` holds for the rest of the page.
 
 A line names a ticket or a memory the way the page shows it, such as `demo-1`
 or `a6ae2751`. The runner keeps the real id beside each of these names.
@@ -20,6 +20,8 @@ class Scene(NamedTuple):
 
     shown: tuple[str, ...]
     before: tuple[str, ...] = ()
+    # Shown lines that exit with an error, because the page is about that.
+    refused: tuple[str, ...] = ()
 
 
 class Page(NamedTuple):
@@ -29,6 +31,8 @@ class Page(NamedTuple):
     # Files of this checkout that the lines read, by their path in the seat's
     # working directory.
     files: dict[str, str] = {}
+    # Programs the lines call beyond those every seat has.
+    programs: tuple[str, ...] = ()
     # A page that makes the stores by hand starts without them.
     onboard: bool = True
 
