@@ -1,12 +1,27 @@
-#+title: Add a seat and let it close tickets
-#+description: Add a seat to the tracker and grant it the right to close named tickets.
+#+title: Add a seat and let it push
+#+description: Add a seat to the tracker, write down a person's yes to a push, and give back claims that went quiet.
 #+options: toc:nil num:nil
 
-The tracker's =vissue.toml= lists the seats. =ljos seat add NAME= writes the row,
-so nobody edits the file by hand. Any valid seat can write, listed or not.
-The first =seat add= starts the list. A =vissue.toml= that does not read
-refuses every write.
+#+begin_export html
+<span id="add-a-seat-and-let-it-close-tickets"></span>
+#+end_export
 
+A /seat/ is the name one agent works under.
+This page adds a seat to the tracker, lets it push to a protected branch, and gives back tickets that nobody works on any more.
+
+* See which seat you are
+
+=ljos seat= prints the name in use.
+It prints =none= when no seat is set, and a command that reads then looks at every seat.
+A command that writes takes the login name, or a short name such as =seat-1a2b3c4= when there is no login name, and the first such write says so.
+
+The last write on this machine can name the seat too.
+A write that was made in a session with an id names the seat for that session only, and not for a later one with another id.
+
+* Add a seat
+
+The tracker keeps its list of seats in the file =vissue.toml=.
+=ljos seat add NAME= writes the row, so nobody edits the file by hand.
 Name the seat you are, and add it before any other:
 
 #+begin_src console
@@ -15,44 +30,67 @@ $ ljos seat add alice
 $ ljos seat add carol
 #+end_src
 
-=ljos seat= prints the name in use, or =none= when no seat is set and reads use every seat.
-A write with no name set uses the login name, or a short stable name when that login is missing, and the first write says so.
-The recent-write fallback applies only to a session id recorded with that write; it does not give the seat to a later session with another id.
-Adding a seat while the list is empty also lists the seat that ran =ljos seat add=.
+- The first =ljos seat add= starts the list. While the list is empty, it also adds the seat that runs the command.
+- A seat that is not on the list can still write to the tracker. A grant, as in the next section, needs a seat on the list.
+- When =vissue.toml= cannot be read, =ljos= refuses to write to the tracker.
 
-A =checklist= heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Close a non-checklist ticket with =ljos finish ID --close= (or MCP =ljos_finish= with =close: true=) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. To cancel, use =--status cancelled --close= when no child is open and ballots are not split.
-Standing grants in =vissue.toml= govern protected pushes (legacy =close== rows remain parseable). Here a person says in their own words that carol may push
-on tickets she filed or has claimed, and alice writes it down. =--via= has to be the seat
-this command runs as:
+* Let a seat push
+
+A /grant/ is a person's yes, written down.
+It lets one seat push to a protected branch for the tickets it covers.
+[[file:howto-command-check.org][Read the command check]] says which branches are protected and what a push needs there.
+
+Here a person says in their own words that carol may push on tickets she filed or has claimed, and alice writes it down.
+=--via= has to be the seat this command runs as:
 
 #+begin_src console
 $ ljos seat grant carol push=own --quote "carol may push what she files" --at 2026-10-29T02:00:00Z --via alice
 #+end_src
 
-The row lives in =vissue.toml=. It holds the quote, the time, the recorder named by =--via= and
-the tracker commit. A grant edited into the file by hand is ignored.
-A seat cannot grant itself ~push=own~. A seat may record a named-ticket push grant for itself:
+The row in =vissue.toml= holds the quote, the time, the seat from =--via= and the tracker commit.
+So the tracker has to be a git repository.
+A grant that somebody types into the file by hand is ignored.
+
+A seat cannot grant itself ~push=own~.
+It can write down a grant for named tickets for itself:
 
 #+begin_src console
 $ export LJOS_SEAT=carol
 $ ljos seat grant carol push=day-ab12 --quote "Yes, push day-ab12 when CI is green" --at 2026-10-29T00:00:00Z --via carol
 #+end_src
 
-Every protected push that uses the grant cites the record.
+Every protected push that uses a grant cites the row.
 
-A seat that holds a ticket notes it with =ljos note "TEXT"= and ends it with =ljos finish --lesson "..."=.
-Pass an id to name a different ticket. With no ticket open, both exit 1 and name =ljos sitting ISSUE=.
+- ~push=ID,ID~ names several tickets, and =--ids-file PATH= reads them from a file with one id on each line.
+- ~push+=ID~, or =--add=, adds tickets to a grant and keeps those that are still open.
+- An older row that starts with ~close=~ is still read. Closing a ticket needs no grant: [[file:howto-sitting.org][Sit an issue]] has the checks for that.
 
-=ljos release ISSUE= gives one ticket back. The ticket stays open.
-Releasing a ticket another seat claimed names that seat and =ljos send=, and releasing an unclaimed ticket names =ljos claim=.
-A pile of quiet claims is one command, =ljos release --stale=.
-It releases every claim this seat holds that has been quiet longer than the hand-back window (=LJOS_LEASE_SECS=, 900 seconds) and whose conversation is not running on this host.
-Another seat's claim stays. The ticket stays open.
-=--older-than 2h= sets the window. =--dry-run= prints the count and changes nothing. =--verbose= prints one line per ticket.
+* End a ticket, or give it back
 
-=ljos reap= looks at the claims of every seat.
-A claim that has had no logbook entry and no tracker commit for the time that =--idle= names goes back to TODO, and the seat that held it gets a mail.
-Without =--apply= it says what it would do and changes nothing:
+=ljos note "TEXT"= writes a note on the ticket you have open, and =ljos finish --lesson "..."= ends your sitting on it.
+Pass an id to name a different ticket.
+With no ticket open, both exit 1 and name =ljos sitting ISSUE=.
+
+=ljos release ISSUE= gives one ticket back, and the ticket stays open.
+When another seat has claimed it, the answer names that seat and =ljos send=.
+When nobody has, the answer names =ljos claim=.
+
+=ljos release --stale= gives back many at once.
+It releases every claim of this seat that has been quiet for longer than =LJOS_LEASE_SECS=, 900 seconds, and whose conversation is not running on this host.
+Claims of other seats stay, and every ticket stays open.
+
+| Flag | Effect |
+|---+---|
+| =--older-than 2h= | sets another time |
+| =--dry-run= | prints the count and changes nothing |
+| =--verbose= | prints one line for each ticket |
+
+* Give back the claims of every seat
+
+=ljos reap= looks at the claims of all seats.
+A claim is idle when it has had no logbook entry and no tracker commit for the time that =--idle= gives, six hours by default.
+An idle claim goes back to =TODO=, and the seat that held it gets a mail.
+Without =--apply= the command says what it would do and changes nothing:
 
 #+begin_src console
 $ ljos reap --idle 7d
@@ -60,7 +98,10 @@ would release demo-1a2b held by carol (last 2026-10-20 09:12) and mail carol
 reap: 1 of 2 claims idle over 7 days; dry run, pass --apply to release
 #+end_src
 
-To run it every day, read one such list first, then add a service and a timer to your own systemd units.
+* Do that every day
+
+Read one such list first.
+Then add a service and a timer to your own =systemd= units.
 =systemctl --user edit --full --force ljos-reap.service= opens a new unit in the right place.
 This one names the program, the tracker and the seat that signs the mail:
 
@@ -74,7 +115,8 @@ Environment=VISSUE_ROOT=%h/tracker LJOS_SEAT=alice
 ExecStart=%h/.local/bin/ljos reap --idle 7d --apply
 #+end_src
 
-Do the same for =ljos-reap.timer=, which starts it once a day, and after a missed day as soon as the machine is up:
+Do the same for =ljos-reap.timer=.
+It starts the service once a day, and after a missed day as soon as the machine is up:
 
 #+begin_src ini
 [Unit]
