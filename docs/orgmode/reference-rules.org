@@ -185,7 +185,7 @@ Two logs in =$XDG_DATA_HOME/ljos= keep what the checks said:
 
 The first rewrite runs a command through =uv run=.
 The new line runs only when no warning is on it.
-The hook hands it back as the updated input for the runners that accept one, including the editor harness's =preToolUse=.
+The hook hands it back as the updated input for the runners that accept one, including Cursor's =preToolUse=.
 A runner without that field runs the old line, with a warning that has the new command in it.
 
 Each swap also shows a note with both commands and leaves a row in =$XDG_DATA_HOME/ljos/rewrite.jsonl=.
