@@ -2,29 +2,37 @@
 #+description: The ljos command line, the Model Context Protocol (MCP) tools, the git hooks, the rules, the environment and the help text.
 #+options: toc:nil num:nil
 
-Each page answers one lookup. [[file:reference-commands.org][Commands]] is the one most readers want. The Model Context Protocol (MCP) server is =ljos-mcp=.
+Each page answers one lookup.
+[[file:reference-commands.org][Commands]] is the one most readers want.
+The Model Context Protocol (MCP) server is the program =ljos-mcp=.
 
-- [[file:reference-commands.org][Commands]]: every ljos verb, the stores it reads and writes, and what it does.
-- [[file:reference-mcp.org][MCP tools]]: the tools =ljos-mcp= serves, the core set and how to list every tool.
+- [[file:reference-commands.org][Commands]]: every =ljos= command, the stores it reads and writes, and what it does.
+- [[file:reference-mcp.org][MCP tools]]: the tools =ljos-mcp= serves, the core set, and how to list every tool.
 - [[file:reference-git-hooks.org][Git hooks]]: the global git hooks that book commits, and how to install, remove and check them.
-- [[file:reference-environment.org][Environment and sync files]]: the variables the seat reads, a temporary home, and the files ljos sync carries.
-- [[file:reference-rules.org][Rules and checks]]: user rules, what a rule reads, the checks ljos keeps for the tracker, and the threat model of the pack token.
-- [[file:reference-jev.org][Jev settings]]: the keys of jev.toml and what each one changes.
+- [[file:reference-environment.org][Environment and sync files]]: the variables the seat reads, a temporary home, and the files =ljos sync= carries.
+- [[file:reference-rules.org][Rules and checks]]: user rules, what a rule reads, the checks =ljos= keeps for the tracker, and the threat model of the pack token.
+- [[file:reference-jev.org][Jev settings]]: the keys of =jev.toml= and what each one changes.
 - [[file:reference-learning.org][The learning rules]]: how trust rows move after an outcome, and the settings that bound them.
 - [[file:reference-help.org][Help text]]: what =ljos --help= prints, taken from this version.
 
 * Crates
 
-| Crate | Carries |
-|---+---|
-| =ljos-cli= | the library and =ljos= |
-| =ljos-mcp= | the MCP server |
-| =ljos-consensus= | DeGroot and Friedkin-Johnsen settles, Seldon export (separate repository) |
+This repository publishes two crates.
+
+| Crate | Directory | Holds |
+|---+---+---|
+| =ljos= | =crates/ljos-cli= | the library =ljos_cli=, the command line =ljos= and the MCP server =ljos-mcp= |
+| =ljos-hud= | =crates/ljos-hud= | the window that =ljos hud= opens |
+
+=crates/ljos-test-boot= is for the test suite and is not published.
+
+=ljos-consensus= is a program in a separate repository.
+It weighs the ballots on a ticket with the DeGroot and Friedkin-Johnsen rules.
+Its =settle --seldon --out DIR= writes the input files the =seldon= program reads.
 
 * Cite
 
-=CITATION.cff= at the repository root names leiðarljós (ljos),
-its author and this version.
+=CITATION.cff= at the repository root names leiðarljós (=ljos=), its author and this version.
 
 #+begin_export rst
 .. toctree::
