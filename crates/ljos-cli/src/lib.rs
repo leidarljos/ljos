@@ -20694,7 +20694,8 @@ fn with_pack_timeout<R>(ms: u64, f: impl FnOnce() -> R) -> R {
 /// Phrases a person uses when the agent has forgotten something it was
 /// told. A prompt that opens this way is a preference or a lesson the
 /// pack does not hold yet, and the moment to write it is now, before the
-/// work that follows.
+/// work that follows. Each names what the agent did or left out. A bare
+/// "still not" does not: "is it still not done?" asks how the work stands.
 pub const CORRECTION_CUES: &[&str] = &[
     "do you not remember",
     "don't you remember",
@@ -20709,7 +20710,12 @@ pub const CORRECTION_CUES: &[&str] = &[
     "i've told you",
     "as i said",
     "again you",
-    "still not",
+    "still not what i",
+    "still not how i",
+    "still not right",
+    "you still do not",
+    "you still don't",
+    "you still dont",
     "not even able",
     "you never",
     "no one ever",
@@ -20735,11 +20741,7 @@ fn correction_nudge_as(call: &HookCall, verdict: Option<bool>) -> Option<(String
     let key = match verdict {
         Some(false) => return None,
         Some(true) => "correction:judged".to_string(),
-        None => {
-            let lower = call.cue.to_lowercase();
-            let hit = CORRECTION_CUES.iter().find(|c| lower.contains(*c))?;
-            format!("correction:{hit}")
-        }
+        None => format!("correction:{}", correction_cue(&call.cue)?),
     };
     if seen_ids(call.session.as_deref()).contains(&key) {
         return None;
@@ -98324,6 +98326,31 @@ Body.\n",
         assert_eq!(correction_cue("fix the parser"), None);
         assert!(PACK_LINE.contains("ljos__ljos_search"));
         assert!(PACK_LINE.contains("ljos__ljos_prefer"));
+    }
+
+    #[test]
+    fn a_question_about_progress_is_not_a_correction() {
+        let _env_read = crate::test_env_read_lock();
+        for asked in [
+            "is this still not fixed?",
+            "and still not done?",
+            "how is the build still not ready",
+            "why is the queue still not moving?",
+            "list what is still not released",
+        ] {
+            assert_eq!(correction_cue(asked), None, "{asked}");
+        }
+        for (said, cue) in [
+            ("That is still not what I asked for.", "still not what i"),
+            ("still not right, the table goes first", "still not right"),
+            ("You still don't read the ticket first", "you still don't"),
+            (
+                "is it still not done? you should have used the cluster",
+                "you should have",
+            ),
+        ] {
+            assert_eq!(correction_cue(said), Some(cue), "{said}");
+        }
     }
 
     #[test]
