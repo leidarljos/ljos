@@ -1,23 +1,52 @@
-#+title: In the seat
+#+title: The programs of a seat
+#+description: Which program answers which question, where each one has its own documentation, and what a sitting reads.
 #+options: toc:nil num:nil
 
-* In the seat
+* Which program answers what
 
-This crate is one habitat. The seat that sits on it is
-[[https://leidarljos.github.io][ljos]]. Citing a deed names it; the bytes stay in deedar. The ticket
-stays open until vissue closes it.
+A /seat/ is the name one agent works under.
+=ljos= is the command for it, and each kind of data has a program of its own that =ljos= calls.
 
-| Question | Crate | Site |
+| question | where the answer is | its site |
 |---+---+---|
-| What did the human freeze? | cards (files) | [[https://leidarljos.github.io/handbook/cards/][cards]] |
-| What does this seat know, standing? | packset | [[https://leidarljos.github.io/packset/][packset]] |
-| What did this unit produce? | deedar | [[https://leidarljos.github.io/deedar/][deedar]] |
-| What does this node stand on, and who agrees? | tracker | [[https://vissue.rgoswami.me][tracker site]] |
-| What is this session handing out? | claimdag | [[https://leidarljos.github.io/claimdag/][claimdag]] |
-| Who agrees, weighted? | ljos-consensus | [[https://leidarljos.github.io/consensus/][consensus]] |
-| May this argv run? | ljos-policyd | [[https://leidarljos.github.io/ljos-policyd/][ljos-policyd]] |
+| What did a person write down for the seat? | the cards =USER.md= and =MEMORY.md= | [[https://leidarljos.github.io/handbook/cards/][cards]] |
+| What does this seat know? | =packset=, the memory store | [[https://leidarljos.github.io/packset/][memory store]] |
+| What did a piece of work produce? | =deedar=, the deed store | [[https://leidarljos.github.io/deedar/][deed store]] |
+| What is open, what does it wait on, and who agrees? | =vissue=, the ticket tracker | [[https://vissue.rgoswami.me][ticket tracker]] |
+| Who works on which ticket now? | =claimdag=, the claim graph | [[https://leidarljos.github.io/claimdag/][claim graph]] |
+| Who agrees, with each voter's weight? | =ljos-consensus= | [[https://leidarljos.github.io/consensus/][consensus]] |
+| Is this shell command dangerous? | =ljos-policyd= | [[https://leidarljos.github.io/ljos-policyd/][command check]] |
 
-=ljos sitting= opens: doctor, sync when the repository names a scope, cards, due, island, blockers, playbook, workflow when the issue carries one, panel when the issue is a decision, recall, timeline, reclaim, claim. The reclaim step, printed before claim, hands back claims quiet longer than =LJOS_LEASE_SECS= (900 by default, 0 turns it off) whose conversation is gone.
-A decision on a pack with no personas gets one panel line that says so and names =ljos persona NAME --anchor A --view ...=, not an error and not a set of briefs.
-The panel reads the pack within the interactive pack budget (=LJOS_PACK_TIMEOUT_MS=, else =PACKSET_TIMEOUT_MS=, else four seconds, and at most five), not what is left of the sitting's one-second memory read, so the time doctor and the earlier sections take does not leave it without an answer.
-=ljos finish= ticks a =checklist= heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via =ljos finish ID --close= after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets =double_check=. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. With =--close= on a ticket that is not a checklist heading and a status of =done= or =cancelled=, it completes the node and closes the ticket. Walk: [[https://leidarljos.github.io/docs/sit/][Sit]] · [[https://leidarljos.github.io/docs/start/][First write]].
+A ticket cites a /deed/, the record of what a piece of work produced, by its id.
+The file itself stays in =deedar=.
+The ticket stays open until =vissue= closes it.
+
+The site of [[https://leidarljos.github.io][the whole project]] has two walks through the first commands: [[https://leidarljos.github.io/docs/start/][First write]] and [[https://leidarljos.github.io/docs/sit/][Sit]].
+
+* What a sitting reads
+
+=ljos sitting= opens work on a ticket and asks the programs in this order:
+
+- =vissue= for the open tickets this one waits on
+- =claimdag= for claims that went quiet, and then for the claim on this ticket
+- every program, for =ljos doctor=
+- the tracker repository, for the memory of other machines, when the repository names a scope
+- the cards
+- =packset= for the memories about the ticket that are due, and for those that share its words
+- the playbook, the workflow when the ticket carries one, and the panel when the ticket is a decision
+- =vissue= and =deedar= for the plan, the inputs and what the ticket cites
+- all three stores for the timeline
+
+[[file:howto-sitting.org][Sit an issue]] lists the sections it prints, which claims it hands back, and the checks that close a ticket.
+
+* The panel of a decision
+
+A /persona/ is a named voter with a view of its own, and a /panel/ seats the personas whose subjects match the ticket.
+A sitting on a decision writes one brief for each of them.
+
+When the pack has no personas, the panel section is one line that says so and names =ljos persona NAME --anchor A --view ...=.
+That is not an error, and no brief is written.
+
+The panel has its own time to read the pack: =LJOS_PACK_TIMEOUT_MS=, else =PACKSET_TIMEOUT_MS=, else four seconds, and at most five.
+The other memory reads of a sitting share one second.
+So a slow doctor or an earlier section does not leave the panel without an answer.
