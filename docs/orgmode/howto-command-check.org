@@ -17,7 +17,7 @@ It warns on these commands:
 - =rm -rf= outside the work tree and =/tmp=, and recursive =chmod= or =chown= on system trees.
 - a force push to =main=, =master=, =develop= or a protected branch, and deleting a remote branch.
 - =git filter-branch=, =git filter-repo=, =git reflog expire=, and deleting a published ref.
-- throwing away uncommitted work with =git reset --hard=, =git clean -f=, =git checkout .= or =git stash clear=.
+- throwing away uncommitted work with =git reset --hard=, =git clean -fd=, =git checkout .= or =git stash clear=.
 - reading a named credential file, or sending one over the network.
 - writes to the hook files, the policy files and the ljos programs.
 - outbound mail whose From is not your own address.
