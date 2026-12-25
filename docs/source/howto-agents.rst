@@ -95,7 +95,7 @@ Search and recall treat every session of one runner as one family. The second se
      id …, next review …
    saved as a standing lesson; run `ljos search "QUERY"` to read it
    stored from an agent because no terminal was found or a runner was detected;
-   from your own login terminal, so run `ljos remember`.
+   typing `ljos remember` in your own login terminal stores it as yours.
 
    $ CLAUDE_CODE_SESSION_ID=0199a1b2-claude-session-two ljos search "measure the files"
    matched by words (encoder not installed), so run
@@ -135,7 +135,7 @@ Session two stores a lesson, so the pack has heard from it. ``ljos send`` prints
      id …, next review …
    saved as a standing lesson; run `ljos search "QUERY"` to read it
    stored from an agent because no terminal was found or a runner was detected;
-   from your own login terminal, so run `ljos remember`.
+   typing `ljos remember` in your own login terminal stores it as yours.
 
    $ CLAUDE_CODE_SESSION_ID=0199a1b2-claude-session-one ljos send claude-dxw6sq4j7l "the build is red"
    sent … from claude-f2pu9d56g0 to

@@ -181,7 +181,7 @@ The id and the review time are the ones that run printed. ``ljos show a6ae2751``
 That line is printed on the first write that had to pick a seat. A later write in the same place does not print it again. A conversation that already has a seat record writes as that seat and does not print the line.
 Typed at a terminal, the search row says ``lesson, today``.
 With no terminal, a script or cron as well as a runner, the same row says ``lesson, from an agent``.
-A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, ``stored from an agent because no terminal was found or a runner was detected; from your own login terminal, so run `ljos remember`.`` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
+A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, ``stored from an agent because no terminal was found or a runner was detected; typing `ljos remember` in your own login terminal stores it as yours.`` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
 
 .. BEGIN ljos-sample tutorial-script
 
@@ -194,7 +194,7 @@ A container, a CI runner, ``setsid``, or a parent process that carries a runner'
      id a6ae2751, next review 2026-11-12 21:40 +00:00
    saved as a standing lesson; run `ljos search "QUERY"` to read it
    stored from an agent because no terminal was found or a runner was detected;
-   from your own login terminal, so run `ljos remember`.
+   typing `ljos remember` in your own login terminal stores it as yours.
    $ ljos search "lexical default"
    matched by words (encoder not installed), so read
    https://leidarljos.github.io/ljos/getting-started.html#install or run

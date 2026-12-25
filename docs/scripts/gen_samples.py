@@ -967,7 +967,7 @@ def as_terminal(text: str) -> str:
             inside = True
         if not inside:
             kept.append(line)
-        elif line.rstrip().endswith("so run `ljos remember`."):
+        elif line.rstrip().endswith("stores it as yours."):
             inside = False
     return "".join(kept)
 
