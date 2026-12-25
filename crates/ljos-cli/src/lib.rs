@@ -12703,6 +12703,13 @@ fn shown_on_prompt(hit: &Hit) -> bool {
     is_refresher(hit) || hit.entities.iter().any(|e| e == "horizon:transient")
 }
 
+/// Whether the prompt hook may hand `hit` over at all: a kind that is
+/// recalled, and a claim [`shown_on_prompt`] passes. The pack and the slot
+/// both keep working notes, and every path to the prompt asks here.
+fn prompt_may_show(hit: &Hit) -> bool {
+    !UNREVIEWED_KINDS.contains(&hit.kind.as_str()) && shown_on_prompt(hit)
+}
+
 /// The pack note for a prompt, and the memory ids named in it.
 /// The ids are not marked seen here: the caller marks them when the runner
 /// delivers the note. A camel-case prompt hook's stdout is discarded, so
@@ -12788,10 +12795,7 @@ fn lexical_recall(call: &HookCall, cue: &str, limit: usize) -> Option<(String, V
             .iter()
             .filter_map(|atom| {
                 let hit = atom_as_hit(atom)?;
-                if UNREVIEWED_KINDS.contains(&hit.kind.as_str())
-                    || !shown_on_prompt(&hit)
-                    || hit.id.as_ref().is_some_and(|id| seen.contains(id))
-                {
+                if !prompt_may_show(&hit) || hit.id.as_ref().is_some_and(|id| seen.contains(id)) {
                     return None;
                 }
                 Some((hit, recall_body(atom)))
@@ -12827,7 +12831,7 @@ fn lexical_recall(call: &HookCall, cue: &str, limit: usize) -> Option<(String, V
         let ok = lexical_prompt_mask(&texts, cue);
         let mut kept = Vec::new();
         for (i, hit) in hits.into_iter().enumerate() {
-            if i < from_pack || ok[i] {
+            if i < from_pack || (ok[i] && prompt_may_show(&hit)) {
                 kept.push(hit);
             }
         }
@@ -13807,8 +13811,7 @@ fn hook_note_from_pack(call: &HookCall, limit: usize) -> (String, Vec<String>) {
         // still hears it when the writer has not taken the post yet.
         let mut brought = Vec::new();
         memory_port::append_recall(&mut brought, cue, limit.min(HOOK_MAX_MEMORIES));
-        brought
-            .retain(|hit| !UNREVIEWED_KINDS.contains(&hit.kind.as_str()) && shown_on_prompt(hit));
+        brought.retain(prompt_may_show);
         if !brought.is_empty() {
             let texts: Vec<&str> = brought.iter().map(|h| h.text.as_str()).collect();
             let ok = lexical_prompt_mask(&texts, cue);
@@ -14295,7 +14298,7 @@ pub const DENSE_WORD_BEHIND: f64 = 0.05;
 /// A lesson with no horizon tag stays out.
 #[must_use]
 pub fn admits_local(h: &Hit, s: DenseSignal, cue: &str, best: f64) -> bool {
-    if UNREVIEWED_KINDS.contains(&h.kind.as_str()) || !shown_on_prompt(h) {
+    if !prompt_may_show(h) {
         return false;
     }
     let Some(cosine) = s.cosine else {
@@ -92052,6 +92055,32 @@ Body.\n",
             .collect();
         let at = |i: usize| order.iter().position(|&x| x == i);
         assert!(at(0) < at(1), "{order:?}");
+    }
+
+    /// The slot keeps a working note beside the lessons. While the encoder
+    /// loads, the hook ranks the slot by words, and the note still stays
+    /// out of the prompt.
+    #[test]
+    fn a_cold_prompt_does_not_hear_a_kept_note() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let _seat = HermeticSeat::new();
+        let root = tempfile::tempdir().unwrap();
+        // SAFETY: the guard above is held.
+        unsafe { std::env::set_var("VISSUE_ROOT", root.path()) };
+        let note = "The root cause of the opal crash was a missing fence in the ring reader.";
+        memory_port::keep_unattached(note);
+        let cue = "why does the opal ring reader crash without a fence?";
+        let mut slot = Vec::new();
+        memory_port::append_recall(&mut slot, cue, HOOK_MAX_MEMORIES);
+        assert!(
+            slot.iter().any(|hit| hit.text == note),
+            "the slot did not match its note"
+        );
+        assert_eq!(
+            lexical_recall(&prompt_call(cue), cue, HOOK_MAX_MEMORIES),
+            None
+        );
     }
 
     /// A failed command and a lesson share `pnpm` against `npm` through

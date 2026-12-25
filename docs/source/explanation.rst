@@ -341,8 +341,10 @@ What writes the pack
 ``remember``, ``prefer``, ``trust``, ``learn``, ``graded``, ``forget``, an imported handover, and a session-end
 read when the conversation has an open sitting. At ``SessionEnd``, the hook keeps up to five sentences
 that carry a cue word, from the person's and the agent's prose. It writes each as an unverified note
-on that sitting's ticket. With no sitting, it writes nothing. The prompt hook never injects those
-notes. ``LJOS_EXTRACT=off`` turns the read off.
+on that sitting's ticket. With no sitting, nothing goes to the pack or the tracker: the sentences
+stay on this machine as notes that name no ticket, under ``.ljos/memory/kept`` beside the tracker.
+The prompt hook never injects those notes, from either place, and ``ljos search`` leaves them out.
+``LJOS_EXTRACT=off`` turns the read off.
 
 A lesson an agent writes at ``finish`` is stored at once, labelled agent-derived at L0, and
 ``ljos accept`` marks it reviewed. A standing choice the person states in a
