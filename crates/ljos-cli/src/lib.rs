@@ -21655,6 +21655,25 @@ pub fn answer_denies(text: &str) -> bool {
     })
 }
 
+/// The one word for an answer of [`policy_with_memory`]: `deny`, `warn`
+/// when a rule fired, `allow` otherwise. A rule's line opens with
+/// `allow`, `warn` and tabs, or with [`Rule::warning`]'s `warning: `. A
+/// remembered lesson is indented, so its words are no verdict.
+#[must_use]
+pub fn policy_verdict(text: &str) -> &'static str {
+    const FIRED: [&str; 4] = ["allow\twarn\t", "warning: ", "warn:", "warn\t"];
+    if answer_denies(text) {
+        "deny"
+    } else if text
+        .lines()
+        .any(|line| FIRED.iter().any(|mark| line.starts_with(mark)))
+    {
+        "warn"
+    } else {
+        "allow"
+    }
+}
+
 fn json_denies(value: &Value) -> bool {
     let decision = value
         .get("permission")
@@ -100174,6 +100193,21 @@ Body.\n",
         assert!(!answer_denies(&plain), "{plain}");
         assert!(answer_denies("git push --force\ndeny\tgit-force-push\n"));
         assert!(!answer_denies("git status\nallow\t\n"));
+        for (text, verdict) in [
+            ("git push --force\ndeny\tgit-force-push\n", "deny"),
+            (
+                "git push --force\nallow\twarn\tgit-force-push\ta force push\n",
+                "warn",
+            ),
+            (
+                "sudo true\nwarning: sudo: a privilege runner is on the command (ljos rule `ljos-policyd`)\n",
+                "warn",
+            ),
+            ("git status\nallow\t\n", "allow"),
+            ("git status\n    warning: a lesson about warnings\n", "allow"),
+        ] {
+            assert_eq!(super::policy_verdict(text), verdict, "{text}");
+        }
         let prompt = prompt_call("tag the release");
         assert_eq!(prompt.event, "UserPromptSubmit");
         assert_eq!(prompt.cue, "tag the release");

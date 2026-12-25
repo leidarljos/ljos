@@ -11454,20 +11454,9 @@ fn run_command() -> Result<()> {
             }
             let text = policy_with_memory(&argv)?;
             if capnp {
-                let denied = ljos_cli::answer_denies(&text);
-                let verdict = if denied {
-                    "deny"
-                } else if text.lines().any(|line| {
-                    let trimmed = line.trim_start();
-                    trimmed.starts_with("warn:")
-                        || trimmed.starts_with("warn\t")
-                        || trimmed.starts_with("allow\twarn\t")
-                }) {
-                    "warn"
-                } else {
-                    "allow"
-                };
-                let bytes = ljos_cli::wire::encode_policy_output(denied, verdict, &text)?;
+                let verdict = ljos_cli::policy_verdict(&text);
+                let bytes =
+                    ljos_cli::wire::encode_policy_output(verdict == "deny", verdict, &text)?;
                 ljos_cli::output::emit_bytes(&bytes)?;
             } else {
                 ljos_cli::emit_raw!("{text}");
