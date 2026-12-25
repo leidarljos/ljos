@@ -28,7 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 which = "7"
-vissue-core = "0.28.5"
+vissue-core = "0.29.1"
 wavesched = { version = "0.2", features = ["serde"] }
 rfc9162 = "0.14.1"
 rfc9162-tiles = "0.14.1"

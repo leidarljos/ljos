@@ -4114,9 +4114,9 @@ dependencies = [
 
 [[package]]
 name = "packset-client"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0986e276e31ec51adcf34901dfc849a6c453bc662a934603fe4c7604d638be95"
+checksum = "17e2b9fc73d58fd517b2e51ad8f777f1a976a1957c4aed9700be67c33c52f443"
 dependencies = [
  "capnp 0.27.2",
  "packset-core",
@@ -4128,9 +4128,9 @@ dependencies = [
 
 [[package]]
 name = "packset-core"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5a1945a5db487919367c037cc4e9a7902cc569b47e64cb00200ac041b978bf7"
+checksum = "6bfef974a81bf6febf1e0a72c68c5450d6f6d85a7231656055dad08eaec31047"
 dependencies = [
  "capnp 0.27.2",
  "rust-stemmers",
@@ -6453,9 +6453,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vissue-core"
-version = "0.28.5"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8c691798f26c9b02c6ce34e2fd780e871fe8c4d029ea74239c94068104e518f"
+checksum = "637ab0d46b3240f43512f76bd6138478c662b06de10b4cf706aa3354852bb95e"
 dependencies = [
  "age",
  "anyhow",
