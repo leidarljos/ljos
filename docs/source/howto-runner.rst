@@ -11,21 +11,16 @@ Claude Code
 
 One command writes the config Claude Code reads.
 
-.. code:: console
+.. BEGIN ljos-sample runner-claude
 
-   $ ljos onboard --harness claude
+.. END ljos-sample runner-claude
 
 It writes the MCP server into ``~/.claude.json``, the hooks into ``~/.claude/settings.json``, and the skill into ``~/.claude/skills``.
 Other keys in ``~/.claude.json`` stay.
 The command does not need the ``claude`` program.
 It prints each file and the next command.
 Run it again and those files stay as they are.
-
-.. code:: console
-
-   $ ljos doctor --all
-
-The runner mcp row names claude when the server is registered.
+The ``runner mcp`` row of the doctor names claude when the server is registered.
 
 Cursor
 ======
@@ -33,29 +28,24 @@ Cursor
 One command writes the config Cursor reads.
 The IDE and the ``agent`` command read the same files.
 
-.. code:: console
+.. BEGIN ljos-sample runner-cursor
 
-   $ ljos onboard --harness cursor
+.. END ljos-sample runner-cursor
 
 It writes the MCP server into ``~/.cursor/mcp.json``, the hooks into ``~/.cursor/hooks.json``, and the skill into ``~/.cursor/skills``.
 Other servers in ``mcp.json`` stay.
 It prints each file and the next command.
 Run it again and those files stay as they are.
-
-.. code:: console
-
-   $ ljos doctor --all
-
-The runner mcp row names cursor when the server is registered.
+The ``runner mcp`` row of the doctor names cursor when the server is registered.
 
 Codex
 =====
 
 One command writes the config Codex reads.
 
-.. code:: console
+.. BEGIN ljos-sample runner-codex
 
-   $ ljos onboard --harness codex
+.. END ljos-sample runner-codex
 
 It writes the MCP server into ``~/.codex/config.toml``, the hooks into ``~/.codex/hooks.json``, and the skill into ``~/.agents/skills``.
 Other tables in ``config.toml`` stay.
@@ -64,12 +54,7 @@ Run it again and those files stay as they are.
 Codex runs a hook only after you trust it.
 Open ``/hooks`` and trust each ljos hook.
 Trust it again after an upgrade rewrites one.
-
-.. code:: console
-
-   $ ljos doctor --all
-
-The runner mcp row names codex when the server is registered.
+The ``runner mcp`` row of the doctor names codex when the server is registered.
 Until the hooks are trusted, the hook trust row says to open ``/hooks``.
 
 Another runner
@@ -230,9 +215,9 @@ that fires is one ``warning:`` or ``allow\twarn`` line in the text. The command 
 Give an agent the protocol without a runner
 ===========================================
 
-.. code:: console
+.. BEGIN ljos-sample runner-protocol
 
-   $ ljos protocol --full > instructions.md
+.. END ljos-sample runner-protocol
 
 The text is plain markdown: which store answers which question, the order
 of verbs before, during and after the work, and the refusals worth knowing.

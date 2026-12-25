@@ -9,17 +9,24 @@ Vote and settle a decision
 Vote with personas
 ==================
 
-.. code:: console
+.. BEGIN ljos-sample vote-personas
 
-   $ ljos persona reviewer --anchor 0.2 --view "Reads for what breaks in production." --about release
-   $ ljos persona reader --anchor 0.8 --view "Reads as a first-time user of the docs." --about docs
-   $ ljos brief reviewer $id
-   $ ljos brief reader $id
+.. END ljos-sample vote-personas
 
-Each brief goes to its own subagent or run, which casts as its persona:
+Each brief goes to its own subagent or run, which casts as its persona.
+With ``$id`` as the ticket,
 the reviewer's runs ``ljos vote $id --for hold --used none --as reviewer`` and the
 reader's ``ljos vote $id --for ship --used none --as reader``. One session may cast
-both, and each name counts. The seat then runs ``ljos consensus $id``.
+both, and each name counts. The seat casts its own ballot, then runs ``ljos consensus $id``:
+
+.. BEGIN ljos-sample vote-ballots
+
+.. END ljos-sample vote-ballots
+
+The verdict says whether the ballots settle, and what is missing.
+The option that lost got a ticket of its own, so the objection stays open until someone answers it.
+The settle line is the count after each voter has weighed the others.
+Without ``grep``, the command prints how it got there: who cast each ballot, the influence of each voter and the trust it used.
 
 Each persona is one atom in the pack; its ballots carry its name. The
 settle takes its anchor, never below the 0.5 every other voter on the
@@ -52,14 +59,15 @@ A run on another machine needs ljos and the tracker there.
 .. code:: console
 
    $ ljos cloud up
-   $ ljos vote $id --for ship --confidence 0.8 --used none
+   $ ljos vote demo-1 --for ship --confidence 0.8 --used none
 
 With no ``LJOS_TRACKER_REMOTE`` and no ``LJOS_CLOUD_AGE_SECRET``, ``ljos cloud up`` still exits 0.
 The binaries are installed either way, and push mode stays off.
 The command names each missing variable:
 
-.. code:: text
+.. code:: console
 
+   $ ljos cloud up 2>&1 | grep 'is unset'
    tracker: LJOS_TRACKER_REMOTE is unset and no tracker checkout is in the workspace, so this machine has no shared tracker
    cloud age: LJOS_CLOUD_AGE_SECRET is unset, so no identity for scope cloud was written. Set LJOS_CLOUD_AGE_SECRET to the name of the variable that holds the age identity.
 
@@ -78,16 +86,16 @@ Settle under the pack's trust
 settle (and to the tracker's, with ``--compare``). When the ballots do not settle a choice for a push yet, the first verdict line names that issue in its ``ljos vote`` command. To anchor voters to their own ballots (Friedkin-Johnsen) on the
 model crate alone, pass the rows as JSON tuples:
 
-.. code:: console
+.. BEGIN ljos-sample vote-settle
 
-   $ ljos-consensus settle --issue ID --susceptibility 0.8 --trust '[["alice","carol",0.9]]'
+.. END ljos-sample vote-settle
 
 Set trust by hand
 =================
 
-.. code:: console
+.. BEGIN ljos-sample vote-trust
 
-   $ ljos trust alice carol 0.9 --why deed-postmortem-2026-09
+.. END ljos-sample vote-trust
 
 One row, one weight in (0, 1], the deeds it rests on. A later row for the
 same pair supersedes it.

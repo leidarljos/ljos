@@ -322,6 +322,6 @@ number and does not print the line. An unmarked workflow file is not read. An
 empty file fails. An unknown project fails. The command does not rewrite the
 file.
 
-.. code:: console
+.. BEGIN ljos-sample handbook-check
 
-   $ ljos handbook --project kiln --out release.org --check
+.. END ljos-sample handbook-check

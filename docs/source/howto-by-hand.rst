@@ -27,6 +27,11 @@ The ``git init`` line is the one you may leave out.
 With it, each write is a commit.
 Without it, ``ljos file`` still files the ticket, and prints that the tracker is not a git checkout.
 Put the ``export`` line in your shell profile, so every shell finds the tracker.
+The doctor names the tracker it found and the variable that named it:
+
+.. BEGIN ljos-sample by-hand-tracker
+
+.. END ljos-sample by-hand-tracker
 
 The deed store
 ==============
@@ -40,17 +45,23 @@ An empty directory is a store: the first deed writes its layout.
 
    mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/deedar/store"
 
+The doctor counts the records of the new store and prints the root of its log:
+
+.. BEGIN ljos-sample by-hand-deeds
+
+.. END ljos-sample by-hand-deeds
+
 A store somewhere else needs no directory here. Set ``DEEDAR_URL`` to its address instead.
 
 Check
 =====
 
-``ljos doctor`` stops printing the ``tickets`` and ``deeds`` rows once both exist.
+``ljos doctor`` without ``--all`` stops printing the ``tickets`` and ``deeds`` rows once both exist.
 Filing a ticket proves the tracker:
 
-.. code:: console
+.. BEGIN ljos-sample by-hand-check
 
-   $ ljos file "First ticket" -p demo
+.. END ljos-sample by-hand-check
 
-The command prints the new ticket id.
+The first line is the id of the new ticket.
 ``ljos sitting ID`` then opens a sitting on it.

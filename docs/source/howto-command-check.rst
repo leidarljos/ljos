@@ -22,7 +22,7 @@ It warns on these commands:
 - ``rm -rf`` outside the work tree and ``/tmp``, and recursive ``chmod`` or ``chown`` on system trees.
 - a force push to ``main``, ``master``, ``develop`` or a protected branch, and deleting a remote branch.
 - ``git filter-branch``, ``git filter-repo``, ``git reflog expire``, and deleting a published ref.
-- throwing away uncommitted work with ``git reset --hard``, ``git clean -f``, ``git checkout .`` or ``git stash clear``.
+- throwing away uncommitted work with ``git reset --hard``, ``git clean -fd``, ``git checkout .`` or ``git stash clear``.
 - reading a named credential file, or sending one over the network.
 - writes to the hook files, the policy files and the ljos programs.
 - outbound mail whose From is not your own address.
@@ -138,6 +138,14 @@ The repository's ``ljos.toml``, ``LJOS_CONFIG`` and ``.ljos/gates.toml`` only ad
 
    # ljos.toml
    consensus_branches = ["main", "release"]
+
+In a session of a runner, ``ljos policy`` then answers a push onto ``release`` like this:
+
+.. BEGIN ljos-sample push-branches
+
+.. END ljos-sample push-branches
+
+In your own terminal it prints no warning, because the check leaves a person's push alone.
 
 Everything else that concerns a push is policyd's. An ordinary push of a branch runs, and so does a
 lease push to a feature branch.

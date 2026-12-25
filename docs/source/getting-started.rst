@@ -28,7 +28,14 @@ Pass ``--no-embed`` to skip the encoder and its model download, or ``--no-onboar
 If you install Claude Code, Cursor or Codex afterwards, run ``ljos onboard``.
 From a checkout, ``sh scripts/install.sh --from-checkout`` installs that checkout instead.
 
-``ljos`` with no arguments prints what ljos is, the seat it would use and where that came from, then ``install``, ``doctor``, ``remember`` and ``search``, and where the command reference is. The install line is left off when this binary is the installed program. A read with no seat named says it uses every seat, because no seat was named. ``ljos help`` lists the rest.
+``ljos`` with no arguments says what it is and which commands come first:
+
+.. BEGIN ljos-sample first-screen
+
+.. END ljos-sample first-screen
+
+The second sentence names the seat it would use and where that name came from. A read with no seat named uses every seat.
+A binary that is not the installed program prints the install line as well. ``ljos help`` lists the rest.
 
 Shell completion is one line in the shell's startup file. ``install.sh`` prints that line and does not write the file.
 
@@ -418,18 +425,19 @@ The docs of beads, Mem0, Letta, Zep, Basic Memory and git-bug, read on 2026-11-1
 Take it off
 ===========
 
-.. code:: console
+.. BEGIN ljos-sample offboard
 
-   $ ljos offboard
+.. END ljos-sample offboard
 
 ``ljos offboard`` removes the ljos entries from each runner's files and leaves the rest of each file as it was.
 With no runner onboarded it prints ``ok``, ``offboard``, ``nothing installed by ljos onboard``.
 
-.. code:: console
+.. BEGIN ljos-sample uninstall
 
-   $ ljos uninstall
+.. END ljos-sample uninstall
 
-``ljos uninstall`` goes further: every runner is offboarded, the global git hooks go back,
+``ljos uninstall --dry-run`` names each step and takes none. Without the flag, ``ljos uninstall`` takes them:
+every runner is offboarded, the global git hooks go back,
 the ljos programs are removed, and a stub named ``ljos`` stays behind to answer every hook
 with an allow until each running agent session restarts. packset, vissue, deedar and claimdag stay.
 The memory writer keeps running until ``packset stop``. ``ljos uninstall --all`` removes the seat programs.

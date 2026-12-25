@@ -53,17 +53,17 @@ Edges are tagged ``EXTRACTED`` (read from the source) or ``INFERRED`` (resolved 
 Read it from recall
 ===================
 
-.. code:: console
+.. BEGIN ljos-sample graphify-recall
 
-   $ ljos recall ljos-ab12
+.. END ljos-sample graphify-recall
 
-The working set is unchanged.
+The working set is what ``ljos recall`` prints without a graph.
 When ``graphify-out/graph.json`` is in the repository and a node matches the issue id, its title or its tags, a Code context section follows the memories.
 A node line has the label, the source file and line, a community id and the degree.
 Under it are a few edges. Each edge names the other node, the relation and the tag.
 No graph file means no section. Recall does not parse a file in that case.
 
-``ljos recall ljos-ab12 --no-graph`` leaves the section out.
+``ljos recall demo-1 --no-graph`` leaves the section out.
 ``LJOS_GRAPHIFY=off`` does the same.
 ``LJOS_GRAPHIFY=/path/to/graph.json`` reads that file instead.
 A ``graphify`` line in ``ljos.toml``, or in ``$LJOS_CONFIG``, set to a path, does the same.

@@ -102,10 +102,9 @@ its window: ``ljos search --as-of`` finds it at the time it was live.
 Retire a claim with its reason
 ==============================
 
-.. code:: console
+.. BEGIN ljos-sample memory-retire
 
-   $ ljos search "lexical default"
-   $ ljos forget a6ae2751 --why deed-review-2026-09
+.. END ljos-sample memory-retire
 
 Copy the id from ``ljos search``. Eight hex characters are enough, and more when several memories share them. ``ljos show`` opens that id, including a ``local:`` id.
 ``--why`` is a deed id. Omit it when you have no deed. An id the pack does

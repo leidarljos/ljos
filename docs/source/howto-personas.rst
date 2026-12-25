@@ -43,9 +43,9 @@ tool's own words, and the next tool is tried.
 Spawn a persona as a subagent
 =============================
 
-.. code:: console
+.. BEGIN ljos-sample personas-spawn
 
-   $ ljos agents --harness grok
+.. END ljos-sample personas-spawn
 
 The ok line names the agents directory it wrote.
 

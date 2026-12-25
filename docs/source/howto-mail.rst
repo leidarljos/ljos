@@ -13,13 +13,12 @@ Seats on one pack write to each other as pack atoms. ``ljos sync`` carries
 those atoms in the sealed log, so a seat on another machine sees them
 after a sync.
 
-.. code:: console
+.. BEGIN ljos-sample mail-write
 
-   $ ljos group ops --add alice --add bob
-   $ ljos send bob "the build is red" --issue acme-4 --interrupt
-   $ ljos inbox
-   $ ljos read ID
-   $ ljos reply ID "looking"
+.. END ljos-sample mail-write
+
+The third and the fourth line are what ``bob`` runs in a session of its own.
+The last one shows the sender that ``bob`` has read the message, and the answer.
 
 ``ljos send SEAT TEXT`` writes to one seat. ``ljos send --group NAME TEXT``
 writes to the other members. A conversation of a runner is a seat with
@@ -55,6 +54,13 @@ Wake a seat when mail reaches it
 Mail waits until the recipient's next prompt, and an idle agent has no next prompt.
 A seat names how to wake it, and ``ljos send`` starts that wake after the message is written.
 The sender does not wait on it and needs to know nothing about the recipient's runner.
+The smallest wake writes the mail to a file, and ``--fire`` runs it once, so you see that it works before a message depends on it:
+
+.. BEGIN ljos-sample mail-wake
+
+.. END ljos-sample mail-wake
+
+A wake that resumes a session of a runner is a command too, and a wake can also be a webhook:
 
 .. code:: console
 
@@ -62,7 +68,6 @@ The sender does not wait on it and needs to know nothing about the recipient's r
    $ LJOS_SEAT=seat-b ljos wake --timeout 1800 --command 'cd ~/src/app && runner exec resume --last "Read your ljos mail and act on it."'
    $ LJOS_SEAT=seat-c ljos wake --timeout 1800 --command 'cd ~/src/app && agent -p --resume=CHAT_ID "Read your ljos mail and act on it."'
    $ LJOS_SEAT=example-host ljos wake --webhook https://example.invalid/webhook/ID --key-file ~/.config/ljos/example-host.key
-   $ ljos wake seat-a --fire
 
 A command runs under ``sh -c`` with ``LJOS_SEAT`` set to the recipient, so ``ljos inbox`` in it reads the right mail.
 With a prefix wake, ``LJOS_SEAT`` is still the run seat that matched the prefix.
@@ -77,7 +82,7 @@ A webhook gets the envelope as JSON: the seat, the sender, the message id, the i
 The body stays in the pack, and the woken agent reads it with ``ljos inbox``.
 The key is read from ``--key-file`` or the variable ``--key-env`` names, and never written to ``wake.toml``.
 A key is a prefix only when it ends in one trailing ``-`` after a non-empty stem; names such as ``-``, ``--`` and ``a--`` are exact names.
-A Example Host wakes this way: make a routine with a webhook trigger, copy its URL and sender key from the routine's panel, and save the key in a file only you can read.
+An agent host with webhook routines wakes this way: make a routine with a webhook trigger, copy its URL and sender key from the routine's panel, and save the key in a file only you can read.
 
 A wake that fails or runs past its timeout is a line in ``~/.local/state/ljos/mail/wake.log``, and the message is still in the pack.
 ``ljos wake SEAT --fire`` runs the wake now and prints what happened.
