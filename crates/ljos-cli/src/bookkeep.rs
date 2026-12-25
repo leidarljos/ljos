@@ -332,7 +332,8 @@ fn check_recorded_holder(issue: &str, assignee: &str, card: &Value) -> anyhow::R
         return Err(super::policy_label::labelled(
             "claim-conflict",
             format!(
-                "claim: {issue} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {seat} TEXT`."
+                "claim: {issue} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {} TEXT`.",
+                super::mailbox_of(clean)
             ),
         ));
     }

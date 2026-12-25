@@ -183,7 +183,7 @@ pub fn reap(idle: Duration, apply: bool) -> Result<String> {
     let mut out = String::new();
     let window = crate::takeover::span_words(idle.as_secs());
     for h in &idle_ones {
-        let seat = seat_of(&h.holder);
+        let seat = crate::conversation_mailbox(&h.holder).unwrap_or_else(|| seat_of(&h.holder));
         let note = format!(
             "{id} is free again: nothing was written on it since {last}, over {window}. `ljos claim {id}` takes it up again.",
             id = h.id,

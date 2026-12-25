@@ -206,6 +206,20 @@ fn load_tracker() -> Result<Vec<IssueRec>> {
     Ok(vissue_core::catalog::load_recs(&layout)?)
 }
 
+/// Whether the conversation with this mailbox holds an open claim.
+pub(crate) fn holds_a_claim(mailbox: &str) -> bool {
+    load_tracker().is_ok_and(|recs| {
+        recs.iter().any(|rec| {
+            matches!(rec.heading.state.as_str(), "STARTED" | "BLOCKED")
+                && rec
+                    .heading
+                    .claimed_by()
+                    .and_then(crate::conversation_mailbox)
+                    .is_some_and(|holder| holder == mailbox)
+        })
+    })
+}
+
 fn render(recs: &[IssueRec], seat: &str, limit: Option<usize>) -> String {
     let today = Local::now().date_naive();
     let rows = quiet_rows(recs, seat, today);

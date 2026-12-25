@@ -64,7 +64,7 @@ To run it every day, read one such list first, then add a service and a timer to
 =systemctl --user edit --full --force ljos-reap.service= opens a new unit in the right place.
 This one names the program, the tracker and the seat that signs the mail:
 
-#+begin_src conf
+#+begin_src ini
 [Unit]
 Description=Hand back claims idle for a week
 
@@ -76,7 +76,7 @@ ExecStart=%h/.local/bin/ljos reap --idle 7d --apply
 
 Do the same for =ljos-reap.timer=, which starts it once a day, and after a missed day as soon as the machine is up:
 
-#+begin_src conf
+#+begin_src ini
 [Unit]
 Description=Hand back idle claims daily
 

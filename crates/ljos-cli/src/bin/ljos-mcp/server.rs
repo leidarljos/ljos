@@ -643,6 +643,17 @@ const SEAT_FREE_TOOLS: &[&str] = &[
     "ljos_mail_show",
 ];
 
+/// Tools that send or read mail as the name the call passes.
+const MAIL_TOOLS: &[&str] = &[
+    "ljos_send",
+    "ljos_inbox",
+    "ljos_read",
+    "ljos_reply",
+    "ljos_group",
+    "ljos_mail_search",
+    "ljos_mail_show",
+];
+
 /// Tools that write the tracker under the call's seat. `ljos_deed`
 /// without an accession lists what an issue cites, and `ljos_bump_plan`
 /// with `dry_run` lists the rows; both are reads.
@@ -6468,7 +6479,12 @@ impl ServerHandler for LjosServer {
         // The guard and the reading tools act under no seat, so a seat
         // this tracker does not know never stops them.
         let seat = match resolved {
-            Ok(seat) => Some(seat),
+            Ok(seat) => Some(match seat_text.as_deref() {
+                Some(named) if MAIL_TOOLS.contains(&name.as_str()) => {
+                    ljos_cli::mail_seat(seat, named)
+                }
+                _ => seat,
+            }),
             Err(e) if runs_without_seat(&name) => {
                 ljos_cli::bookkeep::log_line(&format!("{name}: ran without a seat: {e}"));
                 None

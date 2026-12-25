@@ -5738,6 +5738,52 @@ pub(crate) fn seat_alias_in(name: &str, known: &std::collections::BTreeSet<Strin
     session_hash_base(&slug, known).unwrap_or_else(|| name.to_string())
 }
 
+/// The mailbox of `holder` when it is one conversation of a runner.
+///
+/// A runner starts many conversations, and each is a seat of its own, such
+/// as `cursor-nrfrlk4f2u`. A tool call of that conversation sits as the
+/// `cursor` that the roster lists, and holds as `cursor@nrfrlk4f2u`. Both
+/// names are the mailbox `cursor-nrfrlk4f2u`. `None` for any other holder:
+/// the conversations of a seat that a person named share its mailbox.
+#[must_use]
+pub(crate) fn conversation_mailbox(holder: &str) -> Option<String> {
+    let (body, _) = split_claim_scope(holder.trim());
+    let (seat, tag) = holder_parts(body);
+    if split_session_seat(&seat).is_some() {
+        return Some(seat);
+    }
+    let name = format!("{seat}-{}", tag?);
+    split_session_seat(&name).is_some().then_some(name)
+}
+
+/// The name `ljos send` takes to reach `holder`: its conversation's own
+/// mailbox, or the one of its seat.
+#[must_use]
+pub(crate) fn mailbox_of(holder: &str) -> String {
+    conversation_mailbox(holder).unwrap_or_else(|| {
+        let (seat, _) = holder_parts(holder);
+        if seat.is_empty() {
+            holder.to_string()
+        } else {
+            seat
+        }
+    })
+}
+
+/// `seat` as a tool call that named itself `named` sends and reads mail.
+/// [`resolve_call_seat`] sits a conversation of a runner as the roster's
+/// seat, which all its conversations share. A letter is to one of them.
+#[must_use]
+pub fn mail_seat(seat: Seat, named: &str) -> Seat {
+    match conversation_mailbox(named) {
+        Some(mailbox) => Seat {
+            seat: mailbox,
+            ..seat
+        },
+        None => seat,
+    }
+}
+
 /// `family` and the tag when `name` is a session seat.
 fn split_session_seat(name: &str) -> Option<(&'static str, &str)> {
     const KEYS: &[&str] = &[
@@ -47338,7 +47384,7 @@ pub fn held_by_another_message(node: &str, assignee: &str, hold: &Hold, alive: b
     if alive {
         return format!(
             "claim: {node} is held by another ({}, seat {}, still running, since {}), not by {assignee}, so run `ljos send {} TEXT`.",
-            hold.assignee, hold.seat, hold.since_when(), hold.seat
+            hold.assignee, hold.seat, hold.since_when(), hold.mailbox()
         );
     }
     format!(
@@ -47388,7 +47434,8 @@ pub fn assist_note_line(issue: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{holder_seat} holds {issue}. This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {holder_seat} TEXT` reaches the holder now\n"
+        "{holder_seat} holds {issue}. This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {} TEXT` reaches the holder now\n",
+        mailbox_of(clean)
     ))
 }
 
@@ -47397,7 +47444,7 @@ fn assist_line(issue: &str, hold: &Hold, seat: &str) -> Option<String> {
     (!acting_seat(&hold.seat, seat)).then(|| {
         format!(
             "{} holds {issue} (since {}). This note is an assist, not a sitting: it is in the logbook the holder reads, and `ljos send {} TEXT` reaches the holder now\n",
-            hold.seat, hold.since_when(), hold.seat
+            hold.seat, hold.since_when(), hold.mailbox()
         )
     })
 }
@@ -47547,7 +47594,8 @@ fn check_tracker_claim_conflict(node: &str, assignee: &str) -> Result<(String, S
             return Err(policy_label::labelled(
                 "claim-conflict",
                 format!(
-                    "claim: {node} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {seat} TEXT`."
+                    "claim: {node} is held by another ({held}, seat {seat}), not by {assignee}, so run `ljos send {} TEXT`.",
+                    mailbox_of(clean)
                 ),
             ));
         }
@@ -48952,6 +49000,12 @@ impl Hold {
     #[must_use]
     pub fn since_when(&self) -> String {
         local_when(&self.since)
+    }
+
+    /// The name `ljos send` takes to reach the conversation of this hold.
+    #[must_use]
+    pub fn mailbox(&self) -> String {
+        conversation_mailbox(&self.assignee).unwrap_or_else(|| self.seat.clone())
     }
 }
 
@@ -56264,17 +56318,12 @@ pub fn not_assignee_message(
             if let Some(hold) = hold {
                 format!(
                     "{node} is held by {name} (seat {}), not by {mine}, so run `ljos send {} TEXT`.",
-                    hold.seat, hold.seat
+                    hold.seat, hold.mailbox()
                 )
             } else {
-                let (seat, _) = holder_parts(&name);
-                let seat = if seat.is_empty() {
-                    name.as_str()
-                } else {
-                    seat.as_str()
-                };
                 format!(
-                    "{node} is held by another ({name}), not by {mine}, so run `ljos send {seat} TEXT`."
+                    "{node} is held by another ({name}), not by {mine}, so run `ljos send {} TEXT`.",
+                    mailbox_of(&name)
                 )
             }
         }
@@ -94556,6 +94605,40 @@ Body.\n",
         ] {
             assert!(!same_seat(held, holder, &known), "{held} {holder}");
         }
+    }
+
+    /// A conversation of a runner is one mailbox under every name it goes
+    /// by. The conversations of a seat that a person named share its mail.
+    #[test]
+    fn a_conversation_of_a_runner_has_a_mailbox_of_its_own() {
+        let _env_read = crate::test_env_read_lock();
+        let own = "cursor-nrfrlk4f2u";
+        for name in [
+            own,
+            "cursor@nrfrlk4f2u",
+            "cursor-nrfrlk4f2u@nrfrlk4f2u",
+            "cursor@nrfrlk4f2u:demo-1a2b",
+        ] {
+            assert_eq!(conversation_mailbox(name).as_deref(), Some(own), "{name:?}");
+            assert_eq!(mailbox_of(name), own, "{name:?}");
+        }
+        for name in ["cursor", "cursor-laptop", "saddle", "saddle@nrfrlk4f2u", ""] {
+            assert_eq!(conversation_mailbox(name), None, "{name:?}");
+        }
+        assert_eq!(mailbox_of("saddle@nrfrlk4f2u"), "saddle");
+
+        let hold = Hold {
+            assignee: "cursor@nrfrlk4f2u".to_string(),
+            seat: "cursor".to_string(),
+            pid: 1,
+            comm: "agent".to_string(),
+            since: "2026-11-16T12:00:00Z".to_string(),
+        };
+        let said = held_by_another_message("demo-1a2b", "saddle", &hold, true);
+        assert!(
+            said.contains("so run `ljos send cursor-nrfrlk4f2u TEXT`"),
+            "{said}"
+        );
     }
 
     /// `cursor-nrfrlk4f2u` is the roster seat `cursor` plus a session hash.

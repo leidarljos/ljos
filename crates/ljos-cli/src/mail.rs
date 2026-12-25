@@ -725,6 +725,7 @@ pub fn recipients(
         ));
     };
     let seat = check_name("send", seat)?;
+    let seat = super::conversation_mailbox(&seat).unwrap_or(seat);
     if seat == from {
         return Err(crate::policy_label::labelled(
             "routing-warning",
@@ -938,7 +939,14 @@ pub fn send(args: &Send<'_>) -> Result<String> {
         if !args.new_seat {
             let known = known_seats(&seats_heard()?);
             for seat in &mut to {
-                *seat = super::seat_alias_in(seat, &known);
+                // One conversation of a runner is an address of its own, and
+                // it may hold a claim before it writes to the pack. Any
+                // other name may carry the hash of a conversation.
+                if super::conversation_mailbox(seat).is_none() {
+                    *seat = super::seat_alias_in(seat, &known);
+                } else if !known.contains(seat) && super::quiet_claims::holds_a_claim(seat) {
+                    continue;
+                }
                 check_known(seat, &known, false)?;
             }
         }
