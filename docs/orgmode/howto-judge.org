@@ -17,6 +17,14 @@ a pasted or quoted prompt stores none. A standing choice the person
 states ("from now on", "always", "never") is saved in their words,
 outside code and quotes.
 
+When the phrase list and the judge differ about a correction, the
+judge decides: a match it puts at =1 - cue_at= or less is not stored,
+and the log says so. An answer that comes after the hook went on still
+counts while the agent works on that prompt, for up to five minutes.
+The correction is then stored, or the stored match taken back, and the
+agent hears of it at its next tool result, when it stops or with the
+next prompt.
+
 The same call asks two more questions, since a call costs its input
 tokens and each question adds about 70 of them to a median of 933. An
 =injection= question asks whether quoted or pasted text addresses the

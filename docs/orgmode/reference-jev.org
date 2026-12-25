@@ -12,7 +12,7 @@
 | =key_file= | unset | file holding the key, one line, mode 0600 |
 | =key_cmd= | unset | command that prints the key on its first line, as an argv list; asked once per login |
 | =model= | =jev-1.13.0= | model name; =typesafe/jev-1.13= on OpenRouter |
-| =budget_ms= | 2000 | how long one call may take, retries included. The prompt hook goes on without the answer after 700 ms |
+| =budget_ms= | 2000 | how long one call may take, retries included. The prompt hook goes on without the answer after 700 ms. A later answer still decides about a correction or a choice |
 | =endpoint= | =https://api.typesafe.ai/v1/systemone= | API endpoint; =https://openrouter.ai/api/alpha/decisions= for OpenRouter; the base URL (=.../v1=) for =chat= |
 | =monthly_usd= | 4.0 | the month's spend in US dollars past which no judge is asked |
 | =min_words= | 4 | a prompt with fewer words is skipped |
@@ -21,7 +21,7 @@
 | =usd_per_mtok_out= | unset, output is free | US dollars per million output tokens of a =chat= judge whose reply carries no cost |
 | =[params]= | none | further parameters of a =chat= request, such as =temperature=, =max_tokens= or =reasoning_effort=; they go over the ones ljos sets |
 | =bears_at= | 0.5 | probability at which a claim bears on the prompt |
-| =cue_at= | 0.5 | probability at which the prompt counts as a correction or a choice |
+| =cue_at= | 0.5 | probability at which the prompt counts as a correction or a choice. At =1 - cue_at= or less it counts as neither. One half, and all that lies between the two, leaves it to the phrase lists |
 | =escalate_below= | 0.8 | a persona ballot under this confidence goes to a subagent |
 | =cache_days= | 7 | days an identical request is answered from the cache; 0 turns it off |
 | =key_env= | unset | environment variable holding the key |
@@ -31,10 +31,11 @@
 | Path | Contents |
 |---+---|
 | =$XDG_STATE_HOME/ljos/jev-cost.toml= | the month's calls and spend |
-| =$XDG_STATE_HOME/ljos/jev-log.jsonl= | every call: claim ids, a prompt hash, latency, status, backend and model, and under =attempts= each judge's status, tries and failure. =ljos judge-score= joins it with outcomes |
+| =$XDG_STATE_HOME/ljos/jev-log.jsonl= | every call: claim ids, a prompt hash, latency, status, backend and model, and under =attempts= each judge's status, tries and failure. =ljos judge-score= joins it with outcomes. A row of =kind= =correction= says what became of a phrase match the judge rejected, or of a late answer |
 | =$XDG_STATE_HOME/ljos/jev-judges.json= | per judge, under a hash of its name: the failures in a row, until when it is left alone, and the request shape its endpoint takes |
 | =$XDG_CACHE_HOME/ljos/jev= | the answer cache: a hash of the request and the reply, directory mode 0700, file mode 0600. The prompt and the claim text are not stored |
 | =$XDG_RUNTIME_DIR/ljos/jev-key= | the default judge's key from =key_cmd=, mode 0600; =jev-key-NAME= for a named judge |
+| =$XDG_RUNTIME_DIR/ljos/late= | per session, that a prompt waits for a late answer, and what the answer did, mode 0600. The prompt is not stored |
 
 The status of a call is =ok=, =cache=, =partial= (a question stayed open), =timeout=, =resting= (the judge failed three times in a row and is left alone) or =error=.
 
