@@ -2,9 +2,9 @@
 #+description: Pull lane exports into a seat and push that seat's memories to the shared handoff.
 #+options: toc:nil num:nil
 
-A lane writes its memories into a shared directory. The seat that keeps the
-copy reads that directory, stores one lesson per text, and writes a seed
-file whose bytes follow from those texts.
+A /lane/ is the memory file of one machine, =<lane>.jsonl=, in a directory that the machines share, the /handoff/.
+=ljos mesh pull= reads all lanes into one seat.
+=ljos mesh push= writes the memories of a seat to that directory as one lane.
 
 * Pull lane exports into a seat
 
@@ -14,87 +14,85 @@ imported 12, unchanged 0, skipped 3 duplicates
 exports skipped 0, imported 4
 #+end_src
 
-=--from= is the handoff directory. A missing directory prints
-=Error: mesh: PATH does not exist. Create it, or pass a directory of <lane>.jsonl files=
-and exits 1. Create it, or pass a directory that exists. A path that is a
-file prints
-=Error: mesh: PATH is not a directory. Pass a directory of <lane>.jsonl files=
-and exits 1. An empty directory prints
-=imported 0, unchanged 0, skipped 0 duplicates= and
-=exports skipped 0, imported 0=.
+=--from= is the handoff directory.
+When it is empty, the command prints =imported 0, unchanged 0, skipped 0 duplicates= and =exports skipped 0, imported 0=.
+A wrong path exits 1:
+
+| The path | What the command prints |
+|---+---|
+| does not exist | =Error: mesh: PATH does not exist. Create it, or pass a directory of <lane>.jsonl files= |
+| is a file | =Error: mesh: PATH is not a directory. Pass a directory of <lane>.jsonl files= |
+
+** Which files it reads
+
 Each regular =*.jsonl= file is one lane, and the lane name is the file name with =.jsonl= removed and whitespace at either end trimmed.
 =pull= skips a name that starts with a dot, and a name that ends in =.seed.jsonl=, a seed already written for a seat.
 It reads only regular files and skips a symlink, a directory such as =folder.jsonl=, or any other entry.
 It also skips a name that is not valid UTF-8, and a lane name that is empty, =.= or =..=, or has a slash, a backslash or a control character.
-A line that is a header, or a line that is not a lesson, is left
-unread as well.
+Inside a file, it skips a header and any line that is not a lesson.
 
-The text's SHA-256 is the identity of a lesson. So is the lane plus the row
-id, when the line carries =atom_id=, =row_id= or =id=. The first copy is
-imported. A copy already in the pack is unchanged, and is not imported
-again. A repeated text in this same pull is a duplicate. The command prints
-=imported N, unchanged U, skipped M duplicates=, then
-=exports skipped S, imported I=.
-=S= is exports this run did not import.
-=I= is exports whose bytes were new to the seat's record of that file.
+** What it counts
 
-A new row is stored in the seat's import slot with the labels
-=imported,unintegrated=. =pull= then integrates the seat's imports. That is
-the same work as a full =ljos memory integrate=, and the pull script does not
-run that verb itself. Integrate keeps one copy of a text already in the pack,
-posts a new one once, and relabels the row =imported,integrated=.
+Two lessons are the same when the SHA-256 of their text is the same.
+They are also the same when the lane and the row id match, for a line that has an =atom_id=, a =row_id= or an =id=.
 
-The atom stored for a lesson carries a packset tag =lane:<name>= for each
-lane that held the text, and =seat:<seat>= for the seat that received it.
-A lesson with no horizon becomes standing, so search ranks it with this
-seat's own memories. =LJOS_SEAT= is that seat, the same name as =--seat=.
+| Word in the output | What it counts |
+|---+---|
+| =imported N= | texts that are new to the pack, each stored once |
+| =unchanged U= | texts the pack had already, which are not stored again |
+| =skipped M duplicates= | texts that came more than once in this pull |
+| =exports skipped S= | files that this run did not import |
+| =imported I=, in the second line | files whose bytes were new to the seat |
 
-After an export is stored, the seat records that file's size, its
-modification time and a hash of its bytes.
-The next pull stats each export.
-When the size and the modification time match, the file is not read.
-When either has changed, the pull reads the file and hashes the bytes.
-The same bytes are not imported again, so a copy that only touched the file
-does not add a row.
-A second pull of an unchanged directory imports nothing and reads no export.
-The seed bytes stay as they were.
+On a terminal, the command also prints one line for each file, =mesh pull: NAME ACTION (N/TOTAL)=, where =ACTION= is =imported N= or =skipped=.
+When standard error is not a terminal, it leaves these lines out, and the two summary lines are the whole output.
 
-Each export is stored before the next one is read.
-A pull that is killed, or that stops because the writer missed its deadline,
-leaves the finished exports in the seed.
-The export in progress is left out, so the seed never holds half of it.
-The next pull continues with the exports that are not stored yet.
-A row the writer already took is recorded once and is not posted again.
+** What happens to a new row
 
-On a terminal, pull prints one line per export,
-=mesh pull: NAME ACTION (N/TOTAL)=.
-=ACTION= is =imported N= or =skipped=.
-When standard error is not a terminal, those lines are omitted.
-The two summary lines are the output.
+A new row goes into the seat's import slot with the labels =imported,unintegrated=.
+=pull= then integrates the imports, which is the same work as a full =ljos memory integrate=, so a script that pulls does not have to run that command.
+That step keeps one copy of a text that the pack has already, stores a new text once, and changes the labels to =imported,integrated=.
 
-The seed is =<tracker>/.ljos/memory/mesh/<seat>/seed.jsonl=. Rows are sorted
-by the content hash. The file carries no clock, so the same lessons write
-the same bytes.
-The bytes land under a temporary name in that folder and take the real name
-by rename.
-The file is rewritten only when its bytes would change.
+The stored memory gets the tag =lane:<name>= for each lane that had the text, and =seat:<seat>= for the seat that received it.
+=LJOS_SEAT= is that seat, the same name as in =--seat=.
+A lesson that does not say how long it holds becomes a standing one, so a search ranks it with this seat's own memories.
 
-=pull= takes an exclusive lock on the handoff directory and on the seat.
-Two pulls of one seat wait, and the seed holds one copy of each text.
+** The second pull
 
-A writer that answers 503 is asked again once, after the =Retry-After= it sent,
-with the same deadline. A second 503, a 408, or a writer that is not
-answering stops the pull. The line is one line, and it exits 1:
+Once a file is stored, the seat records its size, its modification time and a hash of its bytes.
+The next pull looks at the size and the time first.
+When both match, it does not read the file.
+When one has changed, it reads the file and hashes the bytes.
+The same bytes are not imported again, so a file that was only touched adds no row.
+So a second pull of a directory without changes imports nothing and reads no file.
+
+** The seed
+
+The /seed/ is the seat's copy of what it has pulled, in =<tracker>/.ljos/memory/mesh/<seat>/seed.jsonl=.
+Its rows are sorted by the hash of their content, and it holds no time, so the same lessons always give the same bytes.
+It is written under a temporary name in the same folder and then renamed, and only when its bytes would change.
+
+=pull= takes a lock on the handoff directory and one on the seat.
+So a second pull of the same seat waits, and the seed holds one copy of each text.
+
+** When a pull stops halfway
+
+Each file is stored before the next one is read.
+When a pull is killed, or when the writer misses its deadline, the finished files are in the seed.
+The file in progress is left out, so the seed never holds half of it.
+The next pull goes on with the files that are not stored yet, and does not send again a row that the writer took.
+
+A writer that answers 503 is asked again once, after the =Retry-After= it sent, with the same deadline.
+A second 503, a 408, or a writer that does not answer stops the pull with one line, and the command exits 1:
 
 =Error: mesh: the pull stopped: CAUSE, and lessons already stored stay in the seed with rows still missing, so run `ljos mesh pull --seat SEAT --from DIR`.=
 
-A 408 uses =the deadline passed before this request ran= as =CAUSE=. A second
-503 uses the writer's line, or =packsetd busy, retrying later=. A writer that
-is not answering uses the reason this seat prints for a down writer, and
-that reason names =cargo install --locked packset= or =packset ensure=.
-Exports already stored stay in the seed.
-The export in progress is left out, and the next pull reads it again.
-A row the writer did not take is one of the rows in that export.
+=CAUSE= depends on what the writer did:
+
+- After a 408 it is =the deadline passed before this request ran=.
+- After a second 503 it is the writer's own line, or =packsetd busy, retrying later=.
+- When the writer does not answer, it is the reason this seat prints for a stopped writer, and names =cargo install --locked packset= or =packset ensure=.
+
 The command in the line puts a seat or directory in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.
 
 * Push a seat to the handoff
@@ -104,37 +102,41 @@ $ ljos mesh push --seat lane-a --lane lane-a --to /srv/handoff
 pushed 12 memories to /srv/handoff/lane-a.jsonl
 #+end_src
 
-=--lane= is the file name, without =.jsonl=. When the flag is omitted the
-name is =LJOS_SYNC_HOST=, then the hostname. A missing directory is created.
-The file is one
-=ljos-memory-1= export of the seat's seed and the lessons already stored
-for that seat, with one row per text. A second push of the same memories
-writes the same bytes.
+=--lane= is the file name, without =.jsonl=.
+Without the flag, the name is =LJOS_SYNC_HOST=, and then the hostname.
+A missing directory is created.
 
-=push= takes the same pair of locks. A pull that is reading the directory
-waits until the file is in place.
+The file is one export in the format =ljos-memory-1=.
+It has the seat's seed and the lessons already stored for that seat, with one row for each text.
+A second push of the same memories writes the same bytes.
+=push= takes the same two locks as =pull=, and a pull that reads the directory waits until the file is in place.
 
-The pack is read until =LJOS_EXPORT_WAIT= seconds pass.
-When that wait ends, the command exits 1 and the lane file stays as it was.
-The line is =Error: mesh: the push stopped: STATE, and DIR/LANE.jsonl stays as it was, so run `ljos mesh push --seat SEAT --to DIR --lane LANE`.=
-STATE is =the pack gave no answer in N s=, =the pack listing failed in N s=, or =the pack port was refused in N s: TEXT=.
-TEXT is the error that names the port.
+** When a push stops
+
+=push= reads the pack for =LJOS_EXPORT_WAIT= seconds at most, 10 when it is not set.
+After that the command exits 1, and the lane file stays as it was.
+It prints this line:
+
+=Error: mesh: the push stopped: STATE, and DIR/LANE.jsonl stays as it was, so run `ljos mesh push --seat SEAT --to DIR --lane LANE`.=
+
+=STATE= is =the pack gave no answer in N s=, =the pack listing failed in N s=, or =the pack port was refused in N s: TEXT=, where =TEXT= is the error with the port.
 When an earlier command deadline ends sooner than =LJOS_EXPORT_WAIT=, STATE names that limit.
 A whole number of seconds prints as =in N s=, including =in 0 s= for a deadline that has already passed, and any other limit prints as =in N ms=, rounded up.
-The line names =PACKSET_URL=off= as the way to push the tracker rows alone.
-When lessons wait in the note queue, the line ends with =N lessons queued.=, or =1 lesson queued.= for one.
+
+- The line names ~PACKSET_URL=off~ as the way to push only the rows of the tracker.
+- When lessons wait in the queue of this machine, the line ends with =N lessons queued.=, or =1 lesson queued.= for one.
+
 The command in the line puts a seat, directory or lane in single quotes when it is empty, starts with =-=, or has a character other than an ASCII letter, a digit, an equals sign, or one of =_ @ % + : , . / -=.
 
 * A folder that has gone away
 
-A handoff on a network mount or a FUSE mount can answer
-=Transport endpoint is not connected=, an input/output error, or a stale
-file handle, or a write can sit and never return. =pull= and =push= stop,
-and so does an export or an import that writes that folder. The line names
-the folder, the error in words, and the command to run once the mount
-answers. The exit is 1. The count is printed only when that write finished.
-The bytes land under a temporary name in the same folder and take the real
-name when the write has finished, so a later pull reads a whole seed. One
-operation waits 60 seconds. =LJOS_SHARE_WAIT= sets that wait, in seconds.
+A handoff on a network mount or a FUSE mount can stop answering.
+A read then gives =Transport endpoint is not connected=, an input/output error or a stale file handle, or a write hangs and never returns.
+=pull= and =push= stop and exit 1, and so does an export or an import that writes to that folder.
+The line names the folder, the error in words, and the command to run once the mount answers:
 
 =Error: mesh: /srv/handoff: Transport endpoint is not connected. Check the mount, then rerun `ljos mesh pull --seat box --from /srv/handoff`.=
+
+The number of rows is printed only when the write has finished.
+The file is written under a temporary name in the same folder and renamed after that, so a later pull reads a whole file.
+One operation waits 60 seconds at most, and =LJOS_SHARE_WAIT= sets another number of seconds.
