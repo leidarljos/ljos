@@ -3994,6 +3994,49 @@ fn a_replaced_shells_seat_is_the_conversation_that_ran_the_line() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The terminal harness names the conversation in a variable of its own, in
+/// its hooks as in its shells, and its payload has no other id.
+#[test]
+fn a_replaced_shells_seat_under_the_terminal_harness_is_the_conversation_that_ran_the_line() {
+    let key = "CLAUDE_CODE_SESSION_ID";
+    let mut wrong = Vec::new();
+    for known in [false, true] {
+        let home = Box_::with_ljos();
+        if known {
+            home.server_record(CONV_X);
+        }
+        for (how, line) in replacing_lines(&["ljos", "seat"]) {
+            let line = line.replace("CURSOR_CONVERSATION_ID", key);
+            let payload = serde_json::json!({
+                "session_id": CONV_Z,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": line},
+                "tool_use_id": "toolu_01AbCdEf",
+                "cwd": home.repo,
+            })
+            .to_string();
+            let said = home.rv_runner(
+                "claude",
+                "bash -c",
+                &["CURSOR_AGENT"],
+                &[("CLAUDECODE", "1")],
+                &[
+                    (vec![(key, CONV_Z), ("PAYLOAD", &payload)], TO_HOOK),
+                    (vec![(key, CONV_Z)], &line),
+                ],
+            );
+            let named = seat_holder(&said);
+            if named != holder(CONV_Z) {
+                wrong.push(format!(
+                    "{how}, X known to the server: {known}: Z's call was {named}'s\n{said}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The same lines with no `LJOS_SEAT`: the seat itself is named after the
 /// conversation, and it is Z's.
 #[test]
@@ -4189,19 +4232,27 @@ fn a_living_shells_seat_is_the_conversation_that_ran_the_line() {
 }
 
 /// A runner that a call starts has conversations and records of its own.
-/// The line that started it does not speak for the shells it opens, and
-/// its own records do when such a shell is replaced.
+/// The line that started it does not speak for the shells it opens, also
+/// when no hook saw what they run. Its own records do when such a shell is
+/// replaced.
 #[test]
 fn a_runner_a_replaced_shell_started_speaks_for_its_own_conversations() {
     let home = Box_::with_ljos();
-    let outer = "exec cursor-agent -c \"$INNER\" \"$STEPS\"";
-    for line in [
-        "ljos seat".to_string(),
-        "ljos seat; exit $?".to_string(),
-        format!("exec env CURSOR_CONVERSATION_ID={CONV_Z} ljos seat"),
-        format!("exec env CURSOR_CONVERSATION_ID={CONV_Y} ljos seat"),
+    let outer = "exec cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
+    let as_other = |conv: &str| format!("exec env CURSOR_CONVERSATION_ID={conv} ljos seat");
+    for (line, asked) in [
+        ("ljos seat".to_string(), true),
+        ("ljos seat".to_string(), false),
+        ("ljos seat; exit $?".to_string(), true),
+        ("ljos seat; exit $?".to_string(), false),
+        (as_other(CONV_Z), true),
+        (as_other(CONV_Y), true),
     ] {
-        let inner = home.started(&[Step::Ask(CONV_X, &line), Step::Run(CONV_X, &line)]);
+        let mut steps = vec![Step::Run(CONV_X, &line)];
+        if asked {
+            steps.insert(0, Step::Ask(CONV_X, &line));
+        }
+        let inner = home.started(&steps);
         let inner: Vec<(std::collections::BTreeMap<&str, &str>, &str)> = inner
             .iter()
             .map(|(key, value, line)| ([(*key, value.as_str())].into(), *line))
@@ -4215,7 +4266,7 @@ fn a_runner_a_replaced_shell_started_speaks_for_its_own_conversations() {
         assert_eq!(
             seat_holder(&said),
             holder(CONV_X),
-            "X's `{line}` under a runner that Z's call started:\n{said}"
+            "X's `{line}` under a runner that Z's call started, seen by a hook: {asked}\n{said}"
         );
     }
 }
@@ -4313,8 +4364,9 @@ fn a_waiting_line_does_not_take_the_call_of_another_conversations_script() {
     }
 }
 
-/// `ljos seat` and `ljos doctor` only read. What the hook left for a
-/// ballot of the same call is still there after them.
+/// `ljos seat` and `ljos doctor` only read. What the hook left for a ballot
+/// further on in the line still waits for it after them, and the ballot
+/// takes it.
 #[test]
 fn reading_the_seat_leaves_a_ballots_record_in_place() {
     fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, String> {
@@ -4329,31 +4381,46 @@ fn reading_the_seat_leaves_a_ballots_record_in_place() {
         }
         found
     }
-    for verb in ["seat", "doctor"] {
-        let home = Box_::with_ljos();
-        let line = format!("exec env CURSOR_CONVERSATION_ID={CONV_X} ljos {verb}");
-        let calls = home.run.join("ljos/agent-calls");
-        let before = home.run.join("before");
-        let keep = format!("cp -r {} {}", calls.display(), before.display());
-        home.runner(
-            &[],
-            &[],
-            &[
-                Step::Ask(CONV_Z, &line),
-                Step::Run(CONV_Z, &keep),
-                Step::Run(CONV_Z, &line),
-            ],
-        );
-        let kept: Vec<(PathBuf, String)> = files(&before)
+    let home = Box_::with_ljos();
+    let calls = home.run.join("ljos/agent-calls");
+    let copy = |name: &str| {
+        let to = home.run.join(name);
+        (format!("cp -r {} {}", calls.display(), to.display()), to)
+    };
+    let (keep_first, first) = copy("first");
+    let (keep_seat, after_seat) = copy("after-seat");
+    let (keep_doctor, after_doctor) = copy("after-doctor");
+    let as_x = format!("env CURSOR_CONVERSATION_ID={CONV_X} ljos");
+    let line = format!(
+        "{keep_first}; {as_x} seat; {keep_seat}; {as_x} doctor >/dev/null 2>&1; {keep_doctor}; ljos vote {ISSUE} --for a --used none"
+    );
+    let said = home.call(CONV_Z, &line);
+    assert_eq!(seat_holder(&said), holder(CONV_Z), "{said}");
+    // The files in a copy, by their path below the hook's own directory.
+    let left = |copy: &Path| -> Vec<(PathBuf, String)> {
+        files(copy)
             .into_iter()
-            .map(|(path, text)| (calls.join(path.strip_prefix(&before).unwrap()), text))
-            .collect();
-        assert!(
-            kept.iter()
-                .any(|(path, _)| path.starts_with(calls.join("shell").join(CONV_Z))),
-            "the hook left no ballot record: {kept:?}"
-        );
-        let left: Vec<(PathBuf, String)> = files(&calls).into_iter().collect();
-        assert_eq!(left, kept, "`ljos {verb}` changed what the hook left");
+            .map(|(path, text)| (path.strip_prefix(copy).unwrap().into(), text))
+            .collect()
+    };
+    assert_eq!(
+        left(&after_seat),
+        left(&first),
+        "`ljos seat` changed a record"
+    );
+    let ballot = |copy: &Path| -> Vec<String> {
+        left(copy)
+            .into_iter()
+            .filter(|(path, text)| path.starts_with("shell") && text.contains("\"vote\""))
+            .map(|(path, _)| path.extension().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    for (when, copy) in [("ljos seat", &after_seat), ("ljos doctor", &after_doctor)] {
+        assert_eq!(ballot(copy), ["json"], "the ballot's record after `{when}`");
     }
+    assert_eq!(
+        ballot(&calls),
+        ["taken"],
+        "the ballot took no record:\n{said}"
+    );
 }
