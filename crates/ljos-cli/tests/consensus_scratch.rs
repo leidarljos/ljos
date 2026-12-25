@@ -11,6 +11,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/tools.rs"]
+mod tools;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -282,8 +285,7 @@ fn a_judge_outside_the_families_is_its_own_family() {
 /// tracker's settle takes no weights, so this needs `ljos-consensus`.
 #[test]
 fn ten_unlabelled_ballots_do_not_outvote_two_families() {
-    if !on_path("ljos-consensus") {
-        eprintln!("skip: ljos-consensus is not on PATH");
+    if tools::halt(tools::Tool::Consensus) {
         return;
     }
     let seats: Vec<String> = (0..10).map(|n| format!("seat{n}")).collect();
