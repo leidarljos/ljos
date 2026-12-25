@@ -19,11 +19,11 @@ outside code and quotes.
 
 When the phrase list and the judge differ about a correction, the
 judge decides: a match it puts at =1 - cue_at= or less is not stored,
-and the log says so. An answer that comes after the hook went on still
-counts while the agent works on that prompt, for up to five minutes.
-The correction is then stored, or the stored match taken back, and the
-agent hears of it at its next tool result, when it stops or with the
-next prompt.
+and the log says so. An answer that comes later than the hook waits
+still counts for up to five minutes, while the agent works on that
+prompt: the correction is stored then, or the stored match taken back.
+The agent hears of that, or of a choice the prompt puts, at its next
+tool result, its stop or the next prompt.
 
 The same call asks two more questions, since a call costs its input
 tokens and each question adds about 70 of them to a median of 933. An
