@@ -74521,6 +74521,7 @@ pub(crate) fn git_cmd() -> std::process::Command {
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = std::process::Command::new("git");
+    cmd.args(git_args::for_a_mapped_owner());
     strip_guard_bin(&mut cmd);
     no_git_prompt(&mut cmd);
     cmd

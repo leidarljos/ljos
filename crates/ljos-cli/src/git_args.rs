@@ -1,4 +1,5 @@
-//! The words of a `git` command before its subcommand.
+//! The words of a `git` command before its subcommand: how a reader passes
+//! over them, and the ones ljos adds to its own calls.
 //!
 //! `git -C repo -c user.name=Ada commit` runs `commit`. A reader that does
 //! not know that `-c` takes the next word takes `user.name=Ada` for the
@@ -86,6 +87,41 @@ pub(crate) fn directory<S: AsRef<str>>(args: &[S]) -> Option<PathBuf> {
         })
 }
 
+/// The setting ljos's own git calls take in a user namespace that gives
+/// this process's files another owner. git keeps the owner of each file in
+/// the index and reads a file again when the two differ. A call that wrote
+/// the owner it sees there would make every later call outside read the
+/// whole checkout again.
+pub(crate) fn for_a_mapped_owner() -> &'static [&'static str] {
+    static MAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mapped = MAPPED.get_or_init(|| {
+        // SAFETY: `geteuid` takes no pointer and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| maps_to_another(&map, uid))
+    });
+    if *mapped {
+        &["-c", "core.checkStat=minimal"]
+    } else {
+        &[]
+    }
+}
+
+/// Whether `map`, in the form of `/proc/self/uid_map`, gives `uid` another
+/// id outside, or none. A line is the first id inside the namespace, the
+/// first id outside and how many follow.
+fn maps_to_another(map: &str, uid: u32) -> bool {
+    let range = |line: &str| {
+        let mut numbers = line.split_whitespace().map(str::parse::<u64>);
+        let mut number = || numbers.next()?.ok();
+        Some((number()?, number()?, number()?))
+    };
+    !map.lines()
+        .filter_map(range)
+        .any(|(inside, outside, count)| {
+            inside == outside && (inside..inside + count).contains(&u64::from(uid))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +191,18 @@ mod tests {
         assert_eq!(at(&["-C", "a", "-C", "b", "push"]), Some("a/b".into()));
         assert_eq!(at(&["-C", "a", "-C", "/b", "push"]), Some("/b".into()));
         assert_eq!(at(&["commit", "-C", "HEAD"]), None);
+    }
+
+    #[test]
+    fn an_owner_is_mapped_unless_a_range_gives_the_id_itself() {
+        let _env_read = crate::test_env_read_lock();
+        let whole = "         0          0 4294967295\n";
+        assert!(!maps_to_another(whole, 1001));
+        assert!(!maps_to_another("1001 1001 1\n", 1001));
+        assert!(!maps_to_another("0 100000 1000\n1000 1000 10\n", 1001));
+        assert!(maps_to_another("0 1001 1\n", 0));
+        assert!(maps_to_another("1001 0 1\n", 1001));
+        assert!(maps_to_another("1000 1000 1\n", 1001));
+        assert!(maps_to_another("", 65534));
     }
 }
