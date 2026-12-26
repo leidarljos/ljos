@@ -449,13 +449,12 @@ fn a_busy_pack_names_the_search_to_run_again() {
         "ljos_remember",
         serde_json::json!({"text": "Seat the kiln door only when cold.", "seat": "ada"}),
     );
-    let line = first_line(&remember);
-    assert!(
-        line.contains("The pack is busy")
-            && (line.contains("`ljos remember`") || line.contains("`ljos doctor`")),
-        "{line}"
+    assert_ne!(remember["result"]["isError"], true, "{remember}");
+    assert_eq!(
+        remember["result"]["structuredContent"]["text"],
+        ljos_cli::REMEMBER_INDEX_WAITS_LINE,
+        "{remember}"
     );
-    assert!(!line.contains('\n'), "{line}");
     assert!(session.alive());
 }
 

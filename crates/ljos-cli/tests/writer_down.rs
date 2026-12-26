@@ -677,6 +677,22 @@ fn walk_mcp(seat: &Seat, case: &Case, dead: u16) {
     ] {
         let call = by_id(id);
         let said = mcp_text(call);
+        if name == "ljos_remember" {
+            // The CLI queues the lesson and exits 0. The tool answers the
+            // same way, not with an error.
+            assert!(
+                call.get("error").is_none() && call["result"]["isError"] != true,
+                "{name} {}: {said}",
+                case.name
+            );
+            assert_eq!(
+                call["result"]["structuredContent"]["text"],
+                ljos_cli::REMEMBER_QUEUED_LINE,
+                "{name} {}: {said}",
+                case.name
+            );
+            continue;
+        }
         assert!(
             said.contains(&case.phrase) && said.contains(case.command),
             "{name} {}: {said}",
@@ -688,12 +704,6 @@ fn walk_mcp(seat: &Seat, case: &Case, dead: u16) {
             !first.contains('\n'),
             "{name} was more than one line: {first}"
         );
-        if name == "ljos_remember" {
-            assert!(
-                first.contains("1 lesson is queued for the next send"),
-                "{name}: {first}"
-            );
-        }
     }
     let queued = std::fs::read_to_string(state.join("ljos/note-queue.jsonl")).unwrap_or_default();
     assert!(
