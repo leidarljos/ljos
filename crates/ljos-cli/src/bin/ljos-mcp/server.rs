@@ -3670,8 +3670,29 @@ to return only tickets nobody holds.",
         &self,
         Parameters(args): Parameters<VoteArgs>,
     ) -> Result<Json<Said>, McpError> {
+        let expect_set = match &args.expect {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(text)) => Some(text.as_str()),
+            Some(_) => Some("set"),
+        };
+        let _request = ljos_cli::vote_request(ljos_cli::VoteFields {
+            choice: args.choice.as_deref(),
+            confidence: args.confidence,
+            used: args
+                .used
+                .as_deref()
+                .map(str::trim)
+                .filter(|used| !used.is_empty()),
+            expect: expect_set,
+            as_persona: args.as_persona.as_deref(),
+            jev: args.jev,
+            withdraw: args.withdraw,
+        })
+        .map_err(refused)?;
         match &args.choice {
-            Some(c) => {
+            Some(raw) => {
+                let choice = ljos_cli::ballot_choice(raw);
+                ljos_cli::choice_is_storable(raw, &choice).map_err(refused)?;
                 let who = ljos_cli::ballot_voter_on(&args.issue, args.as_persona.as_deref())
                     .map_err(refused)?;
                 let cast = ljos_cli::panel_gate::claim_session_ballot(&args.issue, &who)
@@ -3686,7 +3707,7 @@ to return only tickets nobody holds.",
                     "vote".to_string(),
                     args.issue.clone(),
                     "--for".into(),
-                    c.clone(),
+                    choice.clone(),
                     "--used".into(),
                     used.to_string(),
                 ];
@@ -3697,7 +3718,7 @@ to return only tickets nobody holds.",
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let mut said = habitat_as("vissue", &refs, Some(&who))?;
                 cast.keep();
-                match ljos_cli::ballot_sig::sign_ballot(&args.issue, &who, c) {
+                match ljos_cli::ballot_sig::sign_ballot(&args.issue, &who, &choice) {
                     Ok(line) => said.0.text.push_str(&line),
                     Err(e) => said.0.text.push_str(&format!("ljos vote: {e:#}\n")),
                 }
@@ -3735,7 +3756,9 @@ to return only tickets nobody holds.",
                         said.0.text.push_str(&format!("ljos vote: {e:#}\n"));
                     }
                 }
-                let n = ljos_cli::withdraw_prediction(&args.issue, &who).map_err(refused)?;
+                let n = ljos_cli::withdraw_prediction(&args.issue, &who)
+                    .with_context(|| format!("ballot withdrawn; the forecast for {who} was not"))
+                    .map_err(refused)?;
                 said.0
                     .text
                     .push_str(&format!("{n} forecast(s) withdrawn for {who}\n"));

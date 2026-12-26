@@ -6387,6 +6387,115 @@ pub fn write_assignee(
     Ok(assignee)
 }
 
+/// The choice bytes a ballot stores.
+/// Whitespace runs, including a no-break space, become one ASCII space,
+/// and a double quote becomes a single quote.
+#[must_use]
+pub fn ballot_choice(choice: &str) -> String {
+    choice
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'")
+}
+
+/// `vissue` reads ` used=` inside a choice as the used field.
+fn choice_hides_used(choice: &str) -> bool {
+    choice.contains(" used=")
+}
+
+/// Refuse a choice the ballot cannot store as the same bytes.
+/// A control on the raw text is refused before folding, so a vertical
+/// tab is not turned into a space. [`choice_hides_used`] runs on the
+/// folded choice.
+///
+/// # Errors
+///
+/// `raw` holds a control character, or `folded` contains `` ` used=` ``.
+pub fn choice_is_storable(raw: &str, folded: &str) -> Result<()> {
+    if raw.chars().any(char::is_control) {
+        bail!("a ballot choice cannot contain a control character; nothing was cast");
+    }
+    if choice_hides_used(folded) {
+        bail!("a ballot choice cannot contain ` used=`; nothing was cast");
+    }
+    Ok(())
+}
+
+/// The fields `ljos vote` and `ljos_vote` share. Modes exclude each other
+/// the way the CLI flags do.
+#[derive(Clone, Copy)]
+pub struct VoteFields<'a> {
+    pub choice: Option<&'a str>,
+    pub confidence: Option<f64>,
+    pub used: Option<&'a str>,
+    pub expect: Option<&'a str>,
+    pub as_persona: Option<&'a str>,
+    pub jev: bool,
+    pub withdraw: bool,
+}
+
+/// One vote the CLI and MCP both run. A conflict is refused before a write.
+#[derive(Debug)]
+pub enum VoteRequest<'a> {
+    /// No ballot: print the tally.
+    Tally,
+    /// Cast `choice`.
+    Cast { choice: &'a str },
+    /// Take the ballot back.
+    Withdraw { as_persona: Option<&'a str> },
+    /// Ask Jev, as this persona.
+    Jev { as_persona: &'a str },
+}
+
+/// The mode `fields` names. A combination the CLI rejects is an error here,
+/// before the caller writes.
+///
+/// # Errors
+///
+/// Two modes at once, or `--jev` with no `--as`.
+pub fn vote_request<'a>(fields: VoteFields<'a>) -> Result<VoteRequest<'a>> {
+    if fields.choice.is_some() && fields.jev {
+        bail!("error: the argument '--for <CHOICE>' cannot be used with '--jev'");
+    }
+    if fields.choice.is_some() && fields.withdraw {
+        bail!("error: the argument '--for <CHOICE>' cannot be used with '--withdraw'");
+    }
+    if fields.withdraw {
+        if fields.jev {
+            bail!("error: the argument '--withdraw' cannot be used with '--jev'");
+        }
+        if fields.confidence.is_some() {
+            bail!(
+                "error: the argument '--withdraw' cannot be used with '--confidence <CONFIDENCE>'"
+            );
+        }
+        if fields.used.is_some() {
+            bail!("error: the argument '--withdraw' cannot be used with '--used <USED>'");
+        }
+        if fields.expect.is_some() {
+            bail!("error: the argument '--withdraw' cannot be used with '--expect <EXPECT>'");
+        }
+        return Ok(VoteRequest::Withdraw {
+            as_persona: fields.as_persona,
+        });
+    }
+    if fields.jev {
+        let Some(name) = fields
+            .as_persona
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            bail!("vote needs --as <AS_PERSONA>. `ljos vote --help` lists what to pass.");
+        };
+        return Ok(VoteRequest::Jev { as_persona: name });
+    }
+    if let Some(choice) = fields.choice {
+        return Ok(VoteRequest::Cast { choice });
+    }
+    Ok(VoteRequest::Tally)
+}
+
 /// The name a ballot or a withdrawal records. `--as` (MCP `as`) names the
 /// persona. The process seat is who casts it, and that seat is kept with
 /// the ballot. An empty name is this seat's own ballot. A standing seat,
@@ -75012,6 +75121,97 @@ pub(crate) use tests::{serve_sync_pack, SyncPack};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_vote_request_refuses_the_combinations_the_cli_refuses() {
+        let fields = super::VoteFields {
+            choice: None,
+            confidence: None,
+            used: None,
+            expect: None,
+            as_persona: None,
+            jev: false,
+            withdraw: false,
+        };
+        let err =
+            |fields: super::VoteFields| format!("{:#}", super::vote_request(fields).unwrap_err());
+        assert!(err(super::VoteFields {
+            choice: Some("keep"),
+            jev: true,
+            ..fields
+        })
+        .contains("the argument '--for <CHOICE>' cannot be used with '--jev'"));
+        assert!(err(super::VoteFields {
+            choice: Some("keep"),
+            withdraw: true,
+            ..fields
+        })
+        .contains("the argument '--for <CHOICE>' cannot be used with '--withdraw'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            jev: true,
+            as_persona: Some("editor"),
+            ..fields
+        })
+        .contains("the argument '--withdraw' cannot be used with '--jev'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            confidence: Some(0.5),
+            ..fields
+        })
+        .contains("cannot be used with '--confidence <CONFIDENCE>'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            used: Some("none"),
+            ..fields
+        })
+        .contains("cannot be used with '--used <USED>'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            expect: Some(""),
+            ..fields
+        })
+        .contains("cannot be used with '--expect <EXPECT>'"));
+        assert!(err(super::VoteFields {
+            jev: true,
+            ..fields
+        })
+        .contains("vote needs --as <AS_PERSONA>"));
+        assert!(matches!(
+            super::vote_request(super::VoteFields {
+                jev: true,
+                as_persona: Some(" editor "),
+                ..fields
+            })
+            .unwrap(),
+            super::VoteRequest::Jev {
+                as_persona: "editor"
+            }
+        ));
+        assert!(matches!(
+            super::vote_request(fields).unwrap(),
+            super::VoteRequest::Tally
+        ));
+    }
+
+    #[test]
+    fn a_ballot_choice_folds_whitespace_and_refuses_a_control_or_used() {
+        assert_eq!(
+            super::ballot_choice("  keep   it\u{00a0}now "),
+            "keep it now"
+        );
+        assert_eq!(super::ballot_choice("say \"keep\""), "say 'keep'");
+        let folded = super::ballot_choice("keep");
+        super::choice_is_storable("keep", &folded).unwrap();
+        let control = super::choice_is_storable("keep\u{000b}it", "keep it").unwrap_err();
+        assert!(
+            format!("{control:#}").contains("control character"),
+            "{control:#}"
+        );
+        let hidden = super::ballot_choice("keep\u{00a0}used=none");
+        let err = super::choice_is_storable("keep\u{00a0}used=none", &hidden).unwrap_err();
+        assert!(format!("{err:#}").contains("` used=`"), "{err:#}");
+    }
+
     /// A tracker verb quiet through its retries names what may be missing
     /// and the command that shows it.
     #[test]
