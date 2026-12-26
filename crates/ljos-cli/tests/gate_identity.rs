@@ -4365,6 +4365,8 @@ fn a_waiting_line_does_not_take_the_call_of_another_conversations_script() {
 /// takes it.
 #[test]
 fn reading_the_seat_leaves_a_ballots_record_in_place() {
+    use sha2::Digest as _;
+
     fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, String> {
         let mut found = std::collections::BTreeMap::new();
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -4404,19 +4406,33 @@ fn reading_the_seat_leaves_a_ballots_record_in_place() {
         left(&first),
         "`ljos seat` changed a record"
     );
-    let ballot = |copy: &Path| -> Vec<String> {
+    let words = ["vote", ISSUE, "--for", "a", "--used", "none"];
+    let expected = serde_json::json!({
+        "words": words.map(|word| hex::encode(sha2::Sha256::digest(word.as_bytes())))
+    });
+    let ballot = |copy: &Path| -> Vec<(PathBuf, String)> {
         left(copy)
             .into_iter()
-            .filter(|(path, text)| path.starts_with("shell") && text.contains("\"vote\""))
-            .map(|(path, _)| path.extension().unwrap().to_string_lossy().into_owned())
+            .filter(|(path, text)| {
+                if !path.starts_with("shell") {
+                    return false;
+                }
+                assert!(!text.contains("\"vote\"") && !text.contains(ISSUE));
+                let record: serde_json::Value = serde_json::from_str(text).unwrap();
+                record["session"] == CONV_Z && record["argv"] == expected
+            })
             .collect()
     };
+    let original = ballot(&first);
+    assert_eq!(original.len(), 1, "the hook saved one ballot");
+    let (path, bytes) = &original[0];
+    assert_eq!(path.extension().unwrap(), "json");
     for (when, copy) in [("ljos seat", &after_seat), ("ljos doctor", &after_doctor)] {
-        assert_eq!(ballot(copy), ["json"], "the ballot's record after `{when}`");
+        assert_eq!(ballot(copy), original, "the ballot's record after `{when}`");
     }
     assert_eq!(
         ballot(&calls),
-        ["taken"],
-        "the ballot took no record:\n{said}"
+        [(path.with_extension("taken"), bytes.clone())],
+        "the ballot must take the same record once:\n{said}"
     );
 }
