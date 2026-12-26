@@ -8067,11 +8067,7 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             .flatten()
             .or(posted)
     };
-    let (rules, preferences) = if on_tool && fast.is_none() && !suspended {
-        ljos_cli::gate_read()
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let had_fast = fast.is_some();
     let argv: Vec<String> = call.cue.split_whitespace().map(String::from).collect();
     // A tool call with no command line (a file read, a search) has
     // no argv for the law to judge; the TCB sees only shell lines.
@@ -8087,6 +8083,8 @@ fn run_hook(hook: HookArgs) -> Result<()> {
             "ljos: the guard could not judge (the directory does not resolve); the call is allowed"
         );
     }
+    // Ask the safety guard before reading the pack, so a slow pack writer
+    // never spends the hook wall budget policyd needs.
     let tcb_rule = if unresolved_dir {
         None
     } else if let Some(rule) = fast {
@@ -8104,6 +8102,15 @@ fn run_hook(hook: HookArgs) -> Result<()> {
         ljos_cli::seat_guard(&call.cue)
     } else {
         None
+    };
+    let (rules, preferences) = if on_tool
+        && !had_fast
+        && !suspended
+        && !tcb_rule.as_ref().is_some_and(ljos_cli::Rule::blocks)
+    {
+        ljos_cli::gate_read()
+    } else {
+        (Vec::new(), Vec::new())
     };
     // An ordinary branch or tag push is allowed. Force, a
     // +refspec, a remote-branch delete and a mirror push run with

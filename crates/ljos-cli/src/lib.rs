@@ -3202,6 +3202,13 @@ pub fn note_tmux_spawn(line: &str, cwd: Option<&str>, session: &str) {
     let Some(session) = usable_session_id(session) else {
         return;
     };
+    if !line.contains("tmux") {
+        return;
+    }
+    let specs = tmux_spawn_specs(line, cwd);
+    if specs.is_empty() {
+        return;
+    }
     let dir = runtime_dir();
     // When another process still has the lock, the note is skipped.
     // Blocking here runs past the runner's cut-off, which then refuses the call.
@@ -3209,7 +3216,7 @@ pub fn note_tmux_spawn(line: &str, cwd: Option<&str>, session: &str) {
         return;
     };
     let now = now_ms_u64();
-    for (key, target, script) in tmux_spawn_specs(line, cwd) {
+    for (key, target, script) in specs {
         let path = dir.join(format!("tmux-sock-{key}"));
         let mut kept: Vec<String> = std::fs::read_to_string(&path)
             .unwrap_or_default()
@@ -15672,15 +15679,26 @@ pub fn work_nudge(call: &HookCall, subagent: bool) -> Option<String> {
     if call.event != "PostToolUse" {
         return None;
     }
-    let held = held_issue();
-    if held.is_none() && !tracks_work() {
-        return None;
-    }
     let count = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
         .unwrap_or(0)
         + 1;
+    // Calls strictly inside a stretch cannot trigger a reminder under either
+    // held state, so skip scanning runtime hold records on the hot path.
+    if count > 1 && count < WORK_NUDGE_EVERY {
+        let _ = std::fs::create_dir_all(runtime_dir());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        let _ = std::fs::write(&path, count.to_string());
+        return None;
+    }
+    let held = held_issue();
+    if held.is_none() && !tracks_work() {
+        return None;
+    }
     let due = match &held {
         None => count == 1 || count >= WORK_NUDGE_EVERY,
         Some(_) => count >= WORK_NUDGE_EVERY,
@@ -21484,7 +21502,9 @@ pub fn answer_failed_gate(error: &str) {
     GATE_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = std::io::Write::write_all(&mut out, text.as_bytes());
     let _ = std::io::Write::flush(&mut out);
+    drop(out);
     say!("ljos hook: {}; the call is allowed", hook_fault_line(error));
+    hookd::release();
     std::process::exit(0);
 }
 
@@ -21505,9 +21525,9 @@ pub fn answer_gate(output: &str) {
 
 /// Arm the answers of a gate call: a panic in the hook writes the allow
 /// of [`hook_failure_output`] and exits 0 (a bare panic exits 101 with no
-/// answer), and on the editor harness, a hook with no answer by
-/// the gate deadline does the same, so the allow and its note
-/// arrive before the editor harness times the hook out.
+/// answer), and a hook with no answer by [`CURSOR_GATE_DEADLINE_MS`] does
+/// the same, so the allow and its note arrive and release the hook slot
+/// before the runner times the hook out.
 /// Nothing is armed for an event that is not a gate.
 pub fn arm_gate(input: &str, event: Option<&str>) {
     let call = hook_call_as(input, event);
@@ -21520,15 +21540,13 @@ pub fn arm_gate(input: &str, event: Option<&str>) {
         default(info);
         answer_failed_gate(&format!("panic: {info}"));
     }));
-    if call.shape.is_cursor() {
-        std::thread::spawn(|| {
-            // Counted from the call's start: a wait for a hook slot is
-            // part of what the runner waits.
-            std::thread::sleep(hookd::left_of(CURSOR_GATE_DEADLINE_MS));
-            let secs = CURSOR_GATE_DEADLINE_MS / 1000;
-            answer_failed_gate(&format!("no verdict in {secs} s"));
-        });
-    }
+    std::thread::spawn(|| {
+        // Counted from the call's start: a wait for a hook slot is
+        // part of what the runner waits.
+        std::thread::sleep(hookd::left_of(CURSOR_GATE_DEADLINE_MS));
+        let secs = CURSOR_GATE_DEADLINE_MS / 1000;
+        answer_failed_gate(&format!("no verdict in {secs} s"));
+    });
 }
 
 /// The answer that keeps an agent going one more round with `reason`, in
@@ -33554,7 +33572,7 @@ fn gate_read_in_hook() -> (Vec<Rule>, Vec<(String, String)>) {
 /// the next hooks without any read. After that one status read says
 /// whether the pack moved ([`gate_kept_under`]). A write through this
 /// seat's client drops the mark at once ([`forget_gate_fresh`]).
-const GATE_FRESH: std::time::Duration = std::time::Duration::from_secs(3);
+const GATE_FRESH: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The pack's last-write stamp, from one status read. `Ok(None)` when the
 /// pack answers with no stamp yet or with an error that is not a timeout.
@@ -68704,8 +68722,11 @@ fn policy_reading_known(
     static_clear: bool,
 ) -> Result<String> {
     // A guard check shares the hook's wall budget. A slow pack or a slow
-    // policyd stops at that budget. The recall runs beside the verdict.
+    // policyd stops at that budget. The recall runs after the verdict is asked.
     let _wall = arm_wall_budget();
+    // The recall, the rules read and the origin record each list the pack.
+    // One listing serves them all for this call.
+    let _listing = ListingMemo::enter();
     let line = policy_line(argv)?;
     let call = HookCall {
         event: "argv".into(),
@@ -68714,14 +68735,6 @@ fn policy_reading_known(
         shape: HookShape::Asks,
     };
     let started = std::time::Instant::now();
-    let recall = {
-        let call = call.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(hook_timed("policy_context", || hook_context(&call, 5)));
-        });
-        rx
-    };
     // The rules are the law's memory: a rule's warning comes before the
     // context, so a reader sees it first. A line the fast check already
     // judged does not wait on policyd, which can hang, unless a named
@@ -68738,6 +68751,29 @@ fn policy_reading_known(
         }
     });
     let judged = !static_clear && fast.is_some() && gates::policyd_config().is_none();
+    // The person's own allow for this line is the verdict: the law is not
+    // asked, and the choice is written to the book so it can be read back.
+    let person_allowed = user_rules::allows(&line).is_some();
+    if person_allowed {
+        bookkeep::log_line(&format!("person allow: policyd not asked for `{line}`"));
+    }
+    // The safety verdict is asked before any pack read, so a slow pack
+    // never spends the budget policyd needs.
+    let asked = if judged || off || person_allowed {
+        None
+    } else {
+        Some(hook_timed("tcb", tcb))
+    };
+    // The recall starts after the verdict is asked, so nothing it holds
+    // can stand between this call and policyd.
+    let recall = {
+        let call = call.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(hook_timed("policy_context", || hook_context(&call, 5)));
+        });
+        rx
+    };
     // The same bound as a hook: one short read, then the rules kept on
     // disk. An unbounded listing is what made a commit check sit on a
     // quiet pack until the runner killed it.
@@ -68765,28 +68801,20 @@ fn policy_reading_known(
         })
     };
     let gated = fast.or(gated);
-    // The person's own allow for this line is the verdict: the law is not
-    // asked, and the choice is written to the book so it can be read back.
-    let person_allowed = user_rules::allows(&line).is_some();
-    if person_allowed {
-        bookkeep::log_line(&format!("person allow: policyd not asked for `{line}`"));
-    }
     // A seat rule's warning is the one line; the TCB's allow beside it
     // says nothing more. A policyd warning reads as the seat's do, and
     // its block is policyd's own deny line.
-    let tcb = if judged || off || person_allowed {
-        None
-    } else {
-        match hook_timed("tcb", tcb) {
+    let tcb = match asked {
+        None => None,
+        Some(answer) => match answer {
             // A labelled rule's line is said once, below.
             Some(tcb) if relabelled(&tcb, &line).is_some() => None,
             Some(tcb) if tcb.is_empty() || tcb_is_allow(&tcb) && gated.is_some() => None,
             Some(tcb) => Some(tcb),
             // A missing policyd is the ordinary install. The hook stays
             // quiet, the same bytes as a call no rule matched.
-            None if policyd_bin().is_none() => None,
-            _ => None,
-        }
+            None => None,
+        },
     };
     // Leave a little of the budget for the verdict text after this wait.
     let wait = wall_left()
@@ -70458,7 +70486,7 @@ pub fn tcb_answer_in(
     tcb_answer_in_with_env(bin, argv, deadline, cwd, &[])
 }
 
-type BinaryStamp = (PathBuf, u64, u64, u32);
+type BinaryStamp = (PathBuf, u64, u64, u64, u32);
 
 static POLICYD_CAPNP_SUPPORT: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<BinaryStamp, bool>>,
@@ -70470,16 +70498,53 @@ static CONSENSUS_CAPNP_SUPPORT: std::sync::OnceLock<
 
 fn binary_stamp(path: &Path) -> Option<BinaryStamp> {
     let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     Some((
         path.to_path_buf(),
+        ino,
         meta.len(),
         mtime.map_or(0, |d| d.as_secs()),
         mtime.map_or(0, |d| d.subsec_nanos()),
     ))
+}
+
+fn policyd_capnp_cache_path(bin: &Path) -> PathBuf {
+    runtime_dir().join(format!("policyd-capnp-{}", work_id(&bin.to_string_lossy())))
+}
+
+fn read_policyd_capnp_disk(stamp: &BinaryStamp) -> Option<bool> {
+    let text = std::fs::read_to_string(policyd_capnp_cache_path(&stamp.0)).ok()?;
+    let prefix = format!("{}\t{}\t{}\t{}\t", stamp.1, stamp.2, stamp.3, stamp.4);
+    match text.trim().strip_prefix(&prefix)? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn write_policyd_capnp_disk(stamp: &BinaryStamp, supported: bool) {
+    let dir = runtime_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = policyd_capnp_cache_path(&stamp.0);
+    let body = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        stamp.1,
+        stamp.2,
+        stamp.3,
+        stamp.4,
+        u8::from(supported)
+    );
+    let _ = bookkeep::replace_whole(&path, body.as_bytes());
 }
 
 /// True when `path` starts with a native ELF or Mach-O header (not `#!` scripts).
@@ -70554,6 +70619,13 @@ fn policyd_wants_capnp(
         if let Some(&supported) = cache.lock().unwrap_or_else(|err| err.into_inner()).get(key) {
             return (supported, false, stamp);
         }
+        if let Some(supported) = read_policyd_capnp_disk(key) {
+            cache
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(key.clone(), supported);
+            return (supported, false, stamp);
+        }
     }
     let supported = probe_policyd_capnp_stdin(bin);
     if let Some(key) = stamp.clone() {
@@ -70564,10 +70636,13 @@ fn policyd_wants_capnp(
 
 fn record_policyd_capnp(stamp: BinaryStamp, supported: bool) {
     let cache = POLICYD_CAPNP_SUPPORT.get_or_init(|| std::sync::Mutex::new(Default::default()));
-    cache
+    let prev = cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .insert(stamp, supported);
+        .insert(stamp.clone(), supported);
+    if prev != Some(supported) {
+        write_policyd_capnp_disk(&stamp, supported);
+    }
 }
 
 fn consensus_wants_capnp() -> (bool, bool, Option<BinaryStamp>) {
@@ -89061,6 +89136,42 @@ mod tests {
             git_runs_in_ps(top, "200 /usr/bin/git\n", |_| None),
             "an unreadable git cwd on macOS counts as a live holder"
         );
+    }
+
+    #[test]
+    fn note_tmux_spawn_skips_lock_for_non_tmux_commands() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        note_tmux_spawn("git status -sb", None, "session-non-tmux-0001");
+        assert!(
+            !dir.path().join("ljos/tmux-sock.lock").exists(),
+            "non-tmux command should not create or acquire tmux-sock.lock"
+        );
+    }
+
+    #[test]
+    fn policyd_capnp_disk_cache_roundtrips_and_invalidates_on_stamp_change() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        let fake_bin = dir.path().join("fake-policyd");
+        write_file(&fake_bin, b"v1").unwrap();
+        let stamp_v1 = binary_stamp(&fake_bin).unwrap();
+        assert_eq!(read_policyd_capnp_disk(&stamp_v1), None);
+
+        write_policyd_capnp_disk(&stamp_v1, true);
+        assert_eq!(read_policyd_capnp_disk(&stamp_v1), Some(true));
+
+        write_policyd_capnp_disk(&stamp_v1, false);
+        assert_eq!(read_policyd_capnp_disk(&stamp_v1), Some(false));
+
+        write_file(&fake_bin, b"version-two-longer").unwrap();
+        let stamp_v2 = binary_stamp(&fake_bin).unwrap();
+        assert_ne!(stamp_v1, stamp_v2);
+        assert_eq!(read_policyd_capnp_disk(&stamp_v2), None);
     }
 
     #[test]

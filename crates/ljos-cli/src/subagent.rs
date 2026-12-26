@@ -16,6 +16,7 @@
 
 use crate::proc_tree::Proc;
 use serde_json::Value;
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -192,6 +193,11 @@ pub(crate) fn is_confirmed_seat_call(
     field: Option<&str>,
     command: Option<&str>,
 ) -> bool {
+    // Reject tools that cannot match a seat MCP call before parsing any
+    // harness MCP config files from disk.
+    let Some(server_key) = seat_call_server(tool, field, crate::build_harness_hook()) else {
+        return false;
+    };
     // The editor harness payload names the server binary in `command`. When that
     // field is present it has to be the seat server. A key in a config
     // file cannot promote a foreign binary.
@@ -201,7 +207,7 @@ pub(crate) fn is_confirmed_seat_call(
         }
     }
     match crate::cloud::seat_mcp_keys() {
-        crate::cloud::SeatMcpKeys::Known(keys) => seat_call_matches(tool, field, &keys),
+        crate::cloud::SeatMcpKeys::Known(keys) => keys.contains(server_key),
         crate::cloud::SeatMcpKeys::Unknown | crate::cloud::SeatMcpKeys::Ambiguous => false,
     }
 }
@@ -228,29 +234,39 @@ pub(crate) fn server_prefixed_tool(tool: &str) -> Option<(&str, &str)> {
     server_tool(tool, crate::build_harness_hook())
 }
 
+#[cfg(test)]
 pub(crate) fn seat_call_matches(tool: &str, field: Option<&str>, keys: &BTreeSet<String>) -> bool {
     seat_call_matches_as(tool, field, keys, crate::build_harness_hook())
 }
 
+fn seat_call_server<'a>(
+    tool: &'a str,
+    field: Option<&'a str>,
+    namespaced: bool,
+) -> Option<&'a str> {
+    if let Some((embedded, short)) = server_tool(tool, namespaced) {
+        if !short.starts_with("ljos_") {
+            return None;
+        }
+        if field.is_some_and(|name| name != embedded) {
+            return None;
+        }
+        return Some(embedded);
+    }
+    if !tool.starts_with("ljos_") {
+        return None;
+    }
+    field
+}
+
+#[cfg(test)]
 fn seat_call_matches_as(
     tool: &str,
     field: Option<&str>,
     keys: &BTreeSet<String>,
     namespaced: bool,
 ) -> bool {
-    if let Some((embedded, short)) = server_tool(tool, namespaced) {
-        if !short.starts_with("ljos_") {
-            return false;
-        }
-        if field.is_some_and(|name| name != embedded) {
-            return false;
-        }
-        return keys.contains(embedded);
-    }
-    if !tool.starts_with("ljos_") {
-        return false;
-    }
-    field.is_some_and(|name| keys.contains(name))
+    seat_call_server(tool, field, namespaced).is_some_and(|key| keys.contains(key))
 }
 
 /// `mcp__SERVER__ljos_NAME`. The server key is not checked: a subagent
@@ -1102,5 +1118,29 @@ mod tests {
             None,
             &BTreeSet::new()
         ));
+    }
+
+    #[test]
+    fn non_seat_tools_short_circuit_without_reading_mcp_configs() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(seat_call_server("Bash", None, false), None);
+        assert_eq!(seat_call_server("Shell", None, false), None);
+        assert_eq!(seat_call_server("Read", None, false), None);
+        assert_eq!(
+            seat_call_server("mcp__github__create_issue", None, false),
+            None
+        );
+        assert_eq!(
+            seat_call_server("mcp__ljos__ljos_note", Some("other"), false),
+            None
+        );
+        assert_eq!(
+            seat_call_server("mcp__ljos__ljos_note", None, false),
+            Some("ljos")
+        );
+        assert_eq!(
+            seat_call_server("ljos_note", Some("ljos"), false),
+            Some("ljos")
+        );
     }
 }
