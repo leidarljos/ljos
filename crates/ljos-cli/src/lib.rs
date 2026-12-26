@@ -72281,12 +72281,13 @@ fn settle_read_back(
     retry_start: std::time::Instant,
     limit: &AttemptLimit,
     requested: std::time::Duration,
+    noted_since: &str,
 ) -> Option<Capture> {
     let left = retry_budget.saturating_sub(retry_start.elapsed());
     let read_for = tool_bound::remaining()
         .map(|tool| left.min(tool))
         .unwrap_or(left);
-    match tracker_read_back(args, who, read_for) {
+    match tracker_read_back(args, who, read_for, noted_since) {
         ReadBack::Landed => Some(Capture::Ready(Said {
             stdout: String::new(),
             stderr: String::new(),
@@ -72325,7 +72326,7 @@ enum ReadBack {
 /// A late spawn and a stall past the wait both use this read.
 ///
 /// `show` writes nothing, so it is `Missing` with no read.
-/// A note matches the newest logbook note.
+/// A note matches a logbook note written at or after the call began.
 /// A claim matches a ticket that is `STARTED` under the same holder.
 /// A release matches once that holder no longer has the ticket `STARTED`.
 /// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
@@ -72337,6 +72338,7 @@ fn tracker_read_back(
     args: &[impl AsRef<str>],
     identity: Option<&str>,
     left: std::time::Duration,
+    noted_since: &str,
 ) -> ReadBack {
     enum Want {
         Note(String),
@@ -72383,7 +72385,7 @@ fn tracker_read_back(
     };
     let state = card["state"].as_str().unwrap_or("").trim();
     let landed = match want {
-        Want::Note(text) => note_on_card(&card, &text),
+        Want::Note(text) => note_on_card(&card, &text, noted_since),
         Want::Claim => claim_on_card(&card, holder),
         Want::Release => !claim_on_card(&card, holder),
         Want::Closed => matches!(state, "DONE" | "CANCELLED"),
@@ -72431,18 +72433,27 @@ fn update_state_arg(args: &[impl AsRef<str>]) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
-fn note_on_card(card: &Value, text: &str) -> bool {
-    let latest = card["logbook"]
+fn folded_note(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'")
+}
+
+/// A logbook note whose text matches `text` and whose timestamp is at or
+/// after `since`. An older note with the same words is a previous write.
+fn note_on_card(card: &Value, text: &str, since: &str) -> bool {
+    let want = folded_note(text);
+    card["logbook"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
+        .any(|entry| {
+            let at = entry["timestamp"].as_str().unwrap_or("");
             entry["note"]
                 .as_str()
-                .map(|note| (entry["timestamp"].as_str().unwrap_or(""), note))
+                .is_some_and(|note| folded_note(note) == want && !at.is_empty() && at >= since)
         })
-        .max_by_key(|(ts, _)| ts.to_string());
-    latest.is_some_and(|(_, note)| note.trim() == text.trim())
 }
 
 /// A `STARTED` ticket counts when `CLAIMED_BY` and the identity are the same
@@ -73559,6 +73570,7 @@ fn capture_child(
     // The first attempt's wait counts from here.
     // The setup and the spawn count against it.
     let entered = std::time::Instant::now();
+    let noted_since = vissue_core::LogEntry::now();
     #[cfg(test)]
     std::thread::sleep(SETUP_DELAY.with(std::cell::Cell::get));
     if let Err(err) = check_vissue_note(bin, args) {
@@ -73763,6 +73775,7 @@ fn capture_child(
                         retry_start,
                         &limit,
                         requested,
+                        &noted_since,
                     ) {
                         return done;
                     }
@@ -73881,6 +73894,7 @@ fn capture_child(
                             retry_start,
                             &limit,
                             requested,
+                            &noted_since,
                         ) {
                             return done;
                         }
@@ -89937,6 +89951,28 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn a_retried_note_matches_an_older_logbook_note_since_the_call() {
+        let card = serde_json::json!({
+            "logbook": [
+                {"note": "later words", "timestamp": "[2026-12-16 Wed 23:05]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 23:02]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 22:00]"}
+            ]
+        });
+        assert!(super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:00]"
+        ));
+        assert!(!super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:03]"
+        ));
+    }
+
     /// A note appended on the inode the stamp is about to replace stays on the board.
     /// It stays after the lines that were already there.
     #[test]

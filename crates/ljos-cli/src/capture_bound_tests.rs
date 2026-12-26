@@ -1347,7 +1347,7 @@ fn a_read_back_finds_a_note_written_after_the_separator() {
     let _env_read = crate::test_env_read_lock();
     let _guard = crate::tests::env_guard();
     let left = Duration::from_secs(5);
-    let read = |args: &[&str]| super::tracker_read_back(args, None, left);
+    let read = |args: &[&str]| super::tracker_read_back(args, None, left, "");
     for (note, args, want) in [
         (
             "--landed note",
@@ -1644,7 +1644,7 @@ fn a_read_back_says_landed_missing_or_unknown() {
         (root, bound)
     };
     let left = Duration::from_secs(5);
-    let read = |args: &[&str], who: Option<&str>| super::tracker_read_back(args, who, left);
+    let read = |args: &[&str], who: Option<&str>| super::tracker_read_back(args, who, left, "");
     let todo = "* TODO [#C] Pick a codec\n:PROPERTIES:\n:ID:         demo-open\n:END:\n";
     let todo_board = board(todo);
     for (args, who, want) in [
