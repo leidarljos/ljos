@@ -24,6 +24,7 @@ version = release
 extensions = [
     "sphinx.ext.mathjax",
     "sphinx_copybutton",
+    "sphinx_sitemap",
 ]
 
 templates_path = ["_templates"]
