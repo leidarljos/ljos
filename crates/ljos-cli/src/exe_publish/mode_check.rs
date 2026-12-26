@@ -311,6 +311,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         "starts a test boot command",
     ),
+    (
+        "crates/ljos-test-boot/src/scratch.rs",
+        "git_at",
+        1,
+        "starts git for a scratch tree; the program is the caller's git",
+    ),
+    (
+        "crates/ljos-test-boot/src/scratch.rs",
+        "fresh_dir",
+        1,
+        "sets the mode of a new directory, where the execute bit is search",
+    ),
 ];
 
 const CHMODS: &[&str] = &["chmod", "fchmod", "fchmodat", "fchmodat2", "lchmod"];
