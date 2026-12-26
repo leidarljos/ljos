@@ -59,7 +59,9 @@ impl Arguments {
             Self::Captured { words } => {
                 words.len() == argv.len()
                     && words.iter().zip(argv).all(|(expected, arg)| {
-                        expected.as_ref().is_none_or(|hash| *hash == fingerprint(arg))
+                        expected
+                            .as_ref()
+                            .is_none_or(|hash| *hash == fingerprint(arg))
                     })
             }
         }

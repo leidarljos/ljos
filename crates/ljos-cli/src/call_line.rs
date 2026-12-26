@@ -347,7 +347,11 @@ fn fingerprints(line: &str) -> Vec<Vec<Word>> {
 }
 
 fn recorded_word(text: &str, program: bool) -> Word {
-    let written = if program { crate::base_name(text) } else { text };
+    let written = if program {
+        crate::base_name(text)
+    } else {
+        text
+    };
     let opens: &[char] = if written.contains(char::is_whitespace) {
         &['$', '`']
     } else {
@@ -389,9 +393,9 @@ fn quotes(text: &Word, argv: &[String]) -> bool {
     }
     let program = digest(crate::base_name(&argv[0]));
     let args: Vec<_> = argv[1..].iter().map(|arg| digest(arg)).collect();
-    text.literals.windows(argv.len()).any(|group| {
-        group[0].0 == program && group[1..].iter().map(|(_, arg)| arg).eq(&args)
-    })
+    text.literals
+        .windows(argv.len())
+        .any(|group| group[0].0 == program && group[1..].iter().map(|(_, arg)| arg).eq(&args))
 }
 
 /// The strings `text` quotes, in order.
