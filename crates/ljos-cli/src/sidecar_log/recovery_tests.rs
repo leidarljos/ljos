@@ -292,6 +292,57 @@ fn an_edited_body_holds_back_no_ticket() {
     assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), on_disk);
 }
 
+/// The edited ticket sorts into the second group of committed blobs.
+#[test]
+fn a_restored_heading_keeps_three_notes_and_the_other_tickets() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+
+    let note = |text: &str| format!("%% log {}\n{text}\n", text.len());
+    let edited = BOARD.replace("Sample", "Simple");
+    let mut log = String::new();
+    for (heading, text) in [
+        (BOARD, "filed"),
+        (edited.as_str(), "corrected"),
+        (BOARD, "restored"),
+    ] {
+        log.push_str(&note(text));
+        crate::write_file(root.join(REL), format!("{heading}{log}")).unwrap();
+        spill(&root);
+    }
+
+    let mut others = LoggedPaths::new();
+    let entry = note("a note from a second seat");
+    for i in 0..64 {
+        let id = format!("demo-{i:04x}");
+        let rel = format!("Software/demo/issues/{id}.org");
+        let path = root.join(&rel);
+        let heading = BOARD.replace("demo-f00d", &id);
+        crate::write_file(&path, format!("{heading}{entry}")).unwrap();
+        others.insert(rel, (path, vec![(id, "noted".to_owned())]));
+    }
+    queue_pending(&root, &others, "other", unix_now()).unwrap();
+
+    flush_for_sync(&root).unwrap();
+    let saved = git(&root, &["show", &format!("HEAD:{REL}")]);
+    assert_eq!(saved, format!("{BOARD}{log}"));
+    let other = "HEAD:Software/demo/issues/demo-003f.org";
+    assert_eq!(
+        git(&root, &["show", other]),
+        format!("{}{entry}", BOARD.replace("f00d", "003f"))
+    );
+    let paths = git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert_eq!(paths.lines().filter(|p| p.ends_with(".org")).count(), 65);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+}
+
 #[test]
 fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
     let _env = crate::test_env_lock();
