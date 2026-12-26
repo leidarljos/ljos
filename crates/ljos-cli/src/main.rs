@@ -7110,6 +7110,12 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "hookd") {
         std::process::exit(ljos_cli::hookd::serve());
     }
+    // Git runs `reference-transaction` and `post-index-change` several
+    // times for one commit, and ljos does nothing for them. Such a name
+    // ends here, with no output and before anything is read.
+    if idle_git_hook(&argv) {
+        return;
+    }
     ljos_cli::hookd::admit();
     let ran = run_command();
     if let Err(e) = &ran {
@@ -7407,10 +7413,24 @@ fn show_help(all: bool, topic: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the arguments are `git-hook NAME` for a name ljos does nothing for.
+fn idle_git_hook(argv: &[std::ffi::OsString]) -> bool {
+    argv.get(1).is_some_and(|arg| arg == "git-hook")
+        && argv
+            .get(2)
+            .and_then(|name| name.to_str())
+            .is_some_and(ljos_cli::git_hooks::idle)
+}
+
 /// A queued lesson may go out on this command. Reads, dry runs, onboard,
 /// offboard, uninstall and doctor do not create the queue or its lock,
 /// and they do not rewrite a queue that is already there.
 fn queued_lesson_may_go(cmd: &Cmd) -> bool {
+    // A git hook runs inside someone's commit or push. It does not spend
+    // their time sending the queue, nor print what the queue still holds.
+    if let Cmd::GitHook { .. } = cmd {
+        return false;
+    }
     // A search of long notes reads the local note index, not the pack.
     if let Cmd::Search { long: true, .. } = cmd {
         return false;

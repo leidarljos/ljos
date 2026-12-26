@@ -112,6 +112,23 @@ fn prepends_block(name: &str) -> bool {
     gates_git(name) || name == "post-rewrite"
 }
 
+/// Whether `ljos git-hook NAME` does anything for `name`.
+///
+/// Install writes a block into every hook of [`HOOK_NAMES`], and git runs
+/// several of them more than once for one commit. A name this returns
+/// `false` for exits before the seat, the note queue or the pack is read.
+#[must_use]
+pub fn acts_on(name: &str) -> bool {
+    let name = name.trim();
+    books_commit(name) || gates_git(name)
+}
+
+/// Whether `name` is a hook install writes and ljos does nothing for.
+#[must_use]
+pub fn idle(name: &str) -> bool {
+    HOOK_NAMES.contains(&name.trim()) && !acts_on(name)
+}
+
 /// `install`, `uninstall`, or `status`.
 ///
 /// # Errors
