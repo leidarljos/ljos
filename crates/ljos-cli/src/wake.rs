@@ -1013,6 +1013,7 @@ mod tests {
 
     #[test]
     fn a_late_guard_answer_cannot_start_a_command() {
+        let _env_read = crate::test_env_read_lock();
         let (release, wait) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
         let err = check_within(Instant::now(), Duration::from_millis(50), move || {
@@ -1028,6 +1029,7 @@ mod tests {
 
     #[test]
     fn the_guard_refusal_reaches_the_waiter() {
+        let _env_read = crate::test_env_read_lock();
         let err = check_within(Instant::now(), Duration::from_secs(5), || {
             bail!("refused this command")
         })
