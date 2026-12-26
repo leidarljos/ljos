@@ -1047,6 +1047,7 @@ fn quiet_pull(store: &SeatStore, from: &Path) -> Result<Option<Summary>> {
 }
 
 pub fn pull(store: &SeatStore, from: &Path) -> Result<Summary> {
+    let _retry = crate::pack_link::CallRetryBudget::enter();
     if let Some(summary) = quiet_pull(store, from)? {
         let place = crate::memory_port::Place::for_seat(&store.seat);
         crate::memory_port::integrate(&place, None, true, false, false)

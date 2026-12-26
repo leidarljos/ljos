@@ -6668,6 +6668,11 @@ fn note_target(words: &[String]) -> Result<(String, String, bool)> {
     if rest.is_empty() && first.contains('\n') {
         bail!("{}", note_break_line(first));
     }
+    if !rest.is_empty() && first.trim().contains(char::is_whitespace) {
+        bail!(
+            "note: {first:?} is not a ticket id, so nothing was noted; run `ljos note ID TEXT`, or quote the whole note as one argument."
+        );
+    }
     if minted_issue_id(first) {
         return explicit_note(first, rest);
     }
@@ -7204,7 +7209,7 @@ fn main() {
             ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
         }
         if ljos_cli::fault_detail() {
-            let detail = format!("{e:#}");
+            let detail = ljos_cli::deduped_chain(e);
             if ljos_cli::fault_detail_worth_showing(&detail, &line) {
                 ljos_cli::say!("{detail}");
             }
@@ -8890,6 +8895,7 @@ fn run_command() -> Result<()> {
         from_rows = Some(rows);
     }
     ljos_cli::seat_resolve::prepare(seat_flag, seat_kind(&cmd));
+    let _retry = ljos_cli::pack_link::CallRetryBudget::enter();
     // A lesson left while the pack was busy goes out on the next call
     // that writes. A read, a dry run, onboard, offboard, uninstall and
     // doctor leave the queue where it is and do not create its lock.
@@ -12173,7 +12179,7 @@ fn run_command() -> Result<()> {
                 let line = ljos_cli::user_fault_line(&e);
                 ljos_cli::say!("{line}");
                 if ljos_cli::fault_detail() {
-                    let detail = format!("{e:#}");
+                    let detail = ljos_cli::deduped_chain(&e);
                     if ljos_cli::fault_detail_worth_showing(&detail, &line) {
                         ljos_cli::say!("{detail}");
                     }
@@ -15746,6 +15752,21 @@ mod usage_hint {
         assert_eq!(
             flag_sentence("-1", &release_line),
             bad_value_line("--older-than", &release_line)
+        );
+    }
+
+    #[test]
+    fn a_sentence_is_not_a_ticket_id() {
+        let _env_read = crate::test_env_read_lock();
+        let err = super::note_target(&[
+            "the claim path rereads the file".into(),
+            "more words".into(),
+        ])
+        .unwrap_err();
+        let shown = format!("{err}");
+        assert!(
+            shown.contains("\"the claim path rereads the file\" is not a ticket id"),
+            "{shown}"
         );
     }
 }

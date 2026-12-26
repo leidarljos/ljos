@@ -632,6 +632,7 @@ pub async fn blocking<T: Send + 'static>(
         let _seat = seat.map(crate::BoundCallSeat::enter);
         let _conversation = conversation.map(crate::BoundCallConversation::enter);
         let _session = crate::ballot_sig::bind_call_session(session, agent);
+        let _retry = crate::pack_link::CallRetryBudget::enter();
         f()
     })
     .await
