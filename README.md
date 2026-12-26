@@ -80,7 +80,7 @@ ljos onboard
 ## What holds
 
 - No model writes, rewrites or picks a lesson. The sentence is stored as written, and every store is a file you can open.
-- 11,577 tokens for the 22 core Model Context Protocol (MCP) tools, against 26,634 for all 60 ([count](measurements/mcp-size.txt)).
+- 11,592 tokens for the 22 core Model Context Protocol (MCP) tools, against 26,649 for all 60 ([count](measurements/mcp-size.txt)).
 - The prompt hook takes 139.1 ms at the median with 10,000 lessons stored ([run](measurements/hook-latency.txt)).
 - The duplicate check merged none of 186 pairs of different lessons and found 12 of 78 duplicate pairs ([run](measurements/lesson-duplicates.txt)).
 - Word-ranked retrieval on LongMemEval_S has a [row per question](https://huggingface.co/datasets/rgoswami/ljos-longmemeval-s), and `sh bench/hf/run.sh` repeats it. It scores retrieval, not answers.
@@ -88,7 +88,7 @@ ljos onboard
 ## The MCP server
 
 `ljos-mcp` serves the same verbs to an agent. By default it lists twenty-two core tools, each with the prefix `ljos_`: `rule`, `prefer`, `remember`, `search`, `start`, `guard_check`, `file`, `options`, `note`, `recall`, `show`, `ready`, `sitting`, `finish`, `claim`, `release`, `send`, `inbox`, `reply`, `vote`, `consensus` and `doctor`.
-That is 11,577 tokens for the core set against 26,634 for all sixty, which `LJOS_MCP_TOOLS=all` lists.
+That is 11,592 tokens for the core set against 26,649 for all sixty, which `LJOS_MCP_TOOLS=all` lists.
 [One server can serve every window](https://leidarljos.github.io/ljos/howto-shared-server.html) of a machine.
 The MCP Registry checks this line on the crates.io page of `ljos`:
 
