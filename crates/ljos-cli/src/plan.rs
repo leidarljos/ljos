@@ -60,14 +60,14 @@ pub fn open_plan_with_mode(
         bail!("plan: the title is empty");
     }
     let items = clean_items(items)?;
-    if !top {
+    let place = plan_place(project, top)?;
+    if !top && !place.hold_set_aside {
         if let Some((id, hold)) = crate::live_held_issue() {
             if let Some(line) = stale_hold_plan_line(&id, &hold.since) {
                 say!("{line}");
             }
         }
     }
-    let place = plan_place(project, top)?;
     let project = place.project;
     let tracker_parent = place.parent;
     let preface = place.preface;
@@ -367,7 +367,13 @@ struct PlanPlace {
     project: String,
     parent: Option<String>,
     preface: String,
+    hold_set_aside: bool,
 }
+
+const NO_PROJECT: &str = concat!(
+    "no project: name one with -p NAME, ",
+    "so run `ljos sitting --plan \"TITLE\" -p NAME -- ITEM`."
+);
 
 struct PlanHold {
     held: Option<String>,
@@ -416,12 +422,8 @@ fn plan_place(project: Option<&str>, top: bool) -> Result<PlanPlace> {
     let project = if let Some(name) = placed {
         name
     } else if top {
-        let (name, source) = crate::seat_default_project().ok_or_else(|| {
-            anyhow::anyhow!(concat!(
-                "no project: name one with -p NAME, ",
-                "so run `ljos sitting --plan \"TITLE\" -p NAME -- ITEM`."
-            ))
-        })?;
+        let (name, source) =
+            crate::seat_default_project().ok_or_else(|| anyhow::anyhow!(NO_PROJECT))?;
         preface.push_str(&format!("project {name}: {}\n", source.label()));
         name
     } else if let Some((name, source)) = crate::seat_default_project()
@@ -430,10 +432,7 @@ fn plan_place(project: Option<&str>, top: bool) -> Result<PlanPlace> {
         preface.push_str(&format!("project {name}: {}\n", source.label()));
         name
     } else {
-        bail!(concat!(
-            "no project: name one with -p NAME, ",
-            "so run `ljos sitting --plan \"TITLE\" -p NAME -- ITEM`."
-        ));
+        bail!(NO_PROJECT);
     };
     if let Some(id) = &hold.dropped {
         preface.insert_str(
@@ -453,6 +452,7 @@ fn plan_place(project: Option<&str>, top: bool) -> Result<PlanPlace> {
         project,
         parent,
         preface,
+        hold_set_aside: hold.dropped.is_some() || hold.other.is_some(),
     })
 }
 
@@ -938,38 +938,29 @@ mod tests {
         );
     }
 
-    struct Back {
-        cwd: std::path::PathBuf,
-        project: Option<std::ffi::OsString>,
-    }
+    struct Back(std::path::PathBuf);
 
     impl Drop for Back {
         fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.cwd);
-            match self.project.clone() {
-                Some(value) => unsafe { std::env::set_var("LJOS_PROJECT", value) },
-                None => unsafe { std::env::remove_var("LJOS_PROJECT") },
-            }
+            let _ = std::env::set_current_dir(&self.0);
         }
     }
 
     struct Away {
-        #[allow(dead_code, reason = "dropped after the test to restore the directory")]
-        back: Back,
+        _back: Back,
         dir: tempfile::TempDir,
     }
 
+    /// A working directory outside any checkout, put back on drop. The
+    /// caller holds [`crate::test_env_lock`], which puts the environment back.
     fn away_from_checkout() -> Away {
         let dir = tempfile::tempdir().unwrap();
-        let back = Back {
-            cwd: std::env::current_dir().unwrap(),
-            project: std::env::var_os("LJOS_PROJECT"),
-        };
+        let back = Back(std::env::current_dir().unwrap());
         std::env::set_current_dir(dir.path()).unwrap();
         unsafe {
             std::env::remove_var("LJOS_PROJECT");
         }
-        Away { back, dir }
+        Away { _back: back, dir }
     }
 
     #[test]
