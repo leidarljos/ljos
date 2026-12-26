@@ -1289,3 +1289,60 @@ fn a_plan_names_a_gone_hold_and_not_a_switch_to_it() {
     );
     assert!(!text.contains("still names seatproj-gone"), "{text}");
 }
+
+/// A tracker with a `vissue.toml` and no board.
+fn boardless_tracker(seat: &Seat) -> std::path::PathBuf {
+    let root = seat.dir.path().join("tracker");
+    std::fs::create_dir_all(&root).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    root
+}
+
+/// A tracker with no board has no ticket, so a hold on it is named as
+/// gone and the ticket is filed at the top of its project.
+#[test]
+fn a_hold_on_a_tracker_with_no_board_is_gone() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = boardless_tracker(&seat);
+    seat.hold("seatproj-gone");
+    let env = [("VISSUE_ROOT", root.to_str().unwrap())];
+    let out = seat.file_in(&checkout, &["-p", "seatproj", "x"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("held issue seatproj-gone is gone"), "{err}");
+    let creates = seat.creates();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(!creates[0].contains("--parent"), "{creates:?}");
+}
+
+/// `ljos sitting --plan` on a tracker with no board files the plan at
+/// the top of its project and names the hold as gone.
+#[test]
+fn a_plan_on_a_tracker_with_no_board_names_the_hold_gone() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = boardless_tracker(&seat);
+    seat.hold("seatproj-gone");
+    let out = seat.ljos(
+        &checkout,
+        &[
+            "sitting", "--plan", "Ship it", "-p", "seatproj", "--", "one",
+        ],
+        &[("VISSUE_ROOT", root.to_str().unwrap())],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("held issue seatproj-gone is gone; filed at the top of seatproj"),
+        "{text}"
+    );
+    assert!(!text.contains("does not refer to any known id"), "{text}");
+}
