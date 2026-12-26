@@ -7,6 +7,9 @@
 //! prints.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -57,11 +60,7 @@ impl Seat {
         for dir in ["bin", "guard", "work"] {
             std::fs::create_dir_all(home.path().join(dir)).unwrap();
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let init = Command::new("git")
+        let init = isolated_git::command()
             .args(["init", "-q"])
             .current_dir(home.path().join("work"))
             .output()
@@ -221,11 +220,7 @@ impl Seat {
         let work = self.path("work");
         let victim = fresh("victim");
         let repo = fresh("repo");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let init = Command::new("git")
+        let init = isolated_git::command()
             .args(["init", "-q"])
             .current_dir(&repo)
             .output()

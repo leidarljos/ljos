@@ -7,6 +7,9 @@
 )]
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,11 +23,7 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("/usr/bin/git")
+    let out = isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -60,11 +59,7 @@ fn record_evidence(repo: &Path) {
 }
 
 fn head(dir: &Path) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("/usr/bin/git")
+    let out = isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
@@ -353,6 +348,7 @@ fn run_ljos(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
         .env("HOME", &hab.home)
         .env("XDG_CONFIG_HOME", hab.home.join(".config"))
@@ -705,6 +701,7 @@ else:
         let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -990,6 +987,7 @@ fn packsetd(hab: &Habitat) -> (ljos_test_boot::Packsetd, Vec<(&'static str, Stri
     started
         .command()
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &hab.home)
         .env("PACKSET_AUTH", "off");

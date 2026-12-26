@@ -4,6 +4,9 @@
 #![cfg(target_os = "linux")]
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -48,11 +51,7 @@ fn hab(name: &str) -> Hab {
         std::fs::create_dir_all(dir).unwrap();
     }
     ljos_cli::change_mode(&hab.run, 0o700).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let git = Command::new("git")
+    let git = isolated_git::command()
         .args(["init", "-q", "-b", "main"])
         .current_dir(&hab.repo)
         .status()
@@ -204,6 +203,7 @@ fn hook(h: &Hab, launch: &Launch) -> Command {
 
 fn apply_env(cmd: &mut Command, h: &Hab, launch: &Launch) {
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &h.home)
         .env("XDG_CONFIG_HOME", h.home.join(".config"))

@@ -95,6 +95,7 @@ impl World {
         )]
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -140,6 +141,7 @@ impl World {
         )]
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"));
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.bob_home)
             .env("XDG_CONFIG_HOME", self.bob_home.join(".config"))
@@ -449,6 +451,7 @@ fn ljos_mcp_claim_describes_takeover() {
     )]
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"));
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &world.path)
         .env("HOME", &world.bob_home)
         .env("XDG_CONFIG_HOME", world.bob_home.join(".config"))

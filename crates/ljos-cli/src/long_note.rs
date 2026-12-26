@@ -1548,11 +1548,7 @@ mod tests {
             reason = "writes a file that is not a git hook"
         )]
         std::fs::write(&issues, ticket).unwrap();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let init = std::process::Command::new("git")
+        let init = ljos_test_boot::git()
             .args(["init", "-q"])
             .current_dir(dir.path())
             .status()

@@ -2,6 +2,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -12,11 +15,7 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 fn git(root: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .arg("-C")
         .arg(root)
         .args([
@@ -26,7 +25,6 @@ fn git(root: &Path, args: &[&str]) {
             "core.hooksPath=/dev/null",
         ])
         .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .unwrap();
@@ -56,6 +54,7 @@ fn run_ljos(
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -87,6 +86,7 @@ fn call_mcp_schedule(
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .current_dir(dir)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

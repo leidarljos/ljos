@@ -1,6 +1,9 @@
 //! A split panel stays open for as many rounds as it is read. The round
 //! count used to mark the ticket DONE and commit `settled with notes`.
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -10,19 +13,14 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Output {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    return Command::new("git")
+    isolated_git::command()
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
         .output()
-        .unwrap();
+        .unwrap()
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> String {
@@ -234,6 +232,7 @@ else:
             .args(["consensus", &self.id, "--json"])
             .current_dir(&self.bin)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path)
             .env("HOME", &self.home)
             .env("XDG_DATA_HOME", self.home.join(".local/share"))

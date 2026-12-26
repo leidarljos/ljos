@@ -3,6 +3,9 @@
 //! The command refuses unknown parents and cycle edges, and it records a
 //! dated note on the moved ticket.
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -69,6 +72,7 @@ impl Board {
         return Command::new(program)
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_env())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -129,6 +133,7 @@ impl Board {
         let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(["show", issue, "--json"])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_env())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -167,6 +172,7 @@ impl Board {
         return Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(["parent", issue, parent])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_env())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -187,24 +193,18 @@ impl Board {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Output {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    return Command::new("git")
+    isolated_git::command()
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "seat")
         .env("GIT_AUTHOR_EMAIL", "seat@example.invalid")
         .env("GIT_COMMITTER_NAME", "seat")
         .env("GIT_COMMITTER_EMAIL", "seat@example.invalid")
         .output()
-        .unwrap();
+        .unwrap()
 }
 
 fn said(out: &Output) -> String {

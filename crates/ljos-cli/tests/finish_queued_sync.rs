@@ -8,6 +8,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/tools.rs"]
 mod tools;
 
@@ -93,10 +96,9 @@ fn seat_path(root: &Path) -> std::ffi::OsString {
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .args(args)
         .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
     assert!(
@@ -286,6 +288,7 @@ impl Seat {
         cmd.args(args)
             .current_dir(self.root.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -489,6 +492,7 @@ fn seal_ticket_in_passing_skips_checkout_without_tracker() {
         .args(["sync"])
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -673,6 +677,7 @@ fn queued_seal_not_reported_sealed_when_nothing_sealed() {
         .args(["search", "kiln"])
         .current_dir(seat.root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

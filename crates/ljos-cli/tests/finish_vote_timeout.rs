@@ -21,6 +21,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/seat_env.rs"]
 mod seat_env;
 
@@ -96,15 +99,10 @@ impl World {
         )]
         std::fs::write(&file, ORG).unwrap();
         let git = |args: &[&str]| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = Command::new("git")
+            let out = isolated_git::command()
                 .arg("-C")
                 .arg(&tracker)
                 .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("HOME", &tracker)
                 .output()
                 .unwrap();
@@ -313,6 +311,7 @@ esac
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))

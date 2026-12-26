@@ -6,6 +6,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -225,6 +228,7 @@ impl Seat {
             .args(args)
             .current_dir(self.root.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("HOME", &home)
             .env("TMPDIR", self.root.path())
@@ -439,6 +443,7 @@ fn a_silent_claim_graph_is_one_line_inside_the_deadline() {
         .args(["release", "--stale"])
         .current_dir(seat.root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", seat.bin.display()))
         .env("HOME", &home)
         .env("TMPDIR", seat.root.path())
@@ -628,6 +633,7 @@ fn release_stale_drops_older_holders_of_same_seat_and_keeps_live_and_other() {
         .args(["release", "--stale"])
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("TMPDIR", root.path())
@@ -791,6 +797,7 @@ fn release_stale_keeps_a_ticket_when_a_live_hold_sits_beside_a_dead_one() {
         .args(["release", "--stale"])
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("TMPDIR", root.path())
@@ -872,14 +879,9 @@ fn release_stale_naming_only_leaves_the_tracker_file() {
     heading.logbook.clear();
     doc.write().unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&tracker)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -935,6 +937,7 @@ fn release_stale_naming_only_leaves_the_tracker_file() {
         .args(["release", "--stale", "--days", "0", "--yes"])
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("TMPDIR", root.path())

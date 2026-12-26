@@ -4,6 +4,9 @@
 //! exits 1 and names `-p NAME`. Nothing is asked.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::process::Command;
 
 /// `vissue create` when one planted directory differs only in case.
@@ -125,6 +128,7 @@ impl Seat {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -260,11 +264,7 @@ fn a_scratch_checkout_without_a_project_names_p() {
     let seat = Seat::new("'vissue test'");
     let checkout = seat.dir.path().join("obchk");
     std::fs::create_dir_all(&checkout).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let init = Command::new("git")
+    let init = isolated_git::command()
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -281,11 +281,7 @@ fn a_scratch_checkout_without_a_project_names_p() {
 fn fresh_checkout(seat: &Seat) -> std::path::PathBuf {
     let checkout = seat.dir.path().join("obchk");
     std::fs::create_dir_all(&checkout).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let init = Command::new("git")
+    let init = isolated_git::command()
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -555,11 +551,7 @@ fn a_scratch_checkout_uses_ljos_project_when_set() {
     let seat = Seat::new("'vissue test'");
     let checkout = seat.dir.path().join("obchk");
     std::fs::create_dir_all(&checkout).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let init = Command::new("git")
+    let init = isolated_git::command()
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -580,11 +572,7 @@ fn a_scratch_checkout_uses_ljos_project_when_set() {
 fn scratch(seat: &Seat) -> std::path::PathBuf {
     let checkout = seat.dir.path().join("obchk");
     std::fs::create_dir_all(&checkout).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let init = Command::new("git")
+    let init = isolated_git::command()
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
