@@ -619,6 +619,14 @@ fn memories_cmd(cmd: MemCmd) -> Result<()> {
             if !stale {
                 bail!("memories prune: pass --stale");
             }
+            if days < 0 {
+                refuse_usage(format!(
+                    "memories prune: --days takes a number from 0 up, not {days}."
+                ));
+            }
+            if chrono::Duration::try_days(days).is_none() {
+                refuse_usage("memories prune: --days does not fit in a date.");
+            }
             let all = mem::list(
                 &mem::live_atoms()?,
                 &mem::reviews(),
@@ -1038,7 +1046,7 @@ enum Cmd {
         /// Print a warning when a sentence is over 29 words. The memory is still stored.
         #[arg(long)]
         verbose: bool,
-        /// Print the stored lesson as JSON. The grade, the aim and the sentence that raised the grade are fields on it.
+        /// Print JSON. One lesson is that lesson, including a duplicate or a queued lesson. A split is one document with `claims`, `stored` and `queued`, and `failed` when a chunk was refused. A queued lesson has no id. The grade, the aim and the sentence that raised the grade are fields on a stored lesson.
         #[arg(long)]
         json: bool,
         /// The day (YYYY-MM-DD) the claim starts to hold in the world. `ljos search --valid-at` leaves it out before then.
@@ -2338,7 +2346,7 @@ enum Cmd {
     ///
     /// Example: `ljos reap`
     Reap {
-        /// How long a claim may sit with no claim, logbook entry or tracker commit: 6h, 90m, 2d.
+        /// How long a claim may sit with no claim, logbook entry or tracker commit: 6h, 90m, 2d. At least 1m. A length that does not fit in a timestamp is refused.
         #[arg(long, default_value = "6h")]
         idle: DurationText,
         /// Release and mail. Absent: print what would happen.
@@ -3697,6 +3705,54 @@ enum Cmd {
 
 /// The status clap uses when the arguments could not be read.
 const USAGE_STATUS: i32 = 2;
+
+/// Print `line` and exit [`USAGE_STATUS`].
+fn refuse_usage(line: impl std::fmt::Display) -> ! {
+    ljos_cli::say!("{line}");
+    std::process::exit(USAGE_STATUS);
+}
+
+/// `value` must be finite and in `(0, 1]`.
+fn unit_interval(cmd: &str, flag: &str, value: f64) {
+    if !(value.is_finite() && value > 0.0 && value <= 1.0) {
+        refuse_usage(format!(
+            "{cmd}: {flag} takes a number in (0, 1], not {value}."
+        ));
+    }
+}
+
+/// `value` must be finite and in `(0, 1)`.
+fn open_unit(cmd: &str, flag: &str, value: f64) {
+    if !(value.is_finite() && value > 0.0 && value < 1.0) {
+        refuse_usage(format!(
+            "{cmd}: {flag} takes a number in (0, 1), not {value}."
+        ));
+    }
+}
+
+/// `value` must be finite and in `[0, 1]`.
+fn closed_unit(cmd: &str, flag: &str, value: f64) {
+    if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
+        refuse_usage(format!(
+            "{cmd}: {flag} takes a number in [0, 1], not {value}."
+        ));
+    }
+}
+
+/// `value` must be finite and in `[0, 1)`.
+fn share_gap(cmd: &str, flag: &str, value: f64) {
+    if !(value.is_finite() && (0.0..1.0).contains(&value)) {
+        refuse_usage(format!(
+            "{cmd}: {flag} takes a number in [0, 1), not {value}."
+        ));
+    }
+}
+
+/// A duration parse error that is a bad invocation, not a missing program.
+fn duration_usage(err: &anyhow::Error) -> bool {
+    let line = err.to_string();
+    line.contains("does not fit in a timestamp") || line.contains("must be at least 1m")
+}
 
 /// What `ljos statusline` prints at a terminal. The runner pipes JSON.
 fn statusline_tty_hint() -> &'static str {
@@ -7600,12 +7656,12 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
         let steal = !(keep_later && after) && (arg == "--seat" || arg.starts_with("--seat="));
         if steal {
             if let Some(value) = arg.strip_prefix("--seat=") {
-                if !value.is_empty() {
-                    seat = Some(value.to_string());
-                }
+                seat = Some(value.to_string());
             } else if let Some(value) = args.get(index + 1) {
                 seat = Some(value.to_string_lossy().into_owned());
                 index += 1;
+            } else {
+                seat = Some(String::new());
             }
             index += 1;
             continue;
@@ -7624,6 +7680,9 @@ fn take_seat_flag(args: &[std::ffi::OsString]) -> (Option<String>, Vec<std::ffi:
 /// meant.
 /// The value is repeated only when it is short and plain, as a flag is.
 fn seat_value_line(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return Some("ljos: --seat needs a value".to_string());
+    }
     if !value.starts_with('-') {
         return None;
     }
@@ -9051,33 +9110,38 @@ fn run_command() -> Result<()> {
             // Two sentences stay one row. A longer text is split, and
             // stdout names every stored id and its text.
             let chunks = ljos_cli::claim_chunks(&text);
-            let split_n = chunks.len();
-            let split = split_n > 1;
-            if split {
-                ljos_cli::say!("{}", ljos_cli::remember_split_line(chunks.len()));
-            }
+            let split = chunks.len() > 1;
             let mut stored: Vec<(String, String)> = Vec::new();
+            let mut queued_n = 0usize;
+            let mut json_bodies: Vec<serde_json::Value> = Vec::new();
+            let mut failed: Vec<serde_json::Value> = Vec::new();
+            let mut hard: Option<anyhow::Error> = None;
             for text in chunks {
                 // A person at the terminal, and words from their latest
                 // prompt, are their lesson. Any other text is a standing
                 // lesson too, sitting or not, labelled agent-derived.
                 // A busy pack queues the lesson and this command exits 0.
-                let body = ljos_cli::remember_with_retry(&text, ljos_cli::post_built_remember)?;
+                let body = match ljos_cli::remember_with_retry(&text, ljos_cli::post_built_remember)
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        if json {
+                            failed.push(serde_json::json!({
+                                "text": text,
+                                "error": format!("{err:#}"),
+                            }));
+                        }
+                        hard = Some(err);
+                        break;
+                    }
+                };
                 let duplicate = body["duplicate"].as_bool() == Some(true);
                 let queued = body["queued"].as_bool() == Some(true);
+                if queued {
+                    queued_n += 1;
+                }
                 if split && (duplicate || !queued) {
                     stored.push(stored_claim(&body, &text));
-                }
-                if duplicate {
-                    continue;
-                }
-                if body["indexing"].as_str() == Some("waits") {
-                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
-                    continue;
-                }
-                if body["queued"].as_bool() == Some(true) {
-                    ljos_cli::tell!("{}", ljos_cli::remember_queue_lines(&body));
-                    continue;
                 }
                 if json {
                     if let Some(note) = ljos_cli::prose_warning_shown(&body, verbose) {
@@ -9085,8 +9149,21 @@ fn run_command() -> Result<()> {
                     }
                     let mut printed = body.clone();
                     ljos_cli::readability::attach(&mut printed);
-                    ljos_cli::emit!("{}", serde_json::to_string_pretty(&printed)?);
-                } else if !split {
+                    json_bodies.push(printed);
+                }
+                if duplicate {
+                    continue;
+                }
+                if queued {
+                    let line = ljos_cli::remember_queue_lines(&body);
+                    if json {
+                        ljos_cli::say!("{line}");
+                    } else {
+                        ljos_cli::tell!("{line}");
+                    }
+                    continue;
+                }
+                if !json && !split {
                     ljos_cli::tell!("{}", write_ack(&body, verbose));
                 }
                 ljos_cli::say!("{}", ljos_cli::remember_note(&body));
@@ -9109,8 +9186,29 @@ fn run_command() -> Result<()> {
                     );
                 }
             }
-            if split && !json && !stored.is_empty() {
-                ljos_cli::tell_raw!("{}", split_claims_page(split_n, &stored));
+            if split
+                && hard.is_none()
+                && (!stored.is_empty() || queued_n > 0)
+                && (json || stored.is_empty())
+            {
+                ljos_cli::say!(
+                    "{}",
+                    ljos_cli::remember_split_summary(stored.len(), queued_n)
+                );
+            }
+            if json && split {
+                ljos_cli::emit!("{}", ljos_cli::remember_json_page(&json_bodies, &failed)?);
+            } else if json {
+                if failed.is_empty() {
+                    if let Some(body) = json_bodies.first() {
+                        ljos_cli::emit!("{}", serde_json::to_string_pretty(body)?);
+                    }
+                }
+            } else if split && !stored.is_empty() {
+                ljos_cli::tell_raw!("{}", split_claims_page(stored.len(), &stored));
+            }
+            if let Some(err) = hard {
+                return Err(err);
             }
         }
         Cmd::Prefer {
@@ -10616,7 +10714,12 @@ fn run_command() -> Result<()> {
         } => {
             let seat = seat.unwrap_or_else(ljos_cli::seat_name);
             let said = if let Some(command) = command {
-                ljos_cli::wake::set_command(&seat, &command, timeout)?
+                match ljos_cli::wake::set_command(&seat, &command, timeout) {
+                    Err(err) if err.to_string().contains("no larger than") => {
+                        refuse_usage(err);
+                    }
+                    other => other?,
+                }
             } else if let Some(url) = webhook {
                 ljos_cli::wake::set_webhook(&seat, &url, key_file.as_deref(), key_env.as_deref())?
             } else if clear {
@@ -10830,10 +10933,12 @@ fn run_command() -> Result<()> {
             }
         }
         Cmd::Reap { idle, apply } => {
-            ljos_cli::tell_raw!(
-                "{}",
-                ljos_cli::reap::reap(ljos_cli::reap::parse_idle(&idle)?, apply)?
-            )
+            let window = match ljos_cli::reap::parse_reap_idle(&idle) {
+                Ok(window) => window,
+                Err(err) if duration_usage(&err) => refuse_usage(err),
+                Err(err) => return Err(err),
+            };
+            ljos_cli::tell_raw!("{}", ljos_cli::reap::reap(window, apply)?)
         }
         Cmd::Vote {
             issue,
@@ -10847,6 +10952,9 @@ fn run_command() -> Result<()> {
             against,
             child,
         } => {
+            if let Some(confidence) = confidence {
+                unit_interval("vote", "--confidence", confidence);
+            }
             stop_ticket(&issue);
             let against_note = if let Some(reason) =
                 against.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -11044,6 +11152,7 @@ fn run_command() -> Result<()> {
             check,
             retire,
         } => {
+            closed_unit("persona", "--anchor", anchor);
             if retire {
                 ljos_cli::tell_raw!("{}", ljos_cli::retire_persona(&name, replace)?);
                 ljos_cli::refresh_agents();
@@ -11235,6 +11344,11 @@ fn run_command() -> Result<()> {
             if stale && (older_than.is_some() || dry_run || verbose) && (days.is_some() || yes) {
                 bail!("release: pass --days and --yes, or --older-than and --dry-run, not both");
             }
+            if let Some(days) = days.filter(|n| *n < 0) {
+                refuse_usage(format!(
+                    "release: --days takes a number from 0 up, not {days}."
+                ));
+            }
             let quiet = (stale && older_than.is_some())
                 || dry_run
                 || verbose
@@ -11251,7 +11365,11 @@ fn run_command() -> Result<()> {
                     }
                 }
                 let window = match older_than.as_deref() {
-                    Some(raw) => Some(ljos_cli::quiet_claims::parse_older_than(raw)?),
+                    Some(raw) => match ljos_cli::quiet_claims::parse_older_than(raw) {
+                        Ok(secs) => Some(secs),
+                        Err(err) if duration_usage(&err) => refuse_usage(err),
+                        Err(err) => return Err(err),
+                    },
                     None => None,
                 };
                 ljos_cli::tell_raw!(
@@ -11776,6 +11894,7 @@ fn run_command() -> Result<()> {
             why,
             about,
         } => {
+            unit_interval("trust", "weight", weight);
             let row = Trust {
                 from,
                 to,
@@ -12224,6 +12343,7 @@ fn run_command() -> Result<()> {
             json,
             quiet,
         } => {
+            open_unit("finish", "--beta", beta);
             ljos_cli::call_deadline::mark_finish();
             let (issue, inferred) = match issue {
                 Some(raw) => (raw, false),
@@ -12577,6 +12697,8 @@ fn run_command() -> Result<()> {
             share,
             rule,
         } => {
+            open_unit("learn", "--beta", beta);
+            share_gap("learn", "--share", share);
             stop_ticket(&id);
             let forecasts = forecasts_from_json(&ljos_cli::raw_ballot_json(&id)?)?;
             let (outcome, off) = ljos_cli::named_outcome(
@@ -13317,6 +13439,18 @@ mod seat_flag {
         );
         assert_eq!(seat_value_line("ada"), None);
         assert_eq!(seat_value_line("ada-2"), None);
+        assert_eq!(
+            seat_value_line("").as_deref(),
+            Some("ljos: --seat needs a value")
+        );
+        assert_eq!(
+            take(&["ljos", "--seat"]),
+            (Some(String::new()), words(&["ljos"]))
+        );
+        assert_eq!(
+            take(&["ljos", "--seat="]),
+            (Some(String::new()), words(&["ljos"]))
+        );
         // The value is still taken off the line, so nothing else reads it.
         assert_eq!(
             take(&["ljos", "claims", "--seat", "--no-rote", "--no-rote"]),

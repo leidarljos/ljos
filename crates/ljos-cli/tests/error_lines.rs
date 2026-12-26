@@ -1304,6 +1304,44 @@ fn an_idle_span_is_named_only_when_it_is_short() {
     );
 }
 
+/// A window that does not fit a timestamp, or is shorter than a minute,
+/// is a usage error. A long span is not repeated.
+#[test]
+fn an_idle_or_older_than_that_does_not_fit_is_a_usage_error() {
+    let home = Home::new();
+    let cases = [
+        (
+            &["reap", "--idle", "0"][..],
+            "reap: --idle \"0\" must be at least 1m because claim times have minute resolution",
+        ),
+        (
+            &["reap", "--idle", "59s"][..],
+            "reap: --idle \"59s\" must be at least 1m because claim times have minute resolution",
+        ),
+        (
+            &["reap", "--idle", "18446744073709551615h", "--apply"][..],
+            "reap: --idle does not fit in a timestamp",
+        ),
+        (
+            &[
+                "release",
+                "--stale",
+                "--older-than",
+                "18446744073709551615h",
+            ][..],
+            "release: --older-than does not fit in a timestamp",
+        ),
+    ];
+    for (args, want) in cases {
+        let out = home.run(args, &[("LJOS_SEAT", "alice")]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{said}");
+        assert!(out.stdout.is_empty(), "{args:?}\n{said}");
+        assert_eq!(one_line(&out.stderr), want, "{args:?}\n{said}");
+        assert!(!said.contains("18446744073709551615"), "{args:?}\n{said}");
+    }
+}
+
 /// `finish --status` quotes a plain word.
 #[test]
 fn a_finish_status_is_named_only_when_it_is_plain() {

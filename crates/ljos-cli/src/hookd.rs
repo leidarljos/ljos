@@ -143,6 +143,9 @@ pub fn admit() {
     };
     let gate = !prompt_flag && crate::is_gate_event(&call_event);
     let slow = is_slow_event(&call_event, prompt_flag);
+    if crate::runtime_records().is_none() {
+        return;
+    }
     match wait_turn(slow) {
         Ok((held, waited)) => {
             WAITED_MS.store(waited, Ordering::Relaxed);
@@ -1114,7 +1117,13 @@ fn run_listener(listener: UnixListener, gate: Arc<Gate>, thread_name: &'static s
 #[must_use]
 pub fn serve() -> i32 {
     let stay = std::env::args_os().skip(2).any(|a| a == "--stay");
-    let dir = run_dir();
+    let dir = match crate::runtime_dir_for("the hook server's socket") {
+        Ok(dir) => dir,
+        Err(e) => {
+            say!("ljos hookd: {e:#}");
+            return 1;
+        }
+    };
     let Some(lock) = open_lock(&dir.join("hookd.lock")) else {
         say!(
             "ljos hookd: cannot open {}",
