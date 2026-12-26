@@ -661,13 +661,18 @@ fn empty_state() -> TrackerLogState {
 }
 
 fn try_read_state(root: &Path) -> std::io::Result<TrackerLogState> {
+    Ok(read_stored_state(root)?.unwrap_or_else(empty_state))
+}
+
+fn read_stored_state(root: &Path) -> std::io::Result<Option<TrackerLogState>> {
     let path = root.join(TRACKER_STATE_FILE);
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_state()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     serde_json::from_slice(&bytes)
+        .map(Some)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
@@ -1261,7 +1266,11 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
 
 fn remember_flush_error(root: &Path, err: &anyhow::Error) -> Result<()> {
     let _lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)?;
-    let mut state = try_read_state(root)?;
+    // The first receipt can fail before it creates any state. An error
+    // report must not make that receipt look as if it has been replayed.
+    let Some(mut state) = read_stored_state(root)? else {
+        return Ok(());
+    };
     state.last_flush_error = Some(format!("{err:#}"));
     write_state(root, &state)?;
     Ok(())
