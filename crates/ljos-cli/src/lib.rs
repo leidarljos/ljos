@@ -16049,8 +16049,34 @@ pub fn resolve_held_parent(id: &str) -> Result<Option<String>> {
     match ticket_refusal(id) {
         Some(msg) if msg.contains("not found") => Ok(None),
         Some(msg) => bail!("{msg}"),
+        None if sealed_dir_for(id).is_none() && tracker_has_no_boards() => Ok(None),
         None => Ok(Some(id.to_string())),
     }
+}
+
+/// Whether every tracker the root routes to can be listed and has no
+/// `issues.org`, so no id is one of its tickets. A root with neither a
+/// `vissue.toml` nor a prefix directory is not a tracker, and one that
+/// cannot be resolved or listed is not empty.
+fn tracker_has_no_boards() -> bool {
+    let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
+        return false;
+    };
+    if !layout.root().join("vissue.toml").is_file() && !layout.projects_dir().is_dir() {
+        return false;
+    }
+    let layouts = vissue_core::Router::load(layout.clone())
+        .map(|router| {
+            router
+                .unique_layouts()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|_| vec![layout]);
+    layouts.iter().all(|layout| {
+        vissue_core::store::list_projects(layout).is_ok_and(|projects| projects.is_empty())
+    })
 }
 
 /// Drop hold records whose issue line is `issue`.
@@ -74587,6 +74613,11 @@ pub(crate) fn strip_guard_bin(cmd: &mut std::process::Command) {
 
 /// A git child with the guard directory off its search list, which never
 /// waits on a terminal for a credential.
+///
+/// `core.fsmonitor` and `maintenance.auto` are off, and stdin is closed.
+/// On macOS the fsmonitor daemon keeps the child's pipe open after git
+/// has finished, so a commit or rev-parse never returns. A later `-c`
+/// still wins.
 pub(crate) fn git_cmd() -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,
@@ -74594,9 +74625,27 @@ pub(crate) fn git_cmd() -> std::process::Command {
     )]
     let mut cmd = std::process::Command::new("git");
     cmd.args(git_args::for_a_mapped_owner());
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"]);
     strip_guard_bin(&mut cmd);
     no_git_prompt(&mut cmd);
+    cmd.stdin(std::process::Stdio::null());
     cmd
+}
+
+#[cfg(test)]
+mod git_cmd_flags {
+    #[test]
+    fn git_cmd_turns_fsmonitor_and_maintenance_off() {
+        let _env_read = crate::test_env_read_lock();
+        let cmd = super::git_cmd();
+        let args: Vec<std::ffi::OsString> = cmd.get_args().map(std::ffi::OsString::from).collect();
+        let has = |flag: &str| {
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == flag)
+        };
+        assert!(has("core.fsmonitor=false"), "{args:?}");
+        assert!(has("maintenance.auto=false"), "{args:?}");
+    }
 }
 
 /// No terminal prompt and no askpass program for the git `cmd` runs. A

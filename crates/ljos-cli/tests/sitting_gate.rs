@@ -1362,7 +1362,7 @@ fn insufficient_release_ticket_quorum_refuses_without_key_history() {
     let marker = seat._dir.path().join("history-read");
     script(
         &seat.bin.join("git"),
-        &format!("#!/bin/sh\nif [ \"$1\" = --no-replace-objects ] && [ \"$3\" = '{}' ]; then\n  case \"$4\" in rev-list|for-each-ref|log|show) touch '{}'; exit 1;; esac\nfi\nexec /usr/bin/git \"$@\"\n",
+        &format!("#!/bin/sh\nhistory() {{\n  while [ \"${{1:-}}\" = -c ]; do shift 2; done\n  [ \"${{1:-}}\" = --no-replace-objects ] && [ \"${{3:-}}\" = '{}' ] || return 1\n  case \"${{4:-}}\" in rev-list|for-each-ref|log|show) return 0;; esac\n  return 1\n}}\nif history \"$@\"; then touch '{}'; exit 1; fi\nexec /usr/bin/git \"$@\"\n",
             tracker.display(), marker.display()),
     );
     let pack = empty_pack();

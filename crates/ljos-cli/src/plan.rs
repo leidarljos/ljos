@@ -24,8 +24,8 @@ pub struct Opened {
 /// # Errors
 ///
 /// No tracker is set up, so the line names `ljos onboard` and nothing is
-/// written. The title or the items are blank, or the tracker cannot be
-/// written.
+/// written. The title or the items are blank, no project is named, or
+/// the tracker cannot be written.
 pub fn open_plan(
     project: Option<&str>,
     title: &str,
@@ -45,8 +45,8 @@ pub fn open_plan(
 /// # Errors
 ///
 /// No tracker is set up, so the line names `ljos onboard` and nothing is
-/// written. The title or the items are blank, or the tracker cannot be
-/// written.
+/// written. The title or the items are blank, no project is named, or
+/// the tracker cannot be written.
 pub fn open_plan_with_mode(
     project: Option<&str>,
     title: &str,
@@ -60,17 +60,17 @@ pub fn open_plan_with_mode(
         bail!("plan: the title is empty");
     }
     let items = clean_items(items)?;
-    let project = crate::project_name(&named_project(project)).map_err(anyhow::Error::msg)?;
-    if !top {
+    let place = plan_place(project, top)?;
+    if !top && !place.hold_set_aside {
         if let Some((id, hold)) = crate::live_held_issue() {
             if let Some(line) = stale_hold_plan_line(&id, &hold.since) {
                 say!("{line}");
             }
         }
     }
-    let held = if top { None } else { crate::held_issue() };
-    let (tracker_parent, _, _) =
-        crate::file_placement(top, None, Some(project.clone()), held.clone());
+    let project = place.project;
+    let tracker_parent = place.parent;
+    let preface = place.preface;
     let _held = Batch::enter();
     let parent = create(&layout, &project, title, tracker_parent.as_deref(), "plan")?;
     if !parallel {
@@ -87,7 +87,12 @@ pub fn open_plan_with_mode(
         let _ = crate::persist_tracker(id, "filed");
     }
     let committed = crate::flush_tracker_commits();
-    let text = render(&parent, title, &children, &committed, parallel);
+    let body = render(&parent, title, &children, &committed, parallel);
+    let text = if preface.is_empty() {
+        body
+    } else {
+        format!("{preface}{body}")
+    };
     Ok(Opened {
         parent,
         children,
@@ -358,19 +363,122 @@ fn stale_hold_plan_line(id: &str, since: &str) -> Option<String> {
     ))
 }
 
-fn named_project(project: Option<&str>) -> String {
-    if let Some(name) = project.map(str::trim).filter(|name| !name.is_empty()) {
-        return name.to_string();
+struct PlanPlace {
+    project: String,
+    parent: Option<String>,
+    preface: String,
+    hold_set_aside: bool,
+}
+
+const NO_PROJECT: &str = concat!(
+    "no project: name one with -p NAME, ",
+    "so run `ljos sitting --plan \"TITLE\" -p NAME -- ITEM`."
+);
+
+struct PlanHold {
+    held: Option<String>,
+    dropped: Option<String>,
+    other: Option<String>,
+}
+
+fn plan_place(project: Option<&str>, top: bool) -> Result<PlanPlace> {
+    let explicit = match project.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => Some(crate::project_name(name).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let hold = if top {
+        PlanHold {
+            held: None,
+            dropped: None,
+            other: None,
+        }
+    } else {
+        plan_hold()?
+    };
+    let no_hold = hold.held.is_none();
+    let (parent, mut placed, passed) =
+        crate::file_placement(top, None, explicit.clone(), hold.held.clone());
+    if placed.is_none()
+        && parent.is_none()
+        && passed
+            .as_deref()
+            .is_some_and(|line| line.starts_with("project: "))
+    {
+        bail!("{}", passed.unwrap_or_default().trim_end());
     }
-    if let Ok(said) = crate::run_captured("vissue", &["identity"]) {
-        if let Some(prefix) = said.stdout.lines().find_map(|line| {
-            let value = line.trim().strip_prefix("prefix=")?.trim();
-            (!value.is_empty()).then(|| value.to_string())
-        }) {
-            return prefix;
+    let mut preface = String::new();
+    if placed.is_none() && no_hold && !top && explicit.is_none() {
+        if let Some(raw) = crate::env_project() {
+            let filed = crate::env_project_filed();
+            placed = Some(crate::project_name(&raw).map_err(anyhow::Error::msg)?);
+            if let Some(filed) = filed {
+                preface.push_str(&format!(
+                    "project {filed}: {}\n",
+                    crate::ProjectSource::LjosProject.label()
+                ));
+            }
         }
     }
-    "Software".to_string()
+    let project = if let Some(name) = placed {
+        name
+    } else if top {
+        let (name, source) =
+            crate::seat_default_project().ok_or_else(|| anyhow::anyhow!(NO_PROJECT))?;
+        preface.push_str(&format!("project {name}: {}\n", source.label()));
+        name
+    } else if let Some((name, source)) = crate::seat_default_project()
+        .filter(|(_, source)| *source == crate::ProjectSource::IdentityDefaultProject)
+    {
+        preface.push_str(&format!("project {name}: {}\n", source.label()));
+        name
+    } else {
+        bail!(NO_PROJECT);
+    };
+    if let Some(id) = &hold.dropped {
+        preface.insert_str(
+            0,
+            &format!("held issue {id} is gone; filed at the top of {project}\n"),
+        );
+    } else if let Some(id) = &hold.other {
+        preface.insert_str(
+            0,
+            &format!("held issue {id} is on another tracker; filed at the top of {project}\n"),
+        );
+    }
+    if let Some(line) = passed.filter(|line| !line.starts_with("project: ")) {
+        preface.push_str(&line);
+    }
+    Ok(PlanPlace {
+        project,
+        parent,
+        preface,
+        hold_set_aside: hold.dropped.is_some() || hold.other.is_some(),
+    })
+}
+
+fn plan_hold() -> Result<PlanHold> {
+    let mut hold = PlanHold {
+        held: crate::held_issue(),
+        dropped: None,
+        other: None,
+    };
+    if let Some(id) = hold.held.clone() {
+        if crate::hold_names_other_tracker(&id) {
+            hold.held = None;
+            hold.other = Some(id);
+        }
+    }
+    if let Some(id) = hold.held.clone() {
+        match crate::resolve_held_parent(&id)? {
+            Some(canonical) => hold.held = Some(canonical),
+            None => {
+                crate::clear_hold_for(&id);
+                hold.held = None;
+                hold.dropped = Some(id);
+            }
+        }
+    }
+    Ok(hold)
 }
 
 fn create(
@@ -828,5 +936,133 @@ mod tests {
             "{}",
             opened.text
         );
+    }
+
+    struct Back(std::path::PathBuf);
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    struct Away {
+        _back: Back,
+        dir: tempfile::TempDir,
+    }
+
+    /// A working directory outside any checkout, put back on drop. The
+    /// caller holds [`crate::test_env_lock`], which puts the environment back.
+    fn away_from_checkout() -> Away {
+        let dir = tempfile::tempdir().unwrap();
+        let back = Back(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+        unsafe {
+            std::env::remove_var("LJOS_PROJECT");
+        }
+        Away { _back: back, dir }
+    }
+
+    #[test]
+    fn a_plan_with_no_project_does_not_use_the_prefix() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let away = away_from_checkout();
+        let root = away.dir.path().join("tracker");
+        let run = away.dir.path().join("run");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture config outside git hook code"
+        )]
+        std::fs::write(root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::set_var("HOME", away.dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", away.dir.path().join(".config"));
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("VISSUE_CONFIG");
+        }
+        let err = open_plan(None, "Ship the codec", &["measure the files".into()], false)
+            .map(|opened| opened.parent)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no project: name one with -p NAME"), "{err}");
+        assert!(!root.join("Software").exists(), "{err}");
+    }
+
+    #[test]
+    fn a_plan_uses_ljos_project_when_no_flag_names_one() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let away = away_from_checkout();
+        let root = away.dir.path().join("tracker");
+        let run = away.dir.path().join("run");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture config outside git hook code"
+        )]
+        std::fs::write(root.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::set_var("LJOS_PROJECT", "day");
+            std::env::remove_var("ISSUE_ROOT");
+        }
+        let opened =
+            open_plan(None, "Ship the codec", &["measure the files".into()], false).unwrap();
+        assert!(opened.parent.starts_with("day-"), "{}", opened.parent);
+        assert!(
+            opened.text.contains("project day: LJOS_PROJECT"),
+            "{}",
+            opened.text
+        );
+        assert!(issues_file(&root, "day").is_file());
+        assert!(!issues_file(&root, "Software").exists());
+    }
+
+    #[test]
+    fn a_plan_uses_the_checkout_default_project() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = crate::test_env_lock();
+        let away = away_from_checkout();
+        let repo = away.dir.path().join("repo");
+        let root = repo.join(".ljos/tickets");
+        let run = away.dir.path().join("run");
+        std::fs::create_dir_all(root.join("projects/day")).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a fixture config outside git hook code"
+        )]
+        std::fs::write(
+            root.join("vissue.toml"),
+            "prefix = \"Software\"\ndefault_project = \"day\"\n",
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        std::env::set_current_dir(&repo).unwrap();
+        unsafe {
+            std::env::set_var("VISSUE_ROOT", &root);
+            std::env::set_var("LJOS_SEAT", "ada");
+            std::env::set_var("LJOS_TRACKER_GIT", "off");
+            std::env::set_var("XDG_RUNTIME_DIR", &run);
+            std::env::remove_var("ISSUE_ROOT");
+            std::env::remove_var("LJOS_PROJECT");
+        }
+        let opened =
+            open_plan(None, "Ship the codec", &["measure the files".into()], false).unwrap();
+        assert!(opened.parent.starts_with("day-"), "{}", opened.parent);
+        assert!(opened.text.contains("default_project"), "{}", opened.text);
+        assert!(issues_file(&root, "day").is_file());
+        assert!(!issues_file(&root, "Software").exists());
     }
 }
