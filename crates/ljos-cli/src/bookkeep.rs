@@ -177,7 +177,7 @@ pub fn blank_issue(id: &str) -> bool {
 
 // The default sitting and a plain start are the same caller. Only
 // the reserved seat key has this spelling. Real session tags stay distinct.
-fn caller_holder(raw: &str) -> &str {
+pub(crate) fn caller_holder(raw: &str) -> &str {
     let Some((seat, _)) = raw.split_once('@') else {
         return raw;
     };
@@ -329,6 +329,15 @@ fn check_recorded_holder(issue: &str, assignee: &str, card: &Value) -> anyhow::R
         && caller_holder(clean) != caller_holder(super::unscoped_holder(assignee, issue))
     {
         let seat = super::holder_parts(clean).0;
+        if let Some(quiet) = super::takeover::quiet_peer(issue, assignee, &seat, card) {
+            let span = super::takeover::span_words(quiet);
+            return Err(super::policy_label::labelled(
+                "claim-conflict",
+                format!(
+                    "claim: {issue} is held by another conversation ({held}, seat {seat}). The holder looks stale: the claim has been quiet {span} and no running conversation on this host is named for it. To take it over, call `ljos_claim` on this connection with seat `{seat}`, node `{issue}` and `takeover=true`."
+                ),
+            ));
+        }
         return Err(super::policy_label::labelled(
             "claim-conflict",
             format!(

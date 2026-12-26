@@ -102,17 +102,15 @@ impl Ledgers {
                 bail!("cannot verify {rel} against pending tracker records");
             }
             let live = std::fs::read_to_string(&path)?;
-            if let Some((index, _)) = versions
-                .iter()
-                .find(|(_, saved)| !keeps_entries(&live, saved))
-            {
+            if let Some(index) = lost(versions, &live) {
                 bail!("stale ticket {rel} would discard tracker record {index}; pending changes retained");
             }
         }
         Ok(())
     }
 
-    /// Git diff omits untracked paths, so require index membership as well.
+    /// Read every pending ticket from one revision. A writer can add
+    /// another note to the checkout as soon as the commit finishes.
     pub(super) fn confirm(&self, root: &Path) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
@@ -122,11 +120,60 @@ impl Ledgers {
         if !crate::git_in(root, &tracked).is_some_and(|out| out.status.success()) {
             bail!("ticket missing from Git index; pending tracker records retained");
         }
-        let mut args = vec!["--literal-pathspecs", "diff", "--quiet", "HEAD", "--"];
-        args.extend(self.0.keys().map(String::as_str));
-        if !crate::git_in(root, &args).is_some_and(|out| out.status.success()) {
-            bail!("ticket changes during commit; pending tracker records retained");
+        let head = crate::git_ok_stdout(root, &["rev-parse", "--verify", "HEAD"])
+            .context("cannot resolve the commit for pending tracker records")?;
+        let head = head.trim();
+        let entries: Vec<_> = self.0.iter().collect();
+        // Bound the number of ticket bodies in memory without starting
+        // a separate Git process for every path in the batch.
+        for chunk in entries.chunks(64) {
+            let mut input = String::new();
+            for (rel, _) in chunk {
+                if rel.contains(['\n', '\r']) {
+                    bail!("cannot verify a multiline path in a tracker batch");
+                }
+                input.push_str(head);
+                input.push(':');
+                input.push_str(rel);
+                input.push('\n');
+            }
+            let mut cmd = crate::git_at(root);
+            cmd.args(["cat-file", "--batch=%(objecttype) %(objectsize)"]);
+            crate::git_hooks::hook_child_env(&mut cmd);
+            let out =
+                crate::output_within(cmd, Some(input.as_bytes()), crate::call_deadline::timeout())?;
+            if !out.status.success() {
+                bail!("cannot read pending tickets from commit {head}");
+            }
+            let mut rest =
+                std::str::from_utf8(&out.stdout).context("invalid committed ticket text")?;
+            for (rel, versions) in chunk {
+                let (text, tail) = next_blob(rest)
+                    .with_context(|| format!("cannot read {rel} in commit {head}"))?;
+                if let Some(index) = lost(versions, text) {
+                    bail!("commit of {rel} lacks tracker record {index}; pending tracker records retained");
+                }
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                bail!("unexpected data after the committed tickets");
+            }
         }
-        self.check(root)
+        Ok(())
     }
+}
+
+/// Git frames a blob by its byte length, followed by one extra newline.
+fn next_blob(batch: &str) -> Option<(&str, &str)> {
+    let (header, body) = batch.split_once('\n')?;
+    let len = header.strip_prefix("blob ")?.parse().ok()?;
+    let (text, rest) = body.split_at_checked(len)?;
+    Some((text, rest.strip_prefix('\n')?))
+}
+
+fn lost(versions: &[(u64, String)], text: &str) -> Option<u64> {
+    versions
+        .iter()
+        .find(|(_, saved)| !keeps_entries(text, saved))
+        .map(|(index, _)| *index)
 }

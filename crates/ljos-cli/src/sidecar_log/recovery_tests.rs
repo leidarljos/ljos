@@ -292,6 +292,57 @@ fn an_edited_body_holds_back_no_ticket() {
     assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), on_disk);
 }
 
+/// The edited ticket sorts into the second group of committed blobs.
+#[test]
+fn a_restored_heading_keeps_three_notes_and_the_other_tickets() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+
+    let note = |text: &str| format!("%% log {}\n{text}\n", text.len());
+    let edited = BOARD.replace("Sample", "Simple");
+    let mut log = String::new();
+    for (heading, text) in [
+        (BOARD, "filed"),
+        (edited.as_str(), "corrected"),
+        (BOARD, "restored"),
+    ] {
+        log.push_str(&note(text));
+        crate::write_file(root.join(REL), format!("{heading}{log}")).unwrap();
+        spill(&root);
+    }
+
+    let mut others = LoggedPaths::new();
+    let entry = note("a note from a second seat");
+    for i in 0..64 {
+        let id = format!("demo-{i:04x}");
+        let rel = format!("Software/demo/issues/{id}.org");
+        let path = root.join(&rel);
+        let heading = BOARD.replace("demo-f00d", &id);
+        crate::write_file(&path, format!("{heading}{entry}")).unwrap();
+        others.insert(rel, (path, vec![(id, "noted".to_owned())]));
+    }
+    queue_pending(&root, &others, "other", unix_now()).unwrap();
+
+    flush_for_sync(&root).unwrap();
+    let saved = git(&root, &["show", &format!("HEAD:{REL}")]);
+    assert_eq!(saved, format!("{BOARD}{log}"));
+    let other = "HEAD:Software/demo/issues/demo-003f.org";
+    assert_eq!(
+        git(&root, &["show", other]),
+        format!("{}{entry}", BOARD.replace("f00d", "003f"))
+    );
+    let paths = git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert_eq!(paths.lines().filter(|p| p.ends_with(".org")).count(), 65);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+    assert!(verify(&root, None).unwrap().ok);
+}
+
 #[test]
 fn large_batch_verifies_the_first_receipt_and_replays_it_once() {
     let _env = crate::test_env_lock();
@@ -645,4 +696,87 @@ fn interrupted_child_writer_replays_the_receipt_once_on_append() {
     let verbs: BTreeSet<_> = entries.iter().map(|e| e.meta["verbs"].as_str()).collect();
     assert_eq!(verbs, BTreeSet::from(["finished", "noted"]));
     assert!(verify(&root, None).unwrap().ok);
+}
+
+#[test]
+fn a_failed_background_check_stays_visible_until_the_entries_are_committed() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let issue = root.join(REL);
+    let saved = format!("{BOARD}%% log 5\nfirst\n");
+    crate::write_file(&issue, &saved).unwrap();
+    spill(&root);
+    crate::write_file(&issue, BOARD).unwrap();
+    let opts = FlushOptions {
+        background: true,
+        push: false,
+        ..FlushOptions::default()
+    };
+    let err = flush_tracker_log(&root, opts).unwrap_err();
+    assert!(format!("{err:#}").contains("stale ticket"), "{err:#}");
+    let (row, ok) = doctor_note(&root).unwrap();
+    assert!(!ok && row.contains("stale ticket"), "{row}");
+    assert!(render_status(&status(&root).unwrap()).contains("stale ticket"));
+    let seal = FlushOptions {
+        no_git: true,
+        ..opts
+    };
+    flush_tracker_log(&root, seal).unwrap();
+    assert!(!doctor_note(&root).unwrap().1);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.contains(REL));
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "1");
+
+    crate::write_file(&issue, &saved).unwrap();
+    flush_tracker_log(&root, opts).unwrap();
+    assert!(doctor_note(&root).unwrap().1);
+    assert!(status(&root).unwrap().last_flush_error.is_none());
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), saved);
+    assert!(try_read_state(&root).unwrap().unflushed_paths.is_empty());
+}
+
+#[test]
+fn confirmation_reads_the_commit_even_when_the_next_note_is_on_disk() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fixture(dir.path());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "tester@example.invalid"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["add", REL]);
+    git(&root, &["commit", "-q", "-m", "fixture"]);
+    let issue = root.join(REL);
+    let first = format!("{BOARD}%% log 5\nfirst\n");
+    crate::write_file(&issue, &first).unwrap();
+    spill(&root);
+    let seal = FlushOptions {
+        no_git: true,
+        push: false,
+        ..FlushOptions::default()
+    };
+    flush_tracker_log(&root, seal).unwrap();
+    let ops = try_read_state(&root).unwrap().unflushed_ops;
+    let store = PackStore::open_read(root.join(TRACKER_PACK_FILE)).unwrap();
+    let saved = ledger::Ledgers::capture(&store, &ops).unwrap();
+    drop(store);
+    saved.check(&root).unwrap();
+    let refused = saved.confirm(&root).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("lacks tracker record"),
+        "{refused:#}"
+    );
+
+    git(&root, &["commit", "-q", "-m", "first", "--", REL]);
+    let second = format!("{first}%% log 6\nsecond\n");
+    crate::write_file(&issue, &second).unwrap();
+    spill(&root);
+    saved.confirm(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), first);
+    flush_for_sync(&root).unwrap();
+    assert_eq!(git(&root, &["show", &format!("HEAD:{REL}")]), second);
 }

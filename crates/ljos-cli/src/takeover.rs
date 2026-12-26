@@ -82,7 +82,24 @@ pub(crate) fn stale_for(node: &str) -> Option<u64> {
         return None;
     }
     let card = crate::tracker_show_json(node).ok()?;
-    quiet_secs(&card, now_secs()).filter(|quiet| *quiet >= lease)
+    expired(&card, lease)
+}
+
+fn expired(card: &Value, lease: u64) -> Option<u64> {
+    quiet_secs(card, now_secs()).filter(|quiet| lease != 0 && *quiet >= lease)
+}
+
+/// Check the same card the shared server refused. Only a quiet peer
+/// without a live local hold warrants an invitation to take over.
+pub(crate) fn quiet_peer(node: &str, assignee: &str, seat: &str, card: &Value) -> Option<u64> {
+    if crate::holder_parts(crate::unscoped_holder(assignee, node)).0 != seat {
+        return None;
+    }
+    let quiet = expired(card, crate::lease_secs())?;
+    let actor = crate::work_id(&crate::occupancy_scope(assignee, node));
+    crate::live_other_hold_on_ticket(node, &actor, assignee)
+        .is_none()
+        .then_some(quiet)
 }
 
 /// The refusal a plain `ljos claim` prints for a holder judged stale. One
@@ -104,9 +121,9 @@ fn refused(detail: String) -> anyhow::Error {
 
 /// Take `node` over from a holder that looks gone, as `assignee`.
 ///
-/// A ticket nobody else has, or one this seat already has, is claimed the
-/// ordinary way. Another seat's claim is taken only when the holder is
-/// stale (see the module text). The checks all come before the first
+/// A ticket nobody else has, or one this caller already has, is claimed
+/// the ordinary way. A different conversation on the same seat must pass
+/// the same checks as any other holder. The checks precede the first
 /// write, so a refusal changes nothing.
 ///
 /// # Errors
@@ -123,10 +140,13 @@ pub fn claim_takeover(node: &str, assignee: &str) -> Result<String> {
     let Some(held) = crate::tracker_open_holder(node) else {
         return plain_claim(node, assignee);
     };
-    if crate::same_claimed_seat(&held, assignee, node) {
+    let (old, seat) = seat_of_holder(&held, node);
+    let caller = crate::unscoped_holder(assignee, node);
+    let peer = seat == crate::holder_parts(caller).0
+        && crate::bookkeep::caller_holder(&old) != crate::bookkeep::caller_holder(caller);
+    if !peer && crate::same_claimed_seat(&held, assignee, node) {
         return plain_claim(node, assignee);
     }
-    let (old, seat) = seat_of_holder(&held, node);
     let actor = crate::work_id(&crate::occupancy_scope(assignee, node));
     if let Some((_, live)) = crate::live_other_hold_on_ticket(node, &actor, assignee) {
         return Err(refused(format!(

@@ -661,13 +661,18 @@ fn empty_state() -> TrackerLogState {
 }
 
 fn try_read_state(root: &Path) -> std::io::Result<TrackerLogState> {
+    Ok(read_stored_state(root)?.unwrap_or_else(empty_state))
+}
+
+fn read_stored_state(root: &Path) -> std::io::Result<Option<TrackerLogState>> {
     let path = root.join(TRACKER_STATE_FILE);
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_state()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     serde_json::from_slice(&bytes)
+        .map(Some)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
@@ -1248,11 +1253,35 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
         });
     };
 
+    // The background caller has no reader for stderr. Record failures
+    // while the flush lock is held, after releasing the pack and Git locks.
+    let result = flush_locked(&root, opts);
+    if let Err(err) = &result {
+        if let Err(save) = remember_flush_error(&root, err) {
+            return result.context(format!("cannot record the flush failure: {save:#}"));
+        }
+    }
+    result
+}
+
+fn remember_flush_error(root: &Path, err: &anyhow::Error) -> Result<()> {
+    let _lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)?;
+    // The first receipt can fail before it creates any state. An error
+    // report must not make that receipt look as if it has been replayed.
+    let Some(mut state) = read_stored_state(root)? else {
+        return Ok(());
+    };
+    state.last_flush_error = Some(format!("{err:#}"));
+    write_state(root, &state)?;
+    Ok(())
+}
+
+fn flush_locked(root: &Path, opts: FlushOptions) -> Result<FlushReport> {
     let pack_path = root.join(TRACKER_PACK_FILE);
     let Some(pack_lock) = FileLock::acquire(&root.join(TRACKER_PACK_LOCK), opts.background)
         .with_context(|| format!("lock {}", root.join(TRACKER_PACK_LOCK).display()))?
     else {
-        let state = read_state(&root);
+        let state = read_state(root);
         return Ok(FlushReport {
             root: root.display().to_string(),
             skipped: true,
@@ -1268,24 +1297,24 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             message: "tracker log: pending writes are waiting on the pack lock".to_string(),
         });
     };
-    pack_writer::check(&root, &pack_lock)?;
+    pack_writer::check(root, &pack_lock)?;
     // Take the snapshot under the same guard as pending replay, so a
     // concurrent append cannot change the pack between the two operations.
-    if pending_waiting(&root) {
-        let store = pack_writer::open(&root, &pack_lock)?;
+    if pending_waiting(root) {
+        let store = pack_writer::open(root, &pack_lock)?;
         let mut sidecar = open_sidecar_recovering_stale_lock(&store)
             .map_err(|err| anyhow!("open sidecar: {err}"))?;
-        let drained = drain_pending(&root, &store, &mut sidecar)
+        let drained = drain_pending(root, &store, &mut sidecar)
             .map_err(|err| anyhow!("drain pending sidecar writes: {err}"))?;
         let size = sidecar.size();
         let root_hex = rfc9162::hex(&sidecar.root());
         drop(sidecar);
         drop(store);
-        remember_writes(&root, &drained.ops, size, &root_hex)
+        remember_writes(root, &drained.ops, size, &root_hex)
             .context("persist drained tracker writes")?;
         acknowledge_pending(drained.files).context("acknowledge drained tracker writes")?;
     }
-    let snapshot_state = try_read_state(&root).context("read tracker state for flush")?;
+    let snapshot_state = try_read_state(root).context("read tracker state for flush")?;
     if !pack_path.is_file() && snapshot_state.unflushed_paths.is_empty() && !opts.force {
         return Ok(FlushReport {
             root: root.display().to_string(),
@@ -1326,10 +1355,10 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     }
 
     // Seal the RFC 9162 sidecar and sign a C2SP checkpoint note.
-    let store = pack_writer::open(&root, &pack_lock)?;
+    let store = pack_writer::open(root, &pack_lock)?;
     let mut sidecar =
         open_sidecar_recovering_stale_lock(&store).map_err(|err| anyhow!("open sidecar: {err}"))?;
-    let (signer, origin) = load_or_create_checkpoint_signer(&root)?;
+    let (signer, origin) = load_or_create_checkpoint_signer(root)?;
     let verifier_text = signer.verifier().to_text();
     let (checkpoint_size, checkpoint_root_hex, checkpoint_origin) = if sidecar.size() > 0 {
         if opts.compact {
@@ -1351,7 +1380,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     };
     drop(sidecar);
 
-    let in_git = is_git_checkout(&root);
+    let in_git = is_git_checkout(root);
     let git_active = !opts.no_git && in_git;
     let ledgers = if git_active {
         ledger::Ledgers::capture(&store, &snapshot_ops)?
@@ -1389,12 +1418,12 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     let mut flush_error: Option<String> = None;
 
     if git_active && !snapshot_paths.is_empty() {
-        let lock = tracker_commit_lock(&root);
-        ledgers.check(&root)?;
+        let lock = tracker_commit_lock(root);
+        ledgers.check(root)?;
         let mut live_paths: Vec<String> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
         for rel in &snapshot_paths {
-            if unmarked_issues_path(&root, rel) {
+            if unmarked_issues_path(root, rel) {
                 continue;
             }
             if root.join(rel).exists() {
@@ -1404,7 +1433,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             }
         }
         // One `git ls-files` for every deleted path, not one process each.
-        let tracked = tracked_in_git(&root, &missing);
+        let tracked = tracked_in_git(root, &missing);
         for rel in missing {
             if tracked.contains(&rel) {
                 live_paths.push(rel);
@@ -1423,10 +1452,10 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
                 &verifier_text,
             );
             let refs: Vec<&str> = live_paths.iter().map(String::as_str).collect();
-            match commit_paths(&root, &refs, &message) {
+            match commit_paths(root, &refs, &message) {
                 PathCommit::Made => {
                     committed_paths_count = live_paths.len();
-                    git_commit = git_ok_stdout(&root, &["rev-parse", "--short", "HEAD"])
+                    git_commit = git_ok_stdout(root, &["rev-parse", "--short", "HEAD"])
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
                 }
@@ -1442,12 +1471,12 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             }
         }
         if flush_error.is_none() {
-            ledgers.confirm(&root)?;
+            ledgers.confirm(root)?;
         }
         drop(lock);
 
         if flush_error.is_none() && opts.push {
-            pushed = try_safe_push(&root, &mut flush_error);
+            pushed = try_safe_push(root, &mut flush_error);
         }
     }
 
@@ -1456,7 +1485,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     let now = unix_now();
     let state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
         .context("lock tracker state for flush")?;
-    let mut state = try_read_state(&root).context("read tracker state for reconciliation")?;
+    let mut state = try_read_state(root).context("read tracker state for reconciliation")?;
     state.version = 1;
     state.last_log_size = state.last_log_size.max(checkpoint_size);
     if state.last_log_size == checkpoint_size {
@@ -1466,7 +1495,10 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     state.last_checkpoint_root = checkpoint_root_hex.clone();
     state.last_checkpoint_origin = checkpoint_origin.clone();
     state.last_checkpoint_verifier = Some(verifier_text.clone());
-    state.last_flush_error = flush_error.clone();
+    // A checkpoint alone cannot clear the reason the Git batch failed.
+    if git_active || !in_git {
+        state.last_flush_error = flush_error.clone();
+    }
 
     // Clear pending writes only when a git commit settled them or the tracker
     // has no git checkout (`--no-git` inside a git checkout seals a checkpoint
@@ -1503,7 +1535,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
             }
         }
     }
-    write_state(&root, &state).context("persist tracker flush state")?;
+    write_state(root, &state).context("persist tracker flush state")?;
     drop(state_lock);
 
     let short_root = &checkpoint_root_hex[..8.min(checkpoint_root_hex.len())];
