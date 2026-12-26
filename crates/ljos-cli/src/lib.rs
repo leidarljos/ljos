@@ -10057,17 +10057,62 @@ fn hook_events_of(h: &Harness) -> Vec<String> {
     }
 }
 
+fn hook_word_path(program: &str) -> Option<String> {
+    let words = shell_words(program);
+    let [path] = words.as_slice() else {
+        return None;
+    };
+    (path.starts_with('/') && path.ends_with("/ljos")).then(|| path.clone())
+}
+
+fn seat_hook_program(command: &str) -> Option<String> {
+    let program = command.strip_suffix(" hook")?;
+    if program == "ljos" {
+        return Some(program.to_string());
+    }
+    let path = hook_word_path(program)?;
+    (tools::sh_word(&path) == program).then_some(path)
+}
+
 fn is_seat_hook(h: &Value) -> bool {
+    h["command"].as_str().and_then(seat_hook_program).is_some()
+}
+
+/// The `ljos` a seat hook runs, in any form an onboard has written: bare
+/// `ljos`, one shell word, or an older unquoted absolute path that may
+/// hold spaces.
+fn repairable_seat_hook_path(command: &str) -> Option<String> {
+    let program = command.strip_suffix(" hook")?;
+    if program == "ljos" || (program.starts_with('/') && program.ends_with("/ljos")) {
+        return Some(program.to_string());
+    }
+    hook_word_path(program)
+}
+
+fn is_repairable_seat_hook(h: &Value) -> bool {
     h["command"]
         .as_str()
-        .is_some_and(|c| c.contains("ljos") && c.ends_with(" hook"))
+        .and_then(repairable_seat_hook_path)
+        .is_some()
+}
+
+fn repaired_seat_hook_command(command: &str, wanted: &str) -> Option<String> {
+    if command == wanted {
+        return None;
+    }
+    let path = repairable_seat_hook_path(command)?;
+    if path == "ljos" {
+        return Some(wanted.to_string());
+    }
+    let fixed = format!("{} hook", tools::sh_word(&path));
+    (fixed != command).then_some(fixed)
 }
 
 /// The command the runner's hook runs.
 fn hook_command() -> String {
     which::which("ljos").map_or_else(
         |_| "ljos hook".to_string(),
-        |p| format!("{} hook", p.display()),
+        |p| format!("{} hook", tools::sh_word(&p.display().to_string())),
     )
 }
 
@@ -10137,6 +10182,7 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
     let mut removed = Vec::new();
     let mut opened = Vec::new();
     let mut widened = Vec::new();
+    let mut repaired = Vec::new();
     for event in events {
         let groups = hooks
             .entry(event.clone())
@@ -10151,6 +10197,17 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
         let mut freed = false;
         let mut grew = false;
         for group in groups.iter_mut() {
+            if let Some(hooks) = group["hooks"].as_array_mut() {
+                for hook in hooks {
+                    if let Some(fixed) = hook["command"]
+                        .as_str()
+                        .and_then(|old| repaired_seat_hook_command(old, &command))
+                    {
+                        hook["command"] = fixed.into();
+                        repaired.push(event.clone());
+                    }
+                }
+            }
             let seat = group["hooks"]
                 .as_array()
                 .is_some_and(|hs| hs.iter().any(is_seat_hook));
@@ -10215,19 +10272,27 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
-        let before = groups.len();
-        groups.retain(|g| {
-            !g["hooks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(is_seat_hook)
+        let mut changed = false;
+        groups.retain_mut(|group| {
+            let Some(entries) = group["hooks"].as_array_mut() else {
+                return true;
+            };
+            let before = entries.len();
+            entries.retain(|entry| !is_repairable_seat_hook(entry));
+            let removed_owned = entries.len() != before;
+            changed |= removed_owned;
+            !removed_owned || !entries.is_empty()
         });
-        if groups.len() != before {
+        if changed {
             removed.push(event.clone());
         }
     }
-    if added.is_empty() && removed.is_empty() && opened.is_empty() && widened.is_empty() {
+    if added.is_empty()
+        && removed.is_empty()
+        && opened.is_empty()
+        && widened.is_empty()
+        && repaired.is_empty()
+    {
         return Step {
             what,
             detail: format!(
@@ -10255,6 +10320,12 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
     if !widened.is_empty() {
         change.push(format!("widen its matcher on {}", widened.join(", ")));
         done.push(format!("widened the matcher on {}", widened.join(", ")));
+    }
+    repaired.sort();
+    repaired.dedup();
+    if !repaired.is_empty() {
+        change.push(format!("repair its command on {}", repaired.join(", ")));
+        done.push(format!("repaired the command on {}", repaired.join(", ")));
     }
     let change = change.join(" and ");
     let done = done.join(" and ");
@@ -10617,6 +10688,7 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
     let command = hook_command();
     let mut added = Vec::new();
     let mut opened: Vec<&str> = Vec::new();
+    let mut repaired: Vec<&str> = Vec::new();
     for (event, timeout) in CURSOR_HOOK_EVENTS {
         if claude_has_seat && !CURSOR_ONLY_EVENTS.contains(event) {
             continue;
@@ -10627,6 +10699,19 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
         let Some(entries) = entries.as_array_mut() else {
             continue;
         };
+        let mut repaired_here = false;
+        for entry in entries.iter_mut() {
+            if let Some(fixed) = entry["command"]
+                .as_str()
+                .and_then(|old| repaired_seat_hook_command(old, &command))
+            {
+                entry["command"] = fixed.into();
+                repaired_here = true;
+            }
+        }
+        if repaired_here {
+            repaired.push(*event);
+        }
         if let Some(seat) = entries.iter_mut().find(|e| is_seat_hook(e)) {
             // A `failClosed` an earlier onboard wrote makes the editor harness refuse
             // the call when the hook is missing or fails.
@@ -10641,7 +10726,7 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
         entries.push(serde_json::json!({"command": command, "timeout": timeout}));
         added.push(*event);
     }
-    if added.is_empty() && opened.is_empty() {
+    if added.is_empty() && opened.is_empty() && repaired.is_empty() {
         return Step {
             what,
             detail: format!("{} carries the seat's hook", file.display()),
@@ -10657,6 +10742,10 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
     if !opened.is_empty() {
         change.push(format!("drop failClosed on {}", opened.join(", ")));
         done.push(format!("dropped failClosed on {}", opened.join(", ")));
+    }
+    if !repaired.is_empty() {
+        change.push(format!("repair the command on {}", repaired.join(", ")));
+        done.push(format!("repaired the command on {}", repaired.join(", ")));
     }
     if dry {
         return Step {
@@ -95517,6 +95606,256 @@ Body.\n",
         assert_eq!(session_end(None), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hook_command_quotes_an_ljos_path_with_spaces() {
+        let _env = crate::test_env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my bin");
+        let ljos = bin.join("ljos");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&ljos, "#!/bin/sh\nexit 0\n").unwrap();
+        let _path = crate::set_path(&bin);
+        let command = hook_command();
+        assert_eq!(
+            command,
+            format!(
+                "{} hook",
+                crate::tools::sh_word(&ljos.display().to_string())
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reonboard_repairs_unquoted_hook_paths_for_json_runners() {
+        let _env = crate::test_env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my bin");
+        let ljos = bin.join("ljos");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&ljos, "#!/bin/sh\nexit 0\n").unwrap();
+        let _path = crate::set_path(&bin);
+        let wanted = format!(
+            "{} hook",
+            crate::tools::sh_word(&ljos.display().to_string())
+        );
+        for runner in ["claude", "cursor", "codex"] {
+            let file = dir.path().join(format!("{runner}.json"));
+            let old = format!("{} hook", ljos.display());
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let step = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(step.detail.contains("repaired the command"), "{step:?}");
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], wanted,
+                "{runner}"
+            );
+            let again = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(
+                again.detail.contains("carries the memory hook"),
+                "{runner}: {again:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reonboard_quotes_shell_metacharacters_in_an_owned_hook_path() {
+        let _env_read = crate::test_env_read_lock();
+        for program in [
+            "/opt/ljos$(echo)/bin/ljos",
+            "/opt/ljos`echo`/bin/ljos",
+            "/opt/ljos'quote/bin/ljos",
+            "/opt/ljos\"quote/bin/ljos",
+        ] {
+            let old = format!("{program} hook");
+            let fixed = repaired_seat_hook_command(&old, "ljos hook")
+                .unwrap_or_else(|| panic!("shell metacharacters stayed unquoted: {old}"));
+            assert_eq!(fixed, format!("{} hook", tools::sh_word(program)));
+        }
+    }
+
+    #[test]
+    fn reonboard_requotes_noncanonical_owned_hook_words() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        let path = "/opt/ljos$(echo)/bin/ljos";
+        let wanted = format!("{} hook", tools::sh_word(path));
+        for (name, old) in [
+            ("double", format!("\"{path}\" hook")),
+            ("breakout", "'/opt/ljos'$(echo)'/bin/ljos' hook".to_string()),
+        ] {
+            let file = dir.path().join(format!("{name}.json"));
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let step = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(step.detail.contains("repaired the command"), "{step:?}");
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], wanted,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reonboard_leaves_prefixed_wrapped_and_working_absolute_hooks() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        for (name, old, groups) in [
+            ("seat-prefix", "LJOS_SEAT=reviewer ljos hook", 5),
+            ("env-prefix", "env LJOS_SEAT=reviewer ljos hook", 5),
+            ("wrapper", "/opt/ljos-wrapper.sh hook", 5),
+            ("quoted-absolute", "'/opt/My Tools/ljos' hook", 4),
+            ("absolute", "/opt/ljos/bin/ljos hook", 4),
+        ] {
+            let file = dir.path().join(format!("{name}.json"));
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            hook_step(&file, &["PreToolUse".to_string()], false);
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], old,
+                "{name}"
+            );
+            assert_eq!(
+                value["hooks"]["PreToolUse"].as_array().unwrap().len(),
+                groups,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_an_unrequested_hook_keeps_its_foreign_group_entries() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "/opt/ljos/bin/ljos hook",
+                                "timeout": 20
+                            },
+                            {
+                                "type": "command",
+                                "command": "/usr/bin/true",
+                                "foreignExtra": "keep"
+                            }
+                        ]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = hook_step(&file, &["PreToolUse".to_string()], false);
+        assert!(step.ok, "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let groups = value["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{value}");
+        assert_eq!(
+            groups[0]["hooks"],
+            serde_json::json!([{
+                "type": "command",
+                "command": "/usr/bin/true",
+                "foreignExtra": "keep"
+            }])
+        );
+    }
+
+    #[test]
+    fn removing_an_unrequested_hook_drops_an_unquoted_spaced_path() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let old = "/opt/My Tools/ljos hook";
+        let foreign = serde_json::json!({"type": "command", "command": "/usr/bin/true"});
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        },
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {"type": "command", "command": old, "timeout": 20},
+                                foreign.clone()
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = hook_step(&file, &["PreToolUse".to_string()], false);
+        assert!(step.detail.contains("dropped from PostToolUse"), "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"]["PostToolUse"],
+            serde_json::json!([{"matcher": "Bash", "hooks": [foreign]}]),
+            "{value}"
+        );
+    }
+
     /// The memory hook merges into a runner's hooks file once per event and
     /// is not added twice.
     #[test]
@@ -110793,6 +111132,43 @@ lesson, due yesterday, seat ada
         )]
         std::fs::write(&dropped_file, serde_json::to_string(&dropped).unwrap()).unwrap();
         assert!(!super::cursor_hooks_satisfy(&dropped_file, &claude));
+    }
+
+    #[test]
+    fn cursor_reonboard_repairs_an_expanding_hook_command_in_place() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cursor/hooks.json");
+        let claude = dir.path().join("claude/settings.json");
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        let program = "/opt/ljos$(echo)/bin/ljos";
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "hooks": {
+                    "beforeShellExecution": [{
+                        "command": format!("{program} hook"),
+                        "timeout": 20
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = cursor_hook_step(&file, &claude, false);
+        assert!(step.detail.contains("repaired"), "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let entries = value["hooks"]["beforeShellExecution"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{value}");
+        assert_eq!(
+            entries[0]["command"],
+            format!("{} hook", tools::sh_word(program))
+        );
     }
 
     /// A seat hook an earlier onboard wrote with `failClosed` loses it,
