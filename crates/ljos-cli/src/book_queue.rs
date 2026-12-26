@@ -13,7 +13,6 @@
 
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -204,24 +203,6 @@ fn open_lock(path: &Path) -> Option<std::fs::File> {
         .ok();
 }
 
-fn flock(file: &std::fs::File, wait: bool) -> bool {
-    let how = if wait {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_EX | libc::LOCK_NB
-    };
-    loop {
-        // SAFETY: flock on a descriptor `file` owns; the lock goes with it.
-        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
-            return true;
-        }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return false;
-    }
-}
-
 /// Start `ljos hook --drain` unless one runs. A drainer that runs looks
 /// at the spool again before it exits, so a job queued meanwhile is not
 /// left behind.
@@ -231,12 +212,12 @@ fn kick() {
     if cfg!(test) {
         return;
     }
-    let Some(lock) = open_lock(&drain_lock_path()) else {
+    let Some(file) = open_lock(&drain_lock_path()) else {
         return;
     };
-    if !flock(&lock, false) {
+    let Some(lock) = crate::row_file::LockedFile::lock(file, false) else {
         return;
-    }
+    };
     drop(lock);
     let Some(exe) = ljos_exe() else {
         return;
@@ -347,12 +328,12 @@ pub fn drain(wait: bool) -> i32 {
         return 1;
     }
     loop {
-        let Some(lock) = open_lock(&drain_lock_path()) else {
+        let Some(file) = open_lock(&drain_lock_path()) else {
             return 1;
         };
-        if !flock(&lock, wait) {
+        let Some(lock) = crate::row_file::LockedFile::lock(file, wait) else {
             return 0;
-        }
+        };
         let drained = drain_held();
         drop(lock);
         if !drained {
@@ -655,5 +636,132 @@ mod tests {
         );
         assert_eq!(head_now(&wt).as_deref(), Some(sha.as_str()), "worktree");
         assert_eq!(head_now(Path::new("/")), None);
+    }
+
+    /// A child forked while the drain lock is held inherits its open file
+    /// description. Unlocking before close clears the lock on that
+    /// description, so the next non-blocking lock succeeds while the child
+    /// is still alive.
+    #[test]
+    fn a_forked_child_does_not_keep_the_drain_lock() {
+        use std::os::unix::io::AsRawFd as _;
+
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookq.lock");
+        let file = open_lock(&path).unwrap();
+        let lock_fd = file.as_raw_fd();
+        // SAFETY: `libc::stat` is a plain C struct; `fstat` fills it for the
+        // open lock descriptor.
+        let mut target: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(lock_fd, &mut target) }, 0);
+        let lock = crate::row_file::LockedFile::lock(file, true).unwrap();
+        let mut ready = [0; 2];
+        let mut done = [0; 2];
+        // SAFETY: each array holds the two descriptors `pipe` fills.
+        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0, "ready pipe");
+        assert_eq!(unsafe { libc::pipe(done.as_mut_ptr()) }, 0, "done pipe");
+
+        struct Reap {
+            child: libc::pid_t,
+            fds: [libc::c_int; 4],
+        }
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                // SAFETY: these descriptors and child pid belong to this test.
+                unsafe {
+                    for fd in &mut self.fds {
+                        if *fd >= 0 {
+                            libc::close(*fd);
+                            *fd = -1;
+                        }
+                    }
+                    if self.child > 0 {
+                        libc::kill(self.child, libc::SIGKILL);
+                        while libc::waitpid(self.child, std::ptr::null_mut(), 0) < 0
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                        }
+                        self.child = 0;
+                    }
+                }
+            }
+        }
+
+        let mut reap = Reap {
+            child: 0,
+            fds: [ready[0], ready[1], done[0], done[1]],
+        };
+        let limit = crate::open_file_scan_limit(0);
+        // SAFETY: after fork the child calls only async-signal-safe
+        // functions and `_exit`, keeping its pipe ends and the inherited
+        // lock descriptor while closing every other descriptor so no
+        // sibling test's lock stays held.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                for fd in 3..limit {
+                    if fd == lock_fd || fd == ready[1] || fd == done[0] {
+                        continue;
+                    }
+                    libc::close(fd);
+                }
+                let mut st: libc::stat = std::mem::zeroed();
+                let kept = u8::from(
+                    libc::fstat(lock_fd, &mut st) == 0
+                        && st.st_dev == target.st_dev
+                        && st.st_ino == target.st_ino,
+                );
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the child signals its parent on a pipe"
+                )]
+                while libc::write(ready[1], (&raw const kept).cast(), 1) < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
+                libc::close(ready[1]);
+                let mut byte = 0u8;
+                while libc::read(done[0], (&raw mut byte).cast(), 1) < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
+                libc::_exit(0);
+            }
+        }
+        reap.child = pid;
+        // SAFETY: parent closes the child's pipe ends.
+        unsafe {
+            libc::close(ready[1]);
+            libc::close(done[0]);
+        }
+        reap.fds[1] = -1;
+        reap.fds[2] = -1;
+        let mut kept = 0u8;
+        let n = loop {
+            // SAFETY: `ready[0]` is open and `kept` holds one byte.
+            let n = unsafe { libc::read(ready[0], (&raw mut kept).cast(), 1) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break n;
+        };
+        assert_eq!(n, 1, "child did not report readiness");
+        assert_eq!(kept, 1, "child did not inherit the drain lock descriptor");
+        let busy = open_lock(&path).unwrap();
+        assert!(
+            crate::row_file::LockedFile::lock(busy, false).is_none(),
+            "drain lock must be busy while held"
+        );
+        drop(lock);
+        let again = open_lock(&path).unwrap();
+        let second = crate::row_file::LockedFile::lock(again, false);
+        assert!(
+            second.is_some(),
+            "unlock must free the drain lock while the child still holds the descriptor"
+        );
+        drop(second);
+        drop(reap);
     }
 }

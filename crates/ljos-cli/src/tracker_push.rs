@@ -1007,7 +1007,7 @@ fn vault_snap(dir: &Path) -> Result<Option<VaultSnap>, String> {
     let stash_before = rev_hash(dir, "refs/stash");
     let out = git(dir, &["stash", "create"]);
     if output_stalled(&out) || !out.status.success() {
-        return Err(first_line(&output_text(&out)));
+        return Err(stash_create_failed(dir, &out));
     }
     let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if commit.is_empty() {
@@ -1018,6 +1018,29 @@ fn vault_snap(dir: &Path) -> Result<Option<VaultSnap>, String> {
         paths,
         stash_before,
     }))
+}
+
+/// Git 2.43 `stash create` exits 1 and prints nothing when it cannot
+/// refresh the index, as it does while `index.lock` exists.
+fn stash_create_failed(dir: &Path, out: &Output) -> String {
+    let said = output_text(out);
+    if !said.trim().is_empty() {
+        return first_line(&said);
+    }
+    let lock = git(dir, &["rev-parse", "--git-path", "index.lock"]);
+    let lock = String::from_utf8_lossy(&lock.stdout).trim().to_string();
+    if lock.is_empty() {
+        return "git stash create failed and said nothing".to_string();
+    }
+    let lock = dir.join(lock);
+    if lock.exists() {
+        return format!(
+            "git stash create failed while {} exists. \
+             Another git process may be running; remove that file once none is",
+            lock.display()
+        );
+    }
+    "git stash create failed and said nothing".to_string()
 }
 
 /// `git diff` on this git has no `--pathspec-from-file`. One
