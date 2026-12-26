@@ -25,6 +25,7 @@ fn git(dir: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("/usr/bin/git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -65,6 +66,7 @@ fn head(dir: &Path) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("/usr/bin/git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
@@ -353,6 +355,7 @@ fn run_ljos(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
         .env("HOME", &hab.home)
         .env("XDG_CONFIG_HOME", hab.home.join(".config"))
@@ -705,6 +708,7 @@ else:
         let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -990,6 +994,7 @@ fn packsetd(hab: &Habitat) -> (ljos_test_boot::Packsetd, Vec<(&'static str, Stri
     started
         .command()
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &hab.home)
         .env("PACKSET_AUTH", "off");

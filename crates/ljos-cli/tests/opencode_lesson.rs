@@ -21,6 +21,7 @@ fn git(dir: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -121,6 +122,7 @@ fn opencode_lesson_writes_succeed_through_cli_and_mcp() {
         .args(["onboard", "--harness", "opencode"])
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("USER", "probe")
@@ -157,6 +159,7 @@ fn opencode_lesson_writes_succeed_through_cli_and_mcp() {
         .arg("hook")
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("USER", "probe")
@@ -214,6 +217,7 @@ fn opencode_lesson_writes_succeed_through_cli_and_mcp() {
         ])
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("USER", "probe")
@@ -253,6 +257,7 @@ fn opencode_lesson_writes_succeed_through_cli_and_mcp() {
     mcp_cmd
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("USER", "probe")

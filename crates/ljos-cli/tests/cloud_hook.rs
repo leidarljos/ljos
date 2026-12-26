@@ -84,6 +84,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -253,6 +254,7 @@ fn has_ref(origin: &Path, name: &str) -> bool {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(origin)
         .args(["show-ref"])
@@ -271,6 +273,7 @@ fn hooks_paths(dir: &Path, scope: Option<&str>) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .arg("config")

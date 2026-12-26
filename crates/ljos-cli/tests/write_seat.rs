@@ -68,6 +68,7 @@ impl Bench {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -841,6 +842,7 @@ fn git_tracker(b: &Bench) {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(&b.tracker)
             .args(args)

@@ -19,6 +19,7 @@ fn git(tracker: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(args)
         .current_dir(tracker)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -135,6 +136,7 @@ fn release_naming_only_mcp_leaves_the_tracker_file() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

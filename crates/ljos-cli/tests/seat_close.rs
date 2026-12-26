@@ -226,6 +226,7 @@ impl World {
                 reason = "starts a program outside git hook code"
             )]
             let out = Command::new("git")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .arg("-C")
                 .arg(&tracker)
                 .args(args)
@@ -317,6 +318,7 @@ impl World {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -398,6 +400,7 @@ fn runner_cmd(w: &World, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &w.path)
         .env("HOME", &w.home)
         .env("XDG_CONFIG_HOME", w.home.join(".config"))
@@ -1321,6 +1324,7 @@ fn mcp_finish_close_succeeds_with_evidence_and_refuses_without() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &w.path)
         .env("HOME", &w.home)
         .env("XDG_CONFIG_HOME", w.home.join(".config"))

@@ -445,6 +445,26 @@ fn wear_call(job: &Job) {
     }
 }
 
+/// The ceilings the hook call carried, plus [`crate::git_ceilings`].
+/// Set after the call's environment, so a captured value cannot drop
+/// the build tree out of the ceiling.
+fn batch_ceiling(head: &Job) -> std::ffi::OsString {
+    let carried = head
+        .env
+        .iter()
+        .find(|(key, _)| key == "GIT_CEILING_DIRECTORIES")
+        .map(|(_, value)| value.as_str());
+    let mut roots: Vec<PathBuf> = carried
+        .map(|value| std::env::split_paths(value).collect())
+        .unwrap_or_default();
+    for root in std::env::split_paths(&crate::git_ceilings()) {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    std::env::join_paths(roots).unwrap_or_else(|_| crate::git_ceilings())
+}
+
 /// Apply `batch` in a child that has the first job's environment and
 /// directory, as the hook call had them. `false` when no child could
 /// start, which the book log names.
@@ -469,6 +489,7 @@ fn run_batch(head: &Job, batch: &[PathBuf]) -> bool {
         .env_clear()
         .env("TMPDIR", std::env::temp_dir())
         .envs(head.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("GIT_CEILING_DIRECTORIES", batch_ceiling(head))
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

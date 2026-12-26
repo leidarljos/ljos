@@ -62,6 +62,7 @@ impl Seat {
             reason = "starts a program outside git hook code"
         )]
         let init = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["init", "-q"])
             .current_dir(home.path().join("work"))
             .output()
@@ -226,6 +227,7 @@ impl Seat {
             reason = "starts a program outside git hook code"
         )]
         let init = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["init", "-q"])
             .current_dir(&repo)
             .output()

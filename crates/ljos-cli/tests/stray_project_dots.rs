@@ -35,6 +35,7 @@ fn git(dir: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args([
@@ -133,6 +134,7 @@ impl Place {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.product)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env(
                 "PATH",
                 format!(

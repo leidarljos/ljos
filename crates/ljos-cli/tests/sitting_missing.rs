@@ -52,6 +52,7 @@ fn a_sitting_on_a_missing_issue_names_it_and_writes_nothing() {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(&product)
             .args(args)
@@ -104,6 +105,7 @@ fn a_sitting_on_a_missing_issue_names_it_and_writes_nothing() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .current_dir(&product)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -209,6 +211,7 @@ impl Probe {
                 reason = "starts a program outside git hook code"
             )]
             let out = Command::new("git")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .arg("-C")
                 .arg(&product)
                 .args(args)
@@ -278,6 +281,7 @@ impl Probe {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.product)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))

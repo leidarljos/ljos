@@ -125,6 +125,7 @@ impl Seat {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -265,6 +266,7 @@ fn a_scratch_checkout_without_a_project_names_p() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -286,6 +288,7 @@ fn fresh_checkout(seat: &Seat) -> std::path::PathBuf {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -560,6 +563,7 @@ fn a_scratch_checkout_uses_ljos_project_when_set() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)
@@ -585,6 +589,7 @@ fn scratch(seat: &Seat) -> std::path::PathBuf {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("init")
         .arg("-q")
         .current_dir(&checkout)

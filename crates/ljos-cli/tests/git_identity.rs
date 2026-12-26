@@ -65,6 +65,7 @@ impl Seat {
             reason = "starts a program outside git hook code"
         )]
         let init = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["init", "-q"])
             .current_dir(seat.tracker())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -105,6 +106,7 @@ impl Seat {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.current_dir(self.home())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path)
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))

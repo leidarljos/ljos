@@ -100,6 +100,7 @@ impl Board {
         cmd.args(args)
             .current_dir(self.dir.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -3128,6 +3129,7 @@ fn the_start_lock_follows_the_tracker_git_dir_not_an_exported_one() {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(&args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("GIT_DIR")

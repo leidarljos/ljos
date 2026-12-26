@@ -81,6 +81,7 @@ impl World {
         std::fs::create_dir_all(&runtime).unwrap();
         let mut cmd = ljos_cli::program(bin).unwrap();
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -542,6 +543,7 @@ fn a_home_that_was_never_onboarded_names_ljos_onboard() {
     std::fs::create_dir_all(home.join("run")).unwrap();
     let mut cmd = ljos_cli::program(env!("CARGO_BIN_EXE_ljos")).unwrap();
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
         .env("XDG_RUNTIME_DIR", home.join("run"))

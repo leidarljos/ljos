@@ -103,6 +103,7 @@ fn uninstall(home: &Path, args: &[&str]) -> Output {
         .arg(script())
         .args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("XDG_RUNTIME_DIR", home.join("run"))
@@ -118,8 +119,10 @@ fn hooks_path(home: &Path) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["config", "--global", "--get", "core.hooksPath"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
@@ -293,6 +296,7 @@ fn the_script_hands_over_to_a_ljos_that_knows_uninstall() {
         .arg(script())
         .arg("--dry-run")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("XDG_RUNTIME_DIR", home.join("run"))

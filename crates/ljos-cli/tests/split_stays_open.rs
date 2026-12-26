@@ -15,10 +15,12 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         reason = "starts a program outside git hook code"
     )]
     return Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
         .output()
@@ -234,6 +236,7 @@ else:
             .args(["consensus", &self.id, "--json"])
             .current_dir(&self.bin)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path)
             .env("HOME", &self.home)
             .env("XDG_DATA_HOME", self.home.join(".local/share"))

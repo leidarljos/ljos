@@ -76,6 +76,7 @@ fn finish_after_a_claim_stall_is_not_an_unclaimed_success() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -223,6 +224,7 @@ fn finish_close_refuses_when_the_decision_vote_stalls() {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(&tracker)
             .args(args)
@@ -272,6 +274,7 @@ fn finish_close_refuses_when_the_decision_vote_stalls() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .current_dir(root.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

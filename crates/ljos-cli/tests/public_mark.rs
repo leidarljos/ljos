@@ -561,6 +561,7 @@ fn agent_writes_mark_a_private_repeat_public() {
         Command::new(std::env::current_exe().expect("test bin"))
             .args(["agent_public_repeat_child", "--exact", "--test-threads=1"])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", home)
             .env("TMPDIR", home.join("tmp"))

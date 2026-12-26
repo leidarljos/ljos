@@ -5737,6 +5737,7 @@ body b
         started
             .command()
             .env_clear()
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .env("PATH", "/usr/bin:/bin")
             .env("PACKSET_AUTH", "off");
         let daemon = started.spawn();

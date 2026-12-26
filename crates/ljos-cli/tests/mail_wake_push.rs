@@ -82,6 +82,7 @@ fn git(cfg: &Path, dir: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -106,6 +107,7 @@ fn git_at(cfg: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(args)
         .env("GIT_CONFIG_GLOBAL", cfg)
         .env("GIT_CONFIG_SYSTEM", cfg)
@@ -337,6 +339,7 @@ fn apply_env(
     origin: &Path,
 ) {
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .current_dir(home)
         .env("HOME", home)
         .env("PATH", path)
@@ -462,6 +465,7 @@ fn open_log(world: &World, host: &str) -> String {
         reason = "starts a program outside git hook code"
     )]
     let listed = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("--git-dir")
         .arg(&world.origin)
         .args([
@@ -486,6 +490,7 @@ fn open_log(world: &World, host: &str) -> String {
         reason = "starts a program outside git hook code"
     )]
     let show = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("--git-dir")
         .arg(&world.origin)
         .args(["show", &spec])
@@ -738,6 +743,7 @@ fn a_refused_push_still_wakes_and_is_logged() {
         reason = "starts a program outside git hook code"
     )]
     let remote = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("--git-dir")
         .arg(&world.origin)
         .args(["cat-file", "-e", "HEAD:.ljos/atoms/sender.jsonl.age"])

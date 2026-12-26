@@ -53,6 +53,7 @@ fn hab(name: &str) -> Hab {
         reason = "starts a program outside git hook code"
     )]
     let git = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q", "-b", "main"])
         .current_dir(&hab.repo)
         .status()
@@ -69,6 +70,7 @@ fn hook(hab: &Hab, queue: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.arg("hook")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &hab.home)
         .env("XDG_CONFIG_HOME", hab.home.join(".config"))

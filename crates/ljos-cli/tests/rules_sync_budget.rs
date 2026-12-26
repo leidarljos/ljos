@@ -61,6 +61,7 @@ fn git(cwd: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let status = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
         .arg("-C")
@@ -101,6 +102,7 @@ fn tracker(h: &Hab, delay: &str) -> PathBuf {
         reason = "starts a program outside git hook code"
     )]
     let status = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q", "--bare", "-b", "main"])
         .arg(&bare)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -113,6 +115,7 @@ fn tracker(h: &Hab, delay: &str) -> PathBuf {
         reason = "starts a program outside git hook code"
     )]
     let status = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["clone", "-q"])
         .arg(&bare)
         .arg(&other)
@@ -140,6 +143,7 @@ fn tracker(h: &Hab, delay: &str) -> PathBuf {
         reason = "starts a program outside git hook code"
     )]
     let status = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["clone", "-q"])
         .arg(&bare)
         .arg(&tracker)
@@ -178,6 +182,7 @@ fn hook(h: &Hab, tracker: &Path, pack: Option<String>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.arg("hook")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env(
             "PATH",
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),

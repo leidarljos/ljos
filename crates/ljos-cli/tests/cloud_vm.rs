@@ -77,6 +77,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -413,6 +414,7 @@ fn cloud_up_reruns_from_the_installed_ljos_with_a_release_dir() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(&seat)
         .args(["init", "-q"])
@@ -439,6 +441,7 @@ fn cloud_up_reruns_from_the_installed_ljos_with_a_release_dir() {
             .args(["cloud", "up"])
             .current_dir(&seat)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("GIT_CONFIG_GLOBAL", &gitconfig)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", &home)
@@ -1149,6 +1152,7 @@ fn ljos_seat(home: &Path) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.arg("seat")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", "/usr/bin:/bin")
@@ -1448,6 +1452,7 @@ fn a_tracker_token_stays_private_and_answers_for_the_clone() {
         reason = "starts a program outside git hook code"
     )]
     let mut fill = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(&tracker)
         .args(["credential", "fill"])
@@ -1475,6 +1480,7 @@ fn a_tracker_token_stays_private_and_answers_for_the_clone() {
         reason = "starts a program outside git hook code"
     )]
     let mut fill = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(&tracker)
         .args(["credential", "fill"])
@@ -1974,6 +1980,7 @@ fn cloud_up_writes_the_absolute_server_whatever_path_it_found() {
         )]
         let client = Command::new(&command)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", format!("{}:/usr/bin:/bin", stale.display()))
             .env("HOME", root.path().join("elsewhere"))
             .output()
@@ -2125,6 +2132,7 @@ fn assert_path_before_guard(rc: &str, guard: &str) {
         .arg("-c")
         .arg(". \"$HOME/.bashrc\"; command -v ljos-mcp")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", &home)
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -5435,6 +5443,7 @@ fn pin_at(repo: &Path, seat: &str, unix: &str) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(repo)
         .args(["commit", "-q", "-m", &format!("pin {seat}")])

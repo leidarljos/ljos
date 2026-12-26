@@ -89,6 +89,7 @@ impl Board {
         return Command::new(program)
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_env())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -138,6 +139,7 @@ impl Board {
         return Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(["reopen", id])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_env())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -169,10 +171,12 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         reason = "starts a program outside git hook code"
     )]
     return Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -284,6 +288,7 @@ fn a_reopen_under_a_runner_succeeds_with_quoted_yes() -> Result<(), String> {
             "other",
         ])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path_env())
         .env("HOME", &b.home)
         .env("XDG_CONFIG_HOME", b.home.join(".config"))
@@ -320,6 +325,7 @@ fn a_reopen_under_a_runner_succeeds_with_quoted_yes() -> Result<(), String> {
             "saddle",
         ])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path_env())
         .env("HOME", &b.home)
         .env("XDG_CONFIG_HOME", b.home.join(".config"))

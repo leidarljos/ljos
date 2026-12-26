@@ -72,6 +72,7 @@ impl Board {
             reason = "starts a program outside git hook code"
         )]
         let mut cmd = Command::new("git");
+        cmd.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
         cmd.arg("-C").arg(&self.root).args(args);
         cmd.env("GIT_CONFIG_GLOBAL", &self.gitconfig);
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
@@ -114,6 +115,7 @@ impl Board {
             .args(args)
             .current_dir(&self.root)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
@@ -170,6 +172,7 @@ fn a_commit_mode_note_prints_no_tracker_or_sync_line() {
         reason = "starts a program outside git hook code"
     )]
     let log = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(&board.root)
         .args(["log", "-1", "--format=%s"])

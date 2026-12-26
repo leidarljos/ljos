@@ -40,6 +40,7 @@ fn run(root: &Path, args: &[&str], hud_bin: &Path, argv_log: Option<&Path>) -> O
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join(".config"))

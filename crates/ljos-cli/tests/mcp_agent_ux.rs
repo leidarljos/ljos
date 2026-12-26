@@ -28,6 +28,7 @@ impl Session {
         )]
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"));
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path().join(".config"))
@@ -907,6 +908,7 @@ fn consensus_reports_the_cli_protected_decision_for_the_requested_checkout() {
         reason = "initializes the empty fixture checkout"
     )]
     let mut git = Command::new("git");
+    git.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
     assert!(git
         .current_dir(&repo)
         .args(["init", "-q"])
@@ -936,6 +938,7 @@ esac
         reason = "sets the release ticket in the fixture checkout"
     )]
     let binding = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .current_dir(&repo)
         .args(["config", "--local", "ljos.releaseTicket", "probe-2"])
         .status()
@@ -960,6 +963,7 @@ esac
         )]
         let cli = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -1049,6 +1053,7 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
         ),
     ] {
         assert!(Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .current_dir(dir)
             .args(args)
             .status()
@@ -1061,6 +1066,7 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
         &["commit", "-qm", "init roster"][..],
     ] {
         assert!(Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .current_dir(&tracker)
             .args(args)
             .status()
@@ -1084,6 +1090,7 @@ esac
     std::fs::create_dir_all(&home).unwrap();
     let grant = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

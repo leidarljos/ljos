@@ -474,7 +474,8 @@ impl Reader {
             reason = "starts a program outside git hook code"
         )]
         let mut cmd = Command::new(&self.bin);
-        cmd.env_clear();
+        cmd.env_clear()
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings());
         for key in ["PATH", "HOME", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);

@@ -99,6 +99,7 @@ impl Seat {
             reason = "starts a program outside git hook code"
         )]
         let init = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["init", "-q"])
             .current_dir(&repo)
             .output()
@@ -123,6 +124,7 @@ impl Seat {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -236,6 +238,7 @@ impl Seat {
                 reason = "starts a program outside git hook code"
             )]
             let out = Command::new("git")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .args(args)
                 .current_dir(&self.repo)
                 .output()
@@ -252,6 +255,7 @@ impl Seat {
             reason = "starts a program outside git hook code"
         )]
         let head = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["rev-parse", "HEAD"])
             .current_dir(&self.repo)
             .output()
@@ -507,6 +511,7 @@ fn git_ok(repo: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(args)
         .current_dir(repo)
         .output()
@@ -614,6 +619,7 @@ fn a_solo_seat_clears_policy_and_the_git_hook() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q"])
         .current_dir(&tracker)
         .output()
@@ -656,6 +662,7 @@ fn two_unslotted_seats_clear_a_protected_push() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q"])
         .current_dir(&tracker)
         .output()
@@ -847,6 +854,7 @@ fn a_stalled_tracker_refuses_a_protected_push_and_passes_another() {
         reason = "starts a program outside git hook code"
     )]
     let init = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q"])
         .current_dir(&tracker)
         .output()

@@ -194,6 +194,7 @@ impl Scratch {
             reason = "starts a program outside git hook code"
         )]
         return Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["-c", "core.hooksPath=/dev/null"])
             .args([
                 "-c",
@@ -206,6 +207,7 @@ impl Scratch {
             .arg(cwd)
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_var(&self.path("bin")))
             .env("HOME", self.path("home"))
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
@@ -316,6 +318,7 @@ impl Scratch {
         cmd.args(args)
             .current_dir(&home)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_var(&self.path("bin")))
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))

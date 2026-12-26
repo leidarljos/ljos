@@ -56,9 +56,11 @@ fn session(program: &str, args: &[&str]) -> (String, String, Duration) {
         reason = "starts a program outside git hook code"
     )]
     let git = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q"])
         .current_dir(&work)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -84,6 +86,7 @@ fn session(program: &str, args: &[&str]) -> (String, String, Duration) {
     let mut child = Command::new(program)
         .args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("TMPDIR", &home)

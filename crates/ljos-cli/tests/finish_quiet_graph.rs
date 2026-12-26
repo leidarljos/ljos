@@ -66,6 +66,7 @@ fn a_quiet_graph_finish_over_mcp_keeps_the_local_claim() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -215,6 +216,7 @@ fn a_quiet_graph_finish_with_outcome_keeps_the_local_claim() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -357,6 +359,7 @@ fn git(cwd: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -485,7 +488,8 @@ fn seat_env(dir: &Path, tracker: &Path, home: &Path) -> Vec<(String, String)> {
 }
 
 fn apply_env(cmd: &mut Command, env: &[(String, String)]) {
-    cmd.env_clear();
+    cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -749,6 +753,7 @@ fn head_of(tracker: &Path) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "HEAD"])
@@ -1041,6 +1046,7 @@ fn assert_tracker_idle(tracker: &Path) {
         reason = "starts a program outside git hook code"
     )]
     let git_dir = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -1061,6 +1067,7 @@ fn assert_tracker_idle(tracker: &Path) {
         reason = "starts a program outside git hook code"
     )]
     let head = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(tracker)
         .args(["symbolic-ref", "--short", "HEAD"])
@@ -1363,6 +1370,7 @@ fn a_quiet_graph_finish_for_the_same_seat_hands_the_heading_back() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["finish", "demo-uqy6"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -1465,6 +1473,7 @@ fn quiet_cli_finish_pending(
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["finish", "demo-uqy6"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

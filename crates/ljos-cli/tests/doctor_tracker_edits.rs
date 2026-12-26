@@ -12,6 +12,7 @@ fn git(dir: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -62,6 +63,7 @@ fn doctor_warns_on_uncommitted_issue_edits_in_the_tracker() {
         let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .arg("doctor")
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))

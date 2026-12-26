@@ -11,6 +11,7 @@ fn tracker(seats: &str) -> tempfile::TempDir {
             reason = "starts a program outside git hook code"
         )]
         let out = std::process::Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(dir.path())
             .args(args)

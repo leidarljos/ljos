@@ -60,6 +60,7 @@ impl Board {
             reason = "starts a program outside git hook code"
         )]
         let initialized = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(&root)
             .args(["init", "-q", "-b", "main"])
@@ -164,6 +165,7 @@ esac
             .args(["sitting", &self.issue, "--verbose"])
             .current_dir(self._dir.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self._dir.path().display()),

@@ -83,6 +83,7 @@ impl Case {
             reason = "starts a program outside git hook code"
         )]
         let init = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()
@@ -99,6 +100,7 @@ impl Case {
                 reason = "starts a program outside git hook code"
             )]
             let out = Command::new("git")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .args(["config", key, value])
                 .current_dir(&repo)
                 .output()
@@ -110,6 +112,7 @@ impl Case {
             reason = "starts a program outside git hook code"
         )]
         let made = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["commit", "-q", "--allow-empty", "-m", "seed"])
             .current_dir(&repo)
             .output()
@@ -124,6 +127,7 @@ impl Case {
             reason = "starts a program outside git hook code"
         )]
         let head = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["rev-parse", "HEAD"])
             .current_dir(&repo)
             .output()

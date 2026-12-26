@@ -1553,6 +1553,7 @@ mod tests {
             reason = "starts a program outside git hook code"
         )]
         let init = std::process::Command::new("git")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["init", "-q"])
             .current_dir(dir.path())
             .status()

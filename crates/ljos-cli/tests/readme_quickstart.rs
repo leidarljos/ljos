@@ -332,6 +332,7 @@ impl Seat {
             .arg(&script)
             .current_dir(&self.work)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .envs(&self.env)
             .stdin(Stdio::null())
             .output()
@@ -353,7 +354,8 @@ impl Seat {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(line);
         cmd.current_dir(&self.work);
-        cmd.env_clear();
+        cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
         cmd.envs(&self.env);
         cmd.stdin(Stdio::null());
         term.attach_output(&mut cmd);
@@ -493,8 +495,10 @@ fn git_value(seat: &Seat, key: &str) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["config", "--global", "--get", key])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .envs(&seat.env)
         .stdin(Stdio::null())
         .output()

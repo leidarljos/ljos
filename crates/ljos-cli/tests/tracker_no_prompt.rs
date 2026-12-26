@@ -139,6 +139,7 @@ impl Board {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -160,6 +161,7 @@ impl Board {
     fn env(&self, cmd: &mut Command, root: &Path) {
         let home = self.root.join("home");
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -370,6 +372,7 @@ fn saves_and_later_syncs(board: &Board, unreachable: &str) {
         reason = "starts a program outside git hook code"
     )]
     let remote = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("--git-dir")
         .arg(&board.reachable)
         .args(["show", "main:Software/probe/issues.org"])

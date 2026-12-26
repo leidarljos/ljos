@@ -46,6 +46,7 @@ fn git(cwd: &Path, args: &[&str]) {
         reason = "starts a program outside git hook code"
     )]
     let status = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -151,6 +152,7 @@ fn a_recipient_age_refuses_is_named_on_a_large_log() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .arg("sync")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env(
             "PATH",
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),

@@ -22,6 +22,7 @@ fn git(dir: &Path, args: &[&str], date: Option<&str>) -> String {
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = Command::new("git");
+    cmd.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
     cmd.arg("-C")
         .arg(dir)
         .args(["-c", "commit.gpgsign=false"])
@@ -160,6 +161,7 @@ impl Tracker {
             .args(["record", "check", "--tracker"])
             .arg(&self.root)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
             .env("PACKSET_URL", "off")

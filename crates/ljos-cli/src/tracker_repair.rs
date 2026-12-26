@@ -243,6 +243,7 @@ mod tests {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -310,6 +311,7 @@ mod tests {
             reason = "starts a program outside git hook code"
         )]
         let out = Command::new("git")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .arg("-C")
             .arg(root)
             .args(["symbolic-ref", "HEAD"])

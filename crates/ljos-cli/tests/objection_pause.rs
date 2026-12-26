@@ -87,6 +87,7 @@ impl Tracker {
             reason = "starts a program outside git hook code"
         )]
         let _ = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .arg("-C")
             .arg(&root)
             .args(["init", "-q"])

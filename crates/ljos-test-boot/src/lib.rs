@@ -6,9 +6,14 @@
 
 mod closed_port;
 mod packsetd;
+mod scratch;
 
 pub use closed_port::ClosedPort;
 pub use packsetd::{reap_listener, Builder, Packsetd};
+pub use scratch::{
+    checkout, checkout_seats, fresh_dir, git, git_at, git_ceiling, home_seats, no_login_git_config,
+    GIT_CEILING,
+};
 
 use std::ffi::c_char;
 
@@ -264,6 +269,33 @@ static LJOS_TEST_SESSION: unsafe extern "C" fn() = SESSION;
 
 extern "C" {
     fn ljos_test_canon_tmpdir_keep();
+    fn ljos_test_boot_home() -> *const c_char;
+}
+
+/// `HOME` as this process had it before `main`, symlinks resolved.
+/// `None` when it was unset or empty.
+#[must_use]
+pub fn boot_home() -> Option<&'static std::path::Path> {
+    static HOME: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        // SAFETY: the pointer is null or names a NUL-terminated buffer the
+        // constructor filled before main and nothing writes again.
+        let ptr = unsafe { ljos_test_boot_home() };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: as above.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+        #[cfg(unix)]
+        let home = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+        };
+        #[cfg(not(unix))]
+        let home = std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+        Some(home)
+    })
+    .as_deref()
 }
 
 /// Address of the temp-dir setup. Referencing it keeps that object,
@@ -277,6 +309,15 @@ static LJOS_TEST_CANON_TMP: unsafe extern "C" fn() = CANON_TMP;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_later_home_does_not_move_boot_home() {
+        let _env = super::env_lock();
+        let before = super::boot_home().map(std::path::Path::to_path_buf);
+        // SAFETY: env_lock restores HOME when this test returns.
+        unsafe { std::env::set_var("HOME", "/tmp/ljos-not-the-boot-home") };
+        assert_eq!(super::boot_home().map(std::path::Path::to_path_buf), before);
+    }
+
     #[test]
     fn this_process_left_the_host_cgroup() {
         let text = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();

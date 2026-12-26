@@ -74676,19 +74676,77 @@ pub(crate) fn strip_guard_bin(cmd: &mut std::process::Command) {
     }
 }
 
+/// The ceilings this process inherited, plus the build tree ljos runs
+/// from: the cargo target directory above the executable, as
+/// [`build_target`] finds it, and the `crates/target` beside it. A
+/// directory there whose `.git` is missing is not a repository, so git
+/// does not walk up into the checkout that built ljos. An installed ljos
+/// has no target directory above it and adds none.
+pub(crate) fn git_ceilings() -> std::ffi::OsString {
+    static BUILD: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let build = BUILD.get_or_init(|| {
+        let Some(exe) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::canonicalize(exe).ok())
+        else {
+            return Vec::new();
+        };
+        let named = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let Some(target) = build_target(&exe, named) else {
+            return Vec::new();
+        };
+        let mut found = vec![target.clone()];
+        if let Some(checkout) = target.parent() {
+            let crates = checkout.join("crates/target");
+            found.push(std::fs::canonicalize(&crates).unwrap_or(crates));
+        }
+        found
+    });
+    let mut roots: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    for root in build {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    std::env::join_paths(&roots).unwrap_or_default()
+}
+
+/// The cargo target directory `exe` was built into: `named` (the
+/// `CARGO_TARGET_DIR` cargo was given) when `exe` sits under it, else the
+/// nearest ancestor cargo marked with `CACHEDIR.TAG` or
+/// `.rustc_info.json`. A target directory may have any name, so the name
+/// `target` alone proves nothing. `None` outside any target directory.
+pub(crate) fn build_target(exe: &Path, named: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(named) = named.filter(|dir| dir.is_absolute()) {
+        let named = std::fs::canonicalize(&named).unwrap_or(named);
+        if exe.starts_with(&named) {
+            return Some(named);
+        }
+    }
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("CACHEDIR.TAG").is_file() || dir.join(".rustc_info.json").is_file())
+        .map(Path::to_path_buf)
+}
+
 /// A git child with the guard directory off its search list, which never
 /// waits on a terminal for a credential.
 ///
-/// `core.fsmonitor` and `maintenance.auto` are off, and stdin is closed.
-/// On macOS the fsmonitor daemon keeps the child's pipe open after git
-/// has finished, so a commit or rev-parse never returns. A later `-c`
-/// still wins.
+/// `GIT_CEILING_DIRECTORIES` includes [`git_ceilings`], so a directory
+/// under the build tree whose `.git` is missing does not walk into the
+/// checkout. `core.fsmonitor` and `maintenance.auto` are off, and stdin
+/// is closed. On macOS the fsmonitor daemon keeps the child's pipe open
+/// after git has finished, so a commit or rev-parse never returns. A
+/// later `-c` still wins.
 pub(crate) fn git_cmd() -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_CEILING_DIRECTORIES", git_ceilings());
     cmd.args(git_args::for_a_mapped_owner());
     cmd.args(["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"]);
     strip_guard_bin(&mut cmd);
@@ -74710,6 +74768,10 @@ mod git_cmd_flags {
         };
         assert!(has("core.fsmonitor=false"), "{args:?}");
         assert!(has("maintenance.auto=false"), "{args:?}");
+        let ceiling = cmd
+            .get_envs()
+            .any(|(key, value)| key == "GIT_CEILING_DIRECTORIES" && value.is_some());
+        assert!(ceiling, "git_cmd sets the checkout ceiling");
     }
 }
 
@@ -75309,6 +75371,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let mut git = std::process::Command::new(dir.path().join(places[0]).join("git"));
+            git.env("GIT_CEILING_DIRECTORIES", crate::git_ceilings());
             git.args(["push", "--force"])
                 .env("PATH", path.unwrap())
                 .env("LJOS_GUARD", "on")
@@ -75487,6 +75550,7 @@ mod tests {
             .args(["-f", "dummy"])
             .current_dir(dir.path())
             .env_clear()
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .env("HOME", &pw)
             .env("TMPDIR", &pw)
             .env(
@@ -75787,6 +75851,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new(&self.real_git)
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .arg("-C")
                 .arg(self.repo())
                 .args(args)
@@ -75814,6 +75879,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new(root.join("guard-bin/git"))
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .args(args)
                 .current_dir(self.repo())
                 .env("HOME", root.join("home"))
@@ -79170,6 +79236,7 @@ mod tests {
             reason = "starts a program outside git hook code"
         )]
         let out = std::process::Command::new("git")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["init", "-q", "-b", "main"])
             .current_dir(repo)
             .output()
@@ -87518,6 +87585,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("git")
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -87591,6 +87659,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("git")
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -99844,6 +99913,7 @@ Body.\n",
                     env.display()
                 ))
                 .env_clear()
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .output()
                 .unwrap();
@@ -99864,6 +99934,7 @@ Body.\n",
                     env.display()
                 ))
                 .env_clear()
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .output()
                 .unwrap();
@@ -124595,6 +124666,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -124773,6 +124845,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let checked = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["check", bag.to_str().unwrap()])
             .output()
             .unwrap_or_else(|e| panic!("deedar check: {e}"));
@@ -124870,6 +124943,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -124971,6 +125045,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let exported = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["export", "--into", side.to_str().unwrap(), &base_id])
             .output()
             .unwrap_or_else(|e| panic!("deedar export: {e}"));
@@ -124985,6 +125060,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported_base = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["import", "--allow-unsigned-head", side.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -125056,6 +125132,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["import", "--allow-unsigned-head", bag.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -125086,6 +125163,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let current = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["current", &id1])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -125182,6 +125260,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -125293,6 +125372,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let opened = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["host"])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -125311,6 +125391,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported_base = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["import", side.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -125413,6 +125494,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["import", bag.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -125444,6 +125526,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let current = std::process::Command::new("deedar")
+            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
             .args(["current", &id1])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())

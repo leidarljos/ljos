@@ -12,6 +12,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("/usr/bin/git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -66,6 +67,7 @@ fn ljos(root: &Path, repo: &Path, args: &[&str]) -> Output {
     cmd.args(args)
         .current_dir(repo)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

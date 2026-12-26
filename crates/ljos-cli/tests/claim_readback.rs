@@ -113,6 +113,7 @@ impl Board {
             .args(args)
             .current_dir(self.dir.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.dir.path().display()),

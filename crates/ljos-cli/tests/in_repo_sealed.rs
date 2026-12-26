@@ -78,6 +78,7 @@ impl Env {
             reason = "runs git in isolated test repository"
         )]
         let out = Command::new("git")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(args)
             .current_dir(&self.repo)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
@@ -106,6 +107,7 @@ impl Env {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))

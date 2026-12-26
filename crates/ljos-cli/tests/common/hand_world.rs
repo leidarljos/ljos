@@ -107,6 +107,7 @@ impl World {
             .args(args)
             .current_dir(&self.root)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", self.home.path())
             .env("TMPDIR", self.home.path().join("tmp"))
@@ -244,6 +245,7 @@ fn git_init(root: &Path) {
         reason = "starts a program outside git hook code"
     )]
     let out = Command::new("git")
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .args(["init", "-q"])
         .current_dir(root)
         .env("GIT_AUTHOR_NAME", "Rohit Goswami")
