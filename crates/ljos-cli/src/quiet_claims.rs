@@ -341,7 +341,7 @@ fn yes_command(days: Option<i64>) -> String {
 fn threshold_of(verb: &str, days: Option<i64>) -> Result<i64> {
     match days {
         Some(days) if days >= 0 => Ok(days),
-        Some(_) => bail!("{verb}: --days wants a number of days, 0 or more"),
+        Some(days) => bail!("{verb}: --days takes a number from 0 up, not {days}."),
         None => Ok(stale_days_from_env()),
     }
 }
@@ -496,11 +496,14 @@ pub fn parse_older_than(raw: &str) -> Result<u64> {
         anyhow::anyhow!("release: --older-than wants a duration such as 900, 15m, 6h or 2d")
     })?;
     let secs = match unit {
-        "" | "s" => n,
-        "m" => n.saturating_mul(60),
-        "h" => n.saturating_mul(3600),
-        "d" => n.saturating_mul(86_400),
+        "" | "s" => Some(n),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3_600),
+        "d" => n.checked_mul(86_400),
         _ => bail!("release: --older-than wants a duration such as 900, 15m, 6h or 2d"),
+    };
+    let Some(secs) = secs.filter(|secs| i64::try_from(*secs).is_ok()) else {
+        bail!("{}", crate::public_text::older_than_unfit_line(raw));
     };
     if secs == 0 {
         bail!("release: --older-than wants a duration longer than 0");
@@ -894,6 +897,20 @@ mod duration_tests {
         assert!(parse_older_than("0").is_err());
         assert!(parse_older_than("6x").is_err());
         assert!(parse_older_than("h").is_err());
+    }
+
+    #[test]
+    fn a_huge_older_than_does_not_fit_in_a_timestamp() {
+        let _env_read = crate::test_env_read_lock();
+        let err = parse_older_than("18446744073709551615h")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not fit in a timestamp"), "{err}");
+        assert!(
+            !err.contains("18446744073709551615"),
+            "a long span is not repeated: {err}"
+        );
+        assert!(parse_older_than("18446744073709551615s").is_err());
     }
 
     #[test]
