@@ -69,6 +69,7 @@ impl Seat {
         };
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("TMPDIR", &self.open)
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
