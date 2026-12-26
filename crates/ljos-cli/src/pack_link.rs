@@ -41,7 +41,7 @@ impl Clone for PacksetClient {
 }
 
 /// One answer. `trusted` means the token was on this answer, after the
-/// proof held.
+/// proof held. A caller reads that from the answer it holds.
 #[derive(Debug, Clone)]
 pub(crate) struct Answer {
     pub status: u16,
@@ -105,22 +105,6 @@ struct Slot {
     /// The proof held on `stream` and the stream is still the one it held on.
     proven: bool,
     token_tag: u64,
-}
-
-thread_local! {
-    /// Whether the last answer this thread read from each address carried
-    /// the token. The socket is shared by every thread of the process; who
-    /// a thread's answer came from is not. Another thread's refused probe
-    /// on the same writer, between this thread's search and its reading of
-    /// the origins, would otherwise make that search read as unproven.
-    static CARRIED: std::cell::RefCell<HashMap<SocketAddr, bool>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-fn note_carried(addr: SocketAddr, carried: bool) {
-    CARRIED.with(|by_addr| {
-        by_addr.borrow_mut().insert(addr, carried);
-    });
 }
 
 const MAX_IDLE_SLOTS_PER_ADDR: usize = 8;
@@ -1950,17 +1934,6 @@ impl PacksetClient {
         load_token().is_some() && !foreign(&self.base)
     }
 
-    /// Whether the last answer this thread read from this writer carried
-    /// the token. A closed socket does not keep this for the next call:
-    /// that call proves again.
-    #[must_use]
-    pub(crate) fn carried(&self) -> bool {
-        let Some(addr) = self.addr else {
-            return false;
-        };
-        CARRIED.with(|by_addr| by_addr.borrow().get(&addr).copied().unwrap_or(false))
-    }
-
     pub fn workspace(&self) -> String {
         if let Some(workspace) = &self.workspace {
             return workspace.clone();
@@ -2204,7 +2177,6 @@ impl PacksetClient {
                     Gate::Bare => None,
                     Gate::Send => call.token,
                     Gate::Busy(raw) => {
-                        note_carried(addr, false);
                         live.proven = false;
                         return Ok(Answer {
                             status: raw.status,
@@ -2223,7 +2195,6 @@ impl PacksetClient {
                     Err(err) => {
                         live.proven = false;
                         invalidate_proof(addr);
-                        note_carried(addr, false);
                         return Err(AttemptErr {
                             err: Error::Io(err),
                             bytes_sent: false,
@@ -2251,7 +2222,6 @@ impl PacksetClient {
                     live.stream = None;
                     live.proven = false;
                     invalidate_proof(addr);
-                    note_carried(addr, false);
                     if stale {
                         revived = true;
                         continue;
@@ -2272,7 +2242,6 @@ impl PacksetClient {
             if trusted && matches!(raw.status, 401 | 403) {
                 invalidate_proof(addr);
             }
-            note_carried(addr, trusted);
             if trusted && live.stream.is_some() {
                 live.proven = true;
             } else if live.stream.is_none() {
@@ -2665,6 +2634,21 @@ impl PacksetClient {
         lens: Option<&str>,
         mode: Option<&str>,
     ) -> Result<Value, Error> {
+        Ok(self
+            .activate_fetched_mode(workspace, q, limit, fire, lens, mode)?
+            .0)
+    }
+
+    /// [`Self::activate_as_mode`], and whether the token was on the answer.
+    pub(crate) fn activate_fetched_mode(
+        &self,
+        workspace: &str,
+        q: &str,
+        limit: u32,
+        fire: bool,
+        lens: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<(Value, bool), Error> {
         let limit = limit.to_string();
         let fire = if fire { "1" } else { "0" };
         let mut query = vec![
@@ -2686,7 +2670,8 @@ impl PacksetClient {
             None,
             super::SEARCH_PACK_BUDGET,
         )?;
-        self.json_ok("/v1/activate", answer)
+        let trusted = answer.trusted;
+        Ok((self.json_ok("/v1/activate", answer)?, trusted))
     }
 
     pub fn hubs(&self, workspace: &str, limit: usize) -> Result<Value, Error> {
@@ -3735,7 +3720,6 @@ mod tests {
             .roundtrip("GET", "/v1/search", &[], None, true, timeout)
             .unwrap();
         assert!(mine.trusted, "the proof did not hold: {}", mine.status);
-        assert!(client.carried());
         let base = client.base().to_string();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -3744,13 +3728,9 @@ mod tests {
                     .roundtrip("GET", "/v1/atoms/row", &[], None, false, timeout)
                     .unwrap();
                 assert_eq!(bare.status, 401);
-                assert!(!other.carried());
+                assert!(!bare.trusted);
             });
         });
-        assert!(
-            client.carried(),
-            "a refused read on another thread made this thread's answer unproven"
-        );
     }
 
     /// `CommandDeadline::enter` with `Duration::MAX` returns.

@@ -10922,7 +10922,9 @@ fn run_command() -> Result<()> {
                         }
                     }
                 }
-                Some(c) => {
+                Some(raw) => {
+                    let choice = ljos_cli::ballot_choice(&raw);
+                    ljos_cli::choice_is_storable(&raw, &choice)?;
                     let who = ljos_cli::ballot_voter_on(&issue, as_persona.as_deref())?;
                     let cast = ljos_cli::hook_timed("vote_claim", || {
                         ljos_cli::panel_gate::claim_session_ballot(&issue, &who)
@@ -10936,7 +10938,7 @@ fn run_command() -> Result<()> {
                         "vote".to_string(),
                         issue.clone(),
                         "--for".into(),
-                        c,
+                        choice,
                         "--used".into(),
                         used.to_string(),
                     ];
