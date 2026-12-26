@@ -2694,7 +2694,7 @@ fn rv_mcp_box(home: &Box_) -> String {
     #[expect(clippy::disallowed_methods, reason = "writes a file that is not a git hook")] std::fs::write(
         org_dir.join("issues.org"),
         format!(
-            "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n* TODO [#C] the merge\n:PROPERTIES:\n:ID:         {ISSUE}\n:CREATED:    [2026-10-25 Sun]\n:END:\n"
+            "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n* TODO [#C] the merge\n:PROPERTIES:\n:ID:         {ISSUE}\n:CREATED:    [2026-10-25 Sun]\n:END:\n\n* TODO [#C] the second change\n:PROPERTIES:\n:ID:         {Z_TICKET}\n:CREATED:    [2026-10-25 Sun]\n:END:\n"
         ),
     )
     .unwrap();
@@ -2734,12 +2734,14 @@ fn rv_mcp_box(home: &Box_) -> String {
         &format!(
             "#!/usr/bin/env python3\nimport json, os, pathlib, sys\n\
              card = pathlib.Path({card_path:?})\n\
+             ticket = {Z_TICKET:?} if {Z_TICKET:?} in sys.argv[2:] else {ISSUE:?}\n\
+             if ticket == {Z_TICKET:?}:\n\tcard = card.with_suffix('.second')\n\
              cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n\
              if cmd == '--version':\n\tprint('vissue 99.0.0')\n\
              elif cmd == 'vote':\n\tprint('--used --confidence')\n\
              elif cmd == 'identity':\n\tprint('vissue 99.0.0\\nroot=' + os.environ.get('VISSUE_ROOT','') + '\\nprefix=Software')\n\
-             elif cmd == 'claim':\n\tby = os.environ.get('VISSUE_AGENT', '')\n\tcard.write_text(json.dumps({{'id': {ISSUE:?}, 'state': 'STARTED', 'claimed_by': by}}))\n\tprint('claimed')\n\
-             elif cmd == 'show':\n\tprint(card.read_text() if card.exists() else json.dumps({{'id': {ISSUE:?}, 'title': 'the merge', 'state': 'TODO'}}))\n\
+             elif cmd == 'claim':\n\tby = os.environ.get('VISSUE_AGENT', '')\n\tcard.write_text(json.dumps({{'id': ticket, 'state': 'STARTED', 'claimed_by': by}}))\n\tprint('claimed')\n\
+             elif cmd == 'show':\n\tprint(card.read_text() if card.exists() else json.dumps({{'id': ticket, 'title': 'the merge', 'state': 'TODO'}}))\n\
              elif cmd == 'claims':\n\tprint('[]')\n\
              else:\n\tprint('{{}}')\n"
         ),
@@ -2763,10 +2765,7 @@ fn rv_mcp_box(home: &Box_) -> String {
     format!("http://{addr}")
 }
 
-/// One `ljos_sitting` call to a fresh `ljos-mcp` started detached
-/// (`setsid -f` is not needed: nothing above it is stamped). Returns the
-/// call's answer.
-fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> serde_json::Value {
+fn rv_mcp_command(home: &Box_, pack_url: &str) -> Command {
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_ljos")).parent().unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -2796,6 +2795,14 @@ fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    cmd
+}
+
+/// One `ljos_sitting` call to a fresh `ljos-mcp` started detached
+/// (`setsid -f` is not needed: nothing above it is stamped). Returns the
+/// call's answer.
+fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> serde_json::Value {
+    let mut cmd = rv_mcp_command(home, pack_url);
     let mut child = cmd.spawn().unwrap();
     let mut params =
         serde_json::json!({"name": "ljos_sitting", "arguments": {"seat": "inky", "issue": ISSUE}});
@@ -2830,6 +2837,113 @@ fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> 
     let _ = child.kill();
     let _ = child.wait();
     answer
+}
+
+/// Two conversations share one server and one seat. Both calls arrive
+/// before the first answer is read. Read the guards in the opposite order.
+#[test]
+fn one_server_keeps_the_hold_and_the_push_label_of_each_conversation() {
+    use serde_json::{json, Value};
+    use std::io::BufRead;
+
+    let home = Box_::new();
+    let pack = rv_mcp_box(&home);
+    let mut server = rv_mcp_command(&home, &pack).spawn().unwrap();
+    let mut reader = std::io::BufReader::new(server.stdout.take().unwrap());
+    let mut input = server.stdin.take().unwrap();
+    let mut read = || -> Value {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "server stopped");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value.get("id").is_some() {
+                return value;
+            }
+        }
+    };
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},
+        "clientInfo":{"name":"test","version":"1"}
+    }});
+    writeln!(input, "{init}").unwrap();
+    let reply = read();
+    assert!(reply.get("result").is_some(), "{reply}");
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    writeln!(input, "{ready}").unwrap();
+    let mut calls = |tool: &str, rows: [(u64, &str, Value); 2]| {
+        for (id, conv, args) in rows {
+            let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":tool, "arguments":args, "_meta":{"conversation_id":conv}
+            }});
+            writeln!(input, "{call}").unwrap();
+        }
+        let mut replies = [read(), read()];
+        replies.sort_by_key(|v| v["id"].as_u64().unwrap());
+        replies
+    };
+    let opened = calls(
+        "ljos_sitting",
+        [
+            (2, CONV_X, json!({"seat":"inky", "issue":ISSUE})),
+            (3, CONV_Z, json!({"seat":"inky", "issue":Z_TICKET})),
+        ],
+    );
+    let stamp = |conv: &str, issue: &str| {
+        let who = holder(conv);
+        let actor = ljos_cli::work_id(&format!("{who}:{issue}"));
+        let path = home.run.join(format!("ljos/hold-{actor}"));
+        let bytes = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        assert_eq!(bytes.lines().next(), Some(who.as_str()), "{bytes}");
+        assert_eq!(bytes.lines().nth(5), Some(issue), "{bytes}");
+        let card = if issue == ISSUE {
+            home.card.clone()
+        } else {
+            home.card.with_extension("second")
+        };
+        let saved: Value = serde_json::from_slice(&std::fs::read(card).unwrap()).unwrap();
+        assert_eq!(saved["claimed_by"], who);
+        assert_eq!(saved["id"], issue);
+        bytes
+    };
+    for (answer, id) in opened.iter().zip([2, 3]) {
+        assert_eq!(answer["id"], id);
+        assert!(
+            answer["result"].is_object() && answer["result"]["isError"] != true,
+            "{answer}"
+        );
+    }
+    let x = stamp(CONV_X, ISSUE);
+    let z = stamp(CONV_Z, Z_TICKET);
+    let push = json!({"command":PUSH,"cwd":home.repo,"seat":"inky"});
+    let guards = calls(
+        "ljos_guard_check",
+        [(4, CONV_Z, push.clone()), (5, CONV_X, push.clone())],
+    );
+    let control = calls(
+        "ljos_guard_check",
+        [(6, CONV_Y, push.clone()), (7, CONV_X, push)],
+    );
+    drop(input);
+    let status = server.wait().unwrap();
+    assert!(status.success(), "{status}");
+    for (answer, id, ticket, absent) in [
+        (&guards[0], 4, Some(Z_TICKET), ISSUE),
+        (&guards[1], 5, Some(ISSUE), Z_TICKET),
+        (&control[0], 6, None, ISSUE),
+        (&control[1], 7, Some(ISSUE), Z_TICKET),
+    ] {
+        assert_eq!(answer["id"], id);
+        let said = answer.to_string();
+        labelled_with(ticket, &said, "the shared server");
+        assert!(!said.contains(absent), "{said}");
+        if ticket.is_none() {
+            assert!(!said.contains(Z_TICKET), "{said}");
+        }
+    }
+    assert_eq!(stamp(CONV_X, ISSUE), x);
+    assert_eq!(stamp(CONV_Z, Z_TICKET), z);
 }
 
 /// RV3. the terminal harness's PreToolUse on the MCP tool binds the terminal harness's own call
