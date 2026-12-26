@@ -1005,12 +1005,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = std::process::Command::new("git")
-            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
+        let out = ljos_test_boot::git()
             .arg("-C")
             .arg(root)
             .args([

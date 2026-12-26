@@ -8,6 +8,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/tools.rs"]
 mod tools;
 
@@ -60,16 +63,9 @@ impl Seat {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
         let seat = Self { dir };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let init = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let init = isolated_git::command()
             .args(["init", "-q"])
             .current_dir(seat.tracker())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(init.status.success(), "{}", said(&init));

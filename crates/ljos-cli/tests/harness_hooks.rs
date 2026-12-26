@@ -7,6 +7,9 @@
 )]
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,12 +23,7 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("/usr/bin/git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -61,12 +59,7 @@ fn record_evidence(repo: &Path) {
 }
 
 fn head(dir: &Path) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("/usr/bin/git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])

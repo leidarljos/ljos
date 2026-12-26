@@ -1,6 +1,9 @@
 //! Past the child cap, and at the descendant limit, every objection is
 //! filed or the reading pauses for a person. Nothing is only printed.
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -82,12 +85,7 @@ impl Tracker {
                 std::env::remove_var("LJOS_CONFIG");
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let _ = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let _ = isolated_git::command()
             .arg("-C")
             .arg(&root)
             .args(["init", "-q"])

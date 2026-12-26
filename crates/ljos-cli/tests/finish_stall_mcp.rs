@@ -4,6 +4,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -219,16 +222,10 @@ fn finish_close_refuses_when_the_decision_vote_stalls() {
     )]
     std::fs::write(&org, DECISION_ORG).unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command()
             .arg("-C")
             .arg(&tracker)
             .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", &tracker)
             .output()
             .unwrap();

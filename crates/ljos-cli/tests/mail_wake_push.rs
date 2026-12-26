@@ -15,6 +15,9 @@
 )]
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -77,12 +80,7 @@ fn start_packsetd(
 }
 
 fn git(cfg: &Path, dir: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -102,12 +100,7 @@ fn git(cfg: &Path, dir: &Path, args: &[&str]) -> String {
 }
 
 fn git_at(cfg: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .args(args)
         .env("GIT_CONFIG_GLOBAL", cfg)
         .env("GIT_CONFIG_SYSTEM", cfg)
@@ -460,12 +453,7 @@ fn log_in_commit(host: &str) -> String {
 }
 
 fn open_log(world: &World, host: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let listed = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let listed = isolated_git::command()
         .arg("--git-dir")
         .arg(&world.origin)
         .args([
@@ -485,12 +473,7 @@ fn open_log(world: &World, host: &str) -> String {
         .find(|line| line.contains("/snap-"))
         .unwrap_or_else(|| panic!("no snapshot for {host} in {listed}"));
     let spec = format!("HEAD:{snap}");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let show = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let show = isolated_git::command()
         .arg("--git-dir")
         .arg(&world.origin)
         .args(["show", &spec])
@@ -738,12 +721,7 @@ fn a_refused_push_still_wakes_and_is_logged() {
         log.contains("push refused"),
         "the wake log does not record the refusal: {log}"
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let remote = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let remote = isolated_git::command()
         .arg("--git-dir")
         .arg(&world.origin)
         .args(["cat-file", "-e", "HEAD:.ljos/atoms/sender.jsonl.age"])

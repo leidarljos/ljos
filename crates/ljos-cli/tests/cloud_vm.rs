@@ -3,6 +3,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/tools.rs"]
 mod tools;
 
@@ -72,18 +75,18 @@ fn sh_ok(dir: &Path, script: &str) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
-        .arg("-C")
+    let mut cmd = isolated_git::command();
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap();
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // `config --global` writes the file `isolate_git` named. The helper
+    // does not copy that variable; this command opts in.
+    if args.contains(&"--global") {
+        let cfg = std::env::var_os("GIT_CONFIG_GLOBAL").expect("a global gitconfig for this seat");
+        cmd.env("GIT_CONFIG_GLOBAL", cfg);
+    }
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?} in {}: {}\n{}",
@@ -409,17 +412,11 @@ fn cloud_up_reruns_from_the_installed_ljos_with_a_release_dir() {
         reason = "writes a file that is not a git hook"
     )]
     fs::write(&gitconfig, b"").unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let init = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let init = isolated_git::command()
         .arg("-C")
         .arg(&seat)
         .args(["init", "-q"])
         .env("GIT_CONFIG_GLOBAL", &gitconfig)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
     assert!(init.status.success(), "{init:?}");
@@ -1447,12 +1444,7 @@ fn a_tracker_token_stays_private_and_answers_for_the_clone() {
         git(&tracker, &["config", "--get", "remote.origin.url"]).trim(),
         "https://x-access-token@github.com/example/tracker"
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let mut fill = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let mut fill = isolated_git::command()
         .arg("-C")
         .arg(&tracker)
         .args(["credential", "fill"])
@@ -1475,12 +1467,7 @@ fn a_tracker_token_stays_private_and_answers_for_the_clone() {
         reason = "writes a file that is not a git hook"
     )]
     fs::write(&file, "rotated\n").unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let mut fill = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let mut fill = isolated_git::command()
         .arg("-C")
         .arg(&tracker)
         .args(["credential", "fill"])
@@ -5438,12 +5425,7 @@ fn pin_at(repo: &Path, seat: &str, unix: &str) -> String {
     )]
     fs::write(&pins, text).unwrap();
     git(repo, &["add", ".ljos-seat-keys"]);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .arg("-C")
         .arg(repo)
         .args(["commit", "-q", "-m", &format!("pin {seat}")])

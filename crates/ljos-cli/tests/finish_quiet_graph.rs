@@ -7,6 +7,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/seat_env.rs"]
 mod seat_env;
 
@@ -354,12 +357,7 @@ fn write_board(tracker: &Path) {
 }
 
 fn git(cwd: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -748,12 +746,7 @@ fn a_quiet_graph_finish_on_the_cli_returns_inside_the_call_budget() {
 }
 
 fn head_of(tracker: &Path) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "HEAD"])
@@ -1041,12 +1034,7 @@ fn rejected_stalled_tracker(dir: &Path) -> PathBuf {
 }
 
 fn assert_tracker_idle(tracker: &Path) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let git_dir = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let git_dir = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -1062,12 +1050,7 @@ fn assert_tracker_idle(tracker: &Path) {
         let path = git_dir.join(name);
         assert!(!path.exists(), "{name} still at {}", path.display());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let head = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let head = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["symbolic-ref", "--short", "HEAD"])

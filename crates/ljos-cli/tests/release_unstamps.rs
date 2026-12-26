@@ -7,6 +7,9 @@
 //! bare seat is the same holder as `SEAT@TAG`.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::path::Path;
 use std::process::Command;
 
@@ -510,15 +513,9 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     )]
     std::fs::write(&issues, TODO_NOBODY).unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&tracker)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
@@ -992,12 +989,7 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     )
     .unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts git in a test fixture outside git hook code"
-        )]
-        let o = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let o = isolated_git::command()
             .arg("-C")
             .arg(&tracker)
             .args(args)

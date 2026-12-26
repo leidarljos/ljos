@@ -240,12 +240,7 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 fn git_init(root: &Path) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = ljos_test_boot::git()
         .args(["init", "-q"])
         .current_dir(root)
         .env("GIT_AUTHOR_NAME", "Rohit Goswami")

@@ -6,6 +6,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -876,15 +879,9 @@ fn release_stale_naming_only_leaves_the_tracker_file() {
     heading.logbook.clear();
     doc.write().unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&tracker)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())

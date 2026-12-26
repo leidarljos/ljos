@@ -6,6 +6,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -903,12 +906,7 @@ fn consensus_reports_the_cli_protected_decision_for_the_requested_checkout() {
     let fixture = tempfile::tempdir().unwrap();
     let repo = fixture.path().join("checkout");
     std::fs::create_dir(&repo).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "initializes the empty fixture checkout"
-    )]
-    let mut git = Command::new("git");
-    git.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
+    let mut git = isolated_git::command();
     assert!(git
         .current_dir(&repo)
         .args(["init", "-q"])
@@ -933,12 +931,7 @@ esac
 "#,
     )
     .unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "sets the release ticket in the fixture checkout"
-    )]
-    let binding = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let binding = isolated_git::command()
         .current_dir(&repo)
         .args(["config", "--local", "ljos.releaseTicket", "probe-2"])
         .status()
@@ -1052,8 +1045,7 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
             &["config", "--local", "ljos.releaseTicket", "probe-1"][..],
         ),
     ] {
-        assert!(Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        assert!(isolated_git::command()
             .current_dir(dir)
             .args(args)
             .status()
@@ -1065,8 +1057,7 @@ fn mcp_consensus_honors_operator_push_grant_on_zero_ballots() {
         &["add", "vissue.toml"][..],
         &["commit", "-qm", "init roster"][..],
     ] {
-        assert!(Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        assert!(isolated_git::command()
             .current_dir(&tracker)
             .args(args)
             .status()

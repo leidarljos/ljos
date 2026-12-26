@@ -2,6 +2,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/sibling.rs"]
 mod sibling;
 
@@ -3124,14 +3127,8 @@ fn the_start_lock_follows_the_tracker_git_dir_not_an_exported_one() {
             decoy.display().to_string(),
         ],
     ] {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command()
             .args(&args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("GIT_DIR")
             .output()
             .unwrap();

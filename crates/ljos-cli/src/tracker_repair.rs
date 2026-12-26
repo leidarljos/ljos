@@ -234,16 +234,10 @@ fn git(dir: &Path, args: &[&str]) -> Option<Output> {
 mod tests {
     use super::{doctor_note, git_text_is_object_damage, plain_failure, MARK};
     use std::path::Path;
-    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
         // `GIT_DIR` overrides `-C`. A sibling test exports it for a moment.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
+        let out = ljos_test_boot::git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -306,12 +300,7 @@ mod tests {
     }
 
     fn point_head_at_missing(root: &Path) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
-            .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
+        let out = ljos_test_boot::git()
             .arg("-C")
             .arg(root)
             .args(["symbolic-ref", "HEAD"])

@@ -7,6 +7,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -84,17 +87,11 @@ fn wait_or_kill(child: &mut std::process::Child) -> std::process::ExitStatus {
 }
 
 fn git(root: &Path, config: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .unwrap();
@@ -157,17 +154,11 @@ fn two_seats_keep_their_notes_and_a_seatless_write_is_refused() {
         &["config", "core.hooksPath", "/dev/null"],
     );
     git(&tracker, &gitconfig, &["add", "."]);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let seeded = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let seeded = isolated_git::command()
         .arg("-C")
         .arg(&tracker)
         .args(["commit", "-q", "-m", "seed"])
         .env("GIT_CONFIG_GLOBAL", &gitconfig)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Ada Example")
         .env("GIT_AUTHOR_EMAIL", "ada@example.invalid")
         .env("GIT_COMMITTER_NAME", "Ada Example")

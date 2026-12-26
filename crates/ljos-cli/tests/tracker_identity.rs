@@ -13,6 +13,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/tools.rs"]
 mod tools;
 
@@ -189,12 +192,7 @@ impl Scratch {
     /// git for the test's own setup and reads, with no hooks and its own
     /// identity, whatever the checkout's config says.
     fn git(&self, cwd: &Path, args: &[&str]) -> Output {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        return Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        isolated_git::command()
             .args(["-c", "core.hooksPath=/dev/null"])
             .args([
                 "-c",
@@ -206,15 +204,12 @@ impl Scratch {
             .arg("-C")
             .arg(cwd)
             .args(args)
-            .env_clear()
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", path_var(&self.path("bin")))
             .env("HOME", self.path("home"))
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null())
             .output()
-            .unwrap();
+            .unwrap()
     }
 
     fn must(&self, cwd: &Path, args: &[&str]) -> String {

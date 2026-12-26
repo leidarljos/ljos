@@ -2,6 +2,9 @@
 //! The directory is outside the temp roots, not /tmp: ljos skips a temp seat.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -127,18 +130,11 @@ impl Hab {
     }
 
     fn git(&self, dir: &Path, args: &[&str]) -> Output {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("/usr/bin/git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command_at("/usr/bin/git")
             .arg("-C")
             .arg(dir)
             .args(args)
             .current_dir(dir)
-            .env_clear()
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .envs(self.base_env())
             .output()
             .unwrap();
@@ -195,20 +191,12 @@ impl Drop for Hab {
 }
 
 fn git_bare(dir: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("/usr/bin/git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env_clear()
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
     assert!(
@@ -890,21 +878,14 @@ fn write_hook(path: &Path, body: &str) {
 }
 
 fn git_status(hab: &Hab, args: &[&str]) -> Output {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    return Command::new("/usr/bin/git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    isolated_git::command_at("/usr/bin/git")
         .arg("-C")
         .arg(&hab.repo)
         .args(args)
         .current_dir(&hab.repo)
-        .env_clear()
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .envs(hab.base_env())
         .output()
-        .unwrap();
+        .unwrap()
 }
 
 /// A repository `pre-commit` that exits 1 still blocks the commit. `commit-msg`
@@ -1030,18 +1011,11 @@ fn commit_with(
     fs::write(hab.repo.join(name), "x\n").unwrap();
     let env = commit_env(hab, extra, drop_seat);
     let run = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("/usr/bin/git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command_at("/usr/bin/git")
             .arg("-C")
             .arg(&hab.repo)
             .args(args)
             .current_dir(&hab.repo)
-            .env_clear()
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .envs(env.clone())
             .output()
             .unwrap();
@@ -1146,18 +1120,11 @@ fn a_tracker_commit_is_checked_as_a_tracker_write() {
             .chain(seat.map(|s| ("LJOS_SEAT".to_string(), s.to_string())))
             .collect();
         let run = |args: &[&str]| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = Command::new("/usr/bin/git")
-                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+            let out = isolated_git::command_at("/usr/bin/git")
                 .arg("-C")
                 .arg(&hab.tracker)
                 .args(args)
                 .current_dir(&hab.tracker)
-                .env_clear()
-                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .envs(env.clone())
                 .output()
                 .unwrap();
@@ -1590,19 +1557,12 @@ fn a_git_hook_notes_a_named_seat() {
         )]
         fs::write(hab.repo.join(name), "x\n").unwrap();
         let env = commit_env(&hab, extra, drop_seat);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
         let run = |args: &[&str]| {
-            Command::new("/usr/bin/git")
-                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+            isolated_git::command_at("/usr/bin/git")
                 .arg("-C")
                 .arg(&hab.repo)
                 .args(args)
                 .current_dir(&hab.repo)
-                .env_clear()
-                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .envs(env.clone())
                 .output()
                 .unwrap()

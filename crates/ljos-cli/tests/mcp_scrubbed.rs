@@ -4,6 +4,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -51,20 +54,11 @@ fn session(program: &str, args: &[&str]) -> (String, String, Duration) {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(work.join("Software")).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let git = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let git = isolated_git::command()
         .args(["init", "-q"])
         .current_dir(&work)
-        .env_clear()
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
     assert!(git.status.success(), "git init: {git:?}");

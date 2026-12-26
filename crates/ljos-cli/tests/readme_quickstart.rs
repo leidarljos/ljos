@@ -14,6 +14,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/pty.rs"]
 mod pty;
 
@@ -490,15 +493,9 @@ fn expect_output(cmd: &str, output: &str) {
 }
 
 fn git_value(seat: &Seat, key: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+    let out = isolated_git::command()
         .args(["config", "--global", "--get", key])
-        .env_clear()
-        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env_remove("GIT_CONFIG_GLOBAL")
         .envs(&seat.env)
         .stdin(Stdio::null())
         .output()

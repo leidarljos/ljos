@@ -3,6 +3,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -73,16 +76,10 @@ impl Env {
     }
 
     fn git(&self, args: &[&str]) -> Output {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "runs git in isolated test repository"
-        )]
-        let out = Command::new("git")
-            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&self.repo)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null())
             .output()
             .unwrap();
