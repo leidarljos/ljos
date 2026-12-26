@@ -330,6 +330,22 @@ mod tests {
             "git did not answer in 60s; the commit was not written, so run it again"
         );
         assert_eq!(
+            stall_line(
+                "git",
+                &[
+                    "-C",
+                    "x",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "maintenance.auto=false",
+                    "commit",
+                ],
+                secs,
+            ),
+            "git did not answer in 60s; the commit was not written, so run it again"
+        );
+        assert_eq!(
             stall_line("git", &["rev-parse", "--is-inside-work-tree"], secs),
             "git did not answer in 60s; nothing was written"
         );
