@@ -77469,6 +77469,21 @@ mod tests {
         assert!(runtime_fallback_homes(tmp.path(), uid + 1).is_empty());
     }
 
+    /// Root may own a directory on the way to the temporary directory, but
+    /// not `ljos-UID` or the home's directory of another user.
+    #[test]
+    fn a_root_owned_directory_is_not_this_user_s_runtime_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let uid = euid();
+        if uid == 0 {
+            return;
+        }
+        let root =
+            exe_publish::open_dir_at_nofollow(rustix::fs::CWD, std::ffi::OsStr::new("/")).unwrap();
+        let err = runtime_dir_at(&root, std::ffi::OsStr::new("tmp"), uid, false).unwrap_err();
+        assert!(err.contains("another user owns"), "{err}");
+    }
+
     /// Two homes of one user are two runtime directories, so a hold one
     /// wrote is not read from the other. The same home written another
     /// way is the same directory.

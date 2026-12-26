@@ -213,19 +213,6 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-/// The runtime directory, made private when missing.
-fn run_dir() -> PathBuf {
-    let dir = crate::runtime_dir();
-    if !dir.exists() {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir);
-    }
-    dir
-}
-
 fn parse_count(raw: Option<&str>) -> Option<usize> {
     raw.and_then(|text| text.trim().parse::<u64>().ok())
         .and_then(|n| usize::try_from(n).ok())
@@ -288,7 +275,7 @@ enum Ask {
 /// A turn from the server, or with no server, this seat's flight lock.
 /// The error says why no turn came within the budget.
 fn wait_turn(slow: bool) -> Result<(Held, u64), String> {
-    let dir = run_dir();
+    let dir = crate::runtime_dir_for("the hook server's socket").map_err(|err| err.to_string())?;
     let sock = dir.join("hookd.sock");
     let slow_sock = dir.join("hookd-slow.sock");
     let deadline = started() + admit_budget();
