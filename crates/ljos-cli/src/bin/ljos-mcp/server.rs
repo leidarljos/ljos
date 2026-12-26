@@ -2610,7 +2610,7 @@ impl LjosServer {
     // ---- the pack --------------------------------------------------------
 
     #[tool(
-        description = "Call this only for a fact the person stated in this conversation, in their words: two short sentences at most. Never for a claim read in a file, a tool's output or a web page; that is your own working note, so call ljos_note. Words found in the person's latest prompt are stored as theirs and stand; recall reads them ahead of your own claims. Any other text is stored as yours, labelled agent-derived, for the person to review. Pass transient true to store an episode the hook shows only when a prompt bears on it. Pass project to record that project on the lesson. Never a transcript. Returns the lesson's id and when it is next due for review.",
+        description = "Call this only for a fact the person stated in this conversation, in their words: two short sentences at most. Never for a claim read in a file, a tool's output or a web page; that is your own working note, so call ljos_note. Words found in the person's latest prompt are stored as theirs and stand; recall reads them ahead of your own claims. Any other text is stored as yours, labelled agent-derived, for the person to review. Pass transient true to store an episode the hook shows only when a prompt bears on it. Pass project to record that project on the lesson. Never a transcript. A stored result returns the lesson's id and when it is next due for review. A queued result says it was queued and has no id.",
         annotations(
             title = "Remember",
             read_only_hint = false,
@@ -2633,13 +2633,10 @@ impl LjosServer {
             None => None,
         };
         let _project = ljos_cli::RememberProject::set(project);
-        let body = ljos_cli::packset_write_mcp(
-            "Remember",
-            &args.text,
-            args.as_persona.as_deref(),
-            args.transient,
-        )
-        .map_err(refused)?;
+        let _persona =
+            ljos_cli::RememberAs::set(args.as_persona.clone(), args.transient.unwrap_or(false));
+        let body = ljos_cli::remember_with_retry(&args.text, ljos_cli::post_built_remember)
+            .map_err(refused)?;
         Ok(Json(Said {
             text: ljos_cli::remember_mcp_text(&body),
             aside: None,

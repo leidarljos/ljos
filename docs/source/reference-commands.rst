@@ -12,7 +12,7 @@ Commands
 A command exits 0 when it did what was asked.
 A bad command, a bad flag, or a bad flag value exits 2.
 A runtime failure exits 1.
-That is a missing program, a ticket the tracker does not hold, a store that is missing, read-only or full, a pack that was turned off, or a network error while upgrading.
+Runtime failures include a missing program, a ticket the tracker does not hold, a store that is missing, read-only or full, a pack that was turned off, or a network error while upgrading.
 Mail, inbox and recall exit 75 when the pack is busy.
 A search that cannot ask the pack ranks by words from local data and says it fell back.
 The first line says why. A writer that is not running names ``packset ensure``. A writer that stays busy says the rows are word matches. When no words match, search exits 1.
@@ -167,7 +167,7 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``group NAME [--add SEAT]... [--remove SEAT]...``
    Stores: pack. List a group, or add and drop members; membership is atoms and travels in the sealed log.
 ``wake [SEAT] [--command CMD [--timeout S]|--webhook URL [--key-file F] [--key-env VAR]|--clear|--fire]``
-   Stores: machine. How mail wakes a seat that is idle: a shell line this machine runs with ``LJOS_SEAT`` set to the seat, or a URL it posts the envelope to (never the body); ``send`` and ``reply`` start it in its own session and do not wait on it; policyd reads a command when it is set and on every run, and a rule that fires is a warning beside it while the command still runs, and block-on-warning warns with that label and the command runs. It does not block; ``--fire`` runs it now and prints what happened. With ``--fire``, ``--from``, ``--msg``, ``--issue`` and ``--interrupt`` name the message. Alone, show the wake. Kept in ``~/.config/ljos/wake.toml``.
+   Stores: machine. How mail wakes a seat that is idle: a shell line this machine runs with ``LJOS_SEAT`` set to the seat, or a URL it posts the envelope to (never the body); ``send`` and ``reply`` start it in its own session and do not wait on it; policyd reads a command when it is set and on every run, and a rule that fires is a warning beside it while the command still runs, and block-on-warning warns with that label and the command runs. It does not block; ``--timeout`` is at most 9223372036854775807 seconds; ``--fire`` runs it now and prints what happened. With ``--fire``, ``--from``, ``--msg``, ``--issue`` and ``--interrupt`` name the message. Alone, show the wake. Kept in ``~/.config/ljos/wake.toml``.
 ``deed ID [--add ACCESSION]... [-q|--porcelain]`` / ``--remove ACCESSION --ticket ID`` / ``--show ACCESSION [--out FILE]``
    Stores: tracker, deed store. Cite with ``--add``, or list; ``--remove`` drops one citation, appended to the ledger, and the heading is not rewritten. ``--show`` prints a stored file's bytes, or writes them to ``--out``, once ``deedar evidence`` passes and the copy in the store hashes to the digest the deed names; a missing or altered copy exits 1 and prints nothing.
 ``table ISSUE [--add FILE [--name NAME]]`` / ``--show NAME [--version N] [--csv|--json]`` / ``[--json]``
@@ -191,7 +191,7 @@ A word that is not a command names the verb it was reaching for as a line that r
 ``release ID [--assignee NAME]`` / ``release --stale [--older-than DURATION] [--dry-run] [--verbose]`` / ``release --stale [--days N] [--yes]``
    Stores: claim graph, tracker. Hand one ticket back. It stays open, and the claim generation moves. A node a gone conversation of this seat holds is released under that conversation's name. ``--stale`` releases every claim this seat holds that has been quiet longer than ``--older-than`` (``LJOS_LEASE_SECS``, 900 seconds when unset) and whose conversation is not running on this host. Another seat's claim stays. The ticket stays open. ``--dry-run`` prints the count and changes nothing. ``--verbose`` prints one line per released ticket. ``--days`` lists claims untouched for that many days and writes nothing. ``--yes`` hands those back. ``--stale`` with an id is refused.
 ``reap [--idle 6h] [--apply]``
-   Stores: claim graph. Release claims idle past a window and mail each seat. Without ``--apply`` it prints what would happen. ``--idle`` is how long a claim may sit with no claim, logbook entry or tracker commit: ``6h``, ``90m``, ``2d``.
+   Stores: claim graph. Release claims idle past a window and mail each seat. Without ``--apply`` it prints what would happen. ``--idle`` is how long a claim may sit with no claim, logbook entry or tracker commit: ``6h``, ``90m``, ``2d``. Claim times have minute resolution, so the minimum is ``1m``. A length that does not fit in a timestamp is refused.
 ``complete ID [--status done|failed|cancelled] [--gen G] [--assignee NAME]``
    Stores: claim graph. Complete the session node; does not close the ticket; ``--gen`` and ``--assignee`` as on ``finish``; a node a gone conversation of this seat holds is completed under that conversation's name, or claimed first and completed under this name when its hold record names another claim graph; another seat's is refused.
 ``cards [--dir DIR]``
@@ -383,7 +383,9 @@ refused. With nothing set and 8761 another user's, the seat uses port
 Without ``XDG_RUNTIME_DIR``, the hold records and the seat records go in
 a directory named for ``HOME``, such as ``ljos-UID/home-1a2b3c4d5e6f``, under the
 temporary directory, mode 0700, so two homes of one user do not share a hold.
-They go in ``~/.cache/ljos/run`` when ``ljos-UID`` is another user's or a symlink.
+The temporary directory gets the check the temporary state root gets: every directory to it, resolved, is owned by root or the user, and sticky when another user can write it. ``ljos-UID`` and the home's directory must be the user's, closed to group and other writers even when sticky, and not symlinks. They go in ``~/.cache/ljos/run`` when any of that fails. With no absolute ``HOME``, they go in ``ljos-UID-own`` when only ``ljos-UID`` failed, and otherwise ljos warns once and keeps no runtime records.
+
+With no runtime records, the hook server, the decision panel, a scoped handover and a deed export stop with one line that says why, and leave nothing behind. A vote is cast as its own session's voice, a hook call is judged at once with no queue, a tracker push runs in the foreground, and ``ljos hook --drain`` has nothing to drain. No tool-call record can be kept, so no hook's prompt is taken as the person's. The line names the cause: an ``XDG_RUNTIME_DIR`` under ``/dev/null``, an open temporary directory, or an ``ljos-UID`` and ``ljos-UID-own`` that cannot be used.
 
 This flag list is copied from command help.
 A test fails when this list and the binary differ.

@@ -1713,6 +1713,9 @@ struct Here {
 fn record_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push = |dir: PathBuf| {
+        if !crate::keeps_runtime_records(&dir) {
+            return;
+        }
         if !dirs.iter().any(|have| have == &dir) {
             dirs.push(dir);
         }
@@ -1942,6 +1945,12 @@ fn record_call(dir: &Path, line: &str) -> bool {
 
 fn tool_marks() -> Result<Vec<ToolMark>, String> {
     let dirs = read_dirs();
+    if dirs.is_empty() {
+        return Err(format!(
+            "no runtime directory keeps tool-call records, so nothing is kept as the person's: {}",
+            crate::no_runtime_reason()
+        ));
+    }
     let mut broken = false;
     let mut texts = Vec::new();
     for dir in &dirs {

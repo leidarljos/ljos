@@ -2213,19 +2213,121 @@ pub fn conversation_tag(pid: u32) -> String {
 
 /// The login's runtime directory, where what belongs to a session and never
 /// to the pack is kept.
+///
+/// With no directory safe from other users this is a path under
+/// `/dev/null`, where nothing can be made, and the first call says so once
+/// on stderr. A reader then finds nothing and a writer's record is lost; a
+/// caller that cannot go on without the directory asks [`runtime_dir_for`].
 pub(crate) fn runtime_dir() -> PathBuf {
-    let dir = runtime_dir_path();
-    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|r| !r.is_empty()) {
-        return dir;
-    }
-    if !dir.exists() {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir);
+    let dir = runtime_dir_made();
+    if !keeps_runtime_records(&dir) {
+        warn_no_runtime_records();
     }
     dir
+}
+
+/// [`runtime_dir`] without the warning.
+fn runtime_dir_made() -> PathBuf {
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|r| !r.is_empty()) {
+        return PathBuf::from(run).join("ljos");
+    }
+    runtime_fallback_in(
+        &std::env::temp_dir(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        euid(),
+        true,
+    )
+}
+
+/// Where the runtime directory points when no directory is safe to keep
+/// records in. It is a character device, so nothing can be made under it.
+const NO_RUNTIME_DIR: &str = "/dev/null";
+
+/// Whether `dir`, a [`runtime_dir`], can hold records.
+pub(crate) fn keeps_runtime_records(dir: &Path) -> bool {
+    !dir.starts_with(NO_RUNTIME_DIR)
+}
+
+/// [`runtime_dir`] when it can hold records, else `None`.
+pub(crate) fn runtime_records() -> Option<PathBuf> {
+    Some(runtime_dir()).filter(|dir| keeps_runtime_records(dir))
+}
+
+static NO_RUNTIME_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Why there is no runtime directory, and what gives this user one: an
+/// `XDG_RUNTIME_DIR` under [`NO_RUNTIME_DIR`], a temporary directory open
+/// to other users, or `ljos-UID` and `ljos-UID-own` in it that another user
+/// holds or can write.
+pub(crate) fn no_runtime_reason() -> String {
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|r| !r.is_empty()) {
+        return format!(
+            "XDG_RUNTIME_DIR is {}, where nothing can be made; set it to a directory this user owns",
+            Path::new(&run).display()
+        );
+    }
+    let fix = "set XDG_RUNTIME_DIR or HOME to an absolute path";
+    let tmp = std::env::temp_dir();
+    let uid = euid();
+    let Ok((real, dir)) = walk_trusted_dir(&tmp, uid) else {
+        return format!("{} is not safe from other users; {fix}", tmp.display());
+    };
+    let taken: Vec<String> = [format!("ljos-{uid}"), format!("ljos-{uid}-own")]
+        .into_iter()
+        .filter_map(|name| {
+            let why = runtime_dir_at(&dir, std::ffi::OsStr::new(&name), uid, false).err()?;
+            Some(format!("{} ({why})", real.join(&name).display()))
+        })
+        .collect();
+    if taken.is_empty() {
+        return format!(
+            "no private directory could be made in {}; {fix}",
+            real.display()
+        );
+    }
+    format!("{} cannot be used; {fix}", taken.join(" and "))
+}
+
+fn warn_no_runtime_records() {
+    if !NO_RUNTIME_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        say!("ljos: keeping no runtime records, {}", no_runtime_reason());
+    }
+}
+
+/// [`runtime_dir`], made mode `0700` when missing, for `what`, which
+/// cannot go on without it.
+///
+/// # Errors
+///
+/// No directory is safe from other users: the message names `what` and how
+/// to give this user one, and the warning [`runtime_dir`] gives is not
+/// repeated after it. Or the directory could not be made.
+pub(crate) fn runtime_dir_for(what: &str) -> Result<PathBuf> {
+    let dir = runtime_dir_made();
+    if let Some(err) = no_runtime_dir_for(what, &dir) {
+        return Err(err);
+    }
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("could not make the runtime directory {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The error [`runtime_dir_for`] gives `what` when `dir`, a
+/// [`runtime_dir`], can hold no records, and `None` when it can. The
+/// warning [`runtime_dir`] gives is not repeated after it.
+pub(crate) fn no_runtime_dir_for(what: &str, dir: &Path) -> Option<anyhow::Error> {
+    if keeps_runtime_records(dir) {
+        return None;
+    }
+    NO_RUNTIME_SAID.store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(anyhow::anyhow!(
+        "no runtime directory for {what}, {}",
+        no_runtime_reason()
+    ))
 }
 
 /// [`runtime_dir`] without creating it.
@@ -2250,56 +2352,192 @@ fn euid() -> u32 {
 /// The runtime directory when `XDG_RUNTIME_DIR` is unset: a directory named
 /// for `home` inside `ljos-UID` under the temporary directory, so two users
 /// on one host never read each other's hold or seat records, and two homes
-/// of one user never read each other's. A `ljos-UID` that is a
-/// symlink, or that another user made first, is not used; the seat then
-/// keeps its records under `~/.cache/ljos/run`.
+/// of one user never read each other's.
+///
+/// The temporary directory is resolved and must pass [`walk_trusted_dir`]
+/// for `uid`, the check the temporary state root gets. `ljos-UID` and the
+/// home's directory must each be a directory `uid` owns that passes
+/// [`record_dir_mode`], reached without following a symlink. When any of
+/// that fails the seat keeps its records under `~/.cache/ljos/run`, or,
+/// with no absolute home, under `ljos-UID-own` in a trusted temporary
+/// directory. With neither, the path is under `/dev/null`, where nothing
+/// can be made.
 ///
 /// The name is a short hash of `home`. Hold and seat records are keyed by
 /// the runner's conversation id, which every shell under one runner shares,
 /// so a hold written for one home would otherwise be read from another.
 #[must_use]
 pub fn runtime_fallback(tmp: &Path, home: Option<&Path>, uid: u32) -> PathBuf {
-    use std::os::unix::fs::MetadataExt as _;
-    let mine = tmp.join(format!("ljos-{uid}"));
-    let keyed = |base: PathBuf| match home.filter(|h| !h.as_os_str().is_empty()) {
-        Some(h) => {
-            let whole: PathBuf = h.components().collect();
-            let digest = jev::sha256_hex(whole.as_os_str().as_encoded_bytes());
-            base.join(format!("home-{}", &digest[..12]))
-        }
-        None => base,
+    runtime_fallback_in(tmp, home, uid, false)
+}
+
+/// [`runtime_fallback`], and with `make`, the directories it names made.
+///
+/// Under the temporary directory they are made relative to the held
+/// descriptors, and the path returned is then checked to name them.
+fn runtime_fallback_in(tmp: &Path, home: Option<&Path>, uid: u32, make: bool) -> PathBuf {
+    let cache = home
+        .filter(|h| !h.as_os_str().is_empty() && h.is_absolute())
+        .map(|h| h.join(".cache/ljos/run"));
+    let Ok((real, dir)) = walk_trusted_dir(tmp, uid) else {
+        return runtime_elsewhere(cache, uid, make);
     };
-    match std::fs::symlink_metadata(&mine) {
-        Err(_) => keyed(mine),
-        Ok(m) if m.is_dir() && m.uid() == uid => keyed(mine),
-        Ok(_) => home
-            .filter(|h| !h.as_os_str().is_empty() && h.is_absolute())
-            .map(|h| h.join(".cache/ljos/run"))
-            .unwrap_or_else(|| tmp.join(format!("ljos-{uid}-own"))),
+    let mut names = vec![std::ffi::OsString::from(format!("ljos-{uid}"))];
+    names.extend(runtime_home_key(home));
+    if let Ok(path) = runtime_dirs_at(&dir, &real, &names, uid, make) {
+        return path;
     }
+    if cache.is_some() {
+        return runtime_elsewhere(cache, uid, make);
+    }
+    let own = [std::ffi::OsString::from(format!("ljos-{uid}-own"))];
+    runtime_dirs_at(&dir, &real, &own, uid, make)
+        .unwrap_or_else(|_| runtime_elsewhere(None, uid, make))
+}
+
+/// The directory name for `home` under `ljos-UID`.
+fn runtime_home_key(home: Option<&Path>) -> Option<std::ffi::OsString> {
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    let whole: PathBuf = home.components().collect();
+    let digest = jev::sha256_hex(whole.as_os_str().as_encoded_bytes());
+    Some(format!("home-{}", &digest[..12]).into())
+}
+
+/// The runtime directory when the temporary directory has none to give:
+/// `cache` made as before, or a path under [`NO_RUNTIME_DIR`].
+fn runtime_elsewhere(cache: Option<PathBuf>, uid: u32, make: bool) -> PathBuf {
+    match cache {
+        Some(dir) => {
+            if make && !dir.exists() {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir);
+            }
+            dir
+        }
+        None => Path::new(NO_RUNTIME_DIR).join(format!("ljos-{uid}")),
+    }
+}
+
+/// `names` in turn under `dir`, which `base` named when it was checked:
+/// `base` joined with all of them.
+///
+/// Each one must pass [`runtime_dir_at`]. Without `make` a missing one ends
+/// the walk, and the path is still returned. With `make` each is made when
+/// missing, and its path is then checked to name the directory held.
+fn runtime_dirs_at(
+    dir: &std::fs::File,
+    base: &Path,
+    names: &[std::ffi::OsString],
+    owner: u32,
+    make: bool,
+) -> Result<PathBuf, String> {
+    let whole = names
+        .iter()
+        .fold(base.to_path_buf(), |path, name| path.join(name));
+    let mut path = base.to_path_buf();
+    let mut held: Option<std::fs::File> = None;
+    for name in names {
+        path.push(name);
+        let parent = held.as_ref().unwrap_or(dir);
+        let Some((next, made)) = runtime_dir_at(parent, name, owner, make)? else {
+            break;
+        };
+        if make && still_at(&next, &path).is_err() {
+            if made {
+                exe_publish::remove_dir_at(parent, name);
+            }
+            return Err(format!(
+                "refusing a runtime directory that moved: {}",
+                path.display()
+            ));
+        }
+        held = Some(next);
+    }
+    Ok(whole)
+}
+
+/// `name` under `dir`, opened without following a symlink: a directory
+/// `owner` owns that passes [`record_dir_mode`], and whether this call
+/// made it. A missing `name` is made mode `0700` with `make`, and is `None`
+/// without it.
+fn runtime_dir_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    owner: u32,
+    make: bool,
+) -> Result<Option<(std::fs::File, bool)>, String> {
+    let (opened, made) = match exe_publish::open_dir_at_nofollow(dir, name) {
+        Ok(found) => (found, false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !make => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match exe_publish::make_private_dir_at(dir, name) {
+                Ok(made) => (made, true),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (
+                    exe_publish::open_dir_at_nofollow(dir, name).map_err(|err| err.to_string())?,
+                    false,
+                ),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let (uid, mode) = dir_owner_mode(&opened).map_err(|err| err.to_string())?;
+    record_dir_mode(uid, mode, owner).map_err(str::to_string)?;
+    Ok(Some((opened, made)))
+}
+
+/// Whether a directory that holds `owner`'s runtime records, with `uid`
+/// and `mode`, is closed to every other writer.
+///
+/// This is stricter than [`trusted_dir_mode`] for a directory on the way:
+/// the sticky bit stops another user renaming or removing an entry, not
+/// making a new one, and a new seat or hold record is what they would plant.
+fn record_dir_mode(uid: u32, mode: u32, owner: u32) -> Result<(), &'static str> {
+    if uid != owner {
+        return Err("refusing a runtime directory another user owns");
+    }
+    if mode & 0o022 != 0 {
+        return Err("refusing a runtime directory other users can write");
+    }
+    Ok(())
 }
 
 /// Every home's directory under this user's `ljos-UID` in `tmp`, sorted. A
 /// record about the process tree, which names the processes and not a
 /// tracker, is read from all of them: a reader whose `HOME` differs from the
-/// writer's still finds it. Empty when `ljos-UID` is a symlink or another
-/// user's.
+/// writer's still finds it. Empty when `tmp` or `ljos-UID` fails the checks
+/// [`runtime_fallback`] makes; a home's directory that fails them is left out.
+///
+/// `ljos-UID` is listed through the descriptor that was checked, and each
+/// home's directory is checked through it too. The paths returned can only
+/// be renamed by this user or root: every directory on the way is owned by
+/// one of them and either closed to other writers or sticky.
 pub(crate) fn runtime_fallback_homes(tmp: &Path, uid: u32) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-    let base = tmp.join(format!("ljos-{uid}"));
-    match std::fs::symlink_metadata(&base) {
-        Ok(m) if m.is_dir() && m.uid() == uid => {}
-        _ => return Vec::new(),
-    }
-    let mut homes: Vec<PathBuf> = std::fs::read_dir(&base)
+    let Ok((real, dir)) = walk_trusted_dir(tmp, uid) else {
+        return Vec::new();
+    };
+    let name = std::ffi::OsString::from(format!("ljos-{uid}"));
+    let Ok(Some((held, _))) = runtime_dir_at(&dir, &name, uid, false) else {
+        return Vec::new();
+    };
+    runtime_homes_at(&held, &real.join(&name), uid)
+}
+
+/// The home's directories in `held`, which `base` named when it was
+/// checked, each passing [`runtime_dir_at`], as paths under `base`.
+fn runtime_homes_at(held: &std::fs::File, base: &Path, uid: u32) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(listing) = exe_publish::list_dir_at(held) else {
+        return Vec::new();
+    };
+    let mut homes: Vec<PathBuf> = listing
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("home-"))
-        .filter(|entry| {
-            std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && m.uid() == uid)
-        })
-        .map(|entry| entry.path())
+        .filter(|entry| entry.as_bytes().starts_with(b"home-"))
+        .filter(|entry| runtime_dir_at(held, entry, uid, false).is_ok_and(|d| d.is_some()))
+        .map(|entry| base.join(entry))
         .collect();
     homes.sort();
     homes
@@ -9819,17 +10057,62 @@ fn hook_events_of(h: &Harness) -> Vec<String> {
     }
 }
 
+fn hook_word_path(program: &str) -> Option<String> {
+    let words = shell_words(program);
+    let [path] = words.as_slice() else {
+        return None;
+    };
+    (path.starts_with('/') && path.ends_with("/ljos")).then(|| path.clone())
+}
+
+fn seat_hook_program(command: &str) -> Option<String> {
+    let program = command.strip_suffix(" hook")?;
+    if program == "ljos" {
+        return Some(program.to_string());
+    }
+    let path = hook_word_path(program)?;
+    (tools::sh_word(&path) == program).then_some(path)
+}
+
 fn is_seat_hook(h: &Value) -> bool {
+    h["command"].as_str().and_then(seat_hook_program).is_some()
+}
+
+/// The `ljos` a seat hook runs, in any form an onboard has written: bare
+/// `ljos`, one shell word, or an older unquoted absolute path that may
+/// hold spaces.
+fn repairable_seat_hook_path(command: &str) -> Option<String> {
+    let program = command.strip_suffix(" hook")?;
+    if program == "ljos" || (program.starts_with('/') && program.ends_with("/ljos")) {
+        return Some(program.to_string());
+    }
+    hook_word_path(program)
+}
+
+fn is_repairable_seat_hook(h: &Value) -> bool {
     h["command"]
         .as_str()
-        .is_some_and(|c| c.contains("ljos") && c.ends_with(" hook"))
+        .and_then(repairable_seat_hook_path)
+        .is_some()
+}
+
+fn repaired_seat_hook_command(command: &str, wanted: &str) -> Option<String> {
+    if command == wanted {
+        return None;
+    }
+    let path = repairable_seat_hook_path(command)?;
+    if path == "ljos" {
+        return Some(wanted.to_string());
+    }
+    let fixed = format!("{} hook", tools::sh_word(&path));
+    (fixed != command).then_some(fixed)
 }
 
 /// The command the runner's hook runs.
 fn hook_command() -> String {
     which::which("ljos").map_or_else(
         |_| "ljos hook".to_string(),
-        |p| format!("{} hook", p.display()),
+        |p| format!("{} hook", tools::sh_word(&p.display().to_string())),
     )
 }
 
@@ -9899,6 +10182,7 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
     let mut removed = Vec::new();
     let mut opened = Vec::new();
     let mut widened = Vec::new();
+    let mut repaired = Vec::new();
     for event in events {
         let groups = hooks
             .entry(event.clone())
@@ -9913,6 +10197,17 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
         let mut freed = false;
         let mut grew = false;
         for group in groups.iter_mut() {
+            if let Some(hooks) = group["hooks"].as_array_mut() {
+                for hook in hooks {
+                    if let Some(fixed) = hook["command"]
+                        .as_str()
+                        .and_then(|old| repaired_seat_hook_command(old, &command))
+                    {
+                        hook["command"] = fixed.into();
+                        repaired.push(event.clone());
+                    }
+                }
+            }
             let seat = group["hooks"]
                 .as_array()
                 .is_some_and(|hs| hs.iter().any(is_seat_hook));
@@ -9977,19 +10272,27 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
-        let before = groups.len();
-        groups.retain(|g| {
-            !g["hooks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(is_seat_hook)
+        let mut changed = false;
+        groups.retain_mut(|group| {
+            let Some(entries) = group["hooks"].as_array_mut() else {
+                return true;
+            };
+            let before = entries.len();
+            entries.retain(|entry| !is_repairable_seat_hook(entry));
+            let removed_owned = entries.len() != before;
+            changed |= removed_owned;
+            !removed_owned || !entries.is_empty()
         });
-        if groups.len() != before {
+        if changed {
             removed.push(event.clone());
         }
     }
-    if added.is_empty() && removed.is_empty() && opened.is_empty() && widened.is_empty() {
+    if added.is_empty()
+        && removed.is_empty()
+        && opened.is_empty()
+        && widened.is_empty()
+        && repaired.is_empty()
+    {
         return Step {
             what,
             detail: format!(
@@ -10017,6 +10320,12 @@ fn hook_step(file: &Path, events: &[String], dry: bool) -> Step {
     if !widened.is_empty() {
         change.push(format!("widen its matcher on {}", widened.join(", ")));
         done.push(format!("widened the matcher on {}", widened.join(", ")));
+    }
+    repaired.sort();
+    repaired.dedup();
+    if !repaired.is_empty() {
+        change.push(format!("repair its command on {}", repaired.join(", ")));
+        done.push(format!("repaired the command on {}", repaired.join(", ")));
     }
     let change = change.join(" and ");
     let done = done.join(" and ");
@@ -10379,6 +10688,7 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
     let command = hook_command();
     let mut added = Vec::new();
     let mut opened: Vec<&str> = Vec::new();
+    let mut repaired: Vec<&str> = Vec::new();
     for (event, timeout) in CURSOR_HOOK_EVENTS {
         if claude_has_seat && !CURSOR_ONLY_EVENTS.contains(event) {
             continue;
@@ -10389,6 +10699,19 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
         let Some(entries) = entries.as_array_mut() else {
             continue;
         };
+        let mut repaired_here = false;
+        for entry in entries.iter_mut() {
+            if let Some(fixed) = entry["command"]
+                .as_str()
+                .and_then(|old| repaired_seat_hook_command(old, &command))
+            {
+                entry["command"] = fixed.into();
+                repaired_here = true;
+            }
+        }
+        if repaired_here {
+            repaired.push(*event);
+        }
         if let Some(seat) = entries.iter_mut().find(|e| is_seat_hook(e)) {
             // A `failClosed` an earlier onboard wrote makes the editor harness refuse
             // the call when the hook is missing or fails.
@@ -10403,7 +10726,7 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
         entries.push(serde_json::json!({"command": command, "timeout": timeout}));
         added.push(*event);
     }
-    if added.is_empty() && opened.is_empty() {
+    if added.is_empty() && opened.is_empty() && repaired.is_empty() {
         return Step {
             what,
             detail: format!("{} carries the seat's hook", file.display()),
@@ -10419,6 +10742,10 @@ fn cursor_hook_step(file: &Path, claude_settings: &Path, dry: bool) -> Step {
     if !opened.is_empty() {
         change.push(format!("drop failClosed on {}", opened.join(", ")));
         done.push(format!("dropped failClosed on {}", opened.join(", ")));
+    }
+    if !repaired.is_empty() {
+        change.push(format!("repair the command on {}", repaired.join(", ")));
+        done.push(format!("repaired the command on {}", repaired.join(", ")));
     }
     if dry {
         return Step {
@@ -14742,8 +15069,7 @@ pub fn start_decision_panel(
                 .into(),
         );
     }
-    let dir = runtime_dir();
-    std::fs::create_dir_all(&dir)?;
+    let dir = runtime_dir_for("the panel's prompt")?;
     let stamp = std::process::id();
     let prompt_file = dir.join(format!("panel-prompt-{stamp}.txt"));
     let log = dir.join(format!("panel-open-{stamp}.log"));
@@ -15109,6 +15435,7 @@ mod panel_open_tests {
 /// cannot be started.
 pub fn open_decision_panel(prompt: &str, cwd: Option<&str>, log: &Path) -> Result<String> {
     let _ = std::fs::create_dir_all(log.parent().unwrap_or(log));
+    let run = runtime_dir_for("the panel's briefs")?;
     let issue = decision_issue_for(prompt)?;
     append_log(log, &format!("issue {issue}\n"));
     if let Err(err) = panel_runner::resolve_panel_run_harness_with(None, false, &on_path) {
@@ -15124,7 +15451,7 @@ pub fn open_decision_panel(prompt: &str, cwd: Option<&str>, log: &Path) -> Resul
         Some("company-panel"),
     )?;
     append_log(log, &sat);
-    let briefs = runtime_dir().join(format!("panel-{issue}"));
+    let briefs = run.join(format!("panel-{issue}"));
     let wrote = panel(&issue, &briefs)?;
     append_log(log, &wrote);
     let (_, seated) = panel_roster(&issue)?;
@@ -22299,42 +22626,46 @@ fn dir_owner_mode(dir: &std::fs::File) -> std::io::Result<(u32, u32)> {
     Ok((meta.uid(), meta.mode() & 0o7777))
 }
 
+/// [`walk_trusted_dir`] for the temporary state root.
+fn open_trusted_dir(parent: &Path, owner: u32) -> Result<(PathBuf, std::fs::File), String> {
+    walk_trusted_dir(parent, owner).map_err(|why| no_home_message(&why))
+}
+
 /// A descriptor for `parent`, reached from `/` one directory at a time.
 ///
 /// A symlink in `parent` is resolved first, and the resolved path is then
 /// opened without following any symlink. Every directory on it, `/`
 /// included, must pass [`trusted_dir_mode`] for `owner`, so no other user
 /// can rename a directory on the way after this check.
-fn open_trusted_dir(parent: &Path, owner: u32) -> Result<(PathBuf, std::fs::File), String> {
-    let real = std::fs::canonicalize(parent).map_err(|err| {
-        no_home_message(&format!("could not resolve {}: {err}", parent.display()))
-    })?;
+fn walk_trusted_dir(parent: &Path, owner: u32) -> Result<(PathBuf, std::fs::File), String> {
+    let real = std::fs::canonicalize(parent)
+        .map_err(|err| format!("could not resolve {}: {err}", parent.display()))?;
     let mut reached = PathBuf::from("/");
     let mut dir = exe_publish::open_dir_at_nofollow(rustix::fs::CWD, std::ffi::OsStr::new("/"))
-        .map_err(|err| no_home_message(&format!("could not open /: {err}")))?;
+        .map_err(|err| format!("could not open /: {err}"))?;
     for part in real.components() {
         match part {
             std::path::Component::RootDir => {}
             std::path::Component::Normal(name) => {
                 reached.push(name);
                 dir = exe_publish::open_dir_at_nofollow(&dir, name).map_err(|err| {
-                    no_home_message(&format!(
+                    format!(
                         "could not open {} without following a symlink: {err}",
                         reached.display()
-                    ))
+                    )
                 })?;
             }
             _ => {
-                return Err(no_home_message(&format!(
+                return Err(format!(
                     "{} did not resolve to a plain path",
                     parent.display()
-                )))
+                ))
             }
         }
-        let (uid, mode) = dir_owner_mode(&dir)
-            .map_err(|err| no_home_message(&format!("{}: {err}", reached.display())))?;
+        let (uid, mode) =
+            dir_owner_mode(&dir).map_err(|err| format!("{}: {err}", reached.display()))?;
         if let Err(why) = trusted_dir_mode(uid, mode, owner) {
-            return Err(no_home_message(&format!("{why}: {}", reached.display())));
+            return Err(format!("{why}: {}", reached.display()));
         }
     }
     Ok((real, dir))
@@ -29205,6 +29536,57 @@ pub fn remember_split_line(n: usize) -> String {
     format!(
         "remember: stored as {n} {claims}, because a lesson is at most two sentences, so run `ljos search`."
     )
+}
+
+/// What `ljos remember` prints when every claim of a split was queued.
+#[must_use]
+pub fn remember_queued_split_line(n: usize) -> String {
+    let claims = if n == 1 { "claim" } else { "claims" };
+    format!(
+        "remember: queued as {n} {claims}, because a lesson is at most two sentences, so run `ljos search`."
+    )
+}
+
+/// What `ljos remember` prints when a split stored some claims and queued the rest.
+#[must_use]
+pub fn remember_mixed_split_line(stored: usize, queued: usize) -> String {
+    format!(
+        "remember: stored {stored} and queued {queued}, because a lesson is at most two sentences, so run `ljos search`."
+    )
+}
+
+/// The one line for a split: how many claims were stored and how many were queued.
+#[must_use]
+pub fn remember_split_summary(stored: usize, queued: usize) -> String {
+    if queued == 0 {
+        remember_split_line(stored)
+    } else if stored == 0 {
+        remember_queued_split_line(queued)
+    } else {
+        remember_mixed_split_line(stored, queued)
+    }
+}
+
+/// One JSON document for a split remember: every claim, how many were
+/// stored, how many were queued, and `failed` when a later chunk was refused.
+///
+/// # Errors
+///
+/// The document could not be encoded.
+pub fn remember_json_page(claims: &[Value], failed: &[Value]) -> Result<String> {
+    let queued = claims
+        .iter()
+        .filter(|claim| claim["queued"].as_bool() == Some(true))
+        .count();
+    let mut page = serde_json::json!({
+        "claims": claims,
+        "stored": claims.len() - queued,
+        "queued": queued,
+    });
+    if !failed.is_empty() {
+        page["failed"] = Value::Array(failed.to_vec());
+    }
+    serde_json::to_string_pretty(&page).context("remember json")
 }
 
 pub fn packset_write(label: &str, text: &str) -> Result<Value> {
@@ -44942,6 +45324,9 @@ pub fn handover_scoped(
     if projects.is_empty() && issues.is_empty() {
         bail!("handover: name a project or an issue");
     }
+    if scope.is_some() {
+        let _export = handover_scope::export_parent()?;
+    }
     let mut lines = Vec::new();
     let mut args = vec![
         "satchel".to_string(),
@@ -54781,7 +55166,6 @@ pub fn sitting_stream_started(
         let _panel_clock = pack_link::PackSection::enter(pack_call_budget());
         let mut piece = String::new();
         sections.heading(&mut piece, "panel");
-        let dir = runtime_dir().join(format!("panel-{issue}"));
         // A pack with no personas has not failed to write a panel: nobody
         // has written one yet. Asking `panel` would also store an attempt.
         if personas_from_pack().is_ok_and(|all| all.is_empty()) {
@@ -54789,7 +55173,9 @@ pub fn sitting_stream_started(
                 "{issue} is a decision. The pack has no personas yet, so no panel is seated.\nAdd one with `ljos persona reviewer --anchor 0.5 --view \"checks codec choices\" --about codec`.\n"
             ));
         } else {
-            match panel(issue, &dir) {
+            match runtime_dir_for("the panel's briefs")
+                .and_then(|run| panel(issue, &run.join(format!("panel-{issue}"))))
+            {
                 Ok(said) => piece.push_str(&format!(
                     "{issue} is a decision. Run the panel before the work: one subagent per brief, each casts its ballot, then `ljos consensus {issue}`. A close of a decision is refused with fewer than two ballots.\n{said}"
                 )),
@@ -56718,15 +57104,19 @@ pub fn reopen_with_grant(issue: &str, yes: Option<&quoted_yes::Yes>) -> Result<S
     if let Some(yes) = yes {
         note.push_str(&format!(" ({})", yes.line().trim()));
     }
-    if let Err(e) = run_captured("vissue", &["note", issue, &note]) {
-        say!("ljos reopen: the note on {issue} was not written: {e:#}");
+    let noted = run_captured("vissue", &["note", issue, &note]);
+    let persisted = persist_tracker(issue, "reopened");
+    if let Err(err) = noted {
+        return Err(err.context(format!(
+            "reopen: {issue} reopened as {prior}, but the reopen note was not written"
+        )));
     }
     let mut out = format!("{issue} reopened as {prior}\n");
     if let Some(yes) = yes {
         out.push_str(&yes.line());
     }
     out.push_str("the close stays on the logbook, with the reopen under it\n");
-    out.push_str(&persist_tracker(issue, "reopened"));
+    out.push_str(&persisted);
     Ok(out)
 }
 
@@ -66868,7 +67258,9 @@ fn persist_one_tracker_file(
     // lock share one instant with the wait when `PushDeadline::arm` runs.
     // `finish_left` stays `None` until that call, including MCP
     // `ljos_finish`, and this cell stays empty.
-    if mode == "push" {
+    // A background push writes its log in the runtime directory. With
+    // none, the push runs here, as `LJOS_TRACKER_GIT=push` asks.
+    if mode == "push" || runtime_records().is_none() {
         let _push_deadline = call_deadline::finish_left().map(|_| {
             tracker_push::PushDeadline::arm(std::time::Instant::now() + tracker_push_slice())
         });
@@ -77043,9 +77435,9 @@ mod tests {
             home.path().join(".cache/ljos/run"),
             "a symlink planted at the name is not followed"
         );
-        assert_eq!(
-            runtime_fallback(tmp.path(), None, uid + 1),
-            tmp.path().join(format!("ljos-{}", uid + 1))
+        assert!(
+            !runtime_fallback(tmp.path(), None, uid + 1).starts_with(tmp.path()),
+            "another user's runtime directory is not under a directory this user owns"
         );
     }
 
@@ -77075,6 +77467,21 @@ mod tests {
         want.sort();
         assert_eq!(runtime_fallback_homes(tmp.path(), uid), want);
         assert!(runtime_fallback_homes(tmp.path(), uid + 1).is_empty());
+    }
+
+    /// Root may own a directory on the way to the temporary directory, but
+    /// not `ljos-UID` or the home's directory of another user.
+    #[test]
+    fn a_root_owned_directory_is_not_this_user_s_runtime_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let uid = euid();
+        if uid == 0 {
+            return;
+        }
+        let root =
+            exe_publish::open_dir_at_nofollow(rustix::fs::CWD, std::ffi::OsStr::new("/")).unwrap();
+        let err = runtime_dir_at(&root, std::ffi::OsStr::new("tmp"), uid, false).unwrap_err();
+        assert!(err.contains("another user owns"), "{err}");
     }
 
     /// Two homes of one user are two runtime directories, so a hold one
@@ -95214,6 +95621,256 @@ Body.\n",
         assert_eq!(session_end(None), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hook_command_quotes_an_ljos_path_with_spaces() {
+        let _env = crate::test_env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my bin");
+        let ljos = bin.join("ljos");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&ljos, "#!/bin/sh\nexit 0\n").unwrap();
+        let _path = crate::set_path(&bin);
+        let command = hook_command();
+        assert_eq!(
+            command,
+            format!(
+                "{} hook",
+                crate::tools::sh_word(&ljos.display().to_string())
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reonboard_repairs_unquoted_hook_paths_for_json_runners() {
+        let _env = crate::test_env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my bin");
+        let ljos = bin.join("ljos");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&ljos, "#!/bin/sh\nexit 0\n").unwrap();
+        let _path = crate::set_path(&bin);
+        let wanted = format!(
+            "{} hook",
+            crate::tools::sh_word(&ljos.display().to_string())
+        );
+        for runner in ["claude", "cursor", "codex"] {
+            let file = dir.path().join(format!("{runner}.json"));
+            let old = format!("{} hook", ljos.display());
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let step = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(step.detail.contains("repaired the command"), "{step:?}");
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], wanted,
+                "{runner}"
+            );
+            let again = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(
+                again.detail.contains("carries the memory hook"),
+                "{runner}: {again:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reonboard_quotes_shell_metacharacters_in_an_owned_hook_path() {
+        let _env_read = crate::test_env_read_lock();
+        for program in [
+            "/opt/ljos$(echo)/bin/ljos",
+            "/opt/ljos`echo`/bin/ljos",
+            "/opt/ljos'quote/bin/ljos",
+            "/opt/ljos\"quote/bin/ljos",
+        ] {
+            let old = format!("{program} hook");
+            let fixed = repaired_seat_hook_command(&old, "ljos hook")
+                .unwrap_or_else(|| panic!("shell metacharacters stayed unquoted: {old}"));
+            assert_eq!(fixed, format!("{} hook", tools::sh_word(program)));
+        }
+    }
+
+    #[test]
+    fn reonboard_requotes_noncanonical_owned_hook_words() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        let path = "/opt/ljos$(echo)/bin/ljos";
+        let wanted = format!("{} hook", tools::sh_word(path));
+        for (name, old) in [
+            ("double", format!("\"{path}\" hook")),
+            ("breakout", "'/opt/ljos'$(echo)'/bin/ljos' hook".to_string()),
+        ] {
+            let file = dir.path().join(format!("{name}.json"));
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let step = hook_step(&file, &["PreToolUse".to_string()], false);
+            assert!(step.detail.contains("repaired the command"), "{step:?}");
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], wanted,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reonboard_leaves_prefixed_wrapped_and_working_absolute_hooks() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        for (name, old, groups) in [
+            ("seat-prefix", "LJOS_SEAT=reviewer ljos hook", 5),
+            ("env-prefix", "env LJOS_SEAT=reviewer ljos hook", 5),
+            ("wrapper", "/opt/ljos-wrapper.sh hook", 5),
+            ("quoted-absolute", "'/opt/My Tools/ljos' hook", 4),
+            ("absolute", "/opt/ljos/bin/ljos hook", 4),
+        ] {
+            let file = dir.path().join(format!("{name}.json"));
+            crate::write_file(
+                &file,
+                serde_json::json!({
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            hook_step(&file, &["PreToolUse".to_string()], false);
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                value["hooks"]["PreToolUse"][0]["hooks"][0]["command"], old,
+                "{name}"
+            );
+            assert_eq!(
+                value["hooks"]["PreToolUse"].as_array().unwrap().len(),
+                groups,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_an_unrequested_hook_keeps_its_foreign_group_entries() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "/opt/ljos/bin/ljos hook",
+                                "timeout": 20
+                            },
+                            {
+                                "type": "command",
+                                "command": "/usr/bin/true",
+                                "foreignExtra": "keep"
+                            }
+                        ]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = hook_step(&file, &["PreToolUse".to_string()], false);
+        assert!(step.ok, "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let groups = value["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{value}");
+        assert_eq!(
+            groups[0]["hooks"],
+            serde_json::json!([{
+                "type": "command",
+                "command": "/usr/bin/true",
+                "foreignExtra": "keep"
+            }])
+        );
+    }
+
+    #[test]
+    fn removing_an_unrequested_hook_drops_an_unquoted_spaced_path() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let old = "/opt/My Tools/ljos hook";
+        let foreign = serde_json::json!({"type": "command", "command": "/usr/bin/true"});
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": old, "timeout": 20}]
+                        },
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {"type": "command", "command": old, "timeout": 20},
+                                foreign.clone()
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = hook_step(&file, &["PreToolUse".to_string()], false);
+        assert!(step.detail.contains("dropped from PostToolUse"), "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"]["PostToolUse"],
+            serde_json::json!([{"matcher": "Bash", "hooks": [foreign]}]),
+            "{value}"
+        );
+    }
+
     /// The memory hook merges into a runner's hooks file once per event and
     /// is not added twice.
     #[test]
@@ -110490,6 +111147,43 @@ lesson, due yesterday, seat ada
         )]
         std::fs::write(&dropped_file, serde_json::to_string(&dropped).unwrap()).unwrap();
         assert!(!super::cursor_hooks_satisfy(&dropped_file, &claude));
+    }
+
+    #[test]
+    fn cursor_reonboard_repairs_an_expanding_hook_command_in_place() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cursor/hooks.json");
+        let claude = dir.path().join("claude/settings.json");
+        let empty_path = dir.path().join("empty-bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _path = crate::set_path(&empty_path);
+        let program = "/opt/ljos$(echo)/bin/ljos";
+        crate::write_file(
+            &file,
+            serde_json::json!({
+                "version": 1,
+                "hooks": {
+                    "beforeShellExecution": [{
+                        "command": format!("{program} hook"),
+                        "timeout": 20
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let step = cursor_hook_step(&file, &claude, false);
+        assert!(step.detail.contains("repaired"), "{step:?}");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let entries = value["hooks"]["beforeShellExecution"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{value}");
+        assert_eq!(
+            entries[0]["command"],
+            format!("{} hook", tools::sh_word(program))
+        );
     }
 
     /// A seat hook an earlier onboard wrote with `failClosed` loses it,

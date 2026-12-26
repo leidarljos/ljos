@@ -20,7 +20,12 @@ pub struct Held {
     pub last: Option<i64>,
 }
 
-/// `6h`, `90m`, `2d`, `45s`.
+/// `6h`, `90m`, `2d`, `45s`. A bare number is minutes.
+///
+/// # Errors
+///
+/// The text is not a duration, or the length does not fit in an `i64`
+/// timestamp.
 pub fn parse_idle(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
@@ -28,13 +33,29 @@ pub fn parse_idle(s: &str) -> Result<Duration> {
         .parse()
         .map_err(|_| anyhow::anyhow!("{}", crate::public_text::idle_line(s)))?;
     let secs = match unit {
-        "s" => n,
-        "m" | "" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86400,
+        "s" => Some(n),
+        "m" | "" => n.checked_mul(60),
+        "h" => n.checked_mul(3_600),
+        "d" => n.checked_mul(86_400),
         _ => bail!("{}", crate::public_text::idle_line(s)),
     };
+    let Some(secs) = secs.filter(|secs| i64::try_from(*secs).is_ok()) else {
+        bail!("{}", crate::public_text::idle_unfit_line(s));
+    };
     Ok(Duration::from_secs(secs))
+}
+
+/// A reap window. Claim times have one-minute resolution.
+///
+/// # Errors
+///
+/// [`parse_idle`] fails, or the window is shorter than one minute.
+pub fn parse_reap_idle(s: &str) -> Result<Duration> {
+    let idle = parse_idle(s)?;
+    if idle < Duration::from_secs(60) {
+        bail!("{}", crate::public_text::idle_minute_line(s));
+    }
+    Ok(idle)
 }
 
 /// The tracker's `[2026-10-13 Tue 16:01]`, read in this machine's zone.
@@ -87,13 +108,22 @@ pub fn held_from_json(json: &str) -> Result<Vec<Held>> {
 }
 
 /// When the window of `idle` before `now` opens, Unix seconds.
-fn window_start(idle: Duration, now: i64) -> i64 {
-    now.saturating_sub_unsigned(idle.as_secs())
+/// `None` when `idle` does not fit in a timestamp.
+fn window_start(idle: Duration, now: i64) -> Option<i64> {
+    let secs = i64::try_from(idle.as_secs()).ok()?;
+    now.checked_sub(secs)
 }
 
 /// The claims idle past `idle` at `now`. A claim with no time is idle.
+/// A duration that does not fit in a timestamp matches nothing. A window
+/// that opens before every timestamp matches only a claim with no time.
 pub fn idle_claims(held: &[Held], idle: Duration, now: i64) -> Vec<Held> {
-    let cut = window_start(idle, now);
+    let Some(cut) = window_start(idle, now) else {
+        if i64::try_from(idle.as_secs()).is_err() {
+            return Vec::new();
+        }
+        return held.iter().filter(|h| h.last.is_none()).cloned().collect();
+    };
     held.iter()
         .filter(|h| h.last.is_none_or(|t| t < cut))
         .cloned()
@@ -167,12 +197,15 @@ fn when(t: Option<i64>) -> String {
 /// Release every claim idle past `idle` and mail its seat. Without
 /// `apply`, print what would happen and write nothing.
 pub fn reap(idle: Duration, apply: bool) -> Result<String> {
+    if i64::try_from(idle.as_secs()).is_err() {
+        bail!("reap: --idle is longer than a timestamp can hold");
+    }
     let said = crate::run_captured("vissue", &["claims", "--json"])?;
     let mut held = held_from_json(&said.stdout)?;
     let export = crate::run_captured("vissue", &["export"])?.stdout;
     let now = Local::now().timestamp();
     let entries = newest_entries(&export);
-    let commits = newest_commits(window_start(idle, now));
+    let commits = newest_commits(window_start(idle, now).unwrap_or(now));
     for h in &mut held {
         h.last = h
             .last
@@ -431,6 +464,50 @@ mod tests {
         assert_eq!(parse_idle("2d").unwrap().as_secs(), 172800);
         assert!(parse_idle("6x").is_err());
         assert!(parse_idle("h").is_err());
+    }
+
+    #[test]
+    fn reap_idle_needs_one_minute() {
+        let _env_read = crate::test_env_read_lock();
+        for value in ["0", "0s", "59s"] {
+            let err = parse_reap_idle(value).unwrap_err().to_string();
+            assert!(err.contains("must be at least 1m"), "{value}: {err}");
+        }
+        assert_eq!(parse_reap_idle("1m").unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_reap_idle("60s").unwrap(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_huge_idle_does_not_fit_in_a_timestamp() {
+        let _env_read = crate::test_env_read_lock();
+        let err = parse_idle("18446744073709551615h").unwrap_err().to_string();
+        assert!(err.contains("does not fit in a timestamp"), "{err}");
+        assert!(
+            !err.contains("18446744073709551615"),
+            "a long span is not repeated: {err}"
+        );
+        assert!(parse_idle("18446744073709551615s").is_err());
+        assert!(parse_idle("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn a_huge_idle_does_not_release_a_fresh_claim() {
+        let _env_read = crate::test_env_read_lock();
+        let now = 1_700_000_000;
+        let held = vec![Held {
+            id: "fresh".into(),
+            holder: "ada".into(),
+            title: "new".into(),
+            last: Some(now),
+        }];
+        let ids: Vec<_> = idle_claims(&held, Duration::from_secs(u64::MAX), now)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert!(
+            ids.is_empty(),
+            "a duration that does not fit idled a fresh claim: {ids:?}"
+        );
     }
 
     #[test]
