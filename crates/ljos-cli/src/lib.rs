@@ -59653,42 +59653,101 @@ fn line_is_issue_id(line: &str, issue: &str) -> bool {
     rest.trim() == issue
 }
 
-fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
+fn issue_heading(text: &str, issue: &str) -> Option<vissue_core::IssueHeading> {
+    let doc = vissue_core::IssueDoc::parse("", PathBuf::new(), text).ok()?;
+    doc.headings.into_iter().find(|heading| heading.id == issue)
+}
+
+/// Where `issue`'s logbook sits: the index of its first line after
+/// `:LOGBOOK:`, with the drawer's lines, or the index at which to open one.
+///
+/// Planning lines and drawers are those `vissue_core::org` names. A line
+/// that only looks like `:ID:` inside another drawer is not this heading.
+fn logbook_site(
+    lines: &[&str],
+    heading: &vissue_core::IssueHeading,
+) -> (usize, Option<Vec<String>>) {
+    let start = heading.line_start.saturating_sub(1);
+    let end = heading.line_end.min(lines.len());
+    let mut i = start + 1;
+    while i < end && !vissue_core::org::parse_planning_line(lines[i]).is_empty() {
+        i += 1;
+    }
+    let mut open_at = i;
+    while i < end {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !vissue_core::org::opens_a_drawer(trimmed) {
+            break;
+        }
+        let logbook = trimmed.eq_ignore_ascii_case(":LOGBOOK:");
+        let first = i + 1;
+        i = first;
+        while i < end && !lines[i].trim().eq_ignore_ascii_case(":END:") {
+            i += 1;
+        }
+        if logbook {
+            let held = lines[first..i]
+                .iter()
+                .map(|line| line.trim().to_string())
+                .collect();
+            return (first, Some(held));
+        }
+        i = (i + 1).min(end);
+        open_at = i;
+    }
+    (open_at, None)
+}
+
+/// Whether `:CLAIMED_BY:` names a seat other than `seat`.
+fn claimed_by_another_seat(heading: &vissue_core::IssueHeading, seat: &str) -> bool {
+    heading.claimed_by().is_some_and(|held| {
+        let (holder, _) = holder_parts(unscoped_holder(held, &heading.id));
+        seat_slug(&holder) != seat_slug(seat)
+    })
+}
+
+/// `text` with `entry` at the top of the logbook of the heading whose
+/// drawer has `issue`. `None` when the file does not hold that heading,
+/// the line is already there, or `claimed` would write over another seat.
+fn insert_logbook_line(
+    text: &str,
+    issue: &str,
+    entry: &str,
+    verb: &str,
+    seat: &str,
+) -> Option<String> {
+    let heading = issue_heading(text, issue)?;
+    let noted = verb.trim() == "noted";
+    if verb.trim() == "claimed" && claimed_by_another_seat(&heading, seat) {
+        return None;
+    }
     let ends_nl = text.ends_with('\n');
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    if ends_nl && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+    let lines: Vec<&str> = text.lines().collect();
+    let (at, held) = logbook_site(&lines, &heading);
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 3);
+    out.extend_from_slice(&lines[..at]);
+    match held {
+        Some(held)
+            if held
+                .iter()
+                .take_while(|line| !(noted && line.starts_with("- Note:")))
+                .any(|line| line == entry.trim()) =>
+        {
+            return None;
+        }
+        Some(_) => out.push(entry),
+        None => out.extend([":LOGBOOK:", entry, ":END:"]),
     }
-    let id_at = lines
-        .iter()
-        .position(|line| line_is_issue_id(line, issue))?;
-    let start = (0..=id_at)
-        .rev()
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(0);
-    let end = ((id_at + 1)..lines.len())
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(lines.len());
-    let block_end = end;
-    if let Some(rel) = lines[start..block_end]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    {
-        lines.insert(start + rel + 1, entry.to_string());
-    } else {
-        let rel = lines[start..block_end]
-            .iter()
-            .rposition(|line| line.trim() == ":END:")?;
-        let at = start + rel + 1;
-        lines.insert(at, ":END:".into());
-        lines.insert(at, entry.to_string());
-        lines.insert(at, ":LOGBOOK:".into());
-    }
-    let mut out = lines.join("\n");
+    out.extend_from_slice(&lines[at..]);
+    let mut next = out.join("\n");
     if ends_nl {
-        out.push('\n');
+        next.push('\n');
     }
-    Some(out)
+    Some(next)
 }
 
 /// Put `- {Verb} by {seat} [timestamp]` at the top of the issue's logbook.
@@ -59718,6 +59777,19 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
             let Some(heading) = doc.headings.iter_mut().find(|h| h.id == issue) else {
                 return Ok(false);
             };
+            if verb.trim() == "claimed" && claimed_by_another_seat(heading, seat) {
+                return Ok(false);
+            }
+            let noted = verb.trim() == "noted";
+            let already = heading
+                .logbook
+                .iter()
+                .map(vissue_core::LogEntry::render)
+                .take_while(|line| !(noted && line.trim().starts_with("- Note:")))
+                .any(|line| line.trim() == entry.trim());
+            if already {
+                return Ok(false);
+            }
             heading.logbook.insert(
                 0,
                 vissue_core::LogEntry {
@@ -59736,7 +59808,7 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
     with_wall_bounded_issues_lock(path, || {
         let mut pinned = std::fs::File::open(path)?;
         let text = read_fd_to_string(&mut pinned)?;
-        let Some(next) = insert_logbook_line(&text, issue, &entry) else {
+        let Some(next) = insert_logbook_line(&text, issue, &entry, verb, seat) else {
             return Ok(false);
         };
         replace_keeping_appended(path, next, pinned, text.len())?;
@@ -60097,18 +60169,14 @@ fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> 
     else {
         return false;
     };
+    let Some(heading) = issue_heading(&text, issue) else {
+        return false;
+    };
     let lines: Vec<&str> = text.lines().collect();
-    let Some(id_at) = lines.iter().position(|line| line_is_issue_id(line, issue)) else {
+    let (_, Some(held)) = logbook_site(&lines, &heading) else {
         return false;
     };
-    let Some(book) = lines[id_at..]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    else {
-        return false;
-    };
-    lines
-        .get(id_at + book + 1)
+    held.first()
         .is_some_and(|line| line.trim().starts_with(&want))
 }
 
@@ -89829,6 +89897,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stamp_lands_on_the_heading_whose_drawer_has_the_id() {
+        let text = "\
+* TODO other
+:PROPERTIES:
+:ID: demo-b
+:LOGBOOK:
+- Note taken from :ID: demo-a
+:END:
+:END:
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        let mut parts = next.split("* TODO ship");
+        let other = parts.next().unwrap_or("");
+        let ship = parts.next().unwrap_or("");
+        assert!(
+            !other.contains("- Noted by ada"),
+            "the other heading took the line:\n{next}"
+        );
+        assert!(
+            other.contains("- Note taken from :ID: demo-a"),
+            "the other heading's logbook stays:\n{next}"
+        );
+        assert!(ship.contains(":LOGBOOK:\n- Noted by ada"), "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "* TODO ship\n:PROPERTIES:\n:ID: demo-a\n:CLAIMED_BY: other\n:END:\n";
+        assert!(super::insert_logbook_line(
+            claimed,
+            "demo-a",
+            "- Claimed by ada [2026-12-16 Wed 23:02]",
+            "claimed",
+            "ada",
+        )
+        .is_none());
+    }
     /// A note appended on the inode the stamp is about to replace stays on the board.
     /// It stays after the lines that were already there.
     #[test]
@@ -89855,9 +89963,14 @@ mod tests {
                 .unwrap();
             appended.write_all(b"- paper one\n- paper two\n").unwrap();
         }
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -89884,9 +89997,14 @@ mod tests {
         std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
         let mut pinned = std::fs::File::open(path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         (pinned, seen.len(), next)
     }
 
@@ -89948,9 +90066,14 @@ mod tests {
         let mut pinned = std::fs::File::open(&path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
         assert!(seen.ends_with("- caf"), "{seen:?}");
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended_with(&path, next.clone(), pinned, seen.len(), |_| {
             append_to_board(&path, b"\xA9 done\n");
             Ok(())
