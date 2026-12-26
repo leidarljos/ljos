@@ -10096,6 +10096,9 @@ fn is_repairable_seat_hook(h: &Value) -> bool {
         .is_some()
 }
 
+/// A path is requoted only when it names a file as written. A wrapper such
+/// as `/usr/bin/env ... /bin/ljos` or a path the shell expands is someone
+/// else's command, and one quoted word of it would not run.
 fn repaired_seat_hook_command(command: &str, wanted: &str) -> Option<String> {
     if command == wanted {
         return None;
@@ -10103,6 +10106,9 @@ fn repaired_seat_hook_command(command: &str, wanted: &str) -> Option<String> {
     let path = repairable_seat_hook_path(command)?;
     if path == "ljos" {
         return Some(wanted.to_string());
+    }
+    if !Path::new(&path).is_file() {
+        return None;
     }
     let fixed = format!("{} hook", tools::sh_word(&path));
     (fixed != command).then_some(fixed)
@@ -95692,16 +95698,16 @@ Body.\n",
     #[test]
     fn reonboard_quotes_shell_metacharacters_in_an_owned_hook_path() {
         let _env_read = crate::test_env_read_lock();
-        for program in [
-            "/opt/ljos$(echo)/bin/ljos",
-            "/opt/ljos`echo`/bin/ljos",
-            "/opt/ljos'quote/bin/ljos",
-            "/opt/ljos\"quote/bin/ljos",
-        ] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["ljos$(echo)", "ljos`echo`", "ljos'quote", "ljos\"quote"] {
+            let bin = dir.path().join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::install_executable(&bin.join("ljos"), "#!/bin/sh\nexit 0\n").unwrap();
+            let program = bin.join("ljos").display().to_string();
             let old = format!("{program} hook");
             let fixed = repaired_seat_hook_command(&old, "ljos hook")
                 .unwrap_or_else(|| panic!("shell metacharacters stayed unquoted: {old}"));
-            assert_eq!(fixed, format!("{} hook", tools::sh_word(program)));
+            assert_eq!(fixed, format!("{} hook", tools::sh_word(&program)));
         }
     }
 
@@ -95712,11 +95718,15 @@ Body.\n",
         let empty_path = dir.path().join("empty-bin");
         std::fs::create_dir_all(&empty_path).unwrap();
         let _path = crate::set_path(&empty_path);
-        let path = "/opt/ljos$(echo)/bin/ljos";
-        let wanted = format!("{} hook", tools::sh_word(path));
+        let base = dir.path().display().to_string();
+        let bin = dir.path().join("ljos$(echo)/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&bin.join("ljos"), "#!/bin/sh\nexit 0\n").unwrap();
+        let path = format!("{base}/ljos$(echo)/bin/ljos");
+        let wanted = format!("{} hook", tools::sh_word(&path));
         for (name, old) in [
             ("double", format!("\"{path}\" hook")),
-            ("breakout", "'/opt/ljos'$(echo)'/bin/ljos' hook".to_string()),
+            ("breakout", format!("'{base}/ljos'$(echo)'/bin/ljos' hook")),
         ] {
             let file = dir.path().join(format!("{name}.json"));
             crate::write_file(
@@ -95754,6 +95764,13 @@ Body.\n",
             ("seat-prefix", "LJOS_SEAT=reviewer ljos hook", 5),
             ("env-prefix", "env LJOS_SEAT=reviewer ljos hook", 5),
             ("wrapper", "/opt/ljos-wrapper.sh hook", 5),
+            (
+                "env-wrapper",
+                "/usr/bin/env LJOS_SEAT=reviewer /opt/ljos/bin/ljos hook",
+                5,
+            ),
+            ("timeout", "/usr/bin/timeout 10 /opt/ljos/bin/ljos hook", 5),
+            ("expanding", "/home/$USER/.cargo/bin/ljos hook", 5),
             ("quoted-absolute", "'/opt/My Tools/ljos' hook", 4),
             ("absolute", "/opt/ljos/bin/ljos hook", 4),
         ] {
@@ -111159,7 +111176,11 @@ lesson, due yesterday, seat ada
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&empty_path).unwrap();
         let _path = crate::set_path(&empty_path);
-        let program = "/opt/ljos$(echo)/bin/ljos";
+        let bin = dir.path().join("ljos$(echo)/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::install_executable(&bin.join("ljos"), "#!/bin/sh\nexit 0\n").unwrap();
+        let program = bin.join("ljos").display().to_string();
+        let program = program.as_str();
         crate::write_file(
             &file,
             serde_json::json!({
