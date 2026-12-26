@@ -743,8 +743,12 @@ sets `PACKSET_TIMEOUT_MS` may use the shorter of those two for that read.
 `LJOS_PACK_TIMEOUT_MS` caps an interactive call (default 4000, at most 5000).
 `LJOS_HOOK_PACK_TIMEOUT_MS` caps a hook (default 1500, at most 2000).
 `PACKSET_TIMEOUT_MS` applies when the matching one of those is unset, and
-it cannot stretch these calls past the caps. A 503 waits the `Retry-After`
-seconds once and sends the same request with the same deadline. A second
+it cannot stretch these calls past the caps. A loopback connect that is
+refused or would block is tried again inside a two-second budget the whole
+command shares. A request that has put any byte on the wire is not sent
+again, and a hook tries once. A 503 waits the `Retry-After`
+seconds once, plus a jitter of at most half the time left after that wait,
+and sends the same request with the same deadline. A second
 503, or a deadline that has passed, stops. The command prints the JSON
 `error` field on one line and does not retry for the rest of the timeout.
 A search or a recall keeps asking a writer that reports busy, with a

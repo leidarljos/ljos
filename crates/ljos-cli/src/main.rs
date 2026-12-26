@@ -8895,6 +8895,7 @@ fn run_command() -> Result<()> {
         from_rows = Some(rows);
     }
     ljos_cli::seat_resolve::prepare(seat_flag, seat_kind(&cmd));
+    let _retry = ljos_cli::pack_link::CallRetryBudget::enter();
     // A lesson left while the pack was busy goes out on the next call
     // that writes. A read, a dry run, onboard, offboard, uninstall and
     // doctor leave the queue where it is and do not create its lock.

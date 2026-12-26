@@ -1411,8 +1411,12 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     #[cfg(test)]
     CONNECT_TRIES.with(|cell| cell.set(cell.get().saturating_add(1)));
     if let Err(err) = &result {
-        if !was_spent && !in_transient_retry() {
-            circuit_record_failure(addr, err);
+        if !was_spent {
+            if in_transient_retry() {
+                PENDING_CONNECT_FAILURE.with(|cell| cell.set(Some(err.kind())));
+            } else {
+                circuit_record_failure(addr, err);
+            }
         }
         // A short connect cap used to mark the pack quiet while the call
         // still had time, so the write behind a listing never opened a
@@ -2284,9 +2288,9 @@ impl PacksetClient {
     }
 
     /// [`exchange`] again while a loopback connect is refused or would
-    /// block, inside the call's retry budget. A request that has put any
-    /// byte on the wire is not sent again. Each refused connect is not a
-    /// circuit failure until the budget is gone.
+    /// block, inside the command's retry budget. A request that has put any
+    /// byte on the wire is not sent again. A connect that failed is one
+    /// circuit failure, recorded once the retries stop.
     fn exchange_resilient(
         &self,
         addr: SocketAddr,
@@ -2295,20 +2299,20 @@ impl PacksetClient {
         timeout: Duration,
     ) -> Result<Answer, Error> {
         let _retry = TransientRetry::enter();
-        let started = CALL_RETRY_START
-            .with(std::cell::Cell::get)
-            .unwrap_or_else(Instant::now);
         let outer = clock_deadline();
         let mut pause = TRANSIENT_FIRST;
         loop {
+            PENDING_CONNECT_FAILURE.with(|cell| cell.set(None));
+            let attempt_started = Instant::now();
             match self.exchange(addr, call, allow, timeout) {
                 Ok(answer) => return Ok(answer),
                 Err(attempt) => {
                     let room = error_io(&attempt.err).and_then(|io| {
-                        if !retry_permitted(call.method, attempt.bytes_sent, io) {
+                        if !retry_permitted(addr, attempt.bytes_sent, io) {
                             return None;
                         }
-                        transient_room(started, outer)
+                        charge_retry(attempt_started.elapsed());
+                        transient_room(outer)
                     });
                     let Some(room) = room else {
                         return Err(finish_attempt(addr, attempt));
@@ -2317,7 +2321,9 @@ impl PacksetClient {
                         return Err(finish_attempt(addr, attempt));
                     }
                     let jitter = retry_jitter().min(room.saturating_sub(pause) / 2);
-                    std::thread::sleep(pause.saturating_add(jitter).min(room));
+                    let wait = pause.saturating_add(jitter).min(room);
+                    std::thread::sleep(wait);
+                    charge_retry(wait);
                     pause = pause.saturating_mul(2).min(TRANSIENT_CAP);
                 }
             }
@@ -2807,13 +2813,16 @@ const TRANSIENT_HEADROOM: Duration = Duration::from_millis(220);
 
 thread_local! {
     static CALL_RETRY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static CALL_RETRY_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static CALL_RETRY_SPENT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     static NO_TRANSIENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TRANSIENT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PENDING_CONNECT_FAILURE: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// One retry budget for every pack call of this command. A nested enter
-/// keeps the budget the outer call started.
+/// One retry budget for every pack call of this command. It is spent by
+/// failed attempts and the pauses between them, not by calls that
+/// answered. A nested enter keeps the budget the outer call started.
 pub struct CallRetryBudget {
     _thread: std::marker::PhantomData<*const ()>,
 }
@@ -2827,7 +2836,7 @@ impl CallRetryBudget {
     pub fn enter() -> CallRetryGuard {
         CALL_RETRY.with(|cell| {
             if cell.get() == 0 {
-                CALL_RETRY_START.with(|start| start.set(Some(Instant::now())));
+                CALL_RETRY_SPENT.with(|spent| spent.set(Duration::ZERO));
             }
             cell.set(cell.get().saturating_add(1));
         });
@@ -2847,7 +2856,7 @@ impl Drop for CallRetryGuard {
             let next = cell.get().saturating_sub(1);
             cell.set(next);
             if next == 0 {
-                CALL_RETRY_START.with(|start| start.set(None));
+                CALL_RETRY_SPENT.with(|spent| spent.set(Duration::ZERO));
             }
         });
     }
@@ -2945,16 +2954,18 @@ fn error_io(err: &Error) -> Option<&std::io::Error> {
     }
 }
 
-fn is_transient_io(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::TimedOut
-    ) && !is_circuit_open(err)
+/// A timeout is not transient: the quiet pack, a spent side budget and a
+/// dropped SYN all report one, and each has already waited its wait.
+fn is_transient_io(addr: SocketAddr, err: &std::io::Error) -> bool {
+    addr.ip().is_loopback()
+        && matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+        )
+        && !is_circuit_open(err)
 }
 
-fn retry_permitted(_method: &str, bytes_sent: bool, io: &std::io::Error) -> bool {
+fn retry_permitted(addr: SocketAddr, bytes_sent: bool, io: &std::io::Error) -> bool {
     if !CallRetryBudget::held() || NO_TRANSIENT.with(std::cell::Cell::get) > 0 {
         return false;
     }
@@ -2964,7 +2975,11 @@ fn retry_permitted(_method: &str, bytes_sent: bool, io: &std::io::Error) -> bool
     if bytes_sent {
         return false;
     }
-    is_transient_io(io)
+    is_transient_io(addr, io)
+}
+
+fn charge_retry(spent: Duration) {
+    CALL_RETRY_SPENT.with(|cell| cell.set(cell.get().saturating_add(spent)));
 }
 
 fn retry_jitter() -> Duration {
@@ -2985,12 +3000,21 @@ fn capped_jitter(wait: Duration) -> Duration {
     raw.min(left.saturating_sub(wait) / 2)
 }
 
-fn transient_room(started: Instant, outer: Option<Instant>) -> Option<Duration> {
-    let spent = started.elapsed();
+fn transient_room(outer: Option<Instant>) -> Option<Duration> {
+    let spent = CALL_RETRY_SPENT.with(std::cell::Cell::get);
     if spent >= TRANSIENT_WINDOW {
         return None;
     }
     let mut room = TRANSIENT_WINDOW.saturating_sub(spent);
+    if let Some(left) = crate::tool_bound::remaining() {
+        room = room.min(left);
+    }
+    if let Some(left) = crate::wall_left() {
+        room = room.min(left.saturating_sub(TRANSIENT_HEADROOM));
+    }
+    if let Some(ms) = super::side_remaining_ms() {
+        room = room.min(Duration::from_millis(ms));
+    }
     if let Some(outer) = outer {
         let left = outer
             .saturating_duration_since(Instant::now())
@@ -3017,17 +3041,12 @@ fn transient_room(started: Instant, outer: Option<Instant>) -> Option<Duration> 
     Some(room).filter(|left| !left.is_zero())
 }
 
+/// Only a connect that failed in the last attempt counts toward the
+/// circuit. A read the pack accepted and left silent is `WouldBlock` on
+/// Linux and `TimedOut` on macOS, and neither is a connect failure.
 fn finish_attempt(addr: SocketAddr, attempt: AttemptErr) -> Error {
-    if let Some(io) = error_io(&attempt.err) {
-        // A silent read is the pack accepting and not answering. Counting
-        // that timeout opens the circuit for the next call on this address.
-        let connect_failure = matches!(
-            io.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
-        );
-        if in_transient_retry() && connect_failure && !is_circuit_open(io) {
-            circuit_record_failure(addr, io);
-        }
+    if let Some(kind) = PENDING_CONNECT_FAILURE.with(std::cell::Cell::take) {
+        circuit_record_failure(addr, &std::io::Error::from(kind));
     }
     attempt.err
 }
@@ -3052,10 +3071,8 @@ fn send(live: &mut Slot, origin: &Url, call: &Wire<'_>, timeout: Duration) -> Re
     // and search. The first silent read spends its request timeout, and
     // the later ones return at once instead of waiting that timeout again.
     if let Err(err) = &result {
-        if io_is_quiet(&err.io) && !was_spent && (!in_transient_retry() || clock_is_spent()) {
+        if io_is_quiet(&err.io) && !was_spent {
             mark_pack_quiet();
-            note_pack_timeout();
-        } else if io_is_quiet(&err.io) && !was_spent {
             note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
@@ -4342,10 +4359,9 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let _budget = CallRetryBudget::enter();
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
-        assert!(!retry_permitted("POST", true, &refused));
-        assert!(!retry_permitted("GET", true, &refused));
-        assert!(retry_permitted("POST", false, &refused));
-        assert!(retry_permitted("GET", false, &refused));
+        let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert!(!retry_permitted(local, true, &refused));
+        assert!(retry_permitted(local, false, &refused));
         let sent = post_wire_io(std::io::Error::new(std::io::ErrorKind::WriteZero, "closed"));
         let err = anyhow::Error::from(Error::Io(sent));
         assert!(crate::pack_link::write_bytes_sent(&err));
@@ -4372,5 +4388,75 @@ mod tests {
         let state = map.get(&addr).expect("one failure recorded");
         assert_eq!(state.consecutive_failures, 1);
         assert!(state.open_until.is_none());
+    }
+
+    #[test]
+    fn only_a_refused_or_blocked_loopback_connect_is_transient() {
+        let _env_read = crate::test_env_read_lock();
+        let _budget = CallRetryBudget::enter();
+        let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.7:9".parse().unwrap();
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let blocked = std::io::Error::new(std::io::ErrorKind::WouldBlock, "again");
+        assert!(retry_permitted(local, false, &refused));
+        assert!(retry_permitted(local, false, &blocked));
+        assert!(!retry_permitted(remote, false, &refused));
+        assert!(!retry_permitted(local, false, &quiet_io()));
+        assert!(!retry_permitted(local, false, &budget_spent()));
+        let open = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            CircuitOpen("connection refused (pack circuit open)"),
+        );
+        assert!(!retry_permitted(local, false, &open));
+    }
+
+    #[test]
+    fn the_retry_budget_is_spent_by_retries_not_by_answers() {
+        let _env_read = crate::test_env_read_lock();
+        let outer = CallRetryBudget::enter();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(transient_room(None), Some(TRANSIENT_WINDOW));
+        charge_retry(Duration::from_millis(1500));
+        {
+            let _inner = CallRetryBudget::enter();
+            let room = transient_room(None).unwrap();
+            assert!(room <= Duration::from_millis(500), "{room:?}");
+            charge_retry(Duration::from_millis(500));
+        }
+        assert_eq!(transient_room(None), None);
+        drop(outer);
+        let _next = CallRetryBudget::enter();
+        assert_eq!(transient_room(None), Some(TRANSIENT_WINDOW));
+    }
+
+    #[test]
+    fn a_silent_read_is_not_a_circuit_failure() {
+        let _env_read = crate::test_env_read_lock();
+        let addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        circuits().lock().unwrap().remove(&addr);
+        let silent = AttemptErr {
+            err: Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable",
+            )),
+            bytes_sent: true,
+        };
+        PENDING_CONNECT_FAILURE.with(|cell| cell.set(None));
+        let _ = finish_attempt(addr, silent);
+        assert!(!circuits().lock().unwrap().contains_key(&addr));
+        let timed_out = AttemptErr {
+            err: Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timed out",
+            )),
+            bytes_sent: false,
+        };
+        PENDING_CONNECT_FAILURE.with(|cell| cell.set(Some(std::io::ErrorKind::TimedOut)));
+        let _ = finish_attempt(addr, timed_out);
+        let map = circuits().lock().unwrap();
+        let state = map.get(&addr).expect("a timed-out connect is recorded");
+        assert_eq!(state.consecutive_failures, 1);
+        drop(map);
+        circuits().lock().unwrap().remove(&addr);
     }
 }
