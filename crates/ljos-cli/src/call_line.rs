@@ -277,6 +277,8 @@ fn ids_of(p: &Proc) -> BTreeMap<String, String> {
 /// expands, then a program text that quotes the words for the call that
 /// replaces it.
 fn fitting<'a>(waiting: &[&'a Line], argv: &[String]) -> Vec<&'a Line> {
+    type Reading<'cmd> = &'cmd dyn Fn(&[Word]) -> bool;
+
     let argv = &argv[crate::prefix_end(argv).0..];
     let as_script = |command: &[Word], word: fn(&Word, &str) -> bool| {
         // The kernel puts a script's interpreter before it, with one flag
@@ -285,7 +287,7 @@ fn fitting<'a>(waiting: &[&'a Line], argv: &[String]) -> Vec<&'a Line> {
             .filter_map(|skip| argv.get(skip..))
             .any(|argv| runs_as(command, argv, word))
     };
-    let readings: [&dyn Fn(&[Word]) -> bool; 3] = [
+    let readings: [Reading<'_>; 3] = [
         &|command| as_script(command, same_word),
         &|command| as_script(command, expands_to),
         &|command| command.iter().any(|text| quotes(text, argv)),
