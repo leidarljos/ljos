@@ -438,7 +438,7 @@ persistent ``$XDG_CACHE_HOME/ljos`` cache to force a sparse-index check
 once a day.
 
 Doctor runs that lookup as ``curl -q``, so curl reads no curlrc.
-A proxy, CA bundle or other option kept only in ``~/.curlrc``, ``~/.config/curlrc`` or another curlrc does not reach it, and on a network that needs that proxy the row says crates.io did not answer.
+A proxy, CA bundle or other option kept only in a curlrc, such as ``.curlrc`` in the home directory, does not reach it, and on a network that needs that proxy the row says crates.io did not answer.
 The environment still applies: ``https_proxy``, ``HTTPS_PROXY``, ``ALL_PROXY`` and ``NO_PROXY`` name the proxy, and ``CURL_CA_BUNDLE``, ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` name the CA certificates.
 Set the proxy or the CA bundle in one of those variables in the shell that runs ``ljos doctor``.
 
