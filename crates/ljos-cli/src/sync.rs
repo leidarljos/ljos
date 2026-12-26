@@ -2389,8 +2389,16 @@ pub(crate) fn has_scoped_root() -> bool {
 /// without matching the sentence the seal printed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PassingSeal {
-    Wait { text: String, why: String },
-    Drop { text: String, why: String },
+    /// `can_seal` said no before the atoms were read or a log was written.
+    Blocked,
+    Wait {
+        text: String,
+        why: String,
+    },
+    Drop {
+        text: String,
+        why: String,
+    },
     Unchanged(String),
     Sealed(String),
 }
@@ -2414,11 +2422,14 @@ enum SealKind {
 /// The pack did not answer, or age refused to seal for a reason other
 /// than being absent.
 pub fn seal_ticket_in_passing(issue: &str) -> Result<String> {
-    Ok(seal_text(seal_ticket_in_passing_checked(issue, None)?))
+    Ok(seal_text(seal_ticket_in_passing_checked(
+        issue, None, None,
+    )?))
 }
 
 fn seal_text(done: PassingSeal) -> String {
     match done {
+        PassingSeal::Blocked => String::new(),
         PassingSeal::Wait { text, .. }
         | PassingSeal::Drop { text, .. }
         | PassingSeal::Unchanged(text)
@@ -2428,10 +2439,12 @@ fn seal_text(done: PassingSeal) -> String {
 
 /// [`seal_ticket_in_passing`] for one root when `root` is set, classified
 /// so a drain can keep a seal queued while age is absent and drop one
-/// whose root has no scope.
+/// whose root has no scope. `can_seal` is asked before the atoms are read
+/// and before each log is written; `false` returns [`PassingSeal::Blocked`].
 pub(crate) fn seal_ticket_in_passing_checked(
     issue: &str,
     root: Option<&Path>,
+    mut can_seal: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<PassingSeal> {
     let mode = tracker_git(false);
     let mut atoms: Option<Vec<Value>> = None;
@@ -2467,6 +2480,11 @@ pub(crate) fn seal_ticket_in_passing_checked(
         let ticket = match &atoms {
             Some(ticket) => ticket,
             None => {
+                if let Some(check) = can_seal.as_deref_mut() {
+                    if !check() {
+                        return Ok(PassingSeal::Blocked);
+                    }
+                }
                 let client = crate::pack()?;
                 let all = crate::atoms_lean(&client, &client.workspace())?;
                 atoms.insert(
@@ -2481,6 +2499,11 @@ pub(crate) fn seal_ticket_in_passing_checked(
         }
         if let Err(e) = crate::tracker_push::prepare_tracker(&root, false, true) {
             out.push_str(&format!("sync: merge setup: {e}\n"));
+        }
+        if let Some(check) = can_seal.as_deref_mut() {
+            if !check() {
+                return Ok(PassingSeal::Blocked);
+            }
         }
         let (said, kind) = seal_ticket(&root, &scope, issue, ticket, mode == TrackerGit::Push)?;
         out.push_str(&said);
@@ -2561,10 +2584,11 @@ fn seal_ticket(
         });
         return Ok((out, SealKind::Sealed));
     }
-    if out.trim().is_empty() {
-        Ok((out, SealKind::Unchanged))
-    } else {
+    // "already holds the atoms" is a log that needs nothing, not a failure.
+    if out.contains("warning:") {
         Ok((out, SealKind::Warn))
+    } else {
+        Ok((out, SealKind::Unchanged))
     }
 }
 
@@ -10769,6 +10793,58 @@ mod tests {
         assert!(said.contains("1 changed"), "{said}");
         let (view, out) = fix.peer_view();
         assert_eq!(view, log_lines(&atoms, &name, &name, false), "{out}");
+    }
+
+    /// A queued seal whose log already holds the ticket is unchanged, not
+    /// dropped. A gate that says no stops before the pack is asked.
+    #[test]
+    fn a_queued_seal_of_a_log_that_holds_the_ticket_is_unchanged() {
+        let _env_read = crate::test_env_read_lock();
+        if crate::require_tool(crate::test_tools::Tool::AgeKeygen) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _env = begin(dir.path());
+        let fix = Growth::new(dir.path());
+        let ticket: Vec<Value> = (1..=2)
+            .map(|n| atom(&format!("t{n}"), &format!("ticket lesson {n}"), &[]))
+            .map(|mut a| {
+                a["issue"] = "proj-t1".into();
+                a
+            })
+            .collect();
+        let (_, first) = seal_ticket(&fix.root, &fix.scope, "proj-t1", &ticket, false).unwrap();
+        assert_eq!(first, SealKind::Sealed);
+        let (said, again) = seal_ticket(&fix.root, &fix.scope, "proj-t1", &ticket, false).unwrap();
+        assert_eq!(again, SealKind::Unchanged, "{said}");
+        assert!(said.contains("already holds"), "{said}");
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(
+            fix.root.join(".ljos/sync.toml"),
+            format!(
+                "name = \"example-host\"\nrecipients = [\"{}\"]\n",
+                fix.public
+            ),
+        )
+        .unwrap();
+        let mode = std::env::var_os("LJOS_TRACKER_GIT");
+        std::env::set_var("LJOS_TRACKER_GIT", "commit");
+        let mut asked = 0;
+        let mut blocked = || {
+            asked += 1;
+            false
+        };
+        let gated = seal_ticket_in_passing_checked("proj-t1", Some(&fix.root), Some(&mut blocked));
+        match mode {
+            Some(mode) => std::env::set_var("LJOS_TRACKER_GIT", mode),
+            None => std::env::remove_var("LJOS_TRACKER_GIT"),
+        }
+        assert_eq!(gated.unwrap(), PassingSeal::Blocked);
+        assert_eq!(asked, 1);
     }
 
     /// A log an older ljos wrote, one sealed file and a digest of two

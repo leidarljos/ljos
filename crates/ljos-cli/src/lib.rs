@@ -28254,14 +28254,21 @@ fn seal_queued(
     if !root.exists() {
         return note_queue::SealOutcome::Drop("queued seal root is missing".into());
     }
-    if gate.wait_if_blocked().is_some() {
-        return note_queue::SealOutcome::Wait("queued note still pending".into());
-    }
-    match sync::seal_ticket_in_passing_checked(&seal.issue, Some(root)) {
+    let mut blocked: Option<note_queue::SealOutcome> = None;
+    let mut check = || match gate.wait_if_blocked() {
+        Some(wait) => {
+            blocked = Some(wait);
+            false
+        }
+        None => true,
+    };
+    match sync::seal_ticket_in_passing_checked(&seal.issue, Some(root), Some(&mut check)) {
         Ok(sync::PassingSeal::Sealed(said)) => note_queue::SealOutcome::Sealed(said),
         Ok(sync::PassingSeal::Unchanged(_)) => note_queue::SealOutcome::Nothing,
         Ok(sync::PassingSeal::Wait { why, .. }) => note_queue::SealOutcome::Wait(why),
         Ok(sync::PassingSeal::Drop { why, .. }) => note_queue::SealOutcome::Drop(why),
+        Ok(sync::PassingSeal::Blocked) => blocked
+            .unwrap_or_else(|| note_queue::SealOutcome::Wait("queued note still pending".into())),
         Err(e) if remember_should_queue(&e) || note_can_wait(&e) => {
             note_queue::SealOutcome::Wait(format!("{e:#}"))
         }
@@ -28581,14 +28588,16 @@ fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> O
 /// land stays queued for the next call.
 fn replay_ready_lessons() -> String {
     let dir = note_queue::state_dir();
-    if !note_queue::queue_exists(&dir) || note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     if pack_link::clock_left().is_some_and(|left| left <= std::time::Duration::from_millis(50)) {
         return String::new();
     }
     match flush_note_queue() {
-        Ok(done) if !done.kept.is_empty() => note_queue::drained_lines(&done),
+        Ok(done) if !done.kept.is_empty() || !done.sealed.is_empty() => {
+            note_queue::drained_lines(&done)
+        }
         _ => String::new(),
     }
 }
@@ -29943,7 +29952,7 @@ fn plain_refusal(why: &str) -> String {
 pub fn flush_queued_lessons() {
     let _retry = pack_link::CallRetryBudget::enter();
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return;
     }
     let _deadline = pack_link::CommandDeadline::enter(REMEMBER_BUDGET);
@@ -44455,6 +44464,9 @@ pub fn routine_git_line(line: &str) -> bool {
     !TROUBLE.iter().any(|mark| line.contains(mark))
 }
 
+/// The one line a write prints for every queued seal it names.
+const QUEUED_SYNC: &str = "The sync step is queued and will be sent on the next call.";
+
 /// Words that mean a tracker or sync step did not finish.
 const WRITE_TROUBLE: &[&str] = &[
     "refused",
@@ -44648,7 +44660,10 @@ fn plain_write_line(line: &str) -> String {
             None => format!("{lead}, so run `ljos sync`."),
         });
     }
-    if body.contains("could not") && !body.contains("not reached") {
+    if body.contains("could not")
+        && !body.contains("not reached")
+        && !(sync && body.contains("ljos doctor"))
+    {
         return say(format!(
             "The tracker write could not be committed ({}), so run `ljos doctor`.",
             clip_why(body)
@@ -44673,6 +44688,15 @@ fn plain_write_line(line: &str) -> String {
             "Sync could not update the tracker ({}), so run `ljos sync`.",
             clip_why(body)
         ));
+    }
+    if sync
+        && ((body.contains("queued") && body.contains("will be sent on the next call"))
+            || body.contains("ticket seal(s) still queued"))
+    {
+        return say(QUEUED_SYNC.into());
+    }
+    if sync && body.contains("ljos doctor") {
+        return say("The sync step could not reach the pack, so run `ljos doctor`.".into());
     }
     if sync && body.contains("warning") {
         return say(
@@ -44770,11 +44794,18 @@ pub fn without_routine_git(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    let mut seen_queued_sync = false;
     let mut out = String::new();
     for line in text.lines() {
         let trim = line.trim();
         if trim.starts_with("tracker git:") || trim.starts_with("sync:") {
             if let Some(shown) = present_write_line(line) {
+                if shown == QUEUED_SYNC {
+                    if seen_queued_sync {
+                        continue;
+                    }
+                    seen_queued_sync = true;
+                }
                 out.push_str(&shown);
                 out.push('\n');
             }
@@ -44874,6 +44905,26 @@ sync: committed chore(sync): runner grokbot atoms; not pushed (LJOS_TRACKER_GIT=
         assert!(skipped.contains("push was skipped"), "{skipped}");
         assert!(skipped.contains("`ljos sync`"), "{skipped}");
         assert!(!skipped.contains("tracker git:"), "{skipped}");
+    }
+
+    #[test]
+    fn a_queued_seal_is_one_line_that_asks_for_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let queued =
+            without_routine_git("sync: a write is queued and will be sent on the next call\n");
+        assert_eq!(queued, format!("{}\n", super::QUEUED_SYNC));
+        let both = without_routine_git(
+            "sync: 1 ticket seal(s) still queued (queued note still pending)\n\
+             sync: a write is queued and will be sent on the next call\n",
+        );
+        assert_eq!(both, format!("{}\n", super::QUEUED_SYNC));
+        let unreached = without_routine_git(
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n",
+        );
+        assert_eq!(
+            unreached,
+            "The sync step could not reach the pack, so run `ljos doctor`.\n"
+        );
     }
 
     #[test]
@@ -58275,13 +58326,8 @@ pub fn finish(
     Ok(out)
 }
 
-/// Send what waits in the note queue before finish seals the atom log.
-///
-/// The seal reads the pack, so a lesson that finish itself queued on a
-/// busy pack, or one an MCP `ljos_finish` found already queued, was left
-/// out of the log and went to the pack only on the next call, after the
-/// seal. The wait is the one the finish command gives its own flush.
-/// Nothing queued returns at once and writes nothing.
+/// The sync line finish prints. A ticket whose lesson is still queued is
+/// not sealed now: its seal is queued and runs after that lesson is sent.
 fn finish_seal_line(issue: &str) -> String {
     let dir = note_queue::state_dir();
     let pending = note_queue::pending_in(&dir);
@@ -58334,6 +58380,13 @@ fn queue_ticket_seal(dir: &Path, issue: &str) -> Result<bool> {
     Ok(queued)
 }
 
+/// Send what waits in the note queue before finish seals the atom log.
+///
+/// The seal reads the pack, so a lesson that finish itself queued on a
+/// busy pack, or one an MCP `ljos_finish` found already queued, was left
+/// out of the log and went to the pack only on the next call, after the
+/// seal. The wait is the one the finish command gives its own flush.
+/// Nothing queued returns at once and writes nothing.
 fn flush_queue_before_seal() -> String {
     let dir = note_queue::state_dir();
     if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {

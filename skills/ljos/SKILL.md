@@ -223,6 +223,9 @@ scope's `sync:HOST+SCOPE` copies, when it imports the adopt commit.
 A log is a base and the chunks sealed after it, `HOST.chunks/N.age`.
 `ljos finish` adds a chunk only when this machine can open its own log.
 When it cannot, finish prints a warning, leaves the atoms in the pack, and names `ljos sync`, which seals that log whole.
+When the ticket's own lesson is still in the note queue, finish does not seal. It queues one seal per tracker, and each runs on a later call once that lesson has left the note queue.
+When another write is queued and the pack is busy or does not answer, finish queues the seal the same way and says the sync step is queued, without asking for `ljos sync`.
+When the pack cannot be reached and no write waits, finish prints one line naming `ljos doctor`.
 A failed attributes stage does not cause that warning.
 A sync seals only the atoms added, changed or dropped as one chunk and
 leaves the base alone; a sync that changed no atom seals and commits
