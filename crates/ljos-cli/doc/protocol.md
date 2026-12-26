@@ -129,6 +129,9 @@ scope's `sync:HOST+SCOPE` copies, when it imports the adopt commit.
 A log is a base and the chunks sealed after it, `HOST.chunks/N.age`.
 `ljos finish` adds a chunk only when this machine can open its own log.
 When it cannot, finish prints a warning, leaves the atoms in the pack, and names `ljos sync`, which seals that log whole.
+When the ticket's own lesson is still in the note queue, finish does not seal. It queues one seal per tracker, and each runs on a later call once that lesson has left the note queue.
+When another write is queued and the pack is busy or does not answer, finish queues the seal the same way and says the sync step is queued, without asking for `ljos sync`.
+When the pack cannot be reached and no write waits, finish prints one line naming `ljos doctor`.
 A failed attributes stage does not cause that warning.
 A sync seals only the atoms added, changed or dropped as one chunk and
 leaves the base alone; a sync that changed no atom seals and commits
@@ -745,8 +748,12 @@ sets `PACKSET_TIMEOUT_MS` may use the shorter of those two for that read.
 `LJOS_PACK_TIMEOUT_MS` caps an interactive call (default 4000, at most 5000).
 `LJOS_HOOK_PACK_TIMEOUT_MS` caps a hook (default 1500, at most 2000).
 `PACKSET_TIMEOUT_MS` applies when the matching one of those is unset, and
-it cannot stretch these calls past the caps. A 503 waits the `Retry-After`
-seconds once and sends the same request with the same deadline. A second
+it cannot stretch these calls past the caps. A loopback connect that is
+refused or would block is tried again inside a two-second budget the whole
+command shares. A request that has put any byte on the wire is not sent
+again, and a hook tries once. A 503 waits the `Retry-After`
+seconds once, plus a jitter of at most half the time left after that wait,
+and sends the same request with the same deadline. A second
 503, or a deadline that has passed, stops. The command prints the JSON
 `error` field on one line and does not retry for the rest of the timeout.
 A search or a recall keeps asking a writer that reports busy, with a

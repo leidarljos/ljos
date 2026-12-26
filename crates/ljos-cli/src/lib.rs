@@ -693,7 +693,7 @@ pub fn session_start_for(session: Option<&str>) -> String {
 }
 
 /// `atom` as an agent's: origin `agent-derived` and no basis, for a
-/// listing from a listener [`pack_proven`] did not prove.
+/// listing whose answer did not carry the token after the proof.
 fn as_agents(mut atom: Value) -> Value {
     if let Some(obj) = atom.as_object_mut() {
         obj.insert(
@@ -6385,6 +6385,115 @@ pub fn write_assignee(
         return Err(keep_policy(verb, err));
     }
     Ok(assignee)
+}
+
+/// The choice bytes a ballot stores.
+/// Whitespace runs, including a no-break space, become one ASCII space,
+/// and a double quote becomes a single quote.
+#[must_use]
+pub fn ballot_choice(choice: &str) -> String {
+    choice
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'")
+}
+
+/// `vissue` reads ` used=` inside a choice as the used field.
+fn choice_hides_used(choice: &str) -> bool {
+    choice.contains(" used=")
+}
+
+/// Refuse a choice the ballot cannot store as the same bytes.
+/// A control on the raw text is refused before folding, so a vertical
+/// tab is not turned into a space. [`choice_hides_used`] runs on the
+/// folded choice.
+///
+/// # Errors
+///
+/// `raw` holds a control character, or `folded` contains `` ` used=` ``.
+pub fn choice_is_storable(raw: &str, folded: &str) -> Result<()> {
+    if raw.chars().any(char::is_control) {
+        bail!("a ballot choice cannot contain a control character; nothing was cast");
+    }
+    if choice_hides_used(folded) {
+        bail!("a ballot choice cannot contain ` used=`; nothing was cast");
+    }
+    Ok(())
+}
+
+/// The fields `ljos vote` and `ljos_vote` share. Modes exclude each other
+/// the way the CLI flags do.
+#[derive(Clone, Copy)]
+pub struct VoteFields<'a> {
+    pub choice: Option<&'a str>,
+    pub confidence: Option<f64>,
+    pub used: Option<&'a str>,
+    pub expect: Option<&'a str>,
+    pub as_persona: Option<&'a str>,
+    pub jev: bool,
+    pub withdraw: bool,
+}
+
+/// One vote the CLI and MCP both run. A conflict is refused before a write.
+#[derive(Debug)]
+pub enum VoteRequest<'a> {
+    /// No ballot: print the tally.
+    Tally,
+    /// Cast `choice`.
+    Cast { choice: &'a str },
+    /// Take the ballot back.
+    Withdraw { as_persona: Option<&'a str> },
+    /// Ask Jev, as this persona.
+    Jev { as_persona: &'a str },
+}
+
+/// The mode `fields` names. A combination the CLI rejects is an error here,
+/// before the caller writes.
+///
+/// # Errors
+///
+/// Two modes at once, or `--jev` with no `--as`.
+pub fn vote_request<'a>(fields: VoteFields<'a>) -> Result<VoteRequest<'a>> {
+    if fields.choice.is_some() && fields.jev {
+        bail!("error: the argument '--for <CHOICE>' cannot be used with '--jev'");
+    }
+    if fields.choice.is_some() && fields.withdraw {
+        bail!("error: the argument '--for <CHOICE>' cannot be used with '--withdraw'");
+    }
+    if fields.withdraw {
+        if fields.jev {
+            bail!("error: the argument '--withdraw' cannot be used with '--jev'");
+        }
+        if fields.confidence.is_some() {
+            bail!(
+                "error: the argument '--withdraw' cannot be used with '--confidence <CONFIDENCE>'"
+            );
+        }
+        if fields.used.is_some() {
+            bail!("error: the argument '--withdraw' cannot be used with '--used <USED>'");
+        }
+        if fields.expect.is_some() {
+            bail!("error: the argument '--withdraw' cannot be used with '--expect <EXPECT>'");
+        }
+        return Ok(VoteRequest::Withdraw {
+            as_persona: fields.as_persona,
+        });
+    }
+    if fields.jev {
+        let Some(name) = fields
+            .as_persona
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            bail!("vote needs --as <AS_PERSONA>. `ljos vote --help` lists what to pass.");
+        };
+        return Ok(VoteRequest::Jev { as_persona: name });
+    }
+    if let Some(choice) = fields.choice {
+        return Ok(VoteRequest::Cast { choice });
+    }
+    Ok(VoteRequest::Tally)
 }
 
 /// The name a ballot or a withdrawal records. `--as` (MCP `as`) names the
@@ -12782,10 +12891,10 @@ fn with_issue_recall(call: &HookCall, text: String) -> String {
 fn lexical_recall(call: &HookCall, cue: &str, limit: usize) -> Option<(String, Vec<String>)> {
     let atoms = with_pack_timeout(1_500, || {
         let client = pack()?;
-        rows_read(&client, &client.workspace())
+        rows_with_trust(&client, &client.workspace())
     });
     let atoms = match atoms {
-        Ok(atoms) => Some(atoms),
+        Ok(listed) => Some(listed),
         Err(err) => {
             if pack_unreachable(&err) || writer_unreachable(&err) {
                 mark_writer_down();
@@ -12795,8 +12904,8 @@ fn lexical_recall(call: &HookCall, cue: &str, limit: usize) -> Option<(String, V
     };
     let mut hits = Vec::new();
     let mut matched_lexical = 0;
-    if let Some(atoms) = atoms {
-        record_listed_origins(&atoms);
+    if let Some((atoms, trusted)) = atoms {
+        record_listed_origins(&atoms, trusted);
         let seen = seen_ids(call.session.as_deref());
         let rows: Vec<(Hit, String)> = atoms
             .iter()
@@ -14357,8 +14466,8 @@ pub fn search_with_signals(cue: &str, limit: u32) -> Result<Vec<(Hit, DenseSigna
         // A 401 or 403 is the writer's answer. Falling through to another
         // search hides it behind an empty page, and the model never sees
         // the command that fixes the token.
-        let (body, _) = match search_relevant(&client, cue, limit, false, timeout) {
-            Ok(pair) => pair,
+        let (body, _, trusted) = match search_relevant(&client, cue, limit, false, timeout) {
+            Ok(found) => found,
             Err(err)
                 if writer_refusal(&err) || is_memory_starting(&err) || is_reported_busy(&err) =>
             {
@@ -14382,7 +14491,7 @@ pub fn search_with_signals(cue: &str, limit: u32) -> Result<Vec<(Hit, DenseSigna
         let Some(found) = found else {
             return Ok(None);
         };
-        keep_search_origins(&client, found.iter().map(|(h, _)| h));
+        keep_search_origins(&client, trusted, found.iter().map(|(h, _)| h));
         Ok(Some(found))
     })();
     match raw {
@@ -18334,6 +18443,7 @@ fn error_token_is_starting(text: Option<&str>) -> bool {
 /// `Some(true)` when `/health` says the pack has not opened.
 /// `Some(false)` when it has. `None` when the writer is not there.
 fn health_still_starting() -> Option<bool> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let client = pack().ok()?;
     match client.health() {
         Ok(body) => Some(response_is_starting(None, &body)),
@@ -18439,6 +18549,7 @@ fn answer_after_start<T>(
 pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     let _call = SearchCall::enter();
     let _busy = pack_link::BusyRetry::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let started = std::time::Instant::now();
     wait_until_health_open(started)?;
     answer_after_start(started, || search_hits_settled(query, limit))
@@ -18792,7 +18903,7 @@ fn search_direct_with_budget(
         note_cosine(&mut hit, cosine);
         hits.push(hit);
     }
-    keep_search_origins(&client, &hits);
+    keep_search_origins(&client, answer.trusted, &hits);
     let mut hits = fold_verbatim(query, hits);
     conceal_bookkeeping(&mut hits);
     Ok(hits)
@@ -19098,6 +19209,7 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 }
 
 fn read_encoder_status() -> Option<Value> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
     note_encoder_status(&status);
@@ -19597,13 +19709,15 @@ fn redact_hit_provenance(body: &mut Value) {
 /// cannot be read, or a port another user holds, is not that listener:
 /// the search is the stored atoms alone, and the miss is said. Taking
 /// the listener's answer then would let it choose the recall.
+///
+/// The bool is whether the token was on the search's answer.
 fn search_relevant(
     client: &PacksetClient,
     cue: &str,
     limit: u32,
     rerank: bool,
     timeout: std::time::Duration,
-) -> Result<(Value, usize)> {
+) -> Result<(Value, usize, bool)> {
     if seat_has_no_token(client) {
         // Nothing is listening. The missing token is not the failure,
         // and saying it hides the command that starts the writer.
@@ -19614,7 +19728,8 @@ fn search_relevant(
             }
         }
         say_search_miss();
-        return Ok(stored_only(client, cue, limit));
+        let (body, chosen) = stored_only(client, cue, limit);
+        return Ok((body, chosen, false));
     }
     // A listener that already failed the proof is read bare. Asking for
     // the token's cache would miss, re-read status, and wipe a refusal.
@@ -19741,7 +19856,7 @@ fn search_relevant(
     if open {
         redact_hit_provenance(&mut body);
     }
-    Ok((body, chosen))
+    Ok((body, chosen, fetched.1))
 }
 
 /// The stored atoms that best match `cue`, and none the writer chose.
@@ -20281,16 +20396,17 @@ fn ranked_hits(rows: SharedRows, query: &str, limit: usize) -> Vec<Hit> {
 /// read, under whatever pack stamp, so a lesson written since is missing
 /// and one retired since can still show. Empty when no hook has kept one.
 fn local_store_hits(query: &str, limit: usize) -> Vec<Hit> {
-    ranked_hits(std::sync::Arc::new(local_store_rows()), query, limit)
+    ranked_hits(std::sync::Arc::new(local_store_rows().0), query, limit)
 }
 
-/// The live rows of the listing a hook last kept, see [`local_store_hits`].
-fn local_store_rows() -> Vec<Row> {
+/// The live rows of the listing a hook last kept, see [`local_store_hits`],
+/// and whether that listing carried the token this reader would show.
+fn local_store_rows() -> (Vec<Row>, bool) {
     let Some((text, carried)) = newest_listing(&pack_workspace()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some((rows, trusted)) = last_listing::<Row>(&text) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     // A writer that is not answering cannot prove the token, so a listing
     // read under it is trusted only by a reader that carries it now.
@@ -20307,7 +20423,7 @@ fn local_store_rows() -> Vec<Row> {
         .map(|row| if trusted { row } else { row.into_agents() })
         .collect();
     read_claims(rows.len());
-    rows
+    (rows, trusted)
 }
 
 /// Atoms the lexical scan did not keep, when [`word_rank`] can still match
@@ -20605,9 +20721,9 @@ fn packset_search_relevant(query: &str, limit: u32) -> Result<Vec<Hit>> {
     }
     let hits = with_writer(|| {
         let client = pack()?;
-        let (body, _) = search_relevant(&client, q, limit, false, pack_timeout())?;
+        let (body, _, trusted) = search_relevant(&client, q, limit, false, pack_timeout())?;
         let hits: Vec<Hit> = serde_json::from_value(body["hits"].clone()).unwrap_or_default();
-        keep_search_origins(&client, &hits);
+        keep_search_origins(&client, trusted, &hits);
         Ok(hits)
     })?;
     let mut hits = fold_verbatim(q, hits);
@@ -20660,7 +20776,7 @@ fn packset_search_reranked(query: &str, limit: u32) -> Result<(Vec<Hit>, bool)> 
     }
     let (hits, ran) = with_writer(|| {
         let client = pack()?;
-        let (body, chosen) = search_relevant(&client, q, limit, true, pack_timeout())?;
+        let (body, chosen, trusted) = search_relevant(&client, q, limit, true, pack_timeout())?;
         let mut scored: Vec<(Hit, f64)> = Vec::new();
         let mut unscored: Vec<Hit> = Vec::new();
         let mut extra: Vec<Hit> = Vec::new();
@@ -20688,7 +20804,7 @@ fn packset_search_reranked(query: &str, limit: u32) -> Result<(Vec<Hit>, bool)> 
         };
         // A miss on this thread must not clear a person the caller's
         // search just recorded. The thread also outlives the wait.
-        keep_origins_of(&client, &hits, false);
+        keep_origins_of(&client, trusted, &hits, false);
         Ok((hits, ran))
     })?;
     Ok((hits, ran))
@@ -25445,6 +25561,7 @@ fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
     // started again. Only a clocked timeout or a 503 is rewritten to the
     // busy line, so a shed is not queued as a missed connect.
     match op() {
+        Err(err) if pack_link::write_bytes_sent(&err) => Err(err),
         Err(err) if is_read_shed(&err) || is_write_shed(&err) || is_deadline_miss(&err) => Err(err),
         Err(err)
             if degraded::of_error(&err) == Some(degraded::State::Down) && !skip_writer_ensure() =>
@@ -25642,14 +25759,20 @@ fn rows_listed(client: &PacksetClient, workspace: &str) -> Result<(SharedRows, b
 /// and marks an unproven listener's rows as an agent's, as [`atoms_read`]
 /// marks atoms.
 fn rows_read(client: &PacksetClient, workspace: &str) -> Result<SharedRows> {
+    Ok(rows_with_trust(client, workspace)?.0)
+}
+
+/// [`rows_read`], and whether the token was on the listing.
+fn rows_with_trust(client: &PacksetClient, workspace: &str) -> Result<(SharedRows, bool)> {
     let (rows, trusted) = listed_of(client, workspace, true, None, None, false, true)?;
     if trusted {
-        return Ok(rows);
+        return Ok((rows, true));
     }
     read_claims(rows.len());
     let rows = std::sync::Arc::unwrap_or_clone(rows);
-    Ok(std::sync::Arc::new(
-        rows.into_iter().map(Row::into_agents).collect(),
+    Ok((
+        std::sync::Arc::new(rows.into_iter().map(Row::into_agents).collect()),
+        false,
     ))
 }
 
@@ -27381,12 +27504,27 @@ pub fn add_entities(atom: &mut Value, more: impl IntoIterator<Item = String>) {
     atom["entities"] = Value::Array(list);
 }
 
+/// `err` and its causes on one line, each said once. packset-client's
+/// `Io` error prints the `io::Error` it also names as its source.
+#[must_use]
+pub fn deduped_chain(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let text = flatten_line(&cause.to_string());
+        if text.is_empty() || parts.iter().any(|seen| seen.contains(&text)) {
+            continue;
+        }
+        parts.push(text);
+    }
+    parts.join(": ")
+}
+
 /// The line a log prints for a failed `POST /v1/atoms`. The pack's status
 /// and reason are that line, with what to change when the reason is a
 /// prose refusal. The original error stays the source, so a refusal can
 /// still be told from a pack that did not answer.
 pub(crate) fn with_post_failure(prefix: &str, err: anyhow::Error) -> anyhow::Error {
-    let why = format!("{err:#}");
+    let why = deduped_chain(&err);
     if why.contains(prefix) {
         return err;
     }
@@ -28146,16 +28284,35 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
 fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     // Nothing was queued. Creating the directory here is what left
     // note-queue.lock behind a read, a dry run, onboard and doctor.
-    if !note_queue::queue_exists(dir) {
+    let notes = note_queue::queue_exists(dir);
+    let seals = note_queue::seal_queue_exists(dir);
+    if !notes && !seals {
         return Ok(note_queue::Drained::default());
     }
-    let set_aside = note_queue::tidy_in(dir, fit_queued)?;
-    if note_queue::pending_in(dir).is_empty() {
-        return Ok(note_queue::Drained {
-            set_aside: set_aside.into_iter().collect(),
+    let set_aside = if notes {
+        note_queue::tidy_in(dir, fit_queued)?
+    } else {
+        None
+    };
+    let set_aside: Vec<_> = set_aside.into_iter().collect();
+    let mut done = if !notes || note_queue::pending_in(dir).is_empty() {
+        note_queue::Drained {
+            set_aside,
             ..Default::default()
-        });
+        }
+    } else {
+        drain_queued_notes(dir, set_aside)?
+    };
+    if seals {
+        note_queue::drain_seals_in(dir, &mut done, seal_queued)?;
     }
+    Ok(done)
+}
+
+fn drain_queued_notes(
+    dir: &Path,
+    set_aside: Vec<note_queue::SetAside>,
+) -> Result<note_queue::Drained> {
     let client = pack();
     let mut done = note_queue::drain_in(dir, |note| {
         let client = match &client {
@@ -28202,6 +28359,43 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     })?;
     done.set_aside.splice(0..0, set_aside);
     Ok(done)
+}
+
+fn seal_queued(
+    seal: &note_queue::QueuedSeal,
+    gate: &note_queue::SealGate<'_>,
+) -> note_queue::SealOutcome {
+    if let Some(wait) = gate.wait_if_blocked() {
+        return wait;
+    }
+    let trimmed = seal.root.trim();
+    if trimmed.is_empty() {
+        return note_queue::SealOutcome::Drop("queued seal has no tracker root".into());
+    }
+    let root = Path::new(trimmed);
+    if !root.exists() {
+        return note_queue::SealOutcome::Drop("queued seal root is missing".into());
+    }
+    let mut blocked: Option<note_queue::SealOutcome> = None;
+    let mut check = || match gate.wait_if_blocked() {
+        Some(wait) => {
+            blocked = Some(wait);
+            false
+        }
+        None => true,
+    };
+    match sync::seal_ticket_in_passing_checked(&seal.issue, Some(root), Some(&mut check)) {
+        Ok(sync::PassingSeal::Sealed(said)) => note_queue::SealOutcome::Sealed(said),
+        Ok(sync::PassingSeal::Unchanged(_)) => note_queue::SealOutcome::Nothing,
+        Ok(sync::PassingSeal::Wait { why, .. }) => note_queue::SealOutcome::Wait(why),
+        Ok(sync::PassingSeal::Drop { why, .. }) => note_queue::SealOutcome::Drop(why),
+        Ok(sync::PassingSeal::Blocked) => blocked
+            .unwrap_or_else(|| note_queue::SealOutcome::Wait("queued note still pending".into())),
+        Err(e) if remember_should_queue(&e) || note_can_wait(&e) => {
+            note_queue::SealOutcome::Wait(format!("{e:#}"))
+        }
+        Err(e) => note_queue::SealOutcome::Drop(format!("{e:#}")),
+    }
 }
 
 /// The seat on a queued lesson is the one that wrote it, not the seat
@@ -28516,14 +28710,16 @@ fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> O
 /// land stays queued for the next call.
 fn replay_ready_lessons() -> String {
     let dir = note_queue::state_dir();
-    if !note_queue::queue_exists(&dir) || note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     if pack_link::clock_left().is_some_and(|left| left <= std::time::Duration::from_millis(50)) {
         return String::new();
     }
     match flush_note_queue() {
-        Ok(done) if !done.kept.is_empty() => note_queue::drained_lines(&done),
+        Ok(done) if !done.kept.is_empty() || !done.sealed.is_empty() => {
+            note_queue::drained_lines(&done)
+        }
         _ => String::new(),
     }
 }
@@ -28607,6 +28803,62 @@ fn note_queue_row() -> Habitat {
         state,
         ok: true,
     }
+}
+
+/// How the seal queue row opens when rows of seal-queue.jsonl do not parse.
+const SEAL_QUEUE_DAMAGED: &str = "damaged: ";
+
+/// The doctor row for ticket seals finish queued. `None` when no seal
+/// waits, no row is damaged and no damaged file is left.
+fn seal_queue_row() -> Option<Habitat> {
+    let dir = note_queue::state_dir();
+    let queue = dir.join("seal-queue.jsonl");
+    let row = |state: String| Habitat {
+        name: "seal queue",
+        state,
+        ok: true,
+    };
+    let opened = match open_state_dir(&queue) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            let state = doctor_state_read("seal queue", &queue, Err(err)).unwrap_err();
+            return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}")));
+        }
+    };
+    let read = read_state_file_dated_at(&opened.0, &opened.1, &queue, DOCTOR_READ_LIMIT);
+    let bytes = match doctor_state_read("seal queue", &queue, read) {
+        Ok(bytes) => bytes,
+        Err(state) => return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}"))),
+    };
+    let (seals, unread): (Vec<note_queue::QueuedSeal>, usize) = complete_rows_counted(&bytes);
+    let waiting = seals.len();
+    if unread > 0 {
+        return Some(row(format!(
+            "{SEAL_QUEUE_DAMAGED}the seal queue at {} has {unread} row(s) that are not a seal and {waiting} seal(s) wait; the next drain moves the bad rows aside, so run `ljos sync`.",
+            queue.display()
+        )));
+    }
+    let set_aside = note_queue::seal_set_aside_at(&opened.0, &dir);
+    if !set_aside.is_empty() {
+        let bytes: u64 = set_aside.iter().map(|(_, len)| len).sum();
+        let files: Vec<String> = set_aside
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        return Some(row(format!(
+            "{QUEUE_SET_ASIDE}a drain moved {bytes} byte(s) of the seal queue that are not a seal to {}. Read the file, then delete it. {waiting} seal(s) wait, and the tickets in it were not sealed, so run `ljos sync`.",
+            files.join(", ")
+        )));
+    }
+    if waiting == 0 {
+        return None;
+    }
+    let tickets: Vec<&str> = seals.iter().map(|seal| seal.issue.trim()).collect();
+    Some(row(format!(
+        "{waiting} ticket seal(s) wait ({}); each runs on the next call that reaches the pack after its lesson leaves the note queue",
+        tickets.join(", ")
+    )))
 }
 
 /// Whether a pack refused a note for its kind, as a pack before 0.15.2
@@ -28789,6 +29041,18 @@ mod fault_detail_show {
         assert!(!fault_detail_worth_showing(line, line));
         let fresh = format!("{line}\n\nCaused by:\n    connection refused");
         assert!(fault_detail_worth_showing(&fresh, line));
+    }
+
+    #[test]
+    fn a_failed_post_names_its_errno_once() {
+        let _env_read = crate::test_env_read_lock();
+        let io = std::io::Error::from_raw_os_error(libc::ECONNRESET);
+        let reset = io.to_string();
+        let err = anyhow::Error::new(packset_client::Error::Io(io));
+        let err = super::with_post_failure("POST /v1/atoms failed", err);
+        let line = super::deduped_chain(&err);
+        assert_eq!(line.matches(&reset).count(), 1, "{line}");
+        assert!(line.starts_with("POST /v1/atoms failed: "), "{line}");
     }
 }
 
@@ -29392,6 +29656,7 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let split = remember_split_setting()?;
     let trimmed = text.trim();
     // Only a queued copy is cut. A pack that answers stores the lesson as
@@ -29810,8 +30075,9 @@ fn plain_refusal(why: &str) -> String {
 /// while that deadline still has time. `ljos search` and `ljos sitting`
 /// call this, and they say when a lesson is still waiting.
 pub fn flush_queued_lessons() {
+    let _retry = pack_link::CallRetryBudget::enter();
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return;
     }
     let _deadline = pack_link::CommandDeadline::enter(REMEMBER_BUDGET);
@@ -33514,6 +33780,7 @@ fn pack_slow_lately() -> bool {
 /// gate judges by the kept rules alone. One hung writer costs one short
 /// wait, not one per tool call.
 fn gate_read_in_hook() -> (Vec<Rule>, Vec<(String, String)>) {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let kept = rules_cache_path();
     let kept_only =
         |kept: Option<PathBuf>| (kept.map(|p| kept_rules(&p)).unwrap_or_default(), Vec::new());
@@ -39450,6 +39717,12 @@ fn encoder_not_runnable(line: Option<&str>) -> String {
 /// A day, in seconds: how long a crates.io answer is kept on disk.
 const CRATE_VERSION_TTL_S: u64 = 86_400;
 
+/// Flags of the crates.io lookup doctor runs, before the URL.
+///
+/// `-q` is first. That is where curl skips its config file. A config
+/// file can name a URL the arguments do not.
+pub const CRATE_CURL_FLAGS: &[&str] = &["-q", "-fsS", "-A", DOCTOR_USER_AGENT, "--max-time", "3"];
+
 /// Contact string on each sparse-index read.
 /// The crates.io data-access page asks for an application name and a way
 /// to reach its authors in its API section.
@@ -39670,15 +39943,8 @@ impl RegistryLookup {
             reason = "starts a program outside git hook code"
         )]
         let mut curl = std::process::Command::new("curl");
-        curl.args([
-            "-q",
-            "-fsS",
-            "-A",
-            DOCTOR_USER_AGENT,
-            "--max-time",
-            "3",
-            &url,
-        ]);
+        curl.args(CRATE_CURL_FLAGS);
+        curl.arg(&url);
         let said = output_within(curl, None, std::time::Duration::from_secs(4)).ok();
         let version = said.and_then(|said| {
             if !said.status.success() {
@@ -39971,6 +40237,7 @@ pub fn doctor() -> Vec<Habitat> {
 /// The rows [`doctor`] returns. When `check_crates` is `false`, only fresh
 /// local day-cache files are read and no crates.io network calls are made.
 fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // The runner rows ask the runners' own command lines, which start slowly,
     // so they run beside the seat rows. The seat rows come from
     // `doctor_seat_at(Some(check_crates))` as each one is ready.
@@ -40001,6 +40268,9 @@ fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
         config_diag::doctor_rows(crate::process_cwd().ok().as_deref()),
     );
     doctor_push(&mut out, note_queue_row());
+    if let Some(row) = seal_queue_row() {
+        doctor_push(&mut out, row);
+    }
     if let Some(state) = sync::legacy_doctor_state() {
         doctor_push(
             &mut out,
@@ -44305,6 +44575,9 @@ pub fn routine_git_line(line: &str) -> bool {
     !TROUBLE.iter().any(|mark| line.contains(mark))
 }
 
+/// The one line a write prints for every queued seal it names.
+const QUEUED_SYNC: &str = "The sync step is queued and will be sent on the next call.";
+
 /// Words that mean a tracker or sync step did not finish.
 const WRITE_TROUBLE: &[&str] = &[
     "refused",
@@ -44498,7 +44771,10 @@ fn plain_write_line(line: &str) -> String {
             None => format!("{lead}, so run `ljos sync`."),
         });
     }
-    if body.contains("could not") && !body.contains("not reached") {
+    if body.contains("could not")
+        && !body.contains("not reached")
+        && !(sync && body.contains("ljos doctor"))
+    {
         return say(format!(
             "The tracker write could not be committed ({}), so run `ljos doctor`.",
             clip_why(body)
@@ -44523,6 +44799,15 @@ fn plain_write_line(line: &str) -> String {
             "Sync could not update the tracker ({}), so run `ljos sync`.",
             clip_why(body)
         ));
+    }
+    if sync
+        && ((body.contains("queued") && body.contains("will be sent on the next call"))
+            || body.contains("ticket seal(s) still queued"))
+    {
+        return say(QUEUED_SYNC.into());
+    }
+    if sync && body.contains("ljos doctor") {
+        return say("The sync step could not reach the pack, so run `ljos doctor`.".into());
     }
     if sync && body.contains("warning") {
         return say(
@@ -44620,11 +44905,18 @@ pub fn without_routine_git(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    let mut seen_queued_sync = false;
     let mut out = String::new();
     for line in text.lines() {
         let trim = line.trim();
         if trim.starts_with("tracker git:") || trim.starts_with("sync:") {
             if let Some(shown) = present_write_line(line) {
+                if shown == QUEUED_SYNC {
+                    if seen_queued_sync {
+                        continue;
+                    }
+                    seen_queued_sync = true;
+                }
                 out.push_str(&shown);
                 out.push('\n');
             }
@@ -44724,6 +45016,26 @@ sync: committed chore(sync): runner grokbot atoms; not pushed (LJOS_TRACKER_GIT=
         assert!(skipped.contains("push was skipped"), "{skipped}");
         assert!(skipped.contains("`ljos sync`"), "{skipped}");
         assert!(!skipped.contains("tracker git:"), "{skipped}");
+    }
+
+    #[test]
+    fn a_queued_seal_is_one_line_that_asks_for_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let queued =
+            without_routine_git("sync: a write is queued and will be sent on the next call\n");
+        assert_eq!(queued, format!("{}\n", super::QUEUED_SYNC));
+        let both = without_routine_git(
+            "sync: 1 ticket seal(s) still queued (queued note still pending)\n\
+             sync: a write is queued and will be sent on the next call\n",
+        );
+        assert_eq!(both, format!("{}\n", super::QUEUED_SYNC));
+        let unreached = without_routine_git(
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n",
+        );
+        assert_eq!(
+            unreached,
+            "The sync step could not reach the pack, so run `ljos doctor`.\n"
+        );
     }
 
     #[test]
@@ -46311,6 +46623,20 @@ pub fn packset_island_as_mode(
     lens: Option<&str>,
     mode: Option<&str>,
 ) -> Result<Value> {
+    Ok(island_with_trust_mode(cue, fire, lens, mode)?.0)
+}
+
+/// [`packset_island_as`], and whether the token was on the pack's answer.
+fn island_with_trust(cue: &str, fire: bool, lens: Option<&str>) -> Result<(Value, bool)> {
+    island_with_trust_mode(cue, fire, lens, None)
+}
+
+fn island_with_trust_mode(
+    cue: &str,
+    fire: bool,
+    lens: Option<&str>,
+    mode: Option<&str>,
+) -> Result<(Value, bool)> {
     let cue = cue.trim();
     if cue.is_empty() {
         bail!("island: pass the task or question at hand");
@@ -46321,8 +46647,8 @@ pub fn packset_island_as_mode(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_lowercase);
-    let mut body = client
-        .activate_as_mode(&workspace, cue, 24, fire, lens.as_deref(), mode)
+    let (mut body, trusted) = client
+        .activate_fetched_mode(&workspace, cue, 24, fire, lens.as_deref(), mode)
         .context("island: GET /v1/activate failed")?;
     if body["fired"].as_u64().unwrap_or(0) > 0 {
         match record_fire(cue, lens.as_deref(), &body) {
@@ -46330,7 +46656,7 @@ pub fn packset_island_as_mode(
             Err(err) => body["trace_error"] = Value::String(err.to_string()),
         }
     }
-    Ok(body)
+    Ok((body, trusted))
 }
 
 /// Record a fire as why-provenance: which links were strengthened, under
@@ -46804,8 +47130,8 @@ pub fn packset_search_as_of(
     let found = with_writer(|| {
         let client = pack()?;
         let workspace = client.workspace();
-        let hits = client
-            .search_opts(
+        let (hits, trusted) = client
+            .search_fetched(
                 &workspace,
                 &recall_query(q),
                 limit,
@@ -46814,7 +47140,7 @@ pub fn packset_search_as_of(
             )
             .map_err(anyhow::Error::from)
             .context("search: GET /v1/search failed")?;
-        keep_search_origins(&client, &hits);
+        keep_search_origins(&client, trusted, &hits);
         Ok(hits)
     })?;
     // The cross-encoder replaces the head. When the fused leader is also
@@ -50225,24 +50551,26 @@ fn recall_cues(issue: &str) -> Vec<String> {
 /// Related hits from a sitting's one listing. The search is not asked
 /// again. The cues are the ones [`recall_cues`] would have sent, and the
 /// rank is the lexical match the pack uses when it answers by words.
-fn related_from_listing(atoms: &[Value], cues: &[String], own: &[Hit]) -> Vec<Hit> {
+fn related_from_listing(atoms: &[Value], cues: &[String], own: &[Hit], proven: bool) -> Vec<Hit> {
     let skip: std::collections::BTreeSet<&str> =
         own.iter().filter_map(|hit| hit.id.as_deref()).collect();
     let pool = RELATED_MEMORY_CAP * POOL_PER_SHOWN;
     let mut related = Vec::new();
     for cue in cues {
-        related.extend(listed_word_hits(atoms, cue, pool, &skip));
+        related.extend(listed_word_hits(atoms, cue, pool, &skip, proven));
     }
     related
 }
 
 /// At most `limit` live lessons in `atoms` that share a word with `cue`,
 /// best lexical match first. Ids in `skip` are the issue's own memories.
+/// `proven` is whether the token was on the listing `atoms` came from.
 fn listed_word_hits(
     atoms: &[Value],
     cue: &str,
     limit: usize,
     skip: &std::collections::BTreeSet<&str>,
+    proven: bool,
 ) -> Vec<Hit> {
     let now = now_utc();
     let live: Vec<&Value> = atoms
@@ -50277,7 +50605,6 @@ fn listed_word_hits(
         .collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(limit);
-    let proven = pack().ok().is_some_and(|client| pack_proven(&client));
     let mut hits: Vec<Hit> = order
         .into_iter()
         .filter_map(|i| {
@@ -50301,7 +50628,8 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
             // from this seat's memory slot do not open another socket.
             // They still go through sitting_subject_rows.
             let cues = recall_cues(issue);
-            let own = tagged_with_issue(&local_store_rows(), issue);
+            let (kept, trusted) = local_store_rows();
+            let own = tagged_with_issue(&kept, issue, trusted);
             let mut hits = Vec::new();
             for cue in &cues {
                 hits.extend(local_store_hits(cue, RELATED_MEMORY_CAP));
@@ -50327,7 +50655,7 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
                 width,
             ));
         }
-        let own = tagged_with_issue(listing.atoms.as_ref(), issue);
+        let own = tagged_with_issue(listing.atoms.as_ref(), issue, listing.trusted);
         let cues = recall_cues(issue);
         let title = issue_title(issue).unwrap_or_default();
         let ticket = sitting_ticket_text(issue, &title);
@@ -50338,6 +50666,7 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
             &ticket,
             listing.atoms.as_ref(),
             listing.searched,
+            listing.trusted,
             &listing.query,
             &now,
             &seat,
@@ -50413,7 +50742,8 @@ fn recall_memories_with(issue: &str, include_notes: bool, width: Width) -> Resul
                 ) =>
         {
             degraded_state = degraded::of_error(&err);
-            tagged_with_issue(&local_store_rows(), issue)
+            let (kept, trusted) = local_store_rows();
+            tagged_with_issue(&kept, issue, trusted)
         }
         // A pack that has not opened sheds the listing. Word search below
         // is the page. A busy pack that stayed busy does the same, and the
@@ -50553,9 +50883,9 @@ fn most_relevant<'a>(rows: &[&'a Hit], cue: &str, cap: usize) -> Vec<&'a Hit> {
 fn issue_memories(issue: &str) -> Result<Vec<Hit>> {
     let atoms = with_writer(|| {
         let client = pack()?;
-        rows_read(&client, &client.workspace()).context("recall: GET /v1/atoms failed")
+        rows_with_trust(&client, &client.workspace()).context("recall: GET /v1/atoms failed")
     })?;
-    Ok(tagged_with_issue(&atoms, issue))
+    Ok(tagged_with_issue(&atoms.0, issue, atoms.1))
 }
 
 /// When an atom was written: `valid_from`, else `source.at`, else `ts`.
@@ -50570,9 +50900,9 @@ fn written_at(atom: &Value) -> Option<String> {
 }
 
 /// [`issue_memories`] on a listing already read, ordered by when each
-/// memory was written, newest first.
-fn tagged_with_issue(atoms: &[impl Listed], issue: &str) -> Vec<Hit> {
-    let proven = pack().ok().is_some_and(|client| pack_proven(&client));
+/// memory was written, newest first. `proven` is whether the token was on
+/// that listing.
+fn tagged_with_issue(atoms: &[impl Listed], issue: &str, proven: bool) -> Vec<Hit> {
     let mut own: Vec<Hit> = atoms
         .iter()
         .filter(|atom| atom.field("tombstone") != Some(&Value::Bool(true)))
@@ -51210,8 +51540,8 @@ fn timeline_of(issue: &str, limit: usize) -> Result<(String, Vec<Event>, usize, 
     // from that listing, under the same subject rule as the due cards.
     if let Some(listing) = sitting_listing() {
         events.extend(related_memory_events(issue, &title, &listing.atoms));
-    } else if let Ok(island) = packset_island(&title, false) {
-        if !pack().is_ok_and(|client| client.carried()) {
+    } else if let Ok((island, trusted)) = island_with_trust(&title, false, None) {
+        if !trusted {
             let (shown, matched, stall) = timeline_window(events, stall, limit);
             return Ok((title, shown, matched, stall));
         }
@@ -53693,21 +54023,26 @@ fn sitting_subject_rows(
 /// Search hits and word matches for a sitting's recall list, after
 /// [`sitting_names_issue`]. The search order is unchanged for the rows
 /// that clear it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one sitting read: its atoms, whether search answered, and whether the token was on it"
+)]
 fn sitting_recall_hits(
     issue: &str,
     ticket: &str,
     atoms: &[Value],
     searched: bool,
+    trusted: bool,
     query: &str,
     now: &str,
     seat: &str,
 ) -> Vec<Hit> {
-    let own = tagged_with_issue(atoms, issue);
+    let own = tagged_with_issue(atoms, issue, trusted);
     let kept = sitting_subject_rows(issue, ticket, atoms, now, seat);
     if searched {
         searched_hits(&kept, &own, query, issue)
     } else {
-        related_from_listing(&kept, &recall_cues(issue), &own)
+        related_from_listing(&kept, &recall_cues(issue), &own, trusted)
     }
 }
 
@@ -54135,6 +54470,8 @@ struct SittingListing {
     atoms: std::sync::Arc<Vec<Value>>,
     ok: bool,
     searched: bool,
+    /// The token was on the answer `atoms` came from.
+    trusted: bool,
     query: String,
     /// Why the read did not answer, when it did not.
     state: Option<degraded::State>,
@@ -54146,6 +54483,7 @@ impl Clone for SittingListing {
             atoms: std::sync::Arc::clone(&self.atoms),
             ok: self.ok,
             searched: self.searched,
+            trusted: self.trusted,
             query: self.query.clone(),
             state: self.state,
         }
@@ -54168,6 +54506,7 @@ fn fail_sitting_listing() {
             atoms: std::sync::Arc::new(Vec::new()),
             ok: false,
             searched: false,
+            trusted: false,
             query: String::new(),
             state: Some(degraded::State::Busy),
         });
@@ -54196,10 +54535,11 @@ impl SittingListingGuard {
         let clock = pack_link::PackClock::enter(budget);
         let listing = match pack() {
             Ok(client) => match sitting_pack_read(&client, ticket) {
-                Ok((atoms, searched)) => SittingListing {
+                Ok((atoms, searched, trusted)) => SittingListing {
                     atoms: std::sync::Arc::new(atoms),
                     ok: true,
                     searched,
+                    trusted,
                     query: ticket.to_string(),
                     state: None,
                 },
@@ -54207,6 +54547,7 @@ impl SittingListingGuard {
                     atoms: std::sync::Arc::new(Vec::new()),
                     ok: false,
                     searched: false,
+                    trusted: false,
                     query: ticket.to_string(),
                     state: Some(degraded::of_error(&err).unwrap_or(degraded::State::Busy)),
                 },
@@ -54215,6 +54556,7 @@ impl SittingListingGuard {
                 atoms: std::sync::Arc::new(Vec::new()),
                 ok: false,
                 searched: false,
+                trusted: false,
                 query: ticket.to_string(),
                 state: degraded::of_error(&err),
             },
@@ -54259,8 +54601,9 @@ fn search_endpoint_missing(status: u16, body: &str) -> bool {
 
 /// The sitting's one pack read: search hits for `ticket`, or a short
 /// listing when the writer cannot search. An error is a read that did
-/// not answer. The caller does not ask again.
-fn sitting_pack_read(client: &PacksetClient, ticket: &str) -> Result<(Vec<Value>, bool)> {
+/// not answer. The caller does not ask again. The bools are whether the
+/// search answered, and whether the token was on the answer read.
+fn sitting_pack_read(client: &PacksetClient, ticket: &str) -> Result<(Vec<Value>, bool, bool)> {
     let query = sitting_search_cue(ticket);
     if query.is_empty() {
         bail!("sitting: the ticket has no words to search");
@@ -54282,13 +54625,13 @@ fn sitting_pack_read(client: &PacksetClient, ticket: &str) -> Result<(Vec<Value>
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            Ok((hits, true))
+            Ok((hits, true, answer.trusted))
         }
         // A writer with no search, or one that sheds the search while a
         // write is in progress, still has a bounded listing. That listing
         // is the read that answers. A body over the cap is not ranked.
         Ok(answer) if search_endpoint_missing(answer.status, &answer.body) => {
-            sitting_limited_listing(client).map(|atoms| (atoms, false))
+            sitting_limited_listing(client).map(|(atoms, trusted)| (atoms, false, trusted))
         }
         Ok(answer) => bail!("sitting: GET /v1/search: status code {}", answer.status),
         // A search that never answers, or whose deadline passed, is not
@@ -54308,15 +54651,16 @@ fn sitting_pack_read(client: &PacksetClient, ticket: &str) -> Result<(Vec<Value>
             if spent || is_deadline_miss(&err) || slow {
                 return Err(err);
             }
-            sitting_limited_listing(client).map(|atoms| (atoms, false))
+            sitting_limited_listing(client).map(|(atoms, trusted)| (atoms, false, trusted))
         }
     }
 }
 
 /// A lesson listing with a limit, used when `/v1/search` is not there.
 /// A body over [`SITTING_LIST_CAP`] is refused: the writer ignored the
-/// limit and the sitting will not rank the whole pack.
-fn sitting_limited_listing(client: &PacksetClient) -> Result<Vec<Value>> {
+/// limit and the sitting will not rank the whole pack. The bool is whether
+/// the token was on the listing.
+fn sitting_limited_listing(client: &PacksetClient) -> Result<(Vec<Value>, bool)> {
     let workspace = client.workspace();
     let limit = SITTING_SEARCH_LIMIT.to_string();
     let pairs = [
@@ -54344,7 +54688,7 @@ fn sitting_limited_listing(client: &PacksetClient) -> Result<Vec<Value>> {
         .cloned()
         .unwrap_or_default();
     atoms.truncate(SITTING_SEARCH_LIMIT);
-    Ok(atoms)
+    Ok((atoms, answer.trusted))
 }
 
 #[cfg(test)]
@@ -54373,7 +54717,7 @@ pub(crate) fn recall_brief_atoms() -> Vec<Value> {
     if let Some(listing) = sitting_listing() {
         atoms.extend(listing.atoms.iter().cloned());
     }
-    atoms.extend(local_store_rows().into_iter().filter_map(row_as_atom));
+    atoms.extend(local_store_rows().0.into_iter().filter_map(row_as_atom));
     atoms.extend(pack_brief_atoms());
     atoms
 }
@@ -54388,7 +54732,7 @@ fn pack_brief_atoms() -> Vec<Value> {
     };
     let _section = pack_link::PackSection::enter(SITTING_PACK_READ);
     sitting_pack_read(&client, brief_rules::PHRASE)
-        .map(|(hits, _)| hits)
+        .map(|(hits, _, _)| hits)
         .unwrap_or_default()
 }
 
@@ -54457,6 +54801,7 @@ pub fn sitting_stream_started(
     mut budget: SittingPreclaimBudget,
     mut emit: impl FnMut(&str),
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // One listing for due, recall and the timeline. Each used to fetch
     // the store on its own, and on a busy box those round-trips were the
     // sitting's time.
@@ -55487,7 +55832,7 @@ fn wait_for_sitting_lock(path: &Path, what: &str, total: std::time::Duration) ->
     Ok(())
 }
 
-fn issues_lock_path(path: &Path) -> PathBuf {
+pub(crate) fn issues_lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
@@ -57632,6 +57977,7 @@ pub fn finish(
     verbose: bool,
     width: Width,
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // A recorded signoff step stays open until its workflow checks pass.
     // Any other checklist heading is ticked first.
     let signoff_first = workflow_skel::recorded_signoff_step(issue);
@@ -58111,7 +58457,7 @@ pub fn finish(
     // What this ticket taught leaves the machine with the tracker. The
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
-    out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
+    out.push_str(&finish_seal_line(issue));
     let tracker_mode = sidecar_log::effective_tracker_git_mode();
     if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
         && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
@@ -58123,6 +58469,60 @@ pub fn finish(
     Ok(out)
 }
 
+/// The sync line finish prints. A ticket whose lesson is still queued is
+/// not sealed now: its seal is queued and runs after that lesson is sent.
+fn finish_seal_line(issue: &str) -> String {
+    let dir = note_queue::state_dir();
+    let pending = note_queue::pending_in(&dir);
+    let queued = !pending.is_empty();
+    let queued_for_issue = pending.iter().any(|row| row.issue.trim() == issue.trim());
+    if queued_for_issue {
+        return match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(e) => format!("sync: {e:#}\n"),
+        };
+    }
+    match sync::seal_ticket_in_passing(issue) {
+        Ok(said) => said,
+        Err(e) if queued && remember_should_queue(&e) => match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(qerr) => format!("sync: {qerr:#} (after {e:#})\n"),
+        },
+        Err(e)
+            if is_pack_busy(&e)
+                || writer_is_down(&e)
+                || pack_under_load(&e)
+                || pack_unreachable(&e) =>
+        {
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n"
+                .to_string()
+        }
+        Err(e) => format!("sync: {e:#}\n"),
+    }
+}
+
+fn queue_ticket_seal(dir: &Path, issue: &str) -> Result<bool> {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut queued = false;
+    for root in sync::seal_roots() {
+        queued |= note_queue::push_seal_in(
+            dir,
+            note_queue::QueuedSeal {
+                issue: issue.trim().to_string(),
+                root,
+                at,
+                claim: None,
+            },
+        )?;
+    }
+    Ok(queued)
+}
+
 /// Send what waits in the note queue before finish seals the atom log.
 ///
 /// The seal reads the pack, so a lesson that finish itself queued on a
@@ -58132,7 +58532,7 @@ pub fn finish(
 /// Nothing queued returns at once and writes nothing.
 fn flush_queue_before_seal() -> String {
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     let budget = std::time::Duration::from_secs(2);
@@ -58219,6 +58619,13 @@ pub(crate) fn try_memory_flight(_kind: MemoryFlight) -> Option<CommitLock> {
 pub struct CommitLock(Option<std::fs::File>);
 
 impl CommitLock {
+    /// Whether this guard holds the file. A lock that could not be opened
+    /// is not held, and neither is one given up at its deadline.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether this lock is on the file at `path` now, and not on one a
     /// rename replaced or an unlink removed. No lock is on any file.
     fn is_on(&self, path: &Path) -> bool {
@@ -59476,42 +59883,110 @@ fn line_is_issue_id(line: &str, issue: &str) -> bool {
     rest.trim() == issue
 }
 
-fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
+fn issue_heading(text: &str, issue: &str) -> Option<vissue_core::IssueHeading> {
+    let doc = vissue_core::IssueDoc::parse("", PathBuf::new(), text).ok()?;
+    doc.headings.into_iter().find(|heading| heading.id == issue)
+}
+
+/// Where `issue`'s logbook sits: the index of its first line after
+/// `:LOGBOOK:`, with the drawer's lines, or the index at which to open one.
+///
+/// Planning lines and drawers are those `vissue_core::org` names. A line
+/// that only looks like `:ID:` inside another drawer is not this heading.
+fn logbook_site(
+    lines: &[&str],
+    heading: &vissue_core::IssueHeading,
+) -> (usize, Option<Vec<String>>) {
+    let start = heading.line_start.saturating_sub(1);
+    let end = heading.line_end.min(lines.len());
+    let mut i = start + 1;
+    while i < end && !vissue_core::org::parse_planning_line(lines[i]).is_empty() {
+        i += 1;
+    }
+    let mut open_at = i;
+    while i < end {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !vissue_core::org::opens_a_drawer(trimmed) {
+            break;
+        }
+        let logbook = trimmed.eq_ignore_ascii_case(":LOGBOOK:");
+        let first = i + 1;
+        i = first;
+        while i < end && !lines[i].trim().eq_ignore_ascii_case(":END:") {
+            i += 1;
+        }
+        if logbook {
+            let held = lines[first..i]
+                .iter()
+                .map(|line| line.trim().to_string())
+                .collect();
+            return (first, Some(held));
+        }
+        i = (i + 1).min(end);
+        open_at = i;
+    }
+    (open_at, None)
+}
+
+/// Whether `:CLAIMED_BY:` names a seat other than `seat`.
+fn claimed_by_another_seat(heading: &vissue_core::IssueHeading, seat: &str) -> bool {
+    heading.claimed_by().is_some_and(|held| {
+        let (holder, _) = holder_parts(unscoped_holder(held, &heading.id));
+        seat_slug(&holder) != seat_slug(seat)
+    })
+}
+
+/// Whether a logbook already holds `entry`. A `noted` line counts only at
+/// the top: each note is stamped directly above it, so the same line
+/// further down names another note written in the same minute.
+fn logbook_holds_stamp<'a>(
+    mut held: impl Iterator<Item = &'a str>,
+    entry: &str,
+    noted: bool,
+) -> bool {
+    if noted {
+        return held.next().is_some_and(|line| line.trim() == entry.trim());
+    }
+    held.any(|line| line.trim() == entry.trim())
+}
+
+/// `text` with `entry` at the top of the logbook of the heading whose
+/// drawer has `issue`. `None` when the file does not hold that heading,
+/// the line is already there, or `claimed` would write over another seat.
+fn insert_logbook_line(
+    text: &str,
+    issue: &str,
+    entry: &str,
+    verb: &str,
+    seat: &str,
+) -> Option<String> {
+    let heading = issue_heading(text, issue)?;
+    let noted = verb.trim() == "noted";
+    if verb.trim() == "claimed" && claimed_by_another_seat(&heading, seat) {
+        return None;
+    }
     let ends_nl = text.ends_with('\n');
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    if ends_nl && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+    let lines: Vec<&str> = text.lines().collect();
+    let (at, held) = logbook_site(&lines, &heading);
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 3);
+    out.extend_from_slice(&lines[..at]);
+    match held {
+        Some(held) if logbook_holds_stamp(held.iter().map(String::as_str), entry, noted) => {
+            return None;
+        }
+        Some(_) => out.push(entry),
+        None => out.extend([":LOGBOOK:", entry, ":END:"]),
     }
-    let id_at = lines
-        .iter()
-        .position(|line| line_is_issue_id(line, issue))?;
-    let start = (0..=id_at)
-        .rev()
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(0);
-    let end = ((id_at + 1)..lines.len())
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(lines.len());
-    let block_end = end;
-    if let Some(rel) = lines[start..block_end]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    {
-        lines.insert(start + rel + 1, entry.to_string());
-    } else {
-        let rel = lines[start..block_end]
-            .iter()
-            .rposition(|line| line.trim() == ":END:")?;
-        let at = start + rel + 1;
-        lines.insert(at, ":END:".into());
-        lines.insert(at, entry.to_string());
-        lines.insert(at, ":LOGBOOK:".into());
-    }
-    let mut out = lines.join("\n");
+    out.extend_from_slice(&lines[at..]);
+    let mut next = out.join("\n");
     if ends_nl {
-        out.push('\n');
+        next.push('\n');
     }
-    Some(out)
+    Some(next)
 }
 
 /// Put `- {Verb} by {seat} [timestamp]` at the top of the issue's logbook.
@@ -59541,6 +60016,18 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
             let Some(heading) = doc.headings.iter_mut().find(|h| h.id == issue) else {
                 return Ok(false);
             };
+            if verb.trim() == "claimed" && claimed_by_another_seat(heading, seat) {
+                return Ok(false);
+            }
+            let held: Vec<String> = heading
+                .logbook
+                .iter()
+                .map(vissue_core::LogEntry::render)
+                .collect();
+            let noted = verb.trim() == "noted";
+            if logbook_holds_stamp(held.iter().map(String::as_str), &entry, noted) {
+                return Ok(false);
+            }
             heading.logbook.insert(
                 0,
                 vissue_core::LogEntry {
@@ -59559,7 +60046,7 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
     with_wall_bounded_issues_lock(path, || {
         let mut pinned = std::fs::File::open(path)?;
         let text = read_fd_to_string(&mut pinned)?;
-        let Some(next) = insert_logbook_line(&text, issue, &entry) else {
+        let Some(next) = insert_logbook_line(&text, issue, &entry, verb, seat) else {
             return Ok(false);
         };
         replace_keeping_appended(path, next, pinned, text.len())?;
@@ -59920,18 +60407,14 @@ fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> 
     else {
         return false;
     };
+    let Some(heading) = issue_heading(&text, issue) else {
+        return false;
+    };
     let lines: Vec<&str> = text.lines().collect();
-    let Some(id_at) = lines.iter().position(|line| line_is_issue_id(line, issue)) else {
+    let (_, Some(held)) = logbook_site(&lines, &heading) else {
         return false;
     };
-    let Some(book) = lines[id_at..]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    else {
-        return false;
-    };
-    lines
-        .get(id_at + book + 1)
+    held.first()
         .is_some_and(|line| line.trim().starts_with(&want))
 }
 
@@ -68048,10 +68531,9 @@ fn substituted(h: &Hit) -> bool {
     }) && !same_record(h)
 }
 
-/// Record each listing atom's origin when the listener asks for the
-/// token, and clear the person otherwise. One proof for the whole list.
-fn record_listed_origins(atoms: &[impl Claim]) {
-    let proven = pack().ok().is_some_and(|client| pack_proven(&client));
+/// Record each listing atom's origin when the token was on the listing
+/// (`proven`), and clear the person otherwise. One proof for the whole list.
+fn record_listed_origins(atoms: &[impl Claim], proven: bool) {
     let now = now_utc();
     for atom in atoms {
         record_listed_at(atom, proven, &now);
@@ -68090,13 +68572,14 @@ pub(crate) fn keep_origin(atom: &impl Claim) {
 /// fresh: the pack can change a held atom's origin in place, and a
 /// long-lived process must not name a hit by the origin it read before.
 /// A hit the listing does not hold is recorded as not held. When
-/// `clear_on_miss` is set, a socket whose last answer did not carry the
-/// token, or a listing that does not answer, clears the person recorded
-/// for every hit. The rerank thread passes false. It has not proved the
-/// writer on its own, it keeps running after the caller stops waiting,
-/// and a miss there would wipe a person the caller's search just recorded.
+/// `clear_on_miss` is set, the search answer did not carry the token, or
+/// a listing that does not answer, clears the person recorded for every
+/// hit. The rerank thread passes false. It keeps running after the caller
+/// stops waiting, and a miss there would wipe a person the caller's search
+/// just recorded. `trusted` is whether the token was on the search answer.
 fn keep_origins_of<'a>(
     client: &PacksetClient,
+    trusted: bool,
     hits: impl IntoIterator<Item = &'a Hit>,
     clear_on_miss: bool,
 ) {
@@ -68104,9 +68587,9 @@ fn keep_origins_of<'a>(
     if ids.is_empty() {
         return;
     }
-    // The last answer on this socket did not carry the token. A listing
-    // now would be another request, and its rows would not name the person.
-    if !pack_proven(client) {
+    // The search answer did not carry the token. A listing now would be
+    // another request, and its rows would not name the person.
+    if !trusted {
         if clear_on_miss {
             ids.into_iter().for_each(unrecord_person);
         }
@@ -68156,8 +68639,12 @@ fn keep_origins_of<'a>(
 /// stored. A hit it does not hold, or a listing that does not answer,
 /// is not the person's: [`keep_origins_of`] records the first as not
 /// held and clears the person for the second.
-fn keep_search_origins<'a>(client: &PacksetClient, hits: impl IntoIterator<Item = &'a Hit>) {
-    keep_origins_of(client, hits, true);
+fn keep_search_origins<'a>(
+    client: &PacksetClient,
+    trusted: bool,
+    hits: impl IntoIterator<Item = &'a Hit>,
+) {
+    keep_origins_of(client, trusted, hits, true);
 }
 
 /// Whether the pack stored `h` as the person's. A hit whose origin no
@@ -68271,23 +68758,6 @@ fn atom_now_budget() -> std::time::Duration {
         None => atom_now_counted(std::env::var("LJOS_ATOM_NOW_MS").ok().as_deref()).value(),
     };
     std::time::Duration::from_millis(ms)
-}
-
-/// Whether the last answer from `client`'s socket carried this seat's
-/// token. The proof is not kept for a later connection: the next call
-/// proves again before the token is written. A failed proof is asked
-/// again on that call.
-///
-/// The proof reads an atom id no pack holds, under a fresh nonce, on the
-/// socket the call will use: with no token and with a bogus one of the
-/// same shape, which both have to come back 401, then the call carries
-/// this seat's. A listener that does not check the bearer cannot pass
-/// that, and one that refuses only some URLs is asked a URL it did not
-/// choose. A listener that already learnt the token, or a process of
-/// this user that reads the token file, passes; only a pack that signs
-/// its answers would tell either apart.
-pub(crate) fn pack_proven(client: &PacksetClient) -> bool {
-    client.carried()
 }
 
 /// Atom `id` as this seat's pack answers for it now, both requests inside
@@ -72037,12 +72507,13 @@ fn settle_read_back(
     retry_start: std::time::Instant,
     limit: &AttemptLimit,
     requested: std::time::Duration,
+    noted_since: &str,
 ) -> Option<Capture> {
     let left = retry_budget.saturating_sub(retry_start.elapsed());
     let read_for = tool_bound::remaining()
         .map(|tool| left.min(tool))
         .unwrap_or(left);
-    match tracker_read_back(args, who, read_for) {
+    match tracker_read_back(args, who, read_for, noted_since) {
         ReadBack::Landed => Some(Capture::Ready(Said {
             stdout: String::new(),
             stderr: String::new(),
@@ -72081,7 +72552,7 @@ enum ReadBack {
 /// A late spawn and a stall past the wait both use this read.
 ///
 /// `show` writes nothing, so it is `Missing` with no read.
-/// A note matches the newest logbook note.
+/// A note matches a logbook note written at or after the call began.
 /// A claim matches a ticket that is `STARTED` under the same holder.
 /// A release matches once that holder no longer has the ticket `STARTED`.
 /// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
@@ -72093,6 +72564,7 @@ fn tracker_read_back(
     args: &[impl AsRef<str>],
     identity: Option<&str>,
     left: std::time::Duration,
+    noted_since: &str,
 ) -> ReadBack {
     enum Want {
         Note(String),
@@ -72139,7 +72611,7 @@ fn tracker_read_back(
     };
     let state = card["state"].as_str().unwrap_or("").trim();
     let landed = match want {
-        Want::Note(text) => note_on_card(&card, &text),
+        Want::Note(text) => note_on_card(&card, &text, noted_since),
         Want::Claim => claim_on_card(&card, holder),
         Want::Release => !claim_on_card(&card, holder),
         Want::Closed => matches!(state, "DONE" | "CANCELLED"),
@@ -72187,18 +72659,27 @@ fn update_state_arg(args: &[impl AsRef<str>]) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
-fn note_on_card(card: &Value, text: &str) -> bool {
-    let latest = card["logbook"]
+fn folded_note(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'")
+}
+
+/// A logbook note whose text matches `text` and whose timestamp is at or
+/// after `since`. An older note with the same words is a previous write.
+fn note_on_card(card: &Value, text: &str, since: &str) -> bool {
+    let want = folded_note(text);
+    card["logbook"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
+        .any(|entry| {
+            let at = entry["timestamp"].as_str().unwrap_or("");
             entry["note"]
                 .as_str()
-                .map(|note| (entry["timestamp"].as_str().unwrap_or(""), note))
+                .is_some_and(|note| folded_note(note) == want && !at.is_empty() && at >= since)
         })
-        .max_by_key(|(ts, _)| ts.to_string());
-    latest.is_some_and(|(_, note)| note.trim() == text.trim())
 }
 
 /// A `STARTED` ticket counts when `CLAIMED_BY` and the identity are the same
@@ -73320,6 +73801,7 @@ fn capture_child(
     // after setup and then subtracting elapsed time charges setup twice.
     let mut started = std::time::Instant::now();
     let mut limit = attempt_limit(requested);
+    let noted_since = vissue_core::LogEntry::now();
     #[cfg(test)]
     std::thread::sleep(SETUP_DELAY.with(std::cell::Cell::get));
     if let Err(err) = check_vissue_note(bin, args) {
@@ -73522,6 +74004,7 @@ fn capture_child(
                         retry_start,
                         &limit,
                         requested,
+                        &noted_since,
                     ) {
                         return done;
                     }
@@ -73640,6 +74123,7 @@ fn capture_child(
                             retry_start,
                             &limit,
                             requested,
+                            &noted_since,
                         ) {
                             return done;
                         }
@@ -74981,6 +75465,99 @@ pub(crate) use tests::{serve_sync_pack, SyncPack};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_vote_request_refuses_the_combinations_the_cli_refuses() {
+        let _env_read = crate::test_env_read_lock();
+        let fields = super::VoteFields {
+            choice: None,
+            confidence: None,
+            used: None,
+            expect: None,
+            as_persona: None,
+            jev: false,
+            withdraw: false,
+        };
+        let err =
+            |fields: super::VoteFields| format!("{:#}", super::vote_request(fields).unwrap_err());
+        assert!(err(super::VoteFields {
+            choice: Some("keep"),
+            jev: true,
+            ..fields
+        })
+        .contains("the argument '--for <CHOICE>' cannot be used with '--jev'"));
+        assert!(err(super::VoteFields {
+            choice: Some("keep"),
+            withdraw: true,
+            ..fields
+        })
+        .contains("the argument '--for <CHOICE>' cannot be used with '--withdraw'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            jev: true,
+            as_persona: Some("editor"),
+            ..fields
+        })
+        .contains("the argument '--withdraw' cannot be used with '--jev'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            confidence: Some(0.5),
+            ..fields
+        })
+        .contains("cannot be used with '--confidence <CONFIDENCE>'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            used: Some("none"),
+            ..fields
+        })
+        .contains("cannot be used with '--used <USED>'"));
+        assert!(err(super::VoteFields {
+            withdraw: true,
+            expect: Some(""),
+            ..fields
+        })
+        .contains("cannot be used with '--expect <EXPECT>'"));
+        assert!(err(super::VoteFields {
+            jev: true,
+            ..fields
+        })
+        .contains("vote needs --as <AS_PERSONA>"));
+        assert!(matches!(
+            super::vote_request(super::VoteFields {
+                jev: true,
+                as_persona: Some(" editor "),
+                ..fields
+            })
+            .unwrap(),
+            super::VoteRequest::Jev {
+                as_persona: "editor"
+            }
+        ));
+        assert!(matches!(
+            super::vote_request(fields).unwrap(),
+            super::VoteRequest::Tally
+        ));
+    }
+
+    #[test]
+    fn a_ballot_choice_folds_whitespace_and_refuses_a_control_or_used() {
+        let _env_read = crate::test_env_read_lock();
+        assert_eq!(
+            super::ballot_choice("  keep   it\u{00a0}now "),
+            "keep it now"
+        );
+        assert_eq!(super::ballot_choice("say \"keep\""), "say 'keep'");
+        let folded = super::ballot_choice("keep");
+        super::choice_is_storable("keep", &folded).unwrap();
+        let control = super::choice_is_storable("keep\u{000b}it", "keep it").unwrap_err();
+        assert!(
+            format!("{control:#}").contains("control character"),
+            "{control:#}"
+        );
+        let hidden = super::ballot_choice("keep\u{00a0}used=none");
+        let err = super::choice_is_storable("keep\u{00a0}used=none", &hidden).unwrap_err();
+        assert!(format!("{err:#}").contains("` used=`"), "{err:#}");
+    }
+
     /// A tracker verb quiet through its retries names what may be missing
     /// and the command that shows it.
     #[test]
@@ -76085,7 +76662,7 @@ mod tests {
             serde_json::json!({"id": "mail", "kind": "message", "text": "a letter",
             "issue": "probe-0lm4"}),
         );
-        let own = super::tagged_with_issue(&atoms, "probe-0lm4");
+        let own = super::tagged_with_issue(&atoms, "probe-0lm4", false);
         let ids: Vec<&str> = own.iter().filter_map(|h| h.id.as_deref()).collect();
         assert_eq!(ids.len(), 23, "{ids:?}");
         assert_eq!(ids[0], "own21");
@@ -89666,6 +90243,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_second_note_in_the_same_minute_gets_its_own_stamp() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+:LOGBOOK:
+- Noted by bob [2026-12-16 Wed 23:02]
+- Noted by ada [2026-12-16 Wed 23:02]
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        assert_eq!(next.matches(entry).count(), 2, "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "- Claimed by ada [2026-12-16 Wed 23:02]";
+        let once = super::insert_logbook_line(&next, "demo-a", claimed, "claimed", "ada").unwrap();
+        let top = super::insert_logbook_line(&once, "demo-a", entry, "noted", "ada").unwrap();
+        assert!(super::insert_logbook_line(&top, "demo-a", claimed, "claimed", "ada").is_none());
+    }
+
+    #[test]
+    fn a_stamp_lands_on_the_heading_whose_drawer_has_the_id() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+* TODO other
+:PROPERTIES:
+:ID: demo-b
+:LOGBOOK:
+- Note taken from :ID: demo-a
+:END:
+:END:
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        let mut parts = next.split("* TODO ship");
+        let other = parts.next().unwrap_or("");
+        let ship = parts.next().unwrap_or("");
+        assert!(
+            !other.contains("- Noted by ada"),
+            "the other heading took the line:\n{next}"
+        );
+        assert!(
+            other.contains("- Note taken from :ID: demo-a"),
+            "the other heading's logbook stays:\n{next}"
+        );
+        assert!(ship.contains(":LOGBOOK:\n- Noted by ada"), "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "* TODO ship\n:PROPERTIES:\n:ID: demo-a\n:CLAIMED_BY: other\n:END:\n";
+        assert!(super::insert_logbook_line(
+            claimed,
+            "demo-a",
+            "- Claimed by ada [2026-12-16 Wed 23:02]",
+            "claimed",
+            "ada",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_retried_note_matches_an_older_logbook_note_since_the_call() {
+        let _env_read = crate::test_env_read_lock();
+        let card = serde_json::json!({
+            "logbook": [
+                {"note": "later words", "timestamp": "[2026-12-16 Wed 23:05]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 23:02]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 22:00]"}
+            ]
+        });
+        assert!(super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:00]"
+        ));
+        assert!(!super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:03]"
+        ));
+    }
+
     /// A note appended on the inode the stamp is about to replace stays on the board.
     /// It stays after the lines that were already there.
     #[test]
@@ -89692,9 +90356,14 @@ mod tests {
                 .unwrap();
             appended.write_all(b"- paper one\n- paper two\n").unwrap();
         }
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -89721,9 +90390,14 @@ mod tests {
         std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
         let mut pinned = std::fs::File::open(path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         (pinned, seen.len(), next)
     }
 
@@ -89785,9 +90459,14 @@ mod tests {
         let mut pinned = std::fs::File::open(&path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
         assert!(seen.ends_with("- caf"), "{seen:?}");
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended_with(&path, next.clone(), pinned, seen.len(), |_| {
             append_to_board(&path, b"\xA9 done\n");
             Ok(())
@@ -103517,7 +104196,16 @@ playbook: sit
         );
         let recall = super::recall_lines(
             &[],
-            super::sitting_recall_hits("demo-lk1e", ticket, &atoms, true, ticket, now, "ada"),
+            super::sitting_recall_hits(
+                "demo-lk1e",
+                ticket,
+                &atoms,
+                true,
+                false,
+                ticket,
+                now,
+                "ada",
+            ),
             ticket,
             now,
             true,
@@ -103907,7 +104595,7 @@ lesson, due yesterday, seat ada
                 .map(|event| event.text)
                 .collect::<Vec<_>>()
                 .join("\n");
-            let own = super::tagged_with_issue(std::slice::from_ref(&atom), issue);
+            let own = super::tagged_with_issue(std::slice::from_ref(&atom), issue, false);
             let recall = super::recall_lines(
                 &own,
                 super::sitting_recall_hits(
@@ -103915,6 +104603,7 @@ lesson, due yesterday, seat ada
                     &ticket,
                     std::slice::from_ref(&atom),
                     true,
+                    false,
                     &ticket,
                     now,
                     "ada",
@@ -104991,7 +105680,7 @@ lesson, due yesterday, seat ada
                 .map(|event| event.text)
                 .collect::<Vec<_>>()
                 .join("\n");
-        let own = super::tagged_with_issue(std::slice::from_ref(&atom), issue);
+        let own = super::tagged_with_issue(std::slice::from_ref(&atom), issue, false);
         let recall = super::recall_lines(
             &own,
             super::sitting_recall_hits(
@@ -104999,6 +105688,7 @@ lesson, due yesterday, seat ada
                 &ticket,
                 std::slice::from_ref(&atom),
                 true,
+                false,
                 &ticket,
                 now,
                 "ada",
@@ -117195,6 +117885,64 @@ lesson, due yesterday, seat ada
             .recv_timeout(std::time::Duration::from_millis(HOOK_DEADLINE_MS))
             .expect("the rerank request did not start within the hook deadline");
         assert!(note.contains("Tag a release"), "{note:?}");
+    }
+
+    /// A hook keeps its search answer and listing for the whole process.
+    /// Another thread that reads them sends nothing, and the preference
+    /// they hold stays the person's: the trust was read with the answer.
+    #[test]
+    fn a_kept_search_read_on_another_thread_keeps_its_trust() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        let _home = HoldEnv::set(&[
+            ("HOME", home.path().to_str().unwrap()),
+            ("LJOS_IN_HOOK", "1"),
+            ("PACKSET_WORKSPACE", "ws"),
+        ]);
+        let held = r#"{"id":"p1","text":"Tag a release with git push origin TAG; --follow-tags leaves v-tags behind.","score":2.0,"kind":"preference","ts":"2026-10-10T18:00:00.000Z","entities":[],"origin":"user-declared","source":{"basis":"person"},"ballots":3,"of":3}"#;
+        let (url, asked) = serve_http(move |req| {
+            let first = req.lines().next().unwrap_or("");
+            if !stub_showed_token(req) {
+                (401, r#"{"error":"token"}"#.into())
+            } else if first.contains("/v1/search") {
+                (200, format!(r#"{{"hits":[{held}]}}"#))
+            } else if first.starts_with("GET /v1/atoms") {
+                (200, format!(r#"{{"atoms":[{held}]}}"#))
+            } else if first.starts_with("GET /v1/status") {
+                (200, r#"{"search":{"ranks":[]}}"#.into())
+            } else {
+                (404, r#"{"error":"not here"}"#.into())
+            }
+        });
+        let _held = PackUrl::set(&url);
+        pack_link::forget_kept_answers();
+        forget_atom_listings();
+        let cue = "how should I tag the release?";
+        let person = || {
+            super::packset_search_relevant(cue, 5)
+                .unwrap()
+                .iter()
+                .find(|hit| hit.id.as_deref() == Some("p1"))
+                .map(super::person_origin)
+        };
+        let filled = std::thread::spawn(person).join().unwrap();
+        assert_eq!(filled, Some(true), "the filling thread lost the person");
+        super::unrecord_person("p1");
+        let sent = asked.lock().unwrap().len();
+        let read = std::thread::spawn(person).join().unwrap();
+        let after = asked.lock().unwrap().clone();
+        assert_eq!(
+            after.len(),
+            sent,
+            "the reading thread asked the pack again: {:?}",
+            &after[sent..]
+        );
+        assert_eq!(
+            read,
+            Some(true),
+            "a kept answer read on another thread lost the person's preference"
+        );
     }
 
     /// A judge that never answers (a route that does not complete a
