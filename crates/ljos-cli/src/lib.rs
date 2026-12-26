@@ -27382,12 +27382,27 @@ pub fn add_entities(atom: &mut Value, more: impl IntoIterator<Item = String>) {
     atom["entities"] = Value::Array(list);
 }
 
+/// `err` and its causes on one line, each said once. packset-client's
+/// `Io` error prints the `io::Error` it also names as its source.
+#[must_use]
+pub fn deduped_chain(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let text = flatten_line(&cause.to_string());
+        if text.is_empty() || parts.iter().any(|seen| seen.contains(&text)) {
+            continue;
+        }
+        parts.push(text);
+    }
+    parts.join(": ")
+}
+
 /// The line a log prints for a failed `POST /v1/atoms`. The pack's status
 /// and reason are that line, with what to change when the reason is a
 /// prose refusal. The original error stays the source, so a refusal can
 /// still be told from a pack that did not answer.
 pub(crate) fn with_post_failure(prefix: &str, err: anyhow::Error) -> anyhow::Error {
-    let why = format!("{err:#}");
+    let why = deduped_chain(&err);
     if why.contains(prefix) {
         return err;
     }
@@ -28895,6 +28910,18 @@ mod fault_detail_show {
         assert!(!fault_detail_worth_showing(line, line));
         let fresh = format!("{line}\n\nCaused by:\n    connection refused");
         assert!(fault_detail_worth_showing(&fresh, line));
+    }
+
+    #[test]
+    fn a_failed_post_names_its_errno_once() {
+        let _env_read = crate::test_env_read_lock();
+        let io = std::io::Error::from_raw_os_error(libc::ECONNRESET);
+        let reset = io.to_string();
+        let err = anyhow::Error::new(packset_client::Error::Io(io));
+        let err = super::with_post_failure("POST /v1/atoms failed", err);
+        let line = super::deduped_chain(&err);
+        assert_eq!(line.matches(&reset).count(), 1, "{line}");
+        assert!(line.starts_with("POST /v1/atoms failed: "), "{line}");
     }
 }
 

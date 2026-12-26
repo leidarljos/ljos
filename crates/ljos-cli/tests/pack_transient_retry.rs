@@ -380,6 +380,67 @@ fn withheld_response_prefer_is_never_sent_twice() {
 }
 
 #[test]
+fn failed_prefer_prints_errno_once_including_verbose() {
+    let _process = ljos_test_boot::env_lock();
+    let root = seat_home();
+    let home = root.path().join("home");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            thread::spawn(move || {
+                let mut first = [0u8; 4];
+                if sock.read(&mut first).is_err() {
+                    return;
+                }
+                if &first == b"POST" {
+                    // Close with unread request bytes in the socket buffer so Linux
+                    // emits TCP RST -> ConnectionReset (os error 104) after write bytes
+                    // leave for the wire.
+                    let mut rest = [0u8; 16];
+                    let _ = sock.read(&mut rest);
+                    drop(sock);
+                } else {
+                    let head = read_head(&mut sock);
+                    if head.contains("/v1/atoms") {
+                        write_http(&mut sock, 200, r#"{"atoms":[]}"#);
+                    } else {
+                        write_http(&mut sock, 200, "ok");
+                    }
+                }
+            });
+        }
+    });
+
+    for extra in [&[][..], &[("LJOS_DEBUG", "1")][..]] {
+        let (out, _took) = run_ljos_env(
+            &format!("http://127.0.0.1:{port}"),
+            &home,
+            &["prefer", "Always keep error lines short."],
+            "150",
+            extra,
+        );
+        let text = said(&out);
+        assert!(!out.status.success(), "{text}");
+        let phrase = if text.contains("Connection reset by peer") {
+            "Connection reset by peer"
+        } else if text.contains("Broken pipe") {
+            "Broken pipe"
+        } else if text.contains("the pack closed the socket") {
+            "the pack closed the socket"
+        } else {
+            panic!("expected post-wire IO failure text in ({extra:?}):\n{text}");
+        };
+        assert_eq!(
+            text.matches(phrase).count(),
+            1,
+            "failed prefer ({extra:?}) printed '{phrase}' more than once:\n{text}"
+        );
+    }
+}
+
+#[test]
 fn concurrent_mcp_blocking_calls_do_not_leak_quiet_across_requests_or_ports() {
     let _process = ljos_test_boot::env_lock();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

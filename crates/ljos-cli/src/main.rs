@@ -7209,7 +7209,7 @@ fn main() {
             ljos_cli::say!("{}", ljos_cli::FINISH_TIMEOUT_NEXT_CLI);
         }
         if ljos_cli::fault_detail() {
-            let detail = format!("{e:#}");
+            let detail = ljos_cli::deduped_chain(e);
             if ljos_cli::fault_detail_worth_showing(&detail, &line) {
                 ljos_cli::say!("{detail}");
             }
@@ -12177,7 +12177,7 @@ fn run_command() -> Result<()> {
                 let line = ljos_cli::user_fault_line(&e);
                 ljos_cli::say!("{line}");
                 if ljos_cli::fault_detail() {
-                    let detail = format!("{e:#}");
+                    let detail = ljos_cli::deduped_chain(&e);
                     if ljos_cli::fault_detail_worth_showing(&detail, &line) {
                         ljos_cli::say!("{detail}");
                     }

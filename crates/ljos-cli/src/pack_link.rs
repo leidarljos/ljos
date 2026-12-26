@@ -2927,7 +2927,7 @@ impl std::fmt::Display for PostWireIo {
 
 impl std::error::Error for PostWireIo {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        std::error::Error::source(&self.0)
     }
 }
 
@@ -4365,6 +4365,13 @@ mod tests {
         let sent = post_wire_io(std::io::Error::new(std::io::ErrorKind::WriteZero, "closed"));
         let err = anyhow::Error::from(Error::Io(sent));
         assert!(crate::pack_link::write_bytes_sent(&err));
+        assert_eq!(crate::deduped_chain(&err), "io: closed");
+        assert_eq!(
+            err.chain()
+                .filter(|cause| cause.to_string() == "closed")
+                .count(),
+            1
+        );
         let plain = anyhow::Error::from(Error::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
