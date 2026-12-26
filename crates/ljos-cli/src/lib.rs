@@ -75669,6 +75669,88 @@ mod tests {
         );
     }
 
+    /// A git ljos starts in a directory under the checkout's
+    /// `crates/target` that has no `.git` finds no repository, so a
+    /// `git config --local` there cannot rewrite the checkout's `[user]`.
+    #[test]
+    fn a_git_under_crates_target_cannot_rewrite_the_checkout_user() {
+        let _g = env_guard();
+        struct PutBack(std::path::PathBuf, Vec<u8>, std::path::PathBuf);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                if std::fs::read(&self.0).ok().as_ref() != Some(&self.1) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "puts the checkout's own config back byte for byte"
+                    )]
+                    let _ = std::fs::write(&self.0, &self.1);
+                }
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let checkout = ljos_test_boot::checkout();
+        let config = checkout.join(".git/config");
+        let Ok(before) = std::fs::read(&config) else {
+            crate::say!("skip: {} is not a git checkout", checkout.display());
+            return;
+        };
+        let probe = ljos_test_boot::fresh_dir(&ljos_test_boot::checkout_seats(), "ljos-user-probe");
+        let put_back = PutBack(config, before, probe.clone());
+        let out = crate::git_at(&probe)
+            .args(["config", "--local", "user.name", "ljos-probe"])
+            .output()
+            .unwrap();
+        let after = std::fs::read(&put_back.0).unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&after),
+            String::from_utf8_lossy(&put_back.1),
+            "git config in {} rewrote the checkout config: {out:?}",
+            probe.display()
+        );
+        assert!(!out.status.success(), "{out:?}");
+    }
+
+    /// The build tree's ceiling is the directory cargo marked as its
+    /// target, whatever it is called, and a directory named `target`
+    /// that cargo did not mark is not one.
+    #[test]
+    fn the_build_target_is_the_directory_cargo_marked_not_its_name() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe_at = |rel: &str| {
+            let exe = root.join(rel);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            crate::write_file(&exe, "").unwrap();
+            exe
+        };
+        let out = root.join("out");
+        let deps = exe_at("out/debug/deps/ljos-0123");
+        let nested = exe_at("out/debug/build/target/ljos");
+        crate::write_file(
+            out.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert_eq!(crate::build_target(&deps, None), Some(out.clone()));
+        assert_eq!(crate::build_target(&nested, None), Some(out.clone()));
+        let named = root.join("named");
+        let release = exe_at("named/release/ljos");
+        assert_eq!(
+            crate::build_target(&release, Some(named.clone())),
+            Some(named)
+        );
+        // A temp root may itself sit in a marked build tree; nothing under
+        // `root` is a target directory here.
+        let inside = |exe: &Path| crate::build_target(exe, None).filter(|t| t.starts_with(&root));
+        assert_eq!(inside(&release), None);
+        assert_eq!(
+            crate::build_target(&deps, Some(root.join("named"))),
+            Some(out)
+        );
+        let unmarked = exe_at("target/bin/ljos");
+        assert_eq!(inside(&unmarked), None);
+    }
 
     /// A temp home or LJOS_OFF runs the real binary. A temp working
     /// directory under a real home is judged, and so is a temp home with
