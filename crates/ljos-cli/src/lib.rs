@@ -59797,6 +59797,20 @@ fn claimed_by_another_seat(heading: &vissue_core::IssueHeading, seat: &str) -> b
     })
 }
 
+/// Whether a logbook already holds `entry`. A `noted` line counts only at
+/// the top: each note is stamped directly above it, so the same line
+/// further down names another note written in the same minute.
+fn logbook_holds_stamp<'a>(
+    mut held: impl Iterator<Item = &'a str>,
+    entry: &str,
+    noted: bool,
+) -> bool {
+    if noted {
+        return held.next().is_some_and(|line| line.trim() == entry.trim());
+    }
+    held.any(|line| line.trim() == entry.trim())
+}
+
 /// `text` with `entry` at the top of the logbook of the heading whose
 /// drawer has `issue`. `None` when the file does not hold that heading,
 /// the line is already there, or `claimed` would write over another seat.
@@ -59818,12 +59832,7 @@ fn insert_logbook_line(
     let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 3);
     out.extend_from_slice(&lines[..at]);
     match held {
-        Some(held)
-            if held
-                .iter()
-                .take_while(|line| !(noted && line.starts_with("- Note:")))
-                .any(|line| line == entry.trim()) =>
-        {
+        Some(held) if logbook_holds_stamp(held.iter().map(String::as_str), entry, noted) => {
             return None;
         }
         Some(_) => out.push(entry),
@@ -59867,14 +59876,13 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
             if verb.trim() == "claimed" && claimed_by_another_seat(heading, seat) {
                 return Ok(false);
             }
-            let noted = verb.trim() == "noted";
-            let already = heading
+            let held: Vec<String> = heading
                 .logbook
                 .iter()
                 .map(vissue_core::LogEntry::render)
-                .take_while(|line| !(noted && line.trim().starts_with("- Note:")))
-                .any(|line| line.trim() == entry.trim());
-            if already {
+                .collect();
+            let noted = verb.trim() == "noted";
+            if logbook_holds_stamp(held.iter().map(String::as_str), &entry, noted) {
                 return Ok(false);
             }
             heading.logbook.insert(
@@ -89996,6 +90004,29 @@ mod tests {
             before,
             "a git add hashing the old file keeps reading the old file"
         );
+    }
+
+    #[test]
+    fn a_second_note_in_the_same_minute_gets_its_own_stamp() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+:LOGBOOK:
+- Noted by bob [2026-12-16 Wed 23:02]
+- Noted by ada [2026-12-16 Wed 23:02]
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        assert_eq!(next.matches(entry).count(), 2, "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "- Claimed by ada [2026-12-16 Wed 23:02]";
+        let once = super::insert_logbook_line(&next, "demo-a", claimed, "claimed", "ada").unwrap();
+        let top = super::insert_logbook_line(&once, "demo-a", entry, "noted", "ada").unwrap();
+        assert!(super::insert_logbook_line(&top, "demo-a", claimed, "claimed", "ada").is_none());
     }
 
     #[test]
