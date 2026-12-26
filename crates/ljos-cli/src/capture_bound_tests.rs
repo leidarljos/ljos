@@ -978,6 +978,37 @@ fn a_slow_spawn_counts_against_the_child_wait() {
     );
 }
 
+#[test]
+fn setup_counts_once_against_a_shorter_tool_wall() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let root = tempfile::tempdir().unwrap();
+    crate::disarm_wall();
+    tool_bound::disarm();
+    script(root.path(), "probe", "#!/bin/sh\necho ready\n");
+    put_dir_on_path(root.path());
+    let _bound = tool_bound::arm(Duration::from_secs(5));
+    let _setup = super::delay_setup_for_test(Duration::from_secs(3));
+    let said = super::run_captured_within("probe", &["read"], None, Duration::from_secs(10))
+        .expect("two seconds of the tool wall remain after setup");
+    assert_eq!(said.stdout.trim(), "ready");
+    assert!(tool_bound::failure().is_none());
+}
+
+#[test]
+fn an_expired_wait_never_starts_a_spawn() {
+    let _env_read = crate::test_env_read_lock();
+    let _guard = crate::tests::env_guard();
+    let mut cmd = sleep_cmd("1");
+    let gate = super::SpawnGate::on(&mut cmd).unwrap();
+    let _ = super::take_late_stops_for_test();
+    assert!(matches!(
+        super::spawn_within(cmd, &gate, Duration::ZERO),
+        super::Spawned::Late(false)
+    ));
+    assert!(super::take_late_stops_for_test().is_empty());
+}
+
 /// The setup before the spawn counts against the first wait too.
 /// The setup takes 2 s and the child sleeps 3 s before it execs.
 /// Under a 3 s wait the stall comes about 3 s after the call, not 3 s after

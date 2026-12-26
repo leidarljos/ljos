@@ -72673,7 +72673,7 @@ enum Spawned {
     /// The child, and the command back for a retry.
     Started(background::Watched, Box<std::process::Command>),
     Failed(std::io::Error),
-    /// The spawn was still blocked when the wait ran out.
+    /// The wait ran out before or during the spawn.
     /// Set when the child was past its stop check and was killed, so it may
     /// have run for a moment after exec.
     Late(bool),
@@ -72825,6 +72825,9 @@ fn spawn_within(
     gate: &SpawnGate,
     wait: std::time::Duration,
 ) -> Spawned {
+    if wait.is_zero() {
+        return Spawned::Late(false);
+    }
     gate.clear();
     // A rendezvous channel: once this side stops waiting, the helper's send
     // fails and hands the late child back to the helper to reap.
@@ -73287,9 +73290,10 @@ fn capture_child(
 ) -> Capture {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    // The first attempt's wait counts from here.
-    // The setup and the spawn count against it.
-    let entered = std::time::Instant::now();
+    // Sample the remaining wall at the start of the attempt. Sampling
+    // after setup and then subtracting elapsed time charges setup twice.
+    let mut started = std::time::Instant::now();
+    let mut limit = attempt_limit(requested);
     #[cfg(test)]
     std::thread::sleep(SETUP_DELAY.with(std::cell::Cell::get));
     if let Err(err) = check_vissue_note(bin, args) {
@@ -73451,13 +73455,11 @@ fn capture_child(
     let mut retries = 0usize;
     let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     'attempt: loop {
-        let limit = attempt_limit(requested);
+        if retries > 0 {
+            started = std::time::Instant::now();
+            limit = attempt_limit(requested);
+        }
         let deadline = limit.wait;
-        let started = if retries == 0 {
-            entered
-        } else {
-            std::time::Instant::now()
-        };
         let mut child = match spawn_within(cmd, &gate, deadline.saturating_sub(started.elapsed())) {
             Spawned::Started(child, back) => {
                 cmd = *back;
