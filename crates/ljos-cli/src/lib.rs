@@ -78275,8 +78275,38 @@ mod tests {
         }
         let root =
             exe_publish::open_dir_at_nofollow(rustix::fs::CWD, std::ffi::OsStr::new("/")).unwrap();
-        let err = runtime_dir_at(&root, std::ffi::OsStr::new("tmp"), uid, false).unwrap_err();
-        assert!(err.contains("another user owns"), "{err}");
+        let err = runtime_dir_at(&root, std::ffi::OsStr::new("."), uid, false).unwrap_err();
+        assert_eq!(err, "refusing a runtime directory another user owns");
+    }
+
+    #[test]
+    fn a_runtime_directory_must_not_be_a_link_to_an_owned_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let parent =
+            exe_publish::open_dir_at_nofollow(rustix::fs::CWD, tmp.path().as_os_str()).unwrap();
+        let owned = std::ffi::OsStr::new("owned");
+        let link = std::ffi::OsStr::new("link");
+        let uid = euid();
+        let (_, made) = runtime_dir_at(&parent, owned, uid, true).unwrap().unwrap();
+        assert!(made);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a directory outside git hook code"
+        )]
+        std::os::unix::fs::symlink(owned, tmp.path().join(link)).unwrap();
+        for make in [false, true] {
+            let err = runtime_dir_at(&parent, link, uid, make).unwrap_err();
+            assert!(
+                [libc::ELOOP, libc::ENOTDIR]
+                    .iter()
+                    .any(|&code| std::io::Error::from_raw_os_error(code).to_string() == err),
+                "{err}"
+            );
+        }
+        assert!(tmp.path().join(link).is_symlink());
+        let (_, made) = runtime_dir_at(&parent, owned, uid, false).unwrap().unwrap();
+        assert!(!made);
     }
 
     /// Two homes of one user are two runtime directories, so a hold one
