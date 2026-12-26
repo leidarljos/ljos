@@ -769,6 +769,7 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
         }
         return Err(format!("fetch failed: {why}{left}"));
     }
+    let _issues = lock_issue_files(dir, onto)?;
     // `rebase_onto` checks vault edits after the replay and after the
     // abort-and-merge fallback. An autostash that did not apply is that
     // error itself: clearing it here runs `git merge --abort` with no
@@ -3125,6 +3126,83 @@ fn refuse_markers(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn lock_not_taken(lock: &Path) -> String {
+    format!(
+        "push: {} was not locked (it could not be opened, or another writer kept it past the wait), so the checkout was not rebased; the next push tries again",
+        lock.display()
+    )
+}
+
+fn not_listed(dir: &Path, what: &str, out: &Output) -> String {
+    format!(
+        "push: `git {what}` failed in {} ({}), so no issue file was locked or rewritten; the next push tries again",
+        dir.display(),
+        first_line(&output_text(out))
+    )
+}
+
+fn listed_files(dir: &Path, args: &[&str], what: &str) -> Result<Vec<String>, String> {
+    let out = git(dir, args);
+    if !out.status.success() {
+        return Err(not_listed(dir, what, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|file| !file.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The issues lock of every `issues.org` the checkout tracks or `onto`
+/// has, taken after the commit lock. A listing that fails returns before
+/// any of those locks is taken. An `onto` that does not resolve has no
+/// remote file to list.
+fn lock_issue_files(dir: &Path, onto: &str) -> Result<Vec<crate::CommitLock>, String> {
+    let mut files: std::collections::BTreeSet<String> =
+        listed_files(dir, &["ls-files", "-z", "--", "*.org"], "ls-files")?
+            .into_iter()
+            .collect();
+    let target = format!("{onto}^{{commit}}");
+    if git(dir, &["rev-parse", "-q", "--verify", &target])
+        .status
+        .success()
+    {
+        files.extend(listed_files(
+            dir,
+            &["ls-tree", "-r", "-z", "--name-only", onto],
+            &format!("ls-tree {onto}"),
+        )?);
+    }
+    let mut locks = Vec::new();
+    for file in files {
+        if Path::new(&file)
+            .file_name()
+            .is_none_or(|name| name != "issues.org")
+        {
+            continue;
+        }
+        let path = dir.join(&file);
+        let lock = crate::issues_lock_path(&path);
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return Err(lock_not_taken(&lock));
+            }
+        }
+        let taken = match push_until() {
+            Some(until) => match crate::CommitLock::acquire_by(&lock, until) {
+                Some(held) => held,
+                None => return Err(lock_not_taken(&lock)),
+            },
+            None => crate::CommitLock::acquire(&lock),
+        };
+        if !taken.holds() {
+            return Err(lock_not_taken(&lock));
+        }
+        locks.push(taken);
+    }
+    Ok(locks)
+}
+
 fn tracked(dir: &Path, spec: &str) -> Vec<String> {
     let out = git(dir, &["ls-files", "-z", "--", spec]);
     if !out.status.success() {
@@ -3157,6 +3235,53 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn a_failed_listing_locks_no_issues_file() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let err = match lock_issue_files(dir.path(), "origin/main") {
+            Err(err) => err,
+            Ok(_) => panic!("a directory that is not a checkout locked files"),
+        };
+        assert!(err.contains("no issue file was locked"), "{err}");
+        assert!(!dir.path().join("issues.org.lock").exists());
+    }
+
+    #[test]
+    fn a_replay_locks_every_issues_file() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_must(repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("a")).unwrap();
+        std::fs::create_dir_all(repo.join("b")).unwrap();
+        crate::write_file(repo.join("a/issues.org"), "* TODO a\n").unwrap();
+        crate::write_file(repo.join("b/issues.org"), "* TODO b\n").unwrap();
+        git_must(repo, &["add", "--", "a/issues.org", "b/issues.org"]);
+        let locks = match lock_issue_files(repo, "origin/main") {
+            Ok(locks) => locks,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(locks.len(), 2);
+        for rel in ["a/issues.org.lock", "b/issues.org.lock"] {
+            let path = repo.join(rel);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opens a lock file this test holds, not a git hook"
+            )]
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            // SAFETY: `file` is open for the rest of this statement.
+            let busy = unsafe {
+                libc::flock(
+                    std::os::unix::io::AsRawFd::as_raw_fd(&file),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            };
+            assert_eq!(busy, -1, "{rel} was not held");
+        }
+        drop(locks);
+    }
 
     #[test]
     fn push_accepts_inline_marker_examples_and_refuses_conflict_lines() {

@@ -18773,6 +18773,7 @@ fn error_token_is_starting(text: Option<&str>) -> bool {
 /// `Some(true)` when `/health` says the pack has not opened.
 /// `Some(false)` when it has. `None` when the writer is not there.
 fn health_still_starting() -> Option<bool> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let client = pack().ok()?;
     match client.health() {
         Ok(body) => Some(response_is_starting(None, &body)),
@@ -18878,6 +18879,7 @@ fn answer_after_start<T>(
 pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     let _call = SearchCall::enter();
     let _busy = pack_link::BusyRetry::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let started = std::time::Instant::now();
     wait_until_health_open(started)?;
     answer_after_start(started, || search_hits_settled(query, limit))
@@ -19537,6 +19539,7 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 }
 
 fn read_encoder_status() -> Option<Value> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
     note_encoder_status(&status);
@@ -25892,6 +25895,7 @@ fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
     // started again. Only a clocked timeout or a 503 is rewritten to the
     // busy line, so a shed is not queued as a missed connect.
     match op() {
+        Err(err) if pack_link::write_bytes_sent(&err) => Err(err),
         Err(err) if is_read_shed(&err) || is_write_shed(&err) || is_deadline_miss(&err) => Err(err),
         Err(err)
             if degraded::of_error(&err) == Some(degraded::State::Down) && !skip_writer_ensure() =>
@@ -27834,12 +27838,27 @@ pub fn add_entities(atom: &mut Value, more: impl IntoIterator<Item = String>) {
     atom["entities"] = Value::Array(list);
 }
 
+/// `err` and its causes on one line, each said once. packset-client's
+/// `Io` error prints the `io::Error` it also names as its source.
+#[must_use]
+pub fn deduped_chain(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let text = flatten_line(&cause.to_string());
+        if text.is_empty() || parts.iter().any(|seen| seen.contains(&text)) {
+            continue;
+        }
+        parts.push(text);
+    }
+    parts.join(": ")
+}
+
 /// The line a log prints for a failed `POST /v1/atoms`. The pack's status
 /// and reason are that line, with what to change when the reason is a
 /// prose refusal. The original error stays the source, so a refusal can
 /// still be told from a pack that did not answer.
 pub(crate) fn with_post_failure(prefix: &str, err: anyhow::Error) -> anyhow::Error {
-    let why = format!("{err:#}");
+    let why = deduped_chain(&err);
     if why.contains(prefix) {
         return err;
     }
@@ -28599,16 +28618,35 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
 fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     // Nothing was queued. Creating the directory here is what left
     // note-queue.lock behind a read, a dry run, onboard and doctor.
-    if !note_queue::queue_exists(dir) {
+    let notes = note_queue::queue_exists(dir);
+    let seals = note_queue::seal_queue_exists(dir);
+    if !notes && !seals {
         return Ok(note_queue::Drained::default());
     }
-    let set_aside = note_queue::tidy_in(dir, fit_queued)?;
-    if note_queue::pending_in(dir).is_empty() {
-        return Ok(note_queue::Drained {
-            set_aside: set_aside.into_iter().collect(),
+    let set_aside = if notes {
+        note_queue::tidy_in(dir, fit_queued)?
+    } else {
+        None
+    };
+    let set_aside: Vec<_> = set_aside.into_iter().collect();
+    let mut done = if !notes || note_queue::pending_in(dir).is_empty() {
+        note_queue::Drained {
+            set_aside,
             ..Default::default()
-        });
+        }
+    } else {
+        drain_queued_notes(dir, set_aside)?
+    };
+    if seals {
+        note_queue::drain_seals_in(dir, &mut done, seal_queued)?;
     }
+    Ok(done)
+}
+
+fn drain_queued_notes(
+    dir: &Path,
+    set_aside: Vec<note_queue::SetAside>,
+) -> Result<note_queue::Drained> {
     let client = pack();
     let mut done = note_queue::drain_in(dir, |note| {
         let client = match &client {
@@ -28655,6 +28693,43 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     })?;
     done.set_aside.splice(0..0, set_aside);
     Ok(done)
+}
+
+fn seal_queued(
+    seal: &note_queue::QueuedSeal,
+    gate: &note_queue::SealGate<'_>,
+) -> note_queue::SealOutcome {
+    if let Some(wait) = gate.wait_if_blocked() {
+        return wait;
+    }
+    let trimmed = seal.root.trim();
+    if trimmed.is_empty() {
+        return note_queue::SealOutcome::Drop("queued seal has no tracker root".into());
+    }
+    let root = Path::new(trimmed);
+    if !root.exists() {
+        return note_queue::SealOutcome::Drop("queued seal root is missing".into());
+    }
+    let mut blocked: Option<note_queue::SealOutcome> = None;
+    let mut check = || match gate.wait_if_blocked() {
+        Some(wait) => {
+            blocked = Some(wait);
+            false
+        }
+        None => true,
+    };
+    match sync::seal_ticket_in_passing_checked(&seal.issue, Some(root), Some(&mut check)) {
+        Ok(sync::PassingSeal::Sealed(said)) => note_queue::SealOutcome::Sealed(said),
+        Ok(sync::PassingSeal::Unchanged(_)) => note_queue::SealOutcome::Nothing,
+        Ok(sync::PassingSeal::Wait { why, .. }) => note_queue::SealOutcome::Wait(why),
+        Ok(sync::PassingSeal::Drop { why, .. }) => note_queue::SealOutcome::Drop(why),
+        Ok(sync::PassingSeal::Blocked) => blocked
+            .unwrap_or_else(|| note_queue::SealOutcome::Wait("queued note still pending".into())),
+        Err(e) if remember_should_queue(&e) || note_can_wait(&e) => {
+            note_queue::SealOutcome::Wait(format!("{e:#}"))
+        }
+        Err(e) => note_queue::SealOutcome::Drop(format!("{e:#}")),
+    }
 }
 
 /// The seat on a queued lesson is the one that wrote it, not the seat
@@ -28969,14 +29044,16 @@ fn queued_already_stored(client: &PacksetClient, note: &note_queue::Queued) -> O
 /// land stays queued for the next call.
 fn replay_ready_lessons() -> String {
     let dir = note_queue::state_dir();
-    if !note_queue::queue_exists(&dir) || note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     if pack_link::clock_left().is_some_and(|left| left <= std::time::Duration::from_millis(50)) {
         return String::new();
     }
     match flush_note_queue() {
-        Ok(done) if !done.kept.is_empty() => note_queue::drained_lines(&done),
+        Ok(done) if !done.kept.is_empty() || !done.sealed.is_empty() => {
+            note_queue::drained_lines(&done)
+        }
         _ => String::new(),
     }
 }
@@ -29060,6 +29137,62 @@ fn note_queue_row() -> Habitat {
         state,
         ok: true,
     }
+}
+
+/// How the seal queue row opens when rows of seal-queue.jsonl do not parse.
+const SEAL_QUEUE_DAMAGED: &str = "damaged: ";
+
+/// The doctor row for ticket seals finish queued. `None` when no seal
+/// waits, no row is damaged and no damaged file is left.
+fn seal_queue_row() -> Option<Habitat> {
+    let dir = note_queue::state_dir();
+    let queue = dir.join("seal-queue.jsonl");
+    let row = |state: String| Habitat {
+        name: "seal queue",
+        state,
+        ok: true,
+    };
+    let opened = match open_state_dir(&queue) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            let state = doctor_state_read("seal queue", &queue, Err(err)).unwrap_err();
+            return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}")));
+        }
+    };
+    let read = read_state_file_dated_at(&opened.0, &opened.1, &queue, DOCTOR_READ_LIMIT);
+    let bytes = match doctor_state_read("seal queue", &queue, read) {
+        Ok(bytes) => bytes,
+        Err(state) => return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}"))),
+    };
+    let (seals, unread): (Vec<note_queue::QueuedSeal>, usize) = complete_rows_counted(&bytes);
+    let waiting = seals.len();
+    if unread > 0 {
+        return Some(row(format!(
+            "{SEAL_QUEUE_DAMAGED}the seal queue at {} has {unread} row(s) that are not a seal and {waiting} seal(s) wait; the next drain moves the bad rows aside, so run `ljos sync`.",
+            queue.display()
+        )));
+    }
+    let set_aside = note_queue::seal_set_aside_at(&opened.0, &dir);
+    if !set_aside.is_empty() {
+        let bytes: u64 = set_aside.iter().map(|(_, len)| len).sum();
+        let files: Vec<String> = set_aside
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        return Some(row(format!(
+            "{QUEUE_SET_ASIDE}a drain moved {bytes} byte(s) of the seal queue that are not a seal to {}. Read the file, then delete it. {waiting} seal(s) wait, and the tickets in it were not sealed, so run `ljos sync`.",
+            files.join(", ")
+        )));
+    }
+    if waiting == 0 {
+        return None;
+    }
+    let tickets: Vec<&str> = seals.iter().map(|seal| seal.issue.trim()).collect();
+    Some(row(format!(
+        "{waiting} ticket seal(s) wait ({}); each runs on the next call that reaches the pack after its lesson leaves the note queue",
+        tickets.join(", ")
+    )))
 }
 
 /// Whether a pack refused a note for its kind, as a pack before 0.15.2
@@ -29242,6 +29375,18 @@ mod fault_detail_show {
         assert!(!fault_detail_worth_showing(line, line));
         let fresh = format!("{line}\n\nCaused by:\n    connection refused");
         assert!(fault_detail_worth_showing(&fresh, line));
+    }
+
+    #[test]
+    fn a_failed_post_names_its_errno_once() {
+        let _env_read = crate::test_env_read_lock();
+        let io = std::io::Error::from_raw_os_error(libc::ECONNRESET);
+        let reset = io.to_string();
+        let err = anyhow::Error::new(packset_client::Error::Io(io));
+        let err = super::with_post_failure("POST /v1/atoms failed", err);
+        let line = super::deduped_chain(&err);
+        assert_eq!(line.matches(&reset).count(), 1, "{line}");
+        assert!(line.starts_with("POST /v1/atoms failed: "), "{line}");
     }
 }
 
@@ -29893,6 +30038,7 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let split = remember_split_setting()?;
     let trimmed = text.trim();
     // Only a queued copy is cut. A pack that answers stores the lesson as
@@ -30311,8 +30457,9 @@ fn plain_refusal(why: &str) -> String {
 /// while that deadline still has time. `ljos search` and `ljos sitting`
 /// call this, and they say when a lesson is still waiting.
 pub fn flush_queued_lessons() {
+    let _retry = pack_link::CallRetryBudget::enter();
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return;
     }
     let _deadline = pack_link::CommandDeadline::enter(REMEMBER_BUDGET);
@@ -34015,6 +34162,7 @@ fn pack_slow_lately() -> bool {
 /// gate judges by the kept rules alone. One hung writer costs one short
 /// wait, not one per tool call.
 fn gate_read_in_hook() -> (Vec<Rule>, Vec<(String, String)>) {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let kept = rules_cache_path();
     let kept_only =
         |kept: Option<PathBuf>| (kept.map(|p| kept_rules(&p)).unwrap_or_default(), Vec::new());
@@ -40459,6 +40607,7 @@ pub fn doctor() -> Vec<Habitat> {
 /// The rows [`doctor`] returns. When `check_crates` is `false`, only fresh
 /// local day-cache files are read and no crates.io network calls are made.
 fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // The runner rows ask the runners' own command lines, which start slowly,
     // so they run beside the seat rows. The seat rows come from
     // `doctor_seat_at(Some(check_crates))` as each one is ready.
@@ -40489,6 +40638,9 @@ fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
         config_diag::doctor_rows(crate::process_cwd().ok().as_deref()),
     );
     doctor_push(&mut out, note_queue_row());
+    if let Some(row) = seal_queue_row() {
+        doctor_push(&mut out, row);
+    }
     if let Some(state) = sync::legacy_doctor_state() {
         doctor_push(
             &mut out,
@@ -44818,6 +44970,9 @@ pub fn routine_git_line(line: &str) -> bool {
     !TROUBLE.iter().any(|mark| line.contains(mark))
 }
 
+/// The one line a write prints for every queued seal it names.
+const QUEUED_SYNC: &str = "The sync step is queued and will be sent on the next call.";
+
 /// Words that mean a tracker or sync step did not finish.
 const WRITE_TROUBLE: &[&str] = &[
     "refused",
@@ -45011,7 +45166,10 @@ fn plain_write_line(line: &str) -> String {
             None => format!("{lead}, so run `ljos sync`."),
         });
     }
-    if body.contains("could not") && !body.contains("not reached") {
+    if body.contains("could not")
+        && !body.contains("not reached")
+        && !(sync && body.contains("ljos doctor"))
+    {
         return say(format!(
             "The tracker write could not be committed ({}), so run `ljos doctor`.",
             clip_why(body)
@@ -45036,6 +45194,15 @@ fn plain_write_line(line: &str) -> String {
             "Sync could not update the tracker ({}), so run `ljos sync`.",
             clip_why(body)
         ));
+    }
+    if sync
+        && ((body.contains("queued") && body.contains("will be sent on the next call"))
+            || body.contains("ticket seal(s) still queued"))
+    {
+        return say(QUEUED_SYNC.into());
+    }
+    if sync && body.contains("ljos doctor") {
+        return say("The sync step could not reach the pack, so run `ljos doctor`.".into());
     }
     if sync && body.contains("warning") {
         return say(
@@ -45133,11 +45300,18 @@ pub fn without_routine_git(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    let mut seen_queued_sync = false;
     let mut out = String::new();
     for line in text.lines() {
         let trim = line.trim();
         if trim.starts_with("tracker git:") || trim.starts_with("sync:") {
             if let Some(shown) = present_write_line(line) {
+                if shown == QUEUED_SYNC {
+                    if seen_queued_sync {
+                        continue;
+                    }
+                    seen_queued_sync = true;
+                }
                 out.push_str(&shown);
                 out.push('\n');
             }
@@ -45237,6 +45411,26 @@ sync: committed chore(sync): runner grokbot atoms; not pushed (LJOS_TRACKER_GIT=
         assert!(skipped.contains("push was skipped"), "{skipped}");
         assert!(skipped.contains("`ljos sync`"), "{skipped}");
         assert!(!skipped.contains("tracker git:"), "{skipped}");
+    }
+
+    #[test]
+    fn a_queued_seal_is_one_line_that_asks_for_nothing() {
+        let _env_read = crate::test_env_read_lock();
+        let queued =
+            without_routine_git("sync: a write is queued and will be sent on the next call\n");
+        assert_eq!(queued, format!("{}\n", super::QUEUED_SYNC));
+        let both = without_routine_git(
+            "sync: 1 ticket seal(s) still queued (queued note still pending)\n\
+             sync: a write is queued and will be sent on the next call\n",
+        );
+        assert_eq!(both, format!("{}\n", super::QUEUED_SYNC));
+        let unreached = without_routine_git(
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n",
+        );
+        assert_eq!(
+            unreached,
+            "The sync step could not reach the pack, so run `ljos doctor`.\n"
+        );
     }
 
     #[test]
@@ -55005,6 +55199,7 @@ pub fn sitting_stream_started(
     mut budget: SittingPreclaimBudget,
     mut emit: impl FnMut(&str),
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // One listing for due, recall and the timeline. Each used to fetch
     // the store on its own, and on a busy box those round-trips were the
     // sitting's time.
@@ -56036,7 +56231,7 @@ fn wait_for_sitting_lock(path: &Path, what: &str, total: std::time::Duration) ->
     Ok(())
 }
 
-fn issues_lock_path(path: &Path) -> PathBuf {
+pub(crate) fn issues_lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
@@ -58185,6 +58380,7 @@ pub fn finish(
     verbose: bool,
     width: Width,
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // A recorded signoff step stays open until its workflow checks pass.
     // Any other checklist heading is ticked first.
     let signoff_first = workflow_skel::recorded_signoff_step(issue);
@@ -58664,7 +58860,7 @@ pub fn finish(
     // What this ticket taught leaves the machine with the tracker. The
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
-    out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
+    out.push_str(&finish_seal_line(issue));
     let tracker_mode = sidecar_log::effective_tracker_git_mode();
     if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
         && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
@@ -58676,6 +58872,60 @@ pub fn finish(
     Ok(out)
 }
 
+/// The sync line finish prints. A ticket whose lesson is still queued is
+/// not sealed now: its seal is queued and runs after that lesson is sent.
+fn finish_seal_line(issue: &str) -> String {
+    let dir = note_queue::state_dir();
+    let pending = note_queue::pending_in(&dir);
+    let queued = !pending.is_empty();
+    let queued_for_issue = pending.iter().any(|row| row.issue.trim() == issue.trim());
+    if queued_for_issue {
+        return match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(e) => format!("sync: {e:#}\n"),
+        };
+    }
+    match sync::seal_ticket_in_passing(issue) {
+        Ok(said) => said,
+        Err(e) if queued && remember_should_queue(&e) => match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(qerr) => format!("sync: {qerr:#} (after {e:#})\n"),
+        },
+        Err(e)
+            if is_pack_busy(&e)
+                || writer_is_down(&e)
+                || pack_under_load(&e)
+                || pack_unreachable(&e) =>
+        {
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n"
+                .to_string()
+        }
+        Err(e) => format!("sync: {e:#}\n"),
+    }
+}
+
+fn queue_ticket_seal(dir: &Path, issue: &str) -> Result<bool> {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut queued = false;
+    for root in sync::seal_roots() {
+        queued |= note_queue::push_seal_in(
+            dir,
+            note_queue::QueuedSeal {
+                issue: issue.trim().to_string(),
+                root,
+                at,
+                claim: None,
+            },
+        )?;
+    }
+    Ok(queued)
+}
+
 /// Send what waits in the note queue before finish seals the atom log.
 ///
 /// The seal reads the pack, so a lesson that finish itself queued on a
@@ -58685,7 +58935,7 @@ pub fn finish(
 /// Nothing queued returns at once and writes nothing.
 fn flush_queue_before_seal() -> String {
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     let budget = std::time::Duration::from_secs(2);
@@ -58772,6 +59022,13 @@ pub(crate) fn try_memory_flight(_kind: MemoryFlight) -> Option<CommitLock> {
 pub struct CommitLock(Option<std::fs::File>);
 
 impl CommitLock {
+    /// Whether this guard holds the file. A lock that could not be opened
+    /// is not held, and neither is one given up at its deadline.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether this lock is on the file at `path` now, and not on one a
     /// rename replaced or an unlink removed. No lock is on any file.
     fn is_on(&self, path: &Path) -> bool {
@@ -60029,42 +60286,110 @@ fn line_is_issue_id(line: &str, issue: &str) -> bool {
     rest.trim() == issue
 }
 
-fn insert_logbook_line(text: &str, issue: &str, entry: &str) -> Option<String> {
+fn issue_heading(text: &str, issue: &str) -> Option<vissue_core::IssueHeading> {
+    let doc = vissue_core::IssueDoc::parse("", PathBuf::new(), text).ok()?;
+    doc.headings.into_iter().find(|heading| heading.id == issue)
+}
+
+/// Where `issue`'s logbook sits: the index of its first line after
+/// `:LOGBOOK:`, with the drawer's lines, or the index at which to open one.
+///
+/// Planning lines and drawers are those `vissue_core::org` names. A line
+/// that only looks like `:ID:` inside another drawer is not this heading.
+fn logbook_site(
+    lines: &[&str],
+    heading: &vissue_core::IssueHeading,
+) -> (usize, Option<Vec<String>>) {
+    let start = heading.line_start.saturating_sub(1);
+    let end = heading.line_end.min(lines.len());
+    let mut i = start + 1;
+    while i < end && !vissue_core::org::parse_planning_line(lines[i]).is_empty() {
+        i += 1;
+    }
+    let mut open_at = i;
+    while i < end {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !vissue_core::org::opens_a_drawer(trimmed) {
+            break;
+        }
+        let logbook = trimmed.eq_ignore_ascii_case(":LOGBOOK:");
+        let first = i + 1;
+        i = first;
+        while i < end && !lines[i].trim().eq_ignore_ascii_case(":END:") {
+            i += 1;
+        }
+        if logbook {
+            let held = lines[first..i]
+                .iter()
+                .map(|line| line.trim().to_string())
+                .collect();
+            return (first, Some(held));
+        }
+        i = (i + 1).min(end);
+        open_at = i;
+    }
+    (open_at, None)
+}
+
+/// Whether `:CLAIMED_BY:` names a seat other than `seat`.
+fn claimed_by_another_seat(heading: &vissue_core::IssueHeading, seat: &str) -> bool {
+    heading.claimed_by().is_some_and(|held| {
+        let (holder, _) = holder_parts(unscoped_holder(held, &heading.id));
+        seat_slug(&holder) != seat_slug(seat)
+    })
+}
+
+/// Whether a logbook already holds `entry`. A `noted` line counts only at
+/// the top: each note is stamped directly above it, so the same line
+/// further down names another note written in the same minute.
+fn logbook_holds_stamp<'a>(
+    mut held: impl Iterator<Item = &'a str>,
+    entry: &str,
+    noted: bool,
+) -> bool {
+    if noted {
+        return held.next().is_some_and(|line| line.trim() == entry.trim());
+    }
+    held.any(|line| line.trim() == entry.trim())
+}
+
+/// `text` with `entry` at the top of the logbook of the heading whose
+/// drawer has `issue`. `None` when the file does not hold that heading,
+/// the line is already there, or `claimed` would write over another seat.
+fn insert_logbook_line(
+    text: &str,
+    issue: &str,
+    entry: &str,
+    verb: &str,
+    seat: &str,
+) -> Option<String> {
+    let heading = issue_heading(text, issue)?;
+    let noted = verb.trim() == "noted";
+    if verb.trim() == "claimed" && claimed_by_another_seat(&heading, seat) {
+        return None;
+    }
     let ends_nl = text.ends_with('\n');
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    if ends_nl && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+    let lines: Vec<&str> = text.lines().collect();
+    let (at, held) = logbook_site(&lines, &heading);
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 3);
+    out.extend_from_slice(&lines[..at]);
+    match held {
+        Some(held) if logbook_holds_stamp(held.iter().map(String::as_str), entry, noted) => {
+            return None;
+        }
+        Some(_) => out.push(entry),
+        None => out.extend([":LOGBOOK:", entry, ":END:"]),
     }
-    let id_at = lines
-        .iter()
-        .position(|line| line_is_issue_id(line, issue))?;
-    let start = (0..=id_at)
-        .rev()
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(0);
-    let end = ((id_at + 1)..lines.len())
-        .find(|i| heading_line(&lines[*i]))
-        .unwrap_or(lines.len());
-    let block_end = end;
-    if let Some(rel) = lines[start..block_end]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    {
-        lines.insert(start + rel + 1, entry.to_string());
-    } else {
-        let rel = lines[start..block_end]
-            .iter()
-            .rposition(|line| line.trim() == ":END:")?;
-        let at = start + rel + 1;
-        lines.insert(at, ":END:".into());
-        lines.insert(at, entry.to_string());
-        lines.insert(at, ":LOGBOOK:".into());
-    }
-    let mut out = lines.join("\n");
+    out.extend_from_slice(&lines[at..]);
+    let mut next = out.join("\n");
     if ends_nl {
-        out.push('\n');
+        next.push('\n');
     }
-    Some(out)
+    Some(next)
 }
 
 /// Put `- {Verb} by {seat} [timestamp]` at the top of the issue's logbook.
@@ -60094,6 +60419,18 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
             let Some(heading) = doc.headings.iter_mut().find(|h| h.id == issue) else {
                 return Ok(false);
             };
+            if verb.trim() == "claimed" && claimed_by_another_seat(heading, seat) {
+                return Ok(false);
+            }
+            let held: Vec<String> = heading
+                .logbook
+                .iter()
+                .map(vissue_core::LogEntry::render)
+                .collect();
+            let noted = verb.trim() == "noted";
+            if logbook_holds_stamp(held.iter().map(String::as_str), &entry, noted) {
+                return Ok(false);
+            }
             heading.logbook.insert(
                 0,
                 vissue_core::LogEntry {
@@ -60112,7 +60449,7 @@ pub fn stamp_seat_logbook(path: &Path, issue: &str, verb: &str, seat: &str) -> b
     with_wall_bounded_issues_lock(path, || {
         let mut pinned = std::fs::File::open(path)?;
         let text = read_fd_to_string(&mut pinned)?;
-        let Some(next) = insert_logbook_line(&text, issue, &entry) else {
+        let Some(next) = insert_logbook_line(&text, issue, &entry, verb, seat) else {
             return Ok(false);
         };
         replace_keeping_appended(path, next, pinned, text.len())?;
@@ -60473,18 +60810,14 @@ fn logbook_opens_with_seat(path: &Path, issue: &str, verb: &str, seat: &str) -> 
     else {
         return false;
     };
+    let Some(heading) = issue_heading(&text, issue) else {
+        return false;
+    };
     let lines: Vec<&str> = text.lines().collect();
-    let Some(id_at) = lines.iter().position(|line| line_is_issue_id(line, issue)) else {
+    let (_, Some(held)) = logbook_site(&lines, &heading) else {
         return false;
     };
-    let Some(book) = lines[id_at..]
-        .iter()
-        .position(|line| line.trim() == ":LOGBOOK:")
-    else {
-        return false;
-    };
-    lines
-        .get(id_at + book + 1)
+    held.first()
         .is_some_and(|line| line.trim().starts_with(&want))
 }
 
@@ -72578,12 +72911,13 @@ fn settle_read_back(
     retry_start: std::time::Instant,
     limit: &AttemptLimit,
     requested: std::time::Duration,
+    noted_since: &str,
 ) -> Option<Capture> {
     let left = retry_budget.saturating_sub(retry_start.elapsed());
     let read_for = tool_bound::remaining()
         .map(|tool| left.min(tool))
         .unwrap_or(left);
-    match tracker_read_back(args, who, read_for) {
+    match tracker_read_back(args, who, read_for, noted_since) {
         ReadBack::Landed => Some(Capture::Ready(Said {
             stdout: String::new(),
             stderr: String::new(),
@@ -72622,7 +72956,7 @@ enum ReadBack {
 /// A late spawn and a stall past the wait both use this read.
 ///
 /// `show` writes nothing, so it is `Missing` with no read.
-/// A note matches the newest logbook note.
+/// A note matches a logbook note written at or after the call began.
 /// A claim matches a ticket that is `STARTED` under the same holder.
 /// A release matches once that holder no longer has the ticket `STARTED`.
 /// A close matches `DONE` or `CANCELLED`, and a cancel matches `CANCELLED`.
@@ -72634,6 +72968,7 @@ fn tracker_read_back(
     args: &[impl AsRef<str>],
     identity: Option<&str>,
     left: std::time::Duration,
+    noted_since: &str,
 ) -> ReadBack {
     enum Want {
         Note(String),
@@ -72680,7 +73015,7 @@ fn tracker_read_back(
     };
     let state = card["state"].as_str().unwrap_or("").trim();
     let landed = match want {
-        Want::Note(text) => note_on_card(&card, &text),
+        Want::Note(text) => note_on_card(&card, &text, noted_since),
         Want::Claim => claim_on_card(&card, holder),
         Want::Release => !claim_on_card(&card, holder),
         Want::Closed => matches!(state, "DONE" | "CANCELLED"),
@@ -72728,18 +73063,27 @@ fn update_state_arg(args: &[impl AsRef<str>]) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
-fn note_on_card(card: &Value, text: &str) -> bool {
-    let latest = card["logbook"]
+fn folded_note(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'")
+}
+
+/// A logbook note whose text matches `text` and whose timestamp is at or
+/// after `since`. An older note with the same words is a previous write.
+fn note_on_card(card: &Value, text: &str, since: &str) -> bool {
+    let want = folded_note(text);
+    card["logbook"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
+        .any(|entry| {
+            let at = entry["timestamp"].as_str().unwrap_or("");
             entry["note"]
                 .as_str()
-                .map(|note| (entry["timestamp"].as_str().unwrap_or(""), note))
+                .is_some_and(|note| folded_note(note) == want && !at.is_empty() && at >= since)
         })
-        .max_by_key(|(ts, _)| ts.to_string());
-    latest.is_some_and(|(_, note)| note.trim() == text.trim())
 }
 
 /// A `STARTED` ticket counts when `CLAIMED_BY` and the identity are the same
@@ -73856,6 +74200,7 @@ fn capture_child(
     // The first attempt's wait counts from here.
     // The setup and the spawn count against it.
     let entered = std::time::Instant::now();
+    let noted_since = vissue_core::LogEntry::now();
     #[cfg(test)]
     std::thread::sleep(SETUP_DELAY.with(std::cell::Cell::get));
     if let Err(err) = check_vissue_note(bin, args) {
@@ -74060,6 +74405,7 @@ fn capture_child(
                         retry_start,
                         &limit,
                         requested,
+                        &noted_since,
                     ) {
                         return done;
                     }
@@ -74178,6 +74524,7 @@ fn capture_child(
                             retry_start,
                             &limit,
                             requested,
+                            &noted_since,
                         ) {
                             return done;
                         }
@@ -90302,6 +90649,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_second_note_in_the_same_minute_gets_its_own_stamp() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+:LOGBOOK:
+- Noted by bob [2026-12-16 Wed 23:02]
+- Noted by ada [2026-12-16 Wed 23:02]
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        assert_eq!(next.matches(entry).count(), 2, "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "- Claimed by ada [2026-12-16 Wed 23:02]";
+        let once = super::insert_logbook_line(&next, "demo-a", claimed, "claimed", "ada").unwrap();
+        let top = super::insert_logbook_line(&once, "demo-a", entry, "noted", "ada").unwrap();
+        assert!(super::insert_logbook_line(&top, "demo-a", claimed, "claimed", "ada").is_none());
+    }
+
+    #[test]
+    fn a_stamp_lands_on_the_heading_whose_drawer_has_the_id() {
+        let _env_read = crate::test_env_read_lock();
+        let text = "\
+* TODO other
+:PROPERTIES:
+:ID: demo-b
+:LOGBOOK:
+- Note taken from :ID: demo-a
+:END:
+:END:
+* TODO ship
+:PROPERTIES:
+:ID: demo-a
+:END:
+";
+        let entry = "- Noted by ada [2026-12-16 Wed 23:02]";
+        let next = super::insert_logbook_line(text, "demo-a", entry, "noted", "ada").unwrap();
+        let mut parts = next.split("* TODO ship");
+        let other = parts.next().unwrap_or("");
+        let ship = parts.next().unwrap_or("");
+        assert!(
+            !other.contains("- Noted by ada"),
+            "the other heading took the line:\n{next}"
+        );
+        assert!(
+            other.contains("- Note taken from :ID: demo-a"),
+            "the other heading's logbook stays:\n{next}"
+        );
+        assert!(ship.contains(":LOGBOOK:\n- Noted by ada"), "{next}");
+        assert!(super::insert_logbook_line(&next, "demo-a", entry, "noted", "ada").is_none());
+        let claimed = "* TODO ship\n:PROPERTIES:\n:ID: demo-a\n:CLAIMED_BY: other\n:END:\n";
+        assert!(super::insert_logbook_line(
+            claimed,
+            "demo-a",
+            "- Claimed by ada [2026-12-16 Wed 23:02]",
+            "claimed",
+            "ada",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_retried_note_matches_an_older_logbook_note_since_the_call() {
+        let _env_read = crate::test_env_read_lock();
+        let card = serde_json::json!({
+            "logbook": [
+                {"note": "later words", "timestamp": "[2026-12-16 Wed 23:05]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 23:02]"},
+                {"note": "the door seats", "timestamp": "[2026-12-16 Wed 22:00]"}
+            ]
+        });
+        assert!(super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:00]"
+        ));
+        assert!(!super::note_on_card(
+            &card,
+            "the door seats",
+            "[2026-12-16 Wed 23:03]"
+        ));
+    }
+
     /// A note appended on the inode the stamp is about to replace stays on the board.
     /// It stays after the lines that were already there.
     #[test]
@@ -90328,9 +90762,14 @@ mod tests {
                 .unwrap();
             appended.write_all(b"- paper one\n- paper two\n").unwrap();
         }
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended(&path, next.clone(), pinned, seen.len()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -90357,9 +90796,14 @@ mod tests {
         std::fs::write(path, "* TODO ship it\n:PROPERTIES:\n:ID: demo-a\n:END:\n").unwrap();
         let mut pinned = std::fs::File::open(path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         (pinned, seen.len(), next)
     }
 
@@ -90421,9 +90865,14 @@ mod tests {
         let mut pinned = std::fs::File::open(&path).unwrap();
         let seen = super::read_fd_to_string(&mut pinned).unwrap();
         assert!(seen.ends_with("- caf"), "{seen:?}");
-        let next =
-            super::insert_logbook_line(&seen, "demo-a", "- Noted by ada [2026-12-16 Wed 23:02]")
-                .unwrap();
+        let next = super::insert_logbook_line(
+            &seen,
+            "demo-a",
+            "- Noted by ada [2026-12-16 Wed 23:02]",
+            "noted",
+            "ada",
+        )
+        .unwrap();
         super::replace_keeping_appended_with(&path, next.clone(), pinned, seen.len(), |_| {
             append_to_board(&path, b"\xA9 done\n");
             Ok(())

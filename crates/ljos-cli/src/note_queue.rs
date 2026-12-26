@@ -18,10 +18,26 @@
 //! after a lost answer stores nothing new.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const SEAL_CLAIM_TTL_SECS: u64 = 120;
+static SEAL_CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn next_claim_owner() -> String {
+    let seq = SEAL_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
 
 fn default_kind() -> String {
     "note".into()
@@ -151,6 +167,55 @@ pub enum Sent {
     Wait(String),
 }
 
+/// Lease on a queued seal while one drainer runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealClaim {
+    pub owner: String,
+    pub at: u64,
+}
+
+/// One ticket whose atom log could not be sealed when finish queued a
+/// write or found the pack busy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSeal {
+    pub issue: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<SealClaim>,
+}
+
+impl QueuedSeal {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.issue.trim() == other.issue.trim() && self.root.trim() == other.root.trim()
+    }
+}
+
+fn issue_has_pending_note(dir: &Path, issue: &str) -> bool {
+    if !queue_exists(dir) {
+        return false;
+    }
+    let needle = issue.trim();
+    read(dir).iter().any(|note| note.issue.trim() == needle)
+}
+
+fn claim_is_active(claim: Option<&SealClaim>, now: u64) -> bool {
+    claim.is_some_and(|held| now.saturating_sub(held.at) < SEAL_CLAIM_TTL_SECS)
+}
+
+/// What one queued seal attempt did.
+pub enum SealOutcome {
+    /// The ticket's atoms were sealed.
+    Sealed(String),
+    /// Nothing needed sealing.
+    Nothing,
+    /// The pack or a queued lesson is not ready. The seal stays queued.
+    Wait(String),
+    /// Sealing failed and will not succeed on a retry. The seal leaves.
+    Drop(String),
+}
+
 /// What a drain did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Drained {
@@ -169,6 +234,16 @@ pub struct Drained {
     /// mismatch, and this drain did not send. Callers stay quiet so a git
     /// ref update does not print the queue on every hook.
     pub parked: bool,
+    /// Issue and sync detail for each queued ticket log sealed this drain.
+    pub sealed: Vec<(String, String)>,
+    /// Issue and reason for each queued seal that failed for good.
+    pub seals_dropped: Vec<(String, String)>,
+    /// Queued seals still waiting.
+    pub seals_left: usize,
+    /// Why the first waiting seal did not run, when one did not.
+    pub seal_waiting_on: Option<String>,
+    /// Seal queue bytes that were not a seal, moved out before a rewrite.
+    pub seals_set_aside: Vec<SetAside>,
 }
 
 /// Bytes of the queue a rewrite moved to a file beside it rather than
@@ -190,10 +265,24 @@ fn queue_file(dir: &Path) -> PathBuf {
     dir.join("note-queue.jsonl")
 }
 
+fn seal_queue_file(dir: &Path) -> PathBuf {
+    dir.join("seal-queue.jsonl")
+}
+
 /// Whether `dir` already holds the queue file. A missing directory or a
 /// missing file is false, and neither this nor a later read creates them.
 pub(crate) fn queue_exists(dir: &Path) -> bool {
     let path = queue_file(dir);
+    let Ok((opened, name)) = crate::open_state_dir(&path) else {
+        return false;
+    };
+    crate::open_regular_at(&opened, &name, &path, libc::O_RDONLY, 0).is_ok()
+}
+
+/// Whether `dir` already holds the seal queue file. A missing directory or
+/// a missing file is false, and neither this nor a later read creates them.
+pub(crate) fn seal_queue_exists(dir: &Path) -> bool {
+    let path = seal_queue_file(dir);
     let Ok((opened, name)) = crate::open_state_dir(&path) else {
         return false;
     };
@@ -265,6 +354,16 @@ pub fn set_aside_in(dir: &Path) -> Vec<(PathBuf, u64)> {
 /// never writes through one.
 #[must_use]
 pub fn set_aside_at(fd: &std::fs::File, dir: &Path) -> Vec<(PathBuf, u64)> {
+    damaged_at(fd, dir, "note-queue.jsonl.")
+}
+
+/// The damaged files a seal-queue rewrite left, oldest day first.
+#[must_use]
+pub fn seal_set_aside_at(fd: &std::fs::File, dir: &Path) -> Vec<(PathBuf, u64)> {
+    damaged_at(fd, dir, "seal-queue.jsonl.")
+}
+
+fn damaged_at(fd: &std::fs::File, dir: &Path, prefix: &str) -> Vec<(PathBuf, u64)> {
     let Ok(names) = crate::deedbag::list_names(fd) else {
         return Vec::new();
     };
@@ -272,8 +371,7 @@ pub fn set_aside_at(fd: &std::fs::File, dir: &Path) -> Vec<(PathBuf, u64)> {
         .iter()
         .filter_map(|name| {
             let text = name.to_str().ok()?;
-            text.strip_prefix("note-queue.jsonl.")?
-                .strip_suffix(".damaged")?;
+            text.strip_prefix(prefix)?.strip_suffix(".damaged")?;
             let st = crate::deedbag::stat_at(fd, name).ok()??;
             let size = u64::try_from(st.st_size).ok()?;
             ((st.st_mode & libc::S_IFMT) == libc::S_IFREG).then(|| (dir.join(text), size))
@@ -286,10 +384,14 @@ pub fn set_aside_at(fd: &std::fs::File, dir: &Path) -> Vec<(PathBuf, u64)> {
 /// Add `unread` to the day's damaged file and put it on disk, before the
 /// rewrite that leaves those bytes out of the queue.
 fn set_aside(dir: &Path, unread: &[u8]) -> Result<Option<SetAside>> {
+    set_aside_file(&damaged_file(dir), unread)
+}
+
+fn set_aside_file(path: &Path, unread: &[u8]) -> Result<Option<SetAside>> {
     if unread.is_empty() {
         return Ok(None);
     }
-    let path = damaged_file(dir);
+    let path = path.to_path_buf();
     crate::append_locked_row(&path, unread, crate::Durability::Durable)
         .and_then(|()| crate::sync_state_file(&path))
         .with_context(|| format!("set aside unreadable queue bytes in {}", path.display()))?;
@@ -339,6 +441,87 @@ pub fn pending_in(dir: &Path) -> Vec<Queued> {
         return Vec::new();
     }
     read(dir)
+}
+
+fn read_seals(dir: &Path) -> Vec<QueuedSeal> {
+    read_seals_split(dir).0
+}
+
+/// The seal queue's rows, and its bytes that are not one. Every append
+/// holds the lock, so a torn last row seen under it is damage.
+fn read_seals_split(dir: &Path) -> (Vec<QueuedSeal>, Vec<u8>) {
+    let bytes = crate::read_state_file(&seal_queue_file(dir)).unwrap_or_default();
+    let mut seals = Vec::new();
+    let mut unread = Vec::new();
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        match line.strip_suffix(b"\n").map(serde_json::from_slice) {
+            Some(Ok(seal)) => seals.push(seal),
+            _ if line == b"\n" => {}
+            _ => unread.extend_from_slice(line),
+        }
+    }
+    (seals, unread)
+}
+
+fn seal_damaged_file(dir: &Path) -> PathBuf {
+    dir.join(format!(
+        "seal-queue.jsonl.{}.damaged",
+        chrono::Utc::now().format("%Y-%m-%d")
+    ))
+}
+
+fn write_seals(dir: &Path, seals: &[QueuedSeal], unread: &[u8]) -> Result<Option<SetAside>> {
+    let _durable = crate::bookkeep::durable_write();
+    let aside = set_aside_file(&seal_damaged_file(dir), unread)?;
+    let path = seal_queue_file(dir);
+    if seals.is_empty() {
+        let present = crate::open_state_dir(&path)
+            .and_then(|(fd, name)| crate::open_regular_at(&fd, &name, &path, libc::O_RDONLY, 0));
+        match present {
+            Ok(_) => crate::rewrite_state_file(&path, b"")
+                .with_context(|| format!("empty {}", path.display()))?,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(err) => return Err(err).with_context(|| format!("empty {}", path.display())),
+        }
+        return Ok(aside);
+    }
+    let mut body = String::new();
+    for seal in seals {
+        body.push_str(&serde_json::to_string(seal)?);
+        body.push('\n');
+    }
+    crate::rewrite_state_file(&path, body.as_bytes())
+        .with_context(|| format!("replace {}", path.display()))?;
+    Ok(aside)
+}
+
+/// The ticket seals waiting in `dir`, oldest first. A read does not create
+/// `dir` or the queue lock.
+#[must_use]
+pub fn pending_seals_in(dir: &Path) -> Vec<QueuedSeal> {
+    if !seal_queue_exists(dir) {
+        return Vec::new();
+    }
+    read_seals(dir)
+}
+
+/// Add `seal` to the seal queue in `dir`. `false` when that ticket and
+/// root already wait there.
+///
+/// # Errors
+///
+/// The seal queue file cannot be written.
+pub fn push_seal_in(dir: &Path, seal: QueuedSeal) -> Result<bool> {
+    let _held = lock(dir);
+    if read_seals(dir).iter().any(|seen| seen.same(&seal)) {
+        return Ok(false);
+    }
+    let path = seal_queue_file(dir);
+    let mut line = serde_json::to_string(&seal)?;
+    line.push('\n');
+    crate::append_locked_row(&path, line.as_bytes(), crate::Durability::Durable)
+        .with_context(|| format!("append {}", path.display()))?;
+    Ok(true)
 }
 
 /// Replace the waiting memories in `dir`.
@@ -524,6 +707,164 @@ pub fn drain_in(dir: &Path, mut send: impl FnMut(&Queued) -> Sent) -> Result<Dra
     Ok(done)
 }
 
+/// Lock-checked handle passed to a seal callback so it can verify no note
+/// entered for the ticket right before the seal runs.
+pub struct SealGate<'a> {
+    dir: &'a Path,
+    claimed: &'a QueuedSeal,
+    claim: &'a SealClaim,
+}
+
+impl SealGate<'_> {
+    /// `Wait` when this drainer lost its claim or a note for the ticket
+    /// arrived after the claim was taken.
+    #[must_use]
+    pub fn wait_if_blocked(&self) -> Option<SealOutcome> {
+        let still_claimed;
+        let has_note;
+        {
+            let _held = lock(self.dir);
+            still_claimed = read_seals(self.dir).iter().any(|row| {
+                row.same(self.claimed)
+                    && row
+                        .claim
+                        .as_ref()
+                        .is_some_and(|cur| cur.owner == self.claim.owner && cur.at == self.claim.at)
+            });
+            has_note = issue_has_pending_note(self.dir, &self.claimed.issue);
+        }
+        if !still_claimed {
+            return Some(SealOutcome::Wait("seal claim expired".into()));
+        }
+        if has_note {
+            return Some(SealOutcome::Wait("queued note still pending".into()));
+        }
+        None
+    }
+}
+
+/// Claim each waiting ticket seal in `dir` under the queue lock before
+/// running it through `run`, oldest first. A row whose ticket still has a
+/// pending note, or an active claim from another drainer, is skipped.
+/// Reconciliation matches only the claim token taken here.
+///
+/// # Errors
+///
+/// The seal queue file cannot be rewritten.
+pub fn drain_seals_in(
+    dir: &Path,
+    done: &mut Drained,
+    mut run: impl FnMut(&QueuedSeal, &SealGate<'_>) -> SealOutcome,
+) -> Result<()> {
+    if !seal_queue_exists(dir) {
+        return Ok(());
+    }
+    let mut visited: Vec<QueuedSeal> = Vec::new();
+    loop {
+        let held = lock(dir);
+        let (mut seals, unread) = read_seals_split(dir);
+        let now = now_secs();
+        let mut pick = None;
+        for (idx, row) in seals.iter().enumerate() {
+            if visited.iter().any(|seen| seen.same(row)) {
+                continue;
+            }
+            if claim_is_active(row.claim.as_ref(), now) {
+                if done.seal_waiting_on.is_none() {
+                    done.seal_waiting_on = Some("another seal is running".into());
+                }
+                continue;
+            }
+            if issue_has_pending_note(dir, &row.issue) {
+                if done.seal_waiting_on.is_none() {
+                    done.seal_waiting_on = Some("queued note still pending".into());
+                }
+                visited.push(row.clone());
+                continue;
+            }
+            pick = Some(idx);
+            break;
+        }
+        let Some(idx) = pick else {
+            done.seals_left = seals.len();
+            if !unread.is_empty() {
+                done.seals_set_aside
+                    .extend(write_seals(dir, &seals, &unread)?);
+            }
+            return Ok(());
+        };
+        let claim = SealClaim {
+            owner: next_claim_owner(),
+            at: now,
+        };
+        seals[idx].claim = Some(claim.clone());
+        let claimed = seals[idx].clone();
+        done.seals_set_aside
+            .extend(write_seals(dir, &seals, &unread)?);
+        drop(held);
+
+        let gate = SealGate {
+            dir,
+            claimed: &claimed,
+            claim: &claim,
+        };
+        let outcome = run(&claimed, &gate);
+
+        let _held = lock(dir);
+        let (mut rest, unread) = read_seals_split(dir);
+        let Some(at) = rest.iter().position(|row| {
+            row.same(&claimed)
+                && row
+                    .claim
+                    .as_ref()
+                    .is_some_and(|cur| cur.owner == claim.owner && cur.at == claim.at)
+        }) else {
+            done.seals_left = rest.len();
+            visited.push(claimed);
+            continue;
+        };
+        match outcome {
+            SealOutcome::Sealed(said) => {
+                if issue_has_pending_note(dir, &claimed.issue) {
+                    rest[at].claim = None;
+                    if done.seal_waiting_on.is_none() {
+                        done.seal_waiting_on = Some("queued note still pending".into());
+                    }
+                    visited.push(claimed);
+                } else {
+                    rest.remove(at);
+                    done.sealed.push((claimed.issue.clone(), said));
+                }
+            }
+            SealOutcome::Nothing => {
+                if issue_has_pending_note(dir, &claimed.issue) {
+                    rest[at].claim = None;
+                    if done.seal_waiting_on.is_none() {
+                        done.seal_waiting_on = Some("queued note still pending".into());
+                    }
+                    visited.push(claimed);
+                } else {
+                    rest.remove(at);
+                }
+            }
+            SealOutcome::Drop(why) => {
+                rest.remove(at);
+                done.seals_dropped.push((claimed.issue.clone(), why));
+            }
+            SealOutcome::Wait(why) => {
+                rest[at].claim = None;
+                if done.seal_waiting_on.is_none() {
+                    done.seal_waiting_on = Some(why);
+                }
+                visited.push(claimed);
+            }
+        }
+        done.seals_left = rest.len();
+        done.seals_set_aside
+            .extend(write_seals(dir, &rest, &unread)?);
+    }
+}
+
 /// The lines a drain prints: what went, what the pack refused, and what
 /// still waits. Empty when nothing was queued.
 #[must_use]
@@ -541,6 +882,23 @@ pub fn drained_lines(done: &Drained) -> String {
             ids.join(", ")
         ));
     }
+    if !done.sealed.is_empty() {
+        let mut issues: Vec<&str> = Vec::new();
+        for (issue, _) in &done.sealed {
+            if !issues.contains(&issue.as_str()) {
+                issues.push(issue.as_str());
+            }
+        }
+        out.push_str(&format!(
+            "sync: sealed queued ticket(s): {}\n",
+            issues.join(", ")
+        ));
+    }
+    for (issue, why) in &done.seals_dropped {
+        out.push_str(&format!(
+            "sync: dropped queued seal for {issue} ({why}); run `ljos sync`\n"
+        ));
+    }
     for (issue, why) in &done.refused {
         out.push_str(&format!(
             "memory: the pack refused the queued note on {issue} ({why}); it stays on the logbook\n"
@@ -553,6 +911,13 @@ pub fn drained_lines(done: &Drained) -> String {
             aside.path.display()
         ));
     }
+    for aside in &done.seals_set_aside {
+        out.push_str(&format!(
+            "sync: moved {} byte(s) of the seal queue that are not a seal to {}; they were not run, so run `ljos sync`.\n",
+            aside.bytes,
+            aside.path.display()
+        ));
+    }
     if done.left > 0 && !done.parked {
         out.push_str(&format!(
             "memory: {} note(s) still queued (the lesson is safe and will be sent automatically; {})\n",
@@ -560,6 +925,15 @@ pub fn drained_lines(done: &Drained) -> String {
             done.waiting_on
                 .as_deref()
                 .unwrap_or("the pack did not answer")
+        ));
+    }
+    if done.seals_left > 0 {
+        out.push_str(&format!(
+            "sync: {} ticket seal(s) still queued ({})\n",
+            done.seals_left,
+            done.seal_waiting_on
+                .as_deref()
+                .unwrap_or("waiting for pack")
         ));
     }
     out
@@ -1163,5 +1537,64 @@ mod tests {
         assert_eq!(left.len(), 2);
         assert_eq!(left[0].wait_count, 1);
         assert!(left[0].next_retry_at.is_some());
+    }
+
+    #[test]
+    fn a_seal_waits_while_the_tickets_lesson_is_queued() {
+        let _env_read = crate::test_env_read_lock();
+        let root = dir("seal-waits");
+        push_in(&root, note("proj-t1", "still queued")).unwrap();
+        push_seal_in(
+            &root,
+            QueuedSeal {
+                issue: "proj-t1".into(),
+                root: "/tmp/tracker".into(),
+                at: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let mut done = Drained::default();
+        drain_seals_in(&root, &mut done, |_, _| {
+            panic!("a pending note must keep the seal queued");
+        })
+        .unwrap();
+        assert_eq!(done.seals_left, 1);
+        assert_eq!(
+            done.seal_waiting_on.as_deref(),
+            Some("queued note still pending")
+        );
+        assert_eq!(pending_seals_in(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_torn_seal_row_is_set_aside() {
+        let _env_read = crate::test_env_read_lock();
+        let root = dir("seal-torn");
+        let path = root.join("seal-queue.jsonl");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a queue file that is not a git hook"
+        )]
+        std::fs::write(
+            &path,
+            b"{\"issue\":\"proj-t1\",\"root\":\"/t\",\"at\":1}\nnot-json\n",
+        )
+        .unwrap();
+        let mut done = Drained::default();
+        drain_seals_in(&root, &mut done, |_, gate| {
+            assert!(gate.wait_if_blocked().is_none());
+            SealOutcome::Nothing
+        })
+        .unwrap();
+        assert!(done.seals_set_aside.iter().any(|aside| aside.bytes > 0));
+        assert!(pending_seals_in(&root).is_empty());
+        let names = std::fs::read_dir(&root).unwrap();
+        assert!(names.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("seal-queue.jsonl.")
+        }));
     }
 }
