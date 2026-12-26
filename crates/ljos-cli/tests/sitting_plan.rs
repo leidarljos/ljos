@@ -101,6 +101,7 @@ fn a_busy_pack_costs_one_read_and_the_sitting_stays_quiet() {
         .args(["sitting", &issue])
         .current_dir(dir.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -235,6 +236,7 @@ impl Plan {
             .args(args)
             .current_dir(self.dir.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.dir.path().display()),

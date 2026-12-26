@@ -49,7 +49,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/ljos-cli/src/book_queue.rs",
-        "run_batch",
+        "batch_command",
         1,
         "runs the queued executable",
     ),
@@ -310,6 +310,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "spawn",
         1,
         "starts a test boot command",
+    ),
+    (
+        "crates/ljos-test-boot/src/scratch.rs",
+        "git_at",
+        1,
+        "starts git for a scratch tree; the program is the caller's git",
+    ),
+    (
+        "crates/ljos-test-boot/src/scratch.rs",
+        "fresh_dir",
+        1,
+        "sets the mode of a new directory, where the execute bit is search",
     ),
 ];
 

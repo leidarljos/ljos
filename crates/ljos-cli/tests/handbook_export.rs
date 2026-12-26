@@ -1063,6 +1063,7 @@ fn help_names_the_marks_and_the_refusal() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["handbook", "--help"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .output()
         .expect("spawn ljos");
     assert!(out.status.success(), "{}", dump(&out));

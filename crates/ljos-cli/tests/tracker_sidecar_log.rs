@@ -4,6 +4,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -94,15 +97,9 @@ impl Sandbox {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs git in an integration test sandbox"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .current_dir(dir)
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap();

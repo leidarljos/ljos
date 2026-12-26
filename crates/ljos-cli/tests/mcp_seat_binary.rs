@@ -14,6 +14,7 @@ fn call_doctor(server: &Path, bin_dir: &Path) -> serde_json::Value {
     )]
     let mut cmd = Command::new(server);
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path().join(".local/share"))

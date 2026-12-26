@@ -187,6 +187,7 @@ impl World {
         )]
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env(

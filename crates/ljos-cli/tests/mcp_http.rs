@@ -11,6 +11,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -103,14 +106,9 @@ impl Board {
     }
 
     fn git_here(&self, args: &[&str]) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
+        let out = isolated_git::command()
             .args(args)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", "Ada Example")
             .env("GIT_AUTHOR_EMAIL", "ada@example.invalid")
@@ -126,16 +124,11 @@ impl Board {
     }
 
     fn git(&self, root: &Path, args: &[&str]) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
+        let out = isolated_git::command()
             .arg("-C")
             .arg(root)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", "Ada Example")
             .env("GIT_AUTHOR_EMAIL", "ada@example.invalid")
@@ -174,6 +167,7 @@ impl Board {
         command
             .current_dir(&self.cwd)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -926,6 +920,7 @@ fn help_names_the_listener() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .arg("--help")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &board.path)
         .env("HOME", &board.home)
         .stdin(Stdio::null())

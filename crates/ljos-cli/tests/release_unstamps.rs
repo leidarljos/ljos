@@ -7,6 +7,9 @@
 //! bare seat is the same holder as `SEAT@TAG`.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::path::Path;
 use std::process::Command;
 
@@ -77,6 +80,7 @@ fn release_reopens_and_complete_keeps_the_state() {
         let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -224,6 +228,7 @@ fn finish_without_close_reopens_and_finish_with_close_does_not() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
         cmd.args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -414,6 +419,7 @@ fn release_hands_the_tracker_back_when_the_claim_graph_holds_nothing() {
         Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(["release", id, "--assignee", "saddle@main"])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -507,14 +513,9 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
     )]
     std::fs::write(&issues, TODO_NOBODY).unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&tracker)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
@@ -579,6 +580,7 @@ fn release_of_a_finished_node_with_a_gone_hold_leaves_the_tracker_file() {
         .args(["release", "proj-ai7h", "--assignee", "disk-saver"])
         .current_dir(dir.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -741,6 +743,7 @@ esac\nexit 0\n"
         Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -889,6 +892,7 @@ esac\nexit 0\n"
         Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(args)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -985,11 +989,7 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     )
     .unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts git in a test fixture outside git hook code"
-        )]
-        let o = Command::new("git")
+        let o = isolated_git::command()
             .arg("-C")
             .arg(&tracker)
             .args(args)
@@ -1032,6 +1032,7 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["release", issue])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

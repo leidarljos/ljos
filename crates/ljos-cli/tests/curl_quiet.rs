@@ -116,6 +116,7 @@ fn stand_in_call(args: &[&str], stdin_conf: bool, seat: CurlSeat) -> (bool, bool
     call.args(args)
         .current_dir(dir.path())
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("XDG_CONFIG_HOME", &xdg)
         .env("CURL_HOME", &curl_home);
@@ -399,6 +400,7 @@ fn curl_version(curl: &str) -> CurlVersion {
         .unwrap_or_else(|err| panic!("{curl}: {err}"))
         .arg("--version")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .output()
@@ -439,6 +441,7 @@ fn no_user_namespace() -> Option<String> {
             "/etc/passwd",
         ])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -485,6 +488,7 @@ fn passwd_naming_root(home: &Path) -> String {
 
 fn curl_env(cmd: &mut Command, place: &CurlrcFile) {
     cmd.env_clear();
+    cmd.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
     cmd.env("PATH", "/usr/bin:/bin");
     for (key, value) in &place.env {
         cmd.env(key, value);

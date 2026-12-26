@@ -82,6 +82,7 @@ fn sit(shape: &str) -> std::process::Output {
         cmd.arg("-w").arg(env!("CARGO_BIN_EXE_ljos")).args(args);
     }
     cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -245,6 +246,7 @@ fn a_terminal_close_ignores_agent_write_log_and_completes_agent_held_ticket() {
     let out = Command::new(terminal::PYTHON)
         .args(&shaped)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("USER", "alice")
