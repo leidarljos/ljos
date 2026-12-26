@@ -132,7 +132,6 @@ $RECYCLE.BIN/
 # Windows shortcuts
 *.lnk
 
-!.leakguard.toml
 .venv-docs/
 docs/build/
 

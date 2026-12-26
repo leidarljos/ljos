@@ -1,4 +1,5 @@
 #+title: ljos
+#+description: Use ljos to claim a ticket, record what you learned and check the evidence for a decision. A Git repository holds the shared record.
 #+options: toc:nil num:nil
 
 #+begin_export rst
