@@ -7110,9 +7110,6 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "hookd") {
         std::process::exit(ljos_cli::hookd::serve());
     }
-    // Git runs `reference-transaction` and `post-index-change` several
-    // times for one commit, and ljos does nothing for them. Such a name
-    // ends here, with no output and before anything is read.
     if idle_git_hook(&argv) {
         return;
     }
