@@ -74590,6 +74590,11 @@ pub(crate) fn strip_guard_bin(cmd: &mut std::process::Command) {
 
 /// A git child with the guard directory off its search list, which never
 /// waits on a terminal for a credential.
+///
+/// `core.fsmonitor` and `maintenance.auto` are off, and stdin is closed.
+/// On macOS the fsmonitor daemon keeps the child's pipe open after git
+/// has finished, so a commit or rev-parse never returns. A later `-c`
+/// still wins.
 pub(crate) fn git_cmd() -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,
@@ -74597,9 +74602,27 @@ pub(crate) fn git_cmd() -> std::process::Command {
     )]
     let mut cmd = std::process::Command::new("git");
     cmd.args(git_args::for_a_mapped_owner());
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"]);
     strip_guard_bin(&mut cmd);
     no_git_prompt(&mut cmd);
+    cmd.stdin(std::process::Stdio::null());
     cmd
+}
+
+#[cfg(test)]
+mod git_cmd_flags {
+    #[test]
+    fn git_cmd_turns_fsmonitor_and_maintenance_off() {
+        let _env_read = crate::test_env_read_lock();
+        let cmd = super::git_cmd();
+        let args: Vec<std::ffi::OsString> = cmd.get_args().map(std::ffi::OsString::from).collect();
+        let has = |flag: &str| {
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == flag)
+        };
+        assert!(has("core.fsmonitor=false"), "{args:?}");
+        assert!(has("maintenance.auto=false"), "{args:?}");
+    }
 }
 
 /// No terminal prompt and no askpass program for the git `cmd` runs. A
