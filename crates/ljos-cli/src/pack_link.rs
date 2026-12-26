@@ -1417,10 +1417,10 @@ fn connect(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
         // A short connect cap used to mark the pack quiet while the call
         // still had time, so the write behind a listing never opened a
         // socket. Quiet starts once this clock is spent.
-        if io_is_quiet(err) && !was_spent && (!in_transient_retry() || clock_is_spent()) {
-            mark_pack_quiet();
-            note_pack_timeout();
-        } else if io_is_quiet(err) && !was_spent {
+        if io_is_quiet(err) && !was_spent {
+            if clock_is_spent() {
+                mark_pack_quiet();
+            }
             note_pack_timeout();
         }
         super::charge_side_wait(started.elapsed());
@@ -2284,7 +2284,7 @@ impl PacksetClient {
     }
 
     /// [`exchange`] again while a loopback connect is refused or would
-    /// block, inside the call's retry budget. A write that has put any
+    /// block, inside the call's retry budget. A request that has put any
     /// byte on the wire is not sent again. Each refused connect is not a
     /// circuit failure until the budget is gone.
     fn exchange_resilient(
@@ -2954,14 +2954,14 @@ fn is_transient_io(err: &std::io::Error) -> bool {
     ) && !is_circuit_open(err)
 }
 
-fn retry_permitted(method: &str, bytes_sent: bool, io: &std::io::Error) -> bool {
+fn retry_permitted(_method: &str, bytes_sent: bool, io: &std::io::Error) -> bool {
     if !CallRetryBudget::held() || NO_TRANSIENT.with(std::cell::Cell::get) > 0 {
         return false;
     }
     if std::env::var_os("LJOS_IN_HOOK").is_some() {
         return false;
     }
-    if bytes_sent && is_write(method) {
+    if bytes_sent {
         return false;
     }
     is_transient_io(io)
@@ -3019,7 +3019,13 @@ fn transient_room(started: Instant, outer: Option<Instant>) -> Option<Duration> 
 
 fn finish_attempt(addr: SocketAddr, attempt: AttemptErr) -> Error {
     if let Some(io) = error_io(&attempt.err) {
-        if in_transient_retry() && !is_circuit_open(io) {
+        // A silent read is the pack accepting and not answering. Counting
+        // that timeout opens the circuit for the next call on this address.
+        let connect_failure = matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+        );
+        if in_transient_retry() && connect_failure && !is_circuit_open(io) {
             circuit_record_failure(addr, io);
         }
     }
@@ -4320,6 +4326,7 @@ mod tests {
 
     #[test]
     fn retry_after_jitter_stays_inside_the_held_deadline() {
+        let _env_read = crate::test_env_read_lock();
         let _held = HeldDeadline::enter(Duration::from_millis(300));
         RETRY_JITTER.with(|cell| cell.set(Some(Duration::from_millis(80))));
         let jitter = capped_jitter(Duration::from_millis(200));
@@ -4332,11 +4339,13 @@ mod tests {
 
     #[test]
     fn a_write_that_left_the_socket_is_not_retried() {
+        let _env_read = crate::test_env_read_lock();
         let _budget = CallRetryBudget::enter();
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
         assert!(!retry_permitted("POST", true, &refused));
-        assert!(retry_permitted("GET", true, &refused));
+        assert!(!retry_permitted("GET", true, &refused));
         assert!(retry_permitted("POST", false, &refused));
+        assert!(retry_permitted("GET", false, &refused));
         let sent = post_wire_io(std::io::Error::new(std::io::ErrorKind::WriteZero, "closed"));
         let err = anyhow::Error::from(Error::Io(sent));
         assert!(crate::pack_link::write_bytes_sent(&err));

@@ -15754,6 +15754,7 @@ mod usage_hint {
 
     #[test]
     fn a_sentence_is_not_a_ticket_id() {
+        let _env_read = crate::test_env_read_lock();
         let err = super::note_target(&[
             "the claim path rereads the file".into(),
             "more words".into(),

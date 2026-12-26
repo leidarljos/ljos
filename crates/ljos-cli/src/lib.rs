@@ -89920,6 +89920,7 @@ mod tests {
 
     #[test]
     fn a_stamp_lands_on_the_heading_whose_drawer_has_the_id() {
+        let _env_read = crate::test_env_read_lock();
         let text = "\
 * TODO other
 :PROPERTIES:
@@ -89961,6 +89962,7 @@ mod tests {
 
     #[test]
     fn a_retried_note_matches_an_older_logbook_note_since_the_call() {
+        let _env_read = crate::test_env_read_lock();
         let card = serde_json::json!({
             "logbook": [
                 {"note": "later words", "timestamp": "[2026-12-16 Wed 23:05]"},
