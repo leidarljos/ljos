@@ -482,6 +482,7 @@ const CONFIG_KEEP: &str = "# kept\n";
 /// with it.
 #[test]
 fn a_seat_outside_the_temp_roots_is_removed_when_dropped() {
+    let _process = ljos_test_boot::env_lock();
     let seat = Seat::outside("drop");
     let home = seat.home.clone();
     ljos_cli::write_file(home.join("pack.pid"), b"not a pid\n").unwrap();
