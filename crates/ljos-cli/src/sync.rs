@@ -2368,6 +2368,41 @@ fn passing_sync_skipped_line() -> String {
     .to_string()
 }
 
+/// Tracker roots that name a sync scope. A queued seal is one row per root.
+pub(crate) fn seal_roots() -> Vec<String> {
+    sync_roots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|root| matches!(scope_of_repo(root), Ok(Some(_))))
+        .map(|root| root.display().to_string())
+        .filter(|root| !root.trim().is_empty())
+        .collect()
+}
+
+/// Whether any configured tracker names a scope a seal can write.
+#[must_use]
+pub(crate) fn has_scoped_root() -> bool {
+    !seal_roots().is_empty()
+}
+
+/// What one in-passing seal did, so a queued seal can wait, drop, or finish
+/// without matching the sentence the seal printed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PassingSeal {
+    Wait { text: String, why: String },
+    Drop { text: String, why: String },
+    Unchanged(String),
+    Sealed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealKind {
+    Sealed,
+    Unchanged,
+    MissingAge,
+    Warn,
+}
+
 /// Seal the atoms of `issue` alone into this machine's log in each
 /// tracker that names a scope, and commit the log as a sync would.
 /// Finish calls this. Every other atom stays as the last export left it,
@@ -2379,15 +2414,54 @@ fn passing_sync_skipped_line() -> String {
 /// The pack did not answer, or age refused to seal for a reason other
 /// than being absent.
 pub fn seal_ticket_in_passing(issue: &str) -> Result<String> {
+    Ok(seal_text(seal_ticket_in_passing_checked(issue, None)?))
+}
+
+fn seal_text(done: PassingSeal) -> String {
+    match done {
+        PassingSeal::Wait { text, .. }
+        | PassingSeal::Drop { text, .. }
+        | PassingSeal::Unchanged(text)
+        | PassingSeal::Sealed(text) => text,
+    }
+}
+
+/// [`seal_ticket_in_passing`] for one root when `root` is set, classified
+/// so a drain can keep a seal queued while age is absent and drop one
+/// whose root has no scope.
+pub(crate) fn seal_ticket_in_passing_checked(
+    issue: &str,
+    root: Option<&Path>,
+) -> Result<PassingSeal> {
     let mode = tracker_git(false);
     let mut atoms: Option<Vec<Value>> = None;
     let mut out = String::new();
-    for root in sync_roots()? {
+    let mut sealed = false;
+    let mut saw_off = false;
+    let mut saw_missing_age = false;
+    let mut saw_warn = false;
+    let mut saw_unscoped = false;
+    let explicit = root.is_some();
+    let roots = match root {
+        Some(path) if path.exists() => vec![path.to_path_buf()],
+        Some(_) => {
+            return Ok(PassingSeal::Drop {
+                text: String::new(),
+                why: "queued seal root is missing".into(),
+            });
+        }
+        None => sync_roots()?,
+    };
+    for root in roots {
         let Some(scope) = scope_of_repo(&root)? else {
+            if explicit {
+                saw_unscoped = true;
+            }
             continue;
         };
         if mode == TrackerGit::Off {
             out.push_str(&passing_sync_skipped_line());
+            saw_off = true;
             continue;
         }
         let ticket = match &atoms {
@@ -2408,15 +2482,41 @@ pub fn seal_ticket_in_passing(issue: &str) -> Result<String> {
         if let Err(e) = crate::tracker_push::prepare_tracker(&root, false, true) {
             out.push_str(&format!("sync: merge setup: {e}\n"));
         }
-        out.push_str(&seal_ticket(
-            &root,
-            &scope,
-            issue,
-            ticket,
-            mode == TrackerGit::Push,
-        )?);
+        let (said, kind) = seal_ticket(&root, &scope, issue, ticket, mode == TrackerGit::Push)?;
+        out.push_str(&said);
+        match kind {
+            SealKind::Sealed => sealed = true,
+            SealKind::MissingAge => saw_missing_age = true,
+            SealKind::Warn => saw_warn = true,
+            SealKind::Unchanged => {}
+        }
     }
-    Ok(out)
+    if sealed {
+        return Ok(PassingSeal::Sealed(out));
+    }
+    if saw_missing_age {
+        return Ok(PassingSeal::Wait {
+            text: out,
+            why: "age is not on PATH".into(),
+        });
+    }
+    if saw_off {
+        return Ok(PassingSeal::Wait {
+            text: out,
+            why: "tracker git is off".into(),
+        });
+    }
+    if saw_warn {
+        let why = out.trim().to_string();
+        return Ok(PassingSeal::Drop { text: out, why });
+    }
+    if saw_unscoped {
+        return Ok(PassingSeal::Drop {
+            text: out,
+            why: "queued seal root has no sync scope".into(),
+        });
+    }
+    Ok(PassingSeal::Unchanged(out))
 }
 
 /// [`seal_ticket_in_passing`] for one tracker, with the ticket's atoms
@@ -2427,10 +2527,10 @@ fn seal_ticket(
     issue: &str,
     atoms: &[Value],
     push: bool,
-) -> Result<String> {
+) -> Result<(String, SealKind)> {
     let default = configured_default(scope)?;
     if !age_on_path() {
-        return Ok(age_missing_line());
+        return Ok((age_missing_line(), SealKind::MissingAge));
     }
     let mut out = String::new();
     let mut sealed = false;
@@ -2448,7 +2548,7 @@ fn seal_ticket(
             &default,
         )?;
         if said == age_missing_line() {
-            return Ok(said);
+            return Ok((said, SealKind::MissingAge));
         }
         out.push_str(&said);
         sealed |= wrote;
@@ -2459,8 +2559,13 @@ fn seal_ticket(
         } else {
             commit_logs(root, scope, push)
         });
+        return Ok((out, SealKind::Sealed));
     }
-    Ok(out)
+    if out.trim().is_empty() {
+        Ok((out, SealKind::Unchanged))
+    } else {
+        Ok((out, SealKind::Warn))
+    }
 }
 
 /// Seal the atoms of `issue` in `scope_name` as one chunk over this
@@ -10638,7 +10743,7 @@ mod tests {
         atoms.push(atom("o1", "another ticket's lesson", &["issue:proj-o1"]));
         atoms.extend(ticket.iter().cloned());
         let name = fix.scope.name.clone();
-        let said = seal_ticket(&fix.root, &fix.scope, "proj-t1", &ticket, false).unwrap();
+        let (said, _) = seal_ticket(&fix.root, &fix.scope, "proj-t1", &ticket, false).unwrap();
         assert!(
             said.contains(&format!("sealed 4 {name} atoms of proj-t1")),
             "{said}"

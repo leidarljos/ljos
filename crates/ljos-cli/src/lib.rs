@@ -18331,6 +18331,7 @@ fn error_token_is_starting(text: Option<&str>) -> bool {
 /// `Some(true)` when `/health` says the pack has not opened.
 /// `Some(false)` when it has. `None` when the writer is not there.
 fn health_still_starting() -> Option<bool> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let client = pack().ok()?;
     match client.health() {
         Ok(body) => Some(response_is_starting(None, &body)),
@@ -18436,6 +18437,7 @@ fn answer_after_start<T>(
 pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     let _call = SearchCall::enter();
     let _busy = pack_link::BusyRetry::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let started = std::time::Instant::now();
     wait_until_health_open(started)?;
     answer_after_start(started, || search_hits_settled(query, limit))
@@ -19095,6 +19097,7 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 }
 
 fn read_encoder_status() -> Option<Value> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
     note_encoder_status(&status);
@@ -25442,6 +25445,7 @@ fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
     // started again. Only a clocked timeout or a 503 is rewritten to the
     // busy line, so a shed is not queued as a missed connect.
     match op() {
+        Err(err) if pack_link::write_bytes_sent(&err) => Err(err),
         Err(err) if is_read_shed(&err) || is_write_shed(&err) || is_deadline_miss(&err) => Err(err),
         Err(err)
             if degraded::of_error(&err) == Some(degraded::State::Down) && !skip_writer_ensure() =>
@@ -28143,16 +28147,35 @@ fn fit_queued(notes: Vec<note_queue::Queued>) -> Vec<note_queue::Queued> {
 fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     // Nothing was queued. Creating the directory here is what left
     // note-queue.lock behind a read, a dry run, onboard and doctor.
-    if !note_queue::queue_exists(dir) {
+    let notes = note_queue::queue_exists(dir);
+    let seals = note_queue::seal_queue_exists(dir);
+    if !notes && !seals {
         return Ok(note_queue::Drained::default());
     }
-    let set_aside = note_queue::tidy_in(dir, fit_queued)?;
-    if note_queue::pending_in(dir).is_empty() {
-        return Ok(note_queue::Drained {
-            set_aside: set_aside.into_iter().collect(),
+    let set_aside = if notes {
+        note_queue::tidy_in(dir, fit_queued)?
+    } else {
+        None
+    };
+    let set_aside: Vec<_> = set_aside.into_iter().collect();
+    let mut done = if !notes || note_queue::pending_in(dir).is_empty() {
+        note_queue::Drained {
+            set_aside,
             ..Default::default()
-        });
+        }
+    } else {
+        drain_queued_notes(dir, set_aside)?
+    };
+    if seals {
+        note_queue::drain_seals_in(dir, &mut done, seal_queued)?;
     }
+    Ok(done)
+}
+
+fn drain_queued_notes(
+    dir: &Path,
+    set_aside: Vec<note_queue::SetAside>,
+) -> Result<note_queue::Drained> {
     let client = pack();
     let mut done = note_queue::drain_in(dir, |note| {
         let client = match &client {
@@ -28199,6 +28222,36 @@ fn flush_note_queue_in(dir: &Path) -> Result<note_queue::Drained> {
     })?;
     done.set_aside.splice(0..0, set_aside);
     Ok(done)
+}
+
+fn seal_queued(
+    seal: &note_queue::QueuedSeal,
+    gate: &note_queue::SealGate<'_>,
+) -> note_queue::SealOutcome {
+    if let Some(wait) = gate.wait_if_blocked() {
+        return wait;
+    }
+    let trimmed = seal.root.trim();
+    if trimmed.is_empty() {
+        return note_queue::SealOutcome::Drop("queued seal has no tracker root".into());
+    }
+    let root = Path::new(trimmed);
+    if !root.exists() {
+        return note_queue::SealOutcome::Drop("queued seal root is missing".into());
+    }
+    if gate.wait_if_blocked().is_some() {
+        return note_queue::SealOutcome::Wait("queued note still pending".into());
+    }
+    match sync::seal_ticket_in_passing_checked(&seal.issue, Some(root)) {
+        Ok(sync::PassingSeal::Sealed(said)) => note_queue::SealOutcome::Sealed(said),
+        Ok(sync::PassingSeal::Unchanged(_)) => note_queue::SealOutcome::Nothing,
+        Ok(sync::PassingSeal::Wait { why, .. }) => note_queue::SealOutcome::Wait(why),
+        Ok(sync::PassingSeal::Drop { why, .. }) => note_queue::SealOutcome::Drop(why),
+        Err(e) if remember_should_queue(&e) || note_can_wait(&e) => {
+            note_queue::SealOutcome::Wait(format!("{e:#}"))
+        }
+        Err(e) => note_queue::SealOutcome::Drop(format!("{e:#}")),
+    }
 }
 
 /// The seat on a queued lesson is the one that wrote it, not the seat
@@ -28604,6 +28657,62 @@ fn note_queue_row() -> Habitat {
         state,
         ok: true,
     }
+}
+
+/// How the seal queue row opens when rows of seal-queue.jsonl do not parse.
+const SEAL_QUEUE_DAMAGED: &str = "damaged: ";
+
+/// The doctor row for ticket seals finish queued. `None` when no seal
+/// waits, no row is damaged and no damaged file is left.
+fn seal_queue_row() -> Option<Habitat> {
+    let dir = note_queue::state_dir();
+    let queue = dir.join("seal-queue.jsonl");
+    let row = |state: String| Habitat {
+        name: "seal queue",
+        state,
+        ok: true,
+    };
+    let opened = match open_state_dir(&queue) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            let state = doctor_state_read("seal queue", &queue, Err(err)).unwrap_err();
+            return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}")));
+        }
+    };
+    let read = read_state_file_dated_at(&opened.0, &opened.1, &queue, DOCTOR_READ_LIMIT);
+    let bytes = match doctor_state_read("seal queue", &queue, read) {
+        Ok(bytes) => bytes,
+        Err(state) => return Some(row(format!("{SEAL_QUEUE_DAMAGED}{state}"))),
+    };
+    let (seals, unread): (Vec<note_queue::QueuedSeal>, usize) = complete_rows_counted(&bytes);
+    let waiting = seals.len();
+    if unread > 0 {
+        return Some(row(format!(
+            "{SEAL_QUEUE_DAMAGED}the seal queue at {} has {unread} row(s) that are not a seal and {waiting} seal(s) wait; the next drain moves the bad rows aside, so run `ljos sync`.",
+            queue.display()
+        )));
+    }
+    let set_aside = note_queue::seal_set_aside_at(&opened.0, &dir);
+    if !set_aside.is_empty() {
+        let bytes: u64 = set_aside.iter().map(|(_, len)| len).sum();
+        let files: Vec<String> = set_aside
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        return Some(row(format!(
+            "{QUEUE_SET_ASIDE}a drain moved {bytes} byte(s) of the seal queue that are not a seal to {}. Read the file, then delete it. {waiting} seal(s) wait, and the tickets in it were not sealed, so run `ljos sync`.",
+            files.join(", ")
+        )));
+    }
+    if waiting == 0 {
+        return None;
+    }
+    let tickets: Vec<&str> = seals.iter().map(|seal| seal.issue.trim()).collect();
+    Some(row(format!(
+        "{waiting} ticket seal(s) wait ({}); each runs on the next call that reaches the pack after its lesson leaves the note queue",
+        tickets.join(", ")
+    )))
 }
 
 /// Whether a pack refused a note for its kind, as a pack before 0.15.2
@@ -29386,6 +29495,7 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let split = remember_split_setting()?;
     let trimmed = text.trim();
     // Only a queued copy is cut. A pack that answers stores the lesson as
@@ -29804,6 +29914,7 @@ fn plain_refusal(why: &str) -> String {
 /// while that deadline still has time. `ljos search` and `ljos sitting`
 /// call this, and they say when a lesson is still waiting.
 pub fn flush_queued_lessons() {
+    let _retry = pack_link::CallRetryBudget::enter();
     let dir = note_queue::state_dir();
     if note_queue::pending_in(&dir).is_empty() {
         return;
@@ -33508,6 +33619,7 @@ fn pack_slow_lately() -> bool {
 /// gate judges by the kept rules alone. One hung writer costs one short
 /// wait, not one per tool call.
 fn gate_read_in_hook() -> (Vec<Rule>, Vec<(String, String)>) {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let kept = rules_cache_path();
     let kept_only =
         |kept: Option<PathBuf>| (kept.map(|p| kept_rules(&p)).unwrap_or_default(), Vec::new());
@@ -39953,6 +40065,7 @@ pub fn doctor() -> Vec<Habitat> {
 /// The rows [`doctor`] returns. When `check_crates` is `false`, only fresh
 /// local day-cache files are read and no crates.io network calls are made.
 fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // The runner rows ask the runners' own command lines, which start slowly,
     // so they run beside the seat rows. The seat rows come from
     // `doctor_seat_at(Some(check_crates))` as each one is ready.
@@ -39983,6 +40096,9 @@ fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
         config_diag::doctor_rows(crate::process_cwd().ok().as_deref()),
     );
     doctor_push(&mut out, note_queue_row());
+    if let Some(row) = seal_queue_row() {
+        doctor_push(&mut out, row);
+    }
     if let Some(state) = sync::legacy_doctor_state() {
         doctor_push(
             &mut out,
@@ -54464,6 +54580,7 @@ pub fn sitting_stream_started(
     mut budget: SittingPreclaimBudget,
     mut emit: impl FnMut(&str),
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // One listing for due, recall and the timeline. Each used to fetch
     // the store on its own, and on a busy box those round-trips were the
     // sitting's time.
@@ -57639,6 +57756,7 @@ pub fn finish(
     verbose: bool,
     width: Width,
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // A recorded signoff step stays open until its workflow checks pass.
     // Any other checklist heading is ticked first.
     let signoff_first = workflow_skel::recorded_signoff_step(issue);
@@ -58118,7 +58236,7 @@ pub fn finish(
     // What this ticket taught leaves the machine with the tracker. The
     // rest of the pack waits for `ljos sync`.
     out.push_str(&flush_queue_before_seal());
-    out.push_str(&sync::seal_ticket_in_passing(issue).unwrap_or_else(|e| format!("sync: {e:#}\n")));
+    out.push_str(&finish_seal_line(issue));
     let tracker_mode = sidecar_log::effective_tracker_git_mode();
     if !matches!(tracker_mode.as_str(), "off" | "0" | "false")
         && !sidecar_log::is_log_mode_value(Some(&tracker_mode))
@@ -58137,9 +58255,61 @@ pub fn finish(
 /// out of the log and went to the pack only on the next call, after the
 /// seal. The wait is the one the finish command gives its own flush.
 /// Nothing queued returns at once and writes nothing.
+fn finish_seal_line(issue: &str) -> String {
+    let dir = note_queue::state_dir();
+    let pending = note_queue::pending_in(&dir);
+    let queued = !pending.is_empty();
+    let queued_for_issue = pending.iter().any(|row| row.issue.trim() == issue.trim());
+    if queued_for_issue {
+        return match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(e) => format!("sync: {e:#}\n"),
+        };
+    }
+    match sync::seal_ticket_in_passing(issue) {
+        Ok(said) => said,
+        Err(e) if queued && remember_should_queue(&e) => match queue_ticket_seal(&dir, issue) {
+            Ok(false) if !sync::has_scoped_root() => String::new(),
+            Ok(_) => "sync: a write is queued and will be sent on the next call\n".to_string(),
+            Err(qerr) => format!("sync: {qerr:#} (after {e:#})\n"),
+        },
+        Err(e)
+            if is_pack_busy(&e)
+                || writer_is_down(&e)
+                || pack_under_load(&e)
+                || pack_unreachable(&e) =>
+        {
+            "sync: could not reach the pack to seal this ticket, so run `ljos doctor`.\n"
+                .to_string()
+        }
+        Err(e) => format!("sync: {e:#}\n"),
+    }
+}
+
+fn queue_ticket_seal(dir: &Path, issue: &str) -> Result<bool> {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut queued = false;
+    for root in sync::seal_roots() {
+        queued |= note_queue::push_seal_in(
+            dir,
+            note_queue::QueuedSeal {
+                issue: issue.trim().to_string(),
+                root,
+                at,
+                claim: None,
+            },
+        )?;
+    }
+    Ok(queued)
+}
+
 fn flush_queue_before_seal() -> String {
     let dir = note_queue::state_dir();
-    if note_queue::pending_in(&dir).is_empty() {
+    if note_queue::pending_in(&dir).is_empty() && note_queue::pending_seals_in(&dir).is_empty() {
         return String::new();
     }
     let budget = std::time::Duration::from_secs(2);
