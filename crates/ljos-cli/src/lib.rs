@@ -18331,6 +18331,7 @@ fn error_token_is_starting(text: Option<&str>) -> bool {
 /// `Some(true)` when `/health` says the pack has not opened.
 /// `Some(false)` when it has. `None` when the writer is not there.
 fn health_still_starting() -> Option<bool> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let client = pack().ok()?;
     match client.health() {
         Ok(body) => Some(response_is_starting(None, &body)),
@@ -18436,6 +18437,7 @@ fn answer_after_start<T>(
 pub fn search_hits(query: &str, limit: u32) -> Result<(Vec<Hit>, Ranking)> {
     let _call = SearchCall::enter();
     let _busy = pack_link::BusyRetry::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let started = std::time::Instant::now();
     wait_until_health_open(started)?;
     answer_after_start(started, || search_hits_settled(query, limit))
@@ -19095,6 +19097,7 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 }
 
 fn read_encoder_status() -> Option<Value> {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let status = pack().ok().and_then(|client| client.status(None).ok())?;
     forget_encoder_restart(&status);
     note_encoder_status(&status);
@@ -25442,6 +25445,7 @@ fn with_writer<T>(op: impl Fn() -> Result<T>) -> Result<T> {
     // started again. Only a clocked timeout or a 503 is rewritten to the
     // busy line, so a shed is not queued as a missed connect.
     match op() {
+        Err(err) if pack_link::write_bytes_sent(&err) => Err(err),
         Err(err) if is_read_shed(&err) || is_write_shed(&err) || is_deadline_miss(&err) => Err(err),
         Err(err)
             if degraded::of_error(&err) == Some(degraded::State::Down) && !skip_writer_ensure() =>
@@ -29386,6 +29390,7 @@ pub fn remember_with_retry(
     mut post: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let _call = SearchCall::enter();
+    let _retry = pack_link::CallRetryBudget::enter();
     let split = remember_split_setting()?;
     let trimmed = text.trim();
     // Only a queued copy is cut. A pack that answers stores the lesson as
@@ -29804,6 +29809,7 @@ fn plain_refusal(why: &str) -> String {
 /// while that deadline still has time. `ljos search` and `ljos sitting`
 /// call this, and they say when a lesson is still waiting.
 pub fn flush_queued_lessons() {
+    let _retry = pack_link::CallRetryBudget::enter();
     let dir = note_queue::state_dir();
     if note_queue::pending_in(&dir).is_empty() {
         return;
@@ -33508,6 +33514,7 @@ fn pack_slow_lately() -> bool {
 /// gate judges by the kept rules alone. One hung writer costs one short
 /// wait, not one per tool call.
 fn gate_read_in_hook() -> (Vec<Rule>, Vec<(String, String)>) {
+    let _quiet_retry = pack_link::NoTransientRetry::enter();
     let kept = rules_cache_path();
     let kept_only =
         |kept: Option<PathBuf>| (kept.map(|p| kept_rules(&p)).unwrap_or_default(), Vec::new());
@@ -39953,6 +39960,7 @@ pub fn doctor() -> Vec<Habitat> {
 /// The rows [`doctor`] returns. When `check_crates` is `false`, only fresh
 /// local day-cache files are read and no crates.io network calls are made.
 fn doctor_rows(check_crates: bool) -> Vec<Habitat> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // The runner rows ask the runners' own command lines, which start slowly,
     // so they run beside the seat rows. The seat rows come from
     // `doctor_seat_at(Some(check_crates))` as each one is ready.
@@ -54464,6 +54472,7 @@ pub fn sitting_stream_started(
     mut budget: SittingPreclaimBudget,
     mut emit: impl FnMut(&str),
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // One listing for due, recall and the timeline. Each used to fetch
     // the store on its own, and on a busy box those round-trips were the
     // sitting's time.
@@ -57639,6 +57648,7 @@ pub fn finish(
     verbose: bool,
     width: Width,
 ) -> Result<String> {
+    let _retry = pack_link::CallRetryBudget::enter();
     // A recorded signoff step stays open until its workflow checks pass.
     // Any other checklist heading is ticked first.
     let signoff_first = workflow_skel::recorded_signoff_step(issue);
