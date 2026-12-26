@@ -75123,6 +75123,7 @@ pub(crate) use tests::{serve_sync_pack, SyncPack};
 mod tests {
     #[test]
     fn a_vote_request_refuses_the_combinations_the_cli_refuses() {
+        let _env_read = crate::test_env_read_lock();
         let fields = super::VoteFields {
             choice: None,
             confidence: None,
@@ -75195,6 +75196,7 @@ mod tests {
 
     #[test]
     fn a_ballot_choice_folds_whitespace_and_refuses_a_control_or_used() {
+        let _env_read = crate::test_env_read_lock();
         assert_eq!(
             super::ballot_choice("  keep   it\u{00a0}now "),
             "keep it now"
