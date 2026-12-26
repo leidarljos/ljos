@@ -328,8 +328,14 @@ fn park(here: &Path, move_process_cwd: bool) {
     let Some(guard) = ParkedCwd::create() else {
         return;
     };
-    if std::env::set_current_dir(guard.path()).is_err() {
-        return;
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `dir` is the directory this call just made, opened
+        // without following a symlink. A failed `fchdir` leaves the start
+        // directory, and dropping the guard removes only that new directory.
+        if unsafe { libc::fchdir(guard.dir.as_raw_fd()) } != 0 {
+            return;
+        }
     }
     guard.hold_until_exit();
 }
@@ -349,46 +355,45 @@ struct ParkedCwd {
     /// directory without read permission still yields a fd. `None` when
     /// that open failed.
     parent: Option<std::os::unix::io::RawFd>,
+    /// The directory this call made, held so `fchdir` cannot follow a
+    /// rename of the path between the create and the enter.
+    dir: std::fs::File,
     /// Set when this value is the guard that may remove `path`. A second
     /// guard is disarmed so its drop cannot remove the first directory.
     armed: bool,
 }
 
 impl ParkedCwd {
-    /// `create_dir`, not `create_dir_all`. A path that already exists was
-    /// not created here and is left in place.
+    /// A private directory made through the descriptor of a trusted
+    /// temporary directory. A path that already exists was not created
+    /// here and is left in place. An untrusted temporary directory is
+    /// not entered, and this process stays in the start directory.
     ///
     /// The stored path is absolute. A relative or empty `TMPDIR`, or one
     /// whose directory is missing, would otherwise be resolved again after
     /// `chdir` and the directory this process created would be left behind.
     fn create() -> Option<Self> {
         let parent_path = parked_parent()?;
-        let parent = open_directory(&parent_path);
-        let path = parent_path.join(format!("ljos-cwd-{}", std::process::id()));
-        if std::fs::create_dir(&path).is_err() {
-            close_fd(parent);
-            return None;
-        }
+        let (real, parent_file) = crate::walk_trusted_dir(&parent_path, crate::euid()).ok()?;
+        let name = std::ffi::OsString::from(format!("ljos-cwd-{}", std::process::id()));
+        let dir = match crate::exe_publish::make_private_dir_at(&parent_file, &name) {
+            Ok(dir) => dir,
+            Err(_) => return None,
+        };
         use std::os::unix::fs::MetadataExt as _;
-        let Some(meta) = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|meta| meta.file_type().is_dir())
-        else {
-            let _ = std::fs::remove_dir(&path);
-            close_fd(parent);
+        let Ok(meta) = dir.metadata() else {
+            crate::exe_publish::remove_dir_at(&parent_file, &name);
             return None;
         };
+        use std::os::fd::IntoRawFd as _;
         Some(Self {
             dev: meta.dev(),
             ino: meta.ino(),
-            path,
-            parent,
+            path: real.join(&name),
+            parent: Some(parent_file.into_raw_fd()),
+            dir,
             armed: true,
         })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
     }
 
     fn hold_until_exit(self) {
