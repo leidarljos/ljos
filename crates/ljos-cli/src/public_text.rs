@@ -341,6 +341,39 @@ pub fn idle_line(word: &str) -> String {
     }
 }
 
+/// `reap --idle` when the length does not fit in an `i64` timestamp.
+/// The span is quoted only when [`shown_span`] takes it.
+#[must_use]
+pub fn idle_unfit_line(word: &str) -> String {
+    match shown_span(word) {
+        Some(word) => format!("reap: --idle {word:?} does not fit in a timestamp"),
+        None => "reap: --idle does not fit in a timestamp".to_string(),
+    }
+}
+
+/// `reap --idle` when the window is shorter than one minute.
+/// The span is quoted only when [`shown_span`] takes it.
+#[must_use]
+pub fn idle_minute_line(word: &str) -> String {
+    match shown_span(word) {
+        Some(word) => format!(
+            "reap: --idle {word:?} must be at least 1m because claim times have minute resolution"
+        ),
+        None => "reap: --idle must be at least 1m because claim times have minute resolution"
+            .to_string(),
+    }
+}
+
+/// `release --older-than` when the length does not fit in an `i64` timestamp.
+/// The span is quoted only when [`shown_span`] takes it.
+#[must_use]
+pub fn older_than_unfit_line(word: &str) -> String {
+    match shown_span(word) {
+        Some(word) => format!("release: --older-than {word:?} does not fit in a timestamp"),
+        None => "release: --older-than does not fit in a timestamp".to_string(),
+    }
+}
+
 /// The context for one `supervise --failures` word.
 /// A digit count is named only when [`shown_count`] takes it.
 #[must_use]

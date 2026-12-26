@@ -1,4 +1,4 @@
-:description: ljos is memory, a shared tracker and a vote for coding agents. A person writes what the agents should remember. Every agent files and claims work on one git repository of tickets.
+:description: Use ljos to claim a ticket, record what you learned and check the evidence for a decision. A Git repository holds the shared record.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
 .. raw:: html

@@ -86,6 +86,7 @@ fn dirs() -> Vec<PathBuf> {
         crate::runtime_fallback(&std::env::temp_dir(), None, uid),
     ]
     .iter()
+    .filter(|d| crate::keeps_runtime_records(d))
     .map(|d| resolve(d))
     .collect();
     out.dedup();
@@ -394,6 +395,7 @@ fn names_it(code: &str) -> bool {
                 crate::runtime_dir_path(),
                 PathBuf::from(format!("/run/user/{uid}/ljos")),
             ])
+            .filter(|d| crate::keeps_runtime_records(d))
             .any(|d| d.to_str().is_some_and(|d| code.contains(d)))
 }
 

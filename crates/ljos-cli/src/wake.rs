@@ -337,12 +337,20 @@ fn http_host_is_loopback(host: Option<url::Host<&str>>) -> bool {
 ///
 /// # Errors
 ///
-/// The command is empty, the cloud seat push rule blocks it, or
-/// `wake.toml` cannot be written.
+/// The command is empty, `--timeout` does not fit in a timestamp, the
+/// cloud seat push rule blocks it, or `wake.toml` cannot be written.
 pub fn set_command(seat: &str, command: &str, timeout: Option<u64>) -> Result<String> {
     let command = command.trim();
     if command.is_empty() {
         bail!("wake: empty command");
+    }
+    if let Some(timeout) = timeout {
+        if i64::try_from(timeout).is_err() {
+            bail!(
+                "wake: --timeout takes a number no larger than {}, not {timeout}.",
+                i64::MAX
+            );
+        }
     }
     let warned = warning(command).map_err(|why| anyhow::anyhow!("wake: {why}"))?;
     let next = Wake {
@@ -850,6 +858,16 @@ pub fn fire(event: &Event) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_command_rejects_a_timeout_that_does_not_fit_a_timestamp() {
+        let _env_read = crate::test_env_read_lock();
+        let err = set_command("ada", "true", Some(u64::MAX))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no larger than"), "{err}");
+        assert!(err.contains(&u64::MAX.to_string()), "{err}");
+    }
 
     #[test]
     fn a_wake_reads_back_as_written_and_keeps_no_key() {

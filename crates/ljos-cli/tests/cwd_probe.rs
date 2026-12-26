@@ -1934,7 +1934,7 @@ printf '%s\n' "$TMPDIR" > "$LJOS_MARK/tmp"
 name="ljos-repro-marker-$$"
 printf '%s\n' "$name" > "$LJOS_MARK/marker-name"
 if [ -n "$TMPDIR" ]; then
-  : > "$TMPDIR/$name"
+  true 2>/dev/null > "$TMPDIR/$name" || :
 fi
 printf '%s\n' 'demo-abcd  TODO  [#C]  a title'
 "#,

@@ -324,6 +324,9 @@ fn read_job(path: &Path) -> Option<Job> {
 /// the work to that drainer.
 #[must_use]
 pub fn drain(wait: bool) -> i32 {
+    if crate::runtime_records().is_none() {
+        return 0;
+    }
     if mkdir_private(&spool()).is_err() {
         return 1;
     }

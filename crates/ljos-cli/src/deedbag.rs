@@ -841,7 +841,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn create(issue: &str) -> Result<Self> {
-        let dir = crate::runtime_dir().join(format!(
+        let dir = crate::runtime_dir_for("the deed export")?.join(format!(
             "deed-export-{}-{}",
             std::process::id(),
             crate::seat_slug(issue)
