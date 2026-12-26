@@ -55611,7 +55611,7 @@ fn wait_for_sitting_lock(path: &Path, what: &str, total: std::time::Duration) ->
     Ok(())
 }
 
-fn issues_lock_path(path: &Path) -> PathBuf {
+pub(crate) fn issues_lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
@@ -58396,6 +58396,13 @@ pub(crate) fn try_memory_flight(_kind: MemoryFlight) -> Option<CommitLock> {
 pub struct CommitLock(Option<std::fs::File>);
 
 impl CommitLock {
+    /// Whether this guard holds the file. A lock that could not be opened
+    /// is not held, and neither is one given up at its deadline.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether this lock is on the file at `path` now, and not on one a
     /// rename replaced or an unlink removed. No lock is on any file.
     fn is_on(&self, path: &Path) -> bool {
