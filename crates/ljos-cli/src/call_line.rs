@@ -562,7 +562,7 @@ mod tests {
         subagent::put(&file, &line);
         crate::write_file(dir.path().join("sess-aaaa.toolu_b.json"), "{").unwrap();
         for _ in 0..2 {
-            assert_eq!(kept(dir.path()), [line.clone()]);
+            assert_eq!(kept(dir.path()), std::slice::from_ref(&line));
         }
         let old = std::time::Duration::from_millis(subagent::CALL_TTL_MS + 60_000);
         #[expect(clippy::disallowed_methods, reason = "sets a time on a scratch file")]
