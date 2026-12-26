@@ -297,69 +297,6 @@ fn a_refused_first_row_says_nothing_was_written_and_logs_no_write() {
     assert_eq!(tracked(&world), files);
 }
 
-/// `mode` on `path`. [`ljos_cli::change_mode`] opens the file, so a
-/// fixture at mode `0` cannot be restored that way. `chmod` on the path
-/// still can.
-fn set_fixture_mode(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test fixture's mode, which change_mode cannot open once the bits are gone"
-    )]
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-}
-
-#[test]
-fn a_row_whose_id_scan_fails_takes_back_the_rows_before_it() {
-    let world = World::new();
-    let before = world.commits();
-    let files = tracked(&world);
-    let issues = world.tracker().join("Software/demo/issues.org");
-    let notes = world.tracker().join("Software/demo/notes.org");
-    let watch_issues = issues.clone();
-    let watch_notes = notes.clone();
-    // A create reads notes.org when that file is there. It is written
-    // only after the first row's heading is on the board, so the second
-    // row is the one that cannot read it.
-    let watcher = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let text = std::fs::read_to_string(&watch_issues).unwrap_or_default();
-            if text.contains("First") {
-                let _ = ljos_cli::write_file(&watch_notes, b"* Notes\n");
-                set_fixture_mode(&watch_notes, 0o000);
-                return true;
-            }
-            std::thread::yield_now();
-        }
-        false
-    });
-    let file = world.write(
-        "rows.jsonl",
-        format!(
-            "{{\"title\": \"First\"}}\n{{\"title\": \"Second\", \"body\": \"see [[id:{ISSUE}]]\"}}\n"
-        ),
-    );
-    let filed = world.ljos(&["file", "--from", &file, "-p", "demo"]);
-    let saw = watcher.join().unwrap();
-    if notes.exists() {
-        set_fixture_mode(&notes, 0o644);
-        std::fs::remove_file(&notes).unwrap();
-    }
-    assert!(saw, "the first row never reached the board");
-    assert_eq!(filed.status.code(), Some(1), "{}", said(&filed));
-    assert!(
-        stderr(&filed).contains("row 2: ")
-            && stderr(&filed)
-                .contains("nothing was filed: the 1 tickets written before it were taken back"),
-        "{}",
-        said(&filed)
-    );
-    assert_eq!(tracked(&world), files, "{}", said(&filed));
-    assert_eq!(world.commits(), before);
-}
-
 #[test]
 fn a_commit_another_writer_holds_off_stamps_no_project() {
     use std::os::unix::io::AsRawFd as _;

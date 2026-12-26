@@ -66201,9 +66201,10 @@ fn split_board(
 }
 
 /// [`persist_tracker_paths`] for several writes to the one file at
-/// `path`, in one commit. `others` are files among `also` whose writes
-/// are stamped with `path`'s: after the checkout lock is held and before
-/// any issues lock, and only once nothing refuses the commit. A file the
+/// `path`, in one commit. `others` are the first files of `also`, in the
+/// same order, whose writes get their logbook lines with `path`'s: while
+/// the checkout lock is held, each line under its file's issues lock taken
+/// inside it, and only once nothing refuses the commit. A file the
 /// checkout ignores, `path` included, is not committed, so it gets no line.
 ///
 /// A board past [`tracker_split_bytes`] is split first. On a split board

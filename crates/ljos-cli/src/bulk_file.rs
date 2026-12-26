@@ -592,7 +592,7 @@ struct Want<'a> {
     body: Option<&'a str>,
     /// The tracker's configured default priority.
     cfg_priority: char,
-    /// The ids on the tracker just before the create; with no body, none.
+    /// [`known_for`] this row, read just before the create.
     known: HashSet<String>,
     /// Today as an inactive Org date, read before and after the create.
     days: [String; 2],
@@ -1532,6 +1532,53 @@ mod tests {
             "{e}"
         );
         assert!(other_as_it_was, "{e}");
+    }
+
+    #[test]
+    fn a_row_whose_id_scan_fails_takes_back_the_rows_before_it() {
+        let _env_read = crate::test_env_read_lock();
+        let (_root, layout, board) = demo(false);
+        let other = open(&layout, "other");
+        let before = demo_ids(&layout);
+        let placed: Vec<Placed> = [("other", None), ("demo", Some("see [[id:demo-nope]]"))]
+            .into_iter()
+            .enumerate()
+            .map(|(at, (project, body))| Placed {
+                row: Row {
+                    title: format!("in {project}"),
+                    line: at + 1,
+                    body: body.map(str::to_string),
+                    ..Row::default()
+                },
+                project: project.into(),
+                parent: None,
+                source: None,
+            })
+            .collect();
+        let notes = board.dir.join("notes.org");
+        let e = file_batch(
+            &layout,
+            &placed,
+            &Defaults::default(),
+            |layout, project, title, opts| {
+                let made = vissue_core::ops::create(layout, project, title, opts);
+                if project == "other" {
+                    put(&notes, "* Notes\n");
+                    crate::change_mode(&notes, 0o000).unwrap();
+                }
+                made
+            },
+        )
+        .err()
+        .expect("the second row's id scan stops the batch");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("row 2: ")
+                && e.contains("nothing was filed: the 1 tickets written before it were taken back"),
+            "{e}"
+        );
+        assert_eq!(snapshot(&other.dir).unwrap(), other.ours, "{e}");
+        assert_eq!(demo_ids(&layout), before, "{e}");
     }
 
     const BODY: &str = "why, see [[id:nowhere]]";
