@@ -79,6 +79,7 @@ impl Hab {
         return Command::new(env!("CARGO_BIN_EXE_ljos"))
             .args(["note", "proj-aaaa", text])
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &path)
             .env("HOME", self.dir.path().join("home"))
             .env(
@@ -242,6 +243,7 @@ fn an_oversize_note_is_an_mcp_error() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

@@ -173,6 +173,7 @@ fn run_ljos_env(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -348,6 +349,7 @@ fn withheld_response_prefer_is_never_sent_twice() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["prefer", "Always verify the seat log before merging."])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))

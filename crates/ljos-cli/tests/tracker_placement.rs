@@ -8,16 +8,15 @@
 //! ljos starts is told which tracker it means.
 
 ljos_test_boot::harness!();
+
+#[path = "common/git.rs"]
+mod isolated_git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn git_repo(at: &Path) {
     std::fs::create_dir_all(at).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .args(["init", "-q"])
         .current_dir(at)
         .output()
@@ -52,6 +51,7 @@ fn onboard(product: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(product)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -183,6 +183,7 @@ impl Seat {
             .args(["note", "proj-aaaa", "The parser kept the hyphen."])
             .current_dir(from)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env(
                 "PATH",
                 format!(
@@ -240,15 +241,10 @@ fn a_file_does_not_commit_into_the_product_when_vissue_root_is_unset() {
     )]
     std::fs::write(product.join("README"), "a product\n").unwrap();
     let git = |args: &[&str]| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = Command::new("git")
+        let out = isolated_git::command()
             .args(args)
             .current_dir(&product)
             .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
@@ -291,6 +287,7 @@ fn a_file_does_not_commit_into_the_product_when_vissue_root_is_unset() {
         .args(["file", "-p", "app", "crash on start"])
         .current_dir(&product)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env(
             "PATH",
             format!(
@@ -336,11 +333,7 @@ fn a_file_does_not_commit_into_the_product_when_vissue_root_is_unset() {
 }
 
 fn git_stdout(at: &Path, args: &[&str]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .args(args)
         .current_dir(at)
         .output()

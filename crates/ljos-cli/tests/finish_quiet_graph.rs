@@ -7,6 +7,9 @@
 
 ljos_test_boot::harness!();
 
+#[path = "common/git.rs"]
+mod isolated_git;
+
 #[path = "common/seat_env.rs"]
 mod seat_env;
 
@@ -66,6 +69,7 @@ fn a_quiet_graph_finish_over_mcp_keeps_the_local_claim() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -215,6 +219,7 @@ fn a_quiet_graph_finish_with_outcome_keeps_the_local_claim() {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -352,11 +357,7 @@ fn write_board(tracker: &Path) {
 }
 
 fn git(cwd: &Path, args: &[&str]) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -485,7 +486,8 @@ fn seat_env(dir: &Path, tracker: &Path, home: &Path) -> Vec<(String, String)> {
 }
 
 fn apply_env(cmd: &mut Command, env: &[(String, String)]) {
-    cmd.env_clear();
+    cmd.env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -744,11 +746,7 @@ fn a_quiet_graph_finish_on_the_cli_returns_inside_the_call_budget() {
 }
 
 fn head_of(tracker: &Path) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "HEAD"])
@@ -1036,11 +1034,7 @@ fn rejected_stalled_tracker(dir: &Path) -> PathBuf {
 }
 
 fn assert_tracker_idle(tracker: &Path) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let git_dir = Command::new("git")
+    let git_dir = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["rev-parse", "--absolute-git-dir"])
@@ -1056,11 +1050,7 @@ fn assert_tracker_idle(tracker: &Path) {
         let path = git_dir.join(name);
         assert!(!path.exists(), "{name} still at {}", path.display());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let head = Command::new("git")
+    let head = isolated_git::command()
         .arg("-C")
         .arg(tracker)
         .args(["symbolic-ref", "--short", "HEAD"])
@@ -1363,6 +1353,7 @@ fn a_quiet_graph_finish_for_the_same_seat_hands_the_heading_back() {
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["finish", "demo-uqy6"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -1465,6 +1456,7 @@ fn quiet_cli_finish_pending(
     let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
         .args(["finish", "demo-uqy6"])
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", &path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))

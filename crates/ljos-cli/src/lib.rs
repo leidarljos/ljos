@@ -60835,6 +60835,39 @@ pub(crate) fn with_wall_bounded_issues_lock<R>(
     write()
 }
 
+/// [`with_wall_bounded_issues_lock`] for several files at once, locked in
+/// sorted order and each file once, as `vissue_core::store::with_issues_locks`
+/// takes them.
+pub(crate) fn with_wall_bounded_issues_locks<R>(
+    paths: &[&Path],
+    write: impl FnOnce() -> vissue_core::Result<R>,
+) -> vissue_core::Result<R> {
+    let Some(deadline) = wall_deadline() else {
+        return vissue_core::store::with_issues_locks(paths, write);
+    };
+    let mut ordered: Vec<&Path> = paths.to_vec();
+    ordered.sort();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut held = Vec::with_capacity(ordered.len());
+    for path in ordered {
+        let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if seen.contains(&identity) {
+            continue;
+        }
+        seen.push(identity);
+        let lock_path = issues_lock_path(path);
+        let Some(lock) = CommitLock::acquire_by(&lock_path, deadline) else {
+            return Err(anyhow::anyhow!(
+                "another tracker writer held {} past the active wall budget",
+                lock_path.display()
+            )
+            .into());
+        };
+        held.push(lock);
+    }
+    write()
+}
+
 /// `git log` subjects on the tracker that name a seat, optionally one seat.
 ///
 /// # Errors
@@ -61216,14 +61249,14 @@ fn commit_paths_now(dir: &Path, paths: &[&str], message: &str) -> PathCommit {
     if staged.is_empty() {
         return PathCommit::AlreadyIn;
     }
-    let git = |head: &[&str]| {
+    let git_on = |head: &[&str], part: &[&str]| {
         let mut cmd = git_cmd();
         cmd.arg("-C")
             .arg(dir)
             .args(["-c", "gc.auto=0"])
             .args(head)
             .arg("--")
-            .args(&staged)
+            .args(part)
             .stdin(std::process::Stdio::null());
         // An inherited `GIT_DIR` overrides `-C` (git's GIT_DIR). Drop it,
         // then put back a checkout this thread named on the command. A
@@ -61234,14 +61267,41 @@ fn commit_paths_now(dir: &Path, paths: &[&str], message: &str) -> PathCommit {
         seat_git_child(&mut cmd)?;
         bounded_output(&mut cmd)
     };
+    let staged_refs: Vec<&str> = staged.iter().map(String::as_str).collect();
+    let git = |head: &[&str]| git_on(head, &staged_refs);
     // `Err` is a busy index, with what git said.
     let attempt = || -> Result<PathCommit, String> {
-        let added = match git(&["add"]) {
-            Ok(out) => out,
-            Err(e) => return Ok(PathCommit::Refused(format!("git: {e}"))),
+        // A plain add exits 1 for a tracked file whose directory an ignore
+        // rule names, after staging it. `add -u` stages tracked files and
+        // reads no ignore rule.
+        let tracked: Vec<String> = match git(&["ls-files", "-z"]) {
+            Ok(out) if out.status.success() => out
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect(),
+            _ => Vec::new(),
         };
-        if !added.status.success() {
-            return refused_or_busy(dir, &added);
+        let (known, new): (Vec<&str>, Vec<&str>) = staged_refs
+            .iter()
+            .copied()
+            .partition(|path| tracked.iter().any(|name| name == *path));
+        let mut adds: Vec<(&[&str], &[&str])> = Vec::new();
+        if !known.is_empty() {
+            adds.push((&["add", "-u"], &known));
+        }
+        if !new.is_empty() || known.is_empty() {
+            adds.push((&["add"], &new));
+        }
+        for (head, part) in adds {
+            let added = match git_on(head, part) {
+                Ok(out) => out,
+                Err(e) => return Ok(PathCommit::Refused(format!("git: {e}"))),
+            };
+            if !added.status.success() {
+                return refused_or_busy(dir, &added);
+            }
         }
         if git(&["diff", "--cached", "--quiet"]).is_ok_and(|o| o.status.success()) {
             return Ok(PathCommit::AlreadyIn);
@@ -67013,9 +67073,11 @@ fn split_board(
 }
 
 /// [`persist_tracker_paths`] for several writes to the one file at
-/// `path`, in one commit. `others` are files among `also` whose writes
-/// are stamped with `path`'s: after the checkout lock is held and before
-/// any issues lock, and only once nothing refuses the commit.
+/// `path`, in one commit. `others` are the first files of `also`, in the
+/// same order, whose writes get their logbook lines with `path`'s: while
+/// the checkout lock is held, each line under its file's issues lock taken
+/// inside it, and only once nothing refuses the commit. A file the
+/// checkout ignores, `path` included, is not committed, so it gets no line.
 ///
 /// A board past [`tracker_split_bytes`] is split first. On a split board
 /// each write commits the issue's own file instead of `issues.org`.
@@ -67562,65 +67624,66 @@ fn persist_one_tracker_file(
             clean_args.extend(specs.iter().map(String::as_str));
             matches!(git(&clean_args), Ok(o) if o.status.success() && !o.stdout.is_empty())
         });
-    stamp_write_seats(path, writes);
+    // The commit takes exactly the files `git add` takes: a tracked file,
+    // even under an ignored directory, and an untracked one no rule
+    // ignores once `!` negations are read. `check-ignore -q` without `-v`
+    // is that answer; `-v` exits 0 on a matching negation too.
     let mut live: Vec<&str> = Vec::new();
     let mut ignored_note = String::new();
-    if also.is_empty() {
-        live.push(specs[0].as_str());
-    } else {
-        for spec in &specs {
-            match git(&["check-ignore", "-v", "--", spec]) {
-                Ok(ignored) if ignored.status.success() => {
-                    ignored_note.push_str(&format!(
-                        "tracker git: {spec} is ignored ({}), so the write stays in this worktree\n",
-                        first_line(&ignored.stdout)
-                    ));
-                }
-                _ => live.push(spec.as_str()),
+    for spec in &specs {
+        match git(&["check-ignore", "-q", "--", spec]) {
+            Ok(ignored) if ignored.status.success() => {
+                let rule = git(&["check-ignore", "-v", "--", spec])
+                    .map(|why| first_line(&why.stdout))
+                    .unwrap_or_default();
+                let name = if also.is_empty() {
+                    path.display().to_string()
+                } else {
+                    spec.clone()
+                };
+                ignored_note.push_str(&format!(
+                    "tracker git: {name} is ignored ({rule}), so the write stays in this worktree\n"
+                ));
             }
+            _ => live.push(spec.as_str()),
         }
-        if live.is_empty() {
-            return if ignored_note.is_empty() {
-                "tracker git: nothing to commit\n".into()
-            } else {
-                ignored_note
-            };
+    }
+    let nothing = |note: String| {
+        if note.is_empty() {
+            "tracker git: nothing to commit\n".to_string()
+        } else {
+            note
         }
+    };
+    // A live file is stamped even when HEAD already holds the body, so the
+    // seat line is the change that commits. An ignored file gets no line.
+    if live.iter().any(|spec| *spec == specs[0].as_str()) {
+        stamp_write_seats(path, writes);
+    }
+    if live.is_empty() {
+        return nothing(ignored_note);
     }
     let mut status_args = vec!["status", "--porcelain", "--"];
     status_args.extend(live.iter().copied());
     let seat = tracker_seat();
     match git(&status_args) {
-        Ok(o) if o.status.success() && o.stdout.is_empty() => {
-            // An ignored file has an empty status, the same shape as a
-            // clean tracked file. The ignore rule is what keeps the write
-            // on this machine. A clean file does not take another seat's
-            // deferred paths with it; those wait for the write that named
-            // them, or for a flush that names no path.
-            if also.is_empty() {
-                match git(&["check-ignore", "-v", "--", live[0]]) {
-                    Ok(ignored) if ignored.status.success() => {
-                        return format!(
-                            "tracker git: {} is ignored ({}), so the write stays in this worktree\n",
-                            path.display(),
-                            first_line(&ignored.stdout)
-                        );
-                    }
-                    _ => return "tracker git: nothing to commit\n".into(),
-                }
-            } else if ignored_note.is_empty() {
-                return "tracker git: nothing to commit\n".into();
-            } else {
-                return ignored_note;
-            }
-        }
+        // A clean file does not take another seat's deferred paths with
+        // it; those wait for the write that named them, or for a flush
+        // that names no path.
+        Ok(o) if o.status.success() && o.stdout.is_empty() => return nothing(ignored_note),
         Ok(o) if o.status.success() => {}
         Ok(o) => return format!("tracker git: {}\n", tracker_git_said(dir, &o)),
         Err(e) => return format!("tracker git: {e}\n"),
     }
-    for (other, list) in others {
+    let rest = others
+        .iter()
+        .map(|(other, list)| (other.as_path(), list.as_slice()));
+    for ((file, list), spec) in std::iter::once((path, writes)).chain(rest).zip(&specs) {
+        if file == path || !live.contains(&spec.as_str()) {
+            continue;
+        }
         for (issue, verb) in list {
-            stamp_seat_logbook(other, issue, verb, &seat);
+            stamp_seat_logbook(file, issue, verb, &seat);
         }
     }
     let named: Vec<String> = writes
@@ -75493,19 +75556,77 @@ pub(crate) fn strip_guard_bin(cmd: &mut std::process::Command) {
     }
 }
 
+/// The ceilings this process inherited, plus the build tree ljos runs
+/// from: the cargo target directory above the executable, as
+/// [`build_target`] finds it, and the `crates/target` beside it. A
+/// directory there whose `.git` is missing is not a repository, so git
+/// does not walk up into the checkout that built ljos. An installed ljos
+/// has no target directory above it and adds none.
+pub(crate) fn git_ceilings() -> std::ffi::OsString {
+    static BUILD: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let build = BUILD.get_or_init(|| {
+        let Some(exe) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::canonicalize(exe).ok())
+        else {
+            return Vec::new();
+        };
+        let named = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let Some(target) = build_target(&exe, named) else {
+            return Vec::new();
+        };
+        let mut found = vec![target.clone()];
+        if let Some(checkout) = target.parent() {
+            let crates = checkout.join("crates/target");
+            found.push(std::fs::canonicalize(&crates).unwrap_or(crates));
+        }
+        found
+    });
+    let mut roots: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    for root in build {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    std::env::join_paths(&roots).unwrap_or_default()
+}
+
+/// The cargo target directory `exe` was built into: `named` (the
+/// `CARGO_TARGET_DIR` cargo was given) when `exe` sits under it, else the
+/// nearest ancestor cargo marked with `CACHEDIR.TAG` or
+/// `.rustc_info.json`. A target directory may have any name, so the name
+/// `target` alone proves nothing. `None` outside any target directory.
+pub(crate) fn build_target(exe: &Path, named: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(named) = named.filter(|dir| dir.is_absolute()) {
+        let named = std::fs::canonicalize(&named).unwrap_or(named);
+        if exe.starts_with(&named) {
+            return Some(named);
+        }
+    }
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("CACHEDIR.TAG").is_file() || dir.join(".rustc_info.json").is_file())
+        .map(Path::to_path_buf)
+}
+
 /// A git child with the guard directory off its search list, which never
 /// waits on a terminal for a credential.
 ///
-/// `core.fsmonitor` and `maintenance.auto` are off, and stdin is closed.
-/// On macOS the fsmonitor daemon keeps the child's pipe open after git
-/// has finished, so a commit or rev-parse never returns. A later `-c`
-/// still wins.
+/// `GIT_CEILING_DIRECTORIES` includes [`git_ceilings`], so a directory
+/// under the build tree whose `.git` is missing does not walk into the
+/// checkout. `core.fsmonitor` and `maintenance.auto` are off, and stdin
+/// is closed. On macOS the fsmonitor daemon keeps the child's pipe open
+/// after git has finished, so a commit or rev-parse never returns. A
+/// later `-c` still wins.
 pub(crate) fn git_cmd() -> std::process::Command {
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
     let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_CEILING_DIRECTORIES", git_ceilings());
     cmd.args(git_args::for_a_mapped_owner());
     cmd.args(["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"]);
     strip_guard_bin(&mut cmd);
@@ -75527,6 +75648,10 @@ mod git_cmd_flags {
         };
         assert!(has("core.fsmonitor=false"), "{args:?}");
         assert!(has("maintenance.auto=false"), "{args:?}");
+        let ceiling = cmd
+            .get_envs()
+            .any(|(key, value)| key == "GIT_CEILING_DIRECTORIES" && value.is_some());
+        assert!(ceiling, "git_cmd sets the checkout ceiling");
     }
 }
 
@@ -76219,6 +76344,7 @@ mod tests {
                 reason = "starts a program outside git hook code"
             )]
             let mut git = std::process::Command::new(dir.path().join(places[0]).join("git"));
+            git.env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling());
             git.args(["push", "--force"])
                 .env("PATH", path.unwrap())
                 .env("LJOS_GUARD", "on")
@@ -76397,6 +76523,7 @@ mod tests {
             .args(["-f", "dummy"])
             .current_dir(dir.path())
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("HOME", &pw)
             .env("TMPDIR", &pw)
             .env(
@@ -76513,6 +76640,89 @@ mod tests {
             "{}",
             real.display()
         );
+    }
+
+    /// A git ljos starts in a directory under the checkout's
+    /// `crates/target` that has no `.git` finds no repository, so a
+    /// `git config --local` there cannot rewrite the checkout's `[user]`.
+    #[test]
+    fn a_git_under_crates_target_cannot_rewrite_the_checkout_user() {
+        let _g = env_guard();
+        struct PutBack(std::path::PathBuf, Vec<u8>, std::path::PathBuf);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                if std::fs::read(&self.0).ok().as_ref() != Some(&self.1) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "puts the checkout's own config back byte for byte"
+                    )]
+                    let _ = std::fs::write(&self.0, &self.1);
+                }
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let checkout = ljos_test_boot::checkout();
+        let config = checkout.join(".git/config");
+        let Ok(before) = std::fs::read(&config) else {
+            crate::say!("skip: {} is not a git checkout", checkout.display());
+            return;
+        };
+        let probe = ljos_test_boot::fresh_dir(&ljos_test_boot::checkout_seats(), "ljos-user-probe");
+        let put_back = PutBack(config, before, probe.clone());
+        let out = crate::git_at(&probe)
+            .args(["config", "--local", "user.name", "ljos-probe"])
+            .output()
+            .unwrap();
+        let after = std::fs::read(&put_back.0).unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&after),
+            String::from_utf8_lossy(&put_back.1),
+            "git config in {} rewrote the checkout config: {out:?}",
+            probe.display()
+        );
+        assert!(!out.status.success(), "{out:?}");
+    }
+
+    /// The build tree's ceiling is the directory cargo marked as its
+    /// target, whatever it is called, and a directory named `target`
+    /// that cargo did not mark is not one.
+    #[test]
+    fn the_build_target_is_the_directory_cargo_marked_not_its_name() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe_at = |rel: &str| {
+            let exe = root.join(rel);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            crate::write_file(&exe, "").unwrap();
+            exe
+        };
+        let out = root.join("out");
+        let deps = exe_at("out/debug/deps/ljos-0123");
+        let nested = exe_at("out/debug/build/target/ljos");
+        crate::write_file(
+            out.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert_eq!(crate::build_target(&deps, None), Some(out.clone()));
+        assert_eq!(crate::build_target(&nested, None), Some(out.clone()));
+        let named = root.join("named");
+        let release = exe_at("named/release/ljos");
+        assert_eq!(
+            crate::build_target(&release, Some(named.clone())),
+            Some(named)
+        );
+        // A temp root may itself sit in a marked build tree; nothing under
+        // `root` is a target directory here.
+        let inside = |exe: &Path| crate::build_target(exe, None).filter(|t| t.starts_with(&root));
+        assert_eq!(inside(&release), None);
+        assert_eq!(
+            crate::build_target(&deps, Some(root.join("named"))),
+            Some(out)
+        );
+        let unmarked = exe_at("target/bin/ljos");
+        assert_eq!(inside(&unmarked), None);
     }
 
     /// A temp home or LJOS_OFF runs the real binary. A temp working
@@ -76692,11 +76902,7 @@ mod tests {
         // A parallel test may set GIT_DIR on this process. These git
         // commands have to see this checkout, not that one.
         fn plain(&self, args: &[&str]) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = std::process::Command::new(&self.real_git)
+            let out = ljos_test_boot::git_at(&self.real_git)
                 .arg("-C")
                 .arg(self.repo())
                 .args(args)
@@ -76719,11 +76925,7 @@ mod tests {
         /// exit 0 and said the `git-force-push` line once.
         fn runs_with_the_line(&self, args: &[&str]) {
             let root = self.root.path();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = std::process::Command::new(root.join("guard-bin/git"))
+            let out = ljos_test_boot::git_at(root.join("guard-bin/git"))
                 .args(args)
                 .current_dir(self.repo())
                 .env("HOME", root.join("home"))
@@ -80090,11 +80292,7 @@ mod tests {
         let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "starts a program outside git hook code"
-        )]
-        let out = std::process::Command::new("git")
+        let out = ljos_test_boot::git()
             .args(["init", "-q", "-b", "main"])
             .current_dir(repo)
             .output()
@@ -88448,11 +88646,7 @@ mod tests {
         let repo = away.path().join("leidarljos");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = std::process::Command::new("git")
+            let out = ljos_test_boot::git()
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -88521,11 +88715,7 @@ mod tests {
         let repo = away.path().join("obchk");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "starts a program outside git hook code"
-            )]
-            let out = std::process::Command::new("git")
+            let out = ljos_test_boot::git()
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -101168,6 +101358,7 @@ Body.\n",
                     env.display()
                 ))
                 .env_clear()
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .output()
                 .unwrap();
@@ -101188,6 +101379,7 @@ Body.\n",
                     env.display()
                 ))
                 .env_clear()
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .output()
                 .unwrap();
@@ -126050,6 +126242,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -126228,6 +126421,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let checked = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["check", bag.to_str().unwrap()])
             .output()
             .unwrap_or_else(|e| panic!("deedar check: {e}"));
@@ -126325,6 +126519,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -126426,6 +126621,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let exported = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["export", "--into", side.to_str().unwrap(), &base_id])
             .output()
             .unwrap_or_else(|e| panic!("deedar export: {e}"));
@@ -126440,6 +126636,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported_base = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["import", "--allow-unsigned-head", side.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -126511,6 +126708,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["import", "--allow-unsigned-head", bag.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -126541,6 +126739,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let current = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["current", &id1])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", "off")
@@ -126637,6 +126836,7 @@ lesson, due yesterday, seat ada
                 reason = "starts a program outside git hook code"
             )]
             let out = std::process::Command::new("deedar")
+                .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
                 .args(args)
                 .output()
                 .unwrap_or_else(|e| panic!("deedar {args:?}: {e}"));
@@ -126748,6 +126948,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let opened = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["host"])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -126766,6 +126967,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported_base = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["import", side.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -126868,6 +127070,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let imported = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["import", bag.to_str().unwrap()])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())
@@ -126899,6 +127102,7 @@ lesson, due yesterday, seat ada
             reason = "starts a program outside git hook code"
         )]
         let current = std::process::Command::new("deedar")
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .args(["current", &id1])
             .env("DEEDAR_URL", &recv_url)
             .env("DEEDAR_HOST_SIGNING_KEY", key_s.as_str())

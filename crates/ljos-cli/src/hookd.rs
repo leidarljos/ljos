@@ -529,6 +529,7 @@ fn start_server(dir: &Path) -> Option<std::fs::File> {
     cmd.arg("hookd")
         .current_dir(crate::child_work_dir())
         .env_clear()
+        .env("GIT_CEILING_DIRECTORIES", crate::git_ceilings())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

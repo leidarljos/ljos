@@ -104,7 +104,24 @@ impl Drop for TempFile {
 /// The directory cannot be made, the temporary cannot be written or
 /// synced, or the rename fails. The temporary is gone in every case.
 pub(crate) fn replace_file(path: &Path, body: &str) -> std::io::Result<()> {
-    replace_file_with(path, body, |_| Ok(()))
+    replace_bytes(path, body.as_bytes())
+}
+
+/// Replace `path` with `bytes`, whole, through the same temporary as
+/// [`replace_file`]. A roll back writes the bytes it read, including
+/// bytes that are not UTF-8.
+///
+/// # Errors
+///
+/// The directory cannot be made, the temporary cannot be written or
+/// synced, or the rename fails. The temporary is gone in every case.
+pub(crate) fn replace_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (tmp, mut file) = TempFile::beside(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    let published = tmp.publish(path);
+    let _ = file.unlock();
+    published
 }
 
 /// [`replace_file`] with `before_rename` run on the synced temporary, so a

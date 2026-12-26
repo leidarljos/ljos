@@ -107,6 +107,7 @@ impl World {
             .args(args)
             .current_dir(&self.root)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("PATH", &self.path)
             .env("HOME", self.home.path())
             .env("TMPDIR", self.home.path().join("tmp"))
@@ -239,11 +240,7 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 fn git_init(root: &Path) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starts a program outside git hook code"
-    )]
-    let out = Command::new("git")
+    let out = ljos_test_boot::git()
         .args(["init", "-q"])
         .current_dir(root)
         .env("GIT_AUTHOR_NAME", "Rohit Goswami")

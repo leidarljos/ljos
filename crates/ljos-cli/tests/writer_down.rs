@@ -163,6 +163,7 @@ fn spawn_decoy(bin: &Path, home: &Path, root: &Path) -> Decoy {
         .arg(&port_file)
         .arg("daemon")
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
@@ -260,6 +261,7 @@ impl Writer {
         let child = Command::new(bin)
             .arg(&port_file)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::null())
@@ -310,6 +312,7 @@ fn ljos(seat: &Seat, path: &str, state: &Path, port: u16, args: &[&str]) -> Comm
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos"));
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", seat.home())
         .env("PATH", path)
         .env("USER", "ada")
@@ -468,6 +471,7 @@ fn walk_commands(seat: &Seat, case: &Case, dead: u16) {
         .arg("-c")
         .arg(&script)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", seat.home())
         .env("PATH", &case.path)
         .env("USER", "ada")
@@ -557,6 +561,7 @@ fn walk_mcp(seat: &Seat, case: &Case, dead: u16) {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", seat.home())
         .env("PATH", &case.path)
         .env("USER", "ada")
@@ -719,6 +724,7 @@ fn walk_mcp(seat: &Seat, case: &Case, dead: u16) {
     )]
     let mut child = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", seat.home())
         .env("PATH", &case.path)
         .env("USER", "ada")

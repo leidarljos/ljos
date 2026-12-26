@@ -20,6 +20,7 @@ fn run(root: &Path, home: &Path, pack: &str, args: &[&str]) -> std::process::Out
         .args(args)
         .current_dir(root)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
@@ -312,6 +313,7 @@ fn two_pulls_at_once_keep_one_copy_of_each_text() {
             .args(args)
             .current_dir(&root)
             .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
             .env("HOME", home.path())
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
@@ -558,6 +560,7 @@ fn a_down_writer_quotes_the_pull_command_sh_reads_back() {
             "for word in {command}; do printf '%s\\n' \"$word\"; done"
         ))
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .output()
         .expect("sh");
     assert!(
@@ -677,6 +680,7 @@ fn run_share(
     cmd.args(args)
         .current_dir(root)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8")

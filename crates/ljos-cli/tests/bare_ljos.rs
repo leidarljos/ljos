@@ -30,6 +30,7 @@ fn run_in(cwd: Option<&Path>, root: &Path, args: &[&str], extra: &[(&str, &str)]
     }
     cmd.args(args)
         .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
