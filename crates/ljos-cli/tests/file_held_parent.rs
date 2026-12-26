@@ -1,7 +1,7 @@
 //! `ljos file` with no `--parent` says where the ticket went.
 //! A hold is the parent, and stderr names it. With no hold and no `-p`,
-//! the project is the `prefix=` line of `vissue identity`. With no prefix
-//! either, the ticket goes in Software. Nothing is asked.
+//! the `prefix=` line of `vissue identity` is not a project: the command
+//! exits 1 and names `-p NAME`. Nothing is asked.
 
 ljos_test_boot::harness!();
 use std::process::Command;
@@ -1259,4 +1259,31 @@ fn file_help_names_the_unnamed_project_source_line() {
         flat.contains("A `-p` that you typed prints no such line."),
         "{text}"
     );
+}
+
+/// `ljos sitting --plan` names a hold the tracker lacks as gone and files
+/// the plan at the top of its project. It does not also say to switch to
+/// that hold.
+#[test]
+fn a_plan_names_a_gone_hold_and_not_a_switch_to_it() {
+    let seat = Seat::new("'vissue test'");
+    let checkout = scratch(&seat);
+    let root = plant_case(&seat, "seatproj");
+    seat.hold("seatproj-gone");
+    let root = root.to_str().unwrap();
+    let out = seat.ljos(
+        &checkout,
+        &["sitting", "--plan", "Ship it", "-p", "seatproj", "--", "one"],
+        &[("VISSUE_ROOT", root)],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("held issue seatproj-gone is gone; filed at the top of seatproj"),
+        "{text}"
+    );
+    assert!(!text.contains("still names seatproj-gone"), "{text}");
 }
