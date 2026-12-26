@@ -3675,7 +3675,7 @@ to return only tickets nobody holds.",
             Some(serde_json::Value::String(text)) => Some(text.as_str()),
             Some(_) => Some("set"),
         };
-        let _request = ljos_cli::vote_request(ljos_cli::VoteFields {
+        let request = ljos_cli::vote_request(ljos_cli::VoteFields {
             choice: args.choice.as_deref(),
             confidence: args.confidence,
             used: args
@@ -3768,7 +3768,7 @@ to return only tickets nobody holds.",
                 Ok(said)
             }
             None if args.jev => {
-                let Some(name) = args.as_persona.as_deref() else {
+                let ljos_cli::VoteRequest::Jev { as_persona: name } = request else {
                     return Err(refused(anyhow::anyhow!(
                         "jev: pass as, the persona this ballot is for; the drawer stores judge:MODEL"
                     )));

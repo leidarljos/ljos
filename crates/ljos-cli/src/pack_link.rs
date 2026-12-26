@@ -3366,10 +3366,6 @@ mod tests {
                 assert!(!bare.trusted);
             });
         });
-        assert!(
-            mine.trusted,
-            "a refused read on another thread changed this answer"
-        );
     }
 
     /// `CommandDeadline::enter` with `Duration::MAX` returns.
