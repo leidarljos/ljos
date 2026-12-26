@@ -528,3 +528,77 @@ fn takeover_of_own_claim_and_missing_ticket_through_cli_and_mcp() {
         "{mcp_missing}"
     );
 }
+
+#[test]
+fn a_quiet_peer_requires_explicit_takeover_on_the_calling_connection() {
+    let world = World::new(&[("demo-tk12", Some(("bob@aaaaaaaaaa", STALE)))]);
+    let before = world.org();
+    let refused = world.bob_mcp(
+        "ljos_claim",
+        serde_json::json!({"seat": "bob", "node": "demo-tk12"}),
+    );
+    let text = refused.to_string();
+    assert!(text.contains("label claim-conflict"), "{text}");
+    assert!(text.contains("The holder looks stale"), "{text}");
+    assert!(
+        text.contains("ljos_claim") && text.contains("takeover=true"),
+        "{text}"
+    );
+    assert_eq!(world.org(), before);
+
+    let taken = world.bob_mcp(
+        "ljos_claim",
+        serde_json::json!({"seat": "bob", "node": "demo-tk12", "takeover": true}),
+    );
+    assert_ne!(taken["result"]["isError"], true, "{taken}");
+    let org = world.org();
+    assert!(!org.contains(":CLAIMED_BY: bob@aaaaaaaaaa"), "{org}");
+    assert!(
+        org.contains("took over from bob@aaaaaaaaaa (seat bob)"),
+        "{org}"
+    );
+}
+
+#[test]
+fn a_recent_peer_keeps_the_claim_even_on_explicit_takeover() {
+    let recent = "[2099-01-01 Thu 00:00]";
+    let world = World::new(&[("demo-tk13", Some(("bob@aaaaaaaaaa", recent)))]);
+    let before = world.org();
+    for takeover in [false, true] {
+        let refused = world.bob_mcp(
+            "ljos_claim",
+            serde_json::json!({"seat": "bob", "node": "demo-tk13", "takeover": takeover}),
+        );
+        let text = refused.to_string();
+        assert!(text.contains("label claim-conflict"), "{text}");
+        assert!(!text.contains("looks stale"), "{text}");
+        assert_eq!(world.org(), before);
+    }
+}
+
+#[test]
+fn a_live_record_rules_out_recovery_of_a_quiet_peer() {
+    let world = World::new(&[("demo-tk14", Some(("bob@aaaaaaaaaa", STALE)))]);
+    let mut running = sleeper();
+    world.hold_record(
+        "livealice",
+        running.id(),
+        &comm_of(running.id()),
+        "demo-tk14",
+    );
+    let before = world.org();
+    let results = [false, true].map(|takeover| {
+        world.bob_mcp(
+            "ljos_claim",
+            serde_json::json!({"seat": "bob", "node": "demo-tk14", "takeover": takeover}),
+        )
+    });
+    let _ = running.kill();
+    let _ = running.wait();
+    for refused in results {
+        let text = refused.to_string();
+        assert!(text.contains("label claim-conflict"), "{text}");
+        assert!(!text.contains("looks stale"), "{text}");
+    }
+    assert_eq!(world.org(), before);
+}
