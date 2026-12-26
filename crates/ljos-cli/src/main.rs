@@ -6668,6 +6668,11 @@ fn note_target(words: &[String]) -> Result<(String, String, bool)> {
     if rest.is_empty() && first.contains('\n') {
         bail!("{}", note_break_line(first));
     }
+    if !rest.is_empty() && first.trim().contains(char::is_whitespace) {
+        bail!(
+            "note: {first:?} is not a ticket id, so nothing was noted; run `ljos note ID TEXT`, or quote the whole note as one argument."
+        );
+    }
     if minted_issue_id(first) {
         return explicit_note(first, rest);
     }
@@ -15744,6 +15749,20 @@ mod usage_hint {
         assert_eq!(
             flag_sentence("-1", &release_line),
             bad_value_line("--older-than", &release_line)
+        );
+    }
+
+    #[test]
+    fn a_sentence_is_not_a_ticket_id() {
+        let err = super::note_target(&[
+            "the claim path rereads the file".into(),
+            "more words".into(),
+        ])
+        .unwrap_err();
+        let shown = format!("{err}");
+        assert!(
+            shown.contains("\"the claim path rereads the file\" is not a ticket id"),
+            "{shown}"
         );
     }
 }
