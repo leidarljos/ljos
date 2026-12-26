@@ -16046,8 +16046,34 @@ pub fn resolve_held_parent(id: &str) -> Result<Option<String>> {
     match ticket_refusal(id) {
         Some(msg) if msg.contains("not found") => Ok(None),
         Some(msg) => bail!("{msg}"),
+        None if sealed_dir_for(id).is_none() && tracker_has_no_boards() => Ok(None),
         None => Ok(Some(id.to_string())),
     }
+}
+
+/// Whether every tracker the root routes to can be listed and has no
+/// `issues.org`, so no id is one of its tickets. A root with neither a
+/// `vissue.toml` nor a prefix directory is not a tracker, and one that
+/// cannot be resolved or listed is not empty.
+fn tracker_has_no_boards() -> bool {
+    let Ok(layout) = vissue_core::Layout::resolve(None, None) else {
+        return false;
+    };
+    if !layout.root().join("vissue.toml").is_file() && !layout.projects_dir().is_dir() {
+        return false;
+    }
+    let layouts = vissue_core::Router::load(layout.clone())
+        .map(|router| {
+            router
+                .unique_layouts()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|_| vec![layout]);
+    layouts.iter().all(|layout| {
+        vissue_core::store::list_projects(layout).is_ok_and(|projects| projects.is_empty())
+    })
 }
 
 /// Drop hold records whose issue line is `issue`.
