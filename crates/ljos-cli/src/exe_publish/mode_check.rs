@@ -49,7 +49,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/ljos-cli/src/book_queue.rs",
-        "run_batch",
+        "batch_command",
         1,
         "runs the queued executable",
     ),
