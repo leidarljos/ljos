@@ -3359,6 +3359,24 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
             break;
         }
     }
+    // A runner can start calls for several conversations. Its own id
+    // cannot settle a disagreement with the command it started. A live
+    // shell or Git still supplies the stamp. When Bash replaces itself,
+    // its final program marker identifies the cleaned shell environment.
+    if best_shell.is_none() && start == 0 && !start_is_git {
+        if let (Some(parent), Some(here)) = (&mut best_any, self_raw.as_deref()) {
+            let before = parent.len();
+            parent.retain(|(key, value)| {
+                !runner_session_var(key, value)
+                    || !here
+                        .iter()
+                        .any(|(k, v)| k == key && v.trim() != value.trim())
+            });
+            if parent.len() != before && self_has_id && shell_execed_self(here) {
+                best_any.clone_from(&self_clean);
+            }
+        }
+    }
     let mut outermost = best_shell.or(best_any);
     if chain
         .get(stop)

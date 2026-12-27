@@ -2112,6 +2112,35 @@ impl Box_ {
     }
 }
 
+/// A shared process starts a fresh shell for each call. Bash can hand
+/// that shell's process to the last command. Either way the call names
+/// its own holder. Without a shell stamp a conflict rules the parent out.
+#[test]
+fn a_one_shot_call_does_not_take_its_runners_conversation() {
+    let home = Box_::new();
+    let key = "RUNNER_CONVERSATION_ID";
+    for conv in [CONV_X, CONV_Z, "sand-subagent-0001cccc"] {
+        let ask = |line: &str| {
+            home.bash_runner(
+                "runner",
+                &[],
+                &[(key, CONV_X)],
+                &[(vec![(key, conv)], line)],
+            )
+        };
+        for line in ["\"$LJOS\" seat", "\"$LJOS\" seat; exit $?"] {
+            let said = ask(line);
+            assert!(said.contains("EXIT 0"), "{line}:\n{said}");
+            speaks_for(conv, &said, line);
+        }
+        if conv != CONV_X {
+            let said = ask("exec \"$LJOS\" seat");
+            assert!(said.contains("EXIT 0"), "{said}");
+            assert_ne!(seat_holder(&said), holder(CONV_X), "{said}");
+        }
+    }
+}
+
 /// A commit that ran, got no line from the gate, and speaks for `conv`.
 fn commit_of(conv: &str, said: &str, line: &str) {
     assert!(said.contains("EXIT 0"), "`{line}` did not run:\n{said}");
