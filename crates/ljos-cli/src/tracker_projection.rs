@@ -155,6 +155,7 @@ mirror = "mirror.org"
 
     #[test]
     fn both_readers_prefer_the_tracker_then_every_mirror_then_pending_work() {
+        let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let router = board(root);
@@ -207,6 +208,7 @@ mirror = "mirror.org"
 
     #[test]
     fn examples_receipts_and_body_mentions_are_not_issue_ids() {
+        let _env_read = crate::test_env_read_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let router = board(root);
