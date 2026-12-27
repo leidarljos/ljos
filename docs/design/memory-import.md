@@ -10,6 +10,19 @@ The file is not sent anywhere.
 this seat.
 `ljos memory imports` lists the slots.
 
+A kept draft holds the original text of a note or a failed write.
+When a tracker has `.ljos/sync.toml`, new drafts and attempts stay in
+the local state directory under `ljos/drafts/<sha256>/`.
+The digest names the canonical path of this tracker.
+Each checkout has its own drafts, even when two checkouts share a seat
+and a scope.
+Keep the state directory outside the tracker.
+
+Search and recall still read records from `.ljos/memory/kept/`.
+A local retirement mark hides the old copy from search and leaves the
+tracker file intact.
+Import slots keep their usual paths.
+
 The tracker path is `<tracker>/.ljos/memory/imports/<seat>/<sha256>/`.
 `manifest.json` records the format, the two seats, both times, and the
 input digest.
