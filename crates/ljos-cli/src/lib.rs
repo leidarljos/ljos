@@ -22527,7 +22527,6 @@ fn harness_rows() -> Vec<Habitat> {
                         )
                     },
                 });
-                });
             } else if h.plugin.is_none() {
                 if let Some(cfg) = &h.config {
                     let path = expand(cfg);
