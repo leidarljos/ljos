@@ -15,19 +15,19 @@ cache="${XDG_CACHE_HOME:-${HOME}/.cache}/resvg-${version}"
 mkdir -p "${cache}"
 if [[ ! -x "${cache}/resvg" ]]; then
   tmp="$(mktemp)"
-  curl -fsSL --retry 5 -o "${tmp}" "${url}"
+  curl -fsSL --retry 5 --retry-max-time 90 --connect-timeout 15 --max-time 120 -o "${tmp}" "${url}"
   echo "${sha}  ${tmp}" | sha256sum -c -
   tar -C "${cache}" -xzf "${tmp}"
   rm -f "${tmp}"
 fi
 
 # Gelasio's metrics match Georgia, and the card asks for that family.
-# The runner does not ship Georgia. The pinned file stays unmodified;
-# a cache copy renames the family so resvg's match hits it.
+# The runner lacks Georgia. Rename the family on a copy in the cache
+# so the renderer can match it and the pinned file keeps its checksum.
 # Pin: Gelasio variable, google/fonts 90eb9d28b0fe86d0488a49b25cb219caea7f5222
-# https://github.com/google/fonts/raw/90eb9d28b0fe86d0488a49b25cb219caea7f5222/ofl/gelasio/Gelasio%5Bwght%5D.ttf
+# https://raw.githubusercontent.com/google/fonts/90eb9d28b0fe86d0488a49b25cb219caea7f5222/ofl/gelasio/Gelasio%5Bwght%5D.ttf
 # sha256 4daecea457258c9ebeb8bc99ed3fd24353618bfad3ea4b93fa0b5d0468fc04e4
-font_url="https://github.com/google/fonts/raw/90eb9d28b0fe86d0488a49b25cb219caea7f5222/ofl/gelasio/Gelasio%5Bwght%5D.ttf"
+font_url="https://raw.githubusercontent.com/google/fonts/90eb9d28b0fe86d0488a49b25cb219caea7f5222/ofl/gelasio/Gelasio%5Bwght%5D.ttf"
 font_sha="4daecea457258c9ebeb8bc99ed3fd24353618bfad3ea4b93fa0b5d0468fc04e4"
 font_cache="${XDG_CACHE_HOME:-${HOME}/.cache}/gelasio-${font_sha}"
 pinned="${font_cache}/Gelasio-wght.ttf"
@@ -35,7 +35,7 @@ renamed="${font_cache}/Georgia.ttf"
 mkdir -p "${font_cache}"
 if [[ ! -f "${pinned}" ]]; then
   tmp="$(mktemp)"
-  curl -fsSL --retry 5 -o "${tmp}" "${font_url}"
+  curl -fsSL --retry 5 --retry-max-time 90 --connect-timeout 15 --max-time 120 -o "${tmp}" "${font_url}"
   echo "${font_sha}  ${tmp}" | sha256sum -c -
   mv "${tmp}" "${pinned}"
 fi

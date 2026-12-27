@@ -567,7 +567,8 @@ fn lookup_ids() -> Vec<String> {
         "CODESPACE_NAME",
         "GITHUB_RUN_ID",
     ] {
-        if let Ok(value) = std::env::var(key) {
+        let own = std::env::var(key).ok();
+        if let Some(value) = own.and_then(|own| crate::call_line::id_under(key, own)) {
             push(value);
         }
     }

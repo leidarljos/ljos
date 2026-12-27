@@ -597,7 +597,7 @@ const WRAPPERS: &[&str] = &[
     "flock", "sudo", "doas", "xargs",
 ];
 
-fn is_shell(p: &Proc) -> bool {
+pub(crate) fn is_shell(p: &Proc) -> bool {
     SHELLS.contains(&p.comm.as_str())
 }
 
@@ -605,7 +605,7 @@ fn is_wrapper(p: &Proc) -> bool {
     WRAPPERS.contains(&p.comm.as_str())
 }
 
-fn is_harness(p: &Proc) -> bool {
+pub(crate) fn is_harness(p: &Proc) -> bool {
     crate::is_harness_process(p.pid, &p.comm)
 }
 
