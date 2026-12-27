@@ -266,6 +266,7 @@ pub mod tool_bound;
 pub mod tools;
 mod tracker_attach;
 pub mod tracker_place;
+mod tracker_projection;
 mod tracker_push;
 mod tracker_repair;
 pub mod tracker_sync;
@@ -50575,15 +50576,23 @@ fn tracker_show_in_process(id: &str) -> Result<Value> {
     if let Some(card) = issue_spot::find(id).and_then(|spot| spot.card()) {
         return Ok(card);
     }
-    if let Some(card) = READING.with(|r| r.borrow_mut().as_mut().map(|r| r.card(id))) {
+    let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
+    let router = vissue_core::Router::load(layout).map_err(anyhow::Error::from)?;
+    routed_card(&router, id)
+}
+
+fn routed_card(router: &vissue_core::Router, id: &str) -> Result<Value> {
+    if let Some(card) = READING.with(|r| r.borrow_mut().as_mut().map(|r| r.card(router, id))) {
         return card;
     }
-    let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
-    let found = vissue_core::Router::load(layout)
-        .map_err(anyhow::Error::from)?
-        .find_by_id(id)
-        .map_err(anyhow::Error::from)?;
-    vissue_core::agent::show_json(&found.layout, id).map_err(anyhow::Error::from)
+    match router.find_by_id(id) {
+        Ok(found) => vissue_core::agent::show_json(&found.layout, id).map_err(anyhow::Error::from),
+        Err(err @ vissue_core::Error::IssueNotFound { .. }) => {
+            tracker_projection::card(router.default_layout().root(), id)
+                .ok_or_else(|| anyhow::Error::from(err))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// The issue as the tracker crate reads it, or as `vissue show --json`
@@ -50707,9 +50716,7 @@ impl Drop for TrackerReading {
 
 impl ReadOnce {
     /// The card `vissue show --json` prints, from each layout parsed once.
-    fn card(&mut self, id: &str) -> Result<Value> {
-        let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
-        let router = vissue_core::Router::load(layout).map_err(anyhow::Error::from)?;
+    fn card(&mut self, router: &vissue_core::Router, id: &str) -> Result<Value> {
         let mut hits = Vec::new();
         for layout in router.unique_layouts() {
             let key = (layout.root().to_path_buf(), layout.prefix().to_string());
@@ -50733,7 +50740,8 @@ impl ReadOnce {
                     .map_err(anyhow::Error::from)?;
                 Ok(serde_json::to_value(detail)?)
             }
-            [] => bail!("{id} is not in the tracker"),
+            [] => tracker_projection::card(router.default_layout().root(), id)
+                .ok_or_else(|| anyhow::anyhow!("{id} is not in the tracker")),
             _ => bail!(
                 "issue {id} is in more than one tracker and VISSUE_ROOT must name one of them, so run `ljos ready`."
             ),
