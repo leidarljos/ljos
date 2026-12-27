@@ -122,6 +122,7 @@ mod bound_release;
 pub mod brief_rules;
 pub mod bulk_file;
 pub mod call_deadline;
+mod call_line;
 mod private_file;
 pub mod search_call;
 pub use search_call::SearchCall;
@@ -3358,6 +3359,39 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
             break;
         }
     }
+    // A shared runner can start calls for several conversations. A
+    // wrapper can also carry the stamp of a shell that is still there.
+    // Keep that stamp when the wrapper and its shell agree. A fresh
+    // one-shot shell has its own stamp or leaves the call unattributed.
+    if best_shell.is_none() && start == 0 && !start_is_git {
+        if let (Some(parent), Some(here)) = (&mut best_any, self_raw.as_deref()) {
+            let wrapper_shell = match active {
+                [(pid, name), (_, shell), ..]
+                    if is_shell(shell)
+                        && name != "node"
+                        && !is_harness_process(*pid, name)
+                        && !shell_execed_self(here) =>
+                {
+                    ancestor_envs[1].as_deref()
+                }
+                _ => None,
+            };
+            let before = parent.len();
+            parent.retain(|(key, value)| {
+                !runner_session_var(key, value)
+                    || !here
+                        .iter()
+                        .any(|(k, v)| k == key && v.trim() != value.trim())
+                    || wrapper_shell.is_some_and(|env| {
+                        env.iter()
+                            .any(|(k, v)| k == key && v.trim() == value.trim())
+                    })
+            });
+            if parent.len() != before && self_has_id && shell_execed_self(here) {
+                best_any.clone_from(&self_clean);
+            }
+        }
+    }
     let mut outermost = best_shell.or(best_any);
     if chain
         .get(stop)
@@ -3761,7 +3795,7 @@ fn sessions_for(bound: &CallConversation) -> Vec<(String, String)> {
 /// and the reader that looks for it agree on the same process.
 fn runner_stamp_env() -> Vec<(String, String)> {
     if runner_mark_set() {
-        stamp_env()
+        call_line::speaking_in(stamp_env())
     } else {
         Vec::new()
     }
@@ -3776,11 +3810,15 @@ pub(crate) fn env_vars() -> impl Iterator<Item = (String, String)> {
 }
 
 /// Every usable session variable in this process's own environment,
-/// sorted. A parent that did not pass the variable in does not count.
+/// sorted. A parent that did not pass the variable in does not count. The
+/// id is the one [`call_line`] has for the variable, when it says.
 pub(crate) fn own_stamped_sessions() -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = env_vars()
         .filter(|(k, v)| runner_session_var(k, v) && usable_session_id(v).is_some())
-        .map(|(k, v)| (k, v.trim().to_string()))
+        .filter_map(|(k, v)| {
+            let id = call_line::id_under(&k, v.trim().to_string())?;
+            Some((k, id))
+        })
         .collect();
     found.sort();
     found
@@ -5295,7 +5333,9 @@ pub(crate) fn mapped_box_seat() -> Option<String> {
 /// `seat`. The conversation id is the value that was not in the map.
 #[must_use]
 pub fn missing_seat_value() -> String {
-    named_var("CURSOR_CONVERSATION_ID")
+    let key = "CURSOR_CONVERSATION_ID";
+    named_var(key)
+        .and_then(|id| call_line::id_under(key, id))
         .or_else(|| resolve_conversation().map(|(id, _)| id))
         .unwrap_or_else(|| "unset".to_string())
 }
@@ -6079,9 +6119,10 @@ fn session_seat_name(family: &str, id: &str) -> String {
 
 /// A session id in this process's own environment. An ancestor is not
 /// read. A parent that did not pass the variable in does not name the
-/// seat. A variable this process inherited is its own.
+/// seat. A variable this process inherited is its own, and [`call_line`]
+/// may name another conversation in it, or none.
 fn own_session_id(key: &str) -> Option<String> {
-    let id = std::env::var(key).ok()?;
+    let id = call_line::id_under(key, std::env::var(key).ok()?)?;
     let id = id.trim();
     (usable_session_id(id).is_some() && !subagent_id(id)).then(|| id.to_string())
 }
@@ -34660,30 +34701,23 @@ fn command_segments_at(line: &str, depth: usize) -> Vec<String> {
     out
 }
 
-/// The words after the name of each `ljos` the shell runs for `line`, as
+/// The words of each command the shell runs for `line`, program first, as
 /// the process gets them: quotes resolved, assignments, wrappers and
 /// redirections off. Two runs of one line are two entries.
-pub(crate) fn ljos_invocations(line: &str) -> Vec<Vec<String>> {
+pub(crate) fn line_commands(line: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for sub in nested_lines(line, 0) {
         for raw in raw_segments(&sub) {
-            let words = shell_words(&strip_prefixes(&raw).join(" "));
-            let Some((name, rest)) = words.split_first() else {
-                continue;
-            };
-            if name.rsplit('/').next() != Some("ljos") {
-                continue;
-            }
             let mut argv = Vec::new();
             let mut skip = false;
-            for word in rest {
+            for word in shell_words(&strip_prefixes(&raw).join(" ")) {
                 if std::mem::take(&mut skip) {
                     continue;
                 }
                 if word == ">" || (!word.is_empty() && word.chars().all(|c| c == '<')) {
                     skip = true;
                 } else if !word.starts_with('<') {
-                    argv.push(word.clone());
+                    argv.push(word);
                 }
             }
             if !argv.is_empty() {
@@ -34692,6 +34726,15 @@ pub(crate) fn ljos_invocations(line: &str) -> Vec<Vec<String>> {
         }
     }
     out
+}
+
+/// The words after the name of each `ljos` in [`line_commands`].
+pub(crate) fn ljos_invocations(line: &str) -> Vec<Vec<String>> {
+    line_commands(line)
+        .into_iter()
+        .filter(|command| base_name(&command[0]) == "ljos" && command.len() > 1)
+        .map(|command| command[1..].to_vec())
+        .collect()
 }
 
 /// How deep [`nested_lines`] reads substitutions and scripts inside one
@@ -78265,8 +78308,38 @@ mod tests {
         }
         let root =
             exe_publish::open_dir_at_nofollow(rustix::fs::CWD, std::ffi::OsStr::new("/")).unwrap();
-        let err = runtime_dir_at(&root, std::ffi::OsStr::new("tmp"), uid, false).unwrap_err();
-        assert!(err.contains("another user owns"), "{err}");
+        let err = runtime_dir_at(&root, std::ffi::OsStr::new("."), uid, false).unwrap_err();
+        assert_eq!(err, "refusing a runtime directory another user owns");
+    }
+
+    #[test]
+    fn a_runtime_directory_must_not_be_a_link_to_an_owned_directory() {
+        let _env_read = crate::test_env_read_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let parent =
+            exe_publish::open_dir_at_nofollow(rustix::fs::CWD, tmp.path().as_os_str()).unwrap();
+        let owned = std::ffi::OsStr::new("owned");
+        let link = std::ffi::OsStr::new("link");
+        let uid = euid();
+        let (_, made) = runtime_dir_at(&parent, owned, uid, true).unwrap().unwrap();
+        assert!(made);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a directory outside git hook code"
+        )]
+        std::os::unix::fs::symlink(owned, tmp.path().join(link)).unwrap();
+        for make in [false, true] {
+            let err = runtime_dir_at(&parent, link, uid, make).unwrap_err();
+            assert!(
+                [libc::ELOOP, libc::ENOTDIR]
+                    .iter()
+                    .any(|&code| std::io::Error::from_raw_os_error(code).to_string() == err),
+                "{err}"
+            );
+        }
+        assert!(tmp.path().join(link).is_symlink());
+        let (_, made) = runtime_dir_at(&parent, owned, uid, false).unwrap().unwrap();
+        assert!(!made);
     }
 
     /// Two homes of one user are two runtime directories, so a hold one

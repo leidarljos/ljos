@@ -685,8 +685,39 @@ fn webhook_key(wake: &Wake) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
+/// The guard can consult a service. Only the waiting thread may start
+/// the command, so a reply that comes too late cannot start it.
+fn check_within(
+    started: Instant,
+    timeout: Duration,
+    check: impl FnOnce() -> Result<String> + Send + 'static,
+) -> Result<String> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let (tx, rx) = mpsc::sync_channel(0);
+    let worker = crate::tool_bound::worker(move || {
+        let _ = tx.send(check());
+    });
+    std::thread::Builder::new()
+        .name("wake-guard".into())
+        .spawn(worker)
+        .context("start the wake guard")?;
+    match rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(checked) => checked,
+        Err(RecvTimeoutError::Timeout) => {
+            bail!(
+                "stopped after {} ms waiting for the guard",
+                timeout.as_millis()
+            )
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!("the wake guard did not answer"),
+    }
+}
+
 fn run_command(command: &str, event: &Event, timeout: Duration) -> Result<String> {
-    let warned = warning(command)?;
+    let started = Instant::now();
+    let line = command.to_owned();
+    let warned = check_within(started, timeout, move || warning(&line))?;
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
@@ -733,8 +764,18 @@ fn run_command(command: &str, event: &Event, timeout: Duration) -> Result<String
             cmd.stdout(out).stderr(err);
         }
     }
-    let mut child = cmd.spawn().context("start the wake command")?;
-    let started = Instant::now();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let gate = crate::SpawnGate::on(&mut cmd).context("prepare the wake command")?;
+    let left = || timeout.saturating_sub(started.elapsed());
+    let mut child = match crate::spawn_within(cmd, &gate, left()) {
+        crate::Spawned::Started(child, _) => child,
+        crate::Spawned::Failed(err) => return Err(err).context("start the wake command"),
+        crate::Spawned::Late(_) => bail!("stopped after {} ms at spawn", timeout.as_millis()),
+    };
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
@@ -742,17 +783,16 @@ fn run_command(command: &str, event: &Event, timeout: Duration) -> Result<String
             }
             bail!("exited {status}{}", command_output(&path, logged_at));
         }
-        if started.elapsed() >= timeout {
-            // The child's own pid, which this process started.
-            let _ = child.kill();
-            let _ = child.wait();
+        if left().is_zero() {
+            // Stop the whole shell pipeline before giving up its leader.
+            crate::stop_captured(&mut child, cfg!(unix));
             bail!(
                 "stopped after {} ms{}",
                 timeout.as_millis(),
                 command_output(&path, logged_at)
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(left().min(Duration::from_millis(20)));
     }
 }
 
@@ -969,6 +1009,32 @@ mod tests {
         ] {
             assert!(check_webhook(url).is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn a_late_guard_answer_cannot_start_a_command() {
+        let _env_read = crate::test_env_read_lock();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let err = check_within(Instant::now(), Duration::from_millis(50), move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            finished.send(()).unwrap();
+            Ok(String::new())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "stopped after 50 ms waiting for the guard");
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn the_guard_refusal_reaches_the_waiter() {
+        let _env_read = crate::test_env_read_lock();
+        let err = check_within(Instant::now(), Duration::from_secs(5), || {
+            bail!("refused this command")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "refused this command");
     }
 
     #[test]

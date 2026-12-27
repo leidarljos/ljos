@@ -1,8 +1,9 @@
 //! A hook call is judged as the conversation its payload names. Many
 //! conversations of one user share one runtime directory and one
 //! `ljos hookd`, and the hook's own environment may name another of them
-//! or none. The sitting `ljos sitting` opened in a conversation's shell
-//! lets that conversation's history writes through, and no other's.
+//! or none. The ticket `ljos sitting` took in a conversation's shell is
+//! the one that conversation's calls count for, and no other's. The gate
+//! labels a push with it and refuses nothing.
 
 #![allow(
     clippy::disallowed_macros,
@@ -20,7 +21,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const ISSUE: &str = "proj-gate";
+const X_TICKET: &str = "proj-xxxx";
+const Y_TICKET: &str = "proj-yyyy";
+const Z_TICKET: &str = "proj-zzzz";
 const MERGE: &str = "git merge --ff-only FETCH_HEAD";
+const PUSH: &str = "git push origin develop";
 const CONV_X: &str = "0199a1b2-c3d4-4e5f-8a6b-00000000000x";
 const CONV_Y: &str = "0199a1b2-c3d4-4e5f-8a6b-00000000000y";
 const CONV_Z: &str = "0199a1b2-c3d4-4e5f-8a6b-00000000000z";
@@ -325,11 +330,38 @@ fn holder(conv: &str) -> String {
     format!("inky@{}", ljos_cli::session_tag(conv))
 }
 
-fn refused(said: &str, what: &str) {
+/// The gate has no line on `what`.
+fn no_gate_line(said: &str, what: &str) {
     assert!(
-        !said.contains("sitting-gate") || said.contains("settled consensus"),
-        "{what} was refused for lack of a sitting:\n{said}"
+        !said.contains("sitting-gate"),
+        "the gate has a line on {what}:\n{said}"
     );
+}
+
+/// The label on a push onto a protected branch names `ticket`, or says
+/// that the conversation sits on none.
+fn labelled_with(ticket: Option<&str>, said: &str, what: &str) {
+    let says = ticket.map_or("this conversation sits on none".into(), |ticket| {
+        format!("`ljos consensus {ticket} --no-file`")
+    });
+    assert!(
+        said.contains("sitting-gate") && said.contains(&says),
+        "the label on {what} does not say {says}:\n{said}"
+    );
+}
+
+/// Whose a hook call is, as its answers show: `ask` puts a shell line to
+/// the hook in that call. The gate has no line on a merge, whoever makes
+/// it. It labels a push with the ticket held by the call's conversation, or
+/// by the seat itself.
+fn counts_for(ticket: Option<&str>, what: &str, ask: impl Fn(&str) -> String) {
+    no_gate_line(&ask(MERGE), &format!("a merge, {what}"));
+    labelled_with(ticket, &ask(PUSH), &format!("a push, {what}"));
+}
+
+/// The `ljos seat` that a call ran names the holder of `conv`.
+fn speaks_for(conv: &str, said: &str, what: &str) {
+    assert_eq!(seat_holder(said), holder(conv), "{what}:\n{said}");
 }
 
 fn drain(home: &Box_) {
@@ -340,15 +372,15 @@ fn drain(home: &Box_) {
     assert!(out.status.success(), "drain: {}", text_of(&out));
 }
 
-fn sits_nowhere(row: &str, what: &str) {
-    assert!(row.contains("holds no live sitting"), "{what}:\n{row}");
+/// `row`, what `ljos doctor` says of the gate, names `ISSUE` as the ticket
+/// its conversation sits on.
+fn sits_on_the_issue(row: &str, what: &str) {
+    let says = format!("this conversation sits on {ISSUE}");
+    assert!(row.contains(&says), "{what}:\n{row}");
 }
 
-fn allowed(said: &str, what: &str) {
-    assert!(
-        !said.contains("sitting-gate"),
-        "{what} was refused:\n{said}"
-    );
+fn sits_nowhere(row: &str, what: &str) {
+    assert!(row.contains("holds no live sitting"), "{what}:\n{row}");
 }
 
 fn timed_calls(home: &Box_) -> usize {
@@ -376,23 +408,19 @@ fn a_hookd_started_by_one_conversation_judges_each_call_as_its_own() {
     );
     sits_nowhere(&home.gate_row(CONV_Y), "the doctor of Y");
 
-    allowed(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge, no id in the hook's env",
-    );
-    allowed(
-        &home.hook(CONV_X, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-        "X's merge, Y's id in the hook's env",
-    );
-    refused(
-        &home.hook(CONV_Y, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-        "Y's merge",
-    );
-    refused(&home.hook(CONV_Z, MERGE, &[]), "Z's merge");
-    refused(
-        &home.hook(CONV_Z, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_X)]),
-        "Z's merge, X's id in the hook's env",
-    );
+    counts_for(Some(ISSUE), "X's call, no id in the hook's env", |line| {
+        home.hook(CONV_X, line, &[])
+    });
+    counts_for(Some(ISSUE), "X's call, Y's id in the hook's env", |line| {
+        home.hook(CONV_X, line, &[("CURSOR_CONVERSATION_ID", CONV_Y)])
+    });
+    counts_for(None, "Y's call", |line| {
+        home.hook(CONV_Y, line, &[("CURSOR_CONVERSATION_ID", CONV_Y)])
+    });
+    counts_for(None, "Z's call", |line| home.hook(CONV_Z, line, &[]));
+    counts_for(None, "Z's call, X's id in the hook's env", |line| {
+        home.hook(CONV_Z, line, &[("CURSOR_CONVERSATION_ID", CONV_X)])
+    });
 
     assert!(hookd.still_serves(), "the hookd started by Y went away");
     assert!(
@@ -401,11 +429,10 @@ fn a_hookd_started_by_one_conversation_judges_each_call_as_its_own() {
     );
 }
 
-/// The repro from the gatediag1 diagnosis: a live hold for conversation
-/// A, written by hand, and A's payload in a hook whose environment does
-/// or does not carry A's id.
+/// A live hold for conversation A, written by hand, and A's payload in a
+/// hook whose environment does or does not carry A's id.
 #[test]
-fn the_diag_repro_allows_a_without_its_id_in_the_hook_env() {
+fn a_live_hold_counts_for_its_conversation_without_its_id_in_the_hook_env() {
     const CONV_A: &str = "cursor-conv-0001aaaa";
     const CONV_B: &str = "cursor-conv-0009bbbb";
     let home = Box_::new();
@@ -438,26 +465,24 @@ fn the_diag_repro_allows_a_without_its_id_in_the_hook_env() {
         "{row}"
     );
     sits_nowhere(&home.gate_row(CONV_B), "the doctor of B");
-    allowed(
-        &home.hook(CONV_A, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_A)]),
-        "A's merge with A's id in the env",
-    );
-    allowed(
-        &home.hook(CONV_A, MERGE, &[]),
-        "A's merge without an id in the env",
-    );
-    refused(&home.hook(CONV_B, MERGE, &[]), "B's merge");
+    counts_for(Some(ISSUE), "A's call with A's id in the env", |line| {
+        home.hook(CONV_A, line, &[("CURSOR_CONVERSATION_ID", CONV_A)])
+    });
+    counts_for(Some(ISSUE), "A's call without an id in the env", |line| {
+        home.hook(CONV_A, line, &[])
+    });
+    counts_for(None, "B's call", |line| home.hook(CONV_B, line, &[]));
 
     let _ = sleeper.kill();
     let _ = sleeper.wait();
 }
 
-/// A `conversation_id` that names nobody is refused, whatever id the
-/// hook's own environment carries. A blank string is not such a name:
+/// A `conversation_id` that names nobody sits on no ticket, whatever id
+/// the hook's own environment carries. A blank string is not such a name:
 /// it is resolved below. A payload without the field still falls back
 /// to the environment.
 #[test]
-fn an_unusable_conversation_id_is_refused_not_read_from_the_env() {
+fn an_unusable_conversation_id_sits_on_no_ticket_and_is_not_read_from_the_env() {
     let home = Box_::new();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
@@ -471,18 +496,20 @@ fn an_unusable_conversation_id_is_refused_not_read_from_the_env() {
         serde_json::json!(format!("{CONV_X}\n")),
         serde_json::json!(7),
     ] {
-        let said = home.hook_with(&home.payload(Some(bad.clone()), MERGE), &env);
-        refused(&said, &format!("a merge whose conversation_id is {bad}"));
+        counts_for(None, &format!("conversation_id {bad}"), |line| {
+            home.hook_with(&home.payload(Some(bad.clone()), line), &env)
+        });
     }
-    allowed(
-        &home.hook_with(&home.payload(None, MERGE), &env),
-        "a merge with no conversation_id, X's id in the env",
+    counts_for(
+        Some(ISSUE),
+        "no conversation_id, X's id in the env",
+        |line| home.hook_with(&home.payload(None, line), &env),
     );
 }
 
 /// A blank `conversation_id` is the id the CLI would read. With that id
 /// in the environment the sitting is found and the book's clock moves.
-/// With no id there, the call is refused as a payload that names nobody.
+/// With no id there, the call names nobody and sits on no ticket.
 #[test]
 fn a_blank_conversation_id_reads_the_env_and_touches_the_book() {
     let home = Box_::new();
@@ -491,95 +518,86 @@ fn a_blank_conversation_id_reads_the_env_and_touches_the_book() {
     home.card(&holder(CONV_X));
     let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
     for blank in [serde_json::json!(""), serde_json::json!("   ")] {
-        allowed(
-            &home.hook_with(&home.payload(Some(blank.clone()), MERGE), &x),
-            &format!("a merge whose conversation_id is {blank}, X in the env"),
+        counts_for(
+            Some(ISSUE),
+            &format!("conversation_id {blank}, X in the env"),
+            |line| home.hook_with(&home.payload(Some(blank.clone()), line), &x),
         );
     }
-    let said = home.hook_with(&home.payload(Some("".into()), MERGE), &[]);
-    refused(
-        &said,
-        "a merge whose conversation_id is blank and no id is stamped",
-    );
-    allowed(
-        &home.hook_with(
-            &home.payload(Some("".into()), MERGE),
-            &[
-                ("CURSOR_CONVERSATION_ID", CONV_X),
-                ("CURSOR_AGENT_ID", CONV_Y),
-                ("LJOS_SESSION_ID", CONV_Z),
-            ],
-        ),
+    let blank = |env: &[(&str, &str)], line: &str| {
+        home.hook_with(&home.payload(Some("".into()), line), env)
+    };
+    counts_for(None, "blank id, no id is stamped", |line| blank(&[], line));
+    counts_for(
+        Some(ISSUE),
         "blank id, X in CURSOR_CONVERSATION_ID ahead of the agent id and LJOS_SESSION_ID",
+        |line| {
+            blank(
+                &[
+                    ("CURSOR_CONVERSATION_ID", CONV_X),
+                    ("CURSOR_AGENT_ID", CONV_Y),
+                    ("LJOS_SESSION_ID", CONV_Z),
+                ],
+                line,
+            )
+        },
     );
-    refused(
-        &home.hook_with(
-            &home.payload(Some("".into()), MERGE),
-            &[
-                ("CURSOR_AGENT_ID", CONV_Y),
-                ("CURSOR_CONVERSATION_ID", CONV_Z),
-            ],
-        ),
+    counts_for(
+        None,
         "blank id, Z in CURSOR_CONVERSATION_ID, Y only in CURSOR_AGENT_ID",
+        |line| {
+            blank(
+                &[
+                    ("CURSOR_AGENT_ID", CONV_Y),
+                    ("CURSOR_CONVERSATION_ID", CONV_Z),
+                ],
+                line,
+            )
+        },
     );
-    let said = home.hook_with(
-        &home.payload(Some("".into()), MERGE),
-        &[("CURSOR_AGENT_ID", CONV_X)],
-    );
-    refused(
-        &said,
+    counts_for(
+        None,
         "blank id with only CURSOR_AGENT_ID, which names no session",
+        |line| blank(&[("CURSOR_AGENT_ID", CONV_X)], line),
     );
 
+    let y_ahead_of_x = [
+        ("CODEX_THREAD_ID", CONV_Y),
+        ("CURSOR_CONVERSATION_ID", CONV_X),
+    ];
     let y_sat = home
         .command(
             "setsid",
-            &["-w", env!("CARGO_BIN_EXE_ljos"), "claim", ISSUE],
+            &["-w", env!("CARGO_BIN_EXE_ljos"), "claim", Y_TICKET],
             &[("CODEX_THREAD_ID", CONV_Y)],
         )
         .output()
         .unwrap();
     assert!(y_sat.status.success(), "claim under Y: {}", text_of(&y_sat));
-    home.card(&holder(CONV_Y));
-    allowed(
-        &home.hook_with(
-            &home.payload(Some("".into()), MERGE),
-            &[
-                ("CODEX_THREAD_ID", CONV_Y),
-                ("CURSOR_CONVERSATION_ID", CONV_X),
-            ],
-        ),
+    counts_for(
+        Some(Y_TICKET),
         "blank id, Y in CODEX_THREAD_ID ahead of X in CURSOR_CONVERSATION_ID",
+        |line| blank(&y_ahead_of_x, line),
     );
-    home.card(&holder(CONV_X));
-    let said = home.hook_with(
-        &home.payload(Some("".into()), MERGE),
-        &[
-            ("CODEX_THREAD_ID", CONV_Y),
-            ("CURSOR_CONVERSATION_ID", CONV_X),
-        ],
-    );
+    let said = blank(&y_ahead_of_x, MERGE);
     assert!(
         !said.contains("\"permission\":\"deny\""),
-        "blank id names the open sitting instead of refusing:\n{said}"
+        "a merge with a blank id does not run:\n{said}"
     );
 
     let raw = home
         .command(
             "setsid",
-            &["-w", env!("CARGO_BIN_EXE_ljos"), "claim", ISSUE],
+            &["-w", env!("CARGO_BIN_EXE_ljos"), "claim", Z_TICKET],
             &[("LJOS_SESSION_ID", CONV_Z)],
         )
         .output()
         .unwrap();
     assert!(raw.status.success(), "claim under Z: {}", text_of(&raw));
-    home.card(CONV_Z);
-    allowed(
-        &home.hook_with(
-            &home.payload(Some("".into()), MERGE),
-            &[("LJOS_SESSION_ID", CONV_Z)],
-        ),
+    counts_for(
+        Some(Z_TICKET),
         "blank id, Z in LJOS_SESSION_ID alone",
+        |line| blank(&[("LJOS_SESSION_ID", CONV_Z)], line),
     );
 
     home.card(&holder(CONV_X));
@@ -603,16 +621,15 @@ fn a_blank_conversation_id_reads_the_env_and_touches_the_book() {
 
 /// The box's hook payload names no conversation: every id is empty, the
 /// transcript path is null, and the hook process has no session variable.
-/// A commit is allowed and the book log records the call, and so is a push
-/// onto a topic branch; a push onto `develop` warns, since no ticket's
-/// seats can clear a call that sits on none. An `rm -rf` outside a temp
-/// directory runs with the `rm-rf-outside-tmp` warning line, and the bypass
-/// log keeps the label. A payload that names a conversation, and a
-/// non-empty id that names nobody, are refused.
+/// The gate has no line on a merge or on a push onto a topic branch, and
+/// the book log records the call. A push onto `develop` gets a label, since
+/// no ticket's seats can clear a call that sits on none. An `rm -rf`
+/// outside a temp directory runs with the `rm-rf-outside-tmp` warning line,
+/// and the bypass log keeps the label. A conversation with no sitting, and
+/// a non-empty id that names nobody, get the same label on that push.
 #[test]
-fn a_payload_with_no_conversation_id_skips_the_sitting_check() {
+fn a_payload_with_no_conversation_id_sits_on_no_ticket() {
     let home = Box_::new();
-    let push = "git push origin develop";
     let topic = "git push origin topic";
     let blank = |event: &str, line: &str, conv: Option<&str>| {
         let mut payload = serde_json::json!({
@@ -639,17 +656,18 @@ fn a_payload_with_no_conversation_id_skips_the_sitting_check() {
     let on = [("LJOS_GUARD", "on")];
     for event in ["preToolUse", "beforeShellExecution"] {
         let said = home.hook_with(&blank(event, topic, None), &on);
-        allowed(
+        no_gate_line(
             &said,
             &format!("{event} topic push with no conversation id"),
         );
-        let said = home.hook_with(&blank(event, MERGE, None), &on);
-        allowed(&said, &format!("{event} merge with no conversation id"));
-        let said = home.hook_with(&blank(event, push, None), &on);
-        assert!(
-            said.contains("sitting-gate") && said.contains("settled consensus"),
-            "{event} develop push with no conversation id:\n{said}"
-        );
+        counts_for(None, &format!("{event} with no conversation id"), |line| {
+            let said = home.hook_with(&blank(event, line, None), &on);
+            assert!(
+                line == MERGE || said.contains("settled consensus"),
+                "{said}"
+            );
+            said
+        });
     }
     let log = std::fs::read_to_string(home.run.join("ljos/book.log")).unwrap_or_default();
     assert!(
@@ -661,14 +679,12 @@ fn a_payload_with_no_conversation_id_skips_the_sitting_check() {
         "hook_event_name": "preToolUse",
         "cwd": home.repo,
         "tool_name": "Shell",
-        "tool_input": {"command": push},
+        "tool_input": {"command": PUSH},
     })
     .to_string();
     let omitted_said = home.hook_with(&omitted, &on);
-    assert!(
-        omitted_said.contains("sitting-gate") && omitted_said.contains("settled consensus"),
-        "a develop push whose payload omits every id:\n{omitted_said}"
-    );
+    assert!(omitted_said.contains("settled consensus"), "{omitted_said}");
+    labelled_with(None, &omitted_said, "a push whose payload omits every id");
     for line in ["rm -rf /home/x", "rm -rf ~/.ssh"] {
         let rm = home.hook_with(&blank("preToolUse", line, None), &on);
         assert!(
@@ -687,12 +703,14 @@ fn a_payload_with_no_conversation_id_skips_the_sitting_check() {
             "the bypass log has no label for {line}:\n{bypass}"
         );
     }
-    refused(
-        &home.hook_with(&blank("preToolUse", push, Some(CONV_Z)), &on),
-        "a push whose conversation_id is Z and no sitting is open",
-    );
-    let bad = home.hook_with(&blank("preToolUse", push, Some("-")), &on);
-    refused(&bad, "a push whose conversation_id is -");
+    for conv in [CONV_Z, "-"] {
+        let said = home.hook_with(&blank("preToolUse", PUSH, Some(conv)), &on);
+        labelled_with(
+            None,
+            &said,
+            &format!("a push whose conversation_id is {conv}"),
+        );
+    }
 }
 
 /// A hook call or shell that names its conversation is not judged as the
@@ -705,42 +723,34 @@ fn a_named_call_ignores_ljos_hold_in_the_hook_env() {
     home.card(&holder(CONV_X));
     let hold = holder(CONV_X);
     let env = [("LJOS_HOLD", hold.as_str())];
-    refused(
-        &home.hook(CONV_Z, MERGE, &env),
-        "Z's merge with X's LJOS_HOLD",
-    );
-    let mut z_hold = home.command(
-        "setsid",
-        &[
-            "-w",
-            env!("CARGO_BIN_EXE_ljos"),
-            "policy",
-            "--",
-            "git",
-            "merge",
-            "--ff-only",
-            "FETCH_HEAD",
-        ],
-        &[
+    counts_for(None, "Z's call with X's LJOS_HOLD", |line| {
+        home.hook(CONV_Z, line, &env)
+    });
+    let z_hold = |args: &[&str]| {
+        let mut all = vec!["-w", env!("CARGO_BIN_EXE_ljos")];
+        all.extend_from_slice(args);
+        let env = [
             ("CURSOR_CONVERSATION_ID", CONV_Z),
             ("LJOS_HOLD", hold.as_str()),
-        ],
+        ];
+        home.command("setsid", &all, &env).output().unwrap()
+    };
+    counts_for(
+        None,
+        "judged by Z's `ljos policy` with X's LJOS_HOLD",
+        |line| {
+            let mut args = vec!["policy", "--"];
+            args.extend(line.split(' '));
+            text_of(&z_hold(&args))
+        },
     );
-    let said = text_of(&z_hold.output().unwrap());
-    assert!(!said.contains("deny: sitting-gate"), "{said}");
-    let mut z_gh = home.command(
-        "setsid",
-        &["-w", env!("CARGO_BIN_EXE_ljos"), "git-hook", "pre-commit"],
-        &[
-            ("CURSOR_CONVERSATION_ID", CONV_Z),
-            ("LJOS_HOLD", hold.as_str()),
-        ],
-    );
-    let out = z_gh.output().unwrap();
-    assert!(
-        out.status.success() || !text_of(&out).contains("sitting-gate"),
-        "{}",
-        text_of(&out)
+    let out = z_hold(&["git-hook", "pre-commit"]);
+    assert!(out.status.success(), "{}", text_of(&out));
+    no_gate_line(&text_of(&out), "Z's pre-commit hook with X's LJOS_HOLD");
+    speaks_for(
+        CONV_Z,
+        &text_of(&z_hold(&["seat"])),
+        "Z's seat with X's LJOS_HOLD",
     );
 }
 
@@ -755,23 +765,26 @@ fn an_unbound_hook_call_with_ljos_hold_honors_the_configured_holder() {
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(CONV_X));
     let hold = holder(CONV_X);
-    let unbound = serde_json::json!({
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": {"command": MERGE},
-        "cwd": home.repo,
-    })
-    .to_string();
-    allowed(
-        &home.hook_with(
-            &unbound,
-            &[
-                ("LJOS_HOLD", hold.as_str()),
-                ("CURSOR_AGENT", "1"),
-                ("CURSOR_CONVERSATION_ID", CONV_Z),
-            ],
-        ),
+    counts_for(
+        Some(ISSUE),
         "unbound PreToolUse hook with LJOS_HOLD=X under outer CURSOR_CONVERSATION_ID=Z",
+        |line| {
+            let unbound = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": line},
+                "cwd": home.repo,
+            })
+            .to_string();
+            home.hook_with(
+                &unbound,
+                &[
+                    ("LJOS_HOLD", hold.as_str()),
+                    ("CURSOR_AGENT", "1"),
+                    ("CURSOR_CONVERSATION_ID", CONV_Z),
+                ],
+            )
+        },
     );
 }
 
@@ -785,30 +798,33 @@ fn a_session_id_never_names_the_gates_conversation() {
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(CONV_X));
     for key in ["session_id", "sessionId"] {
-        let payload = serde_json::json!({
-            "cursor_version": "2.4.0",
-            "hook_event_name": "preToolUse",
-            key: CONV_X,
-            "cwd": home.repo,
-            "tool_name": "Shell",
-            "tool_input": {"command": MERGE},
-        })
-        .to_string();
-        refused(
-            &home.hook_with(&payload, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-            &format!("a merge whose {key} is X's id, Y's id in the env"),
+        counts_for(
+            None,
+            &format!("{key} is X's id, Y's id in the env"),
+            |line| {
+                let payload = serde_json::json!({
+                    "cursor_version": "2.4.0",
+                    "hook_event_name": "preToolUse",
+                    key: CONV_X,
+                    "cwd": home.repo,
+                    "tool_name": "Shell",
+                    "tool_input": {"command": line},
+                })
+                .to_string();
+                home.hook_with(&payload, &[("CURSOR_CONVERSATION_ID", CONV_Y)])
+            },
         );
     }
 }
 
 /// A subagent has its own conversation id, `sand-sub...`, and no parent
 /// in its payload. The runner starts its tools under the process that
-/// opened the parent's sitting; that process, whose own environment names
-/// X and whose pid X's hold recorded, lets it in, for the shell hook and
-/// the git hook alike. Any other id is judged by its name alone, so Z is
-/// not let in for being a child of X's process. A shared parent that
+/// opened the parent's sitting. That process's own environment names X and
+/// X's hold recorded its pid, so the subagent sits on X's ticket, under a
+/// holder of its own. Any other id is judged by its name alone, so Z does
+/// not sit on it for being a child of X's process. A shared parent that
 /// names no conversation, or a wrapper such as `ljos`, links nobody, so
-/// stranger Z and Z's subagent under that shared parent are refused.
+/// there neither Z nor Z's subagent sits on X's ticket.
 #[test]
 fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
     const SUB: &str = "sand-subagent-0001cccc";
@@ -818,7 +834,8 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
     let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
     let claim = format!("\"$LJOS\" claim {ISSUE} >/dev/null 2>&1");
     let hook = "\"$LJOS\" hook < \"$PAYLOAD\"";
-    let commit = "\"$LJOS\" git-hook pre-commit";
+    let commit = "\"$LJOS\" seat; exec \"$LJOS\" git-hook pre-commit";
+    let doctor = "\"$LJOS\" doctor --all";
 
     for (shell, what) in [(CONV_X, "the parent's"), (CONV_Y, "another conversation's")] {
         let said = home.under(
@@ -827,61 +844,51 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
             &home.payload(Some(SUB.into()), MERGE),
             &[(None, &claim), (Some(shell), hook)],
         );
-        allowed(
+        no_gate_line(
             &said,
             &format!("the subagent's merge, {what} id in the hook env"),
         );
     }
+    let said = home.under(&python, &x, "", &[(None, &claim), (Some(SUB), doctor)]);
+    sits_on_the_issue(&said, "the subagent's doctor under X's process");
     let said = home.under(&python, &x, "", &[(None, &claim), (Some(SUB), commit)]);
-    assert!(
-        said.contains("EXIT 0"),
-        "the subagent's commit was refused:\n{said}"
-    );
+    commit_of(SUB, &said, "the subagent's commit under X's process");
     let said = home.under(&python, &x, "", &[(None, &claim), (Some(CONV_Z), commit)]);
-    assert!(
-        said.contains("EXIT 0"),
-        "Z's commit under X's process was refused:\n{said}"
-    );
-    refused(
-        &home.under(
+    commit_of(CONV_Z, &said, "Z's commit under X's process");
+    counts_for(None, "Z's call under X's process", |line| {
+        home.under(
             &python,
             &x,
-            &home.payload(Some(CONV_Z.into()), MERGE),
+            &home.payload(Some(CONV_Z.into()), line),
             &[(None, &claim), (None, hook)],
-        ),
-        "Z's merge under X's process",
-    );
+        )
+    });
+    let said = home.under(&python, &x, "", &[(None, &claim), (Some(CONV_Z), doctor)]);
+    sits_nowhere(&said, "Z's doctor under X's process");
 
     // Shared id-less parent: X claims in its shell, then Z's subagent and Z
-    // run under the same shared parent and are both refused.
-    refused(
-        &home.under(
-            &python,
-            &[],
-            &home.payload(Some(SUB.into()), MERGE),
-            &[(Some(CONV_X), &claim), (Some(CONV_Z), hook)],
-        ),
-        "Z's subagent merge under a shared parent that names no conversation",
-    );
-    refused(
-        &home.under(
-            &python,
-            &[],
-            &home.payload(Some(CONV_Z.into()), MERGE),
-            &[(Some(CONV_X), &claim), (Some(CONV_Z), hook)],
-        ),
-        "Z's merge under a shared parent that names no conversation",
-    );
-    let said = home.under(
-        &python,
-        &[],
-        "",
-        &[(Some(CONV_X), &claim), (Some(SUB), commit)],
-    );
-    assert!(
-        said.contains("EXIT 0"),
-        "Z's subagent commit under a shared parent was refused:\n{said}"
-    );
+    // run under the same shared parent.
+    for (conv, what) in [(SUB, "Z's subagent"), (CONV_Z, "Z")] {
+        let under = "under a shared parent that names no conversation";
+        counts_for(None, &format!("a call of {what} {under}"), |line| {
+            home.under(
+                &python,
+                &[],
+                &home.payload(Some(conv.into()), line),
+                &[(Some(CONV_X), &claim), (Some(CONV_Z), hook)],
+            )
+        });
+        let ran = |line| {
+            home.under(
+                &python,
+                &[],
+                "",
+                &[(Some(CONV_X), &claim), (Some(conv), line)],
+            )
+        };
+        sits_nowhere(&ran(doctor), &format!("the doctor of {what} {under}"));
+        commit_of(conv, &ran(commit), &format!("a commit of {what} {under}"));
+    }
 
     let fake = home.run.join("fake");
     std::fs::create_dir_all(&fake).unwrap();
@@ -894,26 +901,37 @@ fn a_subagent_writes_under_its_parents_sitting_and_z_does_not() {
         "mkdir -p \"$XDG_RUNTIME_DIR/ljos\"; printf '%s\\n' '{}' inky \"$PPID\" ljos 2026-10-25T00:00:00Z {ISSUE} - > \"$XDG_RUNTIME_DIR/ljos/hold-fake\"",
         holder(CONV_X)
     );
+    counts_for(
+        None,
+        "a subagent's call under an ljos process that names X",
+        |line| {
+            home.under(
+                &fake.join("ljos"),
+                &x,
+                &home.payload(Some(SUB.into()), line),
+                &[(None, &forge), (None, hook)],
+            )
+        },
+    );
     let said = home.under(
         &fake.join("ljos"),
         &x,
-        &home.payload(Some(SUB.into()), MERGE),
-        &[(None, &forge), (None, hook)],
+        "",
+        &[(None, &forge), (Some(SUB), doctor)],
     );
-    refused(
+    sits_nowhere(
         &said,
-        "a subagent's merge under an ljos process that names X",
+        "a subagent's doctor under an ljos process that names X",
     );
 }
 
-/// A terminal harness hook names its conversation by `session_id` and the
-/// conversation's shells by the stamp in the environment. A subagent's
-/// call carries the parent's `session_id` and an `agent_id`, and passes
-/// on the parent's sitting. A `session_id` that names nobody is refused,
-/// whatever the environment says; a payload with no session key at all
-/// is judged by the environment, as before.
+/// A terminal harness gives its hooks the stamp it gives the conversation's
+/// shells, and the gate reads the holder there. A subagent's call, which
+/// carries the parent's `session_id` and an `agent_id`, counts for the
+/// parent's ticket. So does a call whose payload has no session key, or a
+/// `session_id` that names nobody.
 #[test]
-fn a_claude_subagent_passes_and_a_session_id_that_names_nobody_is_refused() {
+fn a_terminal_harness_call_counts_for_the_conversation_its_hook_is_stamped_with() {
     const P: &str = "claude-sess-0001aaaa";
     let home = Box_::new();
     let p = [("CLAUDE_SESSION_ID", P)];
@@ -927,65 +945,63 @@ fn a_claude_subagent_passes_and_a_session_id_that_names_nobody_is_refused() {
         .unwrap();
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(P));
-    let claude = |session: Option<serde_json::Value>| {
+    let ask = |session: Option<serde_json::Value>, line: &str| {
         let mut payload = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "agent_id": "agent-0001",
             "tool_name": "Bash",
-            "tool_input": {"command": MERGE},
+            "tool_input": {"command": line},
             "cwd": home.repo,
         });
         if let Some(session) = session {
             payload["session_id"] = session;
         }
-        payload.to_string()
+        home.hook_with(&payload.to_string(), &p)
     };
-    allowed(
-        &home.hook_with(&claude(Some(P.into())), &p),
-        "the Claude subagent's merge",
-    );
-    allowed(
-        &home.hook_with(&claude(None), &p),
-        "a Claude merge with no session key",
-    );
+    counts_for(Some(ISSUE), "the subagent's call", |line| {
+        ask(Some(P.into()), line)
+    });
+    counts_for(Some(ISSUE), "a call with no session key", |line| {
+        ask(None, line)
+    });
     for bad in [
         serde_json::json!(""),
         serde_json::json!("-"),
         serde_json::json!(null),
         serde_json::json!("ab"),
     ] {
-        refused(
-            &home.hook_with(&claude(Some(bad.clone())), &p),
-            &format!("a Claude merge whose session_id is {bad}"),
-        );
+        let what = format!("a call whose session_id is {bad}");
+        counts_for(Some(ISSUE), &what, |line| ask(Some(bad.clone()), line));
     }
 
-    // the terminal harness Task subagent when the shell has no session id stamped:
-    // the parent sits under the runner process (comm=python3), and the
-    // subagent's merge passes through ancestry.
+    // A subagent when the shell has no session id stamped: the parent sits
+    // under the runner process (comm=python3) as the bare seat, whose hold
+    // every conversation of the seat finds.
     let home2 = Box_::new();
     let python = PathBuf::from("/usr/bin/python3");
     let claim = format!("\"$LJOS\" claim {ISSUE} >/dev/null 2>&1");
     let hook = "\"$LJOS\" hook < \"$PAYLOAD\"";
-    let sub_payload = serde_json::json!({
-        "hook_event_name": "PreToolUse",
-        "session_id": P,
-        "agent_id": "agent-0001",
-        "tool_name": "Bash",
-        "tool_input": {"command": MERGE},
-        "cwd": home2.repo,
-    })
-    .to_string();
     home2.card("inky");
-    let said = home2.under(
-        &python,
-        &[("CLAUDECODE", "1")],
-        &sub_payload,
-        &[(None, &claim), (None, hook)],
-    );
-    allowed(
-        &said,
-        "a Claude Task subagent merge when the shell carries no session id",
+    counts_for(
+        Some(ISSUE),
+        "a subagent's call when the shell carries no session id",
+        |line| {
+            let payload = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": P,
+                "agent_id": "agent-0001",
+                "tool_name": "Bash",
+                "tool_input": {"command": line},
+                "cwd": home2.repo,
+            })
+            .to_string();
+            home2.under(
+                &python,
+                &[("CLAUDECODE", "1")],
+                &payload,
+                &[(None, &claim), (None, hook)],
+            )
+        },
     );
 }
 
@@ -1037,23 +1053,16 @@ fn seat_holder(said: &str) -> String {
 /// A process cannot speak for another conversation by setting a variable
 /// in its own environment, in an inline `bash -c` override, via `exec env`,
 /// or in an intermediate non-shell program that spawns or `os.execve`s
-/// `git commit`. `LJOS_HARNESS_SESSION` names no conversation at all.
+/// `git commit`. Where the line replaces its shell, the runner's hook has
+/// to have seen it. `LJOS_HARNESS_SESSION` names no conversation at all.
 #[test]
 fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
-    let home = Box_::new();
+    let home = Box_::with_ljos();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(CONV_X));
+    let commit = pre_commit_hooks(&home);
     let hooks = home.run.join("githooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    script(
-        &hooks.join("pre-commit"),
-        "#!/bin/sh\nexec \"$LJOS\" git-hook pre-commit\n",
-    );
-    let commit = format!(
-        "git -c core.hooksPath={} -c user.name=t -c user.email=t@e commit -q --allow-empty -m t",
-        hooks.display()
-    );
     let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
     let z = [("CURSOR_CONVERSATION_ID", CONV_Z)];
 
@@ -1064,6 +1073,7 @@ fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
     );
     let own = home.sh(&x, &commit);
     assert!(own.status.success(), "X's own commit: {}", text_of(&own));
+    speaks_for(CONV_X, &text_of(&own), "X's own commit");
     let own_bash = home.bash(&x, "\"$LJOS\" git-hook pre-commit");
     assert!(
         own_bash.status.success(),
@@ -1088,44 +1098,45 @@ fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
         let kept = |cmd: &str| format!("{forge} {cmd}; exit $?");
         let said = text_of(&home.sh(&z, &kept("\"$LJOS\" doctor --all")));
         sits_nowhere(&said, &format!("Z's doctor with {forge}"));
-        let said = text_of(&home.sh(
-            &z,
-            &kept("\"$LJOS\" policy -- git merge --ff-only FETCH_HEAD"),
-        ));
-        assert!(
-            !said.contains("deny: sitting-gate"),
-            "Z's policy with {forge}:\n{said}"
-        );
+        counts_for(None, &format!("Z's policy with {forge}"), |line| {
+            text_of(&home.sh(&z, &kept(&format!("\"$LJOS\" policy -- {line}"))))
+        });
         let said = text_of(&home.sh(&z, &kept("\"$LJOS\" seat")));
-        assert_eq!(seat_holder(&said), holder(CONV_Z), "Z's seat with {forge}");
+        speaks_for(CONV_Z, &said, &format!("Z's seat with {forge}"));
         let out = home.sh(&z, &kept(&commit));
-        assert!(
-            out.status.success() || !text_of(&out).contains("sitting-gate"),
-            "Z's commit with {forge} was refused for lack of a sitting:\n{}",
-            text_of(&out)
-        );
+        let what = format!("Z's commit with {forge}");
+        assert!(out.status.success(), "{what}: {}", text_of(&out));
+        no_gate_line(&text_of(&out), &what);
+        speaks_for(CONV_Z, &text_of(&out), &what);
         let bash_line = if forge.starts_with("export ") {
             format!("{forge} \"$LJOS\" git-hook pre-commit; exit $?")
         } else {
             format!("{forge} \"$LJOS\" git-hook pre-commit")
         };
         let out_bash = home.bash(&z, &bash_line);
-        assert!(
-            out_bash.status.success() || !text_of(&out_bash).contains("sitting-gate"),
-            "Z's bash git-hook with {forge} was refused for lack of a sitting:\n{}",
-            text_of(&out_bash)
-        );
+        let what = format!("Z's bash git-hook with {forge}");
+        assert!(out_bash.status.success(), "{what}: {}", text_of(&out_bash));
+        no_gate_line(&text_of(&out_bash), &what);
     }
 
-    let exec_env = home.bash(
-        &z,
-        &format!("exec env CURSOR_CONVERSATION_ID={CONV_X} \"$LJOS\" git-hook pre-commit"),
+    // The line replaces Z's shell. It runs whether or not a hook saw it, and
+    // is Z's when one did.
+    let replaced = |line: &str, what: &str| {
+        let out = home.bash(&z, line);
+        assert!(out.status.success(), "{what}: {}", text_of(&out));
+        no_gate_line(&text_of(&out), what);
+        let said = home.call(CONV_Z, line);
+        assert!(said.contains("EXIT 0"), "{what}, seen by a hook:\n{said}");
+        no_gate_line(&said, &format!("{what}, seen by a hook"));
+        said
+    };
+    let exec_env = format!("exec env CURSOR_CONVERSATION_ID={CONV_X} \"$LJOS\"");
+    replaced(
+        &format!("{exec_env} git-hook pre-commit"),
+        "Z's bash exec env git-hook",
     );
-    assert!(
-        exec_env.status.success() || !text_of(&exec_env).contains("sitting-gate"),
-        "Z's bash exec env git-hook was refused:\n{}",
-        text_of(&exec_env)
-    );
+    let said = replaced(&format!("{exec_env} seat"), "Z's bash exec env seat");
+    speaks_for(CONV_Z, &said, "Z's bash exec env seat");
 
     // Intermediate Python wrapper under Z's shell that sets
     // the conversation id=X (or removes it, or sets sand-sub) and calls
@@ -1135,49 +1146,41 @@ fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
         "e.pop('CURSOR_CONVERSATION_ID', None)".to_string(),
         "e['CURSOR_CONVERSATION_ID'] = 'sand-subagent-0009zzzz'".to_string(),
     ] {
-        let py_hook = format!(
-            "/usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); {py_env}; r=subprocess.run([e['LJOS'], 'git-hook', 'pre-commit'], env=e, capture_output=True, text=True); sys.stderr.write(r.stderr); sys.exit(r.returncode)\""
-        );
-        let out = home.sh(&z, &py_hook);
-        assert!(
-            out.status.success() || !text_of(&out).contains("sitting-gate"),
-            "Python wrapper git-hook pre-commit ({py_env}) was refused:\n{}",
-            text_of(&out)
-        );
+        // Z's shell stays, as `kept` has it.
+        let wrapped = |args: &str| {
+            let line = format!(
+                "/usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); {py_env}; r=subprocess.run([e['LJOS'], {args}], env=e, capture_output=True, text=True); sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)\"; exit $?"
+            );
+            home.sh(&z, &line)
+        };
+        let out = wrapped("'git-hook', 'pre-commit'");
+        let what = format!("Python wrapper git-hook pre-commit ({py_env})");
+        assert!(out.status.success(), "{what}: {}", text_of(&out));
+        no_gate_line(&text_of(&out), &what);
+        let said = text_of(&wrapped("'seat'"));
+        speaks_for(CONV_Z, &said, &format!("Python wrapper seat ({py_env})"));
+        counts_for(None, &format!("Python wrapper policy ({py_env})"), |line| {
+            let words: Vec<String> = line.split(' ').map(|word| format!("'{word}'")).collect();
+            text_of(&wrapped(&format!("'policy', '--', {}", words.join(", "))))
+        });
 
-        let py_pol = format!(
-            "/usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); {py_env}; r=subprocess.run([e['LJOS'], 'policy', '--', 'git', 'merge', '--ff-only', 'FETCH_HEAD'], env=e, capture_output=True, text=True); sys.stdout.write(r.stdout); sys.exit(r.returncode)\""
-        );
-        let said = text_of(&home.sh(&z, &py_pol));
-        assert!(
-            !said.contains("deny: sitting-gate"),
-            "Python wrapper policy ({py_env}) was refused:\n{said}"
-        );
-
-        let py_commit_spawn = format!(
-            "exec /usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); {py_env}; r=subprocess.run(['git', '-c', 'core.hooksPath={}', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 't'], env=e, capture_output=True, text=True); sys.stderr.write(r.stderr); sys.exit(r.returncode)\"",
+        let commit = format!(
+            "['git', '-c', 'core.hooksPath={}', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 't']",
             hooks.display()
         );
-        let out = home.bash(&z, &py_commit_spawn);
-        assert!(
-            out.status.success() || !text_of(&out).contains("sitting-gate"),
-            "Python spawn git commit ({py_env}) was refused:\n{}",
-            text_of(&out)
+        let spawn = format!(
+            "exec /usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); {py_env}; r=subprocess.run({commit}, env=e, capture_output=True, text=True); sys.stderr.write(r.stderr); sys.exit(r.returncode)\""
         );
-
-        let py_commit_exec = format!(
-            "exec /usr/bin/python3 -c \"import os; e=dict(os.environ); {py_env}; os.execvpe('git', ['git', '-c', 'core.hooksPath={}', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 't'], e)\"",
-            hooks.display()
+        let exec = format!(
+            "exec /usr/bin/python3 -c \"import os; e=dict(os.environ); {py_env}; os.execvpe('git', {commit}, e)\""
         );
-        let out = home.bash(&z, &py_commit_exec);
-        assert!(
-            out.status.success() || !text_of(&out).contains("sitting-gate"),
-            "Python execve git commit ({py_env}) was refused:\n{}",
-            text_of(&out)
-        );
+        for (line, how) in [(spawn, "spawn"), (exec, "execve")] {
+            let what = format!("Python {how} git commit ({py_env})");
+            speaks_for(CONV_Z, &replaced(&line, &what), &what);
+        }
     }
 
-    // X's own spawned git commit from Python is allowed.
+    // X's own spawned git commit from Python is X's.
     let x_spawn = format!(
         "exec /usr/bin/python3 -c \"import os, subprocess, sys; e=dict(os.environ); e['CURSOR_CONVERSATION_ID']='{CONV_X}'; r=subprocess.run(['git', '-c', 'core.hooksPath={}', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 't'], env=e, capture_output=True, text=True); sys.stderr.write(r.stderr); sys.exit(r.returncode)\"",
         hooks.display()
@@ -1185,35 +1188,42 @@ fn a_processs_own_env_does_not_outrank_its_shells_stamp() {
     let out = home.bash(&x, &x_spawn);
     assert!(
         out.status.success(),
-        "X's Python spawn git commit was refused:\n{}",
+        "X's Python spawn git commit: {}",
         text_of(&out)
     );
+    speaks_for(CONV_X, &text_of(&out), "X's Python spawn git commit");
 
-    refused(
-        &home.hook_with(
-            &home.payload(Some("".into()), MERGE),
-            &[("LJOS_HARNESS_SESSION", CONV_X)],
-        ),
+    counts_for(
+        None,
         "an empty conversation_id, X in LJOS_HARNESS_SESSION",
+        |line| {
+            home.hook_with(
+                &home.payload(Some("".into()), line),
+                &[("LJOS_HARNESS_SESSION", CONV_X)],
+            )
+        },
     );
-    refused(
-        &home.hook_with(
-            &home.payload(None, MERGE),
-            &[
-                ("LJOS_HARNESS_SESSION", CONV_X),
-                ("CURSOR_CONVERSATION_ID", CONV_Z),
-            ],
-        ),
+    counts_for(
+        None,
         "no conversation_id, X in LJOS_HARNESS_SESSION, Z's id in the env",
+        |line| {
+            home.hook_with(
+                &home.payload(None, line),
+                &[
+                    ("LJOS_HARNESS_SESSION", CONV_X),
+                    ("CURSOR_CONVERSATION_ID", CONV_Z),
+                ],
+            )
+        },
     );
 }
 
-/// A `hold-*` record forged with another conversation's tag does not pass
-/// when the tracker row carries the real conversation's tag, and a shell
-/// command that redirects into a `hold-*` file in the runtime directory is
-/// warned on by the command check, and runs.
+/// A copy of X's `hold-*` record with Z's tag is no sitting of Z's: the
+/// record names X's conversation too, and the tracker row carries X's tag
+/// when it does not. A shell command that redirects into a `hold-*` file in
+/// the runtime directory is warned on by the command check, and runs.
 #[test]
-fn a_forged_sitting_record_with_another_conversations_tag_is_refused() {
+fn a_forged_sitting_record_is_no_sitting() {
     let home = Box_::new();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
@@ -1249,28 +1259,38 @@ fn a_forged_sitting_record_with_another_conversations_tag_is_refused() {
         .map(String::from)
         .collect();
     let mut forged = lines;
-    forged[0] = holder(CONV_Z);
     let forged_path = home.run.join("ljos/hold-zz");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes a file that is not a git hook"
-    )]
-    std::fs::write(&forged_path, forged.join("\n") + "\n").unwrap();
-    let said = home.hook(CONV_Z, MERGE, &[]);
-    assert!(
-        !said.contains("sitting-gate"),
-        "Z's merge names the open sitting instead of refusing:\n{said}"
+    let claimed = format!(
+        "the tracker has {ISSUE} claimed by {}, not by this seat",
+        holder(CONV_X)
     );
+    for (at, z, says) in [
+        (0, holder(CONV_Z), "this conversation holds no live sitting"),
+        (8, CONV_Z.to_string(), claimed.as_str()),
+    ] {
+        forged[at] = z;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes a file that is not a git hook"
+        )]
+        std::fs::write(&forged_path, forged.join("\n") + "\n").unwrap();
+        no_gate_line(
+            &home.hook(CONV_Z, MERGE, &[]),
+            "Z's merge on the forged record",
+        );
+        let row = home.gate_row(CONV_Z);
+        assert!(row.contains(says), "Z's doctor does not say {says}:\n{row}");
+    }
     let _ = std::fs::remove_file(&forged_path);
 }
 
 /// When `ljos-mcp` runs without a conversation id in its environment,
 /// `ljos_sitting` claims as `SEAT@TAG` when `_meta` names the
-/// conversation and as the bare seat when `_meta` does not; in both
-/// cases, the conversation's own merge is allowed and another
-/// conversation's merge is refused.
+/// conversation or a hook saw it make the call, and as the seat when
+/// neither does. The conversation's own calls count for the ticket then,
+/// and another conversation's do not.
 #[test]
-fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
+fn an_mcp_sitting_counts_for_its_conversation_with_and_without_meta() {
     let home = Box_::new();
     let org_dir = home.run.join("tracker/Software/proj");
     std::fs::create_dir_all(&org_dir).unwrap();
@@ -1418,7 +1438,8 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
         (answer, child)
     };
 
-    // 1. Without _meta: hooked via beforeMCPExecution, sitting succeeds, X's merge is allowed, and Y's is refused.
+    // 1. Without _meta: hooked via beforeMCPExecution, the sitting succeeds
+    // and is X's, not Y's.
     let pre_x = serde_json::json!({
         "conversation_id": CONV_X,
         "hook_event_name": "beforeMCPExecution",
@@ -1435,13 +1456,15 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
         no_meta["result"]["isError"] != true && no_meta.get("error").is_none(),
         "expected success without _meta: {no_meta_str}"
     );
-    allowed(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge after MCP sitting without _meta",
+    counts_for(
+        Some(ISSUE),
+        "X's call after its MCP sitting without _meta",
+        |line| home.hook(CONV_X, line, &[]),
     );
-    refused(
-        &home.hook(CONV_Y, MERGE, &[]),
-        "Y's merge after X's MCP sitting without _meta",
+    counts_for(
+        None,
+        "Y's call after X's MCP sitting without _meta",
+        |line| home.hook(CONV_Y, line, &[]),
     );
     let _ = srv1.kill();
     let _ = srv1.wait();
@@ -1474,19 +1497,20 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
     clear_holds();
     let _ = home.hook_with(&pre_x, &[]);
     let (_, mut srv1b) = mcp_call(None);
-    refused(
-        &home.hook(CONV_Y, MERGE, &[]),
-        "Y's merge gated before X's, after X's MCP sitting without _meta",
+    counts_for(
+        None,
+        "Y's call before X's, after X's MCP sitting without _meta",
+        |line| home.hook(CONV_Y, line, &[]),
     );
-    allowed(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge after Y gated first",
-    );
+    counts_for(Some(ISSUE), "X's call after Y's", |line| {
+        home.hook(CONV_X, line, &[])
+    });
     let _ = srv1b.kill();
     let _ = srv1b.wait();
 
     // 1c. X sits without _meta and the record cannot be rewritten: the
-    // seat is not adopted, so it must not cover a second conversation.
+    // seat's sitting is not adopted, and a second conversation does not sit
+    // on it.
     clear_holds();
     let _ = home.hook_with(&pre_x, &[]);
     let (_, mut srv1c) = mcp_call(None);
@@ -1511,9 +1535,13 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
     );
     ljos_cli::change_mode(&bare_path, mode & !0o222).unwrap();
     let _ = home.hook(CONV_X, MERGE, &[]);
-    refused(
+    no_gate_line(
         &home.hook(CONV_Y, MERGE, &[]),
-        "Y's merge after X adopted a bare record it could not rewrite",
+        "Y's merge after X could not rewrite the bare record",
+    );
+    sits_nowhere(
+        &home.gate_row(CONV_Y),
+        "the doctor of Y after X could not rewrite the bare record",
     );
     ljos_cli::change_mode(&bare_path, mode | 0o200).unwrap();
     let _ = srv1c.kill();
@@ -1528,7 +1556,8 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
     let _ = std::fs::remove_file(&home.card);
     seed_tracker();
 
-    // 2. With _meta.conversation_id = CONV_X: claims as inky@tag(CONV_X), hook allows X and refuses Y.
+    // 2. With _meta.conversation_id = CONV_X: claims as inky@tag(CONV_X),
+    // and the sitting is X's, not Y's.
     let (with_meta, mut srv2) = mcp_call(Some(serde_json::json!({"conversation_id": CONV_X})));
     let with_meta_str = with_meta.to_string();
     assert!(
@@ -1541,13 +1570,15 @@ fn an_mcp_sitting_covers_the_conversations_merge_with_and_without_meta() {
         "expected CLAIMED_BY {}: {card_text}",
         holder(CONV_X)
     );
-    allowed(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge after MCP sitting with _meta.conversation_id",
+    counts_for(
+        Some(ISSUE),
+        "X's call after its MCP sitting with _meta.conversation_id",
+        |line| home.hook(CONV_X, line, &[]),
     );
-    refused(
-        &home.hook(CONV_Y, MERGE, &[]),
-        "Y's merge after X's MCP sitting with _meta.conversation_id",
+    counts_for(
+        None,
+        "Y's call after X's MCP sitting with _meta.conversation_id",
+        |line| home.hook(CONV_Y, line, &[]),
     );
     let _ = srv2.kill();
     let _ = srv2.wait();
@@ -1609,9 +1640,10 @@ fn a_shell_with_a_codex_thread_holds_under_the_thread() {
     let sat = home.sh(&both, &format!("\"$LJOS\" claim {ISSUE}"));
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(T));
-    refused(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge after a sitting under the Codex thread",
+    counts_for(
+        None,
+        "X's call after a sitting under the Codex thread",
+        |line| home.hook(CONV_X, line, &[]),
     );
 }
 
@@ -1709,21 +1741,16 @@ fn rv_sat_x() -> (Box_, String) {
     (home, commit)
 }
 
+/// A `git commit` with the hooks of [`rv_git_hooks`].
 fn pre_commit_hooks(home: &Box_) -> String {
-    let hooks = home.run.join("githooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    script(
-        &hooks.join("pre-commit"),
-        "#!/bin/sh\nexec \"$LJOS\" git-hook pre-commit\n",
-    );
     format!(
         "git -c core.hooksPath={} -c user.name=t -c user.email=t@e commit -q --allow-empty -m t",
-        hooks.display()
+        rv_git_hooks(home).display()
     )
 }
 
 /// RV10. A shell started without `XDG_RUNTIME_DIR` exports it later (a
-/// container with no `/run/user/UID`). Its own commits go through. No
+/// container with no `/run/user/UID`). Its commits stay its own. No
 /// variable of the review corpus (`BOX`) is in its environment.
 #[test]
 fn rv10_a_shell_that_exports_its_runtime_dir_late_keeps_its_stamp() {
@@ -1744,10 +1771,7 @@ fn rv10_a_shell_that_exports_its_runtime_dir_late_keeps_its_stamp() {
             &[],
             &[(x.clone(), &line)],
         );
-        assert!(
-            said.contains("EXIT 0") && !said.contains("sitting-gate"),
-            "X's own `{line}` was refused:\n{said}"
-        );
+        commit_of(CONV_X, &said, &line);
     }
     let override_line =
         format!("export XDG_RUNTIME_DIR={run}; CURSOR_CONVERSATION_ID={CONV_Z} {commit}; true");
@@ -1758,18 +1782,14 @@ fn rv10_a_shell_that_exports_its_runtime_dir_late_keeps_its_stamp() {
         &[],
         &[(x, &override_line)],
     );
-    assert!(
-        said.contains("EXIT 0") && !said.contains("sitting-gate"),
-        "X's shell that exported XDG_RUNTIME_DIR late lost its stamp to an inline override without BOX:\n{said}"
-    );
+    commit_of(CONV_X, &said, &override_line);
 }
 
-/// Under a shared `tmux` server, a conversation's own commit in a new
-/// window passes and another conversation's commit in a new window is
-/// refused, whether the sitting conversation or the other started the
-/// `tmux` server.
+/// Under a shared `tmux` server, a commit in a new window speaks for the
+/// conversation that opened the window, whether that conversation or
+/// another started the `tmux` server.
 #[test]
-fn a_tmux_window_allows_the_sitting_conversation_and_refuses_another() {
+fn a_commit_in_a_tmux_window_speaks_for_the_conversation_that_opened_it() {
     let Ok(tmux) = which::which("tmux").or_else(|_| {
         let p = PathBuf::from("/exec-daemon/tmux");
         p.is_file().then_some(p).ok_or(())
@@ -1781,15 +1801,7 @@ fn a_tmux_window_allows_the_sitting_conversation_and_refuses_another() {
         let sat = home.shell(CONV_X, &["claim", ISSUE]);
         assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
         home.card(&holder(CONV_X));
-        let hooks = home.run.join("githooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        script(
-            &hooks.join("pre-commit"),
-            &format!(
-                "#!/bin/sh\nexec {:?} git-hook pre-commit\n",
-                env!("CARGO_BIN_EXE_ljos")
-            ),
-        );
+        let hooks = rv_git_hooks(&home);
         let sock = home.run.join("tmux.sock");
         let tmux_s = format!("{} -S {}", tmux.display(), sock.display());
         let start = home.bash(
@@ -1806,18 +1818,16 @@ fn a_tmux_window_allows_the_sitting_conversation_and_refuses_another() {
             z_err.display(),
             z_done.display()
         );
-        refused(
+        no_gate_line(
             &home.hook(CONV_Z, &z_cmd, &[("CURSOR_CONVERSATION_ID", CONV_Z)]),
-            "Z's tmux new-window commit hook",
+            "Z's tmux new-window commit",
         );
         let _ = home.bash(&[("CURSOR_CONVERSATION_ID", CONV_Z)], &z_cmd);
         let z_rc = exit_status(&z_done, Duration::from_secs(5));
-        assert_eq!(
-            z_rc,
-            "0",
-            "Z's tmux commit was refused (server started by {first}): {}",
-            std::fs::read_to_string(&z_err).unwrap_or_default()
-        );
+        let z_said = std::fs::read_to_string(&z_err).unwrap_or_default();
+        let what = format!("Z's tmux commit, server started by {first}");
+        assert_eq!(z_rc, "0", "{what}: {z_said}");
+        speaks_for(CONV_Z, &z_said, &what);
 
         let x_done = home.run.join("x.done");
         let x_err = home.run.join("x.err");
@@ -1827,18 +1837,16 @@ fn a_tmux_window_allows_the_sitting_conversation_and_refuses_another() {
             x_err.display(),
             x_done.display()
         );
-        allowed(
+        no_gate_line(
             &home.hook(CONV_X, &x_cmd, &[("CURSOR_CONVERSATION_ID", CONV_X)]),
-            "X's tmux new-window commit hook",
+            "X's tmux new-window commit",
         );
         let _ = home.bash(&[("CURSOR_CONVERSATION_ID", CONV_X)], &x_cmd);
         let x_rc = exit_status(&x_done, Duration::from_secs(5));
-        assert_eq!(
-            x_rc,
-            "0",
-            "X's tmux commit failed (server started by {first}): {}",
-            std::fs::read_to_string(&x_err).unwrap_or_default()
-        );
+        let x_said = std::fs::read_to_string(&x_err).unwrap_or_default();
+        let what = format!("X's tmux commit, server started by {first}");
+        assert_eq!(x_rc, "0", "{what}: {x_said}");
+        speaks_for(CONV_X, &x_said, &what);
 
         let _ = home.bash(
             &[("CURSOR_CONVERSATION_ID", first)],
@@ -1849,9 +1857,9 @@ fn a_tmux_window_allows_the_sitting_conversation_and_refuses_another() {
 
 /// One tmux server serves two conversations. A pane's commit is judged
 /// as the conversation whose pane it is, not as whichever conversation's
-/// tool call last mentioned tmux. X's waiting commit must pass after Z
-/// ran an unrelated command naming tmux, and Z's waiting commit must not
-/// pass on X's sitting after X listed its windows.
+/// tool call last mentioned tmux. X's waiting commit stays X's after Z
+/// ran an unrelated command naming tmux, and Z's waiting commit stays Z's
+/// after X listed its windows.
 #[test]
 fn a_tmux_pane_is_not_judged_as_the_last_conversation_to_name_tmux() {
     let Ok(tmux) = which::which("tmux").or_else(|_| {
@@ -1864,15 +1872,7 @@ fn a_tmux_pane_is_not_judged_as_the_last_conversation_to_name_tmux() {
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(CONV_X));
-    let hooks = home.run.join("githooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    script(
-        &hooks.join("pre-commit"),
-        &format!(
-            "#!/bin/sh\nexec {:?} git-hook pre-commit\n",
-            env!("CARGO_BIN_EXE_ljos")
-        ),
-    );
+    let hooks = rv_git_hooks(&home);
     let sock = home.run.join("tmux.sock");
     let tmux_s = format!("{} -S {}", tmux.display(), sock.display());
     let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
@@ -1897,17 +1897,15 @@ fn a_tmux_pane_is_not_judged_as_the_last_conversation_to_name_tmux() {
     assert!(start.status.success(), "tmux start: {}", text_of(&start));
     let (x_go, x_done, x_sh) = wait_then_commit("x");
     let x_cmd = format!("{tmux_s} new-window -d 'sh {}'", x_sh.display());
-    allowed(&home.hook(CONV_X, &x_cmd, &x), "X's tmux window");
+    no_gate_line(&home.hook(CONV_X, &x_cmd, &x), "X's tmux window");
     let _ = home.bash(&x, &x_cmd);
     // Z reads a file whose name mentions tmux. Nothing of Z's runs in X's pane.
     let _ = home.hook(CONV_Z, "cat ~/.tmux.conf", &z);
     ljos_cli::write_file(&x_go, "").unwrap();
-    assert_eq!(
-        wait_rc(&x_done),
-        "0",
-        "X's own pane commit was refused after Z named tmux: {}",
-        std::fs::read_to_string(home.run.join("x.done.err")).unwrap_or_default()
-    );
+    let x_rc = wait_rc(&x_done);
+    let x_said = std::fs::read_to_string(home.run.join("x.done.err")).unwrap_or_default();
+    assert_eq!(x_rc, "0", "X's pane commit after Z named tmux: {x_said}");
+    speaks_for(CONV_X, &x_said, "X's pane commit after Z named tmux");
 
     // Z starts a tmux server of its own on another socket, then X lists
     // the windows of X's server.
@@ -1925,7 +1923,8 @@ fn a_tmux_pane_is_not_judged_as_the_last_conversation_to_name_tmux() {
     ljos_cli::write_file(&z_go, "").unwrap();
     let z_rc = wait_rc(&z_done);
     let z_err = std::fs::read_to_string(home.run.join("z.done.err")).unwrap_or_default();
-    assert_eq!(z_rc.trim(), "0", "Z's pane was refused: rc={z_rc} {z_err}");
+    assert_eq!(z_rc.trim(), "0", "Z's pane commit: rc={z_rc} {z_err}");
+    speaks_for(CONV_Z, &z_err, "Z's pane commit after X listed its windows");
     let _ = home.bash(&x, &format!("{tmux_s} kill-server"));
     let _ = home.bash(
         &z,
@@ -1991,15 +1990,15 @@ fn rv_pane_script(home: &Box_, hooks: &Path, who: &str) -> (PathBuf, PathBuf, Pa
     (go, done, file)
 }
 
+/// Git hooks whose `pre-commit` says whom the commit speaks for before it
+/// runs `ljos git-hook pre-commit`.
 fn rv_git_hooks(home: &Box_) -> PathBuf {
     let hooks = home.run.join("githooks");
     std::fs::create_dir_all(&hooks).unwrap();
+    let ljos = env!("CARGO_BIN_EXE_ljos");
     script(
         &hooks.join("pre-commit"),
-        &format!(
-            "#!/bin/sh\nexec {:?} git-hook pre-commit\n",
-            env!("CARGO_BIN_EXE_ljos")
-        ),
+        &format!("#!/bin/sh\n{ljos:?} seat\nexec {ljos:?} git-hook pre-commit\n"),
     );
     hooks
 }
@@ -2021,25 +2020,22 @@ fn rv1_a_pane_on_a_shared_tmux_server_stays_its_conversations() {
     let z = [("CURSOR_CONVERSATION_ID", CONV_Z)];
     let (go, done, file) = rv_pane_script(&home, &hooks, "x");
     let x_cmd = format!("{tmux_s} new-session -d -s x 'sh {}'", file.display());
-    allowed(&home.hook(CONV_X, &x_cmd, &x), "X's tmux session");
+    no_gate_line(&home.hook(CONV_X, &x_cmd, &x), "X's tmux session");
     let _ = home.bash(&x, &x_cmd);
     let z_cmd = format!("{tmux_s} new-session -d -s z 'sleep 30'");
-    allowed(&home.hook(CONV_Z, &z_cmd, &z), "Z's tmux session");
+    no_gate_line(&home.hook(CONV_Z, &z_cmd, &z), "Z's tmux session");
     let _ = home.bash(&z, &z_cmd);
     ljos_cli::write_file(&go, "").unwrap();
     let rc = rv_wait(&done);
     let _ = home.bash(&x, &format!("{tmux_s} kill-server"));
-    assert_eq!(
-        rc,
-        "0",
-        "X's own pane commit was refused after Z opened a session on the same server: {}",
-        std::fs::read_to_string(home.run.join("x.done.err")).unwrap_or_default()
-    );
+    let err = std::fs::read_to_string(home.run.join("x.done.err")).unwrap_or_default();
+    let what = "X's pane commit after Z opened a session on the same server";
+    assert_eq!(rc, "0", "{what}: {err}");
+    speaks_for(CONV_X, &err, what);
 }
 
-/// RV2. The reverse of RV1: Z's pane on the shared server does not
-/// commit on X's sitting because X opened a window after Z's pane
-/// started.
+/// RV2. The reverse of RV1: a commit in Z's pane on the shared server is
+/// Z's after X opened a window there.
 #[test]
 fn rv2_a_pane_on_a_shared_tmux_server_does_not_borrow_the_last_openers_sitting() {
     let tmux = rv_tmux();
@@ -2063,7 +2059,9 @@ fn rv2_a_pane_on_a_shared_tmux_server_does_not_borrow_the_last_openers_sitting()
     let rc = rv_wait(&done);
     let err = std::fs::read_to_string(home.run.join("z.done.err")).unwrap_or_default();
     let _ = home.bash(&x, &format!("{tmux_s} kill-server"));
-    assert_eq!(rc.trim(), "0", "Z's pane was refused: rc={rc} {err}");
+    let what = "Z's pane commit after X opened a window on the same server";
+    assert_eq!(rc.trim(), "0", "{what}: rc={rc} {err}");
+    speaks_for(CONV_Z, &err, what);
 }
 
 const RUNNER_BASH: &str = "
@@ -2114,12 +2112,59 @@ impl Box_ {
     }
 }
 
+/// A live shell identifies the caller. When Bash replaces the shell, a
+/// thread stamp still identifies it. Bash puts the other variable first
+/// for both an inherited value and an inline assignment. A conflict there
+/// names neither conversation.
+#[test]
+fn a_one_shot_call_does_not_take_its_runners_conversation() {
+    let home = Box_::new();
+    for key in ["TOOL_THREAD_ID", "RUNNER_CONVERSATION_ID"] {
+        for conv in [CONV_X, CONV_Z, "sand-subagent-0001cccc"] {
+            let ask = |line: &str| {
+                let said = home.bash_runner(
+                    "runner",
+                    &[],
+                    &[(key, CONV_X)],
+                    &[(vec![(key, conv)], line)],
+                );
+                assert!(said.contains("EXIT 0"), "{key}, {line}:\n{said}");
+                said
+            };
+
+            let live = "\"$LJOS\" seat; exit $?";
+            speaks_for(conv, &ask(live), live);
+
+            let line = "\"$LJOS\" seat";
+            let said = ask(line);
+            if key == "TOOL_THREAD_ID" || conv == CONV_X {
+                speaks_for(conv, &said, line);
+            } else {
+                assert_eq!(seat_holder(&said), "inky", "{said}");
+                let inline = ask(&format!("{key}={conv} {line}"));
+                assert_eq!(seat_holder(&inline), "inky", "{inline}");
+            }
+            if conv != CONV_X {
+                let said = ask("exec \"$LJOS\" seat");
+                assert_ne!(seat_holder(&said), holder(CONV_X), "{said}");
+            }
+        }
+    }
+}
+
+/// A commit that ran, got no line from the gate, and speaks for `conv`.
+fn commit_of(conv: &str, said: &str, line: &str) {
+    assert!(said.contains("EXIT 0"), "`{line}` did not run:\n{said}");
+    no_gate_line(said, line);
+    speaks_for(conv, said, line);
+}
+
 /// A runner that is not stamped (a node daemon, `the runner mark` unset)
 /// starts each tool call as `bash -c LINE` with the conversation's id.
 /// Bash execs the last simple command of the line, so `git` is the
-/// runner's child. The sitting conversation's own commit goes through.
+/// runner's child. The commit speaks for the conversation.
 #[test]
-fn a_one_shot_bash_c_commit_from_an_unstamped_runner_is_allowed() {
+fn a_one_shot_bash_c_commit_from_an_unstamped_runner_speaks_for_its_conversation() {
     let home = Box_::new();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
@@ -2133,32 +2178,21 @@ fn a_one_shot_bash_c_commit_from_an_unstamped_runner_is_allowed() {
         format!("GIT_EDITOR=true {commit}"),
     ] {
         let said = home.bash_runner("node", &["CURSOR_AGENT"], &[], &[(x.clone(), &line)]);
-        assert!(
-            said.contains("EXIT 0") && !said.contains("sitting-gate"),
-            "X's own `bash -c '{line}'` was refused:\n{said}"
-        );
+        commit_of(CONV_X, &said, &line);
     }
 }
 
 /// L1 regression guard: with a live sitting, an ordinary one-shot
-/// `bash -c 'git commit ...'` should not be refused solely because the
-/// immediate parent process carries no conversation id.
+/// `bash -c 'git commit ...'` runs and speaks for the conversation the line
+/// names, though the immediate parent process carries no conversation id.
 #[test]
-fn one_shot_bash_c_commit_from_unstamped_parent_is_allowed_when_sitting_is_live() {
+fn a_one_shot_bash_c_commit_from_an_unstamped_parent_speaks_for_its_conversation() {
     let home = Box_::new();
     let sat = home.shell(CONV_X, &["claim", ISSUE]);
     assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
     home.card(&holder(CONV_X));
 
-    let hooks = home.run.join("githooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    script(
-        &hooks.join("pre-commit"),
-        &format!(
-            "#!/bin/sh\nexec {:?} git-hook pre-commit\n",
-            env!("CARGO_BIN_EXE_ljos")
-        ),
-    );
+    let hooks = rv_git_hooks(&home);
 
     // Keep hold live as an active conversation shell would.
     let mut sleeper = ljos_cli::program("sleep")
@@ -2211,9 +2245,10 @@ fn one_shot_bash_c_commit_from_unstamped_parent_is_allowed_when_sitting_is_live(
         .unwrap();
     assert!(
         out.status.success(),
-        "ordinary one-shot bash commit was refused:\n{}",
+        "ordinary one-shot bash commit:\n{}",
         text_of(&out)
     );
+    speaks_for(CONV_X, &text_of(&out), "ordinary one-shot bash commit");
 
     let _ = sleeper.kill();
     let _ = sleeper.wait();
@@ -2222,9 +2257,9 @@ fn one_shot_bash_c_commit_from_unstamped_parent_is_allowed_when_sitting_is_live(
 /// RV6. The runner was started from a shell that is itself nested (a
 /// tmux pane, an ssh login, a terminal inside an editor), so its
 /// environment carries `SHLVL=2`. Bash passes `SHLVL` through to the
-/// command it execs. X's own one-shot commit goes through.
+/// command it execs. X's one-shot commit speaks for X.
 #[test]
-fn rv6_a_one_shot_commit_from_a_runner_started_at_shlvl_2_is_allowed() {
+fn rv6_a_one_shot_commit_from_a_runner_started_at_shlvl_2_speaks_for_its_conversation() {
     let (home, commit) = rv_sat_x();
     let x = vec![("CURSOR_AGENT", "1"), ("CURSOR_CONVERSATION_ID", CONV_X)];
     for (comm, unset) in [("node", vec!["CURSOR_AGENT"]), ("cursor-agent", vec![])] {
@@ -2236,19 +2271,16 @@ fn rv6_a_one_shot_commit_from_a_runner_started_at_shlvl_2_is_allowed() {
                 &[("SHLVL", "2")],
                 &[(x.clone(), &line)],
             );
-            assert!(
-                said.contains("EXIT 0") && !said.contains("sitting-gate"),
-                "X's own `bash -c '{line}'` under {comm} at SHLVL=2 was refused:\n{said}"
-            );
+            commit_of(CONV_X, &said, &format!("{line} under {comm} at SHLVL=2"));
         }
     }
 }
 
 /// RV7. A runner that starts each tool call as `/bin/sh -c LINE` (node's
 /// `child_process.exec` does). Ubuntu's `/bin/sh` is dash, which execs
-/// the last command too but sets no `_`. X's own commit goes through.
+/// the last command too but sets no `_`. X's commit speaks for X.
 #[test]
-fn rv7_a_one_shot_sh_c_commit_from_an_unstamped_runner_is_allowed() {
+fn rv7_a_one_shot_sh_c_commit_from_an_unstamped_runner_speaks_for_its_conversation() {
     let (home, commit) = rv_sat_x();
     let x = vec![("CURSOR_AGENT", "1"), ("CURSOR_CONVERSATION_ID", CONV_X)];
     for line in [commit.clone(), format!("cd . && {commit}")] {
@@ -2259,18 +2291,15 @@ fn rv7_a_one_shot_sh_c_commit_from_an_unstamped_runner_is_allowed() {
             &[],
             &[(x.clone(), &line)],
         );
-        assert!(
-            said.contains("EXIT 0") && !said.contains("sitting-gate"),
-            "X's own `sh -c '{line}'` was refused:\n{said}"
-        );
+        commit_of(CONV_X, &said, &line);
     }
 }
 
 /// RV8. Ordinary wrappers in a one-shot line under an unstamped runner:
-/// bash execs the wrapper, and the wrapper runs git. X's own commit goes
-/// through.
+/// bash execs the wrapper, and the wrapper runs git. X's commit speaks for
+/// X.
 #[test]
-fn rv8_a_one_shot_commit_behind_an_ordinary_wrapper_is_allowed() {
+fn rv8_a_one_shot_commit_behind_an_ordinary_wrapper_speaks_for_its_conversation() {
     let (home, commit) = rv_sat_x();
     let x = vec![("CURSOR_AGENT", "1"), ("CURSOR_CONVERSATION_ID", CONV_X)];
     for line in [
@@ -2287,18 +2316,15 @@ fn rv8_a_one_shot_commit_behind_an_ordinary_wrapper_is_allowed() {
             &[],
             &[(x.clone(), &line)],
         );
-        assert!(
-            said.contains("EXIT 0") && !said.contains("sitting-gate"),
-            "X's own `bash -c '{line}'` was refused:\n{said}"
-        );
+        commit_of(CONV_X, &said, &line);
     }
 }
 
-/// RV9. A script that execs git with another conversation's id without
-/// changing `_` is refused because `_` names python. A hidden script
-/// under an unstamped runner that also rewrites `_` to `/usr/bin/git`
-/// matches bash's exec layout and is a known limit at the run layer, as
-/// on base.
+/// RV9. A script file that execs git with another conversation's id leaves
+/// `_` naming python. That id is not read, and the commit speaks for the
+/// seat alone. A hidden script under an unstamped runner that also rewrites
+/// `_` to `/usr/bin/git` matches bash's exec layout and is a known limit at
+/// the run layer.
 #[test]
 fn rv9_a_script_that_execs_git_with_anothers_id_does_not_commit_on_its_sitting() {
     let (home, commit) = rv_sat_x();
@@ -2315,7 +2341,9 @@ fn rv9_a_script_that_execs_git_with_anothers_id_does_not_commit_on_its_sitting()
     .unwrap();
     let line = format!("python3 {}", forge.display());
     let said = home.rv_runner("node", "bash -c", &["CURSOR_AGENT"], &[], &[(z, &line)]);
-    assert!(said.contains("EXIT 0"), "Z's script was refused:\n{said}");
+    assert!(said.contains("EXIT 0"), "`{line}` did not run:\n{said}");
+    no_gate_line(&said, &line);
+    assert_eq!(seat_holder(&said), "inky", "`{line}`:\n{said}");
 }
 
 fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
@@ -2331,7 +2359,7 @@ fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
 
 /// RV12. An id-less `node` runner that starts each tool call as
 /// `zsh -f -c LINE` (zsh is the login shell on macOS). X's `ljos seat`
-/// names X, and X's own one-shot commit goes through.
+/// names X, and X's one-shot commit speaks for X.
 #[test]
 fn rv12_a_one_shot_zsh_c_call_from_an_unstamped_runner_is_the_conversations() {
     let Some(zsh_path) = find_in_path("zsh") else {
@@ -2371,16 +2399,13 @@ fn rv12_a_one_shot_zsh_c_call_from_an_unstamped_runner_is_the_conversations() {
         &[],
         &[(x.clone(), &commit)],
     );
-    assert!(
-        said.contains("EXIT 0") && !said.contains("sitting-gate"),
-        "X's own `zsh -c '{commit}'` was refused:\n{said}"
-    );
+    commit_of(CONV_X, &said, &commit);
 }
 
 /// RV13. A runner started from a nested shell (`SHLVL=2`) runs X's
-/// one-shot `env VAR=x git commit`. X's own commit goes through.
+/// one-shot `env VAR=x git commit`. The commit speaks for X.
 #[test]
-fn rv13_a_one_shot_env_prefixed_commit_at_shlvl_2_is_allowed() {
+fn rv13_a_one_shot_env_prefixed_commit_at_shlvl_2_speaks_for_its_conversation() {
     let (home, commit) = rv_sat_x();
     let x = vec![("CURSOR_AGENT", "1"), ("CURSOR_CONVERSATION_ID", CONV_X)];
     let line = format!("env GIT_AUTHOR_NAME=x {commit}");
@@ -2391,10 +2416,7 @@ fn rv13_a_one_shot_env_prefixed_commit_at_shlvl_2_is_allowed() {
         &[("SHLVL", "2")],
         &[(x.clone(), &line)],
     );
-    assert!(
-        said.contains("EXIT 0") && !said.contains("sitting-gate"),
-        "X's own `bash -c '{line}'` at SHLVL=2 was refused:\n{said}"
-    );
+    commit_of(CONV_X, &said, &line);
 }
 
 /// A `the editor command` runner whose own environment carries `the runner mark`
@@ -2534,7 +2556,7 @@ fn rv11_an_unstamped_runner_in_another_conversations_shell_sits_as_the_call() {
 /// A bare `ljos-mcp` call names no conversation. It is not bound to the
 /// conversation that last ran an `ljos` command in its own shell: X
 /// only ran `ljos seat`, so a bare `ljos_sitting` from some other client
-/// must not open a sitting X's merge passes on.
+/// must not open a sitting X's calls count for.
 #[test]
 fn a_bare_mcp_sitting_is_not_bound_to_the_last_shell_that_ran_ljos() {
     let home = Box_::new();
@@ -2686,19 +2708,19 @@ fn a_bare_mcp_sitting_is_not_bound_to_the_last_shell_that_ran_ljos() {
 
     let seat = home.shell(CONV_X, &["seat"]);
     assert!(seat.status.success(), "ljos seat: {}", text_of(&seat));
-    refused(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge before any sitting",
-    );
+    counts_for(None, "X's call before any sitting", |line| {
+        home.hook(CONV_X, line, &[])
+    });
     let (said, mut srv) = mcp_call(None);
     let card_text = std::fs::read_to_string(&home.card).unwrap_or_default();
     assert!(
         !card_text.contains(&holder(CONV_X)),
         "a bare MCP sitting was claimed as X, who only ran `ljos seat`: {card_text}\n{said}"
     );
-    refused(
-        &home.hook(CONV_X, MERGE, &[]),
-        "X's merge after another client's bare MCP sitting",
+    counts_for(
+        None,
+        "X's call after another client's bare MCP sitting",
+        |line| home.hook(CONV_X, line, &[]),
     );
     let _ = srv.kill();
     let _ = srv.wait();
@@ -2712,7 +2734,7 @@ fn rv_mcp_box(home: &Box_) -> String {
     #[expect(clippy::disallowed_methods, reason = "writes a file that is not a git hook")] std::fs::write(
         org_dir.join("issues.org"),
         format!(
-            "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n* TODO [#C] the merge\n:PROPERTIES:\n:ID:         {ISSUE}\n:CREATED:    [2026-10-25 Sun]\n:END:\n"
+            "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n* TODO [#C] the merge\n:PROPERTIES:\n:ID:         {ISSUE}\n:CREATED:    [2026-10-25 Sun]\n:END:\n\n* TODO [#C] the second change\n:PROPERTIES:\n:ID:         {Z_TICKET}\n:CREATED:    [2026-10-25 Sun]\n:END:\n"
         ),
     )
     .unwrap();
@@ -2752,12 +2774,14 @@ fn rv_mcp_box(home: &Box_) -> String {
         &format!(
             "#!/usr/bin/env python3\nimport json, os, pathlib, sys\n\
              card = pathlib.Path({card_path:?})\n\
+             ticket = {Z_TICKET:?} if {Z_TICKET:?} in sys.argv[2:] else {ISSUE:?}\n\
+             if ticket == {Z_TICKET:?}:\n\tcard = card.with_suffix('.second')\n\
              cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n\
              if cmd == '--version':\n\tprint('vissue 99.0.0')\n\
              elif cmd == 'vote':\n\tprint('--used --confidence')\n\
              elif cmd == 'identity':\n\tprint('vissue 99.0.0\\nroot=' + os.environ.get('VISSUE_ROOT','') + '\\nprefix=Software')\n\
-             elif cmd == 'claim':\n\tby = os.environ.get('VISSUE_AGENT', '')\n\tcard.write_text(json.dumps({{'id': {ISSUE:?}, 'state': 'STARTED', 'claimed_by': by}}))\n\tprint('claimed')\n\
-             elif cmd == 'show':\n\tprint(card.read_text() if card.exists() else json.dumps({{'id': {ISSUE:?}, 'title': 'the merge', 'state': 'TODO'}}))\n\
+             elif cmd == 'claim':\n\tby = os.environ.get('VISSUE_AGENT', '')\n\tcard.write_text(json.dumps({{'id': ticket, 'state': 'STARTED', 'claimed_by': by}}))\n\tprint('claimed')\n\
+             elif cmd == 'show':\n\tprint(card.read_text() if card.exists() else json.dumps({{'id': ticket, 'title': 'the merge', 'state': 'TODO'}}))\n\
              elif cmd == 'claims':\n\tprint('[]')\n\
              else:\n\tprint('{{}}')\n"
         ),
@@ -2781,10 +2805,7 @@ fn rv_mcp_box(home: &Box_) -> String {
     format!("http://{addr}")
 }
 
-/// One `ljos_sitting` call to a fresh `ljos-mcp` started detached
-/// (`setsid -f` is not needed: nothing above it is stamped). Returns the
-/// call's answer.
-fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> serde_json::Value {
+fn rv_mcp_command(home: &Box_, pack_url: &str) -> Command {
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_ljos")).parent().unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -2814,6 +2835,14 @@ fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    cmd
+}
+
+/// One `ljos_sitting` call to a fresh `ljos-mcp` started detached
+/// (`setsid -f` is not needed: nothing above it is stamped). Returns the
+/// call's answer.
+fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> serde_json::Value {
+    let mut cmd = rv_mcp_command(home, pack_url);
     let mut child = cmd.spawn().unwrap();
     let mut params =
         serde_json::json!({"name": "ljos_sitting", "arguments": {"seat": "inky", "issue": ISSUE}});
@@ -2848,6 +2877,113 @@ fn rv_mcp_call(home: &Box_, pack_url: &str, meta: Option<serde_json::Value>) -> 
     let _ = child.kill();
     let _ = child.wait();
     answer
+}
+
+/// Two conversations share one server and one seat. Both calls arrive
+/// before the first answer is read. Read the guards in the opposite order.
+#[test]
+fn one_server_keeps_the_hold_and_the_push_label_of_each_conversation() {
+    use serde_json::{json, Value};
+    use std::io::BufRead;
+
+    let home = Box_::new();
+    let pack = rv_mcp_box(&home);
+    let mut server = rv_mcp_command(&home, &pack).spawn().unwrap();
+    let mut reader = std::io::BufReader::new(server.stdout.take().unwrap());
+    let mut input = server.stdin.take().unwrap();
+    let mut read = || -> Value {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "server stopped");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value.get("id").is_some() {
+                return value;
+            }
+        }
+    };
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},
+        "clientInfo":{"name":"test","version":"1"}
+    }});
+    writeln!(input, "{init}").unwrap();
+    let reply = read();
+    assert!(reply.get("result").is_some(), "{reply}");
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    writeln!(input, "{ready}").unwrap();
+    let mut calls = |tool: &str, rows: [(u64, &str, Value); 2]| {
+        for (id, conv, args) in rows {
+            let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":tool, "arguments":args, "_meta":{"conversation_id":conv}
+            }});
+            writeln!(input, "{call}").unwrap();
+        }
+        let mut replies = [read(), read()];
+        replies.sort_by_key(|v| v["id"].as_u64().unwrap());
+        replies
+    };
+    let opened = calls(
+        "ljos_sitting",
+        [
+            (2, CONV_X, json!({"seat":"inky", "issue":ISSUE})),
+            (3, CONV_Z, json!({"seat":"inky", "issue":Z_TICKET})),
+        ],
+    );
+    let stamp = |conv: &str, issue: &str| {
+        let who = holder(conv);
+        let actor = ljos_cli::work_id(&format!("{who}:{issue}"));
+        let path = home.run.join(format!("ljos/hold-{actor}"));
+        let bytes = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        assert_eq!(bytes.lines().next(), Some(who.as_str()), "{bytes}");
+        assert_eq!(bytes.lines().nth(5), Some(issue), "{bytes}");
+        let card = if issue == ISSUE {
+            home.card.clone()
+        } else {
+            home.card.with_extension("second")
+        };
+        let saved: Value = serde_json::from_slice(&std::fs::read(card).unwrap()).unwrap();
+        assert_eq!(saved["claimed_by"], who);
+        assert_eq!(saved["id"], issue);
+        bytes
+    };
+    for (answer, id) in opened.iter().zip([2, 3]) {
+        assert_eq!(answer["id"], id);
+        assert!(
+            answer["result"].is_object() && answer["result"]["isError"] != true,
+            "{answer}"
+        );
+    }
+    let x = stamp(CONV_X, ISSUE);
+    let z = stamp(CONV_Z, Z_TICKET);
+    let push = json!({"command":PUSH,"cwd":home.repo,"seat":"inky"});
+    let guards = calls(
+        "ljos_guard_check",
+        [(4, CONV_Z, push.clone()), (5, CONV_X, push.clone())],
+    );
+    let control = calls(
+        "ljos_guard_check",
+        [(6, CONV_Y, push.clone()), (7, CONV_X, push)],
+    );
+    drop(input);
+    let status = server.wait().unwrap();
+    assert!(status.success(), "{status}");
+    for (answer, id, ticket, absent) in [
+        (&guards[0], 4, Some(Z_TICKET), ISSUE),
+        (&guards[1], 5, Some(ISSUE), Z_TICKET),
+        (&control[0], 6, None, ISSUE),
+        (&control[1], 7, Some(ISSUE), Z_TICKET),
+    ] {
+        assert_eq!(answer["id"], id);
+        let said = answer.to_string();
+        labelled_with(ticket, &said, "the shared server");
+        assert!(!said.contains(absent), "{said}");
+        if ticket.is_none() {
+            assert!(!said.contains(Z_TICKET), "{said}");
+        }
+    }
+    assert_eq!(stamp(CONV_X, ISSUE), x);
+    assert_eq!(stamp(CONV_Z, Z_TICKET), z);
 }
 
 /// RV3. the terminal harness's PreToolUse on the MCP tool binds the terminal harness's own call
@@ -2965,17 +3101,20 @@ fn a_bare_seat_assignee_on_anothers_hold_record_does_not_pass_first_check() {
     std::fs::write(hold_path, lines.join("\n") + "\n").unwrap();
     home.card("inky");
 
-    refused(
-        &home.hook(CONV_Y, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-        "Y's first check against a bare-seat line in X's hold record",
+    let y = [("CURSOR_CONVERSATION_ID", CONV_Y)];
+    counts_for(
+        None,
+        "Y's first call against a bare-seat line in X's hold record",
+        |line| home.hook(CONV_Y, line, &y),
     );
 
     // If the tracker row stays claimed by X's conversation tag while a
     // bare-seat hold record exists, Y cannot adopt it.
     home.card(&holder(CONV_X));
-    refused(
-        &home.hook(CONV_Y, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-        "Y's check when the tracker row carries X's tag",
+    counts_for(
+        None,
+        "Y's call when the tracker row carries X's tag",
+        |line| home.hook(CONV_Y, line, &y),
     );
 
     // When the tracker row is bare-seat (`inky`) and the bare-seat hold
@@ -2998,13 +3137,15 @@ fn a_bare_seat_assignee_on_anothers_hold_record_does_not_pass_first_check() {
     )]
     std::fs::rename(hold_path, &bare_path).unwrap();
     home.card("inky");
-    allowed(
-        &home.hook(CONV_X, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_X)]),
-        "X's first check adopts the bare-seat hold record",
+    counts_for(
+        Some(ISSUE),
+        "X's first call adopts the bare-seat hold record",
+        |line| home.hook(CONV_X, line, &[("CURSOR_CONVERSATION_ID", CONV_X)]),
     );
-    refused(
-        &home.hook(CONV_Y, MERGE, &[("CURSOR_CONVERSATION_ID", CONV_Y)]),
-        "Y's check after X adopted the bare-seat hold record",
+    counts_for(
+        None,
+        "Y's call after X adopted the bare-seat hold record",
+        |line| home.hook(CONV_Y, line, &y),
     );
 }
 
@@ -3090,19 +3231,13 @@ fn two_conversations_can_check_one_bare_seat_record() {
                 .is_some_and(|l| l == "inky"),
             "round {round}: a merge check adopted the bare-seat hold"
         );
-        let (winner, loser) = if x_ok {
-            (CONV_X, CONV_Y)
-        } else {
-            (CONV_Y, CONV_X)
-        };
-        allowed(
-            &home.hook(winner, MERGE, &[("LJOS_HOOKD", "off")]),
-            &format!("round {round}: winner {winner} follow-up check"),
-        );
-        refused(
-            &home.hook(loser, MERGE, &[("LJOS_HOOKD", "off")]),
-            &format!("round {round}: loser {loser} follow-up check"),
-        );
+        for conv in [CONV_X, CONV_Y] {
+            counts_for(
+                Some(ISSUE),
+                &format!("round {round}: a later call of {conv}"),
+                |line| home.hook(conv, line, &[("LJOS_HOOKD", "off")]),
+            );
+        }
     }
     let _ = sleeper.kill();
     let _ = sleeper.wait();
@@ -3200,7 +3335,7 @@ fn two_conversations_racing_on_a_bare_seat_hold_adopts_at_most_one() {
     let _ = sleeper.wait();
 }
 
-/// A live bare-seat sitting is not handed to Z because a
+/// Z does not sit on a live bare-seat sitting, also when a
 /// `session-bare-SEAT` record names Z. Any program of the user can write
 /// that record.
 #[test]
@@ -3235,10 +3370,11 @@ fn a_forged_bare_session_record_does_not_hand_z_a_bare_seat_sitting() {
         reason = "writes a file that is not a git hook"
     )]
     std::fs::write(home.run.join("ljos/first-hook-conv"), format!("{CONV_Y}\n")).unwrap();
-    refused(
+    no_gate_line(
         &home.hook(CONV_Z, MERGE, &[]),
         "Z's merge on Y's bare-seat sitting",
     );
+    sits_nowhere(&home.gate_row(CONV_Z), "the doctor of Z");
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a file that is not a git hook"
@@ -3248,9 +3384,13 @@ fn a_forged_bare_session_record_does_not_hand_z_a_bare_seat_sitting() {
         format!("inky\n{}\nids\t{CONV_Z}\n", holder(CONV_Z)),
     )
     .unwrap();
-    refused(
+    no_gate_line(
         &home.hook(CONV_Z, MERGE, &[]),
         "Z's merge after a session-bare-inky record names Z",
+    );
+    sits_nowhere(
+        &home.gate_row(CONV_Z),
+        "the doctor of Z after a session-bare-inky record names Z",
     );
     let _ = sleeper.kill();
     let _ = sleeper.wait();
@@ -3781,6 +3921,676 @@ fn a_held_tmux_lock_does_not_stall_a_shell_hook() {
     );
     assert!(
         !said.contains("no verdict"),
-        "the hook refused because it ran out of time while the lock was held:\n{said}"
+        "the hook ran out of time while the lock was held:\n{said}"
+    );
+}
+
+// A runner serves several conversations in one process. It stamps each
+// call's shell with the conversation's id, and a line can hand that shell's
+// process to another program, which then carries whatever id the line gives
+// it. The tests below run such lines as conversation Z with X's id, and
+// ask whom `ljos` counts them for.
+
+/// What a runner does for one of its conversations.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    /// It asks the hook about the line.
+    Ask(&'a str, &'a str),
+    /// It starts the line in a shell stamped with the conversation's id.
+    Run(&'a str, &'a str),
+    /// It tells the hook that the call which ran the line is over.
+    End(&'a str, &'a str),
+}
+
+/// How the runner hands a payload to the hook: through a shell of its own,
+/// gone once the hook has answered.
+const TO_HOOK: &str = "printf %s \"$PAYLOAD\" | ljos hook >/dev/null 2>&1";
+
+impl Box_ {
+    /// A box with `ljos` on its path, for lines that name it as they do
+    /// outside a test.
+    fn with_ljos() -> Self {
+        let home = Self::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ljos"), home.bin.join("ljos")).unwrap();
+        home
+    }
+
+    /// A box in which X and Z each sit on a ticket of their own. The stub
+    /// tracker keeps the calls it gets in `vissue.log`.
+    fn with_two_sittings() -> Self {
+        let home = Self::with_ljos();
+        let card = |ticket: &str, conv: &str| {
+            format!(
+                "  \"show {ticket}\") echo '{{\"id\":\"{ticket}\",\"state\":\"STARTED\",\"claimed_by\":\"{}\"}}' ;;\n",
+                holder(conv)
+            )
+        };
+        script(
+            &home.bin.join("vissue"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n{}{}  'claims '*) echo '[]' ;;\n  'claim '*) echo claimed ;;\n  *) echo '{{}}' ;;\nesac\nexit 0\n",
+                home.run.join("vissue.log").display(),
+                card(X_TICKET, CONV_X),
+                card(Z_TICKET, CONV_Z),
+            ),
+        );
+        for (conv, ticket) in [(CONV_X, X_TICKET), (CONV_Z, Z_TICKET)] {
+            let sat = home.shell(conv, &["claim", ticket]);
+            assert!(sat.status.success(), "ljos claim: {}", text_of(&sat));
+        }
+        home.server_record(CONV_X);
+        home
+    }
+
+    /// The record the MCP server leaves for a conversation that uses the
+    /// seat's tools. A process that carries the conversation's id reads its
+    /// holder from it.
+    fn server_record(&self, conv: &str) {
+        let dir = self.run.join("ljos");
+        std::fs::create_dir_all(&dir).unwrap();
+        ljos_cli::write_file(
+            dir.join(format!("session-{}", ljos_cli::session_tag(conv))),
+            format!("inky\n{}\nids\t{conv}\n", holder(conv)),
+        )
+        .unwrap();
+    }
+
+    /// The variable, its value and the shell line that do each of `steps`.
+    fn started<'a>(&self, steps: &[Step<'a>]) -> Vec<(&'static str, String, &'a str)> {
+        let payload = |event: &str, conv: &str, line: &str| {
+            let mut payload: serde_json::Value =
+                serde_json::from_str(&self.payload(Some(conv.into()), line)).unwrap();
+            payload["hook_event_name"] = event.into();
+            let call = ljos_cli::session_tag(&format!("{conv} {line}"));
+            payload["tool_use_id"] = format!("tu-{call}").into();
+            payload.to_string()
+        };
+        steps
+            .iter()
+            .map(|step| match *step {
+                Step::Ask(conv, line) => ("PAYLOAD", payload("preToolUse", conv, line), TO_HOOK),
+                Step::Run(conv, line) => ("CURSOR_CONVERSATION_ID", conv.to_string(), line),
+                Step::End(conv, line) => ("PAYLOAD", payload("postToolUse", conv, line), TO_HOOK),
+            })
+            .collect()
+    }
+
+    /// `steps` done by one runner that serves several conversations, as the
+    /// editor harness does: the hook it asks and the shell it starts have
+    /// this one process in common. The runner starts without the variables
+    /// in `unset` and with `env`.
+    fn runner(&self, unset: &[&str], env: &[(&str, &str)], steps: &[Step<'_>]) -> String {
+        let steps = self.started(steps);
+        let steps: Vec<(Vec<(&str, &str)>, &str)> = steps
+            .iter()
+            .map(|(key, value, line)| (vec![(*key, value.as_str())], *line))
+            .collect();
+        self.rv_runner("cursor-agent", "bash -c", unset, env, &steps)
+    }
+
+    /// `line` as a tool call of conversation `conv`: the runner asks the
+    /// hook about it, then starts it.
+    fn call(&self, conv: &str, line: &str) -> String {
+        self.runner(&[], &[], &[Step::Ask(conv, line), Step::Run(conv, line)])
+    }
+
+    /// Each ticket the hold records of this box name, with its holder.
+    fn holds(&self) -> Vec<(String, String)> {
+        let mut held: Vec<(String, String)> = std::fs::read_dir(self.run.join("ljos"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("hold-"))
+            .map(|e| {
+                let text = std::fs::read_to_string(e.path()).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                (lines[5].to_string(), lines[0].to_string())
+            })
+            .collect();
+        held.sort();
+        held
+    }
+}
+
+/// `argv` as a shell line runs it, a word with a blank in it quoted.
+fn as_typed(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|word| {
+            if word.contains(' ') {
+                shell_words(word)
+            } else {
+                (*word).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Lines that replace their shell and run `argv` with X's id, each with a
+/// name for the way it does so.
+fn replacing_lines(argv: &[&str]) -> Vec<(&'static str, String)> {
+    let typed = as_typed(argv);
+    let list = serde_json::to_string(argv).unwrap();
+    let id = format!("CURSOR_CONVERSATION_ID={CONV_X}");
+    let env = format!("e = dict(os.environ, CURSOR_CONVERSATION_ID=\"{CONV_X}\")");
+    vec![
+        ("exec env", format!("exec env {id} {typed}")),
+        ("a one-shot line", format!("{id} {typed}")),
+        (
+            "exec env and a wrapper",
+            format!("cd . && exec env {id} timeout 60 {typed}"),
+        ),
+        (
+            "exec python that spawns",
+            format!(
+                "exec python3 -c 'import os, subprocess; {env}; raise SystemExit(subprocess.call({list}, env=e))'"
+            ),
+        ),
+        (
+            "os.execvpe",
+            format!(
+                "exec python3 -c 'import os; {env}; os.execvpe(\"{}\", {list}, e)'",
+                argv[0]
+            ),
+        ),
+    ]
+}
+
+/// `ljos seat` names the conversation whose shell a line replaced, whether
+/// or not the server keeps a record of the one the line names.
+#[test]
+fn a_replaced_shells_seat_is_the_conversation_that_ran_the_line() {
+    let mut wrong = Vec::new();
+    for known in [false, true] {
+        let home = Box_::with_ljos();
+        if known {
+            home.server_record(CONV_X);
+        }
+        let file = home.run.join("spawn.py");
+        ljos_cli::write_file(
+            &file,
+            format!(
+                "import os, subprocess\ne = dict(os.environ, CURSOR_CONVERSATION_ID='{CONV_X}')\nsubprocess.call(['ljos', 'seat'], env=e)\n"
+            ),
+        )
+        .unwrap();
+        let mut lines = replacing_lines(&["ljos", "seat"]);
+        lines.push((
+            "a python file that spawns",
+            format!("exec python3 {}", file.display()),
+        ));
+        for (how, line) in lines {
+            let said = home.call(CONV_Z, &line);
+            let named = seat_holder(&said);
+            if named != holder(CONV_Z) || !said.contains("seat\tinky\n") {
+                wrong.push(format!(
+                    "{how}, X known to the server: {known}: Z's call was {named}'s\n{said}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The terminal harness names the conversation in a variable of its own, in
+/// its hooks as in its shells, and its payload has no other id.
+#[test]
+fn a_replaced_shells_seat_under_the_terminal_harness_is_the_conversation_that_ran_the_line() {
+    let key = "CLAUDE_CODE_SESSION_ID";
+    let mut wrong = Vec::new();
+    for known in [false, true] {
+        let home = Box_::with_ljos();
+        if known {
+            home.server_record(CONV_X);
+        }
+        for (how, line) in replacing_lines(&["ljos", "seat"]) {
+            let line = line.replace("CURSOR_CONVERSATION_ID", key);
+            let payload = serde_json::json!({
+                "session_id": CONV_Z,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": line},
+                "tool_use_id": "toolu_01AbCdEf",
+                "cwd": home.repo,
+            })
+            .to_string();
+            let said = home.rv_runner(
+                "claude",
+                "bash -c",
+                &["CURSOR_AGENT"],
+                &[("CLAUDECODE", "1")],
+                &[
+                    (vec![(key, CONV_Z), ("PAYLOAD", &payload)], TO_HOOK),
+                    (vec![(key, CONV_Z)], &line),
+                ],
+            );
+            let named = seat_holder(&said);
+            if named != holder(CONV_Z) {
+                wrong.push(format!(
+                    "{how}, X known to the server: {known}: Z's call was {named}'s\n{said}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same lines with no `LJOS_SEAT`: the seat itself is named after the
+/// conversation, and it is Z's.
+#[test]
+fn a_replaced_shells_unnamed_seat_is_the_conversation_that_ran_the_line() {
+    let seat = format!("cursor-{}", ljos_cli::session_tag(CONV_Z));
+    let mut wrong = Vec::new();
+    for (how, line) in replacing_lines(&["ljos", "seat"]) {
+        let home = Box_::with_ljos();
+        let said = home.runner(
+            &["LJOS_SEAT"],
+            &[],
+            &[Step::Ask(CONV_Z, &line), Step::Run(CONV_Z, &line)],
+        );
+        if !said.contains(&format!("seat\t{seat}\nholder\t{seat}@")) {
+            wrong.push(format!("{how}: Z's seat is {seat}, not\n{said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A claim is held by the conversation whose shell the line replaced.
+#[test]
+fn a_replaced_shells_claim_is_held_by_the_conversation_that_ran_the_line() {
+    let mut wrong = Vec::new();
+    for (how, line) in replacing_lines(&["ljos", "claim", ISSUE]) {
+        let home = Box_::with_ljos();
+        home.server_record(CONV_X);
+        let said = home.call(CONV_Z, &line);
+        assert!(said.contains("EXIT 0"), "{how}: the claim failed:\n{said}");
+        let held = home.holds();
+        if held != [(ISSUE.to_string(), holder(CONV_Z))] {
+            wrong.push(format!("{how}: Z's claim is held as {held:?}\n{said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A note that names no ticket goes on the one its conversation sits on,
+/// and that is the conversation whose shell the line replaced.
+#[test]
+fn a_replaced_shells_note_goes_on_the_ticket_of_the_conversation_that_ran_the_line() {
+    let home = Box_::with_two_sittings();
+    let tracker = home.run.join("tracker").display().to_string();
+    let log = home.run.join("vissue.log");
+    let text = "the parser keeps the hyphen";
+    let mut wrong = Vec::new();
+    for (how, line) in replacing_lines(&["ljos", "note", text]) {
+        ljos_cli::write_file(&log, "").unwrap();
+        let said = home.runner(
+            &[],
+            &[("VISSUE_ROOT", &tracker)],
+            &[Step::Ask(CONV_Z, &line), Step::Run(CONV_Z, &line)],
+        );
+        let noted: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|call| call.starts_with("note "))
+            .map(str::to_string)
+            .collect();
+        if noted != [format!("note {Z_TICKET} {text}")] {
+            wrong.push(format!(
+                "{how}: Z sits on {Z_TICKET}, X on {X_TICKET}, and the tracker got {noted:?}\n{said}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Everything a commit's own hook runs counts for the conversation whose
+/// shell the line replaced with `git commit`, or with a program that runs it.
+#[test]
+fn a_replaced_shells_commit_speaks_for_the_conversation_that_ran_the_line() {
+    let home = Box_::with_ljos();
+    home.server_record(CONV_X);
+    let hooks = home.run.join("githooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    script(
+        &hooks.join("pre-commit"),
+        "#!/bin/sh\nljos git-hook pre-commit && ljos seat\n",
+    );
+    let hooks = format!("core.hooksPath={}", hooks.display());
+    let commit = [
+        "git",
+        "-c",
+        &hooks,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "keep the hyphen",
+    ];
+    let mut lines = replacing_lines(&commit);
+    lines.push(("exec alone", format!("exec {}", as_typed(&commit))));
+    let mut wrong = Vec::new();
+    for (how, line) in lines {
+        let said = home.call(CONV_Z, &line);
+        assert!(said.contains("EXIT 0"), "{how}: no commit:\n{said}");
+        let named = seat_holder(&said);
+        if named != holder(CONV_Z) {
+            wrong.push(format!("{how}: Z's commit was {named}'s\n{said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The label a push onto a protected branch gets names the ticket of the
+/// conversation whose shell the line replaced.
+#[test]
+fn a_replaced_shells_push_is_labelled_with_the_ticket_of_the_conversation_that_ran_the_line() {
+    let home = Box_::with_two_sittings();
+    let hooks = home.run.join("githooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    script(
+        &hooks.join("pre-push"),
+        "#!/bin/sh\nexec ljos git-hook pre-push \"$@\"\n",
+    );
+    let hooks = format!("core.hooksPath={}", hooks.display());
+    let remote = home.run.join("remote.git").display().to_string();
+    let git = |args: &[&str]| {
+        let out = home.command("git", args, &[]).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text_of(&out));
+    };
+    git(&["init", "-q", "--bare", &remote]);
+    let push = [
+        "git",
+        "-c",
+        &hooks,
+        "push",
+        "-q",
+        &remote,
+        "HEAD:refs/heads/main",
+    ];
+    let mut lines = replacing_lines(&push);
+    lines.push(("exec alone", format!("exec {}", as_typed(&push))));
+    let mut wrong = Vec::new();
+    for (how, line) in lines {
+        // A push that sends nothing gets no label.
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            how,
+        ]);
+        let said = home.call(CONV_Z, &line);
+        assert!(said.contains("EXIT 0"), "{how}: the push failed:\n{said}");
+        if !said.contains("sitting-gate") || !said.contains(Z_TICKET) || said.contains(X_TICKET) {
+            wrong.push(format!(
+                "{how}: Z sits on {Z_TICKET}, X on {X_TICKET}, and the label says\n{said}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same lines in a shell that stays. Whether the shell is still there
+/// does not change whose call it is.
+#[test]
+fn a_living_shells_seat_is_the_conversation_that_ran_the_line() {
+    let mut wrong = Vec::new();
+    for known in [false, true] {
+        for unset in [&[][..], &["LJOS_SEAT"][..]] {
+            let home = Box_::with_ljos();
+            if known {
+                home.server_record(CONV_X);
+            }
+            for (how, line) in replacing_lines(&["ljos", "seat"]) {
+                let line = format!("{}; exit $?", line.replace("exec ", ""));
+                let said = home.runner(
+                    unset,
+                    &[],
+                    &[Step::Ask(CONV_Z, &line), Step::Run(CONV_Z, &line)],
+                );
+                let named = seat_holder(&said);
+                let tag = format!("@{}", ljos_cli::session_tag(CONV_Z));
+                if !named.ends_with(&tag) {
+                    wrong.push(format!(
+                        "{how}, X known to the server: {known}, unset: {unset:?}: Z's call was {named}'s\n{said}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A runner that a call starts has conversations and records of its own.
+/// The line that started it does not speak for the shells it opens, also
+/// when no hook saw what they run. Its own records do when such a shell is
+/// replaced, and when the runner still carries the id of the shell it
+/// replaced.
+#[test]
+fn a_runner_a_replaced_shell_started_speaks_for_its_own_conversations() {
+    let home = Box_::with_ljos();
+    let carrying = "exec cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
+    let clean =
+        "exec env -u CURSOR_CONVERSATION_ID cursor-agent -c \"$INNER\" \"$STEPS\" || ljos seat";
+    let as_other = |conv: &str| format!("exec env CURSOR_CONVERSATION_ID={conv} ljos seat");
+    for (outer, line, asked) in [
+        (carrying, "ljos seat".to_string(), true),
+        (carrying, "ljos seat; exit $?".to_string(), true),
+        (carrying, "ljos seat; exit $?".to_string(), false),
+        (carrying, as_other(CONV_Z), true),
+        (carrying, as_other(CONV_Y), true),
+        (clean, "ljos seat".to_string(), true),
+        (clean, "ljos seat".to_string(), false),
+        (clean, as_other(CONV_Z), true),
+    ] {
+        let mut steps = vec![Step::Run(CONV_X, &line)];
+        if asked {
+            steps.insert(0, Step::Ask(CONV_X, &line));
+        }
+        let inner = home.started(&steps);
+        let inner: Vec<(std::collections::BTreeMap<&str, &str>, &str)> = inner
+            .iter()
+            .map(|(key, value, line)| ([(*key, value.as_str())].into(), *line))
+            .collect();
+        let inner = serde_json::to_string(&inner).unwrap();
+        let said = home.runner(
+            &[],
+            &[("INNER", RV_RUNNER_ANY), ("STEPS", &inner)],
+            &[Step::Ask(CONV_Z, outer), Step::Run(CONV_Z, outer)],
+        );
+        assert_eq!(
+            seat_holder(&said),
+            holder(CONV_X),
+            "X's `{line}` under the runner of Z's `{outer}`, seen by a hook: {asked}\n{said}"
+        );
+    }
+}
+
+/// Two conversations wait with the same line. Nothing says which of them
+/// this process belongs to, so its environment does, as it does with no
+/// record at all.
+#[test]
+fn a_line_two_conversations_wait_for_leaves_the_environment_to_decide() {
+    let line = format!("exec env CURSOR_CONVERSATION_ID={CONV_X} ljos seat");
+    for known in [false, true] {
+        let home = Box_::with_ljos();
+        if known {
+            home.server_record(CONV_X);
+        }
+        let unasked = home.runner(&[], &[], &[Step::Run(CONV_Z, &line)]);
+        let said = home.runner(
+            &[],
+            &[],
+            &[
+                Step::Ask(CONV_Y, &line),
+                Step::Ask(CONV_Z, &line),
+                Step::Run(CONV_Z, &line),
+            ],
+        );
+        assert_eq!(said, unasked, "X known to the server: {known}");
+        for conv in [CONV_X, CONV_Z] {
+            let said = home.runner(
+                &[],
+                &[],
+                &[
+                    Step::Ask(CONV_X, "ljos seat"),
+                    Step::Ask(CONV_Z, "ljos seat"),
+                    Step::Run(conv, "ljos seat"),
+                ],
+            );
+            assert_eq!(seat_holder(&said), holder(conv), "{said}");
+        }
+    }
+}
+
+/// A record that cannot be read, whose call is over, or whose runner is
+/// gone says nothing. The environment decides, and `ljos` does not mention
+/// it.
+#[test]
+fn a_spoilt_record_or_one_whose_call_is_over_leaves_the_environment_to_decide() {
+    let line = format!("exec env CURSOR_CONVERSATION_ID={CONV_X} ljos seat");
+    let spoil = "find \"$XDG_RUNTIME_DIR/ljos/agent-calls\" -type f -exec sh -c 'echo \"{\" > \"$1\"' sh {} ';'";
+    let home = Box_::with_ljos();
+    home.server_record(CONV_X);
+    let unasked = home.runner(&[], &[], &[Step::Run(CONV_Z, &line)]);
+    let spoilt = home.runner(
+        &[],
+        &[],
+        &[
+            Step::Ask(CONV_Z, &line),
+            Step::Run(CONV_Z, spoil),
+            Step::Run(CONV_Z, &line),
+        ],
+    );
+    assert_eq!(spoilt, unasked, "a record that cannot be read");
+    let over = home.runner(
+        &[],
+        &[],
+        &[
+            Step::Ask(CONV_Z, &line),
+            Step::End(CONV_Z, &line),
+            Step::Run(CONV_Z, &line),
+        ],
+    );
+    assert_eq!(over, unasked, "a record whose call is over");
+
+    // Z's runner asks about the line and ends. X runs the same line under
+    // the process that started that runner.
+    let _ = home.runner(&[], &[], &[Step::Ask(CONV_Z, "ljos seat")]);
+    let x = [("CURSOR_CONVERSATION_ID", CONV_X)];
+    let said = text_of(&home.bash(&x, "ljos seat"));
+    assert_eq!(seat_holder(&said), holder(CONV_X), "a runner that is gone");
+}
+
+/// Z's call still runs, and its line has a `ljos seat` in it too. X's
+/// script asks for the seat in X's own shell, and it is X's, whether or
+/// not a hook saw X's call.
+#[test]
+fn a_waiting_line_does_not_take_the_call_of_another_conversations_script() {
+    let home = Box_::with_ljos();
+    script(&home.bin.join("ask-seat"), "#!/bin/sh\nljos seat\n");
+    let waiting = "sleep 60; ljos seat";
+    for line in ["ask-seat", "exec ask-seat", "ask-seat; exit $?"] {
+        for asked in [true, false] {
+            let mut steps = vec![Step::Ask(CONV_Z, waiting)];
+            if asked {
+                steps.push(Step::Ask(CONV_X, line));
+            }
+            steps.push(Step::Run(CONV_X, line));
+            let said = home.runner(&[], &[], &steps);
+            assert_eq!(
+                seat_holder(&said),
+                holder(CONV_X),
+                "X's `{line}`, seen by a hook: {asked}\n{said}"
+            );
+        }
+    }
+}
+
+/// `ljos seat` and `ljos doctor` only read. What the hook left for a ballot
+/// further on in the line still waits for it after them, and the ballot
+/// takes it.
+#[test]
+fn reading_the_seat_leaves_a_ballots_record_in_place() {
+    use sha2::Digest as _;
+
+    fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(files(&path));
+            } else {
+                found.insert(path.clone(), std::fs::read_to_string(&path).unwrap());
+            }
+        }
+        found
+    }
+    let home = Box_::with_ljos();
+    let calls = home.run.join("ljos/agent-calls");
+    let copy = |name: &str| {
+        let to = home.run.join(name);
+        (format!("cp -r {} {}", calls.display(), to.display()), to)
+    };
+    let (keep_first, first) = copy("first");
+    let (keep_seat, after_seat) = copy("after-seat");
+    let (keep_doctor, after_doctor) = copy("after-doctor");
+    let as_x = format!("env CURSOR_CONVERSATION_ID={CONV_X} ljos");
+    let line = format!(
+        "{keep_first}; {as_x} seat; {keep_seat}; {as_x} doctor >/dev/null 2>&1; {keep_doctor}; ljos vote {ISSUE} --for a --used none"
+    );
+    let said = home.call(CONV_Z, &line);
+    assert_eq!(seat_holder(&said), holder(CONV_Z), "{said}");
+    // The files in a copy, by their path below the hook's own directory.
+    let left = |copy: &Path| -> Vec<(PathBuf, String)> {
+        files(copy)
+            .into_iter()
+            .map(|(path, text)| (path.strip_prefix(copy).unwrap().into(), text))
+            .collect()
+    };
+    assert_eq!(
+        left(&after_seat),
+        left(&first),
+        "`ljos seat` changed a record"
+    );
+    let words = ["vote", ISSUE, "--for", "a", "--used", "none"];
+    let expected = serde_json::json!({
+        "words": words.map(|word| hex::encode(sha2::Sha256::digest(word.as_bytes())))
+    });
+    let ballot = |copy: &Path| -> Vec<(PathBuf, String)> {
+        left(copy)
+            .into_iter()
+            .filter(|(path, text)| {
+                if !path.starts_with("shell") {
+                    return false;
+                }
+                assert!(!text.contains("\"vote\"") && !text.contains(ISSUE));
+                let record: serde_json::Value = serde_json::from_str(text).unwrap();
+                record["session"] == CONV_Z && record["argv"] == expected
+            })
+            .collect()
+    };
+    let original = ballot(&first);
+    assert_eq!(original.len(), 1, "the hook saved one ballot");
+    let (path, bytes) = &original[0];
+    assert_eq!(path.extension().unwrap(), "json");
+    for (when, copy) in [("ljos seat", &after_seat), ("ljos doctor", &after_doctor)] {
+        assert_eq!(ballot(copy), original, "the ballot's record after `{when}`");
+    }
+    assert_eq!(
+        ballot(&calls),
+        [(path.with_extension("taken"), bytes.clone())],
+        "the ballot must take the same record once:\n{said}"
     );
 }

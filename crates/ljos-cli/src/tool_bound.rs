@@ -623,19 +623,25 @@ pub async fn scope<F: std::future::Future>(tool: &str, fut: F) -> F::Output {
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(worker(f)).await
+}
+
+/// Carry the caller's seat, conversation and deadline to a blocking worker.
+pub(crate) fn worker<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl FnOnce() -> T + Send + 'static {
     let ticket = ticket();
     let seat = crate::call_seat_now();
     let conversation = crate::call_conversation_now();
     let (session, agent) = crate::ballot_sig::call_session_snapshot();
-    tokio::task::spawn_blocking(move || {
+    move || {
         let _guard = ticket.map(Ticket::bind);
         let _seat = seat.map(crate::BoundCallSeat::enter);
         let _conversation = conversation.map(crate::BoundCallConversation::enter);
         let _session = crate::ballot_sig::bind_call_session(session, agent);
         let _retry = crate::pack_link::CallRetryBudget::enter();
         f()
-    })
-    .await
+    }
 }
 
 /// Drop a bound a previous test left on this thread.
