@@ -2112,31 +2112,42 @@ impl Box_ {
     }
 }
 
-/// A shared process starts a fresh shell for each call. Bash can hand
-/// that shell's process to the last command. Either way the call names
-/// its own holder. Without a shell stamp a conflict rules the parent out.
+/// A live shell identifies the caller. When Bash replaces the shell, a
+/// thread stamp still identifies it. Bash puts the other variable first
+/// for both an inherited value and an inline assignment. A conflict there
+/// names neither conversation.
 #[test]
 fn a_one_shot_call_does_not_take_its_runners_conversation() {
     let home = Box_::new();
-    let key = "RUNNER_CONVERSATION_ID";
-    for conv in [CONV_X, CONV_Z, "sand-subagent-0001cccc"] {
-        let ask = |line: &str| {
-            home.bash_runner(
-                "runner",
-                &[],
-                &[(key, CONV_X)],
-                &[(vec![(key, conv)], line)],
-            )
-        };
-        for line in ["\"$LJOS\" seat", "\"$LJOS\" seat; exit $?"] {
+    for key in ["TOOL_THREAD_ID", "RUNNER_CONVERSATION_ID"] {
+        for conv in [CONV_X, CONV_Z, "sand-subagent-0001cccc"] {
+            let ask = |line: &str| {
+                let said = home.bash_runner(
+                    "runner",
+                    &[],
+                    &[(key, CONV_X)],
+                    &[(vec![(key, conv)], line)],
+                );
+                assert!(said.contains("EXIT 0"), "{key}, {line}:\n{said}");
+                said
+            };
+
+            let live = "\"$LJOS\" seat; exit $?";
+            speaks_for(conv, &ask(live), live);
+
+            let line = "\"$LJOS\" seat";
             let said = ask(line);
-            assert!(said.contains("EXIT 0"), "{line}:\n{said}");
-            speaks_for(conv, &said, line);
-        }
-        if conv != CONV_X {
-            let said = ask("exec \"$LJOS\" seat");
-            assert!(said.contains("EXIT 0"), "{said}");
-            assert_ne!(seat_holder(&said), holder(CONV_X), "{said}");
+            if key == "TOOL_THREAD_ID" || conv == CONV_X {
+                speaks_for(conv, &said, line);
+            } else {
+                assert_eq!(seat_holder(&said), "inky", "{said}");
+                let inline = ask(&format!("{key}={conv} {line}"));
+                assert_eq!(seat_holder(&inline), "inky", "{inline}");
+            }
+            if conv != CONV_X {
+                let said = ask("exec \"$LJOS\" seat");
+                assert_ne!(seat_holder(&said), holder(CONV_X), "{said}");
+            }
         }
     }
 }

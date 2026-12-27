@@ -3359,18 +3359,33 @@ fn stamp_from_ancestors() -> Option<Vec<(String, String)>> {
             break;
         }
     }
-    // A runner can start calls for several conversations. Its own id
-    // cannot settle a disagreement with the command it started. A live
-    // shell or Git still supplies the stamp. When Bash replaces itself,
-    // its final program marker identifies the cleaned shell environment.
+    // A shared runner can start calls for several conversations. A
+    // wrapper can also carry the stamp of a shell that is still there.
+    // Keep that stamp when the wrapper and its shell agree. A fresh
+    // one-shot shell has its own stamp or leaves the call unattributed.
     if best_shell.is_none() && start == 0 && !start_is_git {
         if let (Some(parent), Some(here)) = (&mut best_any, self_raw.as_deref()) {
+            let wrapper_shell = match active {
+                [(pid, name), (_, shell), ..]
+                    if is_shell(shell)
+                        && name != "node"
+                        && !is_harness_process(*pid, name)
+                        && !shell_execed_self(here) =>
+                {
+                    ancestor_envs[1].as_deref()
+                }
+                _ => None,
+            };
             let before = parent.len();
             parent.retain(|(key, value)| {
                 !runner_session_var(key, value)
                     || !here
                         .iter()
                         .any(|(k, v)| k == key && v.trim() != value.trim())
+                    || wrapper_shell.is_some_and(|env| {
+                        env.iter()
+                            .any(|(k, v)| k == key && v.trim() == value.trim())
+                    })
             });
             if parent.len() != before && self_has_id && shell_execed_self(here) {
                 best_any.clone_from(&self_clean);
