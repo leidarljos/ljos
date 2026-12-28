@@ -1392,13 +1392,32 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     // continue logging into `.sidecar/pack` without blocking on git.
     drop(pack_lock);
 
-    // Update checkpoint fields immediately in state.
+    let record_checkpoint = |state: &mut TrackerLogState| {
+        state.version = 1;
+        state.last_log_size = state.last_log_size.max(checkpoint_size);
+        if state.last_log_size == checkpoint_size {
+            state.last_log_root = checkpoint_root_hex.clone();
+        }
+        state.last_checkpoint_size = checkpoint_size;
+        state.last_checkpoint_root = checkpoint_root_hex.clone();
+        state.last_checkpoint_origin = checkpoint_origin.clone();
+        state.last_checkpoint_verifier = Some(verifier_text.clone());
+    };
     let mut git_commit: Option<String> = None;
     let mut pushed = false;
     let mut committed_paths_count = 0usize;
     let mut flush_error: Option<String> = None;
 
     if git_active && !snapshot_paths.is_empty() {
+        // HEAD can move before Git returns. Readers need the checkpoint
+        // then, but the writes stay pending until the batch settles.
+        {
+            let _lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
+                .context("lock tracker state for checkpoint")?;
+            let mut state = try_read_state(&root).context("read tracker state for checkpoint")?;
+            record_checkpoint(&mut state);
+            write_state(&root, &state).context("persist tracker checkpoint state")?;
+        }
         let lock = tracker_commit_lock(&root);
         ledgers.check(&root)?;
         let mut live_paths: Vec<String> = Vec::new();
@@ -1467,15 +1486,7 @@ pub fn flush_tracker_log(root: &Path, opts: FlushOptions) -> Result<FlushReport>
     let state_lock = FileLock::acquire(&root.join(TRACKER_STATE_LOCK), false)
         .context("lock tracker state for flush")?;
     let mut state = try_read_state(&root).context("read tracker state for reconciliation")?;
-    state.version = 1;
-    state.last_log_size = state.last_log_size.max(checkpoint_size);
-    if state.last_log_size == checkpoint_size {
-        state.last_log_root = checkpoint_root_hex.clone();
-    }
-    state.last_checkpoint_size = checkpoint_size;
-    state.last_checkpoint_root = checkpoint_root_hex.clone();
-    state.last_checkpoint_origin = checkpoint_origin.clone();
-    state.last_checkpoint_verifier = Some(verifier_text.clone());
+    record_checkpoint(&mut state);
     state.last_flush_error = flush_error.clone();
 
     // Clear pending writes only when a git commit settled them or the tracker

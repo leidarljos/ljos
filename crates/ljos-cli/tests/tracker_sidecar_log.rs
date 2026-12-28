@@ -330,6 +330,44 @@ fn sans_git_tracker_records_checkpoints_and_verifies_without_git() {
 }
 
 #[test]
+fn a_commit_observer_sees_the_checkpoint_before_git_settles_the_batch() {
+    let sb = Sandbox::new(true);
+    let no_spawn = &[("LJOS_TRACKER_GIT_NO_SPAWN", "1")];
+    let note = sb.ljos(&["note", "demo-s1d2", "checkpoint order"], no_spawn);
+    assert!(note.status.success(), "note:\n{}", combined(&note));
+
+    // The hook runs after HEAD moves and before the flush can settle the batch.
+    ljos_cli::install_executable(
+        &sb.tracker.join(".git/hooks/post-commit"),
+        "#!/bin/sh\ncat .sidecar/ljos-state.json > .git/at-commit.json\n",
+    )
+    .unwrap();
+    let out = sb.ljos(&["tracker", "flush", "--no-push", "--json"], no_spawn);
+    assert!(out.status.success(), "flush:\n{}", combined(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["git_commit"].is_string());
+    assert!(report["checkpoint_verifier"].is_string());
+    assert!(report["log_size"].as_u64().unwrap() > 0);
+
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(sb.tracker.join(name)).unwrap()).unwrap()
+    };
+    let seen = read(".git/at-commit.json");
+    assert_eq!(seen["last_checkpoint_size"], report["log_size"]);
+    assert_eq!(seen["last_checkpoint_root"], report["log_root"]);
+    assert_eq!(seen["last_checkpoint_origin"], report["checkpoint_origin"]);
+    assert_eq!(seen["last_checkpoint_verifier"], report["checkpoint_verifier"]);
+    assert_eq!(seen["last_git_flush_size"], 0);
+    assert_eq!(seen["unflushed_writes"], report["committed_writes"]);
+    assert!(seen["unflushed_writes"].as_u64().unwrap() > 0);
+
+    let settled = read(".sidecar/ljos-state.json");
+    assert_eq!(settled["last_git_flush_size"], report["log_size"]);
+    assert_eq!(settled["last_git_commit"], report["git_commit"]);
+    assert_eq!(settled["unflushed_writes"], 0);
+}
+
+#[test]
 fn auto_flush_threshold_spawns_coalesced_background_git_commit() {
     let sb = Sandbox::new(true);
     let env = &[("LJOS_TRACKER_GIT_MAX_WRITES", "2")];
