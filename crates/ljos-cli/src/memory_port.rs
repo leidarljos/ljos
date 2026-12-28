@@ -4144,6 +4144,7 @@ mod tests {
 
     #[test]
     fn scoped_drafts_stay_on_this_machine_and_with_their_tracker() {
+        let _env_read = crate::test_env_read_lock();
         let _env = pack_aside();
         let state = tempfile::tempdir().unwrap();
         let (dir, _) = place("one");
@@ -4202,6 +4203,7 @@ mod tests {
 
     #[test]
     fn scoped_retirement_preserves_the_tracker_copy() {
+        let _env_read = crate::test_env_read_lock();
         let _env = pack_aside();
         let state = tempfile::tempdir().unwrap();
         let (dir, here) = place("existing");
@@ -4238,6 +4240,7 @@ mod tests {
 
     #[test]
     fn scoped_drafts_reject_state_inside_the_tracker() {
+        let _env_read = crate::test_env_read_lock();
         let _env = pack_aside();
         let (dir, here) = place("nested");
         scope_marker(&here);
