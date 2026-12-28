@@ -1778,7 +1778,7 @@ const TRACKER_STUB: &str = r#"#!/bin/sh
 root="$VISSUE_ROOT"
 if [ -z "$root" ]; then root="$ISSUE_ROOT"; fi
 printf '%s\n' "$root" > "$LJOS_MARK/root"
-mkdir -p -- "$root/Software"
+/bin/mkdir -p -- "$root/Software"
 printf x > "$root/Software/landed"
 printf '%s\n' 'demo-abcd  TODO  [#C]  a title'
 "#;
