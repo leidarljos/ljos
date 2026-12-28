@@ -356,7 +356,10 @@ fn a_commit_observer_sees_the_checkpoint_before_git_settles_the_batch() {
     assert_eq!(seen["last_checkpoint_size"], report["log_size"]);
     assert_eq!(seen["last_checkpoint_root"], report["log_root"]);
     assert_eq!(seen["last_checkpoint_origin"], report["checkpoint_origin"]);
-    assert_eq!(seen["last_checkpoint_verifier"], report["checkpoint_verifier"]);
+    assert_eq!(
+        seen["last_checkpoint_verifier"],
+        report["checkpoint_verifier"]
+    );
     assert_eq!(seen["last_git_flush_size"], 0);
     assert_eq!(seen["unflushed_writes"], report["committed_writes"]);
     assert!(seen["unflushed_writes"].as_u64().unwrap() > 0);
