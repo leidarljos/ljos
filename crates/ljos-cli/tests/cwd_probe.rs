@@ -1778,7 +1778,7 @@ const TRACKER_STUB: &str = r#"#!/bin/sh
 root="$VISSUE_ROOT"
 if [ -z "$root" ]; then root="$ISSUE_ROOT"; fi
 printf '%s\n' "$root" > "$LJOS_MARK/root"
-/bin/mkdir -p -- "$root/Software"
+mkdir -p -- "$root/Software"
 printf x > "$root/Software/landed"
 printf '%s\n' 'demo-abcd  TODO  [#C]  a title'
 "#;
@@ -2612,7 +2612,7 @@ fn an_absolute_program_and_a_missing_root_resolve_before_the_park() {
 root="$ISSUE_ROOT"
 if [ -z "$root" ]; then root="$VISSUE_ROOT"; fi
 printf '%s\n' "$root" > "$LJOS_MARK/root"
-mkdir -p -- "$root/Software"
+/bin/mkdir -p -- "$root/Software"
 printf x > "$root/Software/landed"
 printf '%s\n' 'demo-abcd  TODO  [#C]  a title'
 "#,
