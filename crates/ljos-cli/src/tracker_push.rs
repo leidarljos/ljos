@@ -9,6 +9,8 @@
 //! either side. A file that still has two headings with one `:ID:` is
 //! folded. Nothing is force-pushed.
 
+mod push_urls;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -254,6 +256,12 @@ pub(crate) fn push_checkout(start: &Path) -> Result<(), String> {
     let dir = owned.as_path();
     let _publication = acquire_publication_lock(dir)?;
     if let Err(e) = prepare_for_push(dir) {
+        if crate::call_deadline::stalled(&e) {
+            return Err(with_cleanup_if_unlocked(dir, e));
+        }
+        return Err(e);
+    }
+    if let Err(e) = prepare_destinations(dir) {
         if crate::call_deadline::stalled(&e) {
             return Err(with_cleanup_if_unlocked(dir, e));
         }
@@ -734,10 +742,29 @@ fn push_mirrors(dir: &Path) -> Result<(), String> {
 
 fn integrate(dir: &Path) -> Result<(), String> {
     let onto = rebase_target(dir);
-    integrate_from(dir, "origin", &onto)
+    let remote = onto.split_once('/').map_or("origin", |(remote, _)| remote);
+    integrate_from(dir, remote, &onto)
+}
+
+/// A single destination can reject an optimistic push without moving
+/// any other ref. With several destinations one may accept the first
+/// push before another refuses it. Read those tips before the first try.
+fn prepare_destinations(dir: &Path) -> Result<(), String> {
+    let onto = rebase_target(dir);
+    let remote = onto.split_once('/').map_or("origin", |(remote, _)| remote);
+    let extra = push_urls::extra(dir, remote)?;
+    if extra.is_empty() {
+        return Ok(());
+    }
+    integrate_targets(dir, remote, &onto, &extra)
 }
 
 fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
+    let extra = push_urls::extra(dir, remote)?;
+    integrate_targets(dir, remote, onto, &extra)
+}
+
+fn integrate_targets(dir: &Path, remote: &str, onto: &str, extra: &[String]) -> Result<(), String> {
     if push_spent() {
         let err = deadline_line(&["fetch"], Duration::ZERO);
         return Err(with_cleanup_if_unlocked(dir, err));
@@ -751,6 +778,15 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
         let err = first_line(&output_text(&fetched));
         return Err(with_cleanup_if_unlocked(dir, err));
     }
+    let tips = if fetched.status.success() && !extra.is_empty() {
+        let branch = onto
+            .strip_prefix(remote)
+            .and_then(|name| name.strip_prefix('/'))
+            .ok_or("the tracker push branch is missing")?;
+        push_urls::tips(dir, extra, branch)?
+    } else {
+        Vec::new()
+    };
     let Some(_held) = held_lock(dir) else {
         return Err(deadline_line(&["push"], Duration::ZERO));
     };
@@ -769,24 +805,25 @@ fn integrate_from(dir: &Path, remote: &str, onto: &str) -> Result<(), String> {
         }
         return Err(format!("fetch failed: {why}{left}"));
     }
-    let _issues = lock_issue_files(dir, onto)?;
-    // `rebase_onto` checks vault edits after the replay and after the
-    // abort-and-merge fallback. An autostash that did not apply is that
-    // error itself: clearing it here runs `git merge --abort` with no
-    // `MERGE_HEAD` and hides the stash.
-    if let Err(e) = rebase_onto(dir, onto) {
-        if crate::call_deadline::stalled(&e) {
-            return Err(with_cleanup(dir, e));
+    // Replaying a commit already on a second destination can make that
+    // destination reject the new history. Keep every published parent.
+    let integrate = || -> Result<(), String> {
+        for target in std::iter::once(onto).chain(tips.iter().map(String::as_str)) {
+            let _issues = lock_issue_files(dir, target)?;
+            if tips.is_empty() {
+                rebase_onto(dir, target)?;
+            } else if !git(dir, &["merge-base", "--is-ancestor", target, "HEAD"])
+                .status
+                .success()
+            {
+                merge_onto(dir, target)?;
+            }
+            fold_orgs(dir)?;
+            refuse_markers(dir)?;
         }
-        return Err(e);
-    }
-    if let Err(e) = fold_orgs(dir) {
-        if crate::call_deadline::stalled(&e) {
-            return Err(with_cleanup(dir, e));
-        }
-        return Err(e);
-    }
-    match refuse_markers(dir) {
+        Ok(())
+    };
+    match integrate() {
         Err(e) if crate::call_deadline::stalled(&e) => Err(with_cleanup(dir, e)),
         other => other,
     }
@@ -3606,6 +3643,151 @@ mod tests {
         );
         seat_config(&other);
         (dir, work, other)
+    }
+
+    fn two_destinations(work: &Path, first: &Path, second: &Path) {
+        for url in [first, second] {
+            git_must(
+                work,
+                &[
+                    "config",
+                    "--add",
+                    "remote.origin.pushurl",
+                    url.to_str().unwrap(),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_push_url_that_moved_is_merged_before_the_push() {
+        let _env = crate::test_env_lock();
+        let (dir, work, other) = diverging_pair();
+        let first = dir.path().join("remote.git");
+        let second = dir.path().join("second destination.git");
+        git_must(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                second.to_str().unwrap(),
+            ],
+        );
+        two_destinations(&work, &first, &second);
+        for repo in [&first, &second] {
+            git_must(repo, &["config", "receive.denyNonFastForwards", "true"]);
+        }
+
+        let seed = format!("#+TITLE: Work\n\n{}", heading("seed", "Seed"));
+        crate::write_file(work.join("issues.org"), &seed).unwrap();
+        git_must(&work, &["commit", "-q", "-am", "shared"]);
+        // The absent branch on the second destination can be created.
+        publish(&work).unwrap();
+        git_must(&other, &["fetch", "-q", "origin"]);
+        git_must(&other, &["merge", "-q", "--ff-only", "origin/main"]);
+
+        for (repo, key) in [(&other, "from-c"), (&work, "from-a")] {
+            crate::write_file(
+                repo.join("issues.org"),
+                format!("{seed}{}", heading(key, key)),
+            )
+            .unwrap();
+            git_must(repo, &["commit", "-q", "-am", key]);
+        }
+        git_must(
+            &other,
+            &[
+                "push",
+                "-q",
+                second.to_str().unwrap(),
+                "HEAD:refs/heads/main",
+            ],
+        );
+        let published = rev_hash(&other, "HEAD").unwrap();
+        let own = rev_hash(&work, "HEAD").unwrap();
+        crate::write_file(work.join("note.md"), "local edit\n").unwrap();
+        publish(&work).unwrap();
+
+        let saved = rev_hash(&work, "HEAD").unwrap();
+        for repo in [&first, &second] {
+            assert_eq!(rev_hash(repo, "HEAD").unwrap(), saved);
+            for parent in [&published, &own] {
+                git_must(repo, &["merge-base", "--is-ancestor", parent, "HEAD"]);
+            }
+            let shown = git(repo, &["show", "HEAD:issues.org"]);
+            assert!(shown.status.success());
+            let text = String::from_utf8(shown.stdout).unwrap();
+            for key in ["seed", "from-a", "from-c"] {
+                assert_eq!(
+                    text.matches(&format!(":ID:         {key}")).count(),
+                    1,
+                    "{text}"
+                );
+            }
+            assert!(!text.contains("<<<<<<<"), "{text}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(work.join("note.md")).unwrap(),
+            "local edit\n"
+        );
+        publish(&work).unwrap();
+        assert_eq!(rev_hash(&work, "HEAD").unwrap(), saved);
+    }
+
+    #[test]
+    fn explicit_publication_reads_the_named_branch_of_a_second_destination() {
+        let _env = crate::test_env_lock();
+        let (dir, work, other) = diverging_pair();
+        let first = dir.path().join("remote.git");
+        let second = dir.path().join("copy.git");
+        let target = "HEAD:refs/heads/team/notes";
+        git_must(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                second.to_str().unwrap(),
+            ],
+        );
+        git_must(&work, &["push", "-q", "origin", target]);
+        two_destinations(&work, &first, &second);
+        let main = rev_hash(&first, "HEAD").unwrap();
+        crate::write_file(other.join("other.txt"), "from second\n").unwrap();
+        git_must(&other, &["commit", "-q", "-am", "from second"]);
+        git_must(&other, &["push", "-q", second.to_str().unwrap(), target]);
+        publish_explicit(&work, "origin", "team/notes").unwrap();
+        let saved = rev_hash(&work, "HEAD").unwrap();
+        for repo in [&first, &second] {
+            assert_eq!(rev_hash(repo, "refs/heads/team/notes").unwrap(), saved);
+            assert_eq!(
+                git(repo, &["show", "refs/heads/team/notes:other.txt"]).stdout,
+                b"from second\n"
+            );
+        }
+        assert_eq!(rev_hash(&first, "HEAD").unwrap(), main);
+    }
+
+    #[test]
+    fn a_missing_destination_leaves_the_first_tip_untouched() {
+        let _env = crate::test_env_lock();
+        let (dir, work, _other) = diverging_pair();
+        let first = dir.path().join("remote.git");
+        let second = dir.path().join("absent-destination.git");
+        two_destinations(&work, &first, &second);
+        let before = rev_hash(&first, "HEAD").unwrap();
+        crate::write_file(work.join("issues.org"), heading("new", "Local")).unwrap();
+        git_must(&work, &["commit", "-q", "-am", "local"]);
+        let error = push_checkout(&work).unwrap_err();
+        assert!(error.contains("push destination"), "{error}");
+        assert!(!error.contains("absent-destination"), "{error}");
+        assert_eq!(rev_hash(&first, "HEAD").unwrap(), before);
+        assert!(replay_idle(&work));
     }
 
     fn stash_hashes(dir: &std::path::Path) -> String {

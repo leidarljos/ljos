@@ -54,7 +54,11 @@ The tracker row names how many commits origin lacks, and fails when that count
 sits through the push wait. It also fails when another remote of the
 tracker has a different head of the branch, as of the last fetch: two
 seats pushing to two remotes each read only their own writes. A sitting's own tracker push goes to
-every remote that carries the branch. A missing
+every remote that carries the branch.
+When the selected remote has several push URLs, the tracker reads
+each branch tip and merges changes before pushing. An empty destination
+can receive the branch. If a destination cannot be read, the push stops.
+A missing
 claim graph is reported and is not a failure: the first claim creates it.
 A seat nobody named is a warning. The ``seat source`` row says to set one with ``--seat NAME`` or ``export LJOS_SEAT=NAME``. It does not by itself exit 1.
 Git with no author name or email is a warning too. The ``git identity`` row names ``git config --global user.name "Your Name"`` and ``git config --global user.email "you@example.com"``, because the tracker commit is refused until git has both. The row is asked in the tracker checkout, so a name set only there counts. A name or email the environment exports, such as ``GIT_AUTHOR_NAME`` or ``git -c user.name``, does not count, because a tracker commit does not take it.

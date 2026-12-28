@@ -266,6 +266,7 @@ pub mod tool_bound;
 pub mod tools;
 mod tracker_attach;
 pub mod tracker_place;
+mod tracker_projection;
 mod tracker_push;
 mod tracker_repair;
 pub mod tracker_sync;
@@ -8952,6 +8953,10 @@ fn claude_seat_events(claude_settings: &Path) -> Vec<String> {
     else {
         return Vec::new();
     };
+    served_events(&v)
+}
+
+fn served_events(v: &Value) -> Vec<String> {
     v["hooks"]
         .as_object()
         .map(|events| {
@@ -10183,10 +10188,10 @@ fn extra_hook_matchers(event: &str) -> &'static [&'static str] {
     }
 }
 
-/// The events a runner's table asks for, or the default.
-fn hook_events_of(h: &Harness) -> Vec<String> {
+/// A runner that reads both the shared settings and a second file.
+fn paired_events(h: &Harness) -> Option<&'static [&'static str]> {
     if h.name == "grok" {
-        return [
+        Some(&[
             "UserPromptSubmit",
             "PostToolUse",
             "PostToolUseFailure",
@@ -10195,10 +10200,16 @@ fn hook_events_of(h: &Harness) -> Vec<String> {
             "Stop",
             "SessionEnd",
             "SubagentStop",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+        ])
+    } else {
+        None
+    }
+}
+
+/// The events a runner's table asks for, or the default.
+fn hook_events_of(h: &Harness) -> Vec<String> {
+    if let Some(events) = paired_events(h) {
+        return events.iter().map(|event| (*event).to_string()).collect();
     }
     if h.hook_events.is_empty() {
         HOOK_EVENTS.iter().map(|e| (*e).to_string()).collect()
@@ -10647,6 +10658,41 @@ fn hook_installed(file: &Path, events: &[String]) -> bool {
             })
     })
 }
+
+/// Named hooks, special file formats and explicit trust checks follow
+/// their own rules. An ordinary file can also supply a subset of events.
+fn standalone_hooks(h: &Harness) -> Option<&str> {
+    h.hooks.as_deref().filter(|_| {
+        h.hooks_named.is_some()
+            || h.hooks_format.is_some()
+            || h.hooks_trust.is_some()
+            || paired_events(h).is_none()
+    })
+}
+
+/// Describe only the files needed to cover the required events.
+/// Onboarding omits every event already served by the shared settings.
+fn hook_location(path: &Path, required: &[String], beside: &[String]) -> Option<String> {
+    let remaining: Vec<_> = required
+        .iter()
+        .filter(|name| !beside.contains(name))
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        return (!required.is_empty()).then(|| "shared settings".to_string());
+    }
+    if !hook_installed(path, &remaining) {
+        return None;
+    }
+    let mut location = path.display().to_string();
+    if remaining.len() < required.len() {
+        location.push_str(" and shared settings");
+    }
+    Some(location)
+}
+
+#[cfg(test)]
+mod paired_hook_tests;
 
 /// The events the seat's hook takes in the editor harness's hooks file, each with its
 /// timeout in seconds. They are the session start, whose context the
@@ -22432,7 +22478,7 @@ fn harness_rows() -> Vec<Habitat> {
                     }
                 }
             }
-            if let Some(file) = &h.hooks {
+            if let Some(file) = standalone_hooks(h) {
                 let path = expand(file);
                 let installed = match &h.hooks_named {
                     Some(name) => named_hook_installed(&path, name),
@@ -22468,15 +22514,13 @@ fn harness_rows() -> Vec<Habitat> {
             } else if h.name == "grok" {
                 let path = expand("~/.grok/hooks/ljos.json");
                 let beside = claude_seat_events(&expand("~/.claude/settings.json"));
-                let events: Vec<String> = hook_events_of(h)
-                    .into_iter()
-                    .filter(|event| !beside.contains(event))
-                    .collect();
-                let installed = hook_installed(&path, &events);
+                let path = h.hooks.as_deref().map(expand).unwrap_or(path);
+                let location = hook_location(&path, &hook_events_of(h), &beside);
                 rows.push(Habitat {
                     name: "runner hook",
-                    state: if installed {
-                        format!("{}: memory hook on {}", h.name, path.display())
+                    ok: location.is_some(),
+                    state: if let Some(place) = location {
+                        format!("{}: memory hook on {place}", h.name)
                     } else {
                         format!(
                             "{}: no memory hook in {}; ljos onboard --harness {}",
@@ -22485,7 +22529,6 @@ fn harness_rows() -> Vec<Habitat> {
                             h.name
                         )
                     },
-                    ok: installed,
                 });
             } else if h.plugin.is_none() {
                 if let Some(cfg) = &h.config {
@@ -50568,15 +50611,23 @@ fn tracker_show_in_process(id: &str) -> Result<Value> {
     if let Some(card) = issue_spot::find(id).and_then(|spot| spot.card()) {
         return Ok(card);
     }
-    if let Some(card) = READING.with(|r| r.borrow_mut().as_mut().map(|r| r.card(id))) {
+    let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
+    let router = vissue_core::Router::load(layout).map_err(anyhow::Error::from)?;
+    routed_card(&router, id)
+}
+
+fn routed_card(router: &vissue_core::Router, id: &str) -> Result<Value> {
+    if let Some(card) = READING.with(|r| r.borrow_mut().as_mut().map(|r| r.card(router, id))) {
         return card;
     }
-    let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
-    let found = vissue_core::Router::load(layout)
-        .map_err(anyhow::Error::from)?
-        .find_by_id(id)
-        .map_err(anyhow::Error::from)?;
-    vissue_core::agent::show_json(&found.layout, id).map_err(anyhow::Error::from)
+    match router.find_by_id(id) {
+        Ok(found) => vissue_core::agent::show_json(&found.layout, id).map_err(anyhow::Error::from),
+        Err(err @ vissue_core::Error::IssueNotFound { .. }) => {
+            tracker_projection::card(router.default_layout().root(), id)
+                .ok_or_else(|| anyhow::Error::from(err))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// The issue as the tracker crate reads it, or as `vissue show --json`
@@ -50700,9 +50751,7 @@ impl Drop for TrackerReading {
 
 impl ReadOnce {
     /// The card `vissue show --json` prints, from each layout parsed once.
-    fn card(&mut self, id: &str) -> Result<Value> {
-        let layout = vissue_core::Layout::resolve(None, None).map_err(anyhow::Error::from)?;
-        let router = vissue_core::Router::load(layout).map_err(anyhow::Error::from)?;
+    fn card(&mut self, router: &vissue_core::Router, id: &str) -> Result<Value> {
         let mut hits = Vec::new();
         for layout in router.unique_layouts() {
             let key = (layout.root().to_path_buf(), layout.prefix().to_string());
@@ -50726,7 +50775,8 @@ impl ReadOnce {
                     .map_err(anyhow::Error::from)?;
                 Ok(serde_json::to_value(detail)?)
             }
-            [] => bail!("{id} is not in the tracker"),
+            [] => tracker_projection::card(router.default_layout().root(), id)
+                .ok_or_else(|| anyhow::anyhow!("{id} is not in the tracker")),
             _ => bail!(
                 "issue {id} is in more than one tracker and VISSUE_ROOT must name one of them, so run `ljos ready`."
             ),

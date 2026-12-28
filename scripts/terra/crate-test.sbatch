@@ -15,10 +15,12 @@
 # crate only one side tested is not reported as broken. The job exits 1
 # when there is a NEW failure.
 #   sbatch --time=03:00:00 --mem=16G crate-test.sbatch --baseline origin/main ~/Git/Github/ljos
-# Failures that come from the job's environment rather than the code show
-# on both sides and cancel out: no vissue or shellcheck on the job's PATH,
-# and a packsetd already listening on the default port.
+# The normal run reports the test exit code, then any format or lint
+# failure if the tests passed. A comparison reports new test failures.
 set -uo pipefail
+# Batch shells can start without the user tools the tests call.
+export PATH="$HOME/.local/bin:$HOME/.local/pkgs/usr/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS=${SLURM_CPUS_PER_TASK:?missing job CPU count}
 baseline=
 if [ "${1:-}" = --baseline ]; then
     baseline=${2:?--baseline needs a git ref}
@@ -26,13 +28,29 @@ if [ "${1:-}" = --baseline ]; then
 fi
 repo=${1:?repository path}; shift || true
 cd "$repo" || exit 1
-# A tree synced over the checkout is not what upstream holds; it is tested as it is.
+repo=$PWD
+# A tree synced over the checkout is tested as it is.
 dirty=
 [ -z "$(git status --porcelain 2>/dev/null)" ] || dirty=" (dirty)"
+if [ -z "$dirty" ]; then
+    git pull -q --ff-only || exit 1
+fi
 echo "== $(basename "$repo") $(git log --oneline -1 | cut -c1-70)$dirty"
-[ -n "$dirty" ] || git pull -q --ff-only 2>&1 | tail -1
-cargo fmt --all --check && echo FMT-CLEAN
-cargo clippy --workspace --all-targets -- -D warnings 2>&1 | grep -E "^(error|warning)" -A 8 | head -30
+out=$repo/target/crate-test
+if [ -z "$baseline" ]; then
+    out=$out/${SLURM_JOB_ID:?missing job id}
+fi
+mkdir -p "$out" || exit 1
+
+# Drain each command before reading the log. Closing a pipe while Cargo
+# is still writing can stop a check before it reaches the last crate.
+cargo fmt --all --check >"$out/fmt.log" 2>&1
+fmt=$?
+if [ "$fmt" = 0 ]; then echo FMT-CLEAN; else cat "$out/fmt.log"; fi
+cargo clippy --locked -j "$SLURM_CPUS_PER_TASK" --workspace --all-targets -- -D warnings >"$out/clippy.log" 2>&1
+lint=$?
+if [ "$lint" != 0 ]; then cat "$out/clippy.log"; fi
+echo "cargo fmt exit=$fmt, cargo clippy exit=$lint (logs in $out)"
 
 # The failing tests of one full run, sorted, each named with its test
 # binary: `ljos_cli tests::x`. A doc test's line number is left out, so a
@@ -72,34 +90,39 @@ totals() {
     grep -E '^test result:' "$1" | awk -v side="$2" '{p+=$4; f+=$6} END {print "== " side " totals: " p+0 " passed, " f+0 " failed"}'
 }
 
-if [ -z "$baseline" ]; then
-    cargo test --locked --workspace --no-fail-fast "$@" 2>&1 | grep -E "^(test result:|failures:|---- )|panicked|assertion|left:|right:|stalled|error(\[|:)" -A2 | head -60
-    echo CRATE-TEST-DONE
-    exit 0
-fi
-
-out=$repo/target/crate-test
-mkdir -p "$out"
-
-# One side's tests; a run that ends with no test result is RUN-FAILED.
 run_side() {
-    local log=$1
+    local log=$1 code
     shift
-    cargo test --locked --workspace --no-fail-fast "$@" >"$log" 2>&1
-    local code=$?
-    # No test result at all, or cargo ended by a signal (Slurm's time or
-    # memory limit) with targets left unrun.
-    if { [ "$code" -ne 0 ] && ! grep -q '^test result:' "$log"; } || [ "$code" -gt 128 ]; then
-        echo "RUN-FAILED: cargo exited $code before every test ran; see $log"
+    cargo test --locked -j "$SLURM_CPUS_PER_TASK" --workspace --no-fail-fast "$@" >"$log" 2>&1
+    code=$?
+    echo "cargo test exit=$code (full log: $log)"
+    if [ -z "$baseline" ]; then
+        grep -E "^(test result:|failures:|---- )|panicked|assertion|left:|right:|stalled|error(\\[|:)" -A2 "$log"
+        if [ "$code" -ne 0 ]; then return "$code"; fi
+    fi
+    # An interrupted run is not a usable side of a comparison.
+    if ! grep -q '^test result:' "$log" || [ "$code" -gt 128 ]; then
+        echo "RUN-FAILED: cargo exited $code without a complete run; see $log"
         tail -5 "$log"
-        exit 1
+        return 1
+    fi
+    if [ "$code" -ne 0 ] && [ -z "$(failures "$log")" ]; then
+        return "$code"
     fi
 }
 
 run_side "$out/branch.log" "$@"
+status=$?
+if [ -z "$baseline" ]; then
+    echo CRATE-TEST-DONE
+    if [ "$status" -ne 0 ]; then exit "$status"; fi
+    if [ "$fmt" -ne 0 ]; then exit "$fmt"; fi
+    exit "$lint"
+fi
+[ "$status" -eq 0 ] || exit "$status"
 failures "$out/branch.log" >"$out/branch.fail"
 
-git fetch -q origin 2>&1 | tail -1
+git fetch -q origin || exit 1
 sha=$(git rev-parse --verify -q "$baseline^{commit}") || { echo "BASELINE-FAILED: no commit $baseline"; exit 1; }
 # A clone, not a worktree, so .git is a directory on both sides, and with
 # its own config; cargo also reads the checkout's .cargo/config.toml above
@@ -114,8 +137,7 @@ if ! git -C "$base_tree" checkout -q --force --detach "$sha" || ! git -C "$base_
     echo "BASELINE-FAILED: cannot check out $baseline in $base_tree"
     exit 1
 fi
-(cd "$base_tree" && CARGO_TARGET_DIR=$out/baseline-target run_side "$out/baseline.log" "$@")
-[ -s "$out/baseline.log" ] && grep -q '^test result:' "$out/baseline.log" || exit 1
+(cd "$base_tree" && CARGO_TARGET_DIR=$out/baseline-target run_side "$out/baseline.log" "$@") || exit 1
 failures "$out/baseline.log" >"$out/baseline.fail"
 
 echo "== branch: $(grep -c '' "$out/branch.fail") failing; $baseline ($(git rev-parse --short "$sha")): $(grep -c '' "$out/baseline.fail") failing"

@@ -24,6 +24,8 @@ use serde_json::{json, Value};
 
 use sha2::{Digest, Sha256};
 
+mod drafts;
+
 /// Format tag on every header and row this command writes.
 pub const FORMAT: &str = "ljos-memory-1";
 
@@ -661,11 +663,7 @@ fn keep_empty_at(place: &Place, kind: &str) {
         retired: false,
         retracted_by: None,
     };
-    let path = place
-        .home
-        .join("kept")
-        .join(format!("{}.json", row.content_sha256));
-    let _ = write_if_absent(&path, &serde_json::to_vec_pretty(&row).unwrap_or_default());
+    let _ = drafts::store(&place.home, "kept", &row);
 }
 
 /// A sync row the pack did not take. Search still finds the text.
@@ -746,9 +744,7 @@ fn write_kept(
         retired: false,
         retracted_by: None,
     };
-    let path = place.home.join("kept").join(format!("{digest}.json"));
-    write_if_absent(&path, &serde_json::to_vec_pretty(&row)?)?;
-    Ok(())
+    drafts::store(&place.home, "kept", &row)
 }
 
 fn secret_source(source: &Value) -> bool {
@@ -2903,31 +2899,11 @@ fn load_export_rows(place: &Place) -> Vec<Row> {
 }
 
 fn load_kept(place: &Place) -> Vec<Row> {
-    let dir = place.home.join("kept");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let text = crate::private_file::read_slot_text(&place.home, &entry.path())?;
-            serde_json::from_str::<Row>(&text).ok()
-        })
-        .collect()
+    drafts::rows(&place.home, "kept")
 }
 
 fn load_attempts(place: &Place) -> Vec<Row> {
-    let dir = place.home.join("attempts");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let text = crate::private_file::read_shared_file(&entry.path())?;
-            serde_json::from_str::<Row>(&text).ok()
-        })
-        .collect()
+    drafts::rows(&place.home, "attempts")
 }
 
 fn load_rows(place: &Place, attempts: bool) -> Vec<Row> {
@@ -3102,7 +3078,7 @@ fn selected(place: &Place, query: &str, filter: &SourceFilter, attempts: bool) -
 /// When nothing in the slot matches, `hits` is left unchanged.
 pub fn append_recall(hits: &mut Vec<Hit>, query: &str, limit: usize) {
     let home = memory_home();
-    if !home.exists() {
+    if !drafts::present(&home) {
         return;
     }
     let place = Place {
@@ -3162,7 +3138,7 @@ fn merge_filtered(
     floor: Option<f64>,
 ) {
     let home = memory_home();
-    if !home.exists() {
+    if !drafts::present(&home) {
         if filter.active() {
             hits.clear();
         }
@@ -3319,17 +3295,16 @@ pub(crate) fn retire_imported(id: &str, why: Option<&str>) -> Result<Option<Reti
         return Ok(None);
     }
     let home = memory_home();
-    if !home.exists() {
+    if !drafts::present(&home) {
         return Ok(None);
     }
-    let _held = lock_home(&home);
-    if let Some(found) = retire_indexes(&home, id, why)? {
-        return Ok(Some(found));
+    if home.join("imports").exists() {
+        let _held = lock_home(&home);
+        if let Some(found) = retire_indexes(&home, id, why)? {
+            return Ok(Some(found));
+        }
     }
-    if let Some(found) = retire_kept(&home, id, why)? {
-        return Ok(Some(found));
-    }
-    Ok(None)
+    drafts::retire(&home, id, why)
 }
 
 fn collect_import_ids(home: &Path, ids: &mut Vec<String>) {
@@ -3372,19 +3347,7 @@ fn import_rows(home: &Path) -> Vec<Row> {
 }
 
 fn load_kept_rows(home: &Path, rows: &mut Vec<Row>) {
-    let kept = home.join("kept");
-    if let Ok(entries) = std::fs::read_dir(&kept) {
-        let mut entries: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let Some(text) = crate::private_file::read_slot_text(home, &entry.path()) else {
-                continue;
-            };
-            if let Ok(row) = serde_json::from_str::<Row>(&text) {
-                rows.push(row);
-            }
-        }
-    }
+    rows.extend(drafts::rows(home, "kept"));
 }
 
 fn retire_indexes(home: &Path, id: &str, why: Option<&str>) -> Result<Option<RetiredImport>> {
@@ -3457,31 +3420,6 @@ fn retire_index_file(
         &row,
         posted_pack_id(home, slot, &row.content_sha256),
     )))
-}
-
-fn retire_kept(home: &Path, id: &str, why: Option<&str>) -> Result<Option<RetiredImport>> {
-    let dir = home.join("kept");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(None);
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        let Some(bytes) = crate::private_file::read_slot_file(home, &path) else {
-            continue;
-        };
-        let Ok(mut row) = serde_json::from_slice::<Row>(&bytes) else {
-            continue;
-        };
-        if row.id != id {
-            continue;
-        }
-        if !row_retired(&row) {
-            mark_retired(&mut row, why);
-            write_private(&path, &serde_json::to_vec_pretty(&row)?)?;
-        }
-        return Ok(Some(retired_of(&row, None)));
-    }
-    Ok(None)
 }
 
 fn mark_retired(row: &mut Row, why: Option<&str>) {
@@ -4144,11 +4082,7 @@ fn store_label_row(place: &Place, label: &str, detail: &str, effect: &str) -> Re
         retired: false,
         retracted_by: None,
     };
-    write_if_absent(
-        &place.home.join("attempts").join(format!("{digest}.json")),
-        &serde_json::to_vec_pretty(&row)?,
-    )?;
-    Ok(())
+    drafts::store(&place.home, "attempts", &row)
 }
 
 pub fn record_memory_error(args: &[String], err: &str) {
@@ -4184,11 +4118,7 @@ fn store_attempt(place: &Place, args: &[String], err: &str) -> Result<()> {
         retired: false,
         retracted_by: None,
     };
-    write_if_absent(
-        &place.home.join("attempts").join(format!("{digest}.json")),
-        &serde_json::to_vec_pretty(&row)?,
-    )?;
-    Ok(())
+    drafts::store(&place.home, "attempts", &row)
 }
 
 #[cfg(test)]
@@ -4204,6 +4134,128 @@ mod tests {
             machine: format!("machine-{name}"),
         };
         (dir, place)
+    }
+
+    fn scope_marker(place: &Place) {
+        let dir = place.home.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        crate::write_file(dir.join("sync.toml"), "name = \"desk\"\n").unwrap();
+    }
+
+    #[test]
+    fn scoped_drafts_stay_on_this_machine_and_with_their_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = pack_aside();
+        let state = tempfile::tempdir().unwrap();
+        let (dir, _) = place("one");
+        let (_other, mut other) = place("two");
+        let _restore = RestoredEnv::capture(&["XDG_STATE_HOME", "VISSUE_ROOT", "LJOS_SEAT"]);
+        // SAFETY: pack_aside holds the environment lock through restoration.
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", state.path());
+            std::env::set_var("VISSUE_ROOT", dir.path());
+            std::env::set_var("LJOS_SEAT", "seat-drafts");
+        }
+        let here = Place::current();
+        other.seat.clone_from(&here.seat);
+        scope_marker(&here);
+        scope_marker(&other);
+        let local = drafts::slot(&here.home).unwrap();
+        assert!(local.starts_with(state.path()));
+        assert_ne!(local, drafts::slot(&other.home).unwrap());
+        let bare = crate::note_queue::state_dir().join("memory");
+        assert_eq!(drafts::slot(&bare).unwrap(), bare);
+        assert!(load_rows(&here, true).is_empty());
+        assert!(!local.exists());
+
+        let text = "zircon on the desk";
+        keep_unattached_at(&here, text);
+        keep_empty_at(&here, "note");
+        store_label_row(&here, "warning", "firings", "failed").unwrap();
+        store_attempt(&here, &["memory".into()], "os error 2").unwrap();
+        assert_eq!(load_kept(&here).len(), 2);
+        assert_eq!(load_attempts(&here).len(), 2);
+        assert!(load_rows(&other, true).is_empty());
+        let mut hits = Vec::new();
+        append_recall(&mut hits, "zircon", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, text);
+        let id = format!("local:{}", sha256_hex(text.as_bytes()));
+        assert!(import_row_ids().contains(&id));
+        hits.clear();
+        merge_search(&mut hits, "zircon", 5, &SourceFilter::default(), false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, text);
+        other.seat.push_str("-other");
+        other.home.clone_from(&here.home);
+        assert!(load_search_rows(&other, true).is_empty());
+
+        assert!(retire_imported(&id, Some("superseded")).unwrap().is_some());
+        assert!(!import_row_ids().contains(&id));
+        assert!(show_copies()
+            .iter()
+            .any(|row| row["id"] == id && row["tombstone"] == true));
+        hits.clear();
+        append_recall(&mut hits, "zircon", 5);
+        assert!(hits.is_empty());
+        assert!(!here.home.exists());
+    }
+
+    #[test]
+    fn scoped_retirement_preserves_the_tracker_copy() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = pack_aside();
+        let state = tempfile::tempdir().unwrap();
+        let (dir, here) = place("existing");
+        let _restore = RestoredEnv::capture(&["XDG_STATE_HOME", "VISSUE_ROOT"]);
+        // SAFETY: pack_aside holds the environment lock through restoration.
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", state.path());
+            std::env::set_var("VISSUE_ROOT", dir.path());
+        }
+        let text = "garnet on the shelf";
+        keep_unattached_at(&here, text);
+        store_label_row(&here, "warning", "firings", "failed").unwrap();
+        let row = load_kept(&here).pop().unwrap();
+        let old = here
+            .home
+            .join("kept")
+            .join(format!("{}.json", row.content_sha256));
+        let bytes = std::fs::read(&old).unwrap();
+        scope_marker(&here);
+        assert_eq!(load_kept(&here).len(), 1);
+        assert_eq!(load_attempts(&here).len(), 1);
+        store_label_row(&here, "warning", "firings", "failed").unwrap();
+        assert_eq!(load_attempts(&here).len(), 1);
+        assert!(retire_imported(&row.id, Some("moved")).unwrap().is_some());
+        keep_unattached_at(&here, text);
+        assert_eq!(std::fs::read(old).unwrap(), bytes);
+        let kept = load_kept(&here);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].retracted_by.as_deref(), Some("moved"));
+        assert!(row_retired(&kept[0]));
+        assert!(selected(&here, "garnet", &SourceFilter::default(), false).is_empty());
+        assert!(!here.home.join("write.lock").exists());
+    }
+
+    #[test]
+    fn scoped_drafts_reject_state_inside_the_tracker() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = pack_aside();
+        let (dir, here) = place("nested");
+        scope_marker(&here);
+        let _restore = RestoredEnv::capture(&["XDG_STATE_HOME"]);
+        // SAFETY: pack_aside holds the environment lock through restoration.
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", dir.path().join("nested"));
+        }
+        let err = store_label_row(&here, "warning", "firings", "failed").unwrap_err();
+        assert!(
+            err.to_string().contains("outside the scoped tracker"),
+            "{err}"
+        );
+        assert!(!dir.path().join("nested").exists());
+        assert!(!here.home.exists());
     }
 
     /// Point this test away from the default pack port.
