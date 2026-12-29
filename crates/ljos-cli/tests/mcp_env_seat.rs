@@ -25,24 +25,21 @@ fn call_mcp(
     call_mcp_env(path, home, tracker, pack_url, pack_home, seat, &[], calls)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn call_mcp_env(
+fn seat_command(
+    program: &str,
     path: &str,
     home: &Path,
     tracker: &Path,
     pack_url: &str,
     pack_home: &Path,
-    seat: Option<&str>,
-    env: &[(&str, &str)],
-    calls: &[(&str, serde_json::Value)],
-) -> Vec<serde_json::Value> {
+) -> Command {
     let runtime = home.join("run");
     std::fs::create_dir_all(&runtime).unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "starts a program outside git hook code"
     )]
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ljos-mcp"));
+    let mut cmd = Command::new(program);
     cmd.env_clear()
         .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
         .env("PATH", path)
@@ -62,6 +59,28 @@ fn call_mcp_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     seat_env::clear(&mut cmd);
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_mcp_env(
+    path: &str,
+    home: &Path,
+    tracker: &Path,
+    pack_url: &str,
+    pack_home: &Path,
+    seat: Option<&str>,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value)],
+) -> Vec<serde_json::Value> {
+    let mut cmd = seat_command(
+        env!("CARGO_BIN_EXE_ljos-mcp"),
+        path,
+        home,
+        tracker,
+        pack_url,
+        pack_home,
+    );
     if let Some(seat) = seat {
         cmd.env("LJOS_SEAT", seat);
     }
@@ -162,6 +181,119 @@ fn result_text(answer: &serde_json::Value) -> String {
                 })
                 .unwrap_or_default()
         })
+}
+
+/// Reading a letter marks it read for the same conversation on both
+/// interfaces. The other conversation and its parent keep their letters.
+#[test]
+fn the_command_line_and_shared_server_agree_on_read_receipts() {
+    let pack = ljos_test_boot::Packsetd::open();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let tracker = dir.path().join("tracker");
+    std::fs::create_dir_all(tracker.join("Software")).unwrap();
+    let shipped: ljos_cli::Harnesses = toml::from_str(ljos_cli::HARNESSES_EXAMPLE).unwrap();
+    let parent = shipped
+        .harness
+        .iter()
+        .map(|row| row.name.as_str())
+        .find(|name| ljos_cli::same_memory_family(name, &format!("{name}-ab12cd34ef")))
+        .expect("a shipped seat with conversation addresses");
+    let first = format!("{parent}-ab12cd34ef");
+    let second = format!("{parent}-ba21dc43fe");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(
+        tracker.join("vissue.toml"),
+        format!("prefix = \"Software\"\n\n[seats.alice]\n\n[seats.{parent}]\n"),
+    )
+    .unwrap();
+    let path = "/usr/bin:/bin";
+    let cli = |seat: &str, args: &[&str]| {
+        let out = seat_command(
+            env!("CARGO_BIN_EXE_ljos"),
+            path,
+            &home,
+            &tracker,
+            pack.url(),
+            pack.pack_home(),
+        )
+        .env("LJOS_SEAT", seat)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let letters = ["red apple", "yellow pear", "ripe plum", "green lime"];
+    let only = |text: &str, want: &str| {
+        for letter in letters {
+            assert_eq!(
+                text.matches(letter).count(),
+                usize::from(letter == want),
+                "{want}: {text}"
+            );
+        }
+    };
+    for (to, letter) in [(first.as_str(), letters[0]), (parent, letters[1])] {
+        let sent = cli("alice", &["send", to, letter, "--new-seat"]);
+        assert!(sent.contains(&format!("from alice to {to}")), "{sent}");
+    }
+    let calls = [
+        ("ljos_inbox", serde_json::json!({"seat": first})),
+        (
+            "ljos_send",
+            serde_json::json!({
+                "seat": "alice", "to": format!("{parent}@ba21dc43fe"),
+                "text": letters[2], "new_seat": true
+            }),
+        ),
+        (
+            "ljos_send",
+            serde_json::json!({"seat": first, "to": "alice", "text": letters[3]}),
+        ),
+    ];
+    let server = |calls: &[(&str, serde_json::Value)]| {
+        call_mcp(
+            path,
+            &home,
+            &tracker,
+            pack.url(),
+            pack.pack_home(),
+            None,
+            calls,
+        )
+    };
+    let answers = server(&calls);
+    only(&result_text(&answers[0]), letters[0]);
+    let ack = result_text(&answers[1]);
+    assert!(ack.contains(&format!("from alice to {second}")), "{ack}");
+    let reply = result_text(&answers[2]);
+    assert!(reply.contains(&format!("from {first} to alice")), "{reply}");
+    assert!(cli(&first, &["inbox"]).contains("nothing unread"));
+    only(&cli(&first, &["inbox", "--all"]), letters[0]);
+    only(&cli(parent, &["inbox"]), letters[1]);
+    only(&cli(&second, &["inbox"]), letters[2]);
+    let answer = cli("alice", &["inbox"]);
+    only(&answer, letters[3]);
+    assert!(answer.contains(&first), "{answer}");
+
+    let read =
+        [parent, &first, &second].map(|seat| ("ljos_inbox", serde_json::json!({"seat": seat})));
+    let receipts = server(&read);
+    assert_eq!(receipts.len(), read.len());
+    for receipt in receipts {
+        let text = result_text(&receipt);
+        assert!(text.contains("nothing unread"), "{text}");
+        only(&text, "");
+    }
 }
 
 #[test]
