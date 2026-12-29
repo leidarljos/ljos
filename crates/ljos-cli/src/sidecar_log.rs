@@ -23,6 +23,7 @@ mod ledger;
 mod pack_writer;
 #[cfg(test)]
 mod recovery_tests;
+mod writer_tiles;
 
 pub use pack_writer::PackWriter;
 use std::collections::{BTreeMap, BTreeSet};
@@ -818,7 +819,7 @@ pub fn record_writes(
         Err(err) => return queue(&format!("sidecar pack lock failed: {err}")),
     };
     let store = match pack_writer::open(&root, &pack_lock) {
-        Ok(store) => store,
+        Ok(store) => writer_tiles::WriterTiles::new(store),
         Err(err) => return queue(&format!("sidecar pack open failed: {err}")),
     };
     let mut sidecar = match open_sidecar_recovering_stale_lock(&store) {
@@ -1173,9 +1174,9 @@ fn is_tiles_lock_error(msg: &str) -> bool {
 /// Open [`Sidecar`] on `store`, clearing a dead same-host process's stale
 /// `.state/treeState.lock` or `.state/publish.lock` when this caller already
 /// holds `.sidecar/ljos-pack.lock`.
-fn open_sidecar_recovering_stale_lock(
-    store: &PackStore,
-) -> std::result::Result<Sidecar<&PackStore>, rfc9162_log::Error> {
+fn open_sidecar_recovering_stale_lock<S: TileStore>(
+    store: &S,
+) -> std::result::Result<Sidecar<&S>, rfc9162_log::Error> {
     match Sidecar::open(store) {
         Ok(sidecar) => Ok(sidecar),
         Err(rfc9162_log::Error::Tiles(msg)) if is_tiles_lock_error(&msg) => {
@@ -1193,7 +1194,7 @@ fn open_sidecar_recovering_stale_lock(
 /// longer runs: the kernel does not know it, or it names a killed process
 /// that nobody collected. A live pid, a pid of another user, and an empty
 /// or corrupt payload are left in place.
-fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
+fn clear_dead_pid_lock(store: &impl TileStore, lock_key: &str) -> bool {
     let Ok(Some(bytes)) = store.get(lock_key) else {
         return false;
     };
@@ -1301,7 +1302,7 @@ fn flush_locked(root: &Path, opts: FlushOptions) -> Result<FlushReport> {
     // Take the snapshot under the same guard as pending replay, so a
     // concurrent append cannot change the pack between the two operations.
     if pending_waiting(root) {
-        let store = pack_writer::open(root, &pack_lock)?;
+        let store = writer_tiles::WriterTiles::new(pack_writer::open(root, &pack_lock)?);
         let mut sidecar = open_sidecar_recovering_stale_lock(&store)
             .map_err(|err| anyhow!("open sidecar: {err}"))?;
         let drained = drain_pending(root, &store, &mut sidecar)
@@ -1355,7 +1356,7 @@ fn flush_locked(root: &Path, opts: FlushOptions) -> Result<FlushReport> {
     }
 
     // Seal the RFC 9162 sidecar and sign a C2SP checkpoint note.
-    let store = pack_writer::open(root, &pack_lock)?;
+    let store = writer_tiles::WriterTiles::new(pack_writer::open(root, &pack_lock)?);
     let mut sidecar =
         open_sidecar_recovering_stale_lock(&store).map_err(|err| anyhow!("open sidecar: {err}"))?;
     let (signer, origin) = load_or_create_checkpoint_signer(root)?;
@@ -1379,6 +1380,7 @@ fn flush_locked(root: &Path, opts: FlushOptions) -> Result<FlushReport> {
         (0, rfc9162::hex(&sidecar.root()), Some(origin.clone()))
     };
     drop(sidecar);
+    let store = store.into_store();
 
     let in_git = is_git_checkout(root);
     let git_active = !opts.no_git && in_git;
@@ -1777,10 +1779,10 @@ fn acknowledge_pending(files: Vec<PathBuf>) -> std::io::Result<()> {
 }
 
 /// Keep the queue files until the pack and the path index both cover them.
-fn drain_pending(
+fn drain_pending<S: TileStore>(
     root: &Path,
-    store: &PackStore,
-    sidecar: &mut Sidecar<&PackStore>,
+    store: &S,
+    sidecar: &mut Sidecar<&S>,
 ) -> std::io::Result<Drained> {
     let files = pending_files(root)?;
     if files.is_empty() {
