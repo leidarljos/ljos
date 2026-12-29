@@ -753,8 +753,22 @@ pub(crate) fn hook_owner() -> (u32, u64) {
     (0, 0)
 }
 
-/// Write `bytes` beside `path` and rename them into place.
+enum Persistence {
+    Sync,
+    Hint,
+}
+
+/// Sync the new file before renaming it over `path`.
 pub(crate) fn replace_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_file(path, bytes, Persistence::Sync)
+}
+
+/// Publish a whole file whose contents the reader can always rebuild.
+pub(crate) fn replace_hint(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_file(path, bytes, Persistence::Hint)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], persistence: Persistence) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -786,7 +800,9 @@ pub(crate) fn replace_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         )]
         let mut out = options.open(&tmp)?;
         out.write_all(bytes)?;
-        out.sync_all()?;
+        if matches!(persistence, Persistence::Sync) {
+            out.sync_all()?;
+        }
     }
     #[cfg(unix)]
     {

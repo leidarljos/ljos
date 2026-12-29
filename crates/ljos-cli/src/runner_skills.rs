@@ -216,37 +216,40 @@ fn stamp_path() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn stamp_is_current() -> bool {
-    let want = refresh_identity();
-    stamp_path()
-        .and_then(|path| crate::read_plain_file(&path).ok())
-        .is_some_and(|text| text.trim() == want)
+fn stamp_is_current(path: &Path, want: &str) -> bool {
+    crate::read_plain_file(path).is_ok_and(|text| text.trim() == want)
 }
 
-fn write_stamp() {
+fn write_stamp(path: &Path, identity: &str) {
+    // A missing or incomplete stamp only repeats the scan. The skill
+    // and the checksum that establishes ownership both use replace_whole.
+    let stamp = format!("{identity}\n");
+    let _ = crate::bookkeep::replace_hint(path, stamp.as_bytes());
+}
+
+fn refresh(force: bool) {
     let Some(path) = stamp_path() else {
+        refresh_installed();
         return;
     };
-    let stamp = format!("{}\n", refresh_identity());
-    let _ = crate::bookkeep::replace_whole(&path, stamp.as_bytes());
+    let want = refresh_identity();
+    if !force && stamp_is_current(&path, &want) {
+        return;
+    }
+    if refresh_installed() {
+        write_stamp(&path, &want);
+    }
 }
 
 /// Refresh on the first run whose shipped skill bytes differ from the
 /// bytes this ljos already stamped. `ljos doctor` does not call this.
 pub fn refresh_on_new_version() {
-    if stamp_is_current() {
-        return;
-    }
-    if refresh_installed() {
-        write_stamp();
-    }
+    refresh(false);
 }
 
 /// `ljos doctor --fix`: refresh even when this version already ran.
 pub fn refresh_for_fix() {
-    if refresh_installed() {
-        write_stamp();
-    }
+    refresh(true);
 }
 
 #[cfg(test)]
@@ -255,6 +258,29 @@ mod tests {
 
     fn old_skill() -> &'static str {
         "---\nname: ljos\ndescription: old\n---\n\n# The seat protocol\n\nold\n"
+    }
+
+    #[test]
+    fn a_partial_refresh_hint_is_replaced_without_changing_an_open_reader() {
+        use std::io::Read;
+
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skill-refresh-version");
+        let want = refresh_identity();
+        assert!(!stamp_is_current(&path, &want));
+        let partial = &want[..8];
+        crate::bookkeep::replace_whole(&path, partial.as_bytes()).unwrap();
+        assert!(!stamp_is_current(&path, &want));
+        let mut reader = std::fs::File::open(&path).unwrap();
+
+        write_stamp(&path, &want);
+        assert!(stamp_is_current(&path, &want));
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, partial);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{want}\n"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
