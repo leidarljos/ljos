@@ -71632,7 +71632,7 @@ fn wire_env_override(var: &str, extra_env: &[(&str, &str)]) -> Option<bool> {
     }
 }
 
-fn probe_native_policyd_capnp_stdin(bin: &Path) -> bool {
+fn probe_policyd_capnp_stdin(bin: &Path) -> bool {
     #[expect(
         clippy::disallowed_methods,
         reason = "probing ljos-policyd --help for capnp --stdin support"
@@ -71679,7 +71679,7 @@ fn policyd_wants_capnp(
         }
         return (false, false, stamp);
     }
-    let supported = probe_native_policyd_capnp_stdin(bin);
+    let supported = probe_policyd_capnp_stdin(bin);
     if let Some(key) = stamp.clone() {
         record_policyd_capnp(key, supported);
     }
