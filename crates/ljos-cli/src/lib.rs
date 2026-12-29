@@ -71632,10 +71632,7 @@ fn wire_env_override(var: &str, extra_env: &[(&str, &str)]) -> Option<bool> {
     }
 }
 
-fn probe_policyd_capnp_stdin(bin: &Path) -> bool {
-    if !binary_magic_is_native(bin) {
-        return false;
-    }
+fn probe_native_policyd_capnp_stdin(bin: &Path) -> bool {
     #[expect(
         clippy::disallowed_methods,
         reason = "probing ljos-policyd --help for capnp --stdin support"
@@ -71670,27 +71667,35 @@ fn policyd_wants_capnp(
             return (supported, false, stamp);
         }
         if let Some(supported) = read_policyd_capnp_disk(key) {
-            cache
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .insert(key.clone(), supported);
+            cache_policyd_capnp(key.clone(), supported);
             return (supported, false, stamp);
         }
     }
-    let supported = probe_policyd_capnp_stdin(bin);
+    // The header tells us a script takes text. Keep that answer in
+    // memory without spending the command deadline on a disk sync.
+    if !binary_magic_is_native(bin) {
+        if let Some(key) = stamp.clone() {
+            cache_policyd_capnp(key, false);
+        }
+        return (false, false, stamp);
+    }
+    let supported = probe_native_policyd_capnp_stdin(bin);
     if let Some(key) = stamp.clone() {
         record_policyd_capnp(key, supported);
     }
     (supported, false, stamp)
 }
 
-fn record_policyd_capnp(stamp: BinaryStamp, supported: bool) {
+fn cache_policyd_capnp(stamp: BinaryStamp, supported: bool) -> Option<bool> {
     let cache = POLICYD_CAPNP_SUPPORT.get_or_init(|| std::sync::Mutex::new(Default::default()));
-    let prev = cache
+    cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .insert(stamp.clone(), supported);
-    if prev != Some(supported) {
+        .insert(stamp, supported)
+}
+
+fn record_policyd_capnp(stamp: BinaryStamp, supported: bool) {
+    if cache_policyd_capnp(stamp.clone(), supported) != Some(supported) {
         write_policyd_capnp_disk(&stamp, supported);
     }
 }
@@ -90503,6 +90508,27 @@ mod tests {
             !dir.path().join("ljos/tmux-sock.lock").exists(),
             "non-tmux command should not create or acquire tmux-sock.lock"
         );
+    }
+
+    #[test]
+    fn a_script_answers_each_call_without_a_format_file() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_policyd(
+            dir.path(),
+            "response",
+            "for arg do :; done\nprintf 'allow\\twarn\\tchecked\\t%s %s\\n' \"$1\" \"$arg\"",
+        );
+        let key = binary_stamp(&script).unwrap();
+        for action in ["status", "diff"] {
+            let argv = vec!["git".to_string(), action.to_string()];
+            let reply = tcb_answer_in(&script, &argv, std::time::Duration::from_secs(2), None);
+            assert_eq!(reply, format!("allow\twarn\tchecked\tcheck {action}"));
+            let cache = POLICYD_CAPNP_SUPPORT.get().unwrap();
+            assert_eq!(cache.lock().unwrap().get(&key), Some(&false));
+            assert!(!policyd_capnp_cache_path(&script).try_exists().unwrap());
+        }
     }
 
     #[test]
